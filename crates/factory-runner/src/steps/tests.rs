@@ -14,6 +14,7 @@ use factory_workflows::{
         ApprovalGateStepDef, CommentOnIssueStepDef, ModuleStepDef, OpenPullRequestStepDef,
         SetIssueStatusStepDef, ShellCommandStepDef,
     },
+    node_path::NodePath,
     step_context::TemplateContext,
     workflow_run::RunStepStatus,
 };
@@ -26,10 +27,16 @@ use crate::{
     tests::{api_key_resolver, tool_only_request},
 };
 
-/// Runs `step` on its own in the project checkout of `request`, as the run's step `index`, in
-/// the attempt `attempt` of a loop of 3 when it has one, rendering its templates with
-/// `template`. `on_event` sees each event as it comes, with the run's control. Returns how the
-/// step ended, what the run had used once it had, and the step's events.
+/// Where [`run_alone`] says a step is in its workflow, as the walk would.
+pub(crate) fn alone_at() -> NodePath {
+    "block/step".parse().expect("a node path")
+}
+
+/// Runs `step` on its own in the project checkout of `request`, as the run's step `index` at
+/// [`alone_at`], in the attempt `attempt` of a loop of 3 when it has one, rendering its templates
+/// with `template`. `on_event` sees each event as it comes, with the run's control. Returns how
+/// the step ended, what the run had used once it had, and the step's events, every one of which
+/// that is about the step names the place it was given, whatever kind of step it is (BRUK-164).
 pub(crate) fn run_alone(
     request: &WorkflowRunRequest,
     step: &(impl Step + Sync),
@@ -58,6 +65,7 @@ pub(crate) fn run_alone(
             };
             let input = StepInput {
                 index,
+                path: alone_at(),
                 attempt,
                 max_attempts: attempt.map(|_| 3),
                 template,
@@ -84,6 +92,11 @@ pub(crate) fn run_alone(
         }
         let (result, usage) = runner.join().expect("the step panicked");
         events.extend(rx.try_iter());
+        for event in &events {
+            if let Some(path) = event.node_path() {
+                assert_eq!(*path, alone_at(), "{event:?}");
+            }
+        }
         (result, usage, events)
     })
 }

@@ -6,6 +6,8 @@ use factory_types::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::node_path::NodePath;
+
 /// Active sub-tab inside the workflow run detail pane: Bruk's own, or one a module adds
 /// (`run.tab`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -272,6 +274,9 @@ pub struct RunStepDetail {
     pub number: usize,
     /// The step's id in its workflow (`plan`); empty in a run an older Bruk saved.
     pub step_id: String,
+    /// Where the step is in its workflow (`fix_loop/run_tests`, BRUK-164): the path the events
+    /// about it carry. Empty in a run an older Bruk saved.
+    pub node_path: NodePath,
     /// What kind of step it is, as [`StepKind`](factory_module_api::steps::StepKind) writes it
     /// (`agent_task`, `acme.chat/post`); empty when Bruk doesn't know, as in a run an older Bruk
     /// saved. Kept as text, so a run saved with a kind this Bruk doesn't know still loads.
@@ -534,6 +539,7 @@ impl WorkflowRunViewData {
             RunStepDetail {
                 number: 1,
                 step_id: "gather-changes".to_owned(),
+                node_path: NodePath::new().child("gather-changes"),
                 step_kind: "agent_task".to_owned(),
                 title: "Gather changes".to_owned(),
                 status: RunStepStatus::Done,
@@ -601,6 +607,7 @@ impl WorkflowRunViewData {
             RunStepDetail {
                 number: 2,
                 step_id: "draft-changelog".to_owned(),
+                node_path: NodePath::new().child("draft-changelog"),
                 step_kind: "agent_task".to_owned(),
                 title: "Draft changelog".to_owned(),
                 status: RunStepStatus::Done,
@@ -661,6 +668,7 @@ impl WorkflowRunViewData {
             RunStepDetail {
                 number: 3,
                 step_id: "implement".to_owned(),
+                node_path: NodePath::new().child("fix-loop").child("implement"),
                 step_kind: "agent_task".to_owned(),
                 title: "Fix until tests pass".to_owned(),
                 status: RunStepStatus::Running,
@@ -789,6 +797,7 @@ impl WorkflowRunViewData {
             RunStepDetail {
                 number: 4,
                 step_id: "review-gate".to_owned(),
+                node_path: NodePath::new().child("review-gate"),
                 step_kind: "approval_gate".to_owned(),
                 title: "Review gate".to_owned(),
                 status: RunStepStatus::NeedsApproval,
@@ -839,6 +848,7 @@ impl WorkflowRunViewData {
             RunStepDetail {
                 number: 5,
                 step_id: "open-pr".to_owned(),
+                node_path: NodePath::new().child("open-pr"),
                 step_kind: "open_pull_request".to_owned(),
                 title: "Open pull request".to_owned(),
                 status: RunStepStatus::Queued,

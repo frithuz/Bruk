@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::definitions::{
     AgentTaskStepDef, BrukCatalog, LoopNodeDef, WorkflowDef, WorkflowNodeDef,
 };
+use crate::node_path::NodePath;
 use crate::step_context::{TemplateContext, step_provider_and_model};
 use crate::workflow_run::RunStepStatus;
 
@@ -174,6 +175,9 @@ pub fn loop_fallback(lp: &LoopNodeDef) -> Option<&WorkflowNodeDef> {
 pub struct HeldStep {
     pub index: usize,
     pub title: String,
+    /// Where it is in the workflow (BRUK-164); empty in a record an older Bruk saved.
+    #[serde(default, skip_serializing_if = "NodePath::is_empty")]
+    pub path: NodePath,
 }
 
 /// What a run held before a step keeps, to go on from there or start again.
@@ -272,6 +276,9 @@ pub struct RunResume {
     pub template: TemplateContext,
     /// The number, from 0, its run view gives the next step that runs.
     pub next_step_index: usize,
+    /// Where that step is in the workflow (BRUK-164); empty in a record an older Bruk saved.
+    #[serde(default, skip_serializing_if = "NodePath::is_empty")]
+    pub next_step_path: NodePath,
     pub total_tokens: u64,
     /// What the run has cost, in millionths of a dollar.
     pub total_cost_micros: u64,
@@ -451,6 +458,7 @@ nodes:
             before_step: HeldStep {
                 index: 1,
                 title: "Plan".to_owned(),
+                path: "fix/plan".parse().unwrap(),
             },
             ahead: vec![AgentStepRef {
                 step_id: "plan".to_owned(),
@@ -477,6 +485,7 @@ nodes:
                 ],
                 template,
                 next_step_index: 3,
+                next_step_path: "fix/plan".parse().unwrap(),
                 total_tokens: 120,
                 total_cost_micros: 5_000,
                 cost_is_estimate: true,
@@ -534,6 +543,18 @@ nodes:
         let older = serde_json::from_value::<HeldRunRecord>(older).unwrap();
         assert!(!older.settings_changed);
         assert_eq!(older.pending_settings(), None);
+        // And one saved before BRUK-164 as one whose held step's place in the workflow isn't
+        // known.
+        let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(older["before_step"]["path"], "fix/plan");
+        older["before_step"].as_object_mut().unwrap().remove("path");
+        older["resume"]
+            .as_object_mut()
+            .unwrap()
+            .remove("next_step_path");
+        let older = serde_json::from_value::<HeldRunRecord>(older).unwrap();
+        assert!(older.before_step.path.is_empty());
+        assert!(older.resume.unwrap().next_step_path.is_empty());
         // And one saved before BRUK-128 reads without it, so Retry Step runs its step as it did.
         let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
         older["resume"]

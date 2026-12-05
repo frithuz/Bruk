@@ -40,6 +40,7 @@ fn open_pull_request(
     input: &StepInput<'_>,
 ) -> Result<StepOutput, RunnerError> {
     let step_index = input.index;
+    let node_path = &input.path;
     let ctx = input.template;
     let started = Instant::now();
 
@@ -62,6 +63,7 @@ fn open_pull_request(
 
     let _ = env.tx.send(RunnerEvent::StepStarted {
         step_index,
+        node_path: node_path.clone(),
         step_id: step.id.clone(),
         title: step.name.clone(),
         actor_badge: "GitHub PR".to_owned(),
@@ -88,6 +90,7 @@ fn open_pull_request(
     if pr_result.is_err() && env.control.is_stopped() {
         let _ = env.tx.send(RunnerEvent::StepFinished {
             step_index,
+            node_path: node_path.clone(),
             status: RunStepStatus::Stopped,
             duration_ms,
             output_preview: String::new(),
@@ -104,6 +107,7 @@ fn open_pull_request(
             let outputs = step_outputs(&step.id, 0, &url, "", &url);
             let _ = env.tx.send(RunnerEvent::StepFinished {
                 step_index,
+                node_path: node_path.clone(),
                 status: RunStepStatus::Done,
                 duration_ms,
                 output_preview: url.clone(),
@@ -124,6 +128,7 @@ fn open_pull_request(
         Err(err) => {
             let _ = env.tx.send(RunnerEvent::StepFinished {
                 step_index,
+                node_path: node_path.clone(),
                 status: RunStepStatus::Failed,
                 duration_ms,
                 output_preview: err.to_string(),
@@ -249,6 +254,7 @@ fn resolve_github_auth(env: &mut StepEnv<'_>) -> Result<Option<GitHubAuth>, Runn
                     let msg = problem.title();
                     let _ = env.tx.send(RunnerEvent::SecretProblem {
                         step_index: None,
+                        node_path: None,
                         step_title: env.request.workflow.name.clone(),
                         problem,
                     });

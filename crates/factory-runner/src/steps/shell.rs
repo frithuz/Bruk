@@ -34,6 +34,7 @@ fn run_shell_step(
 ) -> Result<StepOutput, RunnerError> {
     let StepInput {
         index: step_index,
+        path: ref node_path,
         attempt,
         max_attempts,
         template: ctx,
@@ -49,6 +50,7 @@ fn run_shell_step(
 
     let _ = env.tx.send(RunnerEvent::StepStarted {
         step_index,
+        node_path: node_path.clone(),
         step_id: step.id.clone(),
         title: step.name.clone(),
         actor_badge: format!("Shell · {}", truncate_for_prompt(&rendered_cmd, 42)),
@@ -80,11 +82,12 @@ fn run_shell_step(
             for failure in resolved.failures.values() {
                 let problem = failure.to_problem(Some(env.request.project_id));
                 msgs.push(problem.title());
-                report_secret_problem(env, step_index, &step.name, problem);
+                report_secret_problem(env, step_index, node_path, &step.name, problem);
             }
             let summary = msgs.join("; ");
             let _ = env.tx.send(RunnerEvent::StepFinished {
                 step_index,
+                node_path: node_path.clone(),
                 status: RunStepStatus::Failed,
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_preview: truncate_for_prompt(&summary, 240),
@@ -172,6 +175,7 @@ fn run_shell_step(
 
     let _ = env.tx.send(RunnerEvent::TranscriptAppended {
         step_index,
+        node_path: node_path.clone(),
         entry: StepTranscriptEntry::ToolCall {
             verb: "Run".to_owned(),
             target: env.redactor.redact(&rendered_cmd),
@@ -210,6 +214,7 @@ fn run_shell_step(
 
     let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
+        node_path: node_path.clone(),
         status: step_status,
         duration_ms,
         output_preview: truncate_for_prompt(&combined, 240),

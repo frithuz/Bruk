@@ -899,6 +899,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         provider,
                         server,
                         reason,
+                        ..
                     } => {
                         let error = McpServerError {
                             server: server.clone(),
@@ -920,6 +921,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         step_index,
                         step_title,
                         problem,
+                        ..
                     } => {
                         if (step_index.is_none() || *step_index == Some(0))
                             && preflight_secret_problem.is_none()

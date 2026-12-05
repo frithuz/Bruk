@@ -35,8 +35,9 @@ use factory_types::{
 };
 use factory_workflows::{
     definitions::{
-        AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin,
-        LoopExitConditionDef, LoopNodeDef, ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
+        AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, CompositeStepDef,
+        DefinitionOrigin, LoopExitConditionDef, LoopNodeDef, ShellCommandStepDef, WorkflowDef,
+        WorkflowNodeDef,
     },
     step_context::TemplateContext,
     workflow_run::{
@@ -46,12 +47,15 @@ use factory_workflows::{
 
 use secrecy::SecretString;
 
-use factory_workflows::run_hold::{HeldStep, ResumeFrame, StepAgent};
+use factory_workflows::{
+    node_path::NodePath,
+    run_hold::{HeldStep, ResumeFrame, StepAgent},
+};
 
 use crate::{
     AgentHold, AgentModules, GateDecision, RunAccess, RunControlHandle, RunHoldReport, RunnerError,
     RunnerEvent, WorkflowRunRequest, apply_runner_event_to_view_data, spawn_workflow_run,
-    steps::tests::{finished, run_alone},
+    steps::tests::{alone_at, finished, run_alone},
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -446,13 +450,17 @@ fn run_finished(events: &[RunnerEvent]) -> (RunExecutionState, Option<String>, u
         .unwrap()
 }
 
+fn path(text: &str) -> NodePath {
+    text.parse().expect("a node path")
+}
+
 fn transcript(events: &[RunnerEvent], step: usize) -> Vec<StepTranscriptEntry> {
     events
         .iter()
         .filter_map(|event| match event {
-            RunnerEvent::TranscriptAppended { step_index, entry } if *step_index == step => {
-                Some(entry.clone())
-            }
+            RunnerEvent::TranscriptAppended {
+                step_index, entry, ..
+            } if *step_index == step => Some(entry.clone()),
             _ => None,
         })
         .collect()
@@ -1187,7 +1195,7 @@ fn a_step_waits_when_a_server_it_needs_fails_and_starts_again_without_it() {
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, RunnerEvent::StepResumed { step_index: 0 }))
+            .any(|event| matches!(event, RunnerEvent::StepResumed { step_index: 0, .. }))
     );
     assert!(
         notices(&events, 0)
@@ -2433,6 +2441,7 @@ fn a_steps_network_and_sandbox_questions_wait_for_answers_from_the_inbox() {
                 step_title,
                 provider,
                 prompt,
+                ..
             } => Some((
                 *step_index,
                 step_title.clone(),
@@ -2642,6 +2651,17 @@ fn started_steps(events: &[RunnerEvent]) -> Vec<usize> {
         .collect()
 }
 
+/// Where each step that started is in the workflow, in the order they started.
+fn started_paths(events: &[RunnerEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::StepStarted { node_path, .. } => Some(node_path.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn ends_well() -> Arc<Script> {
     Arc::new(|turn: &Turn<'_>| {
         turn.send(AgentEvent::MessageBoundary);
@@ -2682,7 +2702,8 @@ fn a_run_with_an_unreachable_step_ahead_never_starts() {
         report.before,
         HeldStep {
             index: 0,
-            title: "Shell build".to_owned()
+            title: "Shell build".to_owned(),
+            path: path("build"),
         }
     );
     assert_eq!(report.blocked.step_id, "work");
@@ -2743,7 +2764,8 @@ fn a_run_stops_before_its_next_step_once_an_agent_ahead_is_lost_and_goes_on_from
         report.before,
         HeldStep {
             index: 2,
-            title: "Step work".to_owned()
+            title: "Step work".to_owned(),
+            path: path("work"),
         }
     );
     assert!(report.hold.needs_sign_in);
@@ -2821,7 +2843,8 @@ fn a_step_whose_module_the_host_has_off_holds_the_run_before_it_saying_so() {
         report.before,
         HeldStep {
             index: 1,
-            title: "Step work".to_owned()
+            title: "Step work".to_owned(),
+            path: path("work"),
         }
     );
     assert_eq!(
@@ -2871,6 +2894,7 @@ fn a_module_turned_off_as_the_step_opens_its_session_holds_the_run_before_it() {
         if let RunnerEvent::TranscriptAppended {
             step_index: 1,
             entry: StepTranscriptEntry::Notice { message },
+            ..
         } = event
             && message == STARTING_AGENTS
             && let Some(start) = start.take()
@@ -2889,7 +2913,8 @@ fn a_module_turned_off_as_the_step_opens_its_session_holds_the_run_before_it() {
         report.before,
         HeldStep {
             index: 1,
-            title: "Step work".to_owned()
+            title: "Step work".to_owned(),
+            path: path("work"),
         }
     );
     assert_eq!(report.blocked.step_id, "work");
@@ -2973,7 +2998,11 @@ fn a_run_stopped_inside_a_loop_goes_on_in_the_same_attempt() {
         }
     });
     assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
-    let resume = held(&events).resume.expect("it can go on");
+    let report = held(&events);
+    // It names the step it stopped before by its place in the loop (BRUK-164).
+    assert_eq!(report.before.path, path("again/work"));
+    let resume = report.resume.expect("it can go on");
+    assert_eq!(resume.next_step_path, path("again/work"));
     assert_eq!(resume.frames.len(), 2);
     assert_eq!(resume.frames[0], ResumeFrame::Steps { next: 0 });
     assert!(matches!(
@@ -2995,12 +3024,89 @@ fn a_run_stopped_inside_a_loop_goes_on_in_the_same_attempt() {
     });
     let (status, error, _, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert!(matches!(
+        events.first(),
+        Some(RunnerEvent::RunResumed { step_index: 2, node_path, .. })
+            if *node_path == path("again/work")
+    ));
     assert_eq!(started_steps(&events), [2, 3, 4, 5]);
+    assert_eq!(
+        started_paths(&events),
+        ["again/work", "again/count", "again/check", "again/work"]
+    );
     assert_eq!(rec.prompt_texts(), ["Attempt 1", "Attempt 2"]);
     assert_eq!(
         fs::read_to_string(repo.join("count.txt")).unwrap(),
         "x\nx\n"
     );
+}
+
+/// A run held before a step in a composite names that step under the composite step's id, and
+/// going on from it says so too (BRUK-164).
+#[test]
+fn a_run_held_inside_a_composite_names_the_step_by_its_place_in_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let composites = repo.join(".agents/bruk/composites");
+    fs::create_dir_all(&composites).unwrap();
+    fs::write(
+        composites.join("review-pair.yaml"),
+        "id: review-pair\nname: Review pair\nnodes:\n  - kind: approval_gate\n    id: check\n    name: Gate check\n    prompt: Go on?\n  - kind: agent_task\n    id: work\n    name: Step work\n    prompt: Go\n",
+    )
+    .unwrap();
+    let (host, rec) = fake_host(temp.path(), caps(), ends_well());
+    let runtime_root = temp.path().join("rt");
+    let nodes = vec![WorkflowNodeDef::Composite(CompositeStepDef {
+        id: "review".to_owned(),
+        name: "Review".to_owned(),
+        uses: "review-pair".to_owned(),
+        with: BTreeMap::new(),
+    })];
+    let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    req.catalog = BrukCatalog::load_for_project(&repo);
+    let catalog = req.catalog.clone();
+    let access = req.access.clone();
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+            access.set(claude_held(false));
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    assert_eq!(started_paths(&events), ["review/check"]);
+    let report = held(&events);
+    assert_eq!(
+        report.before,
+        HeldStep {
+            index: 1,
+            title: "Step work".to_owned(),
+            path: path("review/work"),
+        }
+    );
+    let held_event = events
+        .iter()
+        .find(|event| matches!(event, RunnerEvent::RunHeld { .. }));
+    assert_eq!(
+        held_event.and_then(RunnerEvent::node_path),
+        Some(&path("review/work"))
+    );
+    let resume = report.resume.expect("it can go on");
+    assert_eq!(resume.next_step_path, path("review/work"));
+
+    let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
+    req.catalog = catalog;
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert!(matches!(
+        events.first(),
+        Some(RunnerEvent::RunResumed { step_index: 1, node_path, .. })
+            if *node_path == path("review/work")
+    ));
+    assert_eq!(started_paths(&events), ["review/work"]);
+    assert_eq!(rec.prompt_texts(), ["Go"]);
 }
 
 /// A run whose agent is lost while its loop waits before the next attempt is held before that
@@ -3037,6 +3143,7 @@ fn a_run_held_during_a_loops_wait_goes_straight_to_the_next_attempt_after_a_rest
     assert_eq!(started_steps(&events), [0]);
     let report = held(&events);
     assert_eq!(report.before.index, 1);
+    assert_eq!(report.before.path, path("again/work"));
     let resume = report.resume.expect("it can go on");
     assert!(matches!(
         resume.frames.as_slice(),
@@ -3060,7 +3167,7 @@ fn a_run_held_during_a_loops_wait_goes_straight_to_the_next_attempt_after_a_rest
     assert!(
         !events.iter().any(|event| matches!(
             event,
-            RunnerEvent::LoopWaiting { .. } | RunnerEvent::LoopWaitOver
+            RunnerEvent::LoopWaiting { .. } | RunnerEvent::LoopWaitOver { .. }
         )),
         "it waited again: {events:#?}"
     );
@@ -3098,6 +3205,7 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
         ],
         template: Default::default(),
         next_step_index: 0,
+        next_step_path: NodePath::new(),
         total_tokens: 0,
         total_cost_micros: 0,
         cost_is_estimate: false,
@@ -3196,7 +3304,8 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
         report.before,
         HeldStep {
             index: 1,
-            title: "Step work".to_owned()
+            title: "Step work".to_owned(),
+            path: path("work"),
         }
     );
     assert_eq!(report.blocked.step_id, "work");
@@ -3275,7 +3384,8 @@ fn an_agent_step_run_on_its_own_holds_the_run_at_itself_and_leaves_what_comes_af
         at.before,
         HeldStep {
             index: 4,
-            title: "Step work".to_owned()
+            title: "Step work".to_owned(),
+            path: alone_at(),
         }
     );
     assert_eq!(at.quiet, Some(Duration::from_millis(300)));
@@ -3503,7 +3613,8 @@ fn a_signed_out_turn_holds_its_run_as_needing_sign_in_and_retry_step_runs_it_aga
         report.before,
         HeldStep {
             index: 1,
-            title: "Step work".to_owned()
+            title: "Step work".to_owned(),
+            path: path("work"),
         }
     );
     assert_eq!(report.blocked.step_id, "work");
@@ -3793,7 +3904,8 @@ fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
         report.before,
         HeldStep {
             index: 0,
-            title: "Step review".to_owned()
+            title: "Step review".to_owned(),
+            path: path("review"),
         }
     );
     assert_eq!(
@@ -3957,7 +4069,8 @@ fn a_step_that_changes_the_agents_settings_holds_the_run_before_its_next_agent_s
                 report.before,
                 HeldStep {
                     index: 2,
-                    title: "Step next".to_owned()
+                    title: "Step next".to_owned(),
+                    path: NodePath::new().child("next"),
                 },
                 "{case}"
             );

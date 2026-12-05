@@ -444,6 +444,7 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
     let gate = ReviewGate::from_event(&RunnerEvent::ApprovalRequested {
         gate_id: "gate-run-1-3".to_owned(),
         step_index: 3,
+        node_path: factory_workflows::NodePath::new().child("review"),
         step_title: "Review".to_owned(),
         prompt: "Ship it?".to_owned(),
         branch_name: "agent/fix".to_owned(),
@@ -471,7 +472,13 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
         ("agent/fix", "main")
     );
     assert_eq!(detail.files.len(), 1);
-    assert!(ReviewGate::from_event(&RunnerEvent::StepResumed { step_index: 0 }).is_none());
+    assert!(
+        ReviewGate::from_event(&RunnerEvent::StepResumed {
+            step_index: 0,
+            node_path: factory_workflows::NodePath::new().child("plan"),
+        })
+        .is_none()
+    );
 }
 
 #[test]
@@ -1831,6 +1838,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
             before_step: HeldStep {
                 index: 0,
                 title: "Plan".to_owned(),
+                path: factory_workflows::NodePath::new().child("plan"),
             },
             ahead: vec![AgentStepRef {
                 step_id: "plan".to_owned(),
@@ -1960,6 +1968,7 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
             before_step: HeldStep {
                 index: 1,
                 title: "Implement".to_owned(),
+                path: factory_workflows::NodePath::new().child("implement"),
             },
             ahead: vec![AgentStepRef {
                 step_id: "implement".to_owned(),
@@ -2094,6 +2103,7 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
             before_step: HeldStep {
                 index: 1,
                 title: "Review".to_owned(),
+                path: factory_workflows::NodePath::new().child("review"),
             },
             ahead: vec![AgentStepRef {
                 step_id: "review".to_owned(),
@@ -2228,6 +2238,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
             before_step: HeldStep {
                 index: 1,
                 title: "Review".to_owned(),
+                path: factory_workflows::NodePath::new().child("review"),
             },
             ahead: vec![AgentStepRef {
                 step_id: "review".to_owned(),
@@ -2246,6 +2257,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                 frames: vec![ResumeFrame::Steps { next: 1 }],
                 template: Default::default(),
                 next_step_index: 1,
+                next_step_path: factory_workflows::NodePath::new().child("review"),
                 total_tokens: 120,
                 total_cost_micros: 30_000,
                 cost_is_estimate: false,

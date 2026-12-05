@@ -40,6 +40,7 @@ use factory_workflows::{
         ApprovalGateStepDef, BrukCatalog, CatalogError, CompositeStepDef, LoopNodeDef, WorkflowDef,
         WorkflowNodeDef, check_step_ids,
     },
+    node_path::NodePath,
     run_hold::{
         AgentStepRef, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
         StepAgentDefaults, StepSettingsChange, agent_steps, loop_fallback,
@@ -561,6 +562,9 @@ impl RunControlHandle {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedStepSummary {
     pub step_id: String,
+    /// Where the step is in the workflow (BRUK-164); empty in a summary an older Bruk saved.
+    #[serde(default, skip_serializing_if = "NodePath::is_empty")]
+    pub node_path: NodePath,
     pub title: String,
     pub actor_badge: String,
     /// What kind of step it is, as [`StepKind`](factory_module_api::steps::StepKind) writes it;
@@ -570,6 +574,10 @@ pub struct PlannedStepSummary {
 }
 
 /// Live events emitted by the local workflow runner for UI streaming and persistence.
+///
+/// Every event about a step names it twice (BRUK-164): by `step_index`, the order steps started
+/// in, which the run view numbers its steps by, and by `node_path`, its place in the workflow,
+/// which stays the same in every attempt of a loop.
 #[derive(Debug, Clone)]
 pub enum RunnerEvent {
     RunStarted {
@@ -586,6 +594,7 @@ pub enum RunnerEvent {
     /// again once they have, with the module that runs it in its `agent_info`.
     StepStarted {
         step_index: usize,
+        node_path: NodePath,
         step_id: String,
         title: String,
         actor_badge: String,
@@ -596,23 +605,29 @@ pub enum RunnerEvent {
     },
     TranscriptAppended {
         step_index: usize,
+        node_path: NodePath,
         entry: StepTranscriptEntry,
     },
     /// An MCP server didn't reach a step (also appended to its transcript), for notifications.
     McpProblem {
         step_index: usize,
+        node_path: NodePath,
         step_title: String,
         problem: McpProblem,
     },
-    /// A secret or secret manager failed during preflight or step execution.
+    /// A secret or secret manager failed during preflight or step execution. `step_index` and
+    /// `node_path` are `None` for a problem found before any step, with the workflow's name for
+    /// `step_title`.
     SecretProblem {
         step_index: Option<usize>,
+        node_path: Option<NodePath>,
         step_title: String,
         problem: SecretProblem,
     },
     /// An agent failed to start an MCP server it was given (also sent as an `McpProblem`),
     /// for the server's last error in the project's MCP view.
     McpServerFailed {
+        node_path: NodePath,
         step_title: String,
         provider: AgentProviderId,
         server: String,
@@ -631,6 +646,7 @@ pub enum RunnerEvent {
     McpServersBlocked {
         gate_id: String,
         step_index: usize,
+        node_path: NodePath,
         step_title: String,
         provider: AgentProviderId,
         /// The servers, by name.
@@ -643,6 +659,7 @@ pub enum RunnerEvent {
     SessionOpenTimedOut {
         gate_id: String,
         step_index: usize,
+        node_path: NodePath,
         step_title: String,
         provider: AgentProviderId,
         after_secs: Option<u64>,
@@ -650,17 +667,22 @@ pub enum RunnerEvent {
     /// A step that waited for the user carries on.
     StepResumed {
         step_index: usize,
+        node_path: NodePath,
     },
     /// A loop waits its `wait_between` before its attempt `attempt` (from 2) of `max_attempts`
     /// (BRUK-144): the run view says so, in the inspector of the step it is at, until
-    /// [`RunnerEvent::LoopWaitOver`]. Stop ends the wait at once.
+    /// [`RunnerEvent::LoopWaitOver`]. Stop ends the wait at once. `node_path` is the loop's.
     LoopWaiting {
+        node_path: NodePath,
         attempt: u32,
         max_attempts: u32,
         wait_secs: u64,
     },
     /// The wait a [`RunnerEvent::LoopWaiting`] said is over, and the loop's next attempt starts.
-    LoopWaitOver,
+    /// `node_path` is the loop's.
+    LoopWaitOver {
+        node_path: NodePath,
+    },
     /// The agent of a step running through its module asks for something the project's network
     /// policy leaves to people (a host to reach, a command to run outside its sandbox), and the
     /// step's turn waits until they answer through
@@ -668,6 +690,7 @@ pub enum RunnerEvent {
     /// `prompt.id`, or until the prompt's wait runs out. People can only allow it once.
     PermissionRequested {
         step_index: usize,
+        node_path: NodePath,
         step_title: String,
         provider: AgentProviderId,
         prompt: PermissionPrompt,
@@ -676,6 +699,7 @@ pub enum RunnerEvent {
     /// nobody answered in time, or withdrawn because the turn stopped.
     PermissionSettled {
         step_index: usize,
+        node_path: NodePath,
         prompt_id: String,
         how: PromptSettled,
     },
@@ -683,12 +707,14 @@ pub enum RunnerEvent {
     /// step's transcript, where its start call was, with a [`StepTranscriptEntry::Subagent`].
     SubagentRunning {
         step_index: usize,
+        node_path: NodePath,
         child_id: String,
     },
     /// A subagent of the step's agent did something: one of its replies, tool calls or notices,
     /// for its run in the step's transcript (BRUK-113).
     SubagentTranscriptAppended {
         step_index: usize,
+        node_path: NodePath,
         /// The child's own id (`reviewer-1`).
         child_id: String,
         entry: StepTranscriptEntry,
@@ -698,6 +724,7 @@ pub enum RunnerEvent {
     /// toward the step's totals while it runs.
     SubagentFinished {
         step_index: usize,
+        node_path: NodePath,
         /// Its Bruk agent's id (`reviewer`).
         subagent_id: String,
         /// Its name (`Reviewer`).
@@ -719,6 +746,7 @@ pub enum RunnerEvent {
     },
     StepFinished {
         step_index: usize,
+        node_path: NodePath,
         status: RunStepStatus,
         duration_ms: u64,
         output_preview: String,
@@ -737,6 +765,7 @@ pub enum RunnerEvent {
     ApprovalRequested {
         gate_id: String,
         step_index: usize,
+        node_path: NodePath,
         step_title: String,
         prompt: String,
         branch_name: String,
@@ -746,13 +775,16 @@ pub enum RunnerEvent {
     /// The run stopped before a step, as a step it could still reach uses an agent or model that
     /// can't be reached, or at an agent step that went quiet for the project's step timeout or
     /// found its agent signed out. Its [`RunnerEvent::RunFinished`] follows, frozen, needing
-    /// sign-in or timed out.
+    /// sign-in or timed out. The report's `before` names the step, its place in the workflow
+    /// included.
     RunHeld {
         report: Box<RunHoldReport>,
     },
     /// A run that stopped before a step goes on from it, in its own checkout.
     RunResumed {
         step_index: usize,
+        /// Where the step it goes on from is in the workflow; empty for a run an older Bruk held.
+        node_path: NodePath,
         branch_name: String,
     },
     RunFinished {
@@ -772,6 +804,38 @@ pub enum RunnerEvent {
         summary: String,
         error: Option<String>,
     },
+}
+
+impl RunnerEvent {
+    /// Where the step (or the loop) the event is about is in the workflow; `None` for an event
+    /// about the whole run, or a secret problem found before any step.
+    pub fn node_path(&self) -> Option<&NodePath> {
+        match self {
+            Self::StepStarted { node_path, .. }
+            | Self::TranscriptAppended { node_path, .. }
+            | Self::McpProblem { node_path, .. }
+            | Self::McpServerFailed { node_path, .. }
+            | Self::McpServersBlocked { node_path, .. }
+            | Self::SessionOpenTimedOut { node_path, .. }
+            | Self::StepResumed { node_path, .. }
+            | Self::LoopWaiting { node_path, .. }
+            | Self::LoopWaitOver { node_path }
+            | Self::PermissionRequested { node_path, .. }
+            | Self::PermissionSettled { node_path, .. }
+            | Self::SubagentRunning { node_path, .. }
+            | Self::SubagentTranscriptAppended { node_path, .. }
+            | Self::SubagentFinished { node_path, .. }
+            | Self::StepFinished { node_path, .. }
+            | Self::ApprovalRequested { node_path, .. }
+            | Self::RunResumed { node_path, .. } => Some(node_path),
+            Self::SecretProblem { node_path, .. } => node_path.as_ref(),
+            Self::RunHeld { report } => Some(&report.before.path),
+            Self::RunStarted { .. }
+            | Self::McpServersReady { .. }
+            | Self::DiffUpdated { .. }
+            | Self::RunFinished { .. } => None,
+        }
+    }
 }
 
 /// Final outcome returned when [`execute_workflow_blocking`] completes.
@@ -889,6 +953,7 @@ pub fn execute_workflow_blocking(
             );
             let _ = tx.send(RunnerEvent::RunResumed {
                 step_index: resume.next_step_index,
+                node_path: resume.next_step_path.clone(),
                 branch_name: branch_name.clone(),
             });
         }
@@ -961,6 +1026,8 @@ pub fn execute_workflow_blocking(
         next_step_index: resume.as_ref().map_or(0, |r| r.next_step_index),
         pending_settings: resume.as_ref().and_then(|r| r.pending_settings.clone()),
         composite_stack: Vec::new(),
+        path: NodePath::new(),
+        last_step: None,
         ahead: Vec::new(),
         // Taken outermost first, as the run finds its way back to where it stopped.
         resume_frames: resume
@@ -1076,6 +1143,7 @@ pub fn execute_workflow_blocking(
             frames,
             template: template_ctx,
             next_step_index: state.next_step_index,
+            next_step_path: before.path.clone(),
             total_tokens,
             total_cost_micros,
             cost_is_estimate,
@@ -1139,11 +1207,16 @@ fn hold_before_start(
             .hold_for(&step.agent)
             .map(|hold| (step.clone(), hold))
     })?;
-    let title = planned
-        .first()
-        .map_or_else(|| blocked.title.clone(), |step| step.title.clone());
+    let (title, path) = planned.first().map_or_else(
+        || (blocked.title.clone(), NodePath::new()),
+        |step| (step.title.clone(), step.node_path.clone()),
+    );
     Some(Box::new(RunHeldAt {
-        before: HeldStep { index: 0, title },
+        before: HeldStep {
+            index: 0,
+            title,
+            path,
+        },
         blocked,
         hold,
         ahead,
@@ -1297,6 +1370,12 @@ struct ExecutionCursor<'a> {
     pending_settings: Option<StepSettingsChange>,
     /// Canonical ids of the composites being executed, outermost first.
     composite_stack: Vec<String>,
+    /// Where the walk is in the workflow: the ids of the loops and composite steps it is in,
+    /// outermost first (BRUK-164). Each step's events carry its own id under them.
+    path: NodePath,
+    /// The number and place in the workflow of the last step the run started, for what the walk
+    /// says in that step's transcript.
+    last_step: Option<(usize, NodePath)>,
     /// The agent steps the run could still reach after the step it is at, one list for each
     /// level it is in (the workflow's steps, a composite's, a loop's), outermost first.
     ahead: Vec<Vec<AgentStepRef>>,
@@ -1310,6 +1389,26 @@ impl ExecutionCursor<'_> {
     /// back there.
     fn take_resume_frame(&mut self) -> Option<ResumeFrame> {
         self.resume_frames.pop()
+    }
+
+    /// Runs `walk` inside the block `id` (a loop, or a composite step): the steps it runs are
+    /// under the block's id in their paths, until it comes out, however it does.
+    fn in_block<T>(&mut self, id: &str, walk: impl FnOnce(&mut Self) -> T) -> T {
+        self.path.push(id);
+        let out = walk(self);
+        self.path.pop();
+        out
+    }
+
+    /// Says `message` in the transcript of the last step the run started, if it started one.
+    fn notice_in_last_step(&self, message: String) {
+        if let Some((step_index, node_path)) = &self.last_step {
+            let _ = self.env.tx.send(RunnerEvent::TranscriptAppended {
+                step_index: *step_index,
+                node_path: node_path.clone(),
+                entry: StepTranscriptEntry::Notice { message },
+            });
+        }
     }
 
     /// The agent steps the run could still reach from `node` on: its own, then every one after
@@ -1351,6 +1450,7 @@ impl ExecutionCursor<'_> {
             before: HeldStep {
                 index: self.next_step_index,
                 title: node.name().to_owned(),
+                path: self.path.child(node.id()),
             },
             blocked,
             hold,
@@ -1387,6 +1487,7 @@ impl ExecutionCursor<'_> {
             before: HeldStep {
                 index: self.next_step_index,
                 title: step.name.clone(),
+                path: self.path.child(&step.id),
             },
             blocked,
             hold: AgentHold {
@@ -1440,6 +1541,7 @@ fn preflight_workflow_secrets(env: &mut StepEnv<'_>) -> Result<(), RunnerError> 
             msgs.push(problem.title());
             let _ = env.tx.send(RunnerEvent::SecretProblem {
                 step_index: None,
+                node_path: None,
                 step_title: env.request.workflow.name.clone(),
                 problem,
             });
@@ -1464,6 +1566,7 @@ fn preflight_workflow_secrets(env: &mut StepEnv<'_>) -> Result<(), RunnerError> 
                 let msg = problem.title();
                 let _ = env.tx.send(RunnerEvent::SecretProblem {
                     step_index: None,
+                    node_path: None,
                     step_title: env.request.workflow.name.clone(),
                     problem,
                 });
@@ -1552,8 +1655,12 @@ fn execute_node(
     }
 
     let result = match node {
-        WorkflowNodeDef::Composite(step) => return execute_composite(cursor, step, ctx),
-        WorkflowNodeDef::Loop(lp) => return execute_loop(cursor, lp, ctx),
+        WorkflowNodeDef::Composite(step) => {
+            return cursor.in_block(&step.id, |cursor| execute_composite(cursor, step, ctx));
+        }
+        WorkflowNodeDef::Loop(lp) => {
+            return cursor.in_block(&lp.id, |cursor| execute_loop(cursor, lp, ctx));
+        }
         WorkflowNodeDef::Condition(step) => {
             let rendered = ctx.render(&step.expression);
             ctx.step_outputs
@@ -1563,15 +1670,27 @@ fn execute_node(
                 ..Default::default()
             });
         }
-        WorkflowNodeDef::AgentTask(step) => run_step(cursor, step, ctx, attempt, max_attempts),
-        WorkflowNodeDef::ShellCommand(step) => run_step(cursor, step, ctx, attempt, max_attempts),
-        WorkflowNodeDef::ApprovalGate(step) => run_step(cursor, step, ctx, attempt, max_attempts),
-        WorkflowNodeDef::CommentOnIssue(step) => run_step(cursor, step, ctx, attempt, max_attempts),
-        WorkflowNodeDef::SetIssueStatus(step) => run_step(cursor, step, ctx, attempt, max_attempts),
-        WorkflowNodeDef::OpenPullRequest(step) => {
-            run_step(cursor, step, ctx, attempt, max_attempts)
+        WorkflowNodeDef::AgentTask(step) => {
+            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
         }
-        WorkflowNodeDef::ModuleStep(step) => run_step(cursor, step, ctx, attempt, max_attempts),
+        WorkflowNodeDef::ShellCommand(step) => {
+            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
+        }
+        WorkflowNodeDef::ApprovalGate(step) => {
+            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
+        }
+        WorkflowNodeDef::CommentOnIssue(step) => {
+            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
+        }
+        WorkflowNodeDef::SetIssueStatus(step) => {
+            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
+        }
+        WorkflowNodeDef::OpenPullRequest(step) => {
+            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
+        }
+        WorkflowNodeDef::ModuleStep(step) => {
+            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
+        }
     };
     // A step that holds the run at itself (an agent step that timed out, found its agent signed
     // out, moved its checkout or found its module turned off) doesn't know what comes after it:
@@ -1585,11 +1704,13 @@ fn execute_node(
     })
 }
 
-/// Runs `step` as the run's next step, in the loop attempt `attempt` of `max_attempts` if it is
-/// in one, keeping what it gave for the steps after it and what it changed in the agents'
-/// settings for the agent steps after it.
+/// Runs `step`, whose id is `id`, as the run's next step, in the loop attempt `attempt` of
+/// `max_attempts` if it is in one, keeping what it gave for the steps after it and what it
+/// changed in the agents' settings for the agent steps after it. Its events name it by its number
+/// and by its place in the workflow, under the blocks the walk is in.
 fn run_step(
     cursor: &mut ExecutionCursor<'_>,
+    id: &str,
     step: &impl Step,
     ctx: &mut TemplateContext,
     attempt: Option<u32>,
@@ -1597,8 +1718,11 @@ fn run_step(
 ) -> Result<StepOutputCapture, RunnerError> {
     let index = cursor.next_step_index;
     cursor.next_step_index += 1;
+    let path = cursor.path.child(id);
+    cursor.last_step = Some((index, path.clone()));
     let input = StepInput {
         index,
+        path,
         attempt,
         max_attempts,
         template: ctx,
@@ -1840,20 +1964,18 @@ fn execute_loop(
             None => Err(loop_exhausted(lp, max_attempts)),
         },
         LoopExhaustedAction::FailRun => Err(loop_exhausted(lp, max_attempts)),
-        LoopExhaustedAction::AskApproval => run_step(
-            cursor,
-            &ApprovalGateStepDef {
+        // The gate is the loop's own, so it is in the loop, as a fallback step is.
+        LoopExhaustedAction::AskApproval => {
+            let gate = ApprovalGateStepDef {
                 id: format!("{}_exhausted", lp.id),
                 name: format!("{} exhausted", lp.name),
                 prompt: format!(
                     "Loop '{}' reached {max_attempts} attempts without passing. Approve to continue anyway or stop.",
                     lp.name
                 ),
-            },
-            ctx,
-            None,
-            None,
-        ),
+            };
+            run_step(cursor, &gate.id, &gate, ctx, None, None)
+        }
         LoopExhaustedAction::ContinueNext => Ok(last_capture),
     }
 }
@@ -1917,12 +2039,7 @@ fn run_loop_fallback(
             )
         }
     };
-    if let Some(step_index) = cursor.next_step_index.checked_sub(1) {
-        let _ = cursor.env.tx.send(RunnerEvent::TranscriptAppended {
-            step_index,
-            entry: StepTranscriptEntry::Notice { message },
-        });
-    }
+    cursor.notice_in_last_step(message);
     Err(error)
 }
 
@@ -1953,6 +2070,7 @@ fn wait_before_attempt(
         lp.id,
     );
     let _ = cursor.env.tx.send(RunnerEvent::LoopWaiting {
+        node_path: cursor.path.clone(),
         attempt,
         max_attempts,
         wait_secs,
@@ -1969,7 +2087,9 @@ fn wait_before_attempt(
         );
         return Err(RunnerError::Stopped);
     }
-    let _ = cursor.env.tx.send(RunnerEvent::LoopWaitOver);
+    let _ = cursor.env.tx.send(RunnerEvent::LoopWaitOver {
+        node_path: cursor.path.clone(),
+    });
     Ok(())
 }
 
@@ -1984,20 +2104,12 @@ fn discard_attempt_changes(cursor: &ExecutionCursor<'_>, lp: &LoopNodeDef, attem
             cursor.env.request.run_id,
             lp.id,
         );
-        if let Some(step_index) = cursor.next_step_index.checked_sub(1) {
-            let _ = cursor.env.tx.send(RunnerEvent::TranscriptAppended {
-                step_index,
-                entry: StepTranscriptEntry::Notice {
-                    message: format!(
-                        "File changes weren't discarded before attempt {attempt} of '{}': this \
-                         run works in the project's checkout, whose changes Bruk never discards. \
-                         Turn on isolated worktrees in Project Settings for attempts that start \
-                         from a clean checkout.",
-                        lp.name
-                    ),
-                },
-            });
-        }
+        cursor.notice_in_last_step(format!(
+            "File changes weren't discarded before attempt {attempt} of '{}': this run works in \
+             the project's checkout, whose changes Bruk never discards. Turn on isolated worktrees \
+             in Project Settings for attempts that start from a clean checkout.",
+            lp.name
+        ));
         return;
     }
     if !cursor.env.working_dir.join(".git").exists() {
@@ -2226,16 +2338,24 @@ fn collect_planned_steps(
     catalog: &BrukCatalog,
 ) -> Vec<PlannedStepSummary> {
     let mut out = Vec::new();
-    collect_planned_steps_into(nodes, catalog, &mut Vec::new(), &mut out);
+    collect_planned_steps_into(
+        nodes,
+        catalog,
+        &mut Vec::new(),
+        &mut NodePath::new(),
+        &mut out,
+    );
     out
 }
 
 /// Appends the steps `nodes` will run to `out`, expanding composites; `composite_stack` holds the
 /// composites being expanded, so one that uses itself is listed as a step instead of recursing.
+/// `path` is the block `nodes` are in, which their paths are under.
 fn collect_planned_steps_into(
     nodes: &[WorkflowNodeDef],
     catalog: &BrukCatalog,
     composite_stack: &mut Vec<String>,
+    path: &mut NodePath,
     out: &mut Vec<PlannedStepSummary>,
 ) {
     for node in nodes {
@@ -2245,7 +2365,9 @@ fn collect_planned_steps_into(
                     && !composite_stack.contains(&comp.canonical_id())
                 {
                     composite_stack.push(comp.canonical_id());
-                    collect_planned_steps_into(&comp.nodes, catalog, composite_stack, out);
+                    path.push(&comp_step.id);
+                    collect_planned_steps_into(&comp.nodes, catalog, composite_stack, path, out);
+                    path.pop();
                     composite_stack.pop();
                     continue;
                 }
@@ -2256,7 +2378,9 @@ fn collect_planned_steps_into(
                 )
             }
             WorkflowNodeDef::Loop(lp) => {
-                collect_planned_steps_into(&lp.steps, catalog, composite_stack, out);
+                path.push(&lp.id);
+                collect_planned_steps_into(&lp.steps, catalog, composite_stack, path, out);
+                path.pop();
                 continue;
             }
             WorkflowNodeDef::AgentTask(s) => (
@@ -2274,6 +2398,7 @@ fn collect_planned_steps_into(
         };
         out.push(PlannedStepSummary {
             step_id: step_id.clone(),
+            node_path: path.child(step_id),
             title: title.clone(),
             actor_badge,
             step_kind: node
@@ -2373,6 +2498,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 .map(|(idx, s)| RunStepDetail {
                     number: idx + 1,
                     step_id: s.step_id.clone(),
+                    node_path: s.node_path.clone(),
                     step_kind: s.step_kind.clone(),
                     title: s.title.clone(),
                     status: RunStepStatus::Queued,
@@ -2415,6 +2541,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         }
         RunnerEvent::StepStarted {
             step_index,
+            node_path,
             step_id,
             title,
             actor_badge,
@@ -2428,6 +2555,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 view.steps.push(RunStepDetail {
                     number: num,
                     step_id: String::new(),
+                    node_path: NodePath::new(),
                     step_kind: String::new(),
                     title: title.clone(),
                     status: RunStepStatus::Queued,
@@ -2453,6 +2581,9 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             if step.step_id.is_empty() {
                 step.step_id = step_id.clone();
             }
+            // The step that started is where its event says, whichever step the run planned at
+            // its number: a loop's later attempts start steps past the ones it planned.
+            step.node_path = node_path.clone();
             step.title = title.clone();
             step.actor_badge = actor_badge.clone();
             step.status = RunStepStatus::Running;
@@ -2467,7 +2598,9 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             view.active_provider_name = agent_info.provider.clone();
             view.execution_state = RunExecutionState::Running;
         }
-        RunnerEvent::TranscriptAppended { step_index, entry } => {
+        RunnerEvent::TranscriptAppended {
+            step_index, entry, ..
+        } => {
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.transcript.push(entry.clone());
             }
@@ -2475,6 +2608,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         RunnerEvent::SubagentRunning {
             step_index,
             child_id,
+            ..
         } => {
             if let Some(run) = view
                 .steps
@@ -2489,6 +2623,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             step_index,
             child_id,
             entry,
+            ..
         } => {
             if let Some(run) = view
                 .steps
@@ -2542,6 +2677,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             cost_micros,
             cost_is_estimate,
             cost_unreported,
+            ..
         } => {
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = *status;
@@ -2584,7 +2720,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 step.status = RunStepStatus::Paused;
             }
         }
-        RunnerEvent::StepResumed { step_index } => {
+        RunnerEvent::StepResumed { step_index, .. } => {
             view.execution_state = RunExecutionState::Running;
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = RunStepStatus::Running;
@@ -2594,6 +2730,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             attempt,
             max_attempts,
             wait_secs,
+            ..
         } => {
             let waiting = loop_wait_label(*wait_secs, *attempt);
             // The step the run is at: the previous attempt's last, which the inspector shows.
@@ -2607,7 +2744,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             }
             view.loop_wait = Some(waiting);
         }
-        RunnerEvent::LoopWaitOver => end_loop_wait(view),
+        RunnerEvent::LoopWaitOver { .. } => end_loop_wait(view),
         RunnerEvent::PermissionRequested {
             step_index, prompt, ..
         } => {
@@ -2656,6 +2793,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         RunnerEvent::RunResumed {
             step_index,
             branch_name,
+            ..
         } => {
             view.execution_state = RunExecutionState::Running;
             if *step_index < view.steps.len() {
@@ -2718,6 +2856,10 @@ mod tests {
     };
     use secrecy::SecretString;
 
+    fn path(text: &str) -> NodePath {
+        text.parse().expect("a node path")
+    }
+
     /// A subagent's run goes where its start call was, takes its entries as they come, says when a
     /// queued one starts and how each ended, and counts toward the step's totals as it ends, until
     /// the step's own total (its subagents' included) replaces them (BRUK-113).
@@ -2732,6 +2874,7 @@ mod tests {
             &mut view,
             RunnerEvent::StepStarted {
                 step_index: 0,
+                node_path: path("lead"),
                 step_id: "lead".to_owned(),
                 title: "Lead the work".to_owned(),
                 actor_badge: "Claude".to_owned(),
@@ -2746,6 +2889,7 @@ mod tests {
                 &mut view,
                 RunnerEvent::TranscriptAppended {
                     step_index: 0,
+                    node_path: path("lead"),
                     entry: StepTranscriptEntry::Subagent {
                         run: SubagentRun::started(id, "helper", "Helper", "A part.", queued),
                     },
@@ -2756,6 +2900,7 @@ mod tests {
             &mut view,
             RunnerEvent::SubagentTranscriptAppended {
                 step_index: 0,
+                node_path: path("lead"),
                 child_id: "helper-1".to_owned(),
                 entry: StepTranscriptEntry::Notice {
                     message: "Bruk refused something.".to_owned(),
@@ -2764,6 +2909,7 @@ mod tests {
         );
         let finished = |id: &str, tokens: u64| RunnerEvent::SubagentFinished {
             step_index: 0,
+            node_path: path("lead"),
             subagent_id: "helper".to_owned(),
             subagent_name: "Helper".to_owned(),
             child_id: id.to_owned(),
@@ -2780,6 +2926,7 @@ mod tests {
             &mut view,
             RunnerEvent::SubagentRunning {
                 step_index: 0,
+                node_path: path("lead"),
                 child_id: "helper-2".to_owned(),
             },
         );
@@ -2808,6 +2955,7 @@ mod tests {
             &mut view,
             RunnerEvent::StepFinished {
                 step_index: 0,
+                node_path: path("lead"),
                 status: RunStepStatus::Stopped,
                 duration_ms: 3_000,
                 output_preview: String::new(),
@@ -2836,6 +2984,7 @@ mod tests {
         for event in [
             RunnerEvent::StepStarted {
                 step_index: 0,
+                node_path: path("lead"),
                 step_id: "lead".to_owned(),
                 title: "Lead the work".to_owned(),
                 actor_badge: "Codex".to_owned(),
@@ -2846,12 +2995,14 @@ mod tests {
             },
             RunnerEvent::TranscriptAppended {
                 step_index: 0,
+                node_path: path("lead"),
                 entry: StepTranscriptEntry::Subagent {
                     run: SubagentRun::started("helper-1", "helper", "Helper", "A part.", false),
                 },
             },
             RunnerEvent::SubagentFinished {
                 step_index: 0,
+                node_path: path("lead"),
                 subagent_id: "helper".to_owned(),
                 subagent_name: "Helper".to_owned(),
                 child_id: "helper-1".to_owned(),
@@ -2963,6 +3114,7 @@ mod tests {
         let mut view = WorkflowRunViewData::empty("repo", "Fix");
         let planned = |step_id: &str, step_kind: &str| PlannedStepSummary {
             step_id: step_id.to_owned(),
+            node_path: path(step_id),
             title: step_id.to_owned(),
             actor_badge: String::new(),
             step_kind: step_kind.to_owned(),
@@ -3029,6 +3181,12 @@ mod tests {
                 ("notify", "acme.chat/post"),
             ]
         );
+        // A loop's steps are under its id (BRUK-164).
+        let paths: Vec<String> = planned
+            .iter()
+            .map(|step| step.node_path.to_string())
+            .collect();
+        assert_eq!(paths, ["fix/implement", "fix/test", "notify"]);
     }
 
     #[test]
@@ -3906,7 +4064,7 @@ mod tests {
             matches!(e, RunnerEvent::StepFinished { step_index: 0, .. })
         });
         let waiting = position_of(&events, |e| matches!(e, RunnerEvent::LoopWaiting { .. }));
-        let over = position_of(&events, |e| matches!(e, RunnerEvent::LoopWaitOver));
+        let over = position_of(&events, |e| matches!(e, RunnerEvent::LoopWaitOver { .. }));
         let second = position_of(&events, |e| {
             matches!(e, RunnerEvent::StepStarted { step_index: 1, .. })
         });
@@ -3914,13 +4072,15 @@ mod tests {
             first < first_done && first_done < waiting && waiting < over && over < second,
             "{events:#?}"
         );
+        // It names the loop that waits.
         assert!(matches!(
-            events[waiting],
+            &events[waiting],
             RunnerEvent::LoopWaiting {
+                node_path,
                 attempt: 2,
                 max_attempts: 3,
                 wait_secs: 5,
-            }
+            } if *node_path == path("poll")
         ));
         let wait = Duration::from_secs(5);
         assert!(
@@ -3959,7 +4119,7 @@ mod tests {
         assert!(
             !events.iter().any(|e| matches!(
                 e,
-                RunnerEvent::LoopWaiting { .. } | RunnerEvent::LoopWaitOver
+                RunnerEvent::LoopWaiting { .. } | RunnerEvent::LoopWaitOver { .. }
             )),
             "{events:#?}"
         );
@@ -3992,7 +4152,7 @@ mod tests {
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e, RunnerEvent::LoopWaitOver))
+                .any(|e| matches!(e, RunnerEvent::LoopWaitOver { .. }))
         );
         assert_eq!(
             fs::read_to_string(runtime_root.join("worktree/tries.txt")).unwrap(),
@@ -4057,6 +4217,7 @@ mod tests {
                 RunnerEvent::TranscriptAppended {
                     step_index: index,
                     entry: StepTranscriptEntry::Notice { message },
+                    ..
                 } if *index == step_index => Some(message.clone()),
                 _ => None,
             })
@@ -4118,6 +4279,181 @@ mod tests {
             Some(StepTranscriptEntry::Notice { message })
                 if message.contains("fallback step 'Report failure' ran")
         ));
+    }
+
+    /// Every event about a step names its place in the workflow (BRUK-164): a top-level step by
+    /// its id, a composite's steps under the composite step's id (nested composites too), a loop's
+    /// steps under the loop's id in every attempt, which the events carry beside it, and the loop's
+    /// fallback step under the loop's id. The run's plan and its view name them the same way.
+    #[test]
+    fn every_step_event_names_its_place_in_loops_composites_and_a_loops_fallback() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let composites = repo.join(".agents/bruk/composites");
+        fs::create_dir_all(&composites).unwrap();
+        fs::write(
+            composites.join("pair.yaml"),
+            "id: pair\nname: Pair\nnodes:\n  - kind: shell_command\n    id: look\n    name: Look\n    command: echo looked\n  - kind: composite\n    id: again\n    name: Again\n    uses: inner\n",
+        )
+        .unwrap();
+        fs::write(
+            composites.join("inner.yaml"),
+            "id: inner\nname: Inner\nnodes:\n  - kind: shell_command\n    id: deep\n    name: Deep\n    command: echo deep\n",
+        )
+        .unwrap();
+        let mut nodes = vec![
+            shell_step("build", "echo built"),
+            WorkflowNodeDef::Composite(CompositeStepDef {
+                id: "review".to_owned(),
+                name: "Review".to_owned(),
+                uses: "pair".to_owned(),
+                with: BTreeMap::new(),
+            }),
+        ];
+        // The loop fails both attempts, runs its fallback step and fails the run, so the step
+        // after it is planned but never runs.
+        nodes.extend(loop_with_fallback(shell_step("rescue", "echo rescued")));
+        let mut req = tool_only_request(&repo, nodes, temp.path().join("rt"));
+        req.catalog = BrukCatalog::load_for_project(&repo);
+
+        let events = run_to_end(req);
+
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        let planned: Vec<String> = events
+            .iter()
+            .find_map(|e| match e {
+                RunnerEvent::RunStarted { steps, .. } => Some(
+                    steps
+                        .iter()
+                        .map(|step| step.node_path.to_string())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .expect("the run started");
+        assert_eq!(
+            planned,
+            [
+                "build",
+                "review/look",
+                "review/again/deep",
+                "fix/check",
+                "after"
+            ]
+        );
+        let started: Vec<(usize, String, Option<u32>)> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::StepStarted {
+                    step_index,
+                    node_path,
+                    attempt,
+                    ..
+                } => Some((*step_index, node_path.to_string(), *attempt)),
+                _ => None,
+            })
+            .collect();
+        let at = |index: usize, path: &str, attempt: Option<u32>| (index, path.to_owned(), attempt);
+        assert_eq!(
+            started,
+            [
+                at(0, "build", None),
+                at(1, "review/look", None),
+                at(2, "review/again/deep", None),
+                at(3, "fix/check", Some(1)),
+                at(4, "fix/check", Some(2)),
+                at(5, "fix/rescue", None),
+            ]
+        );
+        // Each step's other events name the place its start did: how it finished, and what its
+        // transcript got, the notice the loop leaves in its fallback step's included.
+        let mut finished = Vec::new();
+        for event in &events {
+            let (step_index, node_path) = match event {
+                RunnerEvent::StepFinished {
+                    step_index,
+                    node_path,
+                    ..
+                } => {
+                    finished.push(*step_index);
+                    (step_index, node_path)
+                }
+                RunnerEvent::TranscriptAppended {
+                    step_index,
+                    node_path,
+                    ..
+                } => (step_index, node_path),
+                _ => continue,
+            };
+            assert_eq!(node_path.to_string(), started[*step_index].1, "{event:?}");
+        }
+        assert_eq!(finished, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(step_notices(&events, 5).len(), 1, "{events:#?}");
+
+        // The run view's steps say where each is; the second attempt's step takes the place the
+        // plan gave the step after the loop at its number.
+        let mut view = WorkflowRunViewData::empty("repo", "Fix");
+        for event in &events {
+            apply_runner_event_to_view_data(&mut view, event);
+        }
+        let shown: Vec<String> = view
+            .steps
+            .iter()
+            .map(|step| step.node_path.to_string())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "build",
+                "review/look",
+                "review/again/deep",
+                "fix/check",
+                "fix/check",
+                "fix/rescue"
+            ]
+        );
+    }
+
+    /// The gate a loop out of attempts asks with is the loop's own, so it is in the loop, as a
+    /// fallback step is (BRUK-164).
+    #[test]
+    fn a_loops_gate_for_when_it_runs_out_of_attempts_is_in_the_loop() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut nodes = loop_with_fallback(report_failure_step());
+        let WorkflowNodeDef::Loop(lp) = &mut nodes[0] else {
+            unreachable!("a loop");
+        };
+        lp.on_exhausted = LoopExhaustedAction::AskApproval;
+        lp.fallback = None;
+        let req = tool_only_request(&repo, nodes, temp.path().join("rt"));
+
+        let mut asked = Vec::new();
+        let events = run_with(req, |control, event| {
+            if let RunnerEvent::ApprovalRequested {
+                gate_id,
+                step_index,
+                node_path,
+                ..
+            } = event
+            {
+                asked.push((*step_index, node_path.to_string()));
+                assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+            }
+        });
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(asked, [(2, "fix/fix_exhausted".to_owned())]);
+        assert_eq!(
+            events.iter().rev().find_map(RunnerEvent::node_path),
+            Some(&path("after"))
+        );
     }
 
     /// A fallback step that fails says so in its transcript and in the run's error, beside the
@@ -4234,6 +4570,7 @@ mod tests {
             &mut view,
             RunnerEvent::StepStarted {
                 step_index: 0,
+                node_path: path("poll/check"),
                 step_id: "check".to_owned(),
                 title: "Check".to_owned(),
                 actor_badge: "Shell".to_owned(),
@@ -4247,6 +4584,7 @@ mod tests {
             &mut view,
             RunnerEvent::StepFinished {
                 step_index: 0,
+                node_path: path("poll/check"),
                 status: RunStepStatus::Failed,
                 duration_ms: 1_000,
                 output_preview: String::new(),
@@ -4260,6 +4598,7 @@ mod tests {
         apply(
             &mut view,
             RunnerEvent::LoopWaiting {
+                node_path: path("poll"),
                 attempt: 2,
                 max_attempts: 3,
                 wait_secs: 30,
@@ -4281,7 +4620,12 @@ mod tests {
             ))
         );
 
-        apply(&mut view, RunnerEvent::LoopWaitOver);
+        apply(
+            &mut view,
+            RunnerEvent::LoopWaitOver {
+                node_path: path("poll"),
+            },
+        );
         assert_eq!(view.status_pill_label(), "Running \u{b7} step 1 of 1");
         assert!(
             view.footer_summary().ends_with(" \u{b7} Attempt 1 of 3"),
@@ -4293,6 +4637,7 @@ mod tests {
         apply(
             &mut view,
             RunnerEvent::LoopWaiting {
+                node_path: path("poll"),
                 attempt: 3,
                 max_attempts: 3,
                 wait_secs: 60,

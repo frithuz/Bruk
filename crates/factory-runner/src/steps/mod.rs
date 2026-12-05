@@ -13,6 +13,7 @@ use secrecy::{ExposeSecret, SecretString};
 use factory_module_api::agent::UsageReport;
 use factory_secrets::{ResolvedSecrets, RunSecretsCache, SecretProblem, SecretRedactor};
 use factory_workflows::{
+    node_path::NodePath,
     run_hold::StepSettingsChange,
     step_context::TemplateContext,
     workflow_run::{StepGitInfo, StepTranscriptEntry},
@@ -107,6 +108,8 @@ impl StepEnv<'_> {
 pub(crate) struct StepInput<'a> {
     /// Its number in the run, which its events carry.
     pub(crate) index: usize,
+    /// Its place in the workflow (BRUK-164), which its events carry beside its number.
+    pub(crate) path: NodePath,
     /// The attempt of the loop it is in. Outside a loop (`None`), a step that fails fails the
     /// run; inside one, how it went is for the loop's exit conditions to judge.
     pub(crate) attempt: Option<u32>,
@@ -266,17 +269,20 @@ pub(crate) fn emit_live_diffs(env: &StepEnv<'_>) {
 pub(crate) fn report_secret_problem(
     env: &StepEnv<'_>,
     step_index: usize,
+    node_path: &NodePath,
     step_title: &str,
     problem: SecretProblem,
 ) {
     let _ = env.tx.send(RunnerEvent::TranscriptAppended {
         step_index,
+        node_path: node_path.clone(),
         entry: StepTranscriptEntry::SecretProblem {
             problem: problem.clone(),
         },
     });
     let _ = env.tx.send(RunnerEvent::SecretProblem {
         step_index: Some(step_index),
+        node_path: Some(node_path.clone()),
         step_title: step_title.to_owned(),
         problem,
     });

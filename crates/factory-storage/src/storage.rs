@@ -3842,6 +3842,7 @@ mod tests {
             before_step: HeldStep {
                 index: 0,
                 title: "Plan".to_owned(),
+                path: factory_workflows::NodePath::new().child("plan"),
             },
             ahead: vec![AgentStepRef {
                 step_id: "plan".to_owned(),

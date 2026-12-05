@@ -105,6 +105,7 @@ fn run_module_step(
 ) -> Result<StepOutput, RunnerError> {
     let StepInput {
         index: step_index,
+        path: ref node_path,
         attempt,
         max_attempts,
         template: ctx,
@@ -115,6 +116,7 @@ fn run_module_step(
     let announce = |env: &StepEnv<'_>, info: StepAgentInfo| {
         let _ = env.tx.send(RunnerEvent::StepStarted {
             step_index,
+            node_path: node_path.clone(),
             step_id: step.id.clone(),
             title: step.name.clone(),
             actor_badge: module_step_actor(&uses),
@@ -129,6 +131,7 @@ fn run_module_step(
         let message = env.redactor.redact(&message);
         let _ = env.tx.send(RunnerEvent::StepFinished {
             step_index,
+            node_path: node_path.clone(),
             status: RunStepStatus::Failed,
             duration_ms: started.elapsed().as_millis() as u64,
             output_preview: truncate_for_prompt(&message, 240),
@@ -154,7 +157,7 @@ fn run_module_step(
                 for failure in resolved.failures.values() {
                     let problem = failure.to_problem(Some(env.request.project_id));
                     msgs.push(problem.title());
-                    report_secret_problem(env, step_index, &step.name, problem);
+                    report_secret_problem(env, step_index, node_path, &step.name, problem);
                 }
                 return Err(fail(
                     env,
@@ -181,6 +184,7 @@ fn run_module_step(
         || {
             let _ = env.tx.send(RunnerEvent::TranscriptAppended {
                 step_index,
+                node_path: node_path.clone(),
                 entry: StepTranscriptEntry::Notice {
                     message: factory_modules::STARTING_AGENTS.to_owned(),
                 },
@@ -234,6 +238,7 @@ fn run_module_step(
             lines.truncate(120);
             let _ = env.tx.send(RunnerEvent::TranscriptAppended {
                 step_index,
+                node_path: node_path.clone(),
                 entry: StepTranscriptEntry::ToolCall {
                     verb: "Run".to_owned(),
                     target: uses.clone(),
@@ -255,6 +260,7 @@ fn run_module_step(
             transcript(env, "stopped", false, lines);
             let _ = env.tx.send(RunnerEvent::StepFinished {
                 step_index,
+                node_path: node_path.clone(),
                 status: RunStepStatus::Stopped,
                 duration_ms,
                 output_preview: String::new(),
@@ -309,6 +315,7 @@ fn run_module_step(
     };
     let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
+        node_path: node_path.clone(),
         status,
         duration_ms,
         output_preview: truncate_for_prompt(&summary, 240),

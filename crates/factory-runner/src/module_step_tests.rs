@@ -335,6 +335,7 @@ fn tool_calls(
                         output_lines,
                         ..
                     },
+                ..
             } if *step_index == step => Some((
                 target.clone(),
                 status_text.clone(),
@@ -726,6 +727,7 @@ fn a_module_step_reported_only_in_tokens_counts_them_and_no_cost() {
             RunnerEvent::TranscriptAppended {
                 step_index: 0,
                 entry: StepTranscriptEntry::Notice { message },
+                ..
             } => Some(message.as_str()),
             _ => None,
         })

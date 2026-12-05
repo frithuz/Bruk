@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Instant};
 
 use factory_workflows::{
     definitions::{CommentOnIssueStepDef, SetIssueStatusStepDef},
+    node_path::NodePath,
     workflow_run::{RunStepStatus, StepAgentInfo, StepTranscriptEntry},
 };
 
@@ -32,12 +33,14 @@ fn comment_on_issue(
     input: &StepInput<'_>,
 ) -> Result<StepOutput, RunnerError> {
     let step_index = input.index;
+    let node_path = &input.path;
     let started = Instant::now();
     let body = env.redactor.redact(&input.template.render(&step.body));
     let source = env.request.issue_source.clone();
 
     let _ = env.tx.send(RunnerEvent::StepStarted {
         step_index,
+        node_path: node_path.clone(),
         step_id: step.id.clone(),
         title: step.name.clone(),
         actor_badge: "Issue source".to_owned(),
@@ -48,8 +51,8 @@ fn comment_on_issue(
     });
 
     let outcome = match (source, env.request.issue_number) {
-        (Some(source), Some(issue_no)) => {
-            issue_source_host(env, step_index, &source).and_then(|host| {
+        (Some(source), Some(issue_no)) => issue_source_host(env, step_index, node_path, &source)
+            .and_then(|host| {
                 host.comment_on_issue(
                     &source.id,
                     &source.project,
@@ -59,12 +62,11 @@ fn comment_on_issue(
                 )
                 .map(|()| format!("Posted comment on #{issue_no} in {}", source.name))
                 .map_err(|err| RunnerError::Process(env.redactor.redact(&err.to_string())))
-            })
-        }
+            }),
         _ => Ok(format!("Comment prepared (no linked issue): {body}")),
     };
 
-    let msg = finish_issue_step(env, step_index, started, outcome)?;
+    let msg = finish_issue_step(env, step_index, node_path, started, outcome)?;
     Ok(StepOutput {
         outputs: step_outputs(&step.id, 0, &msg, "", &msg),
         capture: StepOutputCapture {
@@ -82,6 +84,7 @@ fn set_issue_status(
     input: &StepInput<'_>,
 ) -> Result<StepOutput, RunnerError> {
     let step_index = input.index;
+    let node_path = &input.path;
     let started = Instant::now();
     let source = env.request.issue_source.clone();
     let status = step
@@ -93,6 +96,7 @@ fn set_issue_status(
 
     let _ = env.tx.send(RunnerEvent::StepStarted {
         step_index,
+        node_path: node_path.clone(),
         step_id: step.id.clone(),
         title: step.name.clone(),
         actor_badge: "Issue source".to_owned(),
@@ -110,8 +114,8 @@ fn set_issue_status(
     });
 
     let outcome = match (source, env.request.issue_number) {
-        (Some(source), Some(issue_no)) => {
-            issue_source_host(env, step_index, &source).and_then(|host| {
+        (Some(source), Some(issue_no)) => issue_source_host(env, step_index, node_path, &source)
+            .and_then(|host| {
                 let cancel = env.control.agent_cancel();
                 let mut failures = Vec::new();
                 if (!step.add_labels.is_empty() || !step.remove_labels.is_empty())
@@ -145,12 +149,11 @@ fn set_issue_status(
                         env.redactor.redact(&failures.join("; ")),
                     ))
                 }
-            })
-        }
+            }),
         _ => Ok("No linked issue; labels unchanged".to_owned()),
     };
 
-    finish_issue_step(env, step_index, started, outcome)?;
+    finish_issue_step(env, step_index, node_path, started, outcome)?;
     Ok(StepOutput::default())
 }
 
@@ -159,6 +162,7 @@ fn set_issue_status(
 fn issue_source_host(
     env: &StepEnv<'_>,
     step_index: usize,
+    node_path: &NodePath,
     source: &RunIssueSource,
 ) -> Result<Arc<factory_modules::ModuleHost>, RunnerError> {
     env.request
@@ -168,6 +172,7 @@ fn issue_source_host(
             || {
                 let _ = env.tx.send(RunnerEvent::TranscriptAppended {
                     step_index,
+                    node_path: node_path.clone(),
                     entry: StepTranscriptEntry::Notice {
                         message: factory_modules::STARTING_AGENTS.to_owned(),
                     },
@@ -198,6 +203,7 @@ fn issue_step_info(source: Option<&RunIssueSource>, config: &str) -> StepAgentIn
 fn finish_issue_step(
     env: &mut StepEnv<'_>,
     step_index: usize,
+    node_path: &NodePath,
     started: Instant,
     outcome: Result<String, RunnerError>,
 ) -> Result<String, RunnerError> {
@@ -208,6 +214,7 @@ fn finish_issue_step(
     };
     let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
+        node_path: node_path.clone(),
         status,
         duration_ms,
         output_preview: preview,

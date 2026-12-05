@@ -30,6 +30,7 @@ fn run_approval_gate(
     input: &StepInput<'_>,
 ) -> Result<StepOutput, RunnerError> {
     let step_index = input.index;
+    let node_path = &input.path;
     let step_id = step.id.as_str();
     let step_name = step.name.as_str();
     let started = Instant::now();
@@ -37,6 +38,7 @@ fn run_approval_gate(
 
     let _ = env.tx.send(RunnerEvent::StepStarted {
         step_index,
+        node_path: node_path.clone(),
         step_id: step_id.to_owned(),
         title: step_name.to_owned(),
         actor_badge: "You".to_owned(),
@@ -64,6 +66,7 @@ fn run_approval_gate(
     let _ = env.tx.send(RunnerEvent::ApprovalRequested {
         gate_id: gate_id.clone(),
         step_index,
+        node_path: node_path.clone(),
         step_title: step_name.to_owned(),
         prompt: env.redactor.redact(&rendered_prompt),
         branch_name: env.branch_name.to_owned(),
@@ -100,6 +103,7 @@ fn run_approval_gate(
             };
             let _ = env.tx.send(RunnerEvent::TranscriptAppended {
                 step_index,
+                node_path: node_path.clone(),
                 entry: StepTranscriptEntry::UserSteering {
                     message: msg.clone(),
                 },
@@ -107,6 +111,7 @@ fn run_approval_gate(
             let outputs = step_outputs(step_id, 0, &msg, "", &msg);
             let _ = env.tx.send(RunnerEvent::StepFinished {
                 step_index,
+                node_path: node_path.clone(),
                 status: RunStepStatus::Done,
                 duration_ms,
                 output_preview: msg.clone(),
@@ -132,6 +137,7 @@ fn run_approval_gate(
                 .unwrap_or("Changes requested at review gate");
             let _ = env.tx.send(RunnerEvent::StepFinished {
                 step_index,
+                node_path: node_path.clone(),
                 status: RunStepStatus::Failed,
                 duration_ms,
                 output_preview: reason.to_owned(),
@@ -146,6 +152,7 @@ fn run_approval_gate(
         GateDecision::Stop | GateDecision::StartWithout { .. } => {
             let _ = env.tx.send(RunnerEvent::StepFinished {
                 step_index,
+                node_path: node_path.clone(),
                 status: RunStepStatus::Stopped,
                 duration_ms,
                 output_preview: "Stopped at approval gate".to_owned(),

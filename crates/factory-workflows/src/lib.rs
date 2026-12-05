@@ -4,6 +4,7 @@
 
 pub mod definitions;
 pub mod engine;
+pub mod node_path;
 pub mod repository_deny_rules;
 pub mod repository_hooks;
 pub mod run_hold;
@@ -28,6 +29,7 @@ pub use definitions::{
     sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
+pub use node_path::{InvalidNodePath, NodePath};
 pub use repository_deny_rules::{ClaudeBrukDenials, claude_bruk_denial_warning};
 pub use repository_hooks::{ClaudeRepositoryHooks, claude_hook_warning};
 pub use run_hold::{
