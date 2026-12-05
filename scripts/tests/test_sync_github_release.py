@@ -222,6 +222,20 @@ class HelperTests(TempDirTestCase):
             },
         )
 
+    def test_only_a_stable_release_newer_than_every_published_one_becomes_latest(self) -> None:
+        releases = [
+            {"id": 1, "draft": False, "prerelease": False, "tag_name": "v1.2.0"},
+            {"id": 2, "draft": False, "prerelease": True, "tag_name": "v3.0.0-rc.1"},
+            {"id": 3, "draft": True, "prerelease": False, "tag_name": "v2.5.0"},
+            {"id": 4, "draft": False, "prerelease": False, "tag_name": "nightly"},
+        ]
+        self.assertEqual(sync.make_latest(releases, "v1.10.0"), "true")
+        self.assertEqual(sync.make_latest(releases, "v1.2.0"), "true")
+        self.assertEqual(sync.make_latest(releases, "v1.1.9"), "false")
+        self.assertEqual(sync.make_latest(releases, "v3.0.0-rc.2"), "false")
+        self.assertEqual(sync.make_latest([], "v0.1.0"), "true")
+        self.assertEqual(sync.make_latest([], "v0.1.0-rc.1"), "false")
+
     def test_rolling_draft_is_the_newest_draft_of_the_same_kind(self) -> None:
         releases = [
             {"id": 5, "draft": True, "prerelease": False, "tag_name": "v1.0.0"},
@@ -362,6 +376,12 @@ class DraftStalenessTests(TempDirTestCase):
 
     def test_a_target_before_the_latest_tag_rebuilds(self) -> None:
         self.assert_stale([self.draft(target_commitish=self.c0)], "predates latest tag v0.1.0")
+
+    def test_a_prerelease_after_the_latest_stable_tag_is_not_the_latest_tag(self) -> None:
+        self.repo.tag("v0.2.0-rc.1", self.c3)
+        self.assertEqual(sync.git_prev_tag("HEAD", cwd=str(self.repo.path)), "v0.1.0")
+        needs_update, why = self.evaluate([self.draft()])
+        self.assertFalse(needs_update, why)
 
     def test_a_version_bump_after_the_target_updates_the_draft(self) -> None:
         self.assert_stale([self.draft(target_commitish=self.c1)], "New Version-Bump commit(s)")
@@ -529,8 +549,18 @@ class SyncReleaseTests(TempDirTestCase):
         client = FakeClient()
         release = self.sync_release(client, "publish-rolling")
         self.assertEqual(client.kinds(), ["list_releases", "create", "upload", "upload", "update"])
-        self.assertEqual(client.calls[-1][2], {"draft": False})
+        self.assertEqual(client.calls[-1][2], {"draft": False, "make_latest": "true"})
         self.assertFalse(release["draft"])
+
+    def test_publish_rolling_never_makes_a_prerelease_latest(self) -> None:
+        client = FakeClient()
+        self.sync_release(client, "publish-rolling", tag="v1.3.0-rc.1")
+        self.assertEqual(client.calls[-1][2], {"draft": False, "make_latest": "false"})
+
+    def test_draft_makes_nothing_latest(self) -> None:
+        client = FakeClient()
+        self.sync_release(client, "draft")
+        self.assertFalse(any("make_latest" in call[-1] for call in client.calls if call[0] in ("create", "update")))
 
     def test_publish_tag_adds_assets_to_a_published_release(self) -> None:
         client = FakeClient(
@@ -567,13 +597,27 @@ class SyncReleaseTests(TempDirTestCase):
                 ("delete_asset", 61),
                 ("upload", 6, "Bruk-v1.2.0-macos-arm64.dmg"),
                 ("upload", 6, "latest.json"),
-                ("update", 6, {"draft": False, "prerelease": False, "body": "Generated"}),
+                ("update", 6, {"draft": False, "prerelease": False, "make_latest": "true", "body": "Generated"}),
             ],
         )
 
         client = FakeClient([{"id": 5, "draft": True, "tag_name": "v1.2.0", "body": "Curated", "assets": []}])
         self.sync_release(client, "publish-tag", notes="Generated")
-        self.assertEqual(client.calls[-1], ("update", 5, {"draft": False, "prerelease": False}))
+        self.assertEqual(
+            client.calls[-1], ("update", 5, {"draft": False, "prerelease": False, "make_latest": "true"})
+        )
+
+    def test_publish_tag_does_not_make_an_older_release_latest(self) -> None:
+        newer = {"id": 3, "draft": False, "prerelease": False, "tag_name": "v1.3.0", "assets": []}
+        client = FakeClient([newer, {"id": 5, "draft": True, "tag_name": "v1.2.0", "body": "", "assets": []}])
+        self.sync_release(client, "publish-tag")
+        self.assertEqual(
+            client.calls[-1], ("update", 5, {"draft": False, "prerelease": False, "make_latest": "false"})
+        )
+
+        client = FakeClient([newer])
+        self.sync_release(client, "publish-tag")
+        self.assertEqual(client.calls[-1][2], {"draft": False, "make_latest": "false"})
 
     def test_publish_tag_attaches_assets_to_a_new_draft_before_publishing(self) -> None:
         client = FakeClient()
@@ -581,7 +625,7 @@ class SyncReleaseTests(TempDirTestCase):
         self.assertEqual(client.kinds(), ["get_by_tag", "list_releases", "create", "upload", "upload", "update"])
         self.assertEqual(client.calls[2][1]["target_commitish"], SHA)
         self.assertIs(client.calls[2][1]["draft"], True)
-        self.assertEqual(client.calls[-1][2], {"draft": False})
+        self.assertEqual(client.calls[-1][2], {"draft": False, "make_latest": "true"})
 
 
 # --- The command line -----------------------------------------------------------------------

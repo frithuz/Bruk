@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Computes the highest SemVer bump requested by `Version-Bump` git trailers
-# since the latest reachable `v*` tag (or across an explicit `<from>..<to>`
-# git revision range).
+# since the release before the target, as compute-previous-tag.sh finds it (or
+# across an explicit `<from>..<to>` git revision range).
 #
 # Output (stdout):
 #   major | minor | patch | none
@@ -16,7 +16,8 @@ target_ref="${1:-HEAD}"
 if [[ "$target_ref" == *".."* ]]; then
   rev_range="$target_ref"
 else
-  prev_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$target_ref" 2>/dev/null || true)"
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  prev_tag="$(bash "${script_dir}/compute-previous-tag.sh" "$target_ref")"
   if [ -n "$prev_tag" ]; then
     rev_range="${prev_tag}..${target_ref}"
   else

@@ -1,5 +1,6 @@
 """Tests for the scripts that work out a release's version from git:
-scripts/compute-release-bump.sh and scripts/compute-next-tag.sh.
+scripts/compute-previous-tag.sh, scripts/compute-release-bump.sh and
+scripts/compute-next-tag.sh.
 """
 
 from __future__ import annotations
@@ -11,6 +12,57 @@ from support import GitRepo, TempDirTestCase, run_script
 
 def bump_message(subject: str, bump: str) -> str:
     return f"{subject}\n\nVersion-Bump: {bump}\nChangelog: {subject}."
+
+
+class ComputePreviousTagTests(TempDirTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = GitRepo(self.tmp / "repo")
+        self.repo.commit("init")
+
+    def previous_tag(self, *args: str) -> str:
+        proc = run_script("compute-previous-tag.sh", *args, cwd=self.repo.path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip()
+
+    def test_without_tags_there_is_none(self) -> None:
+        self.assertEqual(self.previous_tag(), "")
+        self.repo.tag("release-1.0.0")
+        self.assertEqual(self.previous_tag(), "")
+
+    def test_it_is_the_highest_stable_tag_by_number_not_the_nearest(self) -> None:
+        self.repo.tag("v0.10.0")
+        self.repo.commit("later")
+        for tag in ("v0.9.0", "v0.2.5", "v1", "v9.9.9.9"):
+            self.repo.tag(tag)
+        self.assertEqual(self.previous_tag(), "v0.10.0")
+
+    def test_a_newer_prerelease_does_not_count_after_a_stable_tag(self) -> None:
+        self.repo.tag("v1.0.0")
+        self.repo.commit("candidate")
+        self.repo.tag("v1.1.0-rc.1")
+        self.assertEqual(self.previous_tag(), "v1.0.0")
+
+    def test_the_highest_prerelease_counts_while_there_is_no_stable_tag(self) -> None:
+        for tag in ("v1.0.0-rc.2", "v1.0.0-rc.10", "v0.9.0-beta.1"):
+            self.repo.tag(tag)
+        self.assertEqual(self.previous_tag(), "v1.0.0-rc.10")
+
+    def test_only_tags_reachable_from_the_target_count(self) -> None:
+        self.repo.tag("v0.1.0")
+        base = self.repo.head()
+        self.repo.git("checkout", "-q", "-b", "side")
+        self.repo.commit("side")
+        self.repo.tag("v5.0.0")
+        self.repo.git("checkout", "-q", "main")
+        self.assertEqual(self.previous_tag(), "v0.1.0")
+        self.assertEqual(self.previous_tag("side"), "v5.0.0")
+        self.assertEqual(self.previous_tag(base), "v0.1.0")
+
+    def test_an_unknown_target_fails(self) -> None:
+        proc = run_script("compute-previous-tag.sh", "no-such-ref", cwd=self.repo.path)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
 
 
 class ComputeNextTagTests(TempDirTestCase):
@@ -99,6 +151,23 @@ class ComputeReleaseBumpTests(TempDirTestCase):
     def test_bumps_before_the_last_tag_are_already_released(self) -> None:
         self.repo.commit(bump_message("break one", "Major"))
         self.repo.tag("v1.0.0")
+        self.assertEqual(self.bump(), "none")
+        self.repo.commit(bump_message("fix one", "Patch"))
+        self.assertEqual(self.bump(), "patch")
+
+    def test_a_prerelease_after_the_last_stable_tag_leaves_its_bumps_unreleased(self) -> None:
+        self.repo.tag("v1.0.0")
+        self.repo.commit(bump_message("add one", "Minor"))
+        self.repo.tag("v1.1.0-rc.1")
+        self.repo.commit(bump_message("fix one", "Patch"))
+        self.assertEqual(self.bump(), "minor")
+        # compute-next-tag.sh bumps from the same release.
+        proc = run_script("compute-next-tag.sh", "minor", cwd=self.repo.path)
+        self.assertEqual(proc.stdout.strip(), "v1.1.0", proc.stderr)
+
+    def test_bumps_before_a_prerelease_are_released_while_there_is_no_stable_tag(self) -> None:
+        self.repo.commit(bump_message("break one", "Major"))
+        self.repo.tag("v1.0.0-rc.1")
         self.assertEqual(self.bump(), "none")
         self.repo.commit(bump_message("fix one", "Patch"))
         self.assertEqual(self.bump(), "patch")

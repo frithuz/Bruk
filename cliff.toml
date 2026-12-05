@@ -6,7 +6,8 @@
 #
 # Version bump level and next tag are computed by `scripts/compute-release-bump.sh`
 # and `scripts/compute-next-tag.sh` from the `Version-Bump` trailers since the
-# previous `v*` tag, then passed to git-cliff via `--unreleased --tag <next-tag>`.
+# previous release (`scripts/compute-previous-tag.sh`), then passed to git-cliff
+# via `--unreleased --tag <next-tag>`.
 
 [changelog]
 body = """

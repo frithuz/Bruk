@@ -38,6 +38,8 @@ VERSIONED_ASSET_PATTERNS = (
 RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 MAX_RETRIES = 3
 
+PREVIOUS_TAG_SCRIPT = Path(__file__).resolve().parent / "compute-previous-tag.sh"
+
 
 class GitHubApiError(RuntimeError):
     """Raised on non-success GitHub API responses."""
@@ -266,6 +268,36 @@ def is_prerelease_tag(tag: str) -> bool:
     return bool(PRERELEASE_TAG_RE.match(tag))
 
 
+def _stable_version(tag: str) -> tuple[int, int, int]:
+    major, minor, patch = tag[1:].split(".")
+    return int(major), int(minor), int(patch)
+
+
+def make_latest(releases: list[dict[str, Any]], tag: str) -> str:
+    """The `make_latest` to publish `tag` with: "true" only for a stable release newer than every
+    other published stable release, else "false".
+
+    The updater reads `releases/latest`, so a prerelease or an older stable release must never
+    become latest, which GitHub would make any release it publishes unless told otherwise.
+    """
+    if not STABLE_TAG_RE.match(tag):
+        return "false"
+    version = _stable_version(tag)
+    for rel in releases:
+        other = rel.get("tag_name")
+        if (
+            rel.get("draft") is True
+            or rel.get("prerelease")
+            or not isinstance(other, str)
+            or other == tag
+            or not STABLE_TAG_RE.match(other)
+        ):
+            continue
+        if _stable_version(other) > version:
+            return "false"
+    return "true"
+
+
 def expected_required_assets(tag: str, version: str) -> set[str]:
     return {
         f"Bruk-{tag}-macos-arm64.dmg",
@@ -320,9 +352,17 @@ def run_git(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess[s
 
 
 def git_prev_tag(head: str, cwd: str | None = None) -> str:
-    res = run_git("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head, cwd=cwd)
+    """The tag of the release before `head` by compute-previous-tag.sh, the rule the version scripts
+    follow too, or "" when there's none."""
+    res = subprocess.run(
+        ["bash", str(PREVIOUS_TAG_SCRIPT), head],
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
     if res.returncode != 0:
-        return ""
+        raise RuntimeError(f"compute-previous-tag.sh failed for {head}: {res.stderr.strip()}")
     return res.stdout.strip()
 
 
@@ -554,7 +594,11 @@ def sync_release(
             print(f"Uploading assets to matching draft release {tag} (id={release_id}) before publishing...")
             _delete_all_assets(client, repo, draft)
             _upload_all_assets(client, repo, draft, asset_paths)
-            patch_payload: dict[str, Any] = {"draft": False, "prerelease": prerelease}
+            patch_payload: dict[str, Any] = {
+                "draft": False,
+                "prerelease": prerelease,
+                "make_latest": make_latest(releases, tag),
+            }
             if notes and not str(draft.get("body") or "").strip():
                 patch_payload["body"] = notes
             result = client.update_release(repo, release_id, patch_payload)
@@ -575,7 +619,9 @@ def sync_release(
         print(f"Creating draft release {tag} to attach assets atomically before publishing...")
         draft = client.create_release(repo, create_payload)
         _upload_all_assets(client, repo, draft, asset_paths)
-        result = client.update_release(repo, int(draft["id"]), {"draft": False})
+        result = client.update_release(
+            repo, int(draft["id"]), {"draft": False, "make_latest": make_latest(releases, tag)}
+        )
         print(f"Published release {tag}: {result.get('html_url', '')}")
         return result
 
@@ -623,7 +669,9 @@ def sync_release(
         _upload_all_assets(client, repo, release, asset_paths)
 
     if mode == "publish-rolling":
-        release = client.update_release(repo, int(release["id"]), {"draft": False})
+        release = client.update_release(
+            repo, int(release["id"]), {"draft": False, "make_latest": make_latest(releases, tag)}
+        )
         print(f"Published release {tag}: {release.get('html_url', '')}")
     else:
         print(f"Draft release {tag} ready for human approval: {release.get('html_url', '')}")

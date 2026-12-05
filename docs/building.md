@@ -80,6 +80,16 @@ and as a chat turn, so a change to a module or to the host's policy shows in eac
 
 A commit can carry a `Version-Bump` trailer (`Major`, `Minor` or `Patch`) with one or more
 `Changelog` trailers; CI checks them, and releases take their version and release notes from them.
+A release bumps the previous release's version by the highest `Version-Bump` since it. The
+previous release is the highest stable `vX.Y.Z` tag the commit reaches, or the highest prerelease
+tag while there's no stable one (`scripts/compute-previous-tag.sh`), so a prerelease's bumps count
+again in the next stable release.
+
+The app updates from the release GitHub marks as latest. When the workflow publishes a release, it
+marks it latest only if it's stable and newer than every other published release. A draft
+published by hand is marked as GitHub's Set as the latest release box says, so leave that off for
+an older version. Keep a draft's tag as it is when publishing it: its `latest.json` names the
+archive's URL under that tag, and the app takes the manifest's signature from the same release.
 
 The release workflow needs these Actions variables and secrets. The build job runs in the
 `Mac App Signing` environment, and the jobs that read and write GitHub Releases in `GitHub Release`;

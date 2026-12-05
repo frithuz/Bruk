@@ -536,13 +536,17 @@ jobs:
       - name: Generate Native Shell update manifest
         env:
           UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           archive="dist/Bruk-${RELEASE_VERSION}-macos-aarch64.tar.gz"
           key_path="${RUNNER_TEMP}/updater.secret"
           printf '%s\n' "$(printf '%s' "$UPDATER_SIGNING_KEY" | tr -d '[:space:]')" > "$key_path"
           chmod 600 "$key_path"
-          nsh update-manifest "$archive" -o dist --key "$key_path"
+          # The archive's URL names this release. A relative one would resolve against
+          # releases/latest, which a release published while an app updates would change.
+          nsh update-manifest "$archive" -o dist --key "$key_path" \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
           cat dist/latest.json
           ls -lh dist
 

@@ -5,7 +5,9 @@
 //!
 //! 1. Reads that shipped configuration and checks `releases/latest/download/latest.json`
 //!    and its signature `latest.json.sig` against the configuration's `publicKey`, via `ureq`
-//!    with the OS certificate verifier (`RootCerts::PlatformVerifier`).
+//!    with the OS certificate verifier (`RootCerts::PlatformVerifier`). The signature comes from
+//!    the release GitHub redirected the manifest to, and the manifest names the archive in that
+//!    release too, so a release published during a check can't mix its files in.
 //! 2. Streams the verified `.tar.gz` update archive to a cache file while checking size
 //!    and SHA-256 incrementally with `nsh_updater::Download`.
 //! 3. Checks that the app in the archive satisfies the running app's own designated
@@ -35,7 +37,7 @@ use std::{
 };
 
 use nsh_updater::{
-    Available, CONFIG_ASSET, Config, Download,
+    Available, CONFIG_ASSET, Config, Download, SIGNATURE,
     install::{Installation, Staged},
 };
 
@@ -320,19 +322,20 @@ fn check_with_config(
     exe: &Path,
 ) -> Result<CheckOutcome, String> {
     let manifest_url = config.manifest_url();
-    let manifest_bytes = http_get_bytes(http, &manifest_url, MAX_MANIFEST_BYTES)
+    let manifest = http_get_bytes(http, &manifest_url, MAX_MANIFEST_BYTES)
         .map_err(|err| format!("Could not check for updates: {err}"))?;
 
-    let sig_bytes = match config.signature_url() {
+    let sig_bytes = match signature_url(config, &manifest.urls) {
         Some(sig_url) => Some(
             http_get_bytes(http, &sig_url, MAX_SIGNATURE_BYTES)
-                .map_err(|err| format!("Could not download update signature: {err}"))?,
+                .map_err(|err| format!("Could not download update signature: {err}"))?
+                .content,
         ),
         None => None,
     };
 
     let available = config
-        .check(&manifest_bytes, sig_bytes.as_deref(), platform)
+        .check(&manifest.content, sig_bytes.as_deref(), platform)
         .map_err(|err| format!("Update check failed: {err}"))?;
 
     let Some(available) = available else {
@@ -346,6 +349,30 @@ fn check_with_config(
         installation,
         exe,
     )))
+}
+
+/// Where the manifest's signature is, when the configuration has a key to check it with: next to
+/// the manifest in the release it came from. GitHub redirects
+/// `releases/latest/download/latest.json` to `releases/download/<tag>/latest.json`, and that on to
+/// storage of its own, so this is next to the last of `manifest_urls` (the URL asked for, then
+/// each redirect's) that still has the manifest's file name. `Config::signature_url` would ask
+/// `releases/latest` again, which a release published in between points elsewhere.
+fn signature_url(config: &Config, manifest_urls: &[String]) -> Option<String> {
+    config.public_key.as_ref()?;
+    let asked = config.manifest_url();
+    let name = file_name(&asked);
+    let manifest_url = manifest_urls
+        .iter()
+        .rev()
+        .find(|url| file_name(url) == name)
+        .map_or(asked.as_str(), String::as_str);
+    Some(resolve_url(manifest_url, SIGNATURE))
+}
+
+/// The last segment of `url`'s path: `latest.json` in `https://host/download/v1/latest.json?a=b`.
+fn file_name(url: &str) -> &str {
+    let path_end = url.find(['?', '#']).unwrap_or(url.len());
+    url[..path_end].rsplit('/').next().unwrap_or_default()
 }
 
 fn to_available_update(
@@ -434,7 +461,7 @@ fn download_update_into(
         .map_err(|err| format!("Could not create download file: {err}"))?;
 
     let result = (|| -> Result<(), String> {
-        let response = http_get_response(http, &update.url, http.download_limit)?;
+        let response = http_get_response(http, &update.url, http.download_limit)?.content;
         let header_len = response
             .headers()
             .get("content-length")
@@ -708,16 +735,24 @@ fn check_allowed_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// What a fetch got, and the URLs it went through: the one asked for, then each redirect's target.
+#[derive(Debug)]
+struct Fetched<T> {
+    content: T,
+    urls: Vec<String>,
+}
+
 /// Fetches `url`, following redirects. Reading the body has to finish within `limit` of the start
 /// too, redirects included.
 fn http_get_response(
     http: &HttpClient,
     url: &str,
     limit: Duration,
-) -> Result<ureq::http::Response<ureq::Body>, String> {
+) -> Result<Fetched<ureq::http::Response<ureq::Body>>, String> {
     let user_agent = format!("Bruk/{}", current_version());
     let deadline = Instant::now() + limit;
     let mut current = url.to_owned();
+    let mut urls = vec![current.clone()];
 
     for _ in 0..=MAX_REDIRECTS {
         check_allowed_url(&current)?;
@@ -744,19 +779,24 @@ fn http_get_response(
                 .get("location")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| format!("Redirect ({status}) without Location header"))?;
-            current = resolve_redirect(&current, location);
+            current = resolve_url(&current, location);
+            urls.push(current.clone());
             continue;
         }
         if !status.is_success() {
             return Err(format!("Server returned HTTP {}", status.as_u16()));
         }
-        return Ok(response);
+        return Ok(Fetched {
+            content: response,
+            urls,
+        });
     }
 
     Err("Too many HTTP redirects while fetching update.".to_owned())
 }
 
-fn resolve_redirect(base: &str, location: &str) -> String {
+/// `location` as an absolute URL: as it is when it is one, else relative to `base`.
+fn resolve_url(base: &str, location: &str) -> String {
     if location.contains("://") {
         return location.to_owned();
     }
@@ -777,9 +817,13 @@ fn resolve_redirect(base: &str, location: &str) -> String {
     }
 }
 
-fn http_get_bytes(http: &HttpClient, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let response = http_get_response(http, url, http.small_file_limit)?;
-    let mut reader = response.into_body().into_reader();
+fn http_get_bytes(
+    http: &HttpClient,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Fetched<Vec<u8>>, String> {
+    let Fetched { content, urls } = http_get_response(http, url, http.small_file_limit)?;
+    let mut reader = content.into_body().into_reader();
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -799,7 +843,7 @@ fn http_get_bytes(http: &HttpClient, url: &str, max_bytes: usize) -> Result<Vec<
         }
         out.extend_from_slice(&buf[..n]);
     }
-    Ok(out)
+    Ok(Fetched { content: out, urls })
 }
 
 #[cfg(test)]
@@ -830,10 +874,25 @@ mod tests {
         routes: HashMap<String, TestResponse>,
         expected_requests: usize,
     ) -> (String, thread::JoinHandle<()>) {
+        let (listener, base) = bind_test_server();
+        (base, serve_test_routes(listener, routes, expected_requests))
+    }
+
+    /// A listener on a free local port, and its base URL, for routes that need to name it.
+    fn bind_test_server() -> (TcpListener, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        (listener, format!("http://{addr}"))
+    }
+
+    /// Answers `expected_requests` requests on `listener` from `routes`, by path and query.
+    fn serve_test_routes(
+        listener: TcpListener,
+        routes: HashMap<String, TestResponse>,
+        expected_requests: usize,
+    ) -> thread::JoinHandle<()> {
         let routes = Arc::new(routes);
-        let handle = thread::spawn(move || {
+        thread::spawn(move || {
             for _ in 0..expected_requests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -877,8 +936,7 @@ mod tests {
                 stream.write_all(&body).unwrap();
                 stream.flush().unwrap();
             }
-        });
-        (format!("http://{addr}"), handle)
+        })
     }
 
     /// A client whose limits are short enough for a test to reach.
@@ -1117,19 +1175,16 @@ mod tests {
         assert!(shipped_config_path_for_exe(dev_exe).is_none());
     }
 
-    #[test]
-    fn check_and_download_verify_signature_redirect_and_sha256() {
-        let payload = b"fake-tar-gz-archive-payload-for-bruk-0.2.0".to_vec();
-        let sha = nsh_updater::sha256(&payload);
-
+    /// `latest.json` offering `version` at `archive_url` for `macos-aarch64`, and its signature.
+    fn signed_manifest(version: &str, archive_url: &str, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let manifest = serde_json::to_vec(&serde_json::json!({
             "id": "dev.frithuz.bruk",
-            "version": "0.2.0",
+            "version": version,
             "notes": "Auto-updater support",
             "platforms": {
                 "macos-aarch64": {
-                    "url": "Bruk-0.2.0-macos-aarch64.tar.gz",
-                    "sha256": sha,
+                    "url": archive_url,
+                    "sha256": nsh_updater::sha256(payload),
                     "size": payload.len() as u64,
                 }
             }
@@ -1138,45 +1193,72 @@ mod tests {
         let signature = nsh_updater::sign(TEST_SECRET_KEY, &manifest)
             .unwrap()
             .into_bytes();
+        (manifest, signature)
+    }
 
-        let mut routes = HashMap::new();
-        routes.insert(
-            "/releases/latest/download/latest.json".to_owned(),
-            TestResponse {
-                status: 302,
-                headers: vec![(
-                    "Location".to_owned(),
-                    "/releases/download/v0.2.0/latest.json".to_owned(),
-                )],
-                body: vec![],
-            },
-        );
-        routes.insert(
-            "/releases/download/v0.2.0/latest.json".to_owned(),
-            TestResponse {
-                status: 200,
-                headers: vec![],
-                body: manifest,
-            },
-        );
-        routes.insert(
-            "/releases/latest/download/latest.json.sig".to_owned(),
-            TestResponse {
-                status: 200,
-                headers: vec![],
-                body: signature,
-            },
-        );
-        routes.insert(
-            "/releases/latest/download/Bruk-0.2.0-macos-aarch64.tar.gz".to_owned(),
-            TestResponse {
-                status: 200,
-                headers: vec![],
-                body: payload.clone(),
-            },
-        );
+    fn ok(body: Vec<u8>) -> TestResponse {
+        TestResponse {
+            status: 200,
+            headers: vec![],
+            body,
+        }
+    }
 
-        let (base, server) = start_test_server(routes, 4);
+    fn redirect(location: &str) -> TestResponse {
+        TestResponse {
+            status: 302,
+            headers: vec![("Location".to_owned(), location.to_owned())],
+            body: vec![],
+        }
+    }
+
+    #[test]
+    fn check_and_download_take_every_file_from_the_release_the_manifest_comes_from() {
+        let (listener, base) = bind_test_server();
+        let payload = b"fake-tar-gz-archive-payload-for-bruk-0.2.0".to_vec();
+        // The archive's URL names its release, as `nsh update-manifest --base-url` writes it.
+        let release = format!("{base}/releases/download/v0.2.0");
+        let (manifest, signature) = signed_manifest(
+            "0.2.0",
+            &format!("{release}/Bruk-0.2.0-macos-aarch64.tar.gz"),
+            &payload,
+        );
+        let (_, newer_signature) = signed_manifest(
+            "0.3.0",
+            &format!("{base}/releases/download/v0.3.0/Bruk-0.3.0-macos-aarch64.tar.gz"),
+            b"newer",
+        );
+        // As on GitHub, `releases/latest` leads to the newest release's tag and that to storage
+        // that doesn't name the file. v0.3.0 comes out once the manifest has been read, so by then
+        // `releases/latest` leads to its signature.
+        let routes = HashMap::from([
+            (
+                "/releases/latest/download/latest.json".to_owned(),
+                redirect("/releases/download/v0.2.0/latest.json"),
+            ),
+            (
+                "/releases/download/v0.2.0/latest.json".to_owned(),
+                redirect("/storage/7f3a?sig=abc"),
+            ),
+            ("/storage/7f3a?sig=abc".to_owned(), ok(manifest)),
+            (
+                "/releases/download/v0.2.0/latest.json.sig".to_owned(),
+                ok(signature),
+            ),
+            (
+                "/releases/download/v0.2.0/Bruk-0.2.0-macos-aarch64.tar.gz".to_owned(),
+                ok(payload.clone()),
+            ),
+            (
+                "/releases/latest/download/latest.json.sig".to_owned(),
+                redirect("/releases/download/v0.3.0/latest.json.sig"),
+            ),
+            (
+                "/releases/download/v0.3.0/latest.json.sig".to_owned(),
+                ok(newer_signature),
+            ),
+        ]);
+        let server = serve_test_routes(listener, routes, 5);
 
         let config_json = serde_json::to_vec(&serde_json::json!({
             "id": "dev.frithuz.bruk",
@@ -1203,7 +1285,7 @@ mod tests {
         assert_eq!(update.notes.as_deref(), Some("Auto-updater support"));
         assert_eq!(
             update.url,
-            format!("{base}/releases/latest/download/Bruk-0.2.0-macos-aarch64.tar.gz")
+            format!("{release}/Bruk-0.2.0-macos-aarch64.tar.gz")
         );
 
         let tmp = TempDir::new().unwrap();
@@ -1220,6 +1302,47 @@ mod tests {
             (payload.len() as u64, Some(payload.len() as u64))
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn the_signature_is_next_to_the_last_url_that_names_the_manifest() {
+        let config = Config::parse(&shipped_config_json("0.1.0", true)).unwrap();
+        let latest = "https://github.com/frithuz/Bruk/releases/latest/download/latest.json";
+        let tagged = "https://github.com/frithuz/Bruk/releases/download/v0.2.0/latest.json";
+        let storage =
+            "https://release-assets.githubusercontent.com/1/5f1c?rscd=filename%3Dlatest.json";
+        let urls = |list: &[&str]| list.iter().map(|url| (*url).to_owned()).collect::<Vec<_>>();
+
+        assert_eq!(
+            signature_url(&config, &urls(&[latest, tagged, storage])).as_deref(),
+            Some("https://github.com/frithuz/Bruk/releases/download/v0.2.0/latest.json.sig")
+        );
+        // Without a redirect it's next to the manifest asked for, as `Config::signature_url` is.
+        assert_eq!(
+            signature_url(&config, &urls(&[latest])),
+            config.signature_url()
+        );
+        assert_eq!(signature_url(&config, &urls(&[])), config.signature_url());
+
+        let unkeyed = Config::parse(&shipped_config_json("0.1.0", false)).unwrap();
+        assert_eq!(signature_url(&unkeyed, &urls(&[latest, tagged])), None);
+    }
+
+    #[test]
+    fn a_file_name_is_the_last_segment_of_the_path() {
+        assert_eq!(
+            file_name("https://example.com/releases/download/v1.0.0/latest.json"),
+            "latest.json"
+        );
+        assert_eq!(
+            file_name("https://example.com/bruk/latest.json?channel=stable#top"),
+            "latest.json"
+        );
+        assert_eq!(
+            file_name("https://example.com/storage/5f1c?filename=latest.json"),
+            "5f1c"
+        );
+        assert_eq!(file_name("https://example.com/"), "");
     }
 
     #[test]
