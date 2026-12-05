@@ -1,10 +1,13 @@
-//! Workflows held back from new runs (BRUK-106): a workflow with a step it could reach whose
-//! agent or model can't be reached, or whose agent needs signing in again, as a run is held for
+//! Workflows held back from new runs (BRUK-106): a workflow with a step a run of it will
+//! definitely reach whose agent or model can't be reached, or whose agent needs signing in again, as a run is held for
 //! ([`crate::runs::hold`]), doesn't start new runs. Nor does a workflow switched off in Project
 //! Settings › Workflows, and intake's issues don't start one an issue can't run: their issues
 //! wait in Ready for agents the same way, saying why ([`QueueWait`]).
 //!
-//! Every step counts, those behind conditions and in loops included, each with its agent and
+//! The steps that count are those a run would stop before its first step for (BRUK-169): every
+//! step on its way through the workflow's graph, taking each step to succeed, each gate to be
+//! approved and each loop to pass at once, so a loop's steps count, but not its fallback step,
+//! which a run goes to only once the loop runs out of attempts. Each counts with its agent and
 //! model as the step, its agent definition and the project's settings resolve them. No new run of
 //! such a workflow starts, whichever way it would have: Run on the Workflows page and in the
 //! workflow editor is unavailable, saying why, and a run started any other way is refused
@@ -21,7 +24,8 @@ use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueStage};
 use factory_types::{ProjectId, default_provider};
 use factory_workflows::{
-    BrukCatalog, RunExecutionState, StepAgentDefaults, WorkflowDef, agent_steps,
+    BrukCatalog, RunExecutionState, StepAgentDefaults, WorkflowDef, WorkflowGraph,
+    definite_agent_steps_from_start,
 };
 use nsh_core::prelude::*;
 
@@ -33,8 +37,8 @@ use crate::work_queue::{Queues, queues, start_queue_item_run};
 use crate::workflow_editor::workflow_editors;
 use crate::workflows_overview::{Workflows, workflows};
 
-/// Why new runs of a workflow are held back: the first step it could reach that can't run, and
-/// why it can't.
+/// Why new runs of a workflow are held back: the first step a run of it will definitely reach
+/// that can't run, and why it can't.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowHold {
     pub workflow_name: String,
@@ -176,7 +180,8 @@ impl Core {
                 .map(|s| s.model_override.trim())
                 .filter(|model| !model.is_empty()),
         };
-        let steps = agent_steps(&workflow.nodes, defaults);
+        let graph = WorkflowGraph::compile(workflow, catalog);
+        let steps = definite_agent_steps_from_start(&graph, defaults);
         let (step, lock) = self.first_locked_step(&steps)?;
         Some(WorkflowHold {
             workflow_name: workflow.name.clone(),

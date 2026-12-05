@@ -44,8 +44,9 @@ pub use repository_deny_rules::{ClaudeBrukDenials, claude_bruk_denial_warning};
 pub use repository_hooks::{ClaudeRepositoryHooks, claude_hook_warning};
 pub use run_diagram::{LoopAttempts, RunPath};
 pub use run_hold::{
-    AgentStepRef, HeldRunRecord, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
-    StepAgentDefaults, StepSettingsChange, agent_steps, loop_fallback, visit_agent_steps,
+    AgentStepRef, HeldRunRecord, HeldStep, LoopAttempt, LoopStepCapture, RunPosition, RunResume,
+    StepAgent, StepAgentDefaults, StepSettingsChange, agent_steps, definite_agent_steps,
+    definite_agent_steps_from_start, loop_fallback, visit_agent_steps,
 };
 pub use run_status::{RunHold, RunStatusEvent, RunStatusRefused};
 pub use shell_safety::{

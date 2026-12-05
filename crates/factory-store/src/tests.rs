@@ -1370,9 +1370,10 @@ fn a_chat_whose_agent_isnt_added_is_frozen_sends_nothing_and_starts_fresh_with_o
     assert_eq!(s.chats.chat_sessions["chat-frozen"].message_count(), 1);
 }
 
-/// A workflow is held back from new runs (BRUK-106) while a step it could reach can't run, with
-/// its agent as the step, its agent definition and the project's settings resolve it; one with no
-/// agent step never is. What it says names the step, what can't be reached and what lets it run,
+/// A workflow is held back from new runs (BRUK-106) while a step a run of it will definitely reach
+/// can't run, with its agent as the step, its agent definition and the project's settings resolve
+/// it; one with no agent step never is, and nor is one whose only agent step is a loop's fallback
+/// step, which a run goes to only once the loop runs out of attempts (BRUK-169). What it says names the step, what can't be reached and what lets it run,
 /// in the words a held run uses, and the work queue knows which of its waiting issues' workflows
 /// are held back.
 #[test]
@@ -1398,9 +1399,15 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
         "id: build\nname: Build only\ninputs:\n  issue:\n    type: issue\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n",
     )
     .unwrap();
+    std::fs::write(
+        workflows_dir.join("rescue.yaml"),
+        "id: rescue\nname: Rescue it\nnodes:\n  - kind: loop\n    id: fix\n    name: Fix\n    on_exhausted: go_to_fallback_step\n    fallback:\n      kind: agent_task\n      id: rescue\n      name: Rescue\n    steps:\n      - kind: shell_command\n        id: test\n        name: Test\n        command: make test\n",
+    )
+    .unwrap();
     let catalog = BrukCatalog::load_for_project(&root);
     let review = catalog.resolve_workflow("review").cloned().unwrap();
     let build = catalog.resolve_workflow("build").cloned().unwrap();
+    let rescue = catalog.resolve_workflow("rescue").cloned().unwrap();
     let db_path = temp.path().join("factory.db");
     let mut s = state_for(&db_path);
     let claude = AgentProviderId::from_static("claude");
@@ -1431,6 +1438,10 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
     assert_eq!(hold.action(), Some(ChatLockAction::AddAgent(codex.clone())));
     assert_eq!(
         s.core.workflow_hold(Some(&settings), &catalog, &build),
+        None
+    );
+    assert_eq!(
+        s.core.workflow_hold(Some(&settings), &catalog, &rescue),
         None
     );
     // With no settings, the default agent is Claude.
@@ -2188,7 +2199,7 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
 fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
     use factory_types::AgentSettingsSnapshot;
     use factory_workflows::{
-        AgentStepRef, HeldRunRecord, HeldStep, ResumeFrame, RunResume, StepAgent,
+        AgentStepRef, HeldRunRecord, HeldStep, RunPosition, RunResume, StepAgent,
         StepSettingsChange,
     };
 
@@ -2269,10 +2280,12 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                 is_isolated_worktree: false,
                 diff_base_commit: None,
                 diff_base_snapshot: None,
-                frames: vec![ResumeFrame::Steps { next: 1 }],
-                template: Default::default(),
+                positions: vec![RunPosition {
+                    node: factory_workflows::NodePath::new().child("review"),
+                    scopes: vec![Default::default()],
+                    loops: Vec::new(),
+                }],
                 next_step_index: 1,
-                next_step_path: factory_workflows::NodePath::new().child("review"),
                 total_tokens: 120,
                 total_cost_micros: 30_000,
                 cost_is_estimate: false,

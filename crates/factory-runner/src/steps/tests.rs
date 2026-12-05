@@ -27,7 +27,7 @@ use crate::{
     tests::{api_key_resolver, tool_only_request},
 };
 
-/// Where [`run_alone`] says a step is in its workflow, as the walk would.
+/// Where [`run_alone`] says a step is in its workflow, as the runner would.
 pub(crate) fn alone_at() -> NodePath {
     "block/step".parse().expect("a node path")
 }

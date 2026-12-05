@@ -344,11 +344,11 @@ pub enum RunState {
     Succeeded,
     Failed,
     Stopped,
-    /// Stopped before its next step because an agent or model a step it could still reach uses
+    /// Stopped before its next step because an agent or model a step it will definitely reach uses
     /// can't be reached; it goes on from there once everything is reachable again. Since API 0.3.
     Frozen,
-    /// Stopped before its next step, as [`RunState::Frozen`], until the agent of a step it could
-    /// still reach is signed in again. Since API 0.3.
+    /// Stopped before its next step, as [`RunState::Frozen`], until the agent of a step it will
+    /// definitely reach is signed in again. Since API 0.3.
     NeedsSignIn,
     /// Stopped at an agent step whose agent sent nothing for the project's step timeout; Retry
     /// Step runs that step again. Since API 0.3.

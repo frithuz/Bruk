@@ -32,17 +32,19 @@ use factory_secrets::{
     SecretResolver,
 };
 use factory_types::{
-    AgentProviderId, DiffFileChange, ExitField, ExitOperator, IssueSourceAuthMode,
-    LoopExhaustedAction, LoopRepeatMode, ProjectId, ProjectSandboxMode, ProviderLabel, SubagentEnd,
-    SubagentStatus,
+    AgentProviderId, DiffFileChange, IssueSourceAuthMode, ProjectId, ProjectSandboxMode,
+    ProviderLabel, SubagentEnd, SubagentStatus,
 };
 use factory_workflows::{
-    definitions::{BrukCatalog, CompositeStepDef, LoopNodeDef, WorkflowDef, WorkflowNodeDef},
-    graph::{GraphProblem, WorkflowDiagram, WorkflowGraph, loop_exhausted_gate, step_actor_badge},
+    definitions::{BrukCatalog, LoopNodeDef, WorkflowDef, WorkflowNodeDef},
+    graph::{
+        GraphProblem, NodeId, RegionId, RegionKind, WorkflowDiagram, WorkflowGraph,
+        step_actor_badge,
+    },
     node_path::NodePath,
     run_hold::{
-        AgentStepRef, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
-        StepAgentDefaults, StepSettingsChange, agent_steps, loop_fallback,
+        AgentStepRef, HeldStep, RunPosition, RunResume, StepAgent, StepAgentDefaults,
+        StepSettingsChange, definite_agent_steps, definite_agent_steps_from_start,
     },
     run_status::{RunHold, RunStatusEvent},
     shell_safety::workflow_shell_step_problems,
@@ -58,10 +60,12 @@ mod agent_module_tests;
 mod git;
 #[cfg(test)]
 mod module_step_tests;
+mod scheduler;
 mod steps;
 
 pub use git::collect_git_diffs;
 use git::{RunDiffBase, run_git};
+use scheduler::{AttemptStart, Ending, FallbackRan, Schedule, Start, StepEnd};
 use steps::{
     RunUsageTotals, Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult,
     step_outputs,
@@ -109,8 +113,8 @@ pub enum RunnerError {
     /// A step of a type a module contributes (`step.type`) failed, or couldn't run.
     #[error("{0}")]
     ModuleStep(String),
-    /// The run stopped before a step: a step it could still reach uses an agent or model that
-    /// can't be reached (BRUK-105). Or it stopped at an agent step whose agent went quiet for the
+    /// The run stopped before a step: a step it will definitely reach uses an agent or model that
+    /// can't be reached (BRUK-105, BRUK-169). Or it stopped at an agent step whose agent went quiet for the
     /// project's step timeout (BRUK-116), turned out to be signed out (BRUK-117), or moved its
     /// checkout in a read-only step in a way Bruk doesn't undo (BRUK-131). Or it stopped before an
     /// agent step because an earlier step changed the agents' settings, hooks or rules
@@ -124,7 +128,7 @@ pub enum RunnerError {
 }
 
 /// Why an agent or model can't run a step now, as Bruk's settings say. A run stops before its
-/// next step when a step it could still reach uses one, rather than failing at that step.
+/// next step when a step it will definitely reach uses one, rather than failing at that step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentHold {
     /// The agent needs signing in (or installing) again, rather than the run being frozen.
@@ -196,9 +200,9 @@ pub struct RunHeldAt {
     /// its agent signed out.
     pub blocked: AgentStepRef,
     pub hold: AgentHold,
-    /// Every agent step the run could still reach, the one it is held at included. A step that
-    /// holds the run at itself leaves it empty, for the walk over the workflow to fill in on the
-    /// way up, as only the walk knows what comes after the step.
+    /// Every agent step the run will definitely reach, the one it is held at included. A step
+    /// that holds the run at itself leaves it empty, for the runner to fill in from the graph, as
+    /// the step knows nothing of what comes after it.
     pub ahead: Vec<AgentStepRef>,
     /// Set when the step `before` timed out (BRUK-116): its agent sent nothing for this long.
     pub quiet: Option<Duration>,
@@ -217,8 +221,6 @@ pub struct RunHeldAt {
     /// agents' settings, hooks or rules (BRUK-154), which the run's resume keeps
     /// ([`RunResume::pending_settings`]) until someone keeps the change or puts those files back.
     pub settings_changed: bool,
-    /// Where the run is in its workflow, innermost first, filled in on the way up.
-    frames: Vec<ResumeFrame>,
 }
 
 impl RunHeldAt {
@@ -258,7 +260,7 @@ pub struct RunHoldReport {
     /// its agent signed out.
     pub blocked: AgentStepRef,
     pub hold: AgentHold,
-    /// Every agent step the run could still reach, the one it is held at included.
+    /// Every agent step the run will definitely reach, the one it is held at included.
     pub ahead: Vec<AgentStepRef>,
     /// Set when the step `before` timed out (BRUK-116): its agent sent nothing for this long.
     pub quiet: Option<Duration>,
@@ -348,10 +350,10 @@ pub struct WorkflowRunRequest {
     /// policy.
     pub sandbox_network: SandboxNetworkPolicy,
     /// Which agents and models can't run a step now. The run stops before its next step when a
-    /// step it could still reach uses one (BRUK-105).
+    /// step it will definitely reach uses one (BRUK-105, BRUK-169).
     pub access: RunAccess,
-    /// Where a run that stopped before a step goes on from: its checkout, its place in
-    /// `workflow` and what its steps gave. `None` starts the run.
+    /// Where a run that stopped before a step goes on from: its checkout, its positions in
+    /// `workflow`'s graph and what its steps gave. `None` starts the run.
     pub resume: Option<RunResume>,
     /// How many subagents an agent step runs at once, and how long one wait for them lasts.
     pub subagents: SubagentSettings,
@@ -790,7 +792,7 @@ pub enum RunnerEvent {
         base_branch: String,
         diff_summary: Vec<ReviewFileStat>,
     },
-    /// The run stopped before a step, as a step it could still reach uses an agent or model that
+    /// The run stopped before a step, as a step it will definitely reach uses an agent or model that
     /// can't be reached, or at an agent step that went quiet for the project's step timeout or
     /// found its agent signed out. Its [`RunnerEvent::RunFinished`] follows, frozen, needing
     /// sign-in or timed out. The report's `before` names the step, its place in the workflow
@@ -931,7 +933,7 @@ pub fn execute_workflow_blocking(
     // A run that would stop before its first step doesn't start: nothing is checked out and no
     // step runs, and it is held as it is (BRUK-105).
     if resume.is_none()
-        && let Some(held) = hold_before_start(&request, &planned)
+        && let Some(held) = hold_before_start(&request, &graph, &planned)
     {
         return finish_held_before_start(&request, &tx, planned, diagram, *held);
     }
@@ -993,7 +995,11 @@ pub fn execute_workflow_blocking(
             );
             let _ = tx.send(RunnerEvent::RunResumed {
                 step_index: resume.next_step_index,
-                node_path: resume.next_step_path.clone(),
+                node_path: resume
+                    .positions
+                    .first()
+                    .map(|position| position.node.clone())
+                    .unwrap_or_default(),
                 branch_name: branch_name.clone(),
             });
         }
@@ -1021,28 +1027,7 @@ pub fn execute_workflow_blocking(
         }
     }
 
-    // A run that goes on renders with what its steps gave before it stopped.
-    let mut template_ctx = match resume.as_ref() {
-        Some(resume) => resume.template.clone(),
-        None => {
-            let mut ctx = TemplateContext {
-                inputs: request.inputs.clone(),
-                step_outputs: BTreeMap::new(),
-                loop_attempt: None,
-                loop_previous: BTreeMap::new(),
-            };
-            for (k, param) in &request.workflow.inputs {
-                if !ctx.inputs.contains_key(k)
-                    && let Some(default_val) = param.default.as_ref()
-                {
-                    ctx.inputs.insert(k.clone(), default_val.clone());
-                }
-            }
-            ctx
-        }
-    };
-
-    let mut state = ExecutionCursor {
+    let mut run = GraphRun {
         env: StepEnv {
             request: &request,
             control: &control,
@@ -1064,36 +1049,33 @@ pub fn execute_workflow_blocking(
                     cost_unreported: r.cost_unreported,
                 }),
         },
+        graph: &graph,
+        positions: Vec::new(),
         next_step_index: resume.as_ref().map_or(0, |r| r.next_step_index),
         pending_settings: resume.as_ref().and_then(|r| r.pending_settings.clone()),
-        path: NodePath::new(),
         last_step: None,
-        ahead: Vec::new(),
-        // Taken outermost first, as the run finds its way back to where it stopped.
-        resume_frames: resume
-            .as_ref()
-            .map(|r| r.frames.iter().rev().cloned().collect())
-            .unwrap_or_default(),
     };
 
     // Start-of-run AST secret preflight (`9): resolve all required workflow secrets in one batch
-    // before step 1 begins.
-    let preflight_result = match checkout {
-        Ok(_) => preflight_workflow_secrets(&mut state.env),
-        Err(err) => Err(err),
-    };
-    let result = match preflight_result {
-        Ok(()) => execute_node_list(&mut state, &request.workflow.nodes, &mut template_ctx),
-        Err(err) => Err(err),
-    };
-    let steps_executed = state.next_step_index;
+    // before step 1 begins. Then the scheduler runs the graph, from its first step, or for a run
+    // that goes on, from the positions it was held at, rendering with what its steps gave before.
+    let result = checkout
+        .and_then(|_| preflight_workflow_secrets(&mut run.env))
+        .and_then(|()| match resume.as_ref() {
+            Some(resume) => {
+                scheduler::resume(&graph, resume.positions.clone()).map_err(RunnerError::Resume)
+            }
+            None => Ok(scheduler::start(&graph, starting_template(&request))),
+        })
+        .and_then(|schedule| run.run(schedule));
+    let steps_executed = run.next_step_index;
     let RunUsageTotals {
         tokens: total_tokens,
         cost_micros: total_cost_micros,
         cost_is_estimate,
         estimated_cost_micros,
         cost_unreported,
-    } = state.env.usage;
+    } = run.env.usage;
 
     let earlier_ms = resume.as_ref().map_or(0, |r| r.elapsed_ms);
     let total_duration_ms = earlier_ms + started_at.elapsed().as_millis() as u64;
@@ -1121,7 +1103,7 @@ pub fn execute_workflow_blocking(
             (end, summary, None)
         }
         Err(err) => {
-            let msg = state.env.redactor.redact(&err.to_string());
+            let msg = run.env.redactor.redact(&err.to_string());
             (
                 RunStatusEvent::Failed,
                 format!("Failed '{}': {msg}", request.workflow.name),
@@ -1164,9 +1146,7 @@ pub fn execute_workflow_blocking(
             signed_out,
             moved,
             settings_changed,
-            mut frames,
         } = *at;
-        frames.reverse();
         log::info!(
             "workflow.run.held run_id={} state={status:?} before_step={} blocked_step={:?} provider={} model={:?}",
             request.run_id,
@@ -1179,12 +1159,10 @@ pub fn execute_workflow_blocking(
             working_dir: working_dir.clone(),
             branch_name: branch_name.clone(),
             is_isolated_worktree,
-            diff_base_commit: state.env.diff_base.commit.clone(),
-            diff_base_snapshot: state.env.diff_base.snapshot.clone(),
-            frames,
-            template: template_ctx,
-            next_step_index: state.next_step_index,
-            next_step_path: before.path.clone(),
+            diff_base_commit: run.env.diff_base.commit.clone(),
+            diff_base_snapshot: run.env.diff_base.snapshot.clone(),
+            positions: std::mem::take(&mut run.positions),
+            next_step_index: run.next_step_index,
             total_tokens,
             total_cost_micros,
             cost_is_estimate,
@@ -1192,7 +1170,7 @@ pub fn execute_workflow_blocking(
             cost_unreported,
             elapsed_ms: total_duration_ms,
             held_at_step,
-            pending_settings: state.pending_settings.clone(),
+            pending_settings: run.pending_settings.clone(),
         };
         let _ = tx.send(RunnerEvent::RunHeld {
             report: Box::new(RunHoldReport {
@@ -1235,13 +1213,15 @@ pub fn execute_workflow_blocking(
     }
 }
 
-/// Why the run of `request` would stop before its first step, if it would: a step it could reach
-/// uses an agent or model that can't be reached. Its first step is the one it stops before.
+/// Why the run of `request` would stop before its first step, if it would: a step it will
+/// definitely reach in `graph` uses an agent or model that can't be reached. Its first step is the
+/// one it stops before.
 fn hold_before_start(
     request: &WorkflowRunRequest,
+    graph: &WorkflowGraph,
     planned: &[PlannedStepSummary],
 ) -> Option<Box<RunHeldAt>> {
-    let ahead = agent_steps(&request.workflow.nodes, agent_defaults(request));
+    let ahead = definite_agent_steps_from_start(graph, agent_defaults(request));
     let (blocked, hold) = ahead.iter().find_map(|step| {
         request
             .access
@@ -1266,7 +1246,6 @@ fn hold_before_start(
         signed_out: false,
         moved: None,
         settings_changed: false,
-        frames: Vec::new(),
     }))
 }
 
@@ -1412,74 +1391,220 @@ fn agent_defaults(request: &WorkflowRunRequest) -> StepAgentDefaults<'_> {
     }
 }
 
-/// The walk over a run's workflow: where the run is in it, and what every step runs with.
-struct ExecutionCursor<'a> {
+/// What a new run's steps render with to start with: its inputs, and the default of each input of
+/// its workflow it wasn't given.
+fn starting_template(request: &WorkflowRunRequest) -> TemplateContext {
+    let mut ctx = TemplateContext {
+        inputs: request.inputs.clone(),
+        step_outputs: BTreeMap::new(),
+        loop_attempt: None,
+        loop_previous: BTreeMap::new(),
+    };
+    for (k, param) in &request.workflow.inputs {
+        if !ctx.inputs.contains_key(k)
+            && let Some(default_val) = param.default.as_ref()
+        {
+            ctx.inputs.insert(k.clone(), default_val.clone());
+        }
+    }
+    ctx
+}
+
+/// A run going through its workflow's graph (BRUK-169): what every step runs with, where the run
+/// is, kept on the run's own thread, and what it carries from one step to the next. The scheduler
+/// says where it goes from each step ([`scheduler::advance`]).
+struct GraphRun<'a> {
     /// What every step of the run runs with.
     env: StepEnv<'a>,
+    /// The graph the run's workflow compiled into.
+    graph: &'a WorkflowGraph,
+    /// Where the run is: at the steps it starts next, or is running. A run held there saves them
+    /// to go on from.
+    positions: Vec<RunPosition>,
     /// The number the next step the run starts takes.
     next_step_index: usize,
     /// What an agent step changed in the agents' settings that nobody has kept or put back yet
     /// (BRUK-154): the run stops before its next agent step while there is one.
     pending_settings: Option<StepSettingsChange>,
-    /// Where the walk is in the workflow: the ids of the loops and composite steps it is in,
-    /// outermost first (BRUK-164). Each step's events carry its own id under them.
-    path: NodePath,
-    /// The number and place in the workflow of the last step the run started, for what the walk
+    /// The number and place in the workflow of the last step the run started, for what the run
     /// says in that step's transcript.
     last_step: Option<(usize, NodePath)>,
-    /// The agent steps the run could still reach after the step it is at, one list for each
-    /// level it is in (the workflow's steps, a composite's, a loop's), outermost first.
-    ahead: Vec<Vec<AgentStepRef>>,
-    /// Where a run that goes on from where it stopped finds its way back to, outermost frame
-    /// last; empty once it has.
-    resume_frames: Vec<ResumeFrame>,
 }
 
-impl ExecutionCursor<'_> {
-    /// The next frame of where a run that goes on stopped, as the level it is in finds its way
-    /// back there.
-    fn take_resume_frame(&mut self) -> Option<ResumeFrame> {
-        self.resume_frames.pop()
-    }
-
-    /// Runs `walk` inside the block `id` (a loop, or a composite step): the steps it runs are
-    /// under the block's id in their paths, until it comes out, however it does.
-    fn in_block<T>(&mut self, id: &str, walk: impl FnOnce(&mut Self) -> T) -> T {
-        self.path.push(id);
-        let out = walk(self);
-        self.path.pop();
-        out
-    }
-
-    /// Says `message` in the transcript of the last step the run started, if it started one.
-    fn notice_in_last_step(&self, message: String) {
-        if let Some((step_index, node_path)) = &self.last_step {
-            let _ = self.env.tx.send(RunnerEvent::TranscriptAppended {
-                step_index: *step_index,
-                node_path: node_path.clone(),
-                entry: StepTranscriptEntry::Notice { message },
-            });
+impl GraphRun<'_> {
+    /// Runs the run's steps from `schedule` on, one at a time, as the scheduler gives them, until
+    /// the run ends, stops or is held. A held run keeps the positions it is held at.
+    fn run(&mut self, mut schedule: Schedule) -> Result<(), RunnerError> {
+        loop {
+            let Schedule {
+                attempts,
+                start,
+                end,
+            } = schedule;
+            self.positions = start.iter().map(|start| start.position.clone()).collect();
+            for attempt in attempts {
+                self.begin_attempt(attempt)?;
+            }
+            match end {
+                Some(Ending::Succeeded) => return Ok(()),
+                Some(Ending::Failed { error, fallbacks }) => {
+                    self.say_fallbacks(fallbacks);
+                    return Err(error);
+                }
+                None => {}
+            }
+            // One position at a time, for now: branches and parallel lanes come later.
+            let Some(Start { node, position }) = start.into_iter().next() else {
+                return Ok(());
+            };
+            let end = self.run_step_at(node, &position)?;
+            schedule = scheduler::advance(self.graph, position, end);
         }
     }
 
-    /// The agent steps the run could still reach from `node` on: its own, then every one after
-    /// it, level by level outwards.
-    fn agent_steps_from(&self, node: &WorkflowNodeDef) -> Vec<AgentStepRef> {
-        let mut ahead = agent_steps(std::slice::from_ref(node), agent_defaults(self.env.request));
-        for level in self.ahead.iter().rev() {
-            ahead.extend(level.iter().cloned());
+    /// Runs the step at `node`, where the run's position is `position`, and says how it ended;
+    /// or stops or holds the run. It starts only when every step the run will definitely reach from
+    /// it can run, and an agent step only once nothing waits for a change to the agents' settings
+    /// to be kept or undone.
+    fn run_step_at(
+        &mut self,
+        node: NodeId,
+        position: &RunPosition,
+    ) -> Result<StepEnd, RunnerError> {
+        if self.env.control.is_stopped() {
+            return Err(RunnerError::Stopped);
         }
-        ahead
+        let graph = self.graph;
+        let step = graph
+            .node(node)
+            .step()
+            .expect("the scheduler starts only steps");
+        match step {
+            // A composite the catalog doesn't have stays a step of its own, which fails the run.
+            WorkflowNodeDef::Composite(composite) => {
+                return Ok(StepEnd::Failed(RunnerError::CompositeNotFound(
+                    composite.uses.clone(),
+                )));
+            }
+            WorkflowNodeDef::Loop(_) => {
+                unreachable!("a loop is a region of its graph, never a step")
+            }
+            _ => {}
+        }
+        self.hold_before_step(node, step)?;
+        self.hold_for_settings(node, step)?;
+
+        let ctx = position.scope();
+        let (attempt, max_attempts) = match graph.attempt_loop(node) {
+            Some(region) => (
+                position.loops.last().map(|attempt| attempt.attempt),
+                Some(loop_max_attempts(graph, region)),
+            ),
+            None => (None, None),
+        };
+        match step {
+            WorkflowNodeDef::Condition(step) => {
+                let rendered = ctx.render(&step.expression);
+                Ok(StepEnd::Done {
+                    outputs: step_outputs(&step.id, 0, &rendered, "", &rendered),
+                    capture: StepOutputCapture {
+                        output: rendered,
+                        ..Default::default()
+                    },
+                })
+            }
+            WorkflowNodeDef::AgentTask(step) => {
+                self.start_step(node, step, ctx, attempt, max_attempts)
+            }
+            WorkflowNodeDef::ShellCommand(step) => {
+                self.start_step(node, step, ctx, attempt, max_attempts)
+            }
+            WorkflowNodeDef::ApprovalGate(step) => {
+                self.start_step(node, step, ctx, attempt, max_attempts)
+            }
+            WorkflowNodeDef::CommentOnIssue(step) => {
+                self.start_step(node, step, ctx, attempt, max_attempts)
+            }
+            WorkflowNodeDef::SetIssueStatus(step) => {
+                self.start_step(node, step, ctx, attempt, max_attempts)
+            }
+            WorkflowNodeDef::OpenPullRequest(step) => {
+                self.start_step(node, step, ctx, attempt, max_attempts)
+            }
+            WorkflowNodeDef::ModuleStep(step) => {
+                self.start_step(node, step, ctx, attempt, max_attempts)
+            }
+            WorkflowNodeDef::Composite(_) | WorkflowNodeDef::Loop(_) => {
+                unreachable!("handled above")
+            }
+        }
     }
 
-    /// Stops the run before `node` when a step it could still reach (`node`'s own, and every one
-    /// after it) uses an agent or model that can't be reached: a step already running finishes,
-    /// and none starts that can't finish (BRUK-105). Bruk's settings say which can't
-    /// ([`RunAccess`]); the host that is up says too, for the agent of the step about to run, in
-    /// case its module was turned off a moment ago.
-    fn hold_before_step(&self, node: &WorkflowNodeDef) -> Result<(), RunnerError> {
-        let own = agent_steps(std::slice::from_ref(node), agent_defaults(self.env.request)).len();
-        let ahead = self.agent_steps_from(node);
+    /// Starts `step`, at `node`, as the run's next step, rendering with `ctx`, in the loop attempt
+    /// `attempt` of `max_attempts` when it is directly in a loop, and keeps what it changed in the
+    /// agents' settings for the agent steps after it. Its events name it by its number and by its
+    /// place in the workflow.
+    fn start_step(
+        &mut self,
+        node: NodeId,
+        step: &impl Step,
+        ctx: &TemplateContext,
+        attempt: Option<u32>,
+        max_attempts: Option<u32>,
+    ) -> Result<StepEnd, RunnerError> {
+        let index = self.next_step_index;
+        self.next_step_index += 1;
+        let path = self.graph.node(node).path.clone();
+        self.last_step = Some((index, path.clone()));
+        let input = StepInput {
+            index,
+            path,
+            attempt,
+            max_attempts,
+            template: ctx,
+        };
+        let StepResult {
+            outcome,
+            settings_change,
+        } = step.run(&mut self.env, &input);
+        if let Some(change) = settings_change {
+            self.keep_settings_change(change);
+        }
+        match outcome {
+            Ok(StepOutput { capture, outputs }) => Ok(StepEnd::Done { capture, outputs }),
+            // Going on runs the step again (or starts it, when it held the run before its agent
+            // started), as the same step of the run view. A step that holds the run at itself (an
+            // agent step that timed out, found its agent signed out, moved its checkout or found
+            // its module turned off) doesn't know what comes after it: the agent steps the run will
+            // definitely reach are its own, then those after it.
+            Err(RunnerError::Held(mut at)) => {
+                self.next_step_index = index;
+                at.ahead = self.agent_steps_ahead(node);
+                Err(RunnerError::Held(at))
+            }
+            Err(RunnerError::Stopped) => Err(RunnerError::Stopped),
+            Err(err) => Ok(StepEnd::Failed(err)),
+        }
+    }
+
+    /// The agent steps the run will definitely reach from `node` on, `node`'s own included.
+    fn agent_steps_ahead(&self, node: NodeId) -> Vec<AgentStepRef> {
+        definite_agent_steps(self.graph, node, agent_defaults(self.env.request))
+    }
+
+    /// Stops the run before `step`, at `node`, when a step it will definitely reach (`step` itself,
+    /// and every one on its way after it) uses an agent or model that can't be reached: a step
+    /// already running finishes, and none starts that can't finish (BRUK-105, BRUK-169). Bruk's
+    /// settings say which can't ([`RunAccess`]); the host that is up says too, for the agent of
+    /// the step about to run, in case its module was turned off a moment ago.
+    fn hold_before_step(&self, node: NodeId, step: &WorkflowNodeDef) -> Result<(), RunnerError> {
+        let own = match step {
+            WorkflowNodeDef::AgentTask(step) => {
+                usize::from(agent_defaults(self.env.request).agent_step(step).is_some())
+            }
+            _ => 0,
+        };
+        let ahead = self.agent_steps_ahead(node);
         let blocked = ahead.iter().enumerate().find_map(|(i, step)| {
             let hold = self.env.request.access.hold_for(&step.agent).or_else(|| {
                 (i < own)
@@ -1500,8 +1625,8 @@ impl ExecutionCursor<'_> {
         Err(RunnerError::Held(Box::new(RunHeldAt {
             before: HeldStep {
                 index: self.next_step_index,
-                title: node.name().to_owned(),
-                path: self.path.child(node.id()),
+                title: step.name().to_owned(),
+                path: self.graph.node(node).path.clone(),
             },
             blocked,
             hold,
@@ -1511,15 +1636,15 @@ impl ExecutionCursor<'_> {
             signed_out: false,
             moved: None,
             settings_changed: false,
-            frames: Vec::new(),
         })))
     }
 
-    /// Stops the run before agent step `node` while what an earlier step changed in the agents'
-    /// settings, hooks or rules waits for someone to keep it or put those files back (BRUK-154),
-    /// so no later session loads it before a person has agreed to it. Steps of other kinds run.
-    fn hold_for_settings(&self, node: &WorkflowNodeDef) -> Result<(), RunnerError> {
-        let (WorkflowNodeDef::AgentTask(step), Some(pending)) = (node, &self.pending_settings)
+    /// Stops the run before agent step `step`, at `node`, while what an earlier step changed in the
+    /// agents' settings, hooks or rules waits for someone to keep it or put those files back
+    /// (BRUK-154), so no later session loads it before a person has agreed to it. Steps of other
+    /// kinds run.
+    fn hold_for_settings(&self, node: NodeId, step: &WorkflowNodeDef) -> Result<(), RunnerError> {
+        let (WorkflowNodeDef::AgentTask(step), Some(pending)) = (step, &self.pending_settings)
         else {
             return Ok(());
         };
@@ -1538,20 +1663,19 @@ impl ExecutionCursor<'_> {
             before: HeldStep {
                 index: self.next_step_index,
                 title: step.name.clone(),
-                path: self.path.child(&step.id),
+                path: self.graph.node(node).path.clone(),
             },
             blocked,
             hold: AgentHold {
                 needs_sign_in: false,
                 cause: pending.cause(),
             },
-            ahead: self.agent_steps_from(node),
+            ahead: self.agent_steps_ahead(node),
             quiet: None,
             quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
             settings_changed: true,
-            frames: Vec::new(),
         })))
     }
 
@@ -1562,6 +1686,132 @@ impl ExecutionCursor<'_> {
             Some(pending) => pending.change.merge(change.change, self.env.working_dir),
             None => self.pending_settings = Some(change),
         }
+    }
+
+    /// Says `message` in the transcript of the last step the run started, if it started one.
+    fn notice_in_last_step(&self, message: String) {
+        if let Some((step_index, node_path)) = &self.last_step {
+            let _ = self.env.tx.send(RunnerEvent::TranscriptAppended {
+                step_index: *step_index,
+                node_path: node_path.clone(),
+                entry: StepTranscriptEntry::Notice { message },
+            });
+        }
+    }
+
+    /// Says in the last step's transcript what each loop's fallback step that ran did, after which
+    /// the run fails (BRUK-146), innermost first.
+    fn say_fallbacks(&self, fallbacks: Vec<FallbackRan>) {
+        for fallback in fallbacks {
+            if let Some(reason) = &fallback.failure {
+                log::warn!(
+                    "workflow.loop.fallback_failed run_id={} loop={} step={:?} err={}",
+                    self.env.request.run_id,
+                    fallback.loop_id,
+                    fallback.step_id,
+                    self.env.redactor.redact(reason),
+                );
+            }
+            self.notice_in_last_step(self.env.redactor.redact(&fallback.notice));
+        }
+    }
+
+    /// Begins a loop's attempt from its second, as `start` says: waits the loop's `wait_between`
+    /// first, and puts the run's worktree back for a loop that discards its attempts' changes.
+    fn begin_attempt(&self, start: AttemptStart) -> Result<(), RunnerError> {
+        if self.env.control.is_stopped() {
+            return Err(RunnerError::Stopped);
+        }
+        let region = self.graph.region(start.region);
+        let RegionKind::Loop { def, .. } = &region.kind else {
+            return Ok(());
+        };
+        self.wait_before_attempt(def, &region.path, start.attempt)?;
+        if def.discard_file_changes {
+            self.discard_attempt_changes(def, start.attempt);
+        }
+        Ok(())
+    }
+
+    /// Waits the loop `lp`'s `wait_between` before its attempt `attempt` (from 2), saying so in
+    /// the run view while it does (BRUK-144); `path` is the loop's. Stop ends the wait at once,
+    /// and the run with it.
+    fn wait_before_attempt(
+        &self,
+        lp: &LoopNodeDef,
+        path: &NodePath,
+        attempt: u32,
+    ) -> Result<(), RunnerError> {
+        let wait_secs = lp.wait_between.seconds();
+        if wait_secs == 0 {
+            return Ok(());
+        }
+        log::info!(
+            "workflow.loop.wait run_id={} loop={} attempt={attempt} wait_secs={wait_secs}",
+            self.env.request.run_id,
+            lp.id,
+        );
+        let _ = self.env.tx.send(RunnerEvent::LoopWaiting {
+            node_path: path.clone(),
+            attempt,
+            max_attempts: lp.max_attempts.max(1),
+            wait_secs,
+        });
+        if self
+            .env
+            .control
+            .wait_unless_stopped(Duration::from_secs(wait_secs))
+        {
+            log::info!(
+                "workflow.loop.wait_stopped run_id={} loop={} attempt={attempt}",
+                self.env.request.run_id,
+                lp.id,
+            );
+            return Err(RunnerError::Stopped);
+        }
+        let _ = self.env.tx.send(RunnerEvent::LoopWaitOver {
+            node_path: path.clone(),
+        });
+        Ok(())
+    }
+
+    /// Puts the run's worktree back to its last commit before a loop's next attempt, for a loop
+    /// that discards file changes between attempts. A run without a worktree of its own works in
+    /// the project's checkout, where the changes may be the user's own, so nothing is discarded
+    /// there: the previous attempt's last step says so instead.
+    fn discard_attempt_changes(&self, lp: &LoopNodeDef, attempt: u32) {
+        if !self.env.is_isolated_worktree {
+            log::warn!(
+                "workflow.loop.discard_refused run_id={} loop={} attempt={attempt} reason=not_isolated",
+                self.env.request.run_id,
+                lp.id,
+            );
+            self.notice_in_last_step(format!(
+                "File changes weren't discarded before attempt {attempt} of '{}': this run works in \
+                 the project's checkout, whose changes Bruk never discards. Turn on isolated worktrees \
+                 in Project Settings for attempts that start from a clean checkout.",
+                lp.name
+            ));
+            return;
+        }
+        if !self.env.working_dir.join(".git").exists() {
+            return;
+        }
+        if let Err(err) = run_git(self.env.working_dir, &["checkout", "--", "."]) {
+            log::warn!(
+                "workflow.loop.discard_failed run_id={} loop={} attempt={attempt} err={err}",
+                self.env.request.run_id,
+                lp.id,
+            );
+        }
+    }
+}
+
+/// How many attempts the loop of `region` makes, at least one.
+fn loop_max_attempts(graph: &WorkflowGraph, region: RegionId) -> u32 {
+    match &graph.region(region).kind {
+        RegionKind::Loop { def, .. } => def.max_attempts.max(1),
+        RegionKind::Composite { .. } => 1,
     }
 }
 
@@ -1629,564 +1879,6 @@ fn preflight_workflow_secrets(env: &mut StepEnv<'_>) -> Result<(), RunnerError> 
         }
     }
     Ok(())
-}
-
-fn execute_node_list(
-    cursor: &mut ExecutionCursor<'_>,
-    nodes: &[WorkflowNodeDef],
-    ctx: &mut TemplateContext,
-) -> Result<(), RunnerError> {
-    // A run that goes on from where it stopped starts at the step it stopped before (or in).
-    let start = match cursor.take_resume_frame() {
-        None => 0,
-        Some(ResumeFrame::Steps { next }) if next < nodes.len() => next,
-        Some(frame) => return Err(resume_mismatch(&frame, "a list of steps")),
-    };
-    for (index, node) in nodes.iter().enumerate().skip(start) {
-        if cursor.env.control.is_stopped() {
-            return Err(RunnerError::Stopped);
-        }
-        cursor.ahead.push(agent_steps(
-            &nodes[index + 1..],
-            agent_defaults(cursor.env.request),
-        ));
-        let result = execute_node(cursor, node, ctx, None, None);
-        cursor.ahead.pop();
-        match result {
-            Err(RunnerError::Held(mut at)) => {
-                at.frames.push(ResumeFrame::Steps { next: index });
-                return Err(RunnerError::Held(at));
-            }
-            other => {
-                other?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Why a run that goes on from where it stopped can't find its way back: its workflow's steps
-/// changed shape since.
-fn resume_mismatch(frame: &ResumeFrame, found: &str) -> RunnerError {
-    let wanted = match frame {
-        ResumeFrame::Steps { .. } => "a step that is no longer there",
-        ResumeFrame::Composite { .. } => "a composite step",
-        ResumeFrame::Loop { .. } | ResumeFrame::LoopFallback => "a loop",
-    };
-    RunnerError::Resume(format!(
-        "it stopped in {wanted}, where its workflow now has {found}"
-    ))
-}
-
-fn execute_node(
-    cursor: &mut ExecutionCursor<'_>,
-    node: &WorkflowNodeDef,
-    ctx: &mut TemplateContext,
-    attempt: Option<u32>,
-    max_attempts: Option<u32>,
-) -> Result<StepOutputCapture, RunnerError> {
-    if cursor.env.control.is_stopped() {
-        return Err(RunnerError::Stopped);
-    }
-    // A step on its own (not a loop or a composite, which look before each of theirs) starts only
-    // when every step the run could still reach can run. A run going on from where it stopped
-    // has found its way back once it reaches one.
-    if !matches!(
-        node,
-        WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Composite(_)
-    ) {
-        if let Some(frame) = cursor.take_resume_frame() {
-            return Err(resume_mismatch(
-                &frame,
-                &format!("the step '{}'", node.name()),
-            ));
-        }
-        cursor.hold_before_step(node)?;
-        cursor.hold_for_settings(node)?;
-    }
-
-    let result = match node {
-        WorkflowNodeDef::Composite(step) => {
-            return cursor.in_block(&step.id, |cursor| execute_composite(cursor, step, ctx));
-        }
-        WorkflowNodeDef::Loop(lp) => {
-            return cursor.in_block(&lp.id, |cursor| execute_loop(cursor, lp, ctx));
-        }
-        WorkflowNodeDef::Condition(step) => {
-            let rendered = ctx.render(&step.expression);
-            ctx.step_outputs
-                .extend(step_outputs(&step.id, 0, &rendered, "", &rendered));
-            return Ok(StepOutputCapture {
-                output: rendered,
-                ..Default::default()
-            });
-        }
-        WorkflowNodeDef::AgentTask(step) => {
-            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
-        }
-        WorkflowNodeDef::ShellCommand(step) => {
-            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
-        }
-        WorkflowNodeDef::ApprovalGate(step) => {
-            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
-        }
-        WorkflowNodeDef::CommentOnIssue(step) => {
-            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
-        }
-        WorkflowNodeDef::SetIssueStatus(step) => {
-            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
-        }
-        WorkflowNodeDef::OpenPullRequest(step) => {
-            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
-        }
-        WorkflowNodeDef::ModuleStep(step) => {
-            run_step(cursor, &step.id, step, ctx, attempt, max_attempts)
-        }
-    };
-    // A step that holds the run at itself (an agent step that timed out, found its agent signed
-    // out, moved its checkout or found its module turned off) doesn't know what comes after it:
-    // the agent steps the run could still reach are its own, then every one after it.
-    result.map_err(|err| match err {
-        RunnerError::Held(mut at) => {
-            at.ahead = cursor.agent_steps_from(node);
-            RunnerError::Held(at)
-        }
-        err => err,
-    })
-}
-
-/// Runs `step`, whose id is `id`, as the run's next step, in the loop attempt `attempt` of
-/// `max_attempts` if it is in one, keeping what it gave for the steps after it and what it
-/// changed in the agents' settings for the agent steps after it. Its events name it by its number
-/// and by its place in the workflow, under the blocks the walk is in.
-fn run_step(
-    cursor: &mut ExecutionCursor<'_>,
-    id: &str,
-    step: &impl Step,
-    ctx: &mut TemplateContext,
-    attempt: Option<u32>,
-    max_attempts: Option<u32>,
-) -> Result<StepOutputCapture, RunnerError> {
-    let index = cursor.next_step_index;
-    cursor.next_step_index += 1;
-    let path = cursor.path.child(id);
-    cursor.last_step = Some((index, path.clone()));
-    let input = StepInput {
-        index,
-        path,
-        attempt,
-        max_attempts,
-        template: ctx,
-    };
-    let StepResult {
-        outcome,
-        settings_change,
-    } = step.run(&mut cursor.env, &input);
-    if let Some(change) = settings_change {
-        cursor.keep_settings_change(change);
-    }
-    match outcome {
-        Ok(StepOutput { capture, outputs }) => {
-            ctx.step_outputs.extend(outputs);
-            Ok(capture)
-        }
-        // Going on runs the step again (or starts it, when it held the run before its agent
-        // started), as the same step of the run view.
-        Err(RunnerError::Held(at)) => {
-            cursor.next_step_index = index;
-            Err(RunnerError::Held(at))
-        }
-        Err(err) => Err(err),
-    }
-}
-
-fn execute_composite(
-    cursor: &mut ExecutionCursor<'_>,
-    step: &CompositeStepDef,
-    parent_ctx: &mut TemplateContext,
-) -> Result<StepOutputCapture, RunnerError> {
-    // Its graph has opened it, so it doesn't use itself.
-    let comp = cursor
-        .env
-        .request
-        .catalog
-        .resolve_composite(&step.uses)
-        .cloned()
-        .ok_or_else(|| RunnerError::CompositeNotFound(step.uses.clone()))?;
-
-    // A composite a run stopped in goes on with what its steps had rendered with.
-    let mut child_ctx = match cursor.take_resume_frame() {
-        Some(ResumeFrame::Composite { template }) => template,
-        Some(frame) => {
-            return Err(resume_mismatch(
-                &frame,
-                &format!("the composite step '{}'", step.name),
-            ));
-        }
-        None => {
-            let mut child_ctx = TemplateContext {
-                inputs: BTreeMap::new(),
-                step_outputs: parent_ctx.step_outputs.clone(),
-                loop_attempt: None,
-                loop_previous: BTreeMap::new(),
-            };
-            for (k, param) in &comp.inputs {
-                if let Some(default_val) = param.default.as_ref() {
-                    child_ctx.inputs.insert(k.clone(), default_val.clone());
-                }
-            }
-            for (k, expr) in &step.with {
-                let rendered = parent_ctx.render(expr);
-                child_ctx.inputs.insert(k.clone(), rendered);
-            }
-            child_ctx
-        }
-    };
-
-    let result = execute_node_list(cursor, &comp.nodes, &mut child_ctx);
-    if let Err(RunnerError::Held(mut at)) = result {
-        at.frames.push(ResumeFrame::Composite {
-            template: child_ctx,
-        });
-        return Err(RunnerError::Held(at));
-    }
-    result?;
-
-    let mut primary_output = String::new();
-    for (out_name, expr) in &comp.outputs {
-        let rendered = child_ctx.render(expr);
-        parent_ctx
-            .step_outputs
-            .insert(format!("{}.{out_name}", step.id), rendered.clone());
-        if primary_output.is_empty() {
-            primary_output = rendered;
-        }
-    }
-    parent_ctx
-        .step_outputs
-        .insert(format!("{}.output", step.id), primary_output.clone());
-
-    Ok(StepOutputCapture {
-        output: primary_output,
-        ..Default::default()
-    })
-}
-
-fn execute_loop(
-    cursor: &mut ExecutionCursor<'_>,
-    lp: &LoopNodeDef,
-    ctx: &mut TemplateContext,
-) -> Result<StepOutputCapture, RunnerError> {
-    let max_attempts = lp.max_attempts.max(1);
-    let mut last_capture = StepOutputCapture::default();
-    let fallback = loop_fallback(lp);
-
-    // A loop a run stopped in goes on in the attempt, and at the step, it stopped at, with what
-    // the attempt's earlier steps gave; or at its fallback step, once it ran out of attempts.
-    let (first_attempt, mut resumed) = match cursor.take_resume_frame() {
-        None => (1, None),
-        Some(ResumeFrame::Loop {
-            attempt,
-            next,
-            outputs,
-            last,
-        }) if (1..=max_attempts).contains(&attempt) && next < lp.steps.len() => {
-            (attempt, Some((next, outputs, last)))
-        }
-        Some(ResumeFrame::LoopFallback) if fallback.is_some() => (max_attempts + 1, None),
-        Some(frame) => {
-            return Err(resume_mismatch(&frame, &format!("the loop '{}'", lp.name)));
-        }
-    };
-
-    for attempt in first_attempt..=max_attempts {
-        if cursor.env.control.is_stopped() {
-            return Err(RunnerError::Stopped);
-        }
-
-        let (start, mut iter_outputs) = match resumed.take() {
-            Some((next, outputs, last)) => {
-                last_capture = StepOutputCapture {
-                    exit_code: last.exit_code,
-                    stdout: last.stdout,
-                    stderr: last.stderr,
-                    output: last.output,
-                };
-                (next, outputs)
-            }
-            None => {
-                // A run going on at the start of an attempt, held before its first step (and kept
-                // across a restart), comes through the arm above: it waited, if at all, before it
-                // was held, so it goes straight on.
-                if attempt > 1 {
-                    wait_before_attempt(cursor, lp, attempt, max_attempts)?;
-                    if lp.discard_file_changes {
-                        discard_attempt_changes(cursor, lp, attempt);
-                    }
-                }
-                (0, BTreeMap::new())
-            }
-        };
-        ctx.loop_attempt = Some(attempt);
-        for (index, child) in lp.steps.iter().enumerate().skip(start) {
-            // Ahead of this step: the rest of the attempt, every step again while another
-            // attempt may come, and the fallback step.
-            let defaults = agent_defaults(cursor.env.request);
-            let mut ahead = agent_steps(&lp.steps[index + 1..], defaults);
-            if attempt < max_attempts {
-                ahead.extend(agent_steps(&lp.steps, defaults));
-            }
-            if let Some(fallback) = fallback {
-                ahead.extend(agent_steps(std::slice::from_ref(fallback), defaults));
-            }
-            cursor.ahead.push(ahead);
-            let result = execute_node(cursor, child, ctx, Some(attempt), Some(max_attempts));
-            cursor.ahead.pop();
-            let cap = match result {
-                Err(RunnerError::Held(mut at)) => {
-                    at.frames.push(ResumeFrame::Loop {
-                        attempt,
-                        next: index,
-                        outputs: iter_outputs,
-                        last: LoopStepCapture {
-                            exit_code: last_capture.exit_code,
-                            stdout: last_capture.stdout,
-                            stderr: last_capture.stderr,
-                            output: last_capture.output,
-                        },
-                    });
-                    return Err(RunnerError::Held(at));
-                }
-                other => other?,
-            };
-            iter_outputs.insert(
-                format!("{}.exit_code", child.id()),
-                cap.exit_code.to_string(),
-            );
-            iter_outputs.insert(format!("{}.stdout", child.id()), cap.stdout.clone());
-            iter_outputs.insert(format!("{}.stderr", child.id()), cap.stderr.clone());
-            iter_outputs.insert(format!("{}.output", child.id()), cap.output.clone());
-            iter_outputs.insert(
-                format!("{}.status", child.id()),
-                if cap.exit_code == 0 {
-                    "ok".to_owned()
-                } else {
-                    "failed".to_owned()
-                },
-            );
-            last_capture = cap;
-        }
-
-        let satisfied = match lp.repeat {
-            LoopRepeatMode::FixedCount => attempt == max_attempts,
-            LoopRepeatMode::UntilCheckPasses | LoopRepeatMode::ForEachItem => {
-                if lp.exit_conditions.is_empty() {
-                    last_capture.exit_code == 0
-                } else {
-                    lp.exit_conditions
-                        .iter()
-                        .all(|cond| evaluate_exit_condition(cond, &iter_outputs))
-                }
-            }
-        };
-
-        if satisfied {
-            ctx.loop_attempt = None;
-            ctx.loop_previous.clear();
-            return Ok(last_capture);
-        }
-
-        if lp.pass_previous_outputs {
-            ctx.loop_previous = iter_outputs;
-        }
-    }
-
-    ctx.loop_attempt = None;
-    match lp.on_exhausted {
-        LoopExhaustedAction::GoToFallbackStep => match fallback {
-            Some(fallback) => run_loop_fallback(cursor, lp, fallback, ctx, max_attempts),
-            None => Err(loop_exhausted(lp, max_attempts)),
-        },
-        LoopExhaustedAction::FailRun => Err(loop_exhausted(lp, max_attempts)),
-        // The gate is the loop's own, so it is in the loop, as a fallback step is.
-        LoopExhaustedAction::AskApproval => {
-            let gate = loop_exhausted_gate(lp);
-            run_step(cursor, &gate.id, &gate, ctx, None, None)
-        }
-        LoopExhaustedAction::ContinueNext => Ok(last_capture),
-    }
-}
-
-/// Why a run fails when its loop `lp` ran out of its `max_attempts` without passing.
-fn loop_exhausted(lp: &LoopNodeDef, max_attempts: u32) -> RunnerError {
-    RunnerError::Process(format!(
-        "loop '{}' exhausted {max_attempts} attempts",
-        lp.name
-    ))
-}
-
-/// Runs `fallback`, the step of the loop `lp` for when it runs out of its `max_attempts` (to
-/// report on the issue, say), and then fails the run with the loop's reason: the run never goes
-/// on from it. The last step the run started, the fallback step itself unless it started none,
-/// says so in its transcript. A fallback step that fails says so there too, and in the run's
-/// error beside the loop's reason. A fallback step held or stopped holds or stops the run, as
-/// any step does.
-fn run_loop_fallback(
-    cursor: &mut ExecutionCursor<'_>,
-    lp: &LoopNodeDef,
-    fallback: &WorkflowNodeDef,
-    ctx: &mut TemplateContext,
-    max_attempts: u32,
-) -> Result<StepOutputCapture, RunnerError> {
-    let failure = match execute_node(cursor, fallback, ctx, None, None) {
-        Err(RunnerError::Held(mut at)) => {
-            at.frames.push(ResumeFrame::LoopFallback);
-            return Err(RunnerError::Held(at));
-        }
-        Err(RunnerError::Stopped) => return Err(RunnerError::Stopped),
-        Ok(_) => None,
-        Err(err) => Some(cursor.env.redactor.redact(&process_failure(&err))),
-    };
-    let ran_out = format!(
-        "'{}' ran out of its {max_attempts} attempt{}, so its fallback step '{}' ran",
-        lp.name,
-        if max_attempts == 1 { "" } else { "s" },
-        fallback.name()
-    );
-    let (message, error) = match &failure {
-        None => (
-            format!("{ran_out}. The run stops here, failed."),
-            loop_exhausted(lp, max_attempts),
-        ),
-        Some(reason) => {
-            log::warn!(
-                "workflow.loop.fallback_failed run_id={} loop={} step={:?} err={reason}",
-                cursor.env.request.run_id,
-                lp.id,
-                fallback.id(),
-            );
-            (
-                format!("{ran_out}, and it failed: {reason}. The run stops here, failed."),
-                RunnerError::Process(format!(
-                    "loop '{}' exhausted {max_attempts} attempts; its fallback step '{}' failed: \
-                     {reason}",
-                    lp.name,
-                    fallback.name()
-                )),
-            )
-        }
-    };
-    cursor.notice_in_last_step(message);
-    Err(error)
-}
-
-/// What `err` says went wrong, without the "process execution failed" every process error's
-/// message starts with.
-fn process_failure(err: &RunnerError) -> String {
-    match err {
-        RunnerError::Process(reason) => reason.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// Waits the loop's `wait_between` before its attempt `attempt` (from 2), saying so in the run
-/// view while it does (BRUK-144). Stop ends the wait at once, and the run with it.
-fn wait_before_attempt(
-    cursor: &ExecutionCursor<'_>,
-    lp: &LoopNodeDef,
-    attempt: u32,
-    max_attempts: u32,
-) -> Result<(), RunnerError> {
-    let wait_secs = lp.wait_between.seconds();
-    if wait_secs == 0 {
-        return Ok(());
-    }
-    log::info!(
-        "workflow.loop.wait run_id={} loop={} attempt={attempt} wait_secs={wait_secs}",
-        cursor.env.request.run_id,
-        lp.id,
-    );
-    let _ = cursor.env.tx.send(RunnerEvent::LoopWaiting {
-        node_path: cursor.path.clone(),
-        attempt,
-        max_attempts,
-        wait_secs,
-    });
-    if cursor
-        .env
-        .control
-        .wait_unless_stopped(Duration::from_secs(wait_secs))
-    {
-        log::info!(
-            "workflow.loop.wait_stopped run_id={} loop={} attempt={attempt}",
-            cursor.env.request.run_id,
-            lp.id,
-        );
-        return Err(RunnerError::Stopped);
-    }
-    let _ = cursor.env.tx.send(RunnerEvent::LoopWaitOver {
-        node_path: cursor.path.clone(),
-    });
-    Ok(())
-}
-
-/// Puts the run's worktree back to its last commit before a loop's next attempt, for a loop that
-/// discards file changes between attempts. A run without a worktree of its own works in the
-/// project's checkout, where the changes may be the user's own, so nothing is discarded there:
-/// the previous attempt's last step says so instead.
-fn discard_attempt_changes(cursor: &ExecutionCursor<'_>, lp: &LoopNodeDef, attempt: u32) {
-    if !cursor.env.is_isolated_worktree {
-        log::warn!(
-            "workflow.loop.discard_refused run_id={} loop={} attempt={attempt} reason=not_isolated",
-            cursor.env.request.run_id,
-            lp.id,
-        );
-        cursor.notice_in_last_step(format!(
-            "File changes weren't discarded before attempt {attempt} of '{}': this run works in \
-             the project's checkout, whose changes Bruk never discards. Turn on isolated worktrees \
-             in Project Settings for attempts that start from a clean checkout.",
-            lp.name
-        ));
-        return;
-    }
-    if !cursor.env.working_dir.join(".git").exists() {
-        return;
-    }
-    if let Err(err) = run_git(cursor.env.working_dir, &["checkout", "--", "."]) {
-        log::warn!(
-            "workflow.loop.discard_failed run_id={} loop={} attempt={attempt} err={err}",
-            cursor.env.request.run_id,
-            lp.id,
-        );
-    }
-}
-
-fn evaluate_exit_condition(
-    cond: &factory_workflows::definitions::LoopExitConditionDef,
-    iter_outputs: &BTreeMap<String, String>,
-) -> bool {
-    let field_key = match cond.field {
-        ExitField::ExitCode => "exit_code",
-        ExitField::Stdout => "stdout",
-        ExitField::Stderr => "stderr",
-        ExitField::Status => "status",
-    };
-    let actual = iter_outputs
-        .get(&format!("{}.{field_key}", cond.step))
-        .map(String::as_str)
-        .unwrap_or("");
-    let expected = cond.expected.trim();
-    match cond.operator {
-        ExitOperator::Equals => actual.trim() == expected,
-        ExitOperator::NotEquals => actual.trim() != expected,
-        ExitOperator::Contains => actual.contains(expected),
-        ExitOperator::LessThan => actual
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .zip(expected.parse::<f64>().ok())
-            .is_some_and(|(a, b)| a < b),
-    }
 }
 
 fn prepare_checkout(
@@ -2849,10 +2541,10 @@ mod tests {
         EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, SecretSource, SecretState,
         SecretStore, SecretsMetadataSnapshot,
     };
-    use factory_types::LoopWaitBetween;
+    use factory_types::{LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween};
     use factory_workflows::definitions::{
-        ApprovalGateStepDef, CommentOnIssueStepDef, OpenPullRequestStepDef, SetIssueStatusStepDef,
-        ShellCommandStepDef,
+        ApprovalGateStepDef, CommentOnIssueStepDef, CompositeStepDef, OpenPullRequestStepDef,
+        SetIssueStatusStepDef, ShellCommandStepDef,
     };
     use factory_workflows::graph::{
         BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, HandlerThen,

@@ -11,10 +11,11 @@
 //! a workflow with one that stops it from running ([`WorkflowGraph::refusal`]). A composite is
 //! checked on its own the same way ([`WorkflowGraph::compile_composite`]).
 //!
-//! The runner still walks the workflow's steps itself to run them; running the graph comes with
-//! BRUK-169, and branches, parallel lanes and `on_failure:` handlers bring the edges and regions
-//! they need (case, else, fork, join, merge conflict and choice edges, branch and parallel
-//! regions).
+//! The runner runs the graph (BRUK-169): its scheduler follows the edges from step to step, and
+//! holds a run for an agent only when a step on the run's straight-through walk from where it is
+//! uses it ([`WorkflowGraph::walk_from`]). Branches, parallel lanes and `on_failure:` handlers
+//! bring the edges and regions they need (case, else, fork, join, merge conflict and choice edges,
+//! branch and parallel regions).
 
 mod checks;
 mod compile;
@@ -24,6 +25,8 @@ mod outputs;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use factory_types::LoopExhaustedAction;
 
 use crate::definitions::{
     ApprovalGateStepDef, CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowNodeDef,
@@ -255,8 +258,19 @@ impl WorkflowGraph {
     /// in the order the workflow lists them: each step on the way, each loop's steps once, and no
     /// failure handler.
     pub fn walk(&self) -> Vec<NodeId> {
+        self.entry
+            .map(|entry| self.walk_from(entry))
+            .unwrap_or_default()
+    }
+
+    /// The nodes a run at `from` visits from there on when it goes straight through, `from`
+    /// included, in the order the workflow lists them: the steps it will definitely reach, taking
+    /// each step to succeed, each gate to be approved and each loop to pass at once. From inside a
+    /// loop, that is the rest of the attempt and what comes after the loop; from inside a loop's
+    /// fallback step, the rest of it.
+    pub fn walk_from(&self, from: NodeId) -> Vec<NodeId> {
         let mut seen = BTreeSet::new();
-        let mut ahead: Vec<NodeId> = self.entry.into_iter().collect();
+        let mut ahead = vec![from];
         while let Some(node) = ahead.pop() {
             if !seen.insert(node) {
                 continue;
@@ -268,6 +282,45 @@ impl WorkflowGraph {
             }
         }
         seen.into_iter().collect()
+    }
+
+    /// The regions `node` is in, outermost first.
+    pub fn regions_around(&self, node: NodeId) -> Vec<RegionId> {
+        let mut around = Vec::new();
+        let mut at = self.node(node).region;
+        while let Some(id) = at {
+            around.push(id);
+            at = self.region(id).parent;
+        }
+        around.reverse();
+        around
+    }
+
+    /// The loop whose attempts `node` is one of the steps of, directly: `None` outside a loop,
+    /// for a step of a composite or loop inside one, and for a loop's check, its fallback step and
+    /// its gate, which come once an attempt is over.
+    pub fn attempt_loop(&self, node: NodeId) -> Option<RegionId> {
+        let region = self.node(node).region?;
+        match &self.region(region).kind {
+            // A loop's steps come before its check, and what it does once out of attempts after.
+            RegionKind::Loop { check, .. } if node < *check => Some(region),
+            RegionKind::Loop { .. } | RegionKind::Composite { .. } => None,
+        }
+    }
+
+    /// The loops whose fallback step `node` is, or is in, innermost first: a run that fails there
+    /// fails with what each of them says once its fallback step has run. A loop's gate for when it
+    /// runs out of attempts isn't a fallback step.
+    pub fn fallback_loops(&self, node: NodeId) -> Vec<RegionId> {
+        let mut loops = self.regions_around(node);
+        loops.retain(|&region| match &self.region(region).kind {
+            RegionKind::Loop { def, check } => {
+                node > *check && def.on_exhausted == LoopExhaustedAction::GoToFallbackStep
+            }
+            RegionKind::Composite { .. } => false,
+        });
+        loops.reverse();
+        loops
     }
 
     /// The steps a run plans to run, as its run view lists them before it starts: those of

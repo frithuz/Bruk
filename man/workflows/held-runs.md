@@ -10,9 +10,14 @@ as **Agent settings changed** before an agent step when an earlier step changed 
 settings, hooks or rules (see [Agent settings changes](#agent-settings-changes)).
 
 A workflow run stops before its next step, rather than failing when it gets there, as soon as a
-step it could still reach uses an agent or model that can't be reached: every step ahead counts,
-those behind conditions, in loops, in a loop's fallback and in composites included, with each
-step's agent and model as the step, its agent definition and the project's settings resolve them.
+step it will definitely reach uses an agent or model that can't be reached: every step on its way
+from where it is to its end, taking each step to succeed, each gate to be approved and each loop to
+pass at its first attempt, with each step's agent and model as the step, its agent definition and
+the project's settings resolve them. A loop's steps count once the run gets to the loop, since its
+first attempt always runs, and so do a composite's steps. A loop's fallback step counts only once
+the loop has run out of attempts and the run goes to it: a run whose fallback step's agent can't be
+reached starts and goes on as usual, and stops before the fallback step only if it gets there, and
+Resume then runs the fallback step, after which the run fails, as the loop ran out of attempts.
 Bruk reads that the way it freezes a chat (see [Chats](../chats/README.md#frozen-chats)): the run
 is **Frozen** when a step's agent isn't added in Settings › Providers, its module is turned off in
 Settings › Modules or didn't load, or its module no longer lists the step's model, and it
@@ -37,7 +42,9 @@ started), with the workflow it started with. **Restart Fresh** starts a new run 
 with the inputs the held one was started with, for the same issue, and stops the held one, leaving
 its worktree as it is; a workflow switched off since starts none. **Stop Run** ends it, as it would any run. While an agent it needs is signed
 out, it offers only that agent's page in Settings › Providers (and Stop Run), and opening the run
-checks the agent again.
+checks the agent again. A run held by an earlier version of Bruk, which saved where it stopped in
+a way this one can't read, can't go on from there: Resume or Retry Step fails it, saying so, and
+Restart Fresh starts the workflow again.
 
 ## Timed out runs
 
@@ -79,7 +86,7 @@ subagent Reviewer (reviewer-1) found"), and what the step and its subagents used
 
 Bruk counts the agent as signed out at once and checks it again, so its chats freeze, workflows
 with a step that uses it are held back, and intake passes over their issues, without waiting for
-the check. Other runs that could still reach a step that uses it keep going until the check
+the check. Other runs that will definitely reach a step that uses it keep going until the check
 answers: once it finds the agent signed out too, they stop before their next step, whatever kind it
 is, and one that reaches a step of the agent before that and finds it signed out itself is held at
 that step the same way. If the check finds the agent signed in after all (its sign-in error

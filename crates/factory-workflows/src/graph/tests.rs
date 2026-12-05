@@ -286,6 +286,97 @@ nodes:
     assert!(graph.node_at(&"fix/rescue".parse().unwrap()).is_some());
 }
 
+/// From any step, walking the graph gives the steps a run there will definitely reach: the rest of
+/// its loop's attempt and what comes after the loop, but never a loop's fallback step until the
+/// run is in it (BRUK-169).
+#[test]
+fn walking_from_a_step_gives_what_a_run_there_will_definitely_reach() {
+    let graph = compile(
+        "id: wf
+name: Wf
+nodes:
+  - { kind: agent_task, id: plan, name: Plan }
+  - kind: loop
+    id: fix
+    name: Fix
+    on_exhausted: go_to_fallback_step
+    fallback: { kind: composite, id: rescue, name: Rescue, uses: pair }
+    steps:
+      - { kind: agent_task, id: patch, name: Patch }
+      - { kind: composite, id: review, name: Review, uses: pair }
+      - { kind: shell_command, id: test, name: Test, command: cargo test }
+  - { kind: approval_gate, id: ship, name: Ship }
+",
+        &[(
+            "pair",
+            "id: pair
+name: Pair
+nodes:
+  - { kind: agent_task, id: look, name: Look }
+  - { kind: shell_command, id: note, name: Note, command: \"true\" }
+",
+        )],
+    );
+    assert_eq!(graph.problems(), []);
+    let at = |path: &str| graph.node_at(&path.parse().unwrap()).unwrap();
+    let from = |path: &str| paths(&graph, graph.walk_from(at(path)));
+    let regions = |ids: Vec<RegionId>| -> Vec<String> {
+        ids.into_iter()
+            .map(|id| graph.region(id).path.to_string())
+            .collect()
+    };
+
+    assert_eq!(paths(&graph, graph.walk()), from("plan"));
+    assert_eq!(
+        from("plan"),
+        [
+            "plan",
+            "fix/patch",
+            "fix/review/look",
+            "fix/review/note",
+            "fix/test",
+            "fix",
+            "ship",
+        ]
+    );
+    // Further on in an attempt, the steps before are behind it.
+    assert_eq!(from("fix/test"), ["fix/test", "fix", "ship"]);
+    assert_eq!(
+        from("fix/review/note"),
+        ["fix/review/note", "fix/test", "fix", "ship"]
+    );
+    // In the fallback step, the run fails once it is over.
+    assert_eq!(
+        from("fix/rescue/look"),
+        ["fix/rescue/look", "fix/rescue/note"]
+    );
+
+    // Only the loop's own steps are its attempt's; a composite's in it and what comes once an
+    // attempt is over aren't.
+    let fix = graph.node(at("fix/patch")).region;
+    assert_eq!(graph.attempt_loop(at("fix/patch")), fix);
+    assert_eq!(graph.attempt_loop(at("fix/test")), fix);
+    for path in ["plan", "fix/review/look", "fix", "fix/rescue/look", "ship"] {
+        assert_eq!(graph.attempt_loop(at(path)), None, "{path}");
+    }
+
+    assert_eq!(
+        regions(graph.regions_around(at("plan"))),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        regions(graph.regions_around(at("fix/rescue/note"))),
+        ["fix", "fix/rescue"]
+    );
+    assert_eq!(
+        regions(graph.fallback_loops(at("fix/rescue/note"))),
+        ["fix"]
+    );
+    for path in ["fix/test", "fix/review/look", "fix", "ship"] {
+        assert!(graph.fallback_loops(at(path)).is_empty(), "{path}");
+    }
+}
+
 #[test]
 fn a_composite_that_uses_itself_stays_a_step_and_keeps_the_workflow_from_running() {
     let (catalog, workflow) = catalog_with(

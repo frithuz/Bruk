@@ -1,12 +1,15 @@
 //! What a workflow run needs from its agents to go on, and where it stopped when one of them can't
 //! be reached (BRUK-105).
 //!
-//! A run stops before its next step, rather than failing at the step, as soon as a step it could
-//! still reach uses an agent or model that can't be reached: every step ahead counts, those behind
-//! conditions and in loops included, since nothing tells beforehand which of them won't run.
-//! [`agent_steps`] lists them, with the agent and model each runs with. A run held that way keeps
-//! a [`HeldRunRecord`]: the workflow it ran, the steps still ahead, and, once it had started, the
-//! [`RunResume`] it goes on from.
+//! A run stops before its next step, rather than failing at the step, as soon as a step it will
+//! definitely reach uses an agent or model that can't be reached (BRUK-169): every step on its
+//! way from where it is, taking each step to succeed, each gate to be approved and each loop to
+//! pass at once. A loop's steps count once the run reaches the loop, as its first attempt always
+//! runs, and a loop's fallback step only once it starts. [`definite_agent_steps`] lists them,
+//! with the agent and model each runs with, and [`agent_steps`] every agent step a run could
+//! reach. A run held that way keeps a [`HeldRunRecord`]: the workflow it ran, the steps still
+//! ahead, and, once it had started, the [`RunResume`] it goes on from, with its positions in its
+//! workflow's graph ([`RunPosition`]).
 //!
 //! A run whose agent step went quiet for the project's step timeout (BRUK-116) is held the same
 //! way, at that step rather than before it: its record says how long the step was quiet, and
@@ -27,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::definitions::{
     AgentTaskStepDef, BrukCatalog, LoopNodeDef, WorkflowDef, WorkflowNodeDef,
 };
+use crate::graph::{NodeId, WorkflowGraph};
 use crate::node_path::NodePath;
 use crate::step_context::{TemplateContext, step_provider_and_model};
 use crate::workflow_run::RunStepStatus;
@@ -40,7 +44,7 @@ pub struct StepAgent {
     pub model: Option<String>,
 }
 
-/// An agent step a run could still reach, with the agent and model it runs with.
+/// An agent step a run may reach, with the agent and model it runs with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStepRef {
     pub step_id: String,
@@ -87,6 +91,37 @@ impl StepAgentDefaults<'_> {
             agent: self.agent_of(step)?,
         })
     }
+}
+
+/// The agent steps a run of `graph`'s workflow at `from` will definitely reach, `from` itself
+/// included, in the order the workflow lists them: those on its straight-through walk from there
+/// ([`WorkflowGraph::walk_from`]). A loop's fallback step isn't among them until the run is in
+/// it. A run is held before its next step when one of them can't run.
+pub fn definite_agent_steps(
+    graph: &WorkflowGraph,
+    from: NodeId,
+    defaults: StepAgentDefaults<'_>,
+) -> Vec<AgentStepRef> {
+    graph
+        .walk_from(from)
+        .into_iter()
+        .filter_map(|node| match graph.node(node).step()? {
+            WorkflowNodeDef::AgentTask(step) => defaults.agent_step(step),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The agent steps a run of `graph`'s workflow will definitely reach from its start
+/// ([`definite_agent_steps`]): none for a workflow with no steps.
+pub fn definite_agent_steps_from_start(
+    graph: &WorkflowGraph,
+    defaults: StepAgentDefaults<'_>,
+) -> Vec<AgentStepRef> {
+    graph
+        .entry()
+        .map(|entry| definite_agent_steps(graph, entry, defaults))
+        .unwrap_or_default()
 }
 
 /// The agent steps `nodes` could run, in the order they come ([`visit_agent_steps`]).
@@ -196,8 +231,8 @@ pub struct HeldRunRecord {
     pub workflow: WorkflowDef,
     /// The step the run stopped before.
     pub before_step: HeldStep,
-    /// The agent steps the run could still reach when it stopped, which have to be reachable
-    /// for it to go on.
+    /// The agent steps the run would definitely reach when it stopped (BRUK-169), which have to be
+    /// reachable for it to go on.
     pub ahead: Vec<AgentStepRef>,
     /// Where the run goes on from; `None` for a run held before it started, which Resume starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,15 +305,14 @@ pub struct RunResume {
     pub diff_base_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_base_snapshot: Option<String>,
-    /// Its place in its workflow, outermost first.
-    pub frames: Vec<ResumeFrame>,
-    /// What the run's own steps render with: its inputs and its steps' outputs.
-    pub template: TemplateContext,
+    /// Where it is in its workflow's graph (BRUK-169): at the step it goes on with, with what that
+    /// step renders with and the attempts of the loops it is in. One position for now. Empty in a
+    /// record saved by a Bruk that walked a workflow's steps rather than running its graph, which
+    /// can't go on.
+    #[serde(default)]
+    pub positions: Vec<RunPosition>,
     /// The number, from 0, its run view gives the next step that runs.
     pub next_step_index: usize,
-    /// Where that step is in the workflow (BRUK-164); empty in a record an older Bruk saved.
-    #[serde(default, skip_serializing_if = "NodePath::is_empty")]
-    pub next_step_path: NodePath,
     pub total_tokens: u64,
     /// What the run has cost, in millionths of a dollar.
     pub total_cost_micros: u64,
@@ -302,25 +336,47 @@ pub struct RunResume {
     pub pending_settings: Option<StepSettingsChange>,
 }
 
-/// One level of where a run stopped in its workflow.
+/// Where a run is in its workflow's graph (BRUK-169): the step it runs next, what that step
+/// renders with, and the attempts of the loops it is in. The scheduler that runs the graph moves
+/// a run's positions from step to step, and a held run saves them to go on from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ResumeFrame {
-    /// In a list of steps (the workflow's or a composite's), before or inside its step `next`
-    /// (from 0).
-    Steps { next: usize },
-    /// Inside a composite step, whose steps render with `template`.
-    Composite { template: TemplateContext },
-    /// Inside a loop, in its attempt `attempt` (from 1), before or inside its step `next` (from
-    /// 0), with what the attempt's earlier steps gave.
-    Loop {
-        attempt: u32,
-        next: usize,
-        outputs: BTreeMap<String, String>,
-        last: LoopStepCapture,
-    },
-    /// Inside a loop that ran out of attempts, before or inside its fallback step.
-    LoopFallback,
+pub struct RunPosition {
+    /// The step it runs next, by its place in the workflow.
+    pub node: NodePath,
+    /// The template scopes it renders in, outermost first: the workflow's own (its inputs and its
+    /// steps' outputs), then that of each composite step it is in. The last is the step's own.
+    pub scopes: Vec<TemplateContext>,
+    /// The loops it is in, outermost first, each at its attempt.
+    pub loops: Vec<LoopAttempt>,
+}
+
+impl RunPosition {
+    /// The template scope the step at it renders in: the innermost of [`Self::scopes`].
+    pub fn scope(&self) -> &TemplateContext {
+        self.scopes
+            .last()
+            .expect("a position always has the workflow's own scope")
+    }
+
+    /// The template scope the step at it renders in, to change.
+    pub fn scope_mut(&mut self) -> &mut TemplateContext {
+        self.scopes
+            .last_mut()
+            .expect("a position always has the workflow's own scope")
+    }
+}
+
+/// A loop's attempt, as a run inside the loop is at it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopAttempt {
+    /// From 1.
+    pub attempt: u32,
+    /// What the attempt's steps gave so far, as `<step>.<field>`, which the loop's exit
+    /// conditions read.
+    pub outputs: BTreeMap<String, String>,
+    /// What the last of its steps that ran gave, which passes an attempt when the loop has no exit
+    /// conditions.
+    pub last: LoopStepCapture,
 }
 
 /// What the last step a loop ran gave, which decides whether the loop is done.
@@ -437,6 +493,67 @@ nodes:
         );
     }
 
+    /// A run will definitely reach the agent steps on its way from where it is, a loop's included
+    /// once it reaches the loop, but not a loop's fallback step until it's in it, nor the steps
+    /// it has passed.
+    #[test]
+    fn the_agent_steps_a_run_will_definitely_reach_leave_out_a_loops_fallback_until_it_starts() {
+        let (catalog, workflow) = catalog_with(
+            "id: wf
+name: Wf
+nodes:
+  - { kind: agent_task, id: plan, name: Plan, provider: codex }
+  - kind: loop
+    id: fix
+    name: Fix
+    on_exhausted: go_to_fallback_step
+    fallback: { kind: agent_task, id: rescue, name: Rescue, model: claude-rescue }
+    steps:
+      - { kind: agent_task, id: patch, name: Patch }
+      - { kind: shell_command, id: test, name: Test, command: make test }
+  - { kind: composite, id: review, name: Review, uses: look-once }
+",
+            &[(
+                "look-once",
+                "id: look-once\nname: Look once\nnodes:\n  - { kind: agent_task, id: look, name: Look }\n",
+            )],
+        );
+        let claude = AgentProviderId::from_static("claude");
+        let defaults = StepAgentDefaults {
+            catalog: &catalog,
+            default_provider: &claude,
+            model_override: None,
+        };
+        let graph = WorkflowGraph::compile(&workflow, &catalog);
+        let ids = |steps: Vec<AgentStepRef>| -> Vec<String> {
+            steps.into_iter().map(|step| step.step_id).collect()
+        };
+        let at = |path: &str| graph.node_at(&path.parse().unwrap()).unwrap();
+
+        // From the start: every agent step but the fallback's, which a run could still reach.
+        assert_eq!(
+            ids(definite_agent_steps_from_start(&graph, defaults)),
+            ["plan", "patch", "look"]
+        );
+        assert_eq!(
+            ids(agent_steps(&workflow.nodes, defaults)),
+            ["plan", "patch", "rescue", "look"]
+        );
+        // Inside the loop, the rest of the attempt and what comes after it.
+        assert_eq!(
+            ids(definite_agent_steps(&graph, at("fix/test"), defaults)),
+            ["look"]
+        );
+        // In the fallback step, only it: the run fails once it's done.
+        let rescue = definite_agent_steps(&graph, at("fix/rescue"), defaults);
+        assert_eq!(ids(rescue.clone()), ["rescue"]);
+        assert_eq!(rescue[0].agent.model.as_deref(), Some("claude-rescue"));
+        assert_eq!(
+            ids(definite_agent_steps(&graph, at("review/look"), defaults)),
+            ["look"]
+        );
+    }
+
     #[test]
     fn a_held_run_record_reads_back_as_it_was_saved() {
         let (_, workflow) = catalog_with(
@@ -450,6 +567,7 @@ nodes:
         template
             .step_outputs
             .insert("build.output".to_owned(), "ok".to_owned());
+        template.loop_attempt = Some(2);
         let record = HeldRunRecord {
             task: "Fix it".to_owned(),
             issue_number: Some(7),
@@ -474,18 +592,20 @@ nodes:
                 is_isolated_worktree: true,
                 diff_base_commit: Some("abc".to_owned()),
                 diff_base_snapshot: None,
-                frames: vec![
-                    ResumeFrame::Steps { next: 2 },
-                    ResumeFrame::Loop {
+                positions: vec![RunPosition {
+                    node: "fix/plan".parse().unwrap(),
+                    scopes: vec![template],
+                    loops: vec![LoopAttempt {
                         attempt: 2,
-                        next: 1,
                         outputs: BTreeMap::from([("patch.status".to_owned(), "ok".to_owned())]),
-                        last: LoopStepCapture::default(),
-                    },
-                ],
-                template,
+                        last: LoopStepCapture {
+                            exit_code: 1,
+                            output: "not yet".to_owned(),
+                            ..LoopStepCapture::default()
+                        },
+                    }],
+                }],
                 next_step_index: 3,
-                next_step_path: "fix/plan".parse().unwrap(),
                 total_tokens: 120,
                 total_cost_micros: 5_000,
                 cost_is_estimate: true,
@@ -548,13 +668,22 @@ nodes:
         let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(older["before_step"]["path"], "fix/plan");
         older["before_step"].as_object_mut().unwrap().remove("path");
-        older["resume"]
-            .as_object_mut()
-            .unwrap()
-            .remove("next_step_path");
         let older = serde_json::from_value::<HeldRunRecord>(older).unwrap();
         assert!(older.before_step.path.is_empty());
-        assert!(older.resume.unwrap().next_step_path.is_empty());
+        // And one saved before BRUK-169, by a Bruk that walked the workflow's steps, as one with
+        // no positions, whatever it kept of where it stopped then.
+        let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(older["resume"]["positions"][0]["node"], "fix/plan");
+        let resume = older["resume"].as_object_mut().unwrap();
+        resume.remove("positions");
+        resume.insert(
+            "frames".to_owned(),
+            serde_json::json!([{ "kind": "steps", "next": 2 }]),
+        );
+        resume.insert("template".to_owned(), serde_json::json!({}));
+        resume.insert("next_step_path".to_owned(), serde_json::json!("fix/plan"));
+        let older = serde_json::from_value::<HeldRunRecord>(older).unwrap();
+        assert_eq!(older.resume.unwrap().positions, []);
         // And one saved before BRUK-128 reads without it, so Retry Step runs its step as it did.
         let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
         older["resume"]

@@ -1,9 +1,9 @@
-//! Workflow runs held before a step (BRUK-105): frozen, because a step they could still reach
+//! Workflow runs held before a step (BRUK-105): frozen, because a step they will definitely reach
 //! uses an agent or model that can't be reached, or waiting for that step's agent to be signed in
 //! (or installed) again.
 //!
-//! A run stops before its next step as soon as a step it could still reach can't run, instead of
-//! failing when it gets there: the runner looks before each step at which agents and models can't
+//! A run stops before its next step as soon as a step it will definitely reach can't run
+//! (BRUK-169), instead of failing when it gets there: the runner looks before each step at which agents and models can't
 //! run ([`factory_runner::RunAccess`]), which [`watch_run_access`] keeps up to date for every run
 //! still going, from the same reading of Bruk's settings a chat is frozen by
 //! ([`Core::chat_lock`]), except that a sign-out a session or turn found counts only once the
@@ -89,7 +89,8 @@ pub(crate) struct HeldRun {
 }
 
 impl HeldRun {
-    /// The first step it could still reach that can't run now, with why, as Bruk's settings say.
+    /// The first step it would definitely reach that can't run now, with why, as Bruk's settings
+    /// say.
     fn locked_step(&self, core: &Core) -> Option<(AgentStepRef, ChatLock)> {
         core.first_locked_step(&self.record.ahead)
     }
@@ -358,7 +359,7 @@ impl HeldRun {
 /// Where a run is held: before its step, or at it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeldAt {
-    /// Before its step, which a step it could still reach can't run (BRUK-105).
+    /// Before its step, which a step it will definitely reach can't run (BRUK-105).
     Before,
     /// At its step, whose agent went quiet for the project's step timeout (BRUK-116).
     TimedOut,
@@ -1200,8 +1201,8 @@ fn end_held_run(
 
 /// Keeps every run still going told which agents and models can't run a step now, as Bruk's
 /// settings change: agents added and removed, modules turned on and off, agents signing in and
-/// out, and the models they list. A run stops before its next step once one it could still reach
-/// can't (BRUK-105). Call it once, from inside the window.
+/// out, and the models they list. A run stops before its next step once one it will definitely
+/// reach can't (BRUK-105, BRUK-169). Call it once, from inside the window.
 pub fn watch_run_access() {
     effect(move || {
         // What a run's agents can reach is read from the preferences (the agents added, their last

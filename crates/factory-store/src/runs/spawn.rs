@@ -275,7 +275,8 @@ pub(crate) fn workflow_switched_off(
 /// Why a run wasn't started.
 #[derive(Clone, Debug)]
 pub(crate) enum NotStarted {
-    /// Its workflow is held back: a step it could reach can't run now (BRUK-106).
+    /// Its workflow is held back: a step a run of it will definitely reach can't run now
+    /// (BRUK-106).
     HeldBack(WorkflowHold),
     /// Its workflow is switched off in Project Settings › Workflows.
     SwitchedOff(String),
@@ -337,8 +338,8 @@ pub(crate) fn not_for_issues_message(workflow: &str, reason: &str) -> String {
 
 /// Starts a real run of a workflow with `inputs` (see [`resolve_run_inputs`]). A workflow
 /// switched off in Project Settings › Workflows doesn't start a run, however the run is started,
-/// and neither does one with a step it could reach whose agent or model can't be reached, or
-/// whose agent needs signing in again (BRUK-106).
+/// and neither does one with a step a run of it will definitely reach whose agent or model can't
+/// be reached, or whose agent needs signing in again (BRUK-106).
 pub(crate) fn spawn_real_workflow_run(
     project_name: &str,
     workflow_id_or_name: &str,

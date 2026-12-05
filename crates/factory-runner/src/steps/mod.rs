@@ -1,10 +1,11 @@
 //! The kinds of step a workflow runs: agent, shell, approval gate, issue, pull request and module
 //! steps, one file each. Every kind runs on its own behind one signature ([`Step::run`]): the
 //! run's step environment ([`StepEnv`]) and the step's definition in, the step's result
-//! ([`StepResult`]) out. A step knows nothing of where it is in the workflow: the walk over the
-//! workflow (`lib.rs`) numbers it, holds the run before it when it can't run or finish, says what
-//! the run could still reach when the step holds the run at itself, and keeps what the step gave
-//! for the steps after it.
+//! ([`StepResult`]) out. A step knows nothing of where it is in the workflow: the runner
+//! (`lib.rs`), going through the workflow's graph as its scheduler says (`scheduler.rs`), numbers
+//! it, holds the run before it when it can't run or finish, says what the run will definitely
+//! reach when the step holds the run at itself, and keeps what the step gave for the steps after
+//! it.
 
 use std::{collections::BTreeMap, path::Path, sync::mpsc};
 
@@ -104,7 +105,8 @@ impl StepEnv<'_> {
     }
 }
 
-/// What a step runs as besides its definition, as the walk over the workflow gives it.
+/// What a step runs as besides its definition, as the runner gives it from where the run is in its
+/// workflow's graph.
 pub(crate) struct StepInput<'a> {
     /// Its number in the run, which its events carry.
     pub(crate) index: usize,
@@ -122,8 +124,8 @@ pub(crate) struct StepInput<'a> {
 /// How a step ended.
 pub(crate) struct StepResult {
     /// What it gave, or why it failed, stopped or held the run. A step that holds the run at
-    /// itself leaves the agent steps the run could still reach
-    /// ([`RunHeldAt::ahead`](crate::RunHeldAt::ahead)) to the walk.
+    /// itself leaves the agent steps the run will definitely reach
+    /// ([`RunHeldAt::ahead`](crate::RunHeldAt::ahead)) to the runner.
     pub(crate) outcome: Result<StepOutput, RunnerError>,
     /// What it changed in the agents' settings, hooks or rules (BRUK-154), however it ended: the
     /// run stops before its next agent step until someone keeps the change or undoes it.

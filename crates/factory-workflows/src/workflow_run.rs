@@ -45,8 +45,8 @@ pub enum RunExecutionState {
     Succeeded,
     Failed,
     Stopped,
-    /// Stopped before its next step because an agent or model a step it could still reach uses
-    /// can't be reached (BRUK-105). Its finished steps, their outputs and its worktree stay, and
+    /// Stopped before its next step because an agent or model a step it will definitely reach uses
+    /// can't be reached (BRUK-105, BRUK-169). Its finished steps, their outputs and its worktree stay, and
     /// Resume goes on from that step once everything is reachable again. Or held, the same way, at
     /// a read-only step that moved its checkout in a way Bruk doesn't undo (BRUK-131), which Retry
     /// Step runs again.

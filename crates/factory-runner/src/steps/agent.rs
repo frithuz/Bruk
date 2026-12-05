@@ -2329,14 +2329,13 @@ fn time_out_step(
             needs_sign_in: false,
             cause,
         },
-        // What comes after the step is for the walk to say.
+        // What comes after the step is for the runner to say.
         ahead: Vec::new(),
         quiet: Some(quiet),
         quiet_subagents: transcript.quiet_subagents.clone(),
         signed_out: false,
         moved: None,
         settings_changed: false,
-        frames: Vec::new(),
     }))
 }
 
@@ -2386,14 +2385,13 @@ fn hold_before_session(
             },
         },
         hold,
-        // What comes after the step is for the walk to say.
+        // What comes after the step is for the runner to say.
         ahead: Vec::new(),
         quiet: None,
         quiet_subagents: Vec::new(),
         signed_out: false,
         moved: None,
         settings_changed: false,
-        frames: Vec::new(),
     }))
 }
 
@@ -2473,14 +2471,13 @@ fn hold_moved_step(
             needs_sign_in: false,
             cause,
         },
-        // What comes after the step is for the walk to say.
+        // What comes after the step is for the runner to say.
         ahead: Vec::new(),
         quiet: None,
         quiet_subagents: Vec::new(),
         signed_out: false,
         moved: Some(moved),
         settings_changed: false,
-        frames: Vec::new(),
     }))
 }
 
@@ -2572,14 +2569,13 @@ fn sign_in_step(
             needs_sign_in: true,
             cause,
         },
-        // What comes after the step is for the walk to say.
+        // What comes after the step is for the runner to say.
         ahead: Vec::new(),
         quiet: None,
         quiet_subagents: Vec::new(),
         signed_out: true,
         moved: None,
         settings_changed: false,
-        frames: Vec::new(),
     }))
 }
 

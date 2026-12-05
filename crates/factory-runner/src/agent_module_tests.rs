@@ -49,7 +49,7 @@ use secrecy::SecretString;
 
 use factory_workflows::{
     node_path::NodePath,
-    run_hold::{HeldStep, ResumeFrame, StepAgent},
+    run_hold::{HeldStep, LoopAttempt, RunPosition, RunResume, StepAgent},
 };
 
 use crate::{
@@ -2623,6 +2623,14 @@ fn held(events: &[RunnerEvent]) -> RunHoldReport {
         .expect("the run was held")
 }
 
+/// The one position a held run goes on from (BRUK-169).
+fn held_position(resume: &RunResume) -> &RunPosition {
+    match resume.positions.as_slice() {
+        [position] => position,
+        other => panic!("a held run goes on from one position: {other:?}"),
+    }
+}
+
 /// Claude, with whatever model its agent picks, can't run a step: frozen, or needing sign-in.
 fn claude_held(needs_sign_in: bool) -> BTreeMap<StepAgent, AgentHold> {
     BTreeMap::from([(
@@ -2726,6 +2734,88 @@ fn a_run_with_an_unreachable_step_ahead_never_starts() {
     );
 }
 
+/// A run whose loop's fallback step uses an agent that can't be reached starts, as it may never
+/// go there; it stops before the fallback step only once its loop runs out of attempts, and goes
+/// on from it once the agent is back (BRUK-169).
+#[test]
+fn a_run_holds_for_a_loops_fallback_agent_only_once_it_goes_to_the_fallback_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(temp.path(), caps(), ends_well());
+    let runtime_root = temp.path().join("rt");
+    let nodes = vec![
+        WorkflowNodeDef::Loop(LoopNodeDef {
+            id: "fix".to_owned(),
+            name: "Fix".to_owned(),
+            repeat: LoopRepeatMode::UntilCheckPasses,
+            max_attempts: 1,
+            wait_between: LoopWaitBetween::None,
+            pass_previous_outputs: false,
+            discard_file_changes: false,
+            exit_conditions: Vec::new(),
+            on_exhausted: LoopExhaustedAction::GoToFallbackStep,
+            fallback: Some(Box::new(agent_step("rescue", None, "Rescue", &[]))),
+            steps: vec![shell("test", "echo tested >> tested.txt; exit 1")],
+        }),
+        shell("after", "echo after > after.txt"),
+    ];
+    let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    req.access.set(claude_held(false));
+
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Frozen, "{error:?}");
+    assert_eq!(started_paths(&events), ["fix/test"]);
+    assert!(
+        lock(&rec.starts).is_empty(),
+        "the fallback step never started"
+    );
+    let report = held(&events);
+    assert_eq!(
+        report.before,
+        HeldStep {
+            index: 1,
+            title: "Step rescue".to_owned(),
+            path: path("fix/rescue"),
+        }
+    );
+    assert_eq!(report.blocked.step_id, "rescue");
+    let ahead: Vec<&str> = report
+        .ahead
+        .iter()
+        .map(|step| step.step_id.as_str())
+        .collect();
+    assert_eq!(ahead, ["rescue"]);
+    let resume = report.resume.clone().expect("it can go on");
+    let position = held_position(&resume);
+    assert_eq!(position.node, path("fix/rescue"));
+    assert_eq!(position.loops.len(), 1);
+    assert_eq!(position.scope().loop_attempt, None);
+
+    // With Claude back, it goes on at the fallback step, after which the run fails, as the loop
+    // ran out of attempts.
+    let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    let error = error.expect("it says why");
+    assert!(error.contains("loop 'Fix' exhausted 1 attempts"), "{error}");
+    assert_eq!(started_paths(&events), ["fix/rescue"]);
+    assert_eq!(rec.prompt_texts(), ["Rescue"]);
+    assert!(notices(&events, 1).contains(
+        &"'Fix' ran out of its 1 attempt, so its fallback step 'Step rescue' ran. The run stops \
+          here, failed."
+            .to_owned()
+    ));
+    assert_eq!(
+        fs::read_to_string(repo.join("tested.txt")).unwrap(),
+        "tested\n"
+    );
+    assert!(!repo.join("after.txt").exists());
+}
+
 /// A run whose agent ahead is lost while it waits at a gate stops before its next step, keeping
 /// what its steps gave and its worktree; resumed with access back, it goes on from that step in
 /// the same worktree, rendering with the earlier steps' outputs, and its steps keep their
@@ -2773,11 +2863,14 @@ fn a_run_stops_before_its_next_step_once_an_agent_ahead_is_lost_and_goes_on_from
     let worktree = runtime_root.join("worktree");
     assert_eq!(resume.working_dir, worktree);
     assert!(resume.is_isolated_worktree);
-    assert_eq!(resume.frames, [ResumeFrame::Steps { next: 2 }]);
+    // It goes on from its position at the agent step, with what the steps before it gave.
+    let position = held_position(&resume);
+    assert_eq!(position.node, path("work"));
+    assert_eq!(position.loops, []);
     assert_eq!(resume.next_step_index, 2);
     assert_eq!(
-        resume
-            .template
+        position
+            .scope()
             .step_outputs
             .get("build.output")
             .map(String::as_str),
@@ -2924,7 +3017,7 @@ fn a_module_turned_off_as_the_step_opens_its_session_holds_the_run_before_it() {
     let resume = report.resume.clone().expect("it can go on");
     assert_eq!(resume.next_step_index, 1);
     assert_eq!(resume.held_at_step, None);
-    assert_eq!(resume.frames, [ResumeFrame::Steps { next: 1 }]);
+    assert_eq!(held_position(&resume).node, path("work"));
     // The step never finished, and never reached its agent.
     assert!(
         !events
@@ -3002,18 +3095,21 @@ fn a_run_stopped_inside_a_loop_goes_on_in_the_same_attempt() {
     // It names the step it stopped before by its place in the loop (BRUK-164).
     assert_eq!(report.before.path, path("again/work"));
     let resume = report.resume.expect("it can go on");
-    assert_eq!(resume.next_step_path, path("again/work"));
-    assert_eq!(resume.frames.len(), 2);
-    assert_eq!(resume.frames[0], ResumeFrame::Steps { next: 0 });
-    assert!(matches!(
-        resume.frames[1],
-        ResumeFrame::Loop {
-            attempt: 1,
-            next: 2,
-            ..
-        }
-    ));
-    assert_eq!(resume.template.loop_attempt, Some(1));
+    // Its position is at the step, in the loop's first attempt, with what the attempt's steps
+    // before it gave.
+    let position = held_position(&resume);
+    assert_eq!(position.node, path("again/work"));
+    assert_eq!(position.scopes.len(), 1);
+    assert_eq!(position.scope().loop_attempt, Some(1));
+    let [attempt] = position.loops.as_slice() else {
+        panic!("one loop: {:?}", position.loops);
+    };
+    assert_eq!(attempt.attempt, 1);
+    assert_eq!(
+        attempt.outputs.get("check.status").map(String::as_str),
+        Some("ok")
+    );
+    assert!(attempt.outputs.contains_key("count.exit_code"));
 
     let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
     req.resume = Some(resume);
@@ -3092,7 +3188,11 @@ fn a_run_held_inside_a_composite_names_the_step_by_its_place_in_it() {
         Some(&path("review/work"))
     );
     let resume = report.resume.expect("it can go on");
-    assert_eq!(resume.next_step_path, path("review/work"));
+    // Its position keeps the composite's scope inside the workflow's.
+    let position = held_position(&resume);
+    assert_eq!(position.node, path("review/work"));
+    assert_eq!(position.scopes.len(), 2);
+    assert!(position.scope().step_outputs.contains_key("check.output"));
 
     let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
     req.catalog = catalog;
@@ -3145,17 +3245,13 @@ fn a_run_held_during_a_loops_wait_goes_straight_to_the_next_attempt_after_a_rest
     assert_eq!(report.before.index, 1);
     assert_eq!(report.before.path, path("again/work"));
     let resume = report.resume.expect("it can go on");
+    let position = held_position(&resume);
+    assert_eq!(position.node, path("again/work"));
     assert!(matches!(
-        resume.frames.as_slice(),
-        [
-            ResumeFrame::Steps { next: 0 },
-            ResumeFrame::Loop {
-                attempt: 2,
-                next: 0,
-                ..
-            }
-        ]
+        position.loops.as_slice(),
+        [LoopAttempt { attempt: 2, outputs, .. }] if outputs.is_empty()
     ));
+    assert_eq!(position.scope().loop_attempt, Some(2));
     // Saved with its record, as Bruk keeps it across a restart, and read back.
     let resume = serde_json::from_str(&serde_json::to_string(&resume).unwrap()).unwrap();
 
@@ -3175,55 +3271,73 @@ fn a_run_held_during_a_loops_wait_goes_straight_to_the_next_attempt_after_a_rest
     assert_eq!(rec.prompt_texts(), ["Attempt 1", "Attempt 2"]);
 }
 
-/// A run can't go on from where it stopped once its workflow no longer has the steps it stopped
-/// among: it fails saying so, rather than running other steps.
+/// A run can't go on from where it stopped once its workflow no longer has the step it stopped at,
+/// in the blocks it stopped in, nor from where a Bruk that walked workflows rather than running
+/// their graph said it stopped: it fails saying so, rather than running other steps.
 #[test]
 fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
-    let mut req = module_request(
-        &repo,
-        vec![shell("only", "echo only > only.txt")],
-        temp.path().join("rt"),
-        AgentModules::none(),
-    );
-    req.resume = Some(factory_workflows::run_hold::RunResume {
-        working_dir: repo.clone(),
-        branch_name: String::new(),
-        is_isolated_worktree: false,
-        diff_base_commit: None,
-        diff_base_snapshot: None,
-        frames: vec![
-            ResumeFrame::Steps { next: 0 },
-            ResumeFrame::Loop {
-                attempt: 1,
-                next: 0,
-                outputs: BTreeMap::new(),
-                last: Default::default(),
-            },
-        ],
-        template: Default::default(),
-        next_step_index: 0,
-        next_step_path: NodePath::new(),
-        total_tokens: 0,
-        total_cost_micros: 0,
-        cost_is_estimate: false,
-        estimated_cost_micros: 0,
-        cost_unreported: false,
-        elapsed_ms: 0,
-        held_at_step: None,
-        pending_settings: None,
-    });
-    let events = run_with(req, |_, _| {});
-    let (status, error, _, _) = run_finished(&events);
-    assert_eq!(status, RunExecutionState::Failed);
-    let error = error.unwrap();
-    assert!(
-        error.contains("this run can't go on from where it stopped: it stopped in a loop"),
-        "{error}"
-    );
-    assert!(!repo.join("only.txt").exists());
+    let in_a_loop = RunPosition {
+        node: path("again/work"),
+        scopes: vec![TemplateContext::default()],
+        loops: vec![LoopAttempt {
+            attempt: 1,
+            ..LoopAttempt::default()
+        }],
+    };
+    let only_in_a_loop = RunPosition {
+        node: path("only"),
+        ..in_a_loop.clone()
+    };
+    for (positions, why) in [
+        (
+            vec![in_a_loop],
+            "it stopped at 'again/work', a step its workflow no longer has",
+        ),
+        (
+            vec![only_in_a_loop],
+            "it stopped at 'only', which its workflow now has in other blocks",
+        ),
+        (
+            Vec::new(),
+            "the Bruk that held it saved where it stopped in a way this one can't read",
+        ),
+    ] {
+        let mut req = module_request(
+            &repo,
+            vec![shell("only", "echo only > only.txt")],
+            temp.path().join("rt"),
+            AgentModules::none(),
+        );
+        req.resume = Some(RunResume {
+            working_dir: repo.clone(),
+            branch_name: String::new(),
+            is_isolated_worktree: false,
+            diff_base_commit: None,
+            diff_base_snapshot: None,
+            positions,
+            next_step_index: 0,
+            total_tokens: 0,
+            total_cost_micros: 0,
+            cost_is_estimate: false,
+            estimated_cost_micros: 0,
+            cost_unreported: false,
+            elapsed_ms: 0,
+            held_at_step: None,
+            pending_settings: None,
+        });
+        let events = run_with(req, |_, _| {});
+        let (status, error, _, _) = run_finished(&events);
+        assert_eq!(status, RunExecutionState::Failed);
+        assert_eq!(
+            error.as_deref(),
+            Some(format!("this run can't go on from where it stopped: {why}").as_str())
+        );
+        assert!(started_steps(&events).is_empty());
+        assert!(!repo.join("only.txt").exists());
+    }
 }
 
 // ---- Steps that go quiet (BRUK-116) ----------------------------------------------------------
@@ -3314,18 +3428,19 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
         Some("work")
     );
     let resume = report.resume.clone().expect("it can go on");
-    assert_eq!(resume.frames, [ResumeFrame::Steps { next: 1 }]);
+    let position = held_position(&resume);
+    assert_eq!(position.node, path("work"));
     assert_eq!(resume.next_step_index, 1);
     assert_eq!(resume.total_cost_micros, 30_000);
     assert_eq!(
-        resume
-            .template
+        position
+            .scope()
             .step_outputs
             .get("build.output")
             .map(String::as_str),
         Some("built")
     );
-    assert!(!resume.template.step_outputs.contains_key("work.output"));
+    assert!(!position.scope().step_outputs.contains_key("work.output"));
     // The run view says so.
     assert_eq!(view.execution_state, RunExecutionState::TimedOut);
     assert_eq!(view.steps[1].status, RunStepStatus::TimedOut);
@@ -3360,9 +3475,10 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
 
 /// An agent step runs on its own: one whose agent goes quiet holds the run at itself, under the
 /// number it was given and with what it used counted toward the run, and leaves the agent steps the
-/// run could still reach to the walk over the workflow, which knows what comes after it.
+/// run will definitely reach to the runner, which knows what comes after it from the graph.
 #[test]
-fn an_agent_step_run_on_its_own_holds_the_run_at_itself_and_leaves_what_comes_after_to_the_walk() {
+fn an_agent_step_run_on_its_own_holds_the_run_at_itself_and_leaves_what_comes_after_to_the_runner()
+{
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
@@ -3395,7 +3511,7 @@ fn an_agent_step_run_on_its_own_holds_the_run_at_itself_and_leaves_what_comes_af
 }
 
 /// An agent step run on its own gives back what its turn changed in the agents' settings, hooks or
-/// rules (BRUK-154), for the walk over the workflow to hold the run before its next agent step.
+/// rules (BRUK-154), for the runner to hold the run before its next agent step.
 #[test]
 fn an_agent_step_run_on_its_own_gives_back_what_it_changed_in_the_agents_settings() {
     let temp = tempfile::tempdir().unwrap();
@@ -3619,11 +3735,16 @@ fn a_signed_out_turn_holds_its_run_as_needing_sign_in_and_retry_step_runs_it_aga
     );
     assert_eq!(report.blocked.step_id, "work");
     let resume = report.resume.clone().expect("it can go on");
-    assert_eq!(resume.frames, [ResumeFrame::Steps { next: 1 }]);
+    assert_eq!(held_position(&resume).node, path("work"));
     assert_eq!(resume.next_step_index, 1);
     assert_eq!(resume.total_cost_micros, 10_000);
     assert_eq!(resume.held_at_step, Some(RunStepStatus::NeedsSignIn));
-    assert!(!resume.template.step_outputs.contains_key("work.output"));
+    assert!(
+        !held_position(&resume)
+            .scope()
+            .step_outputs
+            .contains_key("work.output")
+    );
     // The run view says so.
     assert_eq!(view.execution_state, RunExecutionState::NeedsSignIn);
     assert_eq!(view.steps[1].status, RunStepStatus::NeedsSignIn);
@@ -4081,7 +4202,11 @@ fn a_step_that_changes_the_agents_settings_holds_the_run_before_its_next_agent_s
             );
             let resume = report.resume.expect("it can go on");
             assert_eq!(resume.next_step_index, 2, "{case}");
-            assert_eq!(resume.frames, [ResumeFrame::Steps { next: 2 }], "{case}");
+            assert_eq!(
+                held_position(&resume).node,
+                NodePath::new().child("next"),
+                "{case}"
+            );
             let pending = resume.pending_settings.expect("the change is pending");
             assert_eq!(pending.step, "Step change");
             assert_eq!(pending.agent, "Claude");

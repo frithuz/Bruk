@@ -141,8 +141,30 @@ run from starting (`WorkflowGraph::refusal`); the others are warnings. The runne
 workflow once, refuses it on one of those, and lists the steps the run plans to run from the
 graph's straight-through walk (`WorkflowGraph::planned_steps`). `BrukCatalog::validate` and the
 editor's `validate_with_catalog` report the problems of each workflow's graph, and of each
-composite's. The runner still runs a workflow by walking its steps, until it runs the graph
-(BRUK-169).
+composite's.
+
+The runner runs the graph (BRUK-169). A run's positions in it (`RunPosition`) stay on the run's
+own thread: each is the node the run is at, the template scopes it renders with (the workflow's,
+then one for each composite it is in) and the attempt of each loop it is in, with what that
+attempt's steps gave. `factory-runner/src/scheduler.rs` is a pure function of those: `start` and
+`resume` give the first steps to start, and `advance` takes a position and how its step ended
+and gives the new positions and the steps to start, the loop attempts to begin on the way (a loop
+waits its `wait_between` and discards its changes before each), or how the run ends. It follows
+the edges: in and out of regions it opens and closes their scopes (a composite's inputs, its
+outputs into the scope around it), at a loop's check it judges the attempt and goes back, on or
+along the failure edge, and a step's failure fails the run, wrapped by each loop whose fallback
+step it was in. It has its own tests, which run no step. The runner (`GraphRun` in `lib.rs`)
+starts each step it gives through the step code (`steps/`), one position at a time for now
+(branches and lanes come later), and sets the run's status through `end_status`.
+
+Before each step, the run holds for an agent or model that can't be reached only when a step it
+will definitely reach uses it (`definite_agent_steps`): those on the straight-through walk from
+the step (`WorkflowGraph::walk_from`), taking each step to succeed, each gate to be approved and
+each loop to pass. A loop's fallback step is off that walk until the run is in it, so it counts
+only once it starts; before the first step, and for a workflow held back from new runs, the walk
+starts at the graph's entry. A held run saves its positions in `RunResume`, and Resume and Retry
+Step go on from them once `scheduler::resume` finds the workflow still has each one's step in the
+same blocks; a run held by a Bruk that walked workflows saved none and can't go on.
 
 A graph draws as a `WorkflowDiagram` (`WorkflowGraph::diagram`, BRUK-168): its steps in order, and
 each loop and composite a block of its steps in rows (one row for now; lanes and cases will stack
