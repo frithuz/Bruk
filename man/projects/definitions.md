@@ -149,17 +149,23 @@ runs already going finish.
 
 ### Steps
 
-Each step has a `kind`, an `id` (lowercase letters, digits, `-` and `_`) and a `name`. A prompt,
-body or title can bring in `{{ inputs.<name> }}` and what an earlier step gave:
+Each step has a `kind`, an `id` (lowercase letters, digits, `-` and `_`) and a `name`. No two of a
+workflow's steps have the same id, its loops and the steps inside them included, and no two of a
+composite's do (a composite's steps can share ids with the workflow's, as they're its own):
+Validate reports two that do, and Bruk doesn't run the workflow. A prompt, body or title can
+bring in `{{ inputs.<name> }}` and what an earlier step gave:
 `{{ steps.<id>.output }}`, and `.stdout`, `.stderr` and `.exit_code`. A `composite` step gives
 its composite's `outputs` instead (see [Composites](#composites)), a `module_step` also the
 outputs its type declares, and a `loop` or `set_issue_status` step gives nothing. An expression
 that names nothing becomes empty, and Validate warns about a `steps.<id>.<name>` that names no
 step the workflow runs itself (one inside a composite doesn't count) or an output that step
-doesn't give, such as a misspelt `steps.plan.ouput`. It checks a module step's outputs once the
-modules that are on have said what their step types give, and in a composite only the expressions
-that name one of its own steps, since a composite's steps can also read those of the workflow that
-runs it.
+doesn't give, such as a misspelt `steps.plan.ouput`. It also warns about one whose step doesn't
+always run before the step that reads it, which may get nothing: a later step, a later step of the
+loop both are in (the previous attempt's is `{{ loop.previous.<id>.<name> }}`), or a loop's
+fallback step, which runs only once the loop is out of attempts. It checks a module step's outputs
+once the modules that are on have said what their step types give, and in a composite only the
+expressions that name one of its own steps, since a composite's steps can also read those of the
+workflow that runs it.
 
 | `kind` | Keys | What it does |
 | --- | --- | --- |
@@ -193,7 +199,8 @@ of an attempt, even after Bruk restarted, starts it without waiting again. Out o
 what `on_exhausted` says: `fail_run` (unless set), `go_to_fallback_step` (the editor's "Run a step,
 then stop": runs its `fallback` step, to comment on the issue, say, and then the run fails with the
 loop's reason, without going on to the steps after the loop), `ask_approval` (waits in the Inbox
-for you to let the run go on or stop it) or `continue_next`. The fallback step's transcript says the
+for you to let the run go on or stop it) or `continue_next`. A `fixed_count` loop never runs out of
+attempts, so Validate warns that its fallback step never runs. The fallback step's transcript says the
 loop ran out and the run stops there. A fallback step that fails says so there too, and the run's error gives
 its error beside the loop's ("loop 'Fix until tests pass' exhausted 5 attempts; its fallback step
 'Report failure' failed: …"). Stopping the run during the fallback step stops it, as at any step.
@@ -204,6 +211,8 @@ A composite is steps a workflow runs as one step (`kind: composite`): `id` and `
 every composite file has, `description`, `inputs` as a workflow's (the step's `with` sets them;
 its steps see only these, not the workflow's inputs), `outputs` (by name, each filled in from its
 steps' when it ends, the first in alphabetical order also being the step's `output`), and `nodes`.
+A composite can use others, but not itself, directly or by way of another: Bruk doesn't run a
+workflow whose composites use themselves, and Validate reports it.
 
 ## bruk.yaml
 

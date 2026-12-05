@@ -1,9 +1,10 @@
 //! Layered Bruk workflow/agent/skill definitions (YAML + embedded builtins),
-//! visual workflow editor, workflows overview, dry-run engine, run view models,
-//! and per-step context compilation.
+//! the graph a workflow compiles into, visual workflow editor, workflows overview, dry-run engine,
+//! run view models, and per-step context compilation.
 
 pub mod definitions;
 pub mod engine;
+pub mod graph;
 pub mod node_path;
 pub mod repository_deny_rules;
 pub mod repository_hooks;
@@ -23,13 +24,17 @@ pub use definitions::{
     ConditionStepDef, DefinitionOrigin, DefinitionRef, DiagnosticSeverity, ISSUE_INPUT_FIELDS,
     ISSUE_INPUT_TYPE, InputParamDef, LoadedModuleInfo, LoopExitConditionDef, LoopNodeDef,
     ModuleDecl, ModuleDefinitions, ModuleSource, ModuleStepDef, OpenPullRequestStepDef,
-    PROJECT_NAMESPACE, RUN_TITLE_INPUT, ResolvedAgent, STEP_OUTPUTS, SetIssueStatusStepDef,
-    ShellCommandStepDef, SkillDef, StepOutputProblem, SubagentProblem, TRIGGERS_DO_NOTHING,
-    UndeclaredInput, UnloadedDefinition, UnloadedKind, WorkflowDef, WorkflowInputSpec,
-    WorkflowNodeDef, check_step_ids, invalid_module_steps, invalid_step_ids, issue_problem,
-    sync_project_workflows_from_catalog, validate_identifier,
+    PROJECT_NAMESPACE, RUN_TITLE_INPUT, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef,
+    SkillDef, SubagentProblem, TRIGGERS_DO_NOTHING, UndeclaredInput, UnloadedDefinition,
+    UnloadedKind, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef, check_step_ids,
+    invalid_module_steps, invalid_step_ids, issue_problem, sync_project_workflows_from_catalog,
+    validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
+pub use graph::{
+    EdgeKind, EdgeTarget, GraphEdge, GraphNode, GraphProblem, NodeId, NodeKind, Region, RegionId,
+    RegionKind, RunEnd, STEP_OUTPUTS, StepOutputProblem, WorkflowGraph, loop_exhausted_gate,
+};
 pub use node_path::{InvalidNodePath, NodePath};
 pub use repository_deny_rules::{ClaudeBrukDenials, claude_bruk_denial_warning};
 pub use repository_hooks::{ClaudeRepositoryHooks, claude_hook_warning};

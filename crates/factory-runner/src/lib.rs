@@ -37,10 +37,8 @@ use factory_types::{
     SubagentStatus,
 };
 use factory_workflows::{
-    definitions::{
-        ApprovalGateStepDef, BrukCatalog, CatalogError, CompositeStepDef, LoopNodeDef, WorkflowDef,
-        WorkflowNodeDef, check_step_ids,
-    },
+    definitions::{BrukCatalog, CompositeStepDef, LoopNodeDef, WorkflowDef, WorkflowNodeDef},
+    graph::{GraphProblem, WorkflowGraph, loop_exhausted_gate},
     node_path::NodePath,
     run_hold::{
         AgentStepRef, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
@@ -99,13 +97,13 @@ pub enum RunnerError {
     Secret(String),
     #[error("{0}")]
     Worktree(String),
-    #[error("this workflow can't run: its composites use themselves ({0})")]
-    CompositeCycle(String),
+    /// Its workflow's graph found something that keeps it from running (BRUK-167): its composites
+    /// use themselves, or a step's id isn't an identifier, which can't be trusted in anything
+    /// named after it, or is another step's.
+    #[error("this workflow can't run: {0}")]
+    InvalidWorkflow(GraphProblem),
     #[error("this workflow can't run: {0}")]
     UnsafeShellStep(factory_workflows::ShellStepProblem),
-    /// A step's id isn't an identifier, so it can't be trusted in anything named after it.
-    #[error("this workflow can't run: {0}")]
-    InvalidStepId(CatalogError),
     /// An agent step that ran through the agent's module failed.
     #[error("{0}")]
     AgentModule(String),
@@ -921,7 +919,9 @@ pub fn execute_workflow_blocking(
             .unwrap_or_else(std::env::temp_dir)
     });
     let _ = fs::create_dir_all(&runtime_root);
-    let planned = collect_planned_steps(&request.workflow.nodes, &request.catalog);
+    // The workflow's graph, compiled once: what the run plans to run, and whether it can.
+    let graph = WorkflowGraph::compile(&request.workflow, &request.catalog);
+    let planned = planned_steps(&graph);
     let resume = request.resume.clone();
 
     // A run that would stop before its first step doesn't start: nothing is checked out and no
@@ -932,17 +932,13 @@ pub fn execute_workflow_blocking(
         return finish_held_before_start(&request, &tx, planned, *held);
     }
 
-    // A workflow whose composites use themselves, whose step ids aren't identifiers, or whose
-    // shell steps would run untrusted text, fails before anything is set up, and a run that should
-    // be isolated but can't get its worktree fails before any step runs, rather than going ahead
-    // in the user's own checkout. (The catalog's composites had their step ids checked when they
-    // loaded.) A run that goes on from where it stopped works in the checkout it had.
-    let checkout = if let Some(chain) =
-        find_composite_cycle(&request.workflow.nodes, &request.catalog, &mut Vec::new())
-    {
-        Err(RunnerError::CompositeCycle(chain))
-    } else if let Err(err) = check_step_ids(&request.workflow.nodes) {
-        Err(RunnerError::InvalidStepId(err))
+    // A workflow its graph refuses (its composites use themselves, or a step's id isn't an
+    // identifier or is another's), or whose shell steps would run untrusted text, fails before
+    // anything is set up, and a run that should be isolated but can't get its worktree fails
+    // before any step runs, rather than going ahead in the user's own checkout. A run that goes on
+    // from where it stopped works in the checkout it had.
+    let checkout = if let Some(problem) = graph.refusal() {
+        Err(RunnerError::InvalidWorkflow(problem.clone()))
     } else if let Some(problem) =
         workflow_shell_step_problems(&request.workflow, Some(&request.catalog))
             .into_iter()
@@ -1065,7 +1061,6 @@ pub fn execute_workflow_blocking(
         },
         next_step_index: resume.as_ref().map_or(0, |r| r.next_step_index),
         pending_settings: resume.as_ref().and_then(|r| r.pending_settings.clone()),
-        composite_stack: Vec::new(),
         path: NodePath::new(),
         last_step: None,
         ahead: Vec::new(),
@@ -1419,8 +1414,6 @@ struct ExecutionCursor<'a> {
     /// What an agent step changed in the agents' settings that nobody has kept or put back yet
     /// (BRUK-154): the run stops before its next agent step while there is one.
     pending_settings: Option<StepSettingsChange>,
-    /// Canonical ids of the composites being executed, outermost first.
-    composite_stack: Vec<String>,
     /// Where the walk is in the workflow: the ids of the loops and composite steps it is in,
     /// outermost first (BRUK-164). Each step's events carry its own id under them.
     path: NodePath,
@@ -1805,6 +1798,7 @@ fn execute_composite(
     step: &CompositeStepDef,
     parent_ctx: &mut TemplateContext,
 ) -> Result<StepOutputCapture, RunnerError> {
+    // Its graph has opened it, so it doesn't use itself.
     let comp = cursor
         .env
         .request
@@ -1812,12 +1806,6 @@ fn execute_composite(
         .resolve_composite(&step.uses)
         .cloned()
         .ok_or_else(|| RunnerError::CompositeNotFound(step.uses.clone()))?;
-    let canonical = comp.canonical_id();
-    if cursor.composite_stack.contains(&canonical) {
-        let mut chain = cursor.composite_stack.clone();
-        chain.push(canonical);
-        return Err(RunnerError::CompositeCycle(chain.join(" → ")));
-    }
 
     // A composite a run stopped in goes on with what its steps had rendered with.
     let mut child_ctx = match cursor.take_resume_frame() {
@@ -1848,9 +1836,7 @@ fn execute_composite(
         }
     };
 
-    cursor.composite_stack.push(canonical);
     let result = execute_node_list(cursor, &comp.nodes, &mut child_ctx);
-    cursor.composite_stack.pop();
     if let Err(RunnerError::Held(mut at)) = result {
         at.frames.push(ResumeFrame::Composite {
             template: child_ctx,
@@ -2017,14 +2003,7 @@ fn execute_loop(
         LoopExhaustedAction::FailRun => Err(loop_exhausted(lp, max_attempts)),
         // The gate is the loop's own, so it is in the loop, as a fallback step is.
         LoopExhaustedAction::AskApproval => {
-            let gate = ApprovalGateStepDef {
-                id: format!("{}_exhausted", lp.id),
-                name: format!("{} exhausted", lp.name),
-                prompt: format!(
-                    "Loop '{}' reached {max_attempts} attempts without passing. Approve to continue anyway or stop.",
-                    lp.name
-                ),
-            };
+            let gate = loop_exhausted_gate(lp);
             run_step(cursor, &gate.id, &gate, ctx, None, None)
         }
         LoopExhaustedAction::ContinueNext => Ok(last_capture),
@@ -2384,111 +2363,41 @@ fn walk_workflow_secret_nodes(
 
 pub use factory_types::parse_unified_diff;
 
-fn collect_planned_steps(
-    nodes: &[WorkflowNodeDef],
-    catalog: &BrukCatalog,
-) -> Vec<PlannedStepSummary> {
-    let mut out = Vec::new();
-    collect_planned_steps_into(
-        nodes,
-        catalog,
-        &mut Vec::new(),
-        &mut NodePath::new(),
-        &mut out,
-    );
-    out
+/// The steps a run of `graph`'s workflow plans to run, as its run view lists them before it
+/// starts: those a run that goes straight through takes, each loop's once ([`WorkflowGraph::walk`]).
+fn planned_steps(graph: &WorkflowGraph) -> Vec<PlannedStepSummary> {
+    graph
+        .planned_steps()
+        .into_iter()
+        .filter_map(|node| Some(planned_step(&node.path, node.step()?)))
+        .collect()
 }
 
-/// Appends the steps `nodes` will run to `out`, expanding composites; `composite_stack` holds the
-/// composites being expanded, so one that uses itself is listed as a step instead of recursing.
-/// `path` is the block `nodes` are in, which their paths are under.
-fn collect_planned_steps_into(
-    nodes: &[WorkflowNodeDef],
-    catalog: &BrukCatalog,
-    composite_stack: &mut Vec<String>,
-    path: &mut NodePath,
-    out: &mut Vec<PlannedStepSummary>,
-) {
-    for node in nodes {
-        let (step_id, title, actor_badge) = match node {
-            WorkflowNodeDef::Composite(comp_step) => {
-                if let Some(comp) = catalog.resolve_composite(&comp_step.uses)
-                    && !composite_stack.contains(&comp.canonical_id())
-                {
-                    composite_stack.push(comp.canonical_id());
-                    path.push(&comp_step.id);
-                    collect_planned_steps_into(&comp.nodes, catalog, composite_stack, path, out);
-                    path.pop();
-                    composite_stack.pop();
-                    continue;
-                }
-                (
-                    &comp_step.id,
-                    &comp_step.name,
-                    format!("Composite · {}", comp_step.uses),
-                )
-            }
-            WorkflowNodeDef::Loop(lp) => {
-                path.push(&lp.id);
-                collect_planned_steps_into(&lp.steps, catalog, composite_stack, path, out);
-                path.pop();
-                continue;
-            }
-            WorkflowNodeDef::AgentTask(s) => (
-                &s.id,
-                &s.name,
-                s.agent.clone().unwrap_or_else(|| "Agent".to_owned()),
-            ),
-            WorkflowNodeDef::ShellCommand(s) => (&s.id, &s.name, "Shell".to_owned()),
-            WorkflowNodeDef::ApprovalGate(s) => (&s.id, &s.name, "You".to_owned()),
-            WorkflowNodeDef::CommentOnIssue(s) => (&s.id, &s.name, "Issue source".to_owned()),
-            WorkflowNodeDef::SetIssueStatus(s) => (&s.id, &s.name, "Issue source".to_owned()),
-            WorkflowNodeDef::OpenPullRequest(s) => (&s.id, &s.name, "GitHub PR".to_owned()),
-            WorkflowNodeDef::Condition(s) => (&s.id, &s.name, "Condition".to_owned()),
-            WorkflowNodeDef::ModuleStep(s) => (&s.id, &s.name, module_step_actor(&s.uses)),
-        };
-        out.push(PlannedStepSummary {
-            step_id: step_id.clone(),
-            node_path: path.child(step_id),
-            title: title.clone(),
-            actor_badge,
-            step_kind: node
-                .step_kind()
-                .map(|kind| kind.to_string())
-                .unwrap_or_default(),
-        });
-    }
-}
-
-/// The chain of composites that leads back to one already being expanded, if `nodes` (or the
-/// composites they use) contain one. Such a workflow would expand forever, so it isn't run.
-fn find_composite_cycle(
-    nodes: &[WorkflowNodeDef],
-    catalog: &BrukCatalog,
-    composite_stack: &mut Vec<String>,
-) -> Option<String> {
-    nodes.iter().find_map(|node| match node {
-        WorkflowNodeDef::Composite(step) => {
-            let comp = catalog.resolve_composite(&step.uses)?;
-            let id = comp.canonical_id();
-            if composite_stack.contains(&id) {
-                let mut chain = composite_stack.clone();
-                chain.push(id);
-                return Some(chain.join(" → "));
-            }
-            composite_stack.push(id);
-            let cycle = find_composite_cycle(&comp.nodes, catalog, composite_stack);
-            composite_stack.pop();
-            cycle
+/// How the run view lists `step`, at `path`, before the run starts.
+fn planned_step(path: &NodePath, step: &WorkflowNodeDef) -> PlannedStepSummary {
+    let actor_badge = match step {
+        WorkflowNodeDef::Composite(s) => format!("Composite · {}", s.uses),
+        WorkflowNodeDef::AgentTask(s) => s.agent.clone().unwrap_or_else(|| "Agent".to_owned()),
+        WorkflowNodeDef::ShellCommand(_) => "Shell".to_owned(),
+        WorkflowNodeDef::ApprovalGate(_) => "You".to_owned(),
+        WorkflowNodeDef::CommentOnIssue(_) | WorkflowNodeDef::SetIssueStatus(_) => {
+            "Issue source".to_owned()
         }
-        WorkflowNodeDef::Loop(lp) => find_composite_cycle(&lp.steps, catalog, composite_stack)
-            .or_else(|| {
-                lp.fallback.as_deref().and_then(|fallback| {
-                    find_composite_cycle(std::slice::from_ref(fallback), catalog, composite_stack)
-                })
-            }),
-        _ => None,
-    })
+        WorkflowNodeDef::OpenPullRequest(_) => "GitHub PR".to_owned(),
+        WorkflowNodeDef::Condition(_) => "Condition".to_owned(),
+        WorkflowNodeDef::ModuleStep(s) => module_step_actor(&s.uses),
+        WorkflowNodeDef::Loop(_) => "Loop".to_owned(),
+    };
+    PlannedStepSummary {
+        step_id: step.id().to_owned(),
+        node_path: path.clone(),
+        title: step.name().to_owned(),
+        actor_badge,
+        step_kind: step
+            .step_kind()
+            .map(|kind| kind.to_string())
+            .unwrap_or_default(),
+    }
 }
 
 /// The step callout shown while the step's agent waits for a permission answer.
@@ -3741,7 +3650,7 @@ mod tests {
     }
 
     #[test]
-    fn collecting_planned_steps_opens_loops_and_names_each_steps_kind() {
+    fn planned_steps_come_from_the_graph_with_loops_open_and_each_steps_kind() {
         let workflow: WorkflowNodeDef = serde_json::from_value(serde_json::json!({
             "kind": "loop",
             "id": "fix",
@@ -3756,7 +3665,10 @@ mod tests {
             "kind": "module_step", "id": "notify", "name": "Notify", "uses": "acme.chat/post"
         }))
         .unwrap();
-        let planned = collect_planned_steps(&[workflow, module], &BrukCatalog::builtin_only());
+        let mut request =
+            tool_only_request(Path::new("/tmp"), vec![workflow, module], PathBuf::new());
+        request.catalog = BrukCatalog::builtin_only();
+        let planned = planned_steps(&WorkflowGraph::compile(&request.workflow, &request.catalog));
         let kinds: Vec<(&str, &str)> = planned
             .iter()
             .map(|step| (step.step_id.as_str(), step.step_kind.as_str()))

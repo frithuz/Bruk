@@ -121,6 +121,29 @@ them and waits) before it stops its own turn, and closes any still running once 
 the host cancels and closes sessions newest first when Bruk quits, since a child always opens after
 its parent. Each agent's own subagents are turned off in `factory_acp::sandbox`, in every session.
 
+## Workflow graphs
+
+`factory-workflows/src/graph/` compiles a workflow, with the catalog its composites come from, into
+a `WorkflowGraph` (BRUK-167). Each step is a node keyed by its `NodePath`, and so is the point
+where a loop judges an attempt, at the loop's own path. Edges say how a run goes on from each:
+next, approve (from a gate), loop back and loop exit (from a loop's check), and failure (where a
+loop goes once it runs out of attempts: its fallback step, its gate, or on). A step's own failure
+has no edge yet, as nothing handles it. Loops and composites are regions; a composite's has a
+template scope of its own, what its steps' `inputs.` and `steps.` read. A composite the catalog
+doesn't have, or one that uses itself, stays a step, as the run view lists it. A composite is also
+compiled on its own, for its own checks (`WorkflowGraph::compile_composite`).
+
+The checks of a workflow's shape live there (`WorkflowGraph::problems`): composites that use
+themselves, step ids that aren't identifiers or that two steps of one template scope share, steps
+nothing leads to, and step outputs read where they give nothing or may give nothing, when the step
+that gives one doesn't always run first (no way to the reader avoids it). The first three keep a
+run from starting (`WorkflowGraph::refusal`); the others are warnings. The runner compiles its
+workflow once, refuses it on one of those, and lists the steps the run plans to run from the
+graph's straight-through walk (`WorkflowGraph::planned_steps`). `BrukCatalog::validate` and the
+editor's `validate_with_catalog` report the problems of each workflow's graph, and of each
+composite's. The runner still runs a workflow by walking its steps, until it runs the graph
+(BRUK-169).
+
 ## Boundaries
 
 - `factory-module-api` depends on no other `factory-*` crate.

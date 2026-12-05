@@ -18,6 +18,7 @@ use crate::{
         SubagentProblem, TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
         invalid_module_steps, invalid_step_ids,
     },
+    graph::{GraphProblem, WorkflowGraph},
     shell_safety::{ShellStepProblem, workflow_shell_step_problems},
     workflows_overview::{
         WorkflowOverviewEntry, WorkflowStepGroup, WorkflowStepPreview, module_step_actor,
@@ -1770,7 +1771,8 @@ impl WorkflowEditorDocument {
                 )
             })
             .collect();
-        self.to_workflow_def()
+        // Only the workflow's own steps are read, so it needs no composites.
+        WorkflowGraph::compile(&self.to_workflow_def(), &BrukCatalog::default())
             .module_step_output_problems(&declared)
             .iter()
             .map(|problem| as_sentence(&problem.to_string()))
@@ -1823,9 +1825,11 @@ impl WorkflowEditorDocument {
     /// declares subagents of its own, or asks for a model `models` says the step's agent doesn't
     /// offer, a warning. What's wrong with the agents, skills and composites the steps use, and a
     /// file that would have been one of them but doesn't load, is reported for each step that uses
-    /// it too ([`BrukCatalog::used_definition_problems`], BRUK-142). A `{{ steps.<id>.<name> }}`
-    /// or loop exit condition that reads nothing, and an agent step's `outputs`, are warnings
-    /// ([`WorkflowDef::step_output_problems`], BRUK-147).
+    /// it too ([`BrukCatalog::used_definition_problems`], BRUK-142). What the workflow's graph finds
+    /// wrong with its shape ([`WorkflowGraph::problems`], BRUK-167) is reported too: two steps with
+    /// one id is an issue, and a step that never runs, a `{{ steps.<id>.<name> }}` or loop exit
+    /// condition that reads nothing or may read nothing, and an agent step's `outputs`, are
+    /// warnings (BRUK-147).
     pub fn validate_with_catalog(
         &self,
         catalog: &BrukCatalog,
@@ -1909,13 +1913,26 @@ impl WorkflowEditorDocument {
                 report.issues.push(issue);
             }
         }
-        // A step that reads an output no step gives reads nothing, and an agent step's `outputs`
-        // does nothing (BRUK-147). The module steps' are checked once the host has said which step
-        // types are on ([`Self::module_step_warnings`]).
-        for problem in workflow.step_output_problems(Some(catalog)) {
-            let warning = as_sentence(&problem.to_string());
-            if !warnings.contains(&warning) {
-                warnings.push(warning);
+        // What's wrong with the workflow's shape, as its graph finds it (BRUK-167): two steps with
+        // one id, steps that never run, and a step output read where it gives nothing or may give
+        // nothing, or an agent step's `outputs`, which does nothing (BRUK-147). `validate` has said
+        // which ids aren't identifiers, and a composite that uses itself is among the problems of
+        // the composites the steps use, above. The module steps' outputs are checked once the host
+        // has said which step types are on ([`Self::module_step_warnings`]).
+        for problem in WorkflowGraph::compile(&workflow, catalog).problems() {
+            if matches!(
+                problem,
+                GraphProblem::InvalidStepId { .. } | GraphProblem::CompositeCycle { .. }
+            ) {
+                continue;
+            }
+            let message = as_sentence(&problem.to_string());
+            let list = match problem.severity() {
+                DiagnosticSeverity::Error => &mut report.issues,
+                DiagnosticSeverity::Warning => &mut warnings,
+            };
+            if !list.contains(&message) {
+                list.push(message);
             }
         }
         if self
@@ -3476,5 +3493,39 @@ mod tests {
             ]
         );
         assert!(doc.module_step_warnings(&[]).is_empty());
+    }
+
+    /// Validate in the editor reports what the workflow's graph finds wrong with its shape
+    /// (BRUK-167): two steps with one id is an issue, and an output read before its step always
+    /// runs a warning.
+    #[test]
+    fn validate_reports_what_the_workflows_graph_finds() {
+        let catalog = BrukCatalog::builtin_only();
+        let comment = |id: &str, name: &str, body: &str| {
+            WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                body: body.to_owned(),
+            })
+        };
+        let original = shell_workflow(vec![
+            comment("early", "Early", "{{ steps.late.output }}"),
+            comment("late", "Late", "Done."),
+            comment("late", "Late again", "Done again."),
+        ]);
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        let report = doc.validate_with_catalog(&catalog, &AgentModels::default());
+        assert!(!report.is_valid);
+        assert_eq!(
+            report.issues,
+            ["More than one step has the id 'late': each step needs one of its own."]
+        );
+        assert_eq!(
+            report.warnings,
+            [
+                "Step 'Early' reads '{{ steps.late.output }}' where it may be missing: step 'Late' doesn't always run before it."
+            ]
+        );
     }
 }
