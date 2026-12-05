@@ -239,3 +239,64 @@ pub fn init_origin_repo(origin: &std::path::Path) -> PathBuf {
     git(&["commit", "-m", "init"]);
     origin.to_path_buf()
 }
+
+/// The events the app at `db_path` saved of run `run_id`, oldest first (BRUK-165), with their
+/// sequence numbers and when the app received them.
+pub fn saved_run_history(
+    db_path: &std::path::Path,
+    run_id: &str,
+) -> Vec<(u64, i64, factory_core::RunnerEvent)> {
+    factory_core::ProjectDatabase::open(db_path)
+        .unwrap()
+        .list_run_events(run_id)
+        .unwrap()
+        .into_iter()
+        .map(|saved| {
+            let event = factory_core::RunnerEvent::from_history_json(&saved.event_json)
+                .unwrap_or_else(|err| panic!("{err}: {}", saved.event_json));
+            (saved.seq, saved.at_ms, event)
+        })
+        .collect()
+}
+
+/// Waits up to ten seconds for the history the app at `db_path` saved of `run` to rebuild the
+/// view saved with it (BRUK-165), but for what changed in each file of its diff, which the history
+/// leaves out. A run's events are written on a thread of their own, so its last ones can land
+/// just after its record.
+pub fn assert_view_rebuilds_from_history(
+    db_path: &std::path::Path,
+    run: &factory_core::PersistedWorkflowRun,
+) {
+    let mut saved = run.view.clone();
+    saved.diffs = saved
+        .diffs
+        .iter()
+        .map(factory_core::DiffFileChange::without_contents)
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let history: Vec<factory_core::RunnerEvent> = saved_run_history(db_path, &run.id)
+            .into_iter()
+            .map(|(_, _, event)| event)
+            .collect();
+        let rebuilt = factory_core::runner::run_view_from_history(
+            &run.project_name,
+            &run.workflow_name,
+            run.run_number,
+            &history,
+        );
+        if rebuilt == saved {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            assert_eq!(
+                rebuilt,
+                saved,
+                "run #{}'s view, rebuilt from its history of {} events",
+                run.run_number,
+                history.len()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

@@ -57,6 +57,14 @@ pub fn current_unix_seconds() -> i64 {
         .unwrap_or(0)
 }
 
+/// Current Unix timestamp in milliseconds.
+pub fn current_unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 /// Millionths of a dollar to cents, rounded half up.
 pub fn micros_to_cents(micros: u64) -> u64 {
     micros.saturating_add(5_000) / 10_000

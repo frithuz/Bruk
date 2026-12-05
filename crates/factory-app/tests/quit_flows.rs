@@ -89,6 +89,13 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
         run.view.steps[0].status,
         factory_core::RunStepStatus::Stopped
     );
+    // Its history ends with the end the quit gave it, and rebuilds its view (BRUK-165).
+    assert!(matches!(
+        saved_run_history(&db_path, &run.id).last(),
+        Some((_, _, factory_core::RunnerEvent::RunFinished { summary, .. }))
+            if *summary == run.summary
+    ));
+    assert_view_rebuilds_from_history(&db_path, run);
 
     // What the step started went with Bruk, the background process included.
     let deadline = Instant::now() + Duration::from_secs(5);

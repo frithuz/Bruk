@@ -34,6 +34,17 @@ use factory_types::{
 use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
 
+/// One event of a run's history (`run_events`, BRUK-165).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedRunEvent {
+    /// Its place in the run's history, from 1.
+    pub seq: u64,
+    /// When Bruk received it, in milliseconds since the Unix epoch.
+    pub at_ms: i64,
+    /// The event as JSON, redacted as the run's view is.
+    pub event_json: String,
+}
+
 /// Persisted record of a real workflow run stored in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedWorkflowRun {
@@ -137,6 +148,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_chat_list_details_in_columns,
     ProjectDatabase::keep_held_runs_where_they_stopped,
     ProjectDatabase::keep_unreported_costs_in_columns,
+    ProjectDatabase::keep_each_runs_events,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -699,6 +711,26 @@ impl ProjectDatabase {
             "cost_unreported",
             "INTEGER NOT NULL DEFAULT 0",
         )
+    }
+
+    /// Schema version 8: every event of each run, in the order Bruk received them, beside the
+    /// view saved with the run (`run_events`, BRUK-165): its sequence number in the run (from 1),
+    /// when Bruk received it in milliseconds since the Unix epoch, and the event as JSON, redacted
+    /// as the run's view is. A run's events go with its project, as its record does. An older Bruk
+    /// leaves the table as it is.
+    fn keep_each_runs_events(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS run_events (
+                 run_id     TEXT NOT NULL,
+                 seq        INTEGER NOT NULL,
+                 project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 at_ms      INTEGER NOT NULL,
+                 event_json TEXT NOT NULL,
+                 PRIMARY KEY (run_id, seq)
+             );
+             CREATE INDEX IF NOT EXISTS run_events_by_project ON run_events (project_id);",
+        )?;
+        Ok(())
     }
 
     /// Adds `column` to `table` in databases created before it existed.
@@ -1316,6 +1348,74 @@ impl ProjectDatabase {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Adds `events` to the end of run `run_id`'s history (BRUK-165), in their order, as received
+    /// at `at_ms` (milliseconds since the Unix epoch): each an event as JSON, redacted as the run's
+    /// view is, numbered on from the run's last. They are all saved, or none of them.
+    pub fn append_run_events(
+        &self,
+        run_id: &str,
+        project_id: ProjectId,
+        at_ms: i64,
+        events: &[String],
+    ) -> Result<(), StorageError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.in_transaction(|| {
+            let mut stmt = self.conn.prepare(
+                "INSERT INTO run_events (run_id, seq, project_id, at_ms, event_json)
+                 VALUES (
+                     ?1,
+                     (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?1),
+                     ?2, ?3, ?4
+                 )",
+            )?;
+            for event in events {
+                stmt.execute(params![run_id, project_id as i64, at_ms, event])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Run `run_id`'s history (BRUK-165): every event saved of it, oldest first.
+    pub fn list_run_events(&self, run_id: &str) -> Result<Vec<SavedRunEvent>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, at_ms, event_json FROM run_events WHERE run_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| {
+            Ok(SavedRunEvent {
+                seq: u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default(),
+                at_ms: row.get(1)?,
+                event_json: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes the history of each of `run_ids` that has no record (BRUK-165): a run that never
+    /// ended, as when Bruk stopped during it without quitting. A run with a record keeps its
+    /// history beside it, until its project goes. Returns how many events went.
+    pub fn delete_unrecorded_run_events(&self, run_ids: &[String]) -> Result<usize, StorageError> {
+        if run_ids.is_empty() {
+            return Ok(0);
+        }
+        self.in_transaction(|| {
+            let mut stmt = self.conn.prepare(
+                "DELETE FROM run_events
+                 WHERE run_id = ?1 AND NOT EXISTS (SELECT 1 FROM workflow_runs WHERE id = ?1)",
+            )?;
+            let mut deleted = 0;
+            for run_id in run_ids {
+                deleted += stmt.execute(params![run_id])?;
+            }
+            Ok(deleted)
+        })
     }
 
     /// Inserts or updates a chat session with its whole transcript. A chat whose transcript
@@ -2085,8 +2185,9 @@ impl ProjectDatabase {
         Ok(out)
     }
 
-    /// Step 6 of migration: structured JSON scrubbing of `workflow_runs`, `chat_sessions`, and
-    /// `chat_usage` preserving valid JSON so `list_chat_sessions` never drops chats.
+    /// Step 6 of migration: structured JSON scrubbing of `workflow_runs`, `run_events`,
+    /// `chat_sessions`, and `chat_usage` preserving valid JSON so `list_chat_sessions` never drops
+    /// chats.
     pub fn scrub_persisted_transcripts(
         &self,
         redactor: &SecretRedactor,
@@ -2123,7 +2224,30 @@ impl ProjectDatabase {
                 }
             }
 
-            // 2. chat_sessions
+            // 2. run_events, which keep what the run views kept, and more.
+            let events: Vec<(String, i64, String)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT run_id, seq, event_json FROM run_events")?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for (run_id, seq, event_json) in events {
+                let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&event_json) else {
+                    continue;
+                };
+                redactor.redact_json_value(&mut val);
+                let new_event_json = serde_json::to_string(&val)?;
+                if new_event_json != event_json {
+                    self.conn.execute(
+                        "UPDATE run_events SET event_json = ?3 WHERE run_id = ?1 AND seq = ?2",
+                        params![run_id, seq, new_event_json],
+                    )?;
+                    scrubbed += 1;
+                }
+            }
+
+            // 3. chat_sessions
             let chats: Vec<(String, String, String, String)> = {
                 let mut stmt = self
                     .conn
@@ -2156,7 +2280,7 @@ impl ProjectDatabase {
                 }
             }
 
-            // 3. chat_usage.chat_title
+            // 4. chat_usage.chat_title
             let usage_rows: Vec<(i64, String)> = {
                 let mut stmt = self.conn.prepare("SELECT id, chat_title FROM chat_usage")?;
                 let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -3589,6 +3713,19 @@ mod tests {
         assert_eq!(busy_timeout, 5000);
         assert_eq!(db.schema_version().unwrap(), SCHEMA_MIGRATIONS.len() as i64);
 
+        // A run's history is read in its order by its key, not a sort of its events, and goes
+        // with its project through an index.
+        assert_eq!(index_names(&db, "run_events"), ["run_events_by_project"]);
+        let history = query_plan(
+            &db,
+            "SELECT seq, at_ms, event_json FROM run_events WHERE run_id = 'run-1' ORDER BY seq ASC",
+        );
+        assert!(
+            history.contains("sqlite_autoindex_run_events_1"),
+            "{history}"
+        );
+        assert!(!history.contains("TEMP B-TREE"), "{history}");
+
         // Run history is read in its listed order through an index, not a sort of every run.
         assert_eq!(
             index_names(&db, "workflow_runs"),
@@ -3672,6 +3809,25 @@ mod tests {
         db.migrate_schema(&[create_notes, create_tags_then_fail])
             .unwrap();
         assert_eq!(db.schema_version().unwrap(), 9);
+    }
+
+    #[test]
+    fn a_database_from_before_run_histories_gains_their_table() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        {
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            db.conn
+                .execute_batch("DROP TABLE run_events; PRAGMA user_version = 7;")
+                .unwrap();
+        }
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_MIGRATIONS.len() as i64);
+        assert!(table_exists(&db.conn, "run_events").unwrap());
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        db.append_run_events("run-1", project.id, 1_700_000_000_000, &["{}".to_owned()])
+            .unwrap();
+        assert_eq!(db.list_run_events("run-1").unwrap().len(), 1);
     }
 
     #[test]
@@ -4353,6 +4509,125 @@ mod tests {
         // Unreadable: stopped, with an empty view.
         assert_eq!(runs[1].status, RunExecutionState::Stopped);
         assert_eq!(runs[1].view, WorkflowRunViewData::default());
+    }
+
+    /// The record of run `id` of `project`, run number 1, as saved when it ended.
+    fn run_record(id: &str, project: &Project) -> PersistedWorkflowRun {
+        PersistedWorkflowRun {
+            id: id.to_owned(),
+            project_id: project.id,
+            project_name: project.name.clone(),
+            workflow_id: "fix-issue".to_owned(),
+            workflow_name: "Fix issue".to_owned(),
+            run_number: 1,
+            status: RunExecutionState::Succeeded,
+            provider: "Claude".to_owned(),
+            issue_number: None,
+            branch_name: String::new(),
+            total_tokens: 0,
+            total_cost_micros: 0,
+            duration_ms: 1000,
+            summary: "Completed 'Fix issue' (1 step)".to_owned(),
+            view: WorkflowRunViewData::empty(&project.name, "Fix issue"),
+            started_at: 1_700_000_000,
+            finished_at: Some(1_700_000_001),
+        }
+    }
+
+    /// A run's events are kept in the order they were added, numbered on across additions and
+    /// reopening, apart from other runs' (BRUK-165). Those of a run that never got a record go
+    /// when asked; those of a run with one stay until its project goes.
+    #[test]
+    fn a_runs_events_are_kept_in_order_and_go_with_its_project() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        let events = |names: &[&str]| -> Vec<String> {
+            names
+                .iter()
+                .map(|name| format!(r#"{{"kind":"{name}"}}"#))
+                .collect()
+        };
+        let kept = |db: &ProjectDatabase, run_id: &str| -> Vec<(u64, i64, String)> {
+            db.list_run_events(run_id)
+                .unwrap()
+                .into_iter()
+                .map(|event| (event.seq, event.at_ms, event.event_json))
+                .collect()
+        };
+        let project = {
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            let project = db.register_project("api", "/work/api", "main", "").unwrap();
+            db.append_run_events(
+                "run-1",
+                project.id,
+                1_000,
+                &events(&["run_started", "step_started"]),
+            )
+            .unwrap();
+            db.append_run_events("run-2", project.id, 1_500, &events(&["run_started"]))
+                .unwrap();
+            db.append_run_events("run-1", project.id, 2_000, &[])
+                .unwrap();
+            project
+        };
+
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        db.append_run_events("run-1", project.id, 2_000, &events(&["run_finished"]))
+            .unwrap();
+        assert_eq!(
+            kept(&db, "run-1"),
+            [
+                (1, 1_000, r#"{"kind":"run_started"}"#.to_owned()),
+                (2, 1_000, r#"{"kind":"step_started"}"#.to_owned()),
+                (3, 2_000, r#"{"kind":"run_finished"}"#.to_owned()),
+            ]
+        );
+        assert_eq!(
+            kept(&db, "run-2"),
+            [(1, 1_500, r#"{"kind":"run_started"}"#.to_owned())]
+        );
+        assert!(kept(&db, "run-3").is_empty());
+
+        // Run 2 never ended, so it has no record: its events go. Run 1's stay with its record.
+        db.save_workflow_run(&run_record("run-1", &project))
+            .unwrap();
+        assert_eq!(
+            db.delete_unrecorded_run_events(&["run-1".to_owned(), "run-2".to_owned()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(kept(&db, "run-1").len(), 3);
+        assert!(kept(&db, "run-2").is_empty());
+        assert_eq!(db.delete_unrecorded_run_events(&[]).unwrap(), 0);
+
+        assert!(db.delete_project(project.id).unwrap());
+        assert!(kept(&db, "run-1").is_empty());
+    }
+
+    /// Scrubbing saved transcripts of secrets scrubs runs' histories too.
+    #[test]
+    fn scrubbing_transcripts_scrubs_run_histories() {
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        let secret = "sk-live-0123456789abcdef";
+        db.append_run_events(
+            "run-1",
+            project.id,
+            1_000,
+            &[
+                format!(r#"{{"kind":"transcript_appended","entry":{{"body":"used {secret}"}}}}"#),
+                r#"{"kind":"run_finished"}"#.to_owned(),
+            ],
+        )
+        .unwrap();
+
+        let redactor = SecretRedactor::from_raw_pairs([("API_KEY".to_owned(), secret.to_owned())]);
+        assert_eq!(db.scrub_persisted_transcripts(&redactor).unwrap(), 1);
+        let events = db.list_run_events("run-1").unwrap();
+        assert!(!events[0].event_json.contains(secret), "{events:?}");
+        let scrubbed: serde_json::Value = serde_json::from_str(&events[0].event_json).unwrap();
+        assert_eq!(scrubbed["kind"], "transcript_appended");
+        assert_eq!(events[1].event_json, r#"{"kind":"run_finished"}"#);
     }
 
     #[test]

@@ -17,6 +17,6 @@ pub use secrets_migration::{
     mcp_only_secrets_notice_body, migrate_plaintext_secrets, take_mcp_only_secrets_for_notice,
 };
 pub use storage::{
-    ChatUsageRecord, PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError,
-    TwoStoreSecrets, WorkflowRunSummary,
+    ChatUsageRecord, PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, SavedRunEvent,
+    StorageError, TwoStoreSecrets, WorkflowRunSummary,
 };

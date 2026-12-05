@@ -1331,7 +1331,7 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
             .collect()
     };
 
-    let mut app = start_with_db_and_path_env(db_path, bin_dir.as_os_str().to_owned());
+    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
     app.press("id:dashboard-empty-register-project").unwrap();
     app.wait_for("Add a project").unwrap();
     app.press("id:register-mode-link").unwrap();
@@ -1366,6 +1366,14 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
     });
     app.press("id:wq-inspector-stop").unwrap();
     app.wait_for("Stopped 'Fix issue' by operator").unwrap();
+    // Stopped from the work queue rather than its view, its view can still be rebuilt from the
+    // events saved as it went (BRUK-165).
+    let runs = factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .list_all_workflow_runs()
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_view_rebuilds_from_history(&db_path, &runs[0]);
     wait_until("the working label to come off #101", || {
         label_edits().len() == 2
     });
@@ -2529,6 +2537,8 @@ fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].workflow_id, "shell-and-approve");
     assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
+    // Its view, gate and all, can be rebuilt from the events saved as it went (BRUK-165).
+    assert_view_rebuilds_from_history(&db_path, &runs[0]);
 }
 
 /// Starting a run with Run… opens its run view in place of the page it was started from, form
@@ -2820,6 +2830,167 @@ fn a_runs_worktree_goes_after_it_succeeds_and_stays_after_it_fails_by_default() 
     assert!(branches.contains(&failed.branch_name), "{branches}");
 }
 
+/// Every event of a run is saved as Bruk receives it, in order (BRUK-165), and the view saved with
+/// the run's record can be rebuilt from them, whether the run succeeds, fails or is stopped. A
+/// diff is saved with each file's path and line counts, without what changed in it, which only the
+/// view keeps.
+#[cfg(unix)]
+#[test]
+fn a_runs_events_are_saved_in_order_and_rebuild_its_view() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("history-repo");
+    let started = temp.path().join("long.started");
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    let shell = |id: &str, command: &str| {
+        format!("  - kind: shell_command\n    id: {id}\n    name: {id}\n    command: {command}\n")
+    };
+    for (id, name, steps) in [
+        ("notes", "Notes", shell("write", "echo planned > notes.txt")),
+        (
+            "broken",
+            "Broken",
+            shell("write", "echo half > notes.txt") + &shell("check", "exit 3"),
+        ),
+        (
+            "long",
+            "Long",
+            shell("wait", &format!("touch '{}'; sleep 60", started.display())),
+        ),
+    ] {
+        std::fs::write(
+            repo_dir.join(format!(".agents/bruk/workflows/{id}.yaml")),
+            format!("id: {id}\nname: {name}\ndescription: Saves its events\nnodes:\n{steps}"),
+        )
+        .unwrap();
+    }
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "init"]);
+
+    let mut app = start_with_db(db_path.clone());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "history-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'history-repo'").unwrap();
+
+    for (id, name) in [("notes", "Notes"), ("broken", "Broken"), ("long", "Long")] {
+        app.press("id:sidebar-workflows-1").unwrap();
+        app.wait_for(&format!("id:wfo-row-{id}")).unwrap();
+        app.press(&format!("id:wfo-row-{id}")).unwrap();
+        app.press("id:wfo-inspector-run").unwrap();
+        app.wait_for("id:wfo-run-start").unwrap();
+        app.press("id:wfo-run-start").unwrap();
+        match id {
+            "notes" => app.wait_for("Completed 'Notes' (1 step)").unwrap(),
+            "broken" => app
+                .wait_for(
+                    "Failed 'Broken': process execution failed: shell step 'check' exited with status 3",
+                )
+                .unwrap(),
+            _ => {
+                // Stop Run in the run view, once its step is going.
+                for _ in 0..300 {
+                    if started.exists() {
+                        break;
+                    }
+                    app.idle(std::time::Duration::from_millis(100)).unwrap();
+                }
+                assert!(started.exists(), "{name}'s step never started");
+                app.press("id:wf-header-stop").unwrap();
+                app.wait_for("Stopped 'Long' by operator").unwrap();
+            }
+        }
+    }
+
+    let mut runs = Vec::new();
+    for _ in 0..100 {
+        runs = factory_core::ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap();
+        if runs.len() == 3 {
+            break;
+        }
+        app.idle(std::time::Duration::from_millis(100)).unwrap();
+    }
+    let run = |id: &str| runs.iter().find(|r| r.workflow_id == id).unwrap();
+    for (id, status) in [
+        ("notes", factory_core::RunExecutionState::Succeeded),
+        ("broken", factory_core::RunExecutionState::Failed),
+        ("long", factory_core::RunExecutionState::Stopped),
+    ] {
+        assert_eq!(run(id).status, status, "{id}");
+        assert_view_rebuilds_from_history(&db_path, run(id));
+    }
+
+    // In order, as received: numbered from 1, from the run's start to its end.
+    let notes = run("notes");
+    let history = saved_run_history(&db_path, &notes.id);
+    assert_eq!(
+        history.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>(),
+        (1..=history.len() as u64).collect::<Vec<_>>()
+    );
+    assert!(history.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+    assert!(matches!(
+        history.first(),
+        Some((_, _, factory_core::RunnerEvent::RunStarted { .. }))
+    ));
+    assert!(matches!(
+        history.last(),
+        Some((
+            _,
+            _,
+            factory_core::RunnerEvent::RunFinished {
+                status: factory_core::RunExecutionState::Succeeded,
+                ..
+            }
+        ))
+    ));
+    // Its diff names the file and how many lines it gained, and only its view has the lines.
+    let saved_diff = history
+        .iter()
+        .rev()
+        .find_map(|(_, _, event)| match event {
+            factory_core::RunnerEvent::DiffUpdated { diffs } => Some(diffs.clone()),
+            _ => None,
+        })
+        .expect("the run's history has its diff");
+    assert_eq!(saved_diff.len(), 1, "{saved_diff:?}");
+    assert_eq!(
+        (saved_diff[0].path.as_str(), saved_diff[0].additions),
+        ("notes.txt", 1)
+    );
+    assert!(saved_diff[0].lines.is_empty() && saved_diff[0].hunk_header.is_empty());
+    assert!(
+        notes.view.diffs[0]
+            .lines
+            .iter()
+            .any(|line| line.text == "planned"),
+        "{:?}",
+        notes.view.diffs
+    );
+}
+
 /// The startup sweep deletes run folders nothing touched for longer than Log retention, and
 /// leaves newer ones.
 #[cfg(unix)]
@@ -2844,4 +3015,79 @@ fn startup_deletes_run_folders_older_than_log_retention_and_keeps_newer_ones() {
     let _app = start_with_db(db_path);
     wait_until("the old run folder to go", || !old_run.exists());
     assert!(new_run.join("step-1.log").is_file());
+}
+
+/// The startup sweep takes the history of an old run whose folder goes that never ended, as when
+/// Bruk stopped during it without quitting: it has no record. An old run with a record keeps its
+/// history beside it, and so does a newer run that never ended, whose folder stays (BRUK-165).
+#[cfg(unix)]
+#[test]
+fn startup_takes_the_history_of_an_old_run_that_never_ended_with_its_folder() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let runs = temp.path().join("runs");
+    let long_ago =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 24 * 60 * 60);
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("billing-api", "/workspace/billing-api", "main", "")
+            .unwrap();
+        for run_id in ["unended-old", "ended-old", "unended-new"] {
+            let run = runs.join(run_id);
+            std::fs::create_dir_all(&run).unwrap();
+            std::fs::write(run.join("step-1.log"), "done\n").unwrap();
+            if run_id.ends_with("-old") {
+                std::fs::File::open(&run)
+                    .unwrap()
+                    .set_modified(long_ago)
+                    .unwrap();
+            }
+            db.append_run_events(
+                run_id,
+                project.id,
+                1_000,
+                &[r#"{"kind":"run_started"}"#.to_owned()],
+            )
+            .unwrap();
+        }
+        db.save_workflow_run(&factory_core::PersistedWorkflowRun {
+            id: "ended-old".to_owned(),
+            project_id: project.id,
+            project_name: "billing-api".to_owned(),
+            workflow_id: "release-notes".to_owned(),
+            workflow_name: "Release notes".to_owned(),
+            run_number: 1,
+            status: factory_core::RunExecutionState::Succeeded,
+            provider: "Claude".to_owned(),
+            issue_number: None,
+            branch_name: String::new(),
+            total_tokens: 0,
+            total_cost_micros: 0,
+            duration_ms: 1_000,
+            summary: "Completed 'Release notes' (1 step)".to_owned(),
+            view: factory_core::WorkflowRunViewData::empty("billing-api", "Release notes"),
+            started_at: 1_000,
+            finished_at: Some(1_001),
+        })
+        .unwrap();
+    }
+    let history_len = |run_id: &str| {
+        factory_core::ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_run_events(run_id)
+            .unwrap()
+            .len()
+    };
+
+    let _app = start_with_db(db_path.clone());
+    wait_until("the old run folders to go", || {
+        !runs.join("unended-old").exists() && !runs.join("ended-old").exists()
+    });
+    wait_until("the history of the old run that never ended to go", || {
+        history_len("unended-old") == 0
+    });
+    assert_eq!(history_len("ended-old"), 1);
+    assert!(runs.join("unended-new").is_dir());
+    assert_eq!(history_len("unended-new"), 1);
 }

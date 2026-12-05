@@ -24,11 +24,13 @@ use std::{
 };
 
 use factory_module_api::agent::ToolKind;
+use serde::{Deserialize, Serialize};
 
 use crate::lock;
 
-/// A question for people: may the agent go ahead with this, once?
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A question for people: may the agent go ahead with this, once? A run's history saves it with
+/// the event that asked it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionPrompt {
     /// The question's own id: answer it with this.
     pub id: String,
@@ -55,7 +57,7 @@ pub struct PermissionPrompt {
 }
 
 /// The subagent a question comes from, and the agent that started it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptSubagent {
     /// `Reviewer (reviewer-1)`.
     pub label: String,
@@ -111,7 +113,8 @@ pub enum PermissionAnswer {
 }
 
 /// How a [`PermissionPrompt`] stopped waiting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PromptSettled {
     /// Someone allowed it once.
     Allowed,

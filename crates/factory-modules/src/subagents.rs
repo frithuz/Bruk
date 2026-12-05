@@ -71,6 +71,7 @@ use factory_module_api::{
     settings::SelectChoice,
 };
 use factory_types::{SubagentRef, SubagentStatus, SubagentWait, format_span};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -335,7 +336,8 @@ pub struct ChildSignedOut {
 }
 
 /// How a child ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChildOutcome {
     /// It finished its turn: its report is its final reply.
     Finished,

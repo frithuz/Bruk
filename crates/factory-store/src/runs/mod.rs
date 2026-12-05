@@ -2,6 +2,7 @@
 
 pub(crate) mod cleanup;
 pub(crate) mod held_back;
+pub(crate) mod history;
 pub(crate) mod hold;
 pub(crate) mod registry;
 pub(crate) mod spawn;
@@ -16,7 +17,8 @@ use crate::state::core;
 
 /// Deletes the run folders in the Bruk folder's `runs/` older than Settings › Advanced › Log
 /// retention, on a background thread at startup. A folder whose worktree has to stay (see
-/// [`sweep_run_folders`]) stays with it, and so does a run that is still going.
+/// [`sweep_run_folders`]) stays with it, and so does a run that is still going. A run whose
+/// folder goes that never ended takes its history with it.
 pub(crate) fn sweep_old_run_folders_async() {
     let job = core().with_untracked(|core| {
         project_settings().with_untracked(|settings| {
@@ -79,13 +81,30 @@ pub(crate) fn sweep_old_run_folders_async() {
                 ssh_auth_sock,
             };
             // A run waiting at an approval gate is still going, and so is a held one.
-            sweep_run_folders(&sweep, |run_id| {
+            let report = sweep_run_folders(&sweep, |run_id| {
                 held.contains(run_id)
                     || runner_registry().lock().is_ok_and(|reg| {
                         reg.active_runs.contains_key(run_id)
                             || reg.gates_by_id.values().any(|gate| gate.run_id == run_id)
                     })
-            })
+            });
+            // A run that never ended, as when Bruk stopped during it without quitting, has no
+            // record: its history goes with its folder. A run with a record keeps its history
+            // beside it (BRUK-165).
+            if let Some(db) = db.as_ref().and_then(|db| db.lock().ok()) {
+                match db.delete_unrecorded_run_events(&report.removed) {
+                    Ok(0) => {}
+                    Ok(deleted) => log::info!(
+                        target: "bruk::workflow",
+                        "workflow.run_histories.removed events={deleted}"
+                    ),
+                    Err(err) => log::warn!(
+                        target: "bruk::storage",
+                        "db.delete_unrecorded_run_events_failed err={err}"
+                    ),
+                }
+            }
+            report
         },
         move |report| {
             let report = match report {

@@ -4513,6 +4513,8 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
         saved_run(&db_path, 1).status,
         factory_core::RunExecutionState::NeedsSignIn
     );
+    // Held, its view can be rebuilt from the events saved as it went (BRUK-165).
+    assert_view_rebuilds_from_history(&db_path, &saved_run(&db_path, 1));
     wait_until(&mut app, "Claude's check saying it's signed out", || {
         matches!(
             saved_check(&db_path),
@@ -4542,6 +4544,8 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
         .unwrap();
     app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
     assert_eq!(fake.prompt_texts(), ["Review built", "Review built"]);
+    // And so can it once it has gone on and finished: its history has both.
+    assert_view_rebuilds_from_history(&db_path, &saved_run(&db_path, 1));
 }
 
 /// Starts the project `name` at `repo_dir` with Claude checked and ready, and two workflows with a
@@ -4853,6 +4857,36 @@ fn stop_run_ends_a_held_run() {
     app.press("id:sidebar-inbox-btn").unwrap();
     app.idle(Duration::from_millis(300)).unwrap();
     assert!(!app.screen().shows("Run #1 is frozen"));
+}
+
+/// A held run's view can be rebuilt from the events saved as it went while it is held, and once
+/// Stop Run has ended it (BRUK-165).
+#[test]
+fn a_held_runs_view_rebuilds_from_its_history_while_held_and_once_stopped() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("held-history");
+    write_held_workflow(&repo_dir, "review-it", true, None);
+    let mut app = start_with_claude(db_path.clone());
+    link_project(&mut app, "held-history", &repo_dir);
+
+    start_run(&mut app, "review-it");
+    app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    approve_check_in_inbox(&mut app);
+    open_held_run_from_inbox(&mut app, 1);
+    let held = saved_run(&db_path, 1);
+    assert_eq!(held.status, factory_core::RunExecutionState::Frozen);
+    assert_view_rebuilds_from_history(&db_path, &held);
+
+    app.press("id:wf-held-stop").unwrap();
+    app.wait_for_within("Stopped 'review-it' while it was frozen", WAIT)
+        .unwrap();
+    let stopped = saved_run(&db_path, 1);
+    assert_eq!(stopped.status, factory_core::RunExecutionState::Stopped);
+    assert_view_rebuilds_from_history(&db_path, &stopped);
 }
 
 // ---- Workflows held back from new runs (BRUK-106) --------------------------------------------

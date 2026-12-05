@@ -19,7 +19,9 @@ use factory_github::{
     IntakeRule, NextIssueCheck, ProjectWorkQueue, QueueRunOutcome, WorkQueueStage,
 };
 use factory_module_api::settings::SelectChoice;
-use factory_runner::{PermissionPrompt, RunControlHandle, RunnerEvent};
+use factory_runner::{
+    PermissionPrompt, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data,
+};
 use factory_secrets::MemoryStore;
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{
@@ -277,7 +279,7 @@ fn a_run_bruk_quits_during_is_recorded_as_stopped_with_what_it_had_done() {
     assert_eq!(view.execution_state, RunExecutionState::Running);
     assert_eq!(view.steps[2].status, RunStepStatus::Running);
 
-    let run = record.interrupted_by_quit("run-1-1", view, 242_000, 1_242);
+    let (run, ended) = record.interrupted_by_quit("run-1-1", view.clone(), 242_000, 1_242);
     assert_eq!(run.id, "run-1-1");
     assert_eq!(run.status, RunExecutionState::Stopped);
     assert_eq!(
@@ -303,11 +305,24 @@ fn a_run_bruk_quits_during_is_recorded_as_stopped_with_what_it_had_done() {
     assert_eq!(run.view.subtitle, run.summary);
     assert_eq!(run.view.total_elapsed, "4:02");
     assert_eq!(run.view.usage.spent_micros, 840_000);
+    // The run's history ends with the end it never reported, which stops its view as saved
+    // (BRUK-165).
+    assert!(matches!(
+        ended,
+        RunnerEvent::RunFinished {
+            status: RunExecutionState::Stopped,
+            total_tokens: 1_234,
+            ..
+        }
+    ));
+    let mut rebuilt = view;
+    apply_runner_event_to_view_data(&mut rebuilt, &ended);
+    assert_eq!(rebuilt, run.view);
 
     // A run whose view names no provider yet is recorded with the project's default.
     let mut starting = WorkflowRunViewData::empty("api-gateway", "Release prep");
     starting.execution_state = RunExecutionState::Running;
-    let run = record.interrupted_by_quit("run-1-2", starting, 0, 1_000);
+    let (run, _) = record.interrupted_by_quit("run-1-2", starting, 0, 1_000);
     assert_eq!(run.provider, "Claude");
     assert_eq!(run.view.execution_state, RunExecutionState::Stopped);
 }

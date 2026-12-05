@@ -2,6 +2,7 @@
 //! approval gate signaling, and live `git diff` capture.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ffi::OsString,
     fs,
@@ -126,7 +127,7 @@ pub enum RunnerError {
 
 /// Why an agent or model can't run a step now, as Bruk's settings say. A run stops before its
 /// next step when a step it could still reach uses one, rather than failing at that step.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentHold {
     /// The agent needs signing in (or installing) again, rather than the run being frozen.
     pub needs_sign_in: bool,
@@ -240,7 +241,7 @@ impl RunHeldAt {
 
 /// What a run that stopped before a step, or was held at one, reports
 /// ([`RunnerEvent::RunHeld`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunHoldReport {
     /// The step it stopped before, or the agent step that timed out or found its agent signed
     /// out, which going on runs again.
@@ -578,7 +579,11 @@ pub struct PlannedStepSummary {
 /// Every event about a step names it twice (BRUK-164): by `step_index`, the order steps started
 /// in, which the run view numbers its steps by, and by `node_path`, its place in the workflow,
 /// which stays the same in every attempt of a loop.
-#[derive(Debug, Clone)]
+///
+/// A run's history saves each one as JSON, tagged with its `kind` (BRUK-165): see
+/// [`RunnerEvent::for_history`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunnerEvent {
     RunStarted {
         run_id: String,
@@ -835,6 +840,29 @@ impl RunnerEvent {
             | Self::DiffUpdated { .. }
             | Self::RunFinished { .. } => None,
         }
+    }
+
+    /// The event as a run's history keeps it (BRUK-165): whole, transcripts and subagents'
+    /// transcripts included, but for a [`RunnerEvent::DiffUpdated`], whose files keep their paths
+    /// and how many lines each gained and lost, without what changed in them. The run's saved view
+    /// keeps its latest diff, which its worktree and diff base can always give again.
+    pub fn for_history(&self) -> Cow<'_, Self> {
+        match self {
+            Self::DiffUpdated { diffs } => Cow::Owned(Self::DiffUpdated {
+                diffs: diffs.iter().map(DiffFileChange::without_contents).collect(),
+            }),
+            _ => Cow::Borrowed(self),
+        }
+    }
+
+    /// The event as a run's history saves it ([`RunnerEvent::for_history`]), as JSON.
+    pub fn to_history_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self.for_history().as_ref())
+    }
+
+    /// An event a run's history saved ([`RunnerEvent::to_history_json`]).
+    pub fn from_history_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
     }
 }
 
@@ -2471,6 +2499,28 @@ fn end_loop_wait(view: &mut WorkflowRunViewData) {
     }
 }
 
+/// Rebuilds the view of run `run_number` of `workflow_name` in `project_name` from its history
+/// (BRUK-165): its events, oldest first, applied as Bruk applies them while the run goes, from the
+/// view it starts with, and from a new one when it starts again (a run held before it started).
+/// It reads as the run's saved view, but for its diff, whose files its history keeps without what
+/// changed in them ([`RunnerEvent::for_history`]).
+pub fn run_view_from_history<'e>(
+    project_name: &str,
+    workflow_name: &str,
+    run_number: u32,
+    events: impl IntoIterator<Item = &'e RunnerEvent>,
+) -> WorkflowRunViewData {
+    let starting = || WorkflowRunViewData::starting(project_name, workflow_name, run_number);
+    let mut view = starting();
+    for event in events {
+        if matches!(event, RunnerEvent::RunStarted { .. }) {
+            view = starting();
+        }
+        apply_runner_event_to_view_data(&mut view, event);
+    }
+    view
+}
+
 /// Applies a [`RunnerEvent`] directly onto a [`WorkflowRunViewData`] model for live UI rendering.
 pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &RunnerEvent) {
     match event {
@@ -2816,6 +2866,12 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             summary,
             ..
         } => {
+            // A run that ends stopped stops in its view as Stop Run stops it there, its step at
+            // the time included, whatever stopped it: Bruk quitting, Stop Run on a held run, or
+            // the run itself. Its view then reads the same rebuilt from its history (BRUK-165).
+            if *status == RunExecutionState::Stopped {
+                view.stop();
+            }
             end_loop_wait(view);
             view.execution_state = *status;
             view.total_elapsed = format_duration_ms(*total_duration_ms);
@@ -3029,6 +3085,368 @@ mod tests {
             "1:01 \u{b7} stopped before it reported its tokens"
         );
         assert_eq!(step.progress.tokens_used, 0);
+    }
+
+    /// A run's history saves each event as JSON tagged with its kind, and reads it back as it came
+    /// (BRUK-165): transcripts, questions, subagents and holds included, but for a diff, whose
+    /// files keep their paths and how many lines each gained and lost, without what changed in
+    /// them.
+    #[test]
+    fn every_event_reads_back_from_a_runs_history_as_it_came_but_a_diffs_contents() {
+        use factory_types::{DiffLine, DiffLineKind};
+
+        let claude = AgentProviderId::from_static("claude");
+        let events = vec![
+            RunnerEvent::RunStarted {
+                run_id: "run-1".to_owned(),
+                run_number: 3,
+                branch_name: "agent/fix".to_owned(),
+                worktree_path: PathBuf::from("/tmp/run-1/worktree"),
+                is_isolated_worktree: true,
+                steps: vec![PlannedStepSummary {
+                    step_id: "review".to_owned(),
+                    node_path: path("review"),
+                    title: "Review".to_owned(),
+                    actor_badge: "Claude".to_owned(),
+                    step_kind: "agent_task".to_owned(),
+                }],
+            },
+            RunnerEvent::TranscriptAppended {
+                step_index: 0,
+                node_path: path("review"),
+                entry: StepTranscriptEntry::UserSteering {
+                    message: "Look at the tests first".to_owned(),
+                },
+            },
+            RunnerEvent::PermissionRequested {
+                step_index: 0,
+                node_path: path("review"),
+                step_title: "Review".to_owned(),
+                provider: claude.clone(),
+                prompt: PermissionPrompt {
+                    id: "perm-1".to_owned(),
+                    agent: "Claude's subagent Scout (scout-1)".to_owned(),
+                    tool_call_id: "t1".to_owned(),
+                    title: "Fetch the docs".to_owned(),
+                    kind: factory_module_api::agent::ToolKind::Fetch,
+                    network_host: Some("docs.rs".to_owned()),
+                    command: None,
+                    escapes_sandbox: false,
+                    working_dir: PathBuf::from("/tmp/run-1/worktree"),
+                    timeout: Duration::from_secs(600),
+                    subagent: Some(factory_modules::PromptSubagent {
+                        label: "Scout (scout-1)".to_owned(),
+                        parent: "Review".to_owned(),
+                    }),
+                },
+            },
+            RunnerEvent::PermissionSettled {
+                step_index: 0,
+                node_path: path("review"),
+                prompt_id: "perm-1".to_owned(),
+                how: PromptSettled::TimedOut,
+            },
+            RunnerEvent::SubagentFinished {
+                step_index: 0,
+                node_path: path("review"),
+                subagent_id: "scout".to_owned(),
+                subagent_name: "Scout".to_owned(),
+                child_id: "scout-1".to_owned(),
+                outcome: ChildOutcome::Refused,
+                report: "Scout couldn't start.".to_owned(),
+                duration_ms: None,
+                tokens_used: 0,
+                cost_micros: 0,
+                cost_is_estimate: false,
+                tokens_unreported: false,
+            },
+            RunnerEvent::RunHeld {
+                report: Box::new(RunHoldReport {
+                    before: HeldStep {
+                        index: 0,
+                        title: "Review".to_owned(),
+                        path: path("review"),
+                    },
+                    blocked: AgentStepRef {
+                        step_id: "review".to_owned(),
+                        title: "Review".to_owned(),
+                        agent: StepAgent {
+                            provider: claude.clone(),
+                            model: Some("opus".to_owned()),
+                        },
+                    },
+                    hold: AgentHold {
+                        needs_sign_in: false,
+                        cause: "Claude's module is turned off".to_owned(),
+                    },
+                    ahead: Vec::new(),
+                    quiet: Some(Duration::from_secs(900)),
+                    quiet_subagents: vec!["Scout (scout-1)".to_owned()],
+                    signed_out: false,
+                    moved: None,
+                    settings_changed: false,
+                    resume: None,
+                }),
+            },
+            RunnerEvent::RunFinished {
+                status: RunExecutionState::TimedOut,
+                total_duration_ms: 901_000,
+                total_tokens: 12,
+                total_cost_micros: 30,
+                cost_is_estimate: true,
+                estimated_cost_micros: 30,
+                cost_unreported: false,
+                summary: "Timed out at step 'Review'".to_owned(),
+                error: None,
+            },
+        ];
+        for event in &events {
+            let json = event.to_history_json().unwrap();
+            assert_eq!(
+                RunnerEvent::from_history_json(&json).unwrap(),
+                *event,
+                "{json}"
+            );
+        }
+        assert!(
+            events[6]
+                .to_history_json()
+                .unwrap()
+                .starts_with(r#"{"kind":"run_finished","#)
+        );
+
+        let diff = RunnerEvent::DiffUpdated {
+            diffs: vec![DiffFileChange {
+                path: "notes.txt".to_owned(),
+                additions: 2,
+                deletions: 1,
+                hunk_header: "@@ -1 +1,2 @@".to_owned(),
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "the plan".to_owned(),
+                }],
+            }],
+        };
+        let json = diff.to_history_json().unwrap();
+        assert!(!json.contains("the plan"), "{json}");
+        assert_eq!(
+            RunnerEvent::from_history_json(&json).unwrap(),
+            RunnerEvent::DiffUpdated {
+                diffs: vec![DiffFileChange {
+                    path: "notes.txt".to_owned(),
+                    additions: 2,
+                    deletions: 1,
+                    ..DiffFileChange::default()
+                }],
+            }
+        );
+    }
+
+    /// The view a run's events give as they come, from the view it starts with, and what its saved
+    /// history rebuilds.
+    fn live_and_rebuilt(events: &[RunnerEvent]) -> (WorkflowRunViewData, WorkflowRunViewData) {
+        let mut live = WorkflowRunViewData::starting("repo", "Fix", 1);
+        for event in events {
+            apply_runner_event_to_view_data(&mut live, event);
+        }
+        let history: Vec<RunnerEvent> = events
+            .iter()
+            .map(|event| RunnerEvent::from_history_json(&event.to_history_json().unwrap()).unwrap())
+            .collect();
+        (live, run_view_from_history("repo", "Fix", 1, &history))
+    }
+
+    /// A run's history rebuilds the view its events gave as they came (BRUK-165), but for what
+    /// changed in each file of its diff, for a run that succeeds, one that fails and one that is
+    /// stopped.
+    #[test]
+    fn a_runs_view_rebuilds_from_its_history_whether_it_succeeds_fails_or_is_stopped() {
+        let temp = TempDir::new().unwrap();
+        let write = || shell_step("write", "printf 'one\\ntwo\\n' > notes.txt");
+        let wait = Arc::new(AtomicBool::new(false));
+        for (name, steps, status) in [
+            (
+                "succeeds",
+                vec![write(), shell_step("check", "true")],
+                RunExecutionState::Succeeded,
+            ),
+            (
+                "fails",
+                vec![write(), shell_step("check", "exit 3")],
+                RunExecutionState::Failed,
+            ),
+            (
+                "stops",
+                vec![write(), shell_step("wait", "sleep 30")],
+                RunExecutionState::Stopped,
+            ),
+        ] {
+            let repo = temp.path().join(name);
+            init_repo_with_commit(&repo);
+            let req = tool_only_request(&repo, steps, temp.path().join(format!("rt-{name}")));
+            let wait = Arc::clone(&wait);
+            let events = run_with(req, move |control, event| {
+                if matches!(event, RunnerEvent::StepStarted { step_id, .. } if step_id == "wait") {
+                    wait.store(true, Ordering::SeqCst);
+                    control.stop();
+                }
+            });
+            assert_eq!(run_status(&events), Some(status), "{name}: {events:#?}");
+
+            let (mut live, rebuilt) = live_and_rebuilt(&events);
+            assert!(
+                live.diffs
+                    .iter()
+                    .any(|file| file.path == "notes.txt" && !file.lines.is_empty()),
+                "{name}: {:?}",
+                live.diffs
+            );
+            assert!(rebuilt.diffs.iter().all(|file| file.lines.is_empty()));
+            live.diffs = live
+                .diffs
+                .iter()
+                .map(DiffFileChange::without_contents)
+                .collect();
+            assert_eq!(rebuilt, live, "{name}");
+            assert_eq!(rebuilt.execution_state, status);
+        }
+        assert!(
+            wait.load(Ordering::SeqCst),
+            "the run to stop never got to its wait"
+        );
+    }
+
+    /// A run held before it started starts again from a view of its own, as Bruk gives it one, so
+    /// its history rebuilds the view it ends with (BRUK-165). So does the history of a run that
+    /// Bruk quitting or Stop Run on a held run ended, which ends with the end the runner never
+    /// sent: stopped, the step it was at stopped too.
+    #[test]
+    fn a_held_or_ended_runs_view_rebuilds_from_its_history() {
+        let planned = |step_id: &str| PlannedStepSummary {
+            step_id: step_id.to_owned(),
+            node_path: path(step_id),
+            title: step_id.to_owned(),
+            actor_badge: "Claude".to_owned(),
+            step_kind: "agent_task".to_owned(),
+        };
+        let started = RunnerEvent::RunStarted {
+            run_id: "run-1".to_owned(),
+            run_number: 1,
+            branch_name: String::new(),
+            worktree_path: PathBuf::from("/repo"),
+            is_isolated_worktree: false,
+            steps: vec![planned("plan"), planned("review")],
+        };
+        let finished = |status, total_duration_ms, summary: &str| RunnerEvent::RunFinished {
+            status,
+            total_duration_ms,
+            total_tokens: 0,
+            total_cost_micros: 0,
+            cost_is_estimate: false,
+            estimated_cost_micros: 0,
+            cost_unreported: false,
+            summary: summary.to_owned(),
+            error: None,
+        };
+        let step_started = RunnerEvent::StepStarted {
+            step_index: 0,
+            node_path: path("plan"),
+            step_id: "plan".to_owned(),
+            title: "plan".to_owned(),
+            actor_badge: "Claude".to_owned(),
+            attempt: None,
+            max_attempts: None,
+            agent_info: Box::default(),
+            git_info: Box::default(),
+        };
+        let mut held_report = RunHoldReport {
+            before: HeldStep {
+                index: 0,
+                title: "plan".to_owned(),
+                path: path("plan"),
+            },
+            blocked: AgentStepRef {
+                step_id: "plan".to_owned(),
+                title: "plan".to_owned(),
+                agent: StepAgent {
+                    provider: AgentProviderId::from_static("claude"),
+                    model: None,
+                },
+            },
+            hold: AgentHold {
+                needs_sign_in: false,
+                cause: "Claude's module is turned off".to_owned(),
+            },
+            ahead: Vec::new(),
+            quiet: None,
+            quiet_subagents: Vec::new(),
+            signed_out: false,
+            moved: None,
+            settings_changed: false,
+            resume: None,
+        };
+
+        // Held before it started, then started again once it could.
+        let held = vec![
+            started.clone(),
+            RunnerEvent::RunHeld {
+                report: Box::new(held_report.clone()),
+            },
+            finished(RunExecutionState::Frozen, 0, "Stopped before step 'plan'"),
+        ];
+        let (live, rebuilt) = live_and_rebuilt(&held);
+        assert_eq!(rebuilt, live);
+        assert_eq!(rebuilt.execution_state, RunExecutionState::Frozen);
+        let again = vec![
+            started.clone(),
+            step_started.clone(),
+            RunnerEvent::StepFinished {
+                step_index: 0,
+                node_path: path("plan"),
+                status: RunStepStatus::Done,
+                duration_ms: 65_000,
+                output_preview: "planned".to_owned(),
+                tokens_used: 10,
+                cost_micros: 0,
+                cost_is_estimate: false,
+                cost_unreported: true,
+            },
+            finished(
+                RunExecutionState::Succeeded,
+                65_000,
+                "Completed 'Fix' (2 steps)",
+            ),
+        ];
+        let (live, _) = live_and_rebuilt(&again);
+        let history: Vec<RunnerEvent> = held.iter().chain(&again).cloned().collect();
+        assert_eq!(run_view_from_history("repo", "Fix", 1, &history), live);
+
+        // Bruk quit during its first step, or Stop Run ended it held at its second.
+        held_report.before.index = 1;
+        for (events, at) in [
+            (vec![started.clone(), step_started.clone()], 0),
+            (
+                vec![
+                    started.clone(),
+                    RunnerEvent::RunHeld {
+                        report: Box::new(held_report.clone()),
+                    },
+                    finished(RunExecutionState::NeedsSignIn, 1_000, "Needs sign-in"),
+                ],
+                1,
+            ),
+        ] {
+            let mut live = live_and_rebuilt(&events).0;
+            live.stop();
+            let ended = finished(RunExecutionState::Stopped, 1_000, "Stopped 'Fix'");
+            apply_runner_event_to_view_data(&mut live, &ended);
+            let history: Vec<RunnerEvent> = events.into_iter().chain([ended]).collect();
+            let rebuilt = run_view_from_history("repo", "Fix", 1, &history);
+            assert_eq!(rebuilt, live);
+            assert_eq!(rebuilt.execution_state, RunExecutionState::Stopped);
+            assert_eq!(rebuilt.steps[at].status, RunStepStatus::Stopped);
+            assert_eq!(rebuilt.subtitle, "Stopped 'Fix'");
+        }
     }
 
     #[test]

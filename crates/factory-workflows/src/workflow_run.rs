@@ -506,6 +506,17 @@ impl WorkflowRunViewData {
         }
     }
 
+    /// The view of run `run_number` of `workflow_name` in `project_name` as it starts, before its
+    /// first event.
+    pub fn starting(project_name: &str, workflow_name: &str, run_number: u32) -> Self {
+        Self {
+            run_number,
+            execution_state: RunExecutionState::Running,
+            subtitle: format!("Starting run #{run_number}…"),
+            ..Self::empty(project_name, workflow_name)
+        }
+    }
+
     /// True when no real or demo run has been recorded yet.
     pub fn is_empty(&self) -> bool {
         self.run_number == 0 && self.steps.is_empty()

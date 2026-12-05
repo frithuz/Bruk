@@ -1,10 +1,12 @@
 //! Quitting: what Bruk waits for as it goes, and the runs it stops and records on the way out.
 
+use factory_runner::RunnerEvent;
 use factory_storage::PersistedWorkflowRun;
 use factory_types::current_unix_seconds;
 use factory_workflows::WorkflowRunViewData;
 
 use crate::host::module_host_slot;
+use crate::runs::history;
 use crate::runs::registry::{ActiveRun, runner_registry};
 use crate::runs::view::run_views;
 use crate::state::core;
@@ -58,8 +60,9 @@ pub fn shut_down_for_quit() {
         factory_types::terminate_all_children(QUIT_GRACE)
     };
     host.shutdown();
-    // Chats are written on a thread of their own, which doesn't outlive the app.
+    // Chats and runs' histories are written on threads of their own, which don't outlive the app.
     crate::chats::saves::flush();
+    history::flush();
     log::info!(
         target: "bruk::app",
         "app.quit runs_saved={saved} sessions_cancelled={cancelled} children_killed={killed}"
@@ -68,7 +71,8 @@ pub fn shut_down_for_quit() {
 
 /// Stops the runs of this Bruk that are still going as it quits, and saves each one's record,
 /// stopped, with what its view shows so far: a run's record is otherwise only written when it
-/// ends, so it would be lost. Returns how many it saved.
+/// ends, so it would be lost. Each one's history ends with that end (BRUK-165). Returns how many
+/// it saved.
 ///
 /// It takes the runs out of the runs still going first. A run's record is saved by whichever
 /// takes the run out, so the end each run reports once it has stopped (which says it was
@@ -96,7 +100,7 @@ fn stop_runs_for_quit() -> usize {
         run.control.stop();
     }
     let now = current_unix_seconds();
-    let records: Vec<PersistedWorkflowRun> = run_views().with_untracked(|s| {
+    let ended: Vec<(PersistedWorkflowRun, RunnerEvent)> = run_views().with_untracked(|s| {
         runs.iter()
             .map(|(run_id, run)| {
                 let record = &run.record;
@@ -119,12 +123,15 @@ fn stop_runs_for_quit() -> usize {
             })
             .collect()
     });
+    for (record, end) in &ended {
+        history::save(&db, &record.id, record.project_id, vec![end.clone()]);
+    }
     let Ok(db) = db.lock() else {
         return 0;
     };
-    records
+    ended
         .iter()
-        .filter(|record| match db.save_workflow_run(record) {
+        .filter(|(record, _)| match db.save_workflow_run(record) {
             Ok(()) => true,
             Err(err) => {
                 log::error!(

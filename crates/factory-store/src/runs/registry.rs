@@ -82,40 +82,38 @@ impl ActiveRunRecord {
     }
 
     /// The record of run `run_id` when Bruk quits `duration_ms` into it, from what its `view`
-    /// shows so far: stopped, and the step it was at with it.
+    /// shows so far: stopped, and the step it was at with it. With it comes the end the run never
+    /// reported, which gave its view that, for its history (BRUK-165).
     pub(crate) fn interrupted_by_quit(
         &self,
         run_id: &str,
         mut view: WorkflowRunViewData,
         duration_ms: u64,
         now: i64,
-    ) -> PersistedWorkflowRun {
+    ) -> (PersistedWorkflowRun, RunnerEvent) {
         let summary = format!(
             "Stopped '{}': Bruk quit before the run finished",
             self.workflow_name
         );
-        view.stop();
         let spent = view.usage.clone();
-        apply_runner_event_to_view_data(
-            &mut view,
-            &RunnerEvent::RunFinished {
-                status: RunExecutionState::Stopped,
-                total_duration_ms: duration_ms,
-                total_tokens: self.tokens,
-                total_cost_micros: spent.spent_micros,
-                cost_is_estimate: spent.cost_is_estimate,
-                estimated_cost_micros: spent.estimated_micros,
-                cost_unreported: spent.cost_unreported,
-                summary: summary.clone(),
-                error: None,
-            },
-        );
+        let ended = RunnerEvent::RunFinished {
+            status: RunExecutionState::Stopped,
+            total_duration_ms: duration_ms,
+            total_tokens: self.tokens,
+            total_cost_micros: spent.spent_micros,
+            cost_is_estimate: spent.cost_is_estimate,
+            estimated_cost_micros: spent.estimated_micros,
+            cost_unreported: spent.cost_unreported,
+            summary: summary.clone(),
+            error: None,
+        };
+        apply_runner_event_to_view_data(&mut view, &ended);
         let provider = if view.active_provider_name.trim().is_empty() {
             self.default_provider.clone()
         } else {
             view.active_provider_name.clone()
         };
-        PersistedWorkflowRun {
+        let record = PersistedWorkflowRun {
             id: run_id.to_owned(),
             project_id: self.project_id,
             project_name: self.project_name.clone(),
@@ -133,7 +131,8 @@ impl ActiveRunRecord {
             view,
             started_at: self.started_at,
             finished_at: Some(now),
-        }
+        };
+        (record, ended)
     }
 }
 

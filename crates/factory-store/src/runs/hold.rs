@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 use factory_config::{AttentionRequest, AttentionRequestBody, AttentionRequestKind, RunHeldDetail};
 use factory_github::QueueRunOutcome;
 use factory_modules::subagents::quiet_cause;
-use factory_runner::AgentHold;
+use factory_runner::{AgentHold, RunnerEvent, apply_runner_event_to_view_data};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{
     AgentProviderId, DiffFileChange, ProjectId, ProviderLabel, current_unix_seconds,
@@ -68,6 +68,7 @@ use crate::inbox::setup::{close_notifications, post_mcp_notifications};
 use crate::inbox::{Inbox, inbox};
 use crate::project_settings::project_settings;
 use crate::runs::cleanup::{RunCheckout, run_worktree_goes};
+use crate::runs::history;
 use crate::runs::registry::runner_registry;
 use crate::runs::spawn::{
     RunInputs, clean_up_finished_run_worktree, held_run_start, resume_run, spawn_real_workflow_run,
@@ -1071,6 +1072,7 @@ pub fn stop_held_run(run_id: &str) -> bool {
 /// Saves held run `run` as stopped with `summary` and lets it go: its Inbox item settles as
 /// `outcome`, and its view and recent run say so. Its work queue item ends as stopped when
 /// `finishes_queue_item`, and its worktree goes, as a stopped run's does, when `may_clean_up`.
+/// Its history ends with that end, which it never reported itself (BRUK-165).
 fn end_held_run(
     run: &HeldRun,
     summary: String,
@@ -1080,8 +1082,19 @@ fn end_held_run(
 ) {
     let mut saved = run.saved.clone();
     let run_id = saved.id.clone();
-    saved.view.stop();
-    saved.view.subtitle = summary.clone();
+    let usage = saved.view.usage.clone();
+    let end = RunnerEvent::RunFinished {
+        status: RunExecutionState::Stopped,
+        total_duration_ms: saved.duration_ms,
+        total_tokens: usage.tokens,
+        total_cost_micros: usage.spent_micros,
+        cost_is_estimate: usage.cost_is_estimate,
+        estimated_cost_micros: usage.estimated_micros,
+        cost_unreported: usage.cost_unreported,
+        summary: summary.clone(),
+        error: None,
+    };
+    apply_runner_event_to_view_data(&mut saved.view, &end);
     saved.status = RunExecutionState::Stopped;
     saved.summary = summary.clone();
     saved.finished_at = Some(current_unix_seconds());
@@ -1090,6 +1103,9 @@ fn end_held_run(
     let mut closed = None;
     let mut worktree_goes = false;
     update_app_state(|s| {
+        if let Some(db) = s.core.db.as_ref() {
+            history::save(db, &run_id, saved.project_id, vec![end]);
+        }
         if let Some(db) = s.core.db.as_ref()
             && let Ok(db) = db.lock()
             && let Err(err) = db.save_workflow_run(&saved)

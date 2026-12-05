@@ -399,6 +399,20 @@ pub struct DiffFileChange {
     pub lines: Vec<DiffLine>,
 }
 
+impl DiffFileChange {
+    /// The file's path and how many lines it gained and lost, without what changed in it, as a
+    /// run's history keeps it.
+    pub fn without_contents(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            additions: self.additions,
+            deletions: self.deletions,
+            hunk_header: String::new(),
+            lines: Vec::new(),
+        }
+    }
+}
+
 /// Parses a unified git diff string into structured [`DiffFileChange`] entries.
 ///
 /// A file's path is the one it has after the change, without git's `b/` prefix: from its

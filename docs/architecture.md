@@ -133,3 +133,30 @@ its parent. Each agent's own subagents are turned off in `factory_acp::sandbox`,
 All state lives in the Bruk folder: `bruk.db` (SQLite) beside the projects Bruk cloned, run and chat
 worktrees, and each module's folders. The user-facing description is in
 [the manual](../man/projects/README.md).
+
+### A run's history
+
+Each run keeps every event it reported, in order, in `run_events` (BRUK-165), beside the view saved
+with its record in `workflow_runs.view_json`. The store saves each burst of a run's events as it
+receives them (`factory-store/src/runs/history.rs`), up to the run's end, on a thread of its own so
+that writing them never holds up the UI, numbered from 1 and timed as received. An end the runner
+never sent goes in too: Bruk quitting during a run, and Stop Run on a held run, each give it one.
+The events are redacted already, as the run's view is: the runner redacts them before it sends
+them.
+
+`factory_runner::run_view_from_history` folds a run's events with
+`apply_runner_event_to_view_data`, from the view a run starts with, and gives its saved view. Only
+what the run view does on its own, rather than through an event, is left out: Approve and steering
+in the run header change its view at once, before the run's own events say so.
+
+The history keeps every event in full, transcripts and subagents' transcripts included, with one
+exception: a `DiffUpdated` is saved with each file's path and how many lines it gained and lost,
+without what changed in it (`RunnerEvent::for_history`). A run sends its whole diff again each time
+it changes, as an agent edits files and after each step, so its diff is the one part of the
+history that would grow with every change, and each copy is out of date by the next. `view_json` keeps the latest diff in full, and any
+diff can be worked out again from the run's worktree and its diff base (`RunDiffBase`).
+
+A run's history goes with its record, when its project is removed (`run_events` cascades from
+`projects`, as `workflow_runs` does). Run cleanup's startup sweep of old run folders takes the
+history of a run among them that has no record: one that never ended, as when Bruk stopped during
+it without quitting.

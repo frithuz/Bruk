@@ -32,6 +32,7 @@ use crate::runs::cleanup::{
     RunCheckout, RunCheckoutCleanup, clean_up_run_checkout, run_worktree_goes,
 };
 use crate::runs::held_back::WorkflowHold;
+use crate::runs::history;
 use crate::runs::hold::{HeldRun, hold_run};
 use crate::runs::registry::{
     ActiveRun, ActiveRunRecord, GateKind, PendingGate, ReviewGate, reserve_run_number,
@@ -751,6 +752,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     let project_root = request.project_root.clone();
     let default_branch = request.default_branch.clone();
     let ssh_auth_sock = request.ssh_auth_sock.clone();
+    let history_db = db.clone();
 
     let record = ActiveRunRecord {
         db,
@@ -791,11 +793,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             .record_latest_run_number(run_number);
                         let resuming = resumed_view.is_some();
                         let initial_view = resumed_view.unwrap_or_else(|| {
-                            let mut initial_view = WorkflowRunViewData::empty(&proj_name, &wf_name);
-                            initial_view.run_number = run_number;
-                            initial_view.execution_state = RunExecutionState::Running;
-                            initial_view.subtitle = format!("Starting run #{run_number}…");
-                            initial_view
+                            WorkflowRunViewData::starting(&proj_name, &wf_name, run_number)
                         });
                         let selected_step = initial_view.active_step_index;
                         run_views.give_started_run_its_view(
@@ -1327,6 +1325,20 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                 None
             };
             while let Some(burst) = events.next_batch().await {
+                // The run's history takes each burst as it comes, up to the run's end, while the
+                // run is this Bruk's to record: once Bruk quitting has saved it as stopped, what
+                // it reports after that goes in neither its record nor its history (BRUK-165).
+                if let Some(db) = &history_db
+                    && runner_registry()
+                        .lock()
+                        .is_ok_and(|reg| reg.active_runs.contains_key(&run_id))
+                {
+                    let end = burst
+                        .iter()
+                        .position(|event| matches!(event, RunnerEvent::RunFinished { .. }))
+                        .map_or(burst.len(), |at| at + 1);
+                    history::save(db, &run_id, project_id, burst[..end].to_vec());
+                }
                 let finished =
                     nsh_core::element::batch(|| burst.into_iter().find_map(&mut apply_event));
                 if let Some(worktree) = finished {
