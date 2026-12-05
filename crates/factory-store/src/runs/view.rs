@@ -9,7 +9,8 @@ use factory_runner::{
 };
 use factory_types::AgentProviderId;
 use factory_workflows::{
-    RunDetailTab, RunExecutionState, WorkflowEditorDocument, WorkflowRunViewData,
+    RunDetailTab, RunExecutionState, RunHold, RunStatusEvent, WorkflowEditorDocument,
+    WorkflowRunViewData,
 };
 use nsh_core::prelude::*;
 
@@ -146,7 +147,11 @@ impl RunViews {
                     WorkflowRunViewData::empty(project, workflow)
                 }
             });
-        if let Some(state) = self.live_held_state_of_shown(core) {
+        // Held as what holds it now says, which is worked out each time the view is read rather
+        // than kept, so it isn't logged as a change.
+        if let Some(hold) = self.live_held_state_of_shown(core).and_then(RunHold::of)
+            && let Ok(state) = view.execution_state.after(RunStatusEvent::Held(hold))
+        {
             view.execution_state = state;
         }
         view
@@ -407,13 +412,33 @@ pub fn approve_workflow_run_review_gate() {
                             .workflow_run_slots
                             .get(&run_views.active_workflow_run_key)
                             .cloned();
+                        // A run still going goes on from its gate once its runner hears, and its
+                        // view follows the run's own events from there, as it does when the gate
+                        // is approved in the Inbox. Only a run no runner runs (Demo Mode's)
+                        // completes in its view (BRUK-166).
+                        let live_gate = run_id.as_deref().and_then(|run_id| {
+                            let reg = runner_registry().lock().ok()?;
+                            reg.active_runs
+                                .contains_key(run_id)
+                                .then(|| reg.review_gate_of(run_id))
+                        });
                         let (project, workflow) = run_views.active_workflow_run_key.clone();
                         let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
-                        if run.approve_review_gate() {
-                            let run_no = run.run_number;
-                            run_views.workflow_run_selected_step = run.active_step_index;
-                            gate_id = run_id
-                                .and_then(|run_id| runner_registry().lock().ok()?.review_gate_of(&run_id));
+                        let run_no = run.run_number;
+                        let approved = match live_gate {
+                            Some(gate) => {
+                                gate_id = gate;
+                                gate_id.is_some()
+                            }
+                            None => {
+                                let approved = run.approve_review_gate();
+                                if approved {
+                                    run_views.workflow_run_selected_step = run.active_step_index;
+                                }
+                                approved
+                            }
+                        };
+                        if approved {
                             log::info!(
                                 target: "bruk::workflow",
                                 "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no} gate_id={gate_id:?}"

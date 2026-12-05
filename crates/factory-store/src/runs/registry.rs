@@ -120,7 +120,8 @@ impl ActiveRunRecord {
             workflow_id: self.workflow_id.clone(),
             workflow_name: self.workflow_name.clone(),
             run_number: self.run_number,
-            status: RunExecutionState::Stopped,
+            // Stopped, as that end left its view.
+            status: view.execution_state,
             provider,
             issue_number: self.issue_number,
             branch_name: view.branch_name.clone(),

@@ -16,8 +16,8 @@ use factory_types::{
     AgentProviderId, Project, ProviderLabel, current_unix_seconds, default_provider,
 };
 use factory_workflows::{
-    BrukCatalog, HeldRunRecord, RecentRunStatus, RunExecutionState, RunOutcomeDot, StepAgent,
-    StepAgentDefaults, WorkflowDef, WorkflowNodeDef, WorkflowRunViewData, agent_steps,
+    BrukCatalog, HeldRunRecord, RecentRunStatus, RunExecutionState, RunOutcomeDot, RunStatusEvent,
+    StepAgent, StepAgentDefaults, WorkflowDef, WorkflowNodeDef, WorkflowRunViewData, agent_steps,
 };
 use nsh_core::prelude::*;
 
@@ -681,7 +681,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                     request.resume = held.record.resume.clone();
                     let view = request.resume.as_ref().map(|_| {
                         let mut view = saved.view.clone();
-                        view.execution_state = RunExecutionState::Running;
+                        let _ = view.change_status(RunStatusEvent::Resumed);
                         view.subtitle = format!("Resuming run #{}…", saved.run_number);
                         view
                     });

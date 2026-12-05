@@ -2620,7 +2620,8 @@ fn starting_a_run_touches_nothing_of_the_page_it_replaces() {
 }
 
 /// Approving a review gate from the run header answers the gate's Inbox item too, so the Inbox
-/// offers only the gate the run waits at next, and approving there finishes the run.
+/// offers only the gate the run waits at next, and approving there finishes the run. The run view
+/// follows the run's own events from the gate, so the run's history rebuilds its view.
 #[test]
 fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
     let temp = TempDir::new().unwrap();
@@ -2634,7 +2635,7 @@ fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
     )
     .unwrap();
 
-    let mut app = start_with_db(db_path);
+    let mut app = start_with_db(db_path.clone());
     app.press("id:dashboard-empty-register-project").unwrap();
     app.wait_for("Add a project").unwrap();
     app.press("id:register-mode-link").unwrap();
@@ -2651,10 +2652,12 @@ fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
     app.wait_for("id:wfo-run-start").unwrap();
     app.press("id:wfo-run-start").unwrap();
 
-    // Approve the first gate from the run view.
+    // Approve the first gate from the run view: the run goes on to the second, as its runner
+    // says, rather than reading as finished.
     app.wait_for("id:wf-approve-gate-btn").unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
     app.wait_for("Approve the release").unwrap();
+    app.wait_for("Needs approval \u{b7} step 3 of 3").unwrap();
 
     // The Inbox offers the second gate only.
     app.press("id:sidebar-inbox-btn").unwrap();
@@ -2662,6 +2665,14 @@ fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
     assert!(!app.screen().shows("First approval"));
     app.press("id:inbox-approve-review").unwrap();
     app.wait_for("Completed 'Two Gates' (3 steps)").unwrap();
+
+    let runs = factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .list_all_workflow_runs()
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
+    assert_view_rebuilds_from_history(&db_path, &runs[0]);
 }
 
 #[test]

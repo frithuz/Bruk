@@ -1095,7 +1095,8 @@ fn end_held_run(
         error: None,
     };
     apply_runner_event_to_view_data(&mut saved.view, &end);
-    saved.status = RunExecutionState::Stopped;
+    // Stopped, as that end left its view.
+    saved.status = saved.view.execution_state;
     saved.summary = summary.clone();
     saved.finished_at = Some(current_unix_seconds());
     let issue = run.record.issue_number;

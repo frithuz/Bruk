@@ -46,6 +46,7 @@ use factory_workflows::{
         AgentStepRef, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
         StepAgentDefaults, StepSettingsChange, agent_steps, loop_fallback,
     },
+    run_status::{RunHold, RunStatusEvent},
     shell_safety::workflow_shell_step_problems,
     step_context::{TemplateContext, default_step_runtime_dir},
     workflow_run::{
@@ -136,13 +137,18 @@ pub struct AgentHold {
 }
 
 impl AgentHold {
+    /// How a run held for this is held.
+    pub fn held_as(&self) -> RunHold {
+        if self.needs_sign_in {
+            RunHold::NeedsSignIn
+        } else {
+            RunHold::Frozen
+        }
+    }
+
     /// The state a run held for this takes.
     pub fn state(&self) -> RunExecutionState {
-        if self.needs_sign_in {
-            RunExecutionState::NeedsSignIn
-        } else {
-            RunExecutionState::Frozen
-        }
+        self.held_as().state()
     }
 }
 
@@ -219,9 +225,14 @@ pub struct RunHeldAt {
 }
 
 impl RunHeldAt {
+    /// How a run held here is held.
+    pub fn held_as(&self) -> RunHold {
+        held_as(&self.hold, self.quiet, self.settings_changed)
+    }
+
     /// The state a run held here takes.
     pub fn state(&self) -> RunExecutionState {
-        held_state(&self.hold, self.quiet, self.settings_changed)
+        self.held_as().state()
     }
 
     /// How the step `before` ended, when the run is held at it (it timed out, found its agent
@@ -272,25 +283,26 @@ pub struct RunHoldReport {
 }
 
 impl RunHoldReport {
+    /// How the run is held.
+    pub fn held_as(&self) -> RunHold {
+        held_as(&self.hold, self.quiet, self.settings_changed)
+    }
+
     /// The state the run is held in.
     pub fn state(&self) -> RunExecutionState {
-        held_state(&self.hold, self.quiet, self.settings_changed)
+        self.held_as().state()
     }
 }
 
 /// Timed out when the step went quiet, waiting for its settings change to be kept or undone when
 /// an earlier step changed the agents' settings, and otherwise as the agent hold says.
-fn held_state(
-    hold: &AgentHold,
-    quiet: Option<Duration>,
-    settings_changed: bool,
-) -> RunExecutionState {
+fn held_as(hold: &AgentHold, quiet: Option<Duration>, settings_changed: bool) -> RunHold {
     if quiet.is_some() {
-        RunExecutionState::TimedOut
+        RunHold::TimedOut
     } else if settings_changed {
-        RunExecutionState::SettingsChanged
+        RunHold::SettingsChanged
     } else {
-        hold.state()
+        hold.held_as()
     }
 }
 
@@ -1086,9 +1098,9 @@ pub fn execute_workflow_blocking(
     let earlier_ms = resume.as_ref().map_or(0, |r| r.elapsed_ms);
     let total_duration_ms = earlier_ms + started_at.elapsed().as_millis() as u64;
     let mut held = None;
-    let (status, summary, error) = match result {
+    let (end, summary, error) = match result {
         Ok(()) => (
-            RunExecutionState::Succeeded,
+            RunStatusEvent::Succeeded,
             format!(
                 "Completed '{}' ({} step{})",
                 request.workflow.name,
@@ -1098,25 +1110,26 @@ pub fn execute_workflow_blocking(
             None,
         ),
         Err(RunnerError::Stopped) => (
-            RunExecutionState::Stopped,
+            RunStatusEvent::Stopped,
             format!("Stopped '{}' by operator", request.workflow.name),
             None,
         ),
         Err(RunnerError::Held(at)) => {
-            let status = at.state();
+            let end = RunStatusEvent::Held(at.held_as());
             let summary = held_summary(&at);
             held = Some(at);
-            (status, summary, None)
+            (end, summary, None)
         }
         Err(err) => {
             let msg = state.env.redactor.redact(&err.to_string());
             (
-                RunExecutionState::Failed,
+                RunStatusEvent::Failed,
                 format!("Failed '{}': {msg}", request.workflow.name),
                 Some(msg),
             )
         }
     };
+    let status = end_status(&request, end);
 
     match (&status, &error) {
         (RunExecutionState::Failed, Some(err)) => log::error!(
@@ -1265,7 +1278,7 @@ fn finish_held_before_start(
     planned: Vec<PlannedStepSummary>,
     held: RunHeldAt,
 ) -> RunOutcomeSummary {
-    let status = held.state();
+    let status = end_status(request, RunStatusEvent::Held(held.held_as()));
     let summary = held_summary(&held);
     log::info!(
         "workflow.run.held_before_start run_id={} run_number={} workflow={:?} state={status:?} blocked_step={:?} provider={} model={:?}",
@@ -1336,6 +1349,16 @@ fn resumed_checkout(resume: &RunResume) -> Result<(PathBuf, String, bool), Strin
         resume.branch_name.clone(),
         resume.is_isolated_worktree,
     ))
+}
+
+/// The status of the run of `request` once it ended as `end` says: running until then, since it
+/// started or went on from where it was held, it takes its end through the one function that
+/// changes a run's status (BRUK-166), which logs it.
+fn end_status(request: &WorkflowRunRequest, end: RunStatusEvent) -> RunExecutionState {
+    let mut status = RunExecutionState::Running;
+    // A running run takes every end, so nothing is refused here.
+    let _ = status.change(end, format_args!("run_id={}", request.run_id));
+    status
 }
 
 /// What a held run says it is: `"Frozen before step 'Review': Claude runs through the Claude
@@ -2533,7 +2556,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             ..
         } => {
             view.run_number = *run_number;
-            view.execution_state = RunExecutionState::Running;
+            let _ = view.change_status(RunStatusEvent::Started);
             view.branch_name = branch_name.clone();
             view.worktree_name = worktree_path
                 .file_name()
@@ -2646,7 +2669,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             }
             view.active_step_index = *step_index;
             view.active_provider_name = agent_info.provider.clone();
-            view.execution_state = RunExecutionState::Running;
+            let _ = view.change_status(RunStatusEvent::StepStarted);
         }
         RunnerEvent::TranscriptAppended {
             step_index, entry, ..
@@ -2765,13 +2788,13 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         | RunnerEvent::McpServersReady { .. } => {}
         RunnerEvent::McpServersBlocked { step_index, .. }
         | RunnerEvent::SessionOpenTimedOut { step_index, .. } => {
-            view.execution_state = RunExecutionState::Paused;
+            let _ = view.change_status(RunStatusEvent::Paused);
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = RunStepStatus::Paused;
             }
         }
         RunnerEvent::StepResumed { step_index, .. } => {
-            view.execution_state = RunExecutionState::Running;
+            let _ = view.change_status(RunStatusEvent::Unpaused);
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = RunStepStatus::Running;
             }
@@ -2821,7 +2844,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         RunnerEvent::ApprovalRequested {
             step_index, prompt, ..
         } => {
-            view.execution_state = RunExecutionState::NeedsApproval;
+            let _ = view.change_status(RunStatusEvent::ApprovalRequested);
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = RunStepStatus::NeedsApproval;
                 step.next_callout = Some(("Review required".to_owned(), prompt.clone()));
@@ -2845,7 +2868,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             branch_name,
             ..
         } => {
-            view.execution_state = RunExecutionState::Running;
+            let _ = view.change_status(RunStatusEvent::Resumed);
             if *step_index < view.steps.len() {
                 view.active_step_index = *step_index;
             }
@@ -2866,14 +2889,30 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             summary,
             ..
         } => {
-            // A run that ends stopped stops in its view as Stop Run stops it there, its step at
-            // the time included, whatever stopped it: Bruk quitting, Stop Run on a held run, or
-            // the run itself. Its view then reads the same rebuilt from its history (BRUK-165).
-            if *status == RunExecutionState::Stopped {
-                view.stop();
+            match RunStatusEvent::ended_as(*status) {
+                // A run that ends stopped stops in its view as Stop Run stops it there, its step
+                // at the time included, whatever stopped it: Bruk quitting, Stop Run on a held
+                // run, or the run itself, the run view's own Stop Run too, though the step it
+                // stopped may have finished, or another started, since. Its view then reads the
+                // same rebuilt from its history (BRUK-165).
+                Some(RunStatusEvent::Stopped) => {
+                    if view.change_status(RunStatusEvent::Stopped).is_ok() {
+                        view.stop_current_step();
+                    }
+                }
+                Some(end) => {
+                    let _ = view.change_status(end);
+                }
+                None => log::warn!(
+                    target: "bruk::workflow",
+                    "workflow.run.status_refused project={:?} workflow={:?} run_number={} state={:?} ended_as={status:?}",
+                    view.project_name,
+                    view.workflow_name,
+                    view.run_number,
+                    view.execution_state
+                ),
             }
             end_loop_wait(view);
-            view.execution_state = *status;
             view.total_elapsed = format_duration_ms(*total_duration_ms);
             view.usage = RunUsage {
                 tokens: *total_tokens,
@@ -3447,6 +3486,137 @@ mod tests {
             assert_eq!(rebuilt.steps[at].status, RunStepStatus::Stopped);
             assert_eq!(rebuilt.subtitle, "Stopped 'Fix'");
         }
+    }
+
+    /// A run's view changes its status only as the one function for it allows (BRUK-166). A run
+    /// the run view stopped doesn't run again when a step its runner started before it saw the
+    /// stop starts, and its end stops that step, so its view reads as its history rebuilds it.
+    /// The end its runner reports has the last word over the run view's Stop Run. Nothing moves a
+    /// run that is over, and no run ends running.
+    #[test]
+    fn a_runs_view_changes_its_status_only_as_the_status_function_allows() {
+        let planned = |step_id: &str| PlannedStepSummary {
+            step_id: step_id.to_owned(),
+            node_path: path(step_id),
+            title: step_id.to_owned(),
+            actor_badge: "Shell".to_owned(),
+            step_kind: "shell_command".to_owned(),
+        };
+        let started = RunnerEvent::RunStarted {
+            run_id: "run-1".to_owned(),
+            run_number: 1,
+            branch_name: "bruk/fix".to_owned(),
+            worktree_path: PathBuf::from("/repo"),
+            is_isolated_worktree: false,
+            steps: vec![planned("plan"), planned("review")],
+        };
+        let step_started = |step_index: usize, step_id: &str| RunnerEvent::StepStarted {
+            step_index,
+            node_path: path(step_id),
+            step_id: step_id.to_owned(),
+            title: step_id.to_owned(),
+            actor_badge: "Shell".to_owned(),
+            attempt: None,
+            max_attempts: None,
+            agent_info: Box::default(),
+            git_info: Box::default(),
+        };
+        let step_done = |step_index: usize, step_id: &str| RunnerEvent::StepFinished {
+            step_index,
+            node_path: path(step_id),
+            status: RunStepStatus::Done,
+            duration_ms: 1_000,
+            output_preview: String::new(),
+            tokens_used: 0,
+            cost_micros: 0,
+            cost_is_estimate: false,
+            cost_unreported: false,
+        };
+        let finished = |status| RunnerEvent::RunFinished {
+            status,
+            total_duration_ms: 2_000,
+            total_tokens: 0,
+            total_cost_micros: 0,
+            cost_is_estimate: false,
+            estimated_cost_micros: 0,
+            cost_unreported: false,
+            summary: format!("{status:?}"),
+            error: None,
+        };
+        let live_after = |events: &[RunnerEvent]| {
+            let mut live = WorkflowRunViewData::starting("repo", "Fix", 1);
+            for event in events {
+                apply_runner_event_to_view_data(&mut live, event);
+            }
+            live
+        };
+
+        // Stop Run as the first step finishes: the second starts before the runner sees the stop.
+        let before = [started.clone(), step_started(0, "plan")];
+        let mut live = live_after(&before);
+        assert!(live.stop());
+        let after = [
+            step_done(0, "plan"),
+            step_started(1, "review"),
+            finished(RunExecutionState::Stopped),
+        ];
+        for event in &after {
+            apply_runner_event_to_view_data(&mut live, event);
+            assert_eq!(
+                live.execution_state,
+                RunExecutionState::Stopped,
+                "{event:?}"
+            );
+        }
+        assert_eq!(live.steps[0].status, RunStepStatus::Done);
+        assert_eq!(live.steps[1].status, RunStepStatus::Stopped);
+        let history: Vec<RunnerEvent> = before.iter().chain(&after).cloned().collect();
+        assert_eq!(run_view_from_history("repo", "Fix", 1, &history), live);
+
+        // Stop Run as the last step finishes: the run had succeeded before its runner saw it.
+        let mut live = live_after(&[started.clone(), step_started(0, "plan")]);
+        assert!(live.stop());
+        apply_runner_event_to_view_data(&mut live, &step_done(0, "plan"));
+        apply_runner_event_to_view_data(&mut live, &finished(RunExecutionState::Succeeded));
+        assert_eq!(live.execution_state, RunExecutionState::Succeeded);
+
+        // Nothing moves a run that is over: it doesn't start a step, wait for approval, go on or
+        // end again.
+        for event in [
+            step_started(1, "review"),
+            RunnerEvent::ApprovalRequested {
+                gate_id: "gate-run-1-1".to_owned(),
+                step_index: 1,
+                node_path: path("review"),
+                step_title: "review".to_owned(),
+                prompt: "Ship it?".to_owned(),
+                branch_name: "bruk/fix".to_owned(),
+                base_branch: "main".to_owned(),
+                diff_summary: Vec::new(),
+            },
+            RunnerEvent::RunResumed {
+                step_index: 1,
+                node_path: path("review"),
+                branch_name: "bruk/fix".to_owned(),
+            },
+            finished(RunExecutionState::Failed),
+        ] {
+            apply_runner_event_to_view_data(&mut live, &event);
+            assert_eq!(
+                live.execution_state,
+                RunExecutionState::Succeeded,
+                "{event:?}"
+            );
+        }
+        assert!(!live.stop());
+        assert!(!live.toggle_pause());
+        assert!(!live.approve_review_gate());
+
+        // No run ends running.
+        let mut live = live_after(&[started, step_started(0, "plan")]);
+        apply_runner_event_to_view_data(&mut live, &finished(RunExecutionState::Running));
+        apply_runner_event_to_view_data(&mut live, &finished(RunExecutionState::NeedsApproval));
+        assert_eq!(live.execution_state, RunExecutionState::Running);
     }
 
     #[test]
@@ -4980,7 +5150,7 @@ mod tests {
     /// is at say so, until the wait is over or the run is stopped (BRUK-144).
     #[test]
     fn the_run_view_says_a_loop_waits_until_the_wait_is_over_or_the_run_stops() {
-        let mut view = WorkflowRunViewData::empty("repo", "Deploy");
+        let mut view = WorkflowRunViewData::starting("repo", "Deploy", 1);
         let apply = |view: &mut WorkflowRunViewData, event: RunnerEvent| {
             apply_runner_event_to_view_data(view, &event);
         };

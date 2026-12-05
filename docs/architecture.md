@@ -146,8 +146,10 @@ them.
 
 `factory_runner::run_view_from_history` folds a run's events with
 `apply_runner_event_to_view_data`, from the view a run starts with, and gives its saved view. Only
-what the run view does on its own, rather than through an event, is left out: Approve and steering
-in the run header change its view at once, before the run's own events say so.
+what the run view does on its own, rather than through an event, is left out: steering in the run
+header changes its view at once, before the run's own events say so. Approve there only answers
+the run's gate, and its view follows the run's events from there, as it does when the gate is
+approved in the Inbox.
 
 The history keeps every event in full, transcripts and subagents' transcripts included, with one
 exception: a `DiffUpdated` is saved with each file's path and how many lines it gained and lost,
@@ -160,3 +162,16 @@ A run's history goes with its record, when its project is removed (`run_events` 
 `projects`, as `workflow_runs` does). Run cleanup's startup sweep of old run folders takes the
 history of a run among them that has no record: one that never ended, as when Bruk stopped during
 it without quitting.
+
+### A run's status
+
+A run's status (`RunExecutionState`) changes only through `RunExecutionState::after`
+(`factory-workflows/src/run_status.rs`, BRUK-166), which takes the state a run is in and what
+happened to it (`RunStatusEvent`) and gives the state it goes to, or refuses a change that makes no
+sense. A run that succeeded or failed takes nothing; a stopped one takes only the end its runner
+reports, since the run view stops a run at once and its runner may have ended otherwise before it
+saw the stop; a held one only goes on, starts, stops or is held another way. The runner works out
+how a run ended through it. The fold of a run's events, the ends the store gives a run Bruk quits
+during and a held run Stop Run ends included, the run view's Pause, Stop and Approve, and the
+store's Resume change a run's view through `WorkflowRunViewData::change_status`. `RunExecutionState::change` logs each change, and each
+change it refuses as a warning.

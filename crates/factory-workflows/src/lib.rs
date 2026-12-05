@@ -8,6 +8,7 @@ pub mod node_path;
 pub mod repository_deny_rules;
 pub mod repository_hooks;
 pub mod run_hold;
+pub mod run_status;
 pub mod shell_safety;
 pub mod step_context;
 pub mod workflow_editor;
@@ -36,6 +37,7 @@ pub use run_hold::{
     AgentStepRef, HeldRunRecord, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
     StepAgentDefaults, StepSettingsChange, agent_steps, loop_fallback, visit_agent_steps,
 };
+pub use run_status::{RunHold, RunStatusEvent, RunStatusRefused};
 pub use shell_safety::{
     ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog,
     workflow_shell_step_problems,

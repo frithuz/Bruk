@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::node_path::NodePath;
+use crate::run_status::{RunStatusEvent, RunStatusRefused};
 
 /// Active sub-tab inside the workflow run detail pane: Bruk's own, or one a module adds
 /// (`run.tab`).
@@ -32,7 +33,8 @@ impl RunDetailTab {
     }
 }
 
-/// Overall execution state of a detailed workflow run.
+/// Overall execution state of a detailed workflow run. It changes only through
+/// [`RunExecutionState::after`], which refuses changes that make no sense (BRUK-166).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunExecutionState {
@@ -1045,10 +1047,12 @@ impl WorkflowRunViewData {
     }
 
     fn sample_fix_issue() -> Self {
-        let mut run = Self::sample_release_prep();
+        let mut run = Self {
+            execution_state: RunExecutionState::NeedsApproval,
+            ..Self::sample_release_prep()
+        };
         run.workflow_name = "Fix issue".to_owned();
         run.run_number = 41;
-        run.execution_state = RunExecutionState::NeedsApproval;
         run.active_step_index = 3;
         run.subtitle = "Started 14 min ago · Issue #318 Flaky session refresh test · Branch fix/session-refresh".to_owned();
         run.worktree_name = "run-41".to_owned();
@@ -1068,7 +1072,6 @@ impl WorkflowRunViewData {
         let mut run = Self::sample_release_prep();
         run.workflow_name = "Triage new issues".to_owned();
         run.run_number = 43;
-        run.execution_state = RunExecutionState::Running;
         run.active_step_index = 1;
         run.subtitle = "Started 2 min ago · Issue #322 Expose rate-limit headers · Branch feat/rate-limit-headers".to_owned();
         run.worktree_name = "run-43".to_owned();
@@ -1091,7 +1094,6 @@ impl WorkflowRunViewData {
         let mut run = Self::sample_release_prep();
         run.workflow_name = "Dependency upgrade".to_owned();
         run.run_number = 44;
-        run.execution_state = RunExecutionState::Running;
         run.active_step_index = 2;
         run.subtitle =
             "Started 6 min ago · Issue #325 Move CI to Node 24 · Branch chore/node-24".to_owned();
@@ -1105,10 +1107,12 @@ impl WorkflowRunViewData {
     }
 
     fn sample_docs_refresh() -> Self {
-        let mut run = Self::sample_release_prep();
+        let mut run = Self {
+            execution_state: RunExecutionState::Failed,
+            ..Self::sample_release_prep()
+        };
         run.workflow_name = "Docs refresh".to_owned();
         run.run_number = 39;
-        run.execution_state = RunExecutionState::Failed;
         run.active_step_index = 2;
         run.subtitle =
             "Ran 38 min ago · Scheduled docs sync · Branch docs/openapi-refresh".to_owned();
@@ -1245,40 +1249,52 @@ impl WorkflowRunViewData {
         }
     }
 
-    /// Toggles pause/resume for a running workflow.
-    pub fn toggle_pause(&mut self) -> bool {
-        match self.execution_state {
-            RunExecutionState::Running => {
-                self.execution_state = RunExecutionState::Paused;
-                if let Some(step) = self.steps.get_mut(self.active_step_index) {
-                    step.status = RunStepStatus::Paused;
-                }
-                true
-            }
-            RunExecutionState::Paused => {
-                self.execution_state = RunExecutionState::Running;
-                if let Some(step) = self.steps.get_mut(self.active_step_index) {
-                    step.status = RunStepStatus::Running;
-                }
-                true
-            }
-            _ => false,
-        }
+    /// Changes the run's status as `event` says, through [`RunExecutionState::change`], which
+    /// logs the change with the run's project, workflow and number, or refuses it. `Ok(false)`
+    /// when the event leaves it as it was.
+    pub fn change_status(&mut self, event: RunStatusEvent) -> Result<bool, RunStatusRefused> {
+        self.execution_state.change(
+            event,
+            format_args!(
+                "project={:?} workflow={:?} run_number={}",
+                self.project_name, self.workflow_name, self.run_number
+            ),
+        )
     }
 
-    /// Stops a non-terminal run.
-    pub fn stop(&mut self) -> bool {
-        if self.execution_state.is_terminal() {
+    /// Toggles pause/resume for a running workflow.
+    pub fn toggle_pause(&mut self) -> bool {
+        let (event, step_status) = if self.execution_state == RunExecutionState::Paused {
+            (RunStatusEvent::Unpaused, RunStepStatus::Running)
+        } else {
+            (RunStatusEvent::Paused, RunStepStatus::Paused)
+        };
+        if self.change_status(event) != Ok(true) {
             return false;
         }
-        self.execution_state = RunExecutionState::Stopped;
-        // Stop ends a loop's wait at once (BRUK-144).
+        if let Some(step) = self.steps.get_mut(self.active_step_index) {
+            step.status = step_status;
+        }
+        true
+    }
+
+    /// Stops a run that hasn't ended, and the step it is at. False for one that has.
+    pub fn stop(&mut self) -> bool {
+        if self.change_status(RunStatusEvent::Stopped) != Ok(true) {
+            return false;
+        }
+        self.stop_current_step();
+        true
+    }
+
+    /// Stops the step the run is at, its subagents that didn't say how they ended, and a loop's
+    /// wait before its next attempt (BRUK-144): what stopping the run stops with it.
+    pub fn stop_current_step(&mut self) {
         self.loop_wait = None;
         if let Some(step) = self.steps.get_mut(self.active_step_index) {
             step.status = RunStepStatus::Stopped;
             step.settle_subagents();
         }
-        true
     }
 
     /// Appends a user steering instruction and simulated agent reply to the selected step.
@@ -1321,9 +1337,10 @@ impl WorkflowRunViewData {
         Ok(())
     }
 
-    /// Approves the review gate step and marks the run succeeded.
+    /// Approves the review gate step of a run no runner runs (Demo Mode's) and marks the run
+    /// succeeded, every step done. False for a run that has ended or is held.
     pub fn approve_review_gate(&mut self) -> bool {
-        if self.execution_state.is_terminal() || self.execution_state.is_held() {
+        if self.change_status(RunStatusEvent::Approved).is_err() {
             return false;
         }
         for step in &mut self.steps {
@@ -1335,7 +1352,6 @@ impl WorkflowRunViewData {
                 output.pending = false;
             }
         }
-        self.execution_state = RunExecutionState::Succeeded;
         self.active_step_index = self.steps.len().saturating_sub(1);
         self.attempt_summary = None;
         true
@@ -1708,6 +1724,42 @@ mod tests {
         assert_eq!(
             run.steer_step(2, "more work"),
             Err(WorkflowRunError::RunAlreadyTerminal)
+        );
+    }
+
+    /// The run view's own controls change the run's status only as the one function for it
+    /// allows (BRUK-166): Pause only a run that is running, Stop only one that hasn't ended, and
+    /// once, and Approve only one still going. What they refuse leaves the run and its steps as
+    /// they were.
+    #[test]
+    fn the_run_views_controls_refuse_what_makes_no_sense() {
+        let mut run = WorkflowRunViewData::for_workflow("api-gateway", "Fix issue");
+        assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
+        assert!(!run.toggle_pause());
+        assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
+        assert!(run.stop());
+        assert_eq!(run.execution_state, RunExecutionState::Stopped);
+        assert_eq!(run.steps[3].status, RunStepStatus::Stopped);
+        run.steps[3].status = RunStepStatus::Done;
+        assert!(!run.stop(), "it was stopped already");
+        assert!(!run.toggle_pause());
+        assert!(!run.approve_review_gate());
+        assert_eq!(run.execution_state, RunExecutionState::Stopped);
+        assert_eq!(run.steps[3].status, RunStepStatus::Done);
+
+        let mut failed = WorkflowRunViewData::for_workflow("api-gateway", "Docs refresh");
+        assert_eq!(failed.execution_state, RunExecutionState::Failed);
+        assert!(!failed.stop());
+        assert!(!failed.toggle_pause());
+        assert!(!failed.approve_review_gate());
+        assert_eq!(failed.execution_state, RunExecutionState::Failed);
+        assert_eq!(failed.steps[2].status, RunStepStatus::Failed);
+        assert_eq!(
+            failed.change_status(RunStatusEvent::StepStarted),
+            Err(RunStatusRefused {
+                from: RunExecutionState::Failed,
+                event: RunStatusEvent::StepStarted,
+            })
         );
     }
 
