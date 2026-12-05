@@ -19,12 +19,12 @@ nodes:
 The runner renders the `{{ }}` expressions in `with:` and hands the values to the module as data,
 never to a shell, so they may hold untrusted text. The step's summary becomes
 `steps.<id>.output`, each output its type declares `steps.<id>.<output>`, and `exit_code` is 0, or
-1 when the step failed. A failed step fails the run, except in a loop, whose exit conditions judge
-it. A step whose type no module that is on provides fails, saying which module it needs. A step
-type can also say what a step used of a paid service, its tokens and its cost: the run counts them
-with its agent steps'. A step that reports tokens without a cost adds its tokens and no cost, and
-the run's cost then says it covers only the steps that reported one (see
-[Costs](../costs/README.md)).
+1 when the step failed; Validate warns about a `steps.<id>.<output>` its type doesn't declare. A
+failed step fails the run, except in a loop, whose exit conditions judge it. A step whose type no
+module that is on provides fails, saying which module it needs. A step type can also say what a
+step used of a paid service, its tokens and its cost: the run counts them with its agent steps'. A
+step that reports tokens without a cost adds its tokens and no cost, and the run's cost then says
+it covers only the steps that reported one (see [Costs](../costs/README.md)).
 
 Bruk gives a module step the step's environment, the project's variables and "Agent and steps"
 secrets, as a shell step gets, and removes the run's secrets from its log, summary, outputs and

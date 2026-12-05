@@ -792,6 +792,73 @@ pub struct UndeclaredInput {
     pub expression: String,
 }
 
+/// What every step Bruk runs itself gives the steps after it, as the runner records it, but for a
+/// composite, a loop and *Set issue status*: `steps.<id>.output`, `.stdout`, `.stderr` and
+/// `.exit_code`. A module step gives these and the outputs its step type declares.
+pub const STEP_OUTPUTS: [&str; 4] = ["output", "stdout", "stderr", "exit_code"];
+
+/// Something in a workflow or a composite that reads a step's output and would get nothing, or an
+/// agent step's `outputs`, which nothing fills (BRUK-147). Validate warns about each.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum StepOutputProblem {
+    /// An agent step's `outputs:`: an agent step gives only [`STEP_OUTPUTS`].
+    #[error(
+        "step '{step}' has `outputs`, which agent steps don't use: read its reply as '{{{{ steps.{id}.output }}}}'"
+    )]
+    AgentOutputs {
+        /// The step's name.
+        step: String,
+        /// The step's id.
+        id: String,
+    },
+    /// A `{{ steps.<id>.<name> }}` whose `<id>` no step has.
+    #[error("{reader} reads '{{{{ {expression} }}}}', but no step has the id '{id}'")]
+    UnknownStep {
+        /// What reads it: `step '<name>'`, or a composite's `output '<name>'`.
+        reader: String,
+        /// The expression, as written.
+        expression: String,
+        /// The id it names.
+        id: String,
+    },
+    /// A `{{ steps.<id>.<name> }}` whose step doesn't give `<name>`.
+    #[error(
+        "{reader} reads '{{{{ {expression} }}}}', which step '{step}' doesn't give: {}",
+        gives_phrase(.gives)
+    )]
+    NotGiven {
+        /// What reads it: `step '<name>'`, or a composite's `output '<name>'`.
+        reader: String,
+        /// The expression, as written.
+        expression: String,
+        /// The name of the step it names.
+        step: String,
+        /// What that step gives, by name.
+        gives: Vec<String>,
+    },
+    /// A loop's exit condition on a step that isn't one of the loop's own: it checks only what
+    /// those gave in the attempt.
+    #[error(
+        "loop '{lp}' has an exit condition on '{step}', which isn't one of its steps, so it reads nothing"
+    )]
+    ExitConditionStep {
+        /// The loop's name.
+        lp: String,
+        /// The step id the condition names.
+        step: String,
+    },
+}
+
+/// What a step gives, `gives`, as [`StepOutputProblem::NotGiven`] says it: `it gives output,
+/// stdout, stderr and exit_code`, or `it gives none`.
+fn gives_phrase(gives: &[String]) -> String {
+    match gives {
+        [] => "it gives none".to_owned(),
+        [only] => format!("it gives {only}"),
+        [rest @ .., last] => format!("it gives {} and {last}", rest.join(", ")),
+    }
+}
+
 /// Exit condition evaluated after each loop iteration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1138,6 +1205,21 @@ impl CompositeDef {
     pub fn to_yaml(&self) -> Result<String, CatalogError> {
         serde_saphyr::to_string(self).map_err(|err| CatalogError::YamlSerialize(err.to_string()))
     }
+
+    /// What reads nothing among its steps' outputs, and its agent steps' `outputs`, which do
+    /// nothing (see [`WorkflowDef::step_output_problems`]). Its steps and its `outputs` can also
+    /// read the steps of the workflow that runs it, so only a `{{ steps.<id>.<name> }}` that names
+    /// one of its own steps is checked.
+    pub fn step_output_problems(&self, catalog: Option<&BrukCatalog>) -> Vec<StepOutputProblem> {
+        let gives = |node: &WorkflowNodeDef| step_gives(node, catalog);
+        let scope = OutputScope::new(&self.nodes, true, false, &gives);
+        let mut found = Vec::new();
+        push_step_output_problems(&self.nodes, &scope, &mut found);
+        for (name, template) in &self.outputs {
+            push_reference_problems(&format!("output '{name}'"), template, &scope, &mut found);
+        }
+        found
+    }
 }
 
 /// Top-level workflow loaded from `workflows/<id>.yaml`.
@@ -1289,6 +1371,47 @@ impl WorkflowDef {
     pub fn undeclared_input_references(&self) -> Vec<UndeclaredInput> {
         let mut found = Vec::new();
         undeclared_in_nodes(self, &self.nodes, &mut found);
+        found
+    }
+
+    /// What reads nothing among its steps' outputs, each once (BRUK-147), and its agent steps'
+    /// `outputs`, which nothing fills: an agent step gives only [`STEP_OUTPUTS`].
+    ///
+    /// A `{{ steps.<id>.<name> }}` reads nothing when no step it runs itself (those inside its
+    /// loops and their fallbacks too, not a composite's) has the id, or when that step doesn't give
+    /// `<name>`: a composite gives its `outputs`, the first also as `output`, when `catalog`
+    /// has it; a loop and *Set issue status* give nothing; and a module step gives what its step
+    /// type declares, which only its module knows, so any name counts here (see
+    /// [`Self::module_step_output_problems`]). A loop's exit condition reads only what the loop's
+    /// own steps gave.
+    pub fn step_output_problems(&self, catalog: Option<&BrukCatalog>) -> Vec<StepOutputProblem> {
+        let gives = |node: &WorkflowNodeDef| step_gives(node, catalog);
+        let scope = OutputScope::new(&self.nodes, false, false, &gives);
+        let mut found = Vec::new();
+        push_step_output_problems(&self.nodes, &scope, &mut found);
+        found
+    }
+
+    /// The `{{ steps.<id>.<name> }}` its steps render that name an output one of its module steps
+    /// doesn't give, each once: [`STEP_OUTPUTS`] and those its step type declares in `declared`
+    /// (by `uses`). A module step whose step type `declared` doesn't have isn't checked.
+    pub fn module_step_output_problems(
+        &self,
+        declared: &BTreeMap<String, Vec<String>>,
+    ) -> Vec<StepOutputProblem> {
+        let gives = |node: &WorkflowNodeDef| match node {
+            WorkflowNodeDef::ModuleStep(step) => declared.get(step.uses.trim()).map(|outputs| {
+                STEP_OUTPUTS
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .chain(outputs.iter().cloned())
+                    .collect()
+            }),
+            _ => None,
+        };
+        let scope = OutputScope::new(&self.nodes, true, true, &gives);
+        let mut found = Vec::new();
+        push_step_output_problems(&self.nodes, &scope, &mut found);
         found
     }
 
@@ -2737,6 +2860,13 @@ impl BrukCatalog {
                     message: capitalized(&reference.to_string()),
                 });
             }
+            for problem in workflow.step_output_problems(Some(self)) {
+                diagnostics.push(CatalogDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    subject: subject.clone(),
+                    message: capitalized(&problem.to_string()),
+                });
+            }
             if workflow.has_triggers {
                 diagnostics.push(CatalogDiagnostic {
                     severity: DiagnosticSeverity::Warning,
@@ -3010,8 +3140,9 @@ impl BrukCatalog {
     }
 
     /// What [`Self::validate`] says is wrong with `composite`, but for its shell steps: one with
-    /// no steps, and what's wrong with its steps and the composites they use. Each diagnostic's
-    /// subject is the composite's canonical id, followed by `::<step id>` for one about a step.
+    /// no steps, what reads nothing among its steps' outputs (warnings), and what's wrong with its
+    /// steps and the composites they use. Each diagnostic's subject is the composite's canonical
+    /// id, followed by `::<step id>` for one about a step.
     fn composite_problems(&self, composite: &CompositeDef) -> Vec<CatalogDiagnostic> {
         let subject = composite.canonical_id();
         let mut diagnostics = Vec::new();
@@ -3020,6 +3151,13 @@ impl BrukCatalog {
                 severity: DiagnosticSeverity::Error,
                 subject: subject.clone(),
                 message: "Composite must contain at least one step.".to_owned(),
+            });
+        }
+        for problem in composite.step_output_problems(Some(self)) {
+            diagnostics.push(CatalogDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                subject: subject.clone(),
+                message: capitalized(&problem.to_string()),
             });
         }
         let mut visited_composites = BTreeSet::from([subject.clone()]);
@@ -3111,6 +3249,16 @@ impl BrukCatalog {
                                         ),
                                     });
                                 }
+                            }
+                            for problem in comp.step_output_problems(Some(self)) {
+                                diagnostics.push(CatalogDiagnostic {
+                                    severity: DiagnosticSeverity::Warning,
+                                    subject: format!("{subject}::{}", step.id),
+                                    message: format!(
+                                        "Composite '{}': {problem}",
+                                        comp.canonical_id()
+                                    ),
+                                });
                             }
                             self.validate_nodes(
                                 subject,
@@ -3388,10 +3536,8 @@ fn undeclared_in_nodes(
     found: &mut Vec<UndeclaredInput>,
 ) {
     for node in nodes {
-        let mut texts: Vec<&str> = Vec::new();
         match node {
             WorkflowNodeDef::AgentTask(step) => {
-                texts.extend(step.inputs.values().map(String::as_str));
                 // The step's own inputs are only its prompt's.
                 push_undeclared(
                     workflow,
@@ -3400,14 +3546,9 @@ fn undeclared_in_nodes(
                     Some(&step.inputs),
                     found,
                 );
-            }
-            WorkflowNodeDef::ShellCommand(step) => {
-                texts.push(&step.command);
-                texts.extend(step.env.values().map(String::as_str));
-            }
-            WorkflowNodeDef::ApprovalGate(step) => texts.push(&step.prompt),
-            WorkflowNodeDef::Composite(step) => {
-                texts.extend(step.with.values().map(String::as_str));
+                for text in step.inputs.values() {
+                    push_undeclared(workflow, node.name(), text, None, found);
+                }
             }
             WorkflowNodeDef::Loop(lp) => {
                 undeclared_in_nodes(workflow, &lp.steps, found);
@@ -3415,34 +3556,232 @@ fn undeclared_in_nodes(
                     undeclared_in_nodes(workflow, std::slice::from_ref(fallback), found);
                 }
             }
-            WorkflowNodeDef::CommentOnIssue(step) => texts.push(&step.body),
-            WorkflowNodeDef::OpenPullRequest(step) => {
-                texts.push(&step.title);
-                texts.push(&step.body);
+            _ => {
+                for text in node_templates(node) {
+                    push_undeclared(workflow, node.name(), text, None, found);
+                }
             }
-            WorkflowNodeDef::Condition(step) => texts.push(&step.expression),
-            WorkflowNodeDef::ModuleStep(step) => {
-                fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
-                    match value {
-                        serde_json::Value::String(text) => out.push(text),
-                        serde_json::Value::Array(items) => {
-                            items.iter().for_each(|item| strings(item, out));
-                        }
-                        serde_json::Value::Object(map) => {
-                            map.values().for_each(|item| strings(item, out));
-                        }
-                        _ => {}
+        }
+    }
+}
+
+/// The text `node` renders itself, `{{ }}` expressions and all: an agent step's prompt and its
+/// `inputs`, a shell step's command and `env`, what a composite step passes in `with:`, and so
+/// on. A loop renders none: its steps do.
+fn node_templates(node: &WorkflowNodeDef) -> Vec<&str> {
+    fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text),
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|item| strings(item, out));
+            }
+            serde_json::Value::Object(map) => {
+                map.values().for_each(|item| strings(item, out));
+            }
+            _ => {}
+        }
+    }
+    let mut texts: Vec<&str> = Vec::new();
+    match node {
+        WorkflowNodeDef::AgentTask(step) => {
+            texts.push(&step.prompt);
+            texts.extend(step.inputs.values().map(String::as_str));
+        }
+        WorkflowNodeDef::ShellCommand(step) => {
+            texts.push(&step.command);
+            texts.extend(step.env.values().map(String::as_str));
+        }
+        WorkflowNodeDef::ApprovalGate(step) => texts.push(&step.prompt),
+        WorkflowNodeDef::Composite(step) => {
+            texts.extend(step.with.values().map(String::as_str));
+        }
+        WorkflowNodeDef::CommentOnIssue(step) => texts.push(&step.body),
+        WorkflowNodeDef::OpenPullRequest(step) => {
+            texts.push(&step.title);
+            texts.push(&step.body);
+        }
+        WorkflowNodeDef::Condition(step) => texts.push(&step.expression),
+        WorkflowNodeDef::ModuleStep(step) => {
+            step.with
+                .values()
+                .for_each(|value| strings(value, &mut texts));
+        }
+        WorkflowNodeDef::Loop(_) | WorkflowNodeDef::SetIssueStatus(_) => {}
+    }
+    texts
+}
+
+/// What a step gives the steps after it as `steps.<id>.<name>`, by name; `None` when Validate
+/// can't tell, so any name counts.
+type StepGives<'a> = dyn Fn(&WorkflowNodeDef) -> Option<Vec<String>> + 'a;
+
+/// What `node` gives the steps after it, as the runner records it: [`STEP_OUTPUTS`], but for a
+/// composite, which gives its `outputs` (the first in alphabetical order also as `output`) when
+/// `catalog` has it; a loop and *Set issue status*, which give nothing; and a module step, whose
+/// step type only its module knows.
+fn step_gives(node: &WorkflowNodeDef, catalog: Option<&BrukCatalog>) -> Option<Vec<String>> {
+    match node {
+        WorkflowNodeDef::AgentTask(_)
+        | WorkflowNodeDef::ShellCommand(_)
+        | WorkflowNodeDef::ApprovalGate(_)
+        | WorkflowNodeDef::CommentOnIssue(_)
+        | WorkflowNodeDef::OpenPullRequest(_)
+        | WorkflowNodeDef::Condition(_) => {
+            Some(STEP_OUTPUTS.iter().map(|name| (*name).to_owned()).collect())
+        }
+        WorkflowNodeDef::Composite(step) => {
+            let composite = catalog?.resolve_composite(&step.uses)?;
+            if composite.outputs.is_empty() {
+                return Some(Vec::new());
+            }
+            let named = composite.outputs.keys().filter(|name| *name != "output");
+            Some(
+                std::iter::once("output".to_owned())
+                    .chain(named.cloned())
+                    .collect(),
+            )
+        }
+        WorkflowNodeDef::Loop(_) | WorkflowNodeDef::SetIssueStatus(_) => Some(Vec::new()),
+        WorkflowNodeDef::ModuleStep(_) => None,
+    }
+}
+
+/// What a workflow's or a composite's step outputs are read against.
+struct OutputScope<'a> {
+    /// Its steps, those inside loops and their fallbacks too, by id.
+    steps: BTreeMap<&'a str, &'a WorkflowNodeDef>,
+    /// Whether a step id it doesn't have may be another's: a composite's steps can also read the
+    /// steps of the workflow that runs it.
+    open: bool,
+    /// Whether only the `{{ steps.<id>.<name> }}` are checked, not agent steps' `outputs` and
+    /// loops' exit conditions.
+    references_only: bool,
+    gives: &'a StepGives<'a>,
+}
+
+impl<'a> OutputScope<'a> {
+    fn new(
+        nodes: &'a [WorkflowNodeDef],
+        open: bool,
+        references_only: bool,
+        gives: &'a StepGives<'a>,
+    ) -> Self {
+        fn collect<'a>(
+            nodes: &'a [WorkflowNodeDef],
+            steps: &mut BTreeMap<&'a str, &'a WorkflowNodeDef>,
+        ) {
+            for node in nodes {
+                steps.entry(node.id()).or_insert(node);
+                if let WorkflowNodeDef::Loop(lp) = node {
+                    collect(&lp.steps, steps);
+                    if let Some(fallback) = lp.fallback.as_deref() {
+                        collect(std::slice::from_ref(fallback), steps);
                     }
                 }
-                step.with
-                    .values()
-                    .for_each(|value| strings(value, &mut texts));
             }
-            WorkflowNodeDef::SetIssueStatus(_) => {}
         }
-        for text in texts {
-            push_undeclared(workflow, node.name(), text, None, found);
+        let mut steps = BTreeMap::new();
+        collect(nodes, &mut steps);
+        Self {
+            steps,
+            open,
+            references_only,
+            gives,
         }
+    }
+}
+
+/// Adds to `found` what reads nothing among the step outputs `nodes` read, in `scope`, and the
+/// agent steps' `outputs` (see [`WorkflowDef::step_output_problems`]).
+fn push_step_output_problems(
+    nodes: &[WorkflowNodeDef],
+    scope: &OutputScope<'_>,
+    found: &mut Vec<StepOutputProblem>,
+) {
+    for node in nodes {
+        match node {
+            WorkflowNodeDef::AgentTask(step)
+                if !scope.references_only && !step.outputs.is_empty() =>
+            {
+                push_output_problem(
+                    found,
+                    StepOutputProblem::AgentOutputs {
+                        step: step.name.clone(),
+                        id: step.id.clone(),
+                    },
+                );
+            }
+            WorkflowNodeDef::Loop(lp) => {
+                // An exit condition reads what the loop's own steps gave in the attempt.
+                let conditions = lp.exit_conditions.iter().filter(|condition| {
+                    !scope.references_only
+                        && !lp.steps.iter().any(|step| step.id() == condition.step)
+                });
+                for condition in conditions {
+                    push_output_problem(
+                        found,
+                        StepOutputProblem::ExitConditionStep {
+                            lp: lp.name.clone(),
+                            step: condition.step.clone(),
+                        },
+                    );
+                }
+                push_step_output_problems(&lp.steps, scope, found);
+                if let Some(fallback) = lp.fallback.as_deref() {
+                    push_step_output_problems(std::slice::from_ref(fallback), scope, found);
+                }
+            }
+            _ => {}
+        }
+        let reader = format!("step '{}'", node.name());
+        for template in node_templates(node) {
+            push_reference_problems(&reader, template, scope, found);
+        }
+    }
+}
+
+/// Adds to `found` the `{{ steps.<id>.<name> }}` in `template`, which `reader` renders, that
+/// read nothing in `scope`.
+fn push_reference_problems(
+    reader: &str,
+    template: &str,
+    scope: &OutputScope<'_>,
+    found: &mut Vec<StepOutputProblem>,
+) {
+    for expression in template_expressions(template) {
+        let TemplateRef::StepOutput(key) = TemplateRef::parse(expression) else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let (id, name) = key.split_once('.').unwrap_or((key, ""));
+        let problem = match scope.steps.get(id) {
+            None if scope.open => continue,
+            None => StepOutputProblem::UnknownStep {
+                reader: reader.to_owned(),
+                expression: expression.to_owned(),
+                id: id.to_owned(),
+            },
+            Some(step) => match (scope.gives)(step) {
+                Some(gives) if !gives.iter().any(|given| given == name) => {
+                    StepOutputProblem::NotGiven {
+                        reader: reader.to_owned(),
+                        expression: expression.to_owned(),
+                        step: step.name().to_owned(),
+                        gives,
+                    }
+                }
+                _ => continue,
+            },
+        };
+        push_output_problem(found, problem);
+    }
+}
+
+fn push_output_problem(found: &mut Vec<StepOutputProblem>, problem: StepOutputProblem) {
+    if !found.contains(&problem) {
+        found.push(problem);
     }
 }
 
@@ -6037,6 +6376,162 @@ mod tests {
         assert_eq!(
             review.issue_problem().as_deref(),
             Some("it has no input of type issue")
+        );
+    }
+
+    /// Validate warns about what reads a step's output and would get nothing (BRUK-147): a
+    /// `{{ steps.<id>.<name> }}` naming a step the workflow doesn't run itself or an output that
+    /// step doesn't give, and a loop's exit condition on a step that isn't one of the loop's. An
+    /// agent step's `outputs`, which nothing fills, is warned about, and the file still loads.
+    #[test]
+    fn validate_warns_about_step_outputs_that_read_nothing() {
+        let temp = TempDir::new().unwrap();
+        let catalog = catalog_with_workflow(
+            &temp,
+            concat!(
+                "id: wf\nname: Wf\nnodes:\n",
+                "  - kind: agent_task\n    id: plan\n    name: Plan\n    prompt: Plan it.\n",
+                "    outputs: [verdict]\n",
+                "  - kind: loop\n    id: retry\n    name: Retry\n    exit_conditions:\n",
+                "      - step: run\n        field: exit_code\n        operator: equals\n        expected: \"0\"\n",
+                "      - step: plan\n        field: stdout\n        operator: contains\n        expected: done\n",
+                "    steps:\n",
+                "      - kind: shell_command\n        id: run\n        name: Run\n        command: \"true\"\n",
+                "        env:\n          PLAN: \"{{ steps.plan.output }}\"\n",
+                "  - kind: composite\n    id: fix\n    name: Fix\n    uses: fix-until-tests-pass\n",
+                "    with:\n      plan: \"{{ steps.plan.output }} {{ steps.run.stderr }}\"\n",
+                "  - kind: set_issue_status\n    id: label\n    name: Label\n    add_labels: [done]\n",
+                "  - kind: module_step\n    id: post\n    name: Post\n    uses: acme.chat/post\n",
+                "  - kind: comment_on_issue\n    id: note\n    name: Note\n",
+                "    body: \"{{ steps.plan.verdict }} {{ steps.plna.output }} {{ steps.plan.ouput }}",
+                " {{ steps.run.exit_code }} {{ steps.fix.test_output }} {{ steps.fix.output }}",
+                " {{ steps.fix.stdout }} {{ steps.label.output }} {{ steps.retry.output }}",
+                " {{ steps.post.message_id }} {{ steps.plan.verdict }}\"\n",
+            ),
+        );
+        let workflow = catalog
+            .resolve_workflow("wf")
+            .unwrap_or_else(|| panic!("loads: {:?}", catalog.load_diagnostics));
+        let WorkflowNodeDef::AgentTask(plan) = &workflow.nodes[0] else {
+            panic!("expected an agent step");
+        };
+        assert_eq!(plan.outputs, ["verdict"]);
+
+        let diagnostics = catalog.validate();
+        let of_wf: Vec<&CatalogDiagnostic> = diagnostics
+            .iter()
+            .filter(|d| d.subject.starts_with("project/wf"))
+            .collect();
+        assert!(
+            of_wf
+                .iter()
+                .all(|d| d.severity == DiagnosticSeverity::Warning && d.subject == "project/wf"),
+            "{of_wf:?}"
+        );
+        let four = "it gives output, stdout, stderr and exit_code";
+        assert_eq!(
+            of_wf.iter().map(|d| d.message.clone()).collect::<Vec<_>>(),
+            [
+                "Step 'Plan' has `outputs`, which agent steps don't use: read its reply as '{{ steps.plan.output }}'".to_owned(),
+                "Loop 'Retry' has an exit condition on 'plan', which isn't one of its steps, so it reads nothing".to_owned(),
+                format!("Step 'Note' reads '{{{{ steps.plan.verdict }}}}', which step 'Plan' doesn't give: {four}"),
+                "Step 'Note' reads '{{ steps.plna.output }}', but no step has the id 'plna'".to_owned(),
+                format!("Step 'Note' reads '{{{{ steps.plan.ouput }}}}', which step 'Plan' doesn't give: {four}"),
+                "Step 'Note' reads '{{ steps.fix.stdout }}', which step 'Fix' doesn't give: it gives output and test_output".to_owned(),
+                "Step 'Note' reads '{{ steps.label.output }}', which step 'Label' doesn't give: it gives none".to_owned(),
+                "Step 'Note' reads '{{ steps.retry.output }}', which step 'Retry' doesn't give: it gives none".to_owned(),
+            ]
+        );
+
+        // A module step's type declares its outputs, which only its module knows.
+        let declared =
+            BTreeMap::from([("acme.chat/post".to_owned(), vec!["message_id".to_owned()])]);
+        assert_eq!(workflow.module_step_output_problems(&declared), []);
+        let other = BTreeMap::from([("acme.chat/post".to_owned(), vec!["id".to_owned()])]);
+        assert_eq!(
+            workflow
+                .module_step_output_problems(&other)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "step 'Note' reads '{{ steps.post.message_id }}', which step 'Post' doesn't give: it gives output, stdout, stderr, exit_code and id"
+            ]
+        );
+    }
+
+    /// A composite's steps and outputs are checked against its own steps: a `{{ steps.<id>.<name> }}`
+    /// naming another step may read one of the workflow that runs it. A workflow that runs the
+    /// composite reports what's wrong in it too, and reads the composite's outputs.
+    #[test]
+    fn validate_warns_about_a_composites_step_outputs_that_read_nothing() {
+        let temp = TempDir::new().unwrap();
+        let bruk = temp.path().join(BRUK_CONFIG_DIR);
+        let write = |dir: &str, file: &str, raw: &str| {
+            fs::create_dir_all(bruk.join(dir)).unwrap();
+            fs::write(bruk.join(dir).join(file), raw).unwrap();
+        };
+        write(
+            BRUK_COMPOSITES_SUBDIR,
+            "checks.yaml",
+            concat!(
+                "id: checks\nname: Checks\n",
+                "outputs:\n  report: \"{{ steps.lint.stdot }}\"\n  plan: \"{{ steps.plan.output }}\"\n",
+                "nodes:\n",
+                "  - kind: shell_command\n    id: lint\n    name: Lint\n    command: \"true\"\n",
+                "  - kind: agent_task\n    id: review\n    name: Review\n    outputs: [verdict]\n",
+                "    prompt: \"{{ steps.lint.output }} {{ steps.lint.verdict }} {{ steps.plan.anything }}\"\n",
+            ),
+        );
+        write(
+            BRUK_WORKFLOWS_SUBDIR,
+            "wf.yaml",
+            concat!(
+                "id: wf\nname: Wf\nnodes:\n",
+                "  - kind: shell_command\n    id: plan\n    name: Plan\n    command: \"true\"\n",
+                "  - kind: composite\n    id: check\n    name: Check\n    uses: checks\n",
+                "  - kind: comment_on_issue\n    id: note\n    name: Note\n",
+                "    body: \"{{ steps.check.report }} {{ steps.check.reprot }}\"\n",
+            ),
+        );
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        assert!(
+            catalog.load_diagnostics.is_empty(),
+            "{:?}",
+            catalog.load_diagnostics
+        );
+
+        let diagnostics = catalog.validate();
+        let messages = |subject: &str| -> Vec<String> {
+            diagnostics
+                .iter()
+                .filter(|d| d.subject == subject)
+                .inspect(|d| assert_eq!(d.severity, DiagnosticSeverity::Warning, "{d:?}"))
+                .map(|d| d.message.clone())
+                .collect()
+        };
+        let lint = "which step 'Lint' doesn't give: it gives output, stdout, stderr and exit_code";
+        let inside = [
+            "step 'Review' has `outputs`, which agent steps don't use: read its reply as '{{ steps.review.output }}'".to_owned(),
+            format!("step 'Review' reads '{{{{ steps.lint.verdict }}}}', {lint}"),
+            format!("output 'report' reads '{{{{ steps.lint.stdot }}}}', {lint}"),
+        ];
+        assert_eq!(
+            messages("project/checks"),
+            inside.iter().map(|m| capitalized(m)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            messages("project/wf::check"),
+            inside
+                .iter()
+                .map(|m| format!("Composite 'project/checks': {m}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            messages("project/wf"),
+            [
+                "Step 'Note' reads '{{ steps.check.reprot }}', which step 'Check' doesn't give: it gives output, plan and report"
+            ]
         );
     }
 }

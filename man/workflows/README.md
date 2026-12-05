@@ -74,8 +74,10 @@ Step** runs the step again, and **Stop Run** ends the run (see
 [Held runs](held-runs.md#timed-out-runs)).
 
 An agent step's `output` and `stdout` are the agent's reply text, its `stderr` says why it failed,
-and its `exit_code` is 0, or 1 when the step failed. A failed step fails the run, except in a loop,
-whose exit conditions judge it.
+and its `exit_code` is 0, or 1 when the step failed; it gives nothing else, so an `outputs:` list
+on it adds nothing, and Validate warns about that list and about a `{{ steps.<id>.<name> }}`
+naming an output a step doesn't give (see [Definitions](../projects/definitions.md#steps)). A
+failed step fails the run, except in a loop, whose exit conditions judge it.
 
 A step whose agent reports that it couldn't start an MCP server the step needs (or any server,
 when that keeps the session from starting) waits for you, with **Start Without It** (or **Start

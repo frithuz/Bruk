@@ -640,9 +640,11 @@ pub fn validate_workflow_editor() {
                             report
                         };
                         // Module steps are checked against the step types of the modules that
-                        // are on, once the host has said which those are.
+                        // are on, once the host has said which those are, and so are the
+                        // outputs other steps read of them.
                         if let Some(step_types) = crate::step_types::module_step_types_untracked() {
                             report.add_issues(doc.module_step_issues(&step_types));
+                            report.add_warnings(doc.module_step_warnings(&step_types));
                         }
                         // Intake sends issues only to a workflow an issue can run, as saved.
                         let (project, workflow_id) = &editors.active_workflow_editor_key;

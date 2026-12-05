@@ -21,11 +21,11 @@ pub use definitions::{
     ConditionStepDef, DefinitionOrigin, DefinitionRef, DiagnosticSeverity, ISSUE_INPUT_FIELDS,
     ISSUE_INPUT_TYPE, InputParamDef, LoadedModuleInfo, LoopExitConditionDef, LoopNodeDef,
     ModuleDecl, ModuleDefinitions, ModuleSource, ModuleStepDef, OpenPullRequestStepDef,
-    PROJECT_NAMESPACE, RUN_TITLE_INPUT, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef,
-    SkillDef, SubagentProblem, TRIGGERS_DO_NOTHING, UndeclaredInput, UnloadedDefinition,
-    UnloadedKind, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef, check_step_ids,
-    invalid_module_steps, invalid_step_ids, issue_problem, sync_project_workflows_from_catalog,
-    validate_identifier,
+    PROJECT_NAMESPACE, RUN_TITLE_INPUT, ResolvedAgent, STEP_OUTPUTS, SetIssueStatusStepDef,
+    ShellCommandStepDef, SkillDef, StepOutputProblem, SubagentProblem, TRIGGERS_DO_NOTHING,
+    UndeclaredInput, UnloadedDefinition, UnloadedKind, WorkflowDef, WorkflowInputSpec,
+    WorkflowNodeDef, check_step_ids, invalid_module_steps, invalid_step_ids, issue_problem,
+    sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use repository_deny_rules::{ClaudeBrukDenials, claude_bruk_denial_warning};

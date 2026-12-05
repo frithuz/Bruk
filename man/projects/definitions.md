@@ -151,12 +151,19 @@ runs already going finish.
 
 Each step has a `kind`, an `id` (lowercase letters, digits, `-` and `_`) and a `name`. A prompt,
 body or title can bring in `{{ inputs.<name> }}` and what an earlier step gave:
-`{{ steps.<id>.output }}`, and `.stdout`, `.stderr` and `.exit_code`. An expression that names
-nothing becomes empty.
+`{{ steps.<id>.output }}`, and `.stdout`, `.stderr` and `.exit_code`. A `composite` step gives
+its composite's `outputs` instead (see [Composites](#composites)), a `module_step` also the
+outputs its type declares, and a `loop` or `set_issue_status` step gives nothing. An expression
+that names nothing becomes empty, and Validate warns about a `steps.<id>.<name>` that names no
+step the workflow runs itself (one inside a composite doesn't count) or an output that step
+doesn't give, such as a misspelt `steps.plan.ouput`. It checks a module step's outputs once the
+modules that are on have said what their step types give, and in a composite only the expressions
+that name one of its own steps, since a composite's steps can also read those of the workflow that
+runs it.
 
 | `kind` | Keys | What it does |
 | --- | --- | --- |
-| `agent_task` | `agent`, `provider`, `model`, `prompt`, `skills`, `mcp`, `inputs`, `outputs` | Runs a turn of an agent (see [Agent steps](../workflows/README.md#agent-steps)); `inputs` sets inputs for its prompt alone. `outputs` is accepted but adds nothing: an agent step gives `output`, `stdout`, `stderr` and `exit_code`. |
+| `agent_task` | `agent`, `provider`, `model`, `prompt`, `skills`, `mcp`, `inputs`, `outputs` | Runs a turn of an agent (see [Agent steps](../workflows/README.md#agent-steps)); `inputs` sets inputs for its prompt alone. `outputs` is accepted but adds nothing, and Validate warns about it: an agent step gives `output`, `stdout`, `stderr` and `exit_code`. |
 | `shell_command` | `command`, `env` | Runs `command` with `/bin/sh -c`. Text a person or an agent wrote, such as `inputs.prompt`, an `issue` input or a step's output, goes in through `env`, as a variable the command reads (`"$PROMPT"`); a command that takes it directly doesn't load, nor does an `env` name with anything but letters, digits and `_`, or starting with a digit. |
 | `approval_gate` | `prompt` | Waits for a person, in the Inbox. |
 | `composite` | `uses`, `with` | Runs a composite, with `with` as its inputs. |
@@ -172,7 +179,8 @@ A loop `repeat`s `until_check_passes` (unless set), `fixed_count` or `for_each_i
 each of their `exit_conditions` holds, or, with none, once an attempt's last step exits 0. Each
 condition compares a `step`'s `field` (`exit_code`, `stdout`, `stderr` or `status`, which is `ok` or
 `failed`) with `expected`, by an `operator` (`equals`, `not_equals`, `contains` or `less_than`,
-which compares numbers). An agent, shell or module step that fails inside a loop doesn't fail the
+which compares numbers). A condition reads only the loop's own steps, and Validate warns about one
+on any other step. An agent, shell or module step that fails inside a loop doesn't fail the
 run: the conditions judge it. The loop's steps can read the attempt's number, `{{ loop.attempt }}`,
 and the previous attempt's outputs, `{{ loop.previous.<id>.output }}`, which an agent step also gets
 in its prompt, unless `pass_previous_outputs` is `false`. `discard_file_changes: true` undoes an

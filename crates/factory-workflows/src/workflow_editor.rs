@@ -1755,6 +1755,28 @@ impl WorkflowEditorDocument {
         issues
     }
 
+    /// Validate's warnings about the module steps' outputs, for the step types modules that are on
+    /// contribute (BRUK-147): a `{{ steps.<id>.<name> }}` naming an output a module step's type
+    /// doesn't declare reads nothing. A step whose type none of them provides is one of
+    /// [`Self::module_step_issues`].
+    pub fn module_step_warnings(&self, step_types: &[ModuleStepType]) -> Vec<String> {
+        let declared = step_types
+            .iter()
+            .map(|step_type| {
+                let outputs = step_type.descriptor.outputs.iter();
+                (
+                    step_type.uses.clone(),
+                    outputs.map(|port| port.id.clone()).collect(),
+                )
+            })
+            .collect();
+        self.to_workflow_def()
+            .module_step_output_problems(&declared)
+            .iter()
+            .map(|problem| as_sentence(&problem.to_string()))
+            .collect()
+    }
+
     /// Assigns or clears the agent reference for an agent step.
     pub fn update_step_agent(&mut self, step_id: &str, agent_ref: Option<&str>) {
         if let Some(step) = self.find_step_mut(step_id) {
@@ -1801,7 +1823,9 @@ impl WorkflowEditorDocument {
     /// declares subagents of its own, or asks for a model `models` says the step's agent doesn't
     /// offer, a warning. What's wrong with the agents, skills and composites the steps use, and a
     /// file that would have been one of them but doesn't load, is reported for each step that uses
-    /// it too ([`BrukCatalog::used_definition_problems`], BRUK-142).
+    /// it too ([`BrukCatalog::used_definition_problems`], BRUK-142). A `{{ steps.<id>.<name> }}`
+    /// or loop exit condition that reads nothing, and an agent step's `outputs`, are warnings
+    /// ([`WorkflowDef::step_output_problems`], BRUK-147).
     pub fn validate_with_catalog(
         &self,
         catalog: &BrukCatalog,
@@ -1883,6 +1907,15 @@ impl WorkflowEditorDocument {
             let issue = as_sentence(&reference.to_string());
             if !report.issues.contains(&issue) {
                 report.issues.push(issue);
+            }
+        }
+        // A step that reads an output no step gives reads nothing, and an agent step's `outputs`
+        // does nothing (BRUK-147). The module steps' are checked once the host has said which step
+        // types are on ([`Self::module_step_warnings`]).
+        for problem in workflow.step_output_problems(Some(catalog)) {
+            let warning = as_sentence(&problem.to_string());
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
             }
         }
         if self
@@ -3387,5 +3420,61 @@ mod tests {
         assert_eq!(report.warnings, [TRIGGERS_DO_NOTHING]);
         assert!(!doc.to_workflow_def().has_triggers);
         assert_eq!(doc.inputs_summary, "inputs: prompt (text)");
+    }
+
+    /// Validate in the editor warns about a `{{ steps.<id>.<name> }}` that reads nothing and an
+    /// agent step's `outputs` (BRUK-147), and, once the host says which step types are on, about
+    /// an output a module step's type doesn't declare.
+    #[test]
+    fn validate_warns_about_step_outputs_that_read_nothing() {
+        let catalog = BrukCatalog::builtin_only();
+        let mut plan = agent_step("planner", "Plan", Some("claude"));
+        if let WorkflowNodeDef::AgentTask(step) = &mut plan {
+            step.outputs = vec!["verdict".to_owned()];
+        }
+        let original = shell_workflow(vec![
+            plan,
+            WorkflowNodeDef::ModuleStep(ModuleStepDef {
+                id: "post".to_owned(),
+                name: "Post".to_owned(),
+                uses: "acme.chat/post".to_owned(),
+                with: BTreeMap::from([
+                    ("channel".to_owned(), json!("#builds")),
+                    ("message".to_owned(), json!("{{ steps.planner.output }}")),
+                ]),
+            }),
+            WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+                id: "note".to_owned(),
+                name: "Note".to_owned(),
+                body: "{{ steps.planner.output }} {{ steps.planner.verdict }} {{ steps.plan.output }} \
+                       {{ steps.post.message_id }} {{ steps.post.mesage_id }}"
+                    .to_owned(),
+            }),
+        ]);
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        let report = doc.validate_with_catalog(&catalog, &AgentModels::default());
+        assert!(report.is_valid, "{:?}", report.issues);
+        assert_eq!(
+            report.warnings,
+            [
+                "Step 'Plan' has `outputs`, which agent steps don't use: read its reply as '{{ steps.planner.output }}'.",
+                "Step 'Note' reads '{{ steps.planner.verdict }}', which step 'Plan' doesn't give: it gives output, stdout, stderr and exit_code.",
+                "Step 'Note' reads '{{ steps.plan.output }}', but no step has the id 'plan'.",
+            ]
+        );
+        assert_eq!(
+            report.summary,
+            "Valid workflow — 3 steps, ready to run, with 3 warnings."
+        );
+
+        // Only the module that's on knows what its step type gives.
+        assert_eq!(
+            doc.module_step_warnings(&[post_step_type()]),
+            [
+                "Step 'Note' reads '{{ steps.post.mesage_id }}', which step 'Post' doesn't give: it gives output, stdout, stderr, exit_code and message_id."
+            ]
+        );
+        assert!(doc.module_step_warnings(&[]).is_empty());
     }
 }
