@@ -185,6 +185,9 @@ importers:
 
   .:
     devDependencies:
+      bats:
+        specifier: 1.13.0
+        version: 1.13.0
       cargo-nextest:
         specifier: aqua:nextest-rs/nextest/cargo-nextest@0.9.152
         version: aqua:nextest-rs/nextest/cargo-nextest@0.9.152
@@ -202,6 +205,10 @@ importers:
         version: aqua:zizmorcore/zizmor@1.33.1
 
 packages:
+
+  bats@1.13.0:
+    resolution: {integrity: sha512-giSYKGTOcPZyJDbfbTtzAedLcNWdjCLbXYU3/MwPnjyvDXzu6Dgw8d2M+8jHhZXSmsCMSQqCp+YBsJ603UO4vQ==}
+    hasBin: true
 
   cargo-nextest@aqua:nextest-rs/nextest/cargo-nextest@0.9.152:
     resolution:
@@ -528,6 +535,8 @@ packages:
     hasBin: true
 
 snapshots:
+
+  bats@1.13.0: {}
 
   cargo-nextest@aqua:nextest-rs/nextest/cargo-nextest@0.9.152: {}
 

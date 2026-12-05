@@ -8,7 +8,7 @@
 - The domain and module crates don't depend on AppKit, so CI tests them on Linux. On a pull
   request it tests only the crates the change affects and those that depend on them: the domain
   and module crates on Linux, and on macOS the app's crates and the few domain crates with
-  macOS-only code that `scripts/ci-affected-crates.py` names. So most domain and module crates
+  macOS-only code that `scripts/ci-affected-crates.sh` names. So most domain and module crates
   run on Linux only. Pushes to `main`, and pull requests that change the workspace's manifests,
   lock files, toolchain, pnpm setup or CI setup, test every domain and module crate on Linux and
   the whole workspace on macOS.
@@ -22,7 +22,8 @@
   rustup isn't needed. It checks the crates `Cargo.lock` locks against their checksums and links
   them where Cargo builds them from offline. And it installs the tools
   `package.json` lists, from their publishers' releases, with each download's checksum in
-  `pnpm-lock.yaml`: [cargo-nextest](https://nexte.st), which runs the tests, and sccache,
+  `pnpm-lock.yaml`: [cargo-nextest](https://nexte.st), which runs the tests,
+  [bats](https://bats-core.readthedocs.io), which runs the Bash script tests, and sccache,
   git-cliff, zizmor and jq.
 - The [Native Shell](https://nsh.dev) CLI, only to package the `.app` bundle or run through `nsh`.
   `pnpm nsh:install` builds it from the `nsh-cli` crate, at the version of `nsh-core` in
@@ -31,7 +32,7 @@
   from the ones pnpm vendors, so `factory-nsh-runners` locks those too, and the tasks start
   `.nsh/rust/Cargo.lock` from `Cargo.lock` (`scripts/nsh.sh`). After moving nsh to another version,
   `pnpm exec bash scripts/sync-nsh-runners.sh` rewrites that crate from what nsh wrote.
-- Python 3, for the CI and release scripts and their tests.
+- Python 3, for the other CI and release scripts and their tests.
 
 The project's tasks are the scripts in `package.json`, which pnpm runs with the toolchain and the
 tools on `PATH`: `pnpm <name>`, as in `pnpm test`, and `pnpm run` lists them. Arguments after the

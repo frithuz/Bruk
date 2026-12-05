@@ -10,9 +10,9 @@
     "package": "bash scripts/package-app.sh",
     "package:run": "bash scripts/package-app.sh --open",
     "test": "bash scripts/nextest.sh --workspace",
-    "test:core": "bash scripts/nextest.sh -p factory-types -p factory-flags -p factory-module-api -p factory-acp -p factory-module-claude -p factory-module-codex -p factory-module-antigravity -p factory-module-github -p factory-module-openrouter -p factory-modules -p factory-machines -p factory-github -p factory-secrets -p factory-config -p factory-workflows -p factory-chat -p factory-runner -p factory-storage",
+    "test:core": "bash scripts/nextest.sh $(bash scripts/ci-affected-crates.sh --full --print domain_test_args)",
     "test:ui": "bash scripts/nextest.sh -p factory-app --tests",
-    "test:scripts": "python3 -m unittest discover -s scripts/tests -t scripts/tests $([ -n \"${VERBOSE:-}${DEBUG:-}\" ] && echo -v || echo -q)",
+    "test:scripts": "bats scripts/tests && python3 -m unittest discover -s scripts/tests -t scripts/tests $([ -n \"${VERBOSE:-}${DEBUG:-}\" ] && echo -v || echo -q)",
     "fmt": "cargo fmt --all",
     "fmt:check": "cargo fmt --all -- --check",
     "lint": "cargo clippy --workspace --all-targets -- -D warnings",
@@ -25,6 +25,7 @@
     "clean": "cargo clean && rm -rf .nsh"
   },
   "devDependencies": {
+    "bats": "1.13.0",
     "cargo-nextest": "aqua:nextest-rs/nextest/cargo-nextest@0.9.152",
     "git-cliff": "aqua:orhun/git-cliff@2.14.2",
     "jq": "aqua:jqlang/jq@1.8.2",

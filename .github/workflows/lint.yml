@@ -49,12 +49,12 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            python3 scripts/ci-affected-crates.py \
+            bash scripts/ci-affected-crates.sh \
               --base "$PR_BASE_SHA" \
               --head "$PR_HEAD_SHA" \
               --github-output "$GITHUB_OUTPUT"
           else
-            python3 scripts/ci-affected-crates.py \
+            bash scripts/ci-affected-crates.sh \
               --full \
               --github-output "$GITHUB_OUTPUT"
           fi
@@ -112,6 +112,11 @@ jobs:
         id: script-tests
         background: true
         run: python3 -m unittest discover -s scripts/tests -t scripts/tests
+
+      - name: Test CI scripts with bats
+        id: bats-tests
+        background: true
+        run: bats scripts/tests
 
       - name: Audit workflows with zizmor
         id: zizmor
