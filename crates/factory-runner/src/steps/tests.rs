@@ -1,0 +1,339 @@
+//! Each kind of step, run on its own: from a step environment and its definition, with no
+//! workflow walked around it.
+
+use std::{
+    collections::BTreeMap,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use factory_secrets::{RunSecretsCache, SecretRedactor};
+use factory_types::IssueSourceAuthMode;
+use factory_workflows::{
+    definitions::{
+        ApprovalGateStepDef, CommentOnIssueStepDef, ModuleStepDef, OpenPullRequestStepDef,
+        SetIssueStatusStepDef, ShellCommandStepDef,
+    },
+    step_context::TemplateContext,
+    workflow_run::RunStepStatus,
+};
+use tempfile::TempDir;
+
+use super::{RunUsageTotals, Step, StepEnv, StepInput, StepResult};
+use crate::{
+    GateDecision, RunControlHandle, RunnerError, RunnerEvent, WorkflowRunRequest,
+    git::RunDiffBase,
+    tests::{api_key_resolver, tool_only_request},
+};
+
+/// Runs `step` on its own in the project checkout of `request`, as the run's step `index`, in
+/// the attempt `attempt` of a loop of 3 when it has one, rendering its templates with
+/// `template`. `on_event` sees each event as it comes, with the run's control. Returns how the
+/// step ended, what the run had used once it had, and the step's events.
+pub(crate) fn run_alone(
+    request: &WorkflowRunRequest,
+    step: &(impl Step + Sync),
+    index: usize,
+    attempt: Option<u32>,
+    template: &TemplateContext,
+    mut on_event: impl FnMut(&RunControlHandle, &RunnerEvent),
+) -> (StepResult, RunUsageTotals, Vec<RunnerEvent>) {
+    let control = RunControlHandle::new();
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let control = &control;
+        let runner = scope.spawn(move || {
+            let mut env = StepEnv {
+                request,
+                control,
+                tx: &tx,
+                working_dir: &request.project_root,
+                branch_name: &request.default_branch,
+                is_isolated_worktree: false,
+                diff_base: RunDiffBase::default(),
+                secrets_cache: RunSecretsCache::new(),
+                redactor: SecretRedactor::empty(),
+                run_secrets: Vec::new(),
+                usage: RunUsageTotals::default(),
+            };
+            let input = StepInput {
+                index,
+                attempt,
+                max_attempts: attempt.map(|_| 3),
+                template,
+            };
+            let result = step.run(&mut env, &input);
+            (result, env.usage)
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut events = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(event) => {
+                    on_event(control, &event);
+                    events.push(event);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if runner.is_finished() => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() > deadline => {
+                    control.stop();
+                    panic!("the step didn't finish within 60s: {events:#?}");
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (result, usage) = runner.join().expect("the step panicked");
+        events.extend(rx.try_iter());
+        (result, usage, events)
+    })
+}
+
+/// What the steps render with: the run's inputs and nothing else.
+pub(crate) fn inputs(inputs: &[(&str, &str)]) -> TemplateContext {
+    TemplateContext {
+        inputs: inputs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        ..TemplateContext::default()
+    }
+}
+
+/// Each step that started, by its number, with the loop attempt it ran in.
+pub(crate) fn started(events: &[RunnerEvent]) -> Vec<(usize, Option<u32>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::StepStarted {
+                step_index,
+                attempt,
+                ..
+            } => Some((*step_index, *attempt)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each step that finished, by its number, with how.
+pub(crate) fn finished(events: &[RunnerEvent]) -> Vec<(usize, RunStepStatus)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::StepFinished {
+                step_index, status, ..
+            } => Some((*step_index, *status)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn output<'o>(outputs: &'o BTreeMap<String, String>, key: &str) -> Option<&'o str> {
+    outputs.get(key).map(String::as_str)
+}
+
+/// A run with no module host, an issue source or secrets, in `dir`.
+fn request(dir: &TempDir) -> WorkflowRunRequest {
+    tool_only_request(dir.path(), Vec::new(), dir.path().join("rt"))
+}
+
+fn shell_step(id: &str, name: &str, command: &str) -> ShellCommandStepDef {
+    ShellCommandStepDef {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        command: command.to_owned(),
+        env: BTreeMap::new(),
+    }
+}
+
+/// A shell step runs on its own as the step it's given to be, with its templates rendered from
+/// the scope it's given, and gives back what the steps after it read.
+#[test]
+fn a_shell_step_runs_on_its_own_and_gives_back_what_the_steps_after_it_read() {
+    let dir = TempDir::new().unwrap();
+    let mut step = shell_step("greet", "Greet", "printf 'hi %s' \"$NAME\"");
+    step.env
+        .insert("NAME".to_owned(), "{{ inputs.name }}".to_owned());
+
+    let (result, usage, events) = run_alone(
+        &request(&dir),
+        &step,
+        3,
+        None,
+        &inputs(&[("name", "Bruk")]),
+        |_, _| {},
+    );
+
+    let given = result.outcome.expect("it ran");
+    assert_eq!(given.capture.exit_code, 0);
+    assert_eq!(given.capture.output, "hi Bruk");
+    assert_eq!(output(&given.outputs, "greet.stdout"), Some("hi Bruk"));
+    assert_eq!(output(&given.outputs, "greet.exit_code"), Some("0"));
+    assert!(result.settings_change.is_none());
+    assert_eq!(usage, RunUsageTotals::default());
+    assert_eq!(started(&events), [(3, None)]);
+    assert_eq!(finished(&events), [(3, RunStepStatus::Done)]);
+}
+
+/// A shell step that fails fails the run outside a loop, and inside one gives back how it went for
+/// the loop to judge.
+#[test]
+fn a_failing_shell_step_fails_on_its_own_unless_a_loop_judges_it() {
+    let dir = TempDir::new().unwrap();
+    let request = request(&dir);
+    let step = shell_step("check", "Check", "echo broken >&2; exit 3");
+
+    let (result, _, events) = run_alone(&request, &step, 0, None, &inputs(&[]), |_, _| {});
+    let err = result.outcome.unwrap_err();
+    assert!(
+        matches!(&err, RunnerError::Process(reason) if reason == "shell step 'Check' exited with status 3"),
+        "{err:?}"
+    );
+    assert_eq!(finished(&events), [(0, RunStepStatus::Failed)]);
+
+    let (result, _, events) = run_alone(&request, &step, 4, Some(2), &inputs(&[]), |_, _| {});
+    let given = result.outcome.expect("the loop judges it");
+    assert_eq!(given.capture.exit_code, 3);
+    assert_eq!(given.capture.stderr, "broken");
+    assert_eq!(output(&given.outputs, "check.exit_code"), Some("3"));
+    assert_eq!(started(&events), [(4, Some(2))]);
+    assert_eq!(finished(&events), [(4, RunStepStatus::Failed)]);
+}
+
+/// An approval gate runs on its own: it asks in the Inbox under its own number, waits for the
+/// answer, and gives back the note it was approved with.
+#[test]
+fn an_approval_gate_runs_on_its_own_and_gives_back_the_note_it_was_approved_with() {
+    let dir = TempDir::new().unwrap();
+    let gate = ApprovalGateStepDef {
+        id: "review".to_owned(),
+        name: "Review".to_owned(),
+        prompt: "Ship {{ inputs.name }}?".to_owned(),
+    };
+    let mut asked = Vec::new();
+
+    let (result, _, events) = run_alone(
+        &request(&dir),
+        &gate,
+        5,
+        None,
+        &inputs(&[("name", "Bruk")]),
+        |control, event| {
+            if let RunnerEvent::ApprovalRequested {
+                gate_id,
+                step_index,
+                prompt,
+                ..
+            } = event
+            {
+                asked.push((gate_id.clone(), *step_index, prompt.clone()));
+                assert!(control.resolve_gate(
+                    gate_id,
+                    GateDecision::Approve {
+                        note: Some("ship it".to_owned()),
+                    }
+                ));
+            }
+        },
+    );
+
+    assert_eq!(
+        asked,
+        [("gate-run-tools-5".to_owned(), 5, "Ship Bruk?".to_owned())]
+    );
+    let given = result.outcome.expect("it was approved");
+    assert_eq!(given.capture.exit_code, 0);
+    assert_eq!(
+        output(&given.outputs, "review.output"),
+        Some("Approved: ship it")
+    );
+    assert_eq!(finished(&events), [(5, RunStepStatus::Done)]);
+}
+
+/// Issue steps run on their own; with no linked issue they change nothing and say so, and only the
+/// comment gives the steps after it an output.
+#[test]
+fn issue_steps_run_on_their_own_and_change_nothing_without_a_linked_issue() {
+    let dir = TempDir::new().unwrap();
+    let request = request(&dir);
+    let comment = CommentOnIssueStepDef {
+        id: "note".to_owned(),
+        name: "Note".to_owned(),
+        body: "{{ inputs.name }} is done".to_owned(),
+    };
+    let status = SetIssueStatusStepDef {
+        id: "label".to_owned(),
+        name: "Label".to_owned(),
+        add_labels: vec!["done".to_owned()],
+        remove_labels: Vec::new(),
+        status: None,
+    };
+
+    let (result, _, events) = run_alone(
+        &request,
+        &comment,
+        1,
+        None,
+        &inputs(&[("name", "Bruk")]),
+        |_, _| {},
+    );
+    let given = result.outcome.expect("it ran");
+    assert_eq!(
+        output(&given.outputs, "note.output"),
+        Some("Comment prepared (no linked issue): Bruk is done")
+    );
+    assert_eq!(finished(&events), [(1, RunStepStatus::Done)]);
+
+    let (result, _, events) = run_alone(&request, &status, 2, None, &inputs(&[]), |_, _| {});
+    let given = result.outcome.expect("it ran");
+    assert!(given.outputs.is_empty(), "{:?}", given.outputs);
+    assert_eq!(finished(&events), [(2, RunStepStatus::Done)]);
+}
+
+/// A module step runs on its own, and fails saying why when no module host runs its type.
+#[test]
+fn a_module_step_runs_on_its_own_and_fails_without_a_module_to_run_it() {
+    let dir = TempDir::new().unwrap();
+    let step = ModuleStepDef {
+        id: "notify".to_owned(),
+        name: "Notify".to_owned(),
+        uses: "acme.chat/post".to_owned(),
+        with: BTreeMap::new(),
+    };
+
+    let (result, _, events) = run_alone(&request(&dir), &step, 2, None, &inputs(&[]), |_, _| {});
+
+    let err = result.outcome.unwrap_err();
+    assert!(
+        matches!(&err, RunnerError::ModuleStep(reason) if reason.starts_with("step 'Notify' failed: ")),
+        "{err:?}"
+    );
+    assert_eq!(started(&events), [(2, None)]);
+    assert_eq!(finished(&events), [(2, RunStepStatus::Failed)]);
+}
+
+/// A pull request step runs on its own, and when the project's token is to be used and none is
+/// picked, says where to pick one before it calls git or `gh`.
+#[test]
+fn a_pull_request_step_runs_on_its_own_and_says_where_to_pick_its_token() {
+    let dir = TempDir::new().unwrap();
+    let mut request = request(&dir);
+    let (_store, resolver) = api_key_resolver("value");
+    request.github_auth_mode = IssueSourceAuthMode::PersonalToken;
+    request.secret_resolver = Some(resolver);
+    let step = OpenPullRequestStepDef {
+        id: "pr".to_owned(),
+        name: "Open PR".to_owned(),
+        title: "Fix status".to_owned(),
+        body: "Body".to_owned(),
+        draft: None,
+    };
+
+    let (result, _, events) = run_alone(&request, &step, 6, None, &inputs(&[]), |_, _| {});
+
+    let err = result.outcome.unwrap_err();
+    assert!(
+        matches!(&err, RunnerError::Secret(reason) if reason.contains("Project Settings › General › Pull requests")),
+        "{err:?}"
+    );
+    assert_eq!(started(&events), [(6, None)]);
+}

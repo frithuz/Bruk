@@ -1,0 +1,257 @@
+//! Shell steps: one command, run with `/bin/sh` in the run's working directory, in a session of
+//! its own, with the project's plain variables and "Agent and steps" secrets.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
+
+use factory_types::{ChildCommand, ChildError};
+use factory_workflows::{
+    definitions::ShellCommandStepDef,
+    workflow_run::{
+        RunStepStatus, StepAgentInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
+        ToolStatusTone,
+    },
+};
+
+use super::{
+    Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult, current_git_info,
+    emit_live_diffs, report_secret_problem, step_outputs, truncate_for_prompt,
+};
+use crate::{RunnerError, RunnerEvent};
+
+impl Step for ShellCommandStepDef {
+    fn run(&self, env: &mut StepEnv<'_>, input: &StepInput<'_>) -> StepResult {
+        run_shell_step(env, self, input).into()
+    }
+}
+
+fn run_shell_step(
+    env: &mut StepEnv<'_>,
+    step: &ShellCommandStepDef,
+    input: &StepInput<'_>,
+) -> Result<StepOutput, RunnerError> {
+    let StepInput {
+        index: step_index,
+        attempt,
+        max_attempts,
+        template: ctx,
+    } = *input;
+    let started = Instant::now();
+    let rendered_cmd = ctx.render(&step.command);
+    // Untrusted text reaches the command only as data, through variables it reads.
+    let step_env: BTreeMap<&str, String> = step
+        .env
+        .iter()
+        .map(|(name, value)| (name.as_str(), ctx.render(value)))
+        .collect();
+
+    let _ = env.tx.send(RunnerEvent::StepStarted {
+        step_index,
+        step_id: step.id.clone(),
+        title: step.name.clone(),
+        actor_badge: format!("Shell · {}", truncate_for_prompt(&rendered_cmd, 42)),
+        attempt,
+        max_attempts,
+        agent_info: Box::new(StepAgentInfo {
+            agent_name: "Shell".to_owned(),
+            agent_scope: None,
+            provider: "Local shell".to_owned(),
+            model: "sh".to_owned(),
+            sandbox: env.request.default_sandbox.label().to_owned(),
+            config: "Isolated env".to_owned(),
+            approvals: "Auto".to_owned(),
+        }),
+        git_info: Box::new(current_git_info(env)),
+    });
+
+    // Shell steps receive plain project vars + `AgentAndSteps` secrets ONLY, and explicitly strip
+    // excluded, unshared, undelivered, `Internal`, `GH_TOKEN`, and `OP_*` vars (§7).
+    let (shell_env, shell_env_remove) = if let Some(resolver) = env.request.secret_resolver.as_ref()
+    {
+        let resolved = resolver.resolve_for_execution(
+            env.request.project_id,
+            &mut env.secrets_cache,
+            env.control.cancellation_token(),
+        );
+        if !resolved.failures.is_empty() {
+            let mut msgs = Vec::new();
+            for failure in resolved.failures.values() {
+                let problem = failure.to_problem(Some(env.request.project_id));
+                msgs.push(problem.title());
+                report_secret_problem(env, step_index, &step.name, problem);
+            }
+            let summary = msgs.join("; ");
+            let _ = env.tx.send(RunnerEvent::StepFinished {
+                step_index,
+                status: RunStepStatus::Failed,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output_preview: truncate_for_prompt(&summary, 240),
+                tokens_used: 0,
+                cost_micros: 0,
+                cost_is_estimate: false,
+                cost_unreported: false,
+            });
+            return Err(RunnerError::Secret(format!(
+                "shell step '{}' cannot run due to secret failure: {summary}",
+                step.name
+            )));
+        }
+        env.redact_resolved(&resolved);
+        (
+            resolved.agent_and_steps_env(),
+            resolved.strip_from_child_env.clone(),
+        )
+    } else {
+        (env.request.project_env.clone(), BTreeSet::new())
+    };
+
+    // Its own session and process group, so Stop and quitting end what the command started too,
+    // and a command that would prompt on the terminal Bruk was started from fails instead.
+    let mut command = ChildCommand::new("/bin/sh")
+        .arg("-c")
+        .arg(&rendered_cmd)
+        .current_dir(env.working_dir)
+        .new_session();
+    for key in &shell_env_remove {
+        command = command.env_remove(key);
+    }
+    let command = command.envs(&shell_env).envs(&step_env);
+    let output = match command.run_cancellable(&|| env.control.is_stopped()) {
+        Ok(output) => output,
+        Err(ChildError::Cancelled) => return Err(RunnerError::Stopped),
+        Err(err) => {
+            return Err(RunnerError::Process(format!(
+                "failed to run shell command: {err}"
+            )));
+        }
+    };
+    if output.output_incomplete {
+        log::warn!(
+            "workflow.step.shell_output_incomplete run_id={} step_index={} step={:?} reason=pipes_held_open_after_exit",
+            env.request.run_id,
+            step_index,
+            step.name,
+        );
+    }
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let stdout_lines = output_lines(&output.stdout);
+    let stderr_lines = output_lines(&output.stderr);
+
+    let exit_code = output.status.code().unwrap_or(-1);
+    let redacted_stdout_lines: Vec<String> = stdout_lines
+        .iter()
+        .map(|l| env.redactor.redact(l))
+        .collect();
+    let redacted_stderr_lines: Vec<String> = stderr_lines
+        .iter()
+        .map(|l| env.redactor.redact(l))
+        .collect();
+    let stdout_str = redacted_stdout_lines.join("\n");
+    let stderr_str = redacted_stderr_lines.join("\n");
+
+    let mut terminal_lines: Vec<TerminalLine> = redacted_stdout_lines
+        .iter()
+        .take(80)
+        .map(|line| TerminalLine {
+            badge: None,
+            badge_tone: TerminalBadgeTone::Info,
+            text: line.clone(),
+            muted_suffix: None,
+        })
+        .collect();
+    for err_line in redacted_stderr_lines.iter().take(40) {
+        terminal_lines.push(TerminalLine {
+            badge: Some("ERR".to_owned()),
+            badge_tone: TerminalBadgeTone::Fail,
+            text: err_line.clone(),
+            muted_suffix: None,
+        });
+    }
+
+    let _ = env.tx.send(RunnerEvent::TranscriptAppended {
+        step_index,
+        entry: StepTranscriptEntry::ToolCall {
+            verb: "Run".to_owned(),
+            target: env.redactor.redact(&rendered_cmd),
+            status_text: if exit_code == 0 {
+                "exit 0".to_owned()
+            } else {
+                format!("exit {exit_code}")
+            },
+            status_tone: if exit_code == 0 {
+                ToolStatusTone::Success
+            } else {
+                ToolStatusTone::Error
+            },
+            output_lines: terminal_lines,
+            expanded: exit_code != 0,
+        },
+    });
+
+    let combined = if stderr_str.is_empty() {
+        stdout_str.clone()
+    } else if stdout_str.is_empty() {
+        stderr_str.clone()
+    } else {
+        format!("{stdout_str}\n{stderr_str}")
+    };
+    let outputs = step_outputs(&step.id, exit_code, &stdout_str, &stderr_str, &combined);
+    emit_live_diffs(env);
+
+    let step_status = if env.control.is_stopped() {
+        RunStepStatus::Stopped
+    } else if exit_code == 0 {
+        RunStepStatus::Done
+    } else {
+        RunStepStatus::Failed
+    };
+
+    let _ = env.tx.send(RunnerEvent::StepFinished {
+        step_index,
+        status: step_status,
+        duration_ms,
+        output_preview: truncate_for_prompt(&combined, 240),
+        tokens_used: 0,
+        cost_micros: 0,
+        cost_is_estimate: false,
+        cost_unreported: false,
+    });
+    log::info!(
+        "workflow.step.shell_finished run_id={} step_index={} step={:?} status={step_status:?} exit_code={exit_code} duration_ms={duration_ms}",
+        env.request.run_id,
+        step_index,
+        step.name,
+    );
+
+    if env.control.is_stopped() {
+        return Err(RunnerError::Stopped);
+    }
+    // Inside a loop (`attempt.is_some()`), non-zero exit codes are evaluated by loop exit conditions!
+    if exit_code != 0 && attempt.is_none() {
+        return Err(RunnerError::Process(format!(
+            "shell step '{}' exited with status {exit_code}",
+            step.name
+        )));
+    }
+
+    Ok(StepOutput {
+        capture: StepOutputCapture {
+            exit_code,
+            stdout: stdout_str,
+            stderr: stderr_str,
+            output: combined,
+        },
+        outputs,
+    })
+}
+
+/// A finished child's output as lines, with bytes that aren't UTF-8 replaced rather than ending
+/// the output there.
+fn output_lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}

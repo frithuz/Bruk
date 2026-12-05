@@ -54,8 +54,8 @@ use std::{
 };
 
 use factory_config::mcp::{
-    McpFailureTracker, McpProblem, McpRuntimeFailure, ResolvedMcpSet, runtime_problem,
-    start_failure_reason,
+    McpFailureTracker, McpProblem, McpRuntimeFailure, ResolvedMcpSet, load_project_mcp,
+    runtime_problem, start_failure_reason,
 };
 use factory_module_api::{
     AgentProviderId, CancelToken,
@@ -78,20 +78,22 @@ use factory_types::{
     AgentSettingsChange, AgentSettingsSnapshot, ProviderLabel, SubagentRun, SubagentWait,
 };
 use factory_workflows::{
-    definitions::{AgentTaskStepDef, WorkflowNodeDef},
+    definitions::AgentTaskStepDef,
     run_hold::{AgentStepRef, HeldStep, StepAgent, StepSettingsChange},
-    step_context::{StepContextBundle, SubagentContextSpec, TemplateContext},
+    step_context::{StepContextBundle, StepMcpScope, SubagentContextSpec, compile_step_context},
     workflow_run::{
-        AttemptBanner, RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
-        ToolStatusTone,
+        AttemptBanner, RunStepStatus, StepAgentInfo, StepTranscriptEntry, TerminalBadgeTone,
+        TerminalLine, ToolStatusTone,
     },
 };
 
+use super::{
+    Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult, StepUsage,
+    current_git_info, emit_live_diffs, report_secret_problem, step_outputs, truncate_for_prompt,
+};
 use crate::{
-    AgentHold, ExecutionCursor, GateDecision, RunHeldAt, RunnerError, RunnerEvent, StepAgentInfo,
-    StepOutputCapture, WorkflowRunRequest, announce_agent_step, begin_agent_step, emit_live_diffs,
-    not_provided_hold, record_step_outputs, report_mcp_failure, step_agent_info,
-    truncate_for_prompt,
+    AgentHold, GateDecision, RunHeldAt, RunnerError, RunnerEvent, WorkflowRunRequest,
+    not_provided_hold,
 };
 
 /// How long Stop waits for the agent to end its turn before the host stops its processes.
@@ -356,7 +358,7 @@ struct StepChildren {
 /// The subagents of the step's session about to open with `request`, when its agent declares any,
 /// each without the servers the step started without.
 fn step_children(
-    cursor: &ExecutionCursor<'_>,
+    env: &StepEnv<'_>,
     host: &Arc<ModuleHost>,
     bundle: &StepContextBundle,
     transcript: &StepTranscript<'_>,
@@ -375,7 +377,7 @@ fn step_children(
             .map_or_else(|| transcript.provider.label(), |agent| agent.name.clone()),
         base: request.clone(),
         prompter: StepPrompter {
-            tx: cursor.tx.clone(),
+            tx: env.tx.clone(),
             step_index: transcript.step_index,
             step_title: transcript.step_name.to_owned(),
             provider: transcript.provider.clone(),
@@ -398,10 +400,10 @@ fn step_children(
                 spec
             })
             .collect(),
-        redactor: cursor.redactor.clone(),
+        redactor: env.redactor.clone(),
     });
-    let settings = cursor.request.subagents;
-    let limit = settings.limit_for(cursor.request.workflow.max_concurrent_subagents);
+    let settings = env.request.subagents;
+    let limit = settings.limit_for(env.request.workflow.max_concurrent_subagents);
     let subagents = Subagents::new(
         Arc::clone(host),
         bundle
@@ -414,7 +416,7 @@ fn step_children(
     .with_wait_limit(settings.wait_limit);
     log::info!(
         "workflow.step.subagents run_id={} step_index={} subagents={} at_once={limit}",
-        cursor.request.run_id,
+        env.request.run_id,
         transcript.step_index,
         bundle.subagents.len()
     );
@@ -592,21 +594,21 @@ struct StepTranscript<'a> {
 
 impl<'a> StepTranscript<'a> {
     /// Takes in one signal from the agent or its subagents (a turn's `Done` is the caller's).
-    fn hear(&mut self, cursor: &ExecutionCursor<'_>, signal: Signal) {
+    fn hear(&mut self, env: &StepEnv<'_>, signal: Signal) {
         match signal {
-            Signal::Event(event) => self.on_event(cursor, event),
-            Signal::Child(signal) => self.on_child(cursor, signal),
+            Signal::Event(event) => self.on_event(env, event),
+            Signal::Child(signal) => self.on_child(env, signal),
             Signal::Done(_) => {}
         }
     }
 
     /// Shows what one of the step's subagents did (BRUK-113): its run where its start call was,
     /// what its session does nested in that run, how it ended, and what each wait returned.
-    fn on_child(&mut self, cursor: &ExecutionCursor<'_>, signal: ChildSignal) {
+    fn on_child(&mut self, env: &StepEnv<'_>, signal: ChildSignal) {
         let step_index = self.step_index;
         let badge = self.provider.label();
         let in_run = |child_id: &str, entry: StepTranscriptEntry| {
-            let _ = cursor.tx.send(RunnerEvent::SubagentTranscriptAppended {
+            let _ = env.tx.send(RunnerEvent::SubagentTranscriptAppended {
                 step_index,
                 child_id: child_id.to_owned(),
                 entry,
@@ -614,19 +616,19 @@ impl<'a> StepTranscript<'a> {
         };
         match signal {
             ChildSignal::Delegated { child, queued } => {
-                self.flush_message(cursor);
+                self.flush_message(env);
                 self.children.insert(child.id.clone(), ChildLog::default());
                 let run = SubagentRun::started(
                     &child.id,
                     &child.subagent.id,
                     &child.subagent.name,
-                    cursor.redactor.redact(&child.task),
+                    env.redactor.redact(&child.task),
                     queued,
                 );
-                self.append(cursor, StepTranscriptEntry::Subagent { run });
+                self.append(env, StepTranscriptEntry::Subagent { run });
             }
             ChildSignal::Started { child_id } => {
-                let _ = cursor.tx.send(RunnerEvent::SubagentRunning {
+                let _ = env.tx.send(RunnerEvent::SubagentRunning {
                     step_index,
                     child_id,
                 });
@@ -638,7 +640,7 @@ impl<'a> StepTranscript<'a> {
                     in_run(&child_id, entry);
                 }
                 if changed_files {
-                    emit_live_diffs(cursor);
+                    emit_live_diffs(env);
                 }
             }
             ChildSignal::Notice { child_id, message } => {
@@ -657,13 +659,13 @@ impl<'a> StepTranscript<'a> {
                 }
                 let usage = report.usage.as_ref();
                 let cost_micros = usage.and_then(|usage| usage.cost_micros);
-                let _ = cursor.tx.send(RunnerEvent::SubagentFinished {
+                let _ = env.tx.send(RunnerEvent::SubagentFinished {
                     step_index,
                     subagent_id: child.subagent.id.clone(),
                     subagent_name: child.subagent.name.clone(),
                     child_id: child.id.clone(),
                     outcome: report.outcome,
-                    report: cursor.redactor.redact(&report.text),
+                    report: env.redactor.redact(&report.text),
                     duration_ms: report
                         .duration
                         .map(|ran| u64::try_from(ran.as_millis()).unwrap_or(u64::MAX)),
@@ -675,34 +677,34 @@ impl<'a> StepTranscript<'a> {
                 });
             }
             ChildSignal::Waited(wait) => {
-                self.flush_message(cursor);
-                self.append(cursor, StepTranscriptEntry::SubagentWait { wait });
+                self.flush_message(env);
+                self.append(env, StepTranscriptEntry::SubagentWait { wait });
             }
         }
     }
 
-    fn append(&self, cursor: &ExecutionCursor<'_>, entry: StepTranscriptEntry) {
-        let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+    fn append(&self, env: &StepEnv<'_>, entry: StepTranscriptEntry) {
+        let _ = env.tx.send(RunnerEvent::TranscriptAppended {
             step_index: self.step_index,
             entry,
         });
     }
 
-    fn notice(&self, cursor: &ExecutionCursor<'_>, message: impl Into<String>) {
+    fn notice(&self, env: &StepEnv<'_>, message: impl Into<String>) {
         self.append(
-            cursor,
+            env,
             StepTranscriptEntry::Notice {
                 message: message.into(),
             },
         );
     }
 
-    fn on_event(&mut self, cursor: &ExecutionCursor<'_>, event: AgentEvent) {
+    fn on_event(&mut self, env: &StepEnv<'_>, event: AgentEvent) {
         match event {
             AgentEvent::MessageChunk { text } => self.message.push_str(&text),
-            AgentEvent::MessageBoundary => self.flush_message(cursor),
+            AgentEvent::MessageBoundary => self.flush_message(env),
             AgentEvent::ToolCallStarted(call) => {
-                self.flush_message(cursor);
+                self.flush_message(env);
                 // The step's calls of Bruk's subagent tools show from Bruk's own record of them:
                 // each child's run, and each wait.
                 if is_subagent_tool_call(&call) {
@@ -716,7 +718,7 @@ impl<'a> StepTranscript<'a> {
                     output: None,
                     diffs: call.diffs,
                 });
-                self.show_if_done(cursor, self.tools.len() - 1);
+                self.show_if_done(env, self.tools.len() - 1);
             }
             AgentEvent::ToolCallUpdated(update) => {
                 let Some(index) = self.tools.iter().position(|tool| tool.id == update.id) else {
@@ -733,7 +735,7 @@ impl<'a> StepTranscript<'a> {
                     tool.output = Some(output);
                 }
                 tool.diffs.extend(update.diffs);
-                self.show_if_done(cursor, index);
+                self.show_if_done(env, index);
             }
             AgentEvent::McpServerStatus {
                 server_name,
@@ -741,7 +743,7 @@ impl<'a> StepTranscript<'a> {
                 message,
             } => {
                 let reason = start_failure_reason(message.as_deref());
-                self.mcp_failure(cursor, server_name, reason, false);
+                self.mcp_failure(env, server_name, reason, false);
             }
             AgentEvent::McpServerStatus {
                 server_name,
@@ -750,27 +752,27 @@ impl<'a> StepTranscript<'a> {
             } => {
                 // Its last error clears now rather than once the step is over.
                 if let Some(server) = self.mcp_failures.ready(&self.mcp, &server_name) {
-                    let _ = cursor.tx.send(RunnerEvent::McpServersReady {
+                    let _ = env.tx.send(RunnerEvent::McpServersReady {
                         provider: self.provider.clone(),
                         servers: vec![server],
                     });
                 }
             }
-            AgentEvent::Warning { message } => self.notice(cursor, message),
+            AgentEvent::Warning { message } => self.notice(env, message),
             // Thoughts, plans, usage (counted from the turn's outcome), mode and option changes
             // don't go into the step's transcript.
             _ => {}
         }
     }
 
-    fn flush_message(&mut self, cursor: &ExecutionCursor<'_>) {
+    fn flush_message(&mut self, env: &StepEnv<'_>) {
         let body = std::mem::take(&mut self.message);
         if body.trim().is_empty() {
             return;
         }
         let attempt_banner = self.attempt_banner.take();
         self.append(
-            cursor,
+            env,
             StepTranscriptEntry::AgentTurn {
                 badge: self.provider.label(),
                 attempt_banner,
@@ -779,15 +781,15 @@ impl<'a> StepTranscript<'a> {
         );
     }
 
-    fn show_if_done(&mut self, cursor: &ExecutionCursor<'_>, index: usize) {
+    fn show_if_done(&mut self, env: &StepEnv<'_>, index: usize) {
         if matches!(
             self.tools[index].status,
             ToolCallStatus::Completed | ToolCallStatus::Failed
         ) {
             let tool = self.tools.remove(index);
-            self.append(cursor, tool_entry(&tool, false));
+            self.append(env, tool_entry(&tool, false));
             if tool.changes_files() {
-                emit_live_diffs(cursor);
+                emit_live_diffs(env);
             }
         }
     }
@@ -797,7 +799,7 @@ impl<'a> StepTranscript<'a> {
     /// needs it or when the session couldn't start without it (`blocks_session`).
     fn mcp_failure(
         &mut self,
-        cursor: &ExecutionCursor<'_>,
+        env: &StepEnv<'_>,
         server: String,
         reason: String,
         blocks_session: bool,
@@ -810,7 +812,7 @@ impl<'a> StepTranscript<'a> {
                     self.mcp_blocking.push(problem.clone());
                 }
                 report_mcp_failure(
-                    cursor,
+                    env,
                     self.step_index,
                     self.step_name,
                     self.provider.clone(),
@@ -840,10 +842,10 @@ impl<'a> StepTranscript<'a> {
 
     /// Shows what's left once the turn is over: the rest of the reply, and tool calls that
     /// never finished.
-    fn finish(&mut self, cursor: &ExecutionCursor<'_>, stopped: bool) {
-        self.flush_message(cursor);
+    fn finish(&mut self, env: &StepEnv<'_>, stopped: bool) {
+        self.flush_message(env);
         for tool in std::mem::take(&mut self.tools) {
-            self.append(cursor, tool_entry(&tool, stopped));
+            self.append(env, tool_entry(&tool, stopped));
         }
     }
 }
@@ -940,76 +942,40 @@ fn tool_entry(tool: &PendingTool, stopped: bool) -> StepTranscriptEntry {
 /// still works; on the first failure, that note and the rest go back to the queue for the next
 /// agent step.
 fn steer_running_turn(
-    cursor: &ExecutionCursor<'_>,
+    env: &StepEnv<'_>,
     transcript: &StepTranscript<'_>,
     session: &HostSession,
 ) -> bool {
-    let mut notes = cursor.control.drain_steering().into_iter();
+    let mut notes = env.control.drain_steering().into_iter();
     while let Some(note) = notes.next() {
         match session.steer(&note) {
             Ok(()) => {
                 log::info!(
                     "workflow.step.steered run_id={} step_index={}",
-                    cursor.request.run_id,
+                    env.request.run_id,
                     transcript.step_index
                 );
                 transcript.append(
-                    cursor,
+                    env,
                     StepTranscriptEntry::UserSteering {
-                        message: cursor.redactor.redact(&note),
+                        message: env.redactor.redact(&note),
                     },
                 );
             }
             Err(err) => {
                 log::info!(
                     "workflow.step.steering_queued run_id={} step_index={} reason={err}",
-                    cursor.request.run_id,
+                    env.request.run_id,
                     transcript.step_index
                 );
                 let mut rest = vec![note];
                 rest.extend(notes);
-                cursor.control.requeue_steering(rest);
+                env.control.requeue_steering(rest);
                 return false;
             }
         }
     }
     true
-}
-
-/// What a step's sessions used together: a step can start again without servers that didn't
-/// start after its first session already used tokens.
-#[derive(Debug, Default)]
-struct StepUsage {
-    tokens: u64,
-    /// In millionths of a dollar, as agents report it, so that cheap turns still add up.
-    cost_micros: u64,
-    cost_is_estimate: bool,
-    /// A turn, its own or a subagent's, used tokens without reporting what they cost.
-    cost_unreported: bool,
-}
-
-impl StepUsage {
-    /// Counts one session's turn, or one subagent's, toward the step and the run. Tokens its
-    /// agent reported no cost for count with none: Bruk keeps no price list, so the step's and
-    /// the run's cost then cover only the turns that reported one.
-    fn add(&mut self, cursor: &mut ExecutionCursor<'_>, usage: Option<&UsageReport>) {
-        let tokens = usage.map_or(0, UsageReport::total_tokens);
-        let reported = usage.and_then(|usage| usage.cost_micros);
-        let cost_micros = reported.unwrap_or(0);
-        let cost_is_estimate = reported.is_some() && usage.is_some_and(|u| u.cost_is_estimate);
-        cursor.total_tokens = cursor.total_tokens.saturating_add(tokens);
-        cursor.total_cost_micros = cursor.total_cost_micros.saturating_add(cost_micros);
-        cursor.cost_is_estimate |= cost_is_estimate;
-        if cost_is_estimate {
-            cursor.estimated_cost_micros = cursor.estimated_cost_micros.saturating_add(cost_micros);
-        }
-        self.tokens = self.tokens.saturating_add(tokens);
-        self.cost_micros = self.cost_micros.saturating_add(cost_micros);
-        self.cost_is_estimate |= cost_is_estimate;
-        let cost_unreported = tokens > 0 && reported.is_none();
-        self.cost_unreported |= cost_unreported;
-        cursor.cost_unreported |= cost_unreported;
-    }
 }
 
 /// What the step inspector shows about an agent step's agent, `module` naming the module that
@@ -1022,12 +988,8 @@ fn module_agent_info(bundle: &StepContextBundle, module: &str) -> StepAgentInfo 
 }
 
 /// Ends an agent step that was stopped while it waited for Bruk's agents to start.
-fn stop_before_turn(
-    cursor: &ExecutionCursor<'_>,
-    step_index: usize,
-    started: Instant,
-) -> RunnerError {
-    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+fn stop_before_turn(env: &StepEnv<'_>, step_index: usize, started: Instant) -> RunnerError {
+    let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
         status: RunStepStatus::Stopped,
         duration_ms: started.elapsed().as_millis() as u64,
@@ -1042,14 +1004,14 @@ fn stop_before_turn(
 
 /// Fails an agent step that ended before its agent took the prompt (of its last session).
 fn fail_before_turn(
-    cursor: &ExecutionCursor<'_>,
+    env: &StepEnv<'_>,
     step_index: usize,
     started: Instant,
     reason: String,
     used: &StepUsage,
 ) -> RunnerError {
-    let reason = cursor.redactor.redact(&reason);
-    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+    let reason = env.redactor.redact(&reason);
+    let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
         status: RunStepStatus::Failed,
         duration_ms: started.elapsed().as_millis() as u64,
@@ -1077,7 +1039,7 @@ enum SessionEnd {
 /// The step's session as the host takes it, with the servers `mcp` leaves it, and its permission
 /// questions going to the Inbox.
 fn session_request(
-    cursor: &ExecutionCursor<'_>,
+    env: &StepEnv<'_>,
     provider_id: &AgentProviderId,
     bundle: &StepContextBundle,
     transcript: &StepTranscript<'_>,
@@ -1085,27 +1047,27 @@ fn session_request(
 ) -> SessionRequest {
     let mcp = &transcript.mcp;
     let prompter = StepPrompter {
-        tx: cursor.tx.clone(),
+        tx: env.tx.clone(),
         step_index: transcript.step_index,
         step_title: transcript.step_name.to_owned(),
         provider: transcript.provider.clone(),
     };
     let mut request = SessionRequest::new(
         provider_id.clone(),
-        cursor.working_dir,
+        env.working_dir,
         sandbox_mode(bundle.sandbox),
     )
-    .with_isolated_worktree(cursor.is_isolated_worktree)
+    .with_isolated_worktree(env.is_isolated_worktree)
     .with_repo_instructions(bundle.include_repo_instructions)
     .with_mcp_servers(mcp.clone())
-    .with_environment(session_environment(cursor.request, resolved))
-    .with_redactor(Arc::new(cursor.redactor.clone()))
-    .with_project_id(cursor.request.project_id)
-    .with_network_policy(cursor.request.sandbox_network.clone())
+    .with_environment(session_environment(env.request, resolved))
+    .with_redactor(Arc::new(env.redactor.clone()))
+    .with_project_id(env.request.project_id)
+    .with_network_policy(env.request.sandbox_network.clone())
     .with_tool_policy(ToolPolicy::from(&bundle.tools))
     .with_permission_prompter(Arc::new(prompter));
-    if cursor.is_isolated_worktree {
-        request.project_root = Some(cursor.request.project_root.clone());
+    if env.is_isolated_worktree {
+        request.project_root = Some(env.request.project_root.clone());
     }
     if !bundle.system_instructions.trim().is_empty() {
         request = request.with_system_instructions(bundle.system_instructions.clone());
@@ -1117,7 +1079,7 @@ fn session_request(
         request = request.with_reasoning_effort(effort);
     }
     // Set before the step's subagents copy the request, so what they do counts as the step's.
-    if let Some(timeout) = cursor.request.step_timeout {
+    if let Some(timeout) = env.request.step_timeout {
         request = request.with_quiet_timeout(timeout);
     }
     request
@@ -1129,7 +1091,7 @@ fn session_request(
 /// closed before it is.
 #[allow(clippy::too_many_arguments)]
 fn run_session(
-    cursor: &ExecutionCursor<'_>,
+    env: &StepEnv<'_>,
     host: &ModuleHost,
     request: SessionRequest,
     prompt: &str,
@@ -1143,7 +1105,7 @@ fn run_session(
     let close_children = |transcript: &mut StepTranscript<'_>| {
         if let Some(children) = children {
             children.subagents.close(STOP_GRACE);
-            drain(cursor, &rx, transcript);
+            drain(env, &rx, transcript);
         }
     };
     let step_index = transcript.step_index;
@@ -1152,9 +1114,9 @@ fn run_session(
     let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
         let _ = events.send(Signal::Event(event));
     });
-    let cancel = cursor.control.agent_cancel().clone();
+    let cancel = env.control.agent_cancel().clone();
     let opened = host.open_session(request, sink, &cancel);
-    drain(cursor, &rx, transcript);
+    drain(env, &rx, transcript);
     let session = match opened {
         Ok(session) => Arc::new(session),
         Err(err) => {
@@ -1166,19 +1128,19 @@ fn run_session(
             }) = &err
             {
                 transcript.mcp_failure(
-                    cursor,
+                    env,
                     server_name.clone(),
                     start_failure_reason(Some(message)),
                     *blocks_session,
                 );
             }
-            transcript.finish(cursor, false);
+            transcript.finish(env, false);
             return SessionEnd::NotOpened(err);
         }
     };
     if !transcript.mcp_blocking.is_empty() {
         // A server the step needs failed while the session opened: don't let the agent start.
-        transcript.finish(cursor, false);
+        transcript.finish(env, false);
         close_children(transcript);
         session.close();
         return SessionEnd::Blocked;
@@ -1232,7 +1194,7 @@ fn run_session(
     let result = loop {
         match rx.recv_timeout(POLL) {
             Ok(Signal::Done(result)) => break Some(result),
-            Ok(signal) => transcript.hear(cursor, signal),
+            Ok(signal) => transcript.hear(env, signal),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break None,
         }
@@ -1259,7 +1221,7 @@ fn run_session(
             None if signed_out_child(children).is_some() => {
                 log::info!(
                     "workflow.step.subagent_signed_out run_id={} step_index={step_index}",
-                    cursor.request.run_id
+                    env.request.run_id
                 );
                 // Not drained here: the turn's end may be waiting on `rx` already.
                 if let Some(children) = children {
@@ -1271,7 +1233,7 @@ fn run_session(
             }
             None => {}
         }
-        if cursor.control.is_stopped() {
+        if env.control.is_stopped() {
             match stop_sent {
                 None => {
                     // The children first, and once they have ended, the step's own turn.
@@ -1291,15 +1253,15 @@ fn run_session(
             if let Err(err) = session.cancel() {
                 log::warn!(
                     "workflow.step.agent_cancel_failed run_id={} step_index={step_index} error={err}",
-                    cursor.request.run_id
+                    env.request.run_id
                 );
             }
         }
         if steering_open {
-            steering_open = steer_running_turn(cursor, transcript, &session);
+            steering_open = steer_running_turn(env, transcript, &session);
         }
     };
-    drain(cursor, &rx, transcript);
+    drain(env, &rx, transcript);
     if let Some(Err(TurnError {
         error:
             HostError::Agent(AgentError::McpServerFailed {
@@ -1311,7 +1273,7 @@ fn run_session(
     })) = &result
     {
         transcript.mcp_failure(
-            cursor,
+            env,
             server_name.clone(),
             start_failure_reason(Some(message)),
             *blocks_session,
@@ -1324,8 +1286,8 @@ fn run_session(
         None => Vec::new(),
     };
     transcript.finish(
-        cursor,
-        cursor.control.is_stopped()
+        env,
+        env.control.is_stopped()
             || transcript.went_quiet.is_some()
             || signed_out_child(children).is_some(),
     );
@@ -1356,13 +1318,9 @@ fn running_subagents(children: Option<&StepChildren>) -> Vec<String> {
 }
 
 /// Shows what has come in so far: the agent's events, and what its subagents did.
-fn drain(
-    cursor: &ExecutionCursor<'_>,
-    rx: &mpsc::Receiver<Signal>,
-    transcript: &mut StepTranscript<'_>,
-) {
+fn drain(env: &StepEnv<'_>, rx: &mpsc::Receiver<Signal>, transcript: &mut StepTranscript<'_>) {
     while let Ok(signal) = rx.try_recv() {
-        transcript.hear(cursor, signal);
+        transcript.hear(env, signal);
     }
 }
 
@@ -1370,7 +1328,7 @@ fn drain(
 /// without each server or without all of them (`true`): Start Without All of Them resolves the
 /// gate with `Approve`, Start Without It with `StartWithout` naming the one. Stop ends the run.
 fn wait_to_start_without(
-    cursor: &mut ExecutionCursor<'_>,
+    env: &mut StepEnv<'_>,
     transcript: &mut StepTranscript<'_>,
     waits: u32,
 ) -> bool {
@@ -1379,10 +1337,10 @@ fn wait_to_start_without(
     if servers.is_empty() {
         return false;
     }
-    let gate_id = format!("mcp-{}-{step_index}-{waits}", cursor.request.run_id);
+    let gate_id = format!("mcp-{}-{step_index}-{waits}", env.request.run_id);
     // Open the gate before announcing it: listeners may resolve it as soon as they hear of it.
-    cursor.control.open_gate(&gate_id);
-    let _ = cursor.tx.send(RunnerEvent::McpServersBlocked {
+    env.control.open_gate(&gate_id);
+    let _ = env.tx.send(RunnerEvent::McpServersBlocked {
         gate_id: gate_id.clone(),
         step_index,
         step_title: transcript.step_name.to_owned(),
@@ -1391,14 +1349,14 @@ fn wait_to_start_without(
     });
     // As at an approval gate, no decrypted secret waits in memory for the user; the step's
     // environment is resolved again if it starts again.
-    cursor.secrets_cache.clear_and_zeroize();
+    env.secrets_cache.clear_and_zeroize();
     log::info!(
         "workflow.step.mcp_blocked run_id={} step_index={step_index} gate_id={gate_id} servers={servers:?}",
-        cursor.request.run_id
+        env.request.run_id
     );
-    let decision = cursor.control.wait_for_gate();
+    let decision = env.control.wait_for_gate();
     let left_out: Vec<String> = match decision {
-        _ if cursor.control.is_stopped() => Vec::new(),
+        _ if env.control.is_stopped() => Vec::new(),
         GateDecision::Approve { .. } => servers.clone(),
         GateDecision::StartWithout { servers: chosen } => servers
             .iter()
@@ -1409,7 +1367,7 @@ fn wait_to_start_without(
     };
     log::info!(
         "workflow.step.mcp_blocked_decided run_id={} step_index={step_index} gate_id={gate_id} start_without={left_out:?}",
-        cursor.request.run_id
+        env.request.run_id
     );
     if left_out.is_empty() {
         return false;
@@ -1421,14 +1379,14 @@ fn wait_to_start_without(
         }
     }
     transcript.mcp_blocking.clear();
-    let _ = cursor.tx.send(RunnerEvent::StepResumed { step_index });
+    let _ = env.tx.send(RunnerEvent::StepResumed { step_index });
     let names = left_out
         .iter()
         .map(|name| format!("'{name}'"))
         .collect::<Vec<_>>()
         .join(", ");
     transcript.notice(
-        cursor,
+        env,
         if left_out.len() == 1 {
             format!("Starting the step again without MCP server {names}.")
         } else {
@@ -1442,7 +1400,7 @@ fn wait_to_start_without(
 /// for the user: Try Again resolves the gate with `Approve` and the step opens a new session
 /// (`true`). Anything else leaves the step to fail, and Stop ends the run.
 fn wait_to_try_again(
-    cursor: &mut ExecutionCursor<'_>,
+    env: &mut StepEnv<'_>,
     transcript: &mut StepTranscript<'_>,
     waits: u32,
     after_secs: Option<u64>,
@@ -1450,56 +1408,341 @@ fn wait_to_try_again(
     let step_index = transcript.step_index;
     let label = transcript.provider.label();
     transcript.notice(
-        cursor,
+        env,
         format!("{}.", open_timed_out_message(&label, after_secs)),
     );
-    let gate_id = format!("open-{}-{step_index}-{waits}", cursor.request.run_id);
+    let gate_id = format!("open-{}-{step_index}-{waits}", env.request.run_id);
     // Open the gate before announcing it: listeners may resolve it as soon as they hear of it.
-    cursor.control.open_gate(&gate_id);
-    let _ = cursor.tx.send(RunnerEvent::SessionOpenTimedOut {
+    env.control.open_gate(&gate_id);
+    let _ = env.tx.send(RunnerEvent::SessionOpenTimedOut {
         gate_id: gate_id.clone(),
         step_index,
         step_title: transcript.step_name.to_owned(),
         provider: transcript.provider.clone(),
         after_secs,
     });
-    cursor.secrets_cache.clear_and_zeroize();
+    env.secrets_cache.clear_and_zeroize();
     log::info!(
         "workflow.step.open_timed_out run_id={} step_index={step_index} gate_id={gate_id} after_secs={after_secs:?}",
-        cursor.request.run_id
+        env.request.run_id
     );
-    let decision = cursor.control.wait_for_gate();
-    let again = matches!(decision, GateDecision::Approve { .. }) && !cursor.control.is_stopped();
+    let decision = env.control.wait_for_gate();
+    let again = matches!(decision, GateDecision::Approve { .. }) && !env.control.is_stopped();
     log::info!(
         "workflow.step.open_timed_out_decided run_id={} step_index={step_index} gate_id={gate_id} try_again={again}",
-        cursor.request.run_id
+        env.request.run_id
     );
     if !again {
         return false;
     }
-    let _ = cursor.tx.send(RunnerEvent::StepResumed { step_index });
-    transcript.notice(cursor, format!("Trying again to open a {label} session."));
+    let _ = env.tx.send(RunnerEvent::StepResumed { step_index });
+    transcript.notice(env, format!("Trying again to open a {label} session."));
     true
 }
 
-/// Runs one agent step through the agent's module: one session, one prompt (and the host's
-/// follow-ups after a refusal), then the session is closed. When a server the step needs
-/// doesn't start, the step waits for the user, who can start it again without that server.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_module_step(
-    cursor: &mut ExecutionCursor<'_>,
+impl Step for AgentTaskStepDef {
+    fn run(&self, env: &mut StepEnv<'_>, input: &StepInput<'_>) -> StepResult {
+        let mut settings_change = None;
+        let outcome = run_agent_step(env, self, input, &mut settings_change);
+        StepResult {
+            outcome,
+            settings_change,
+        }
+    }
+}
+
+/// Runs an agent step: its prompt, with the steering notes waiting for it and, from a loop's
+/// second attempt, what the previous attempt's steps gave; its agent, model, sandbox, MCP servers
+/// and secrets; and one session through the agent's module.
+fn run_agent_step(
+    env: &mut StepEnv<'_>,
     step: &AgentTaskStepDef,
-    ctx: &mut TemplateContext,
-    bundle: StepContextBundle,
-    resolved: Option<ResolvedSecrets>,
+    input: &StepInput<'_>,
+    settings_change: &mut Option<StepSettingsChange>,
+) -> Result<StepOutput, RunnerError> {
+    let attempt = input.attempt;
+    let ctx = input.template;
+    let started = Instant::now();
+
+    let mut effective_step = step.clone();
+    let steering = env.control.drain_steering();
+    if !steering.is_empty() {
+        effective_step.prompt.push_str("\n\nOperator steering:\n");
+        for note in &steering {
+            effective_step.prompt.push_str("- ");
+            effective_step.prompt.push_str(note);
+            effective_step.prompt.push('\n');
+        }
+    }
+    if let Some(att) = attempt
+        && att > 1
+        && !ctx.loop_previous.is_empty()
+    {
+        effective_step
+            .prompt
+            .push_str("\n\nPrevious loop attempt outputs:\n");
+        for (k, v) in &ctx.loop_previous {
+            let snippet = truncate_for_prompt(v, 2000);
+            effective_step
+                .prompt
+                .push_str(&format!("- {k}: {snippet}\n"));
+        }
+    }
+
+    // The project's MCP file, read from the run's working directory for every step, so the
+    // branch's servers apply (including edits an earlier step made to the file).
+    let project_mcp = load_project_mcp(env.working_dir);
+
+    // The agent's environment: plain project variables and "Agent and steps" secrets. The
+    // step's MCP servers get their `${VAR}`s from it too.
+    let resolved_secrets_opt = if let Some(resolver) = env.request.secret_resolver.as_ref() {
+        let res = resolver.resolve_for_execution(
+            env.request.project_id,
+            &mut env.secrets_cache,
+            env.control.cancellation_token(),
+        );
+        env.redact_resolved(&res);
+        Some(res)
+    } else {
+        None
+    };
+
+    let bundle = compile_step_context(
+        &env.request.catalog,
+        &effective_step,
+        ctx,
+        env.request.default_provider.clone(),
+        env.request.default_sandbox,
+        env.request.model_override.as_deref(),
+        StepMcpScope {
+            project: &project_mcp,
+            env: &env.request.project_env,
+            resolved_secrets: resolved_secrets_opt.as_ref(),
+            project_id: Some(env.request.project_id),
+            left_out: &[],
+            sandbox: None,
+        },
+    )?;
+    run_through_module(
+        env,
+        step,
+        input,
+        bundle,
+        resolved_secrets_opt,
+        &steering,
+        started,
+        settings_change,
+    )
+}
+
+/// What the step inspector shows about an agent step's agent.
+fn step_agent_info(bundle: &StepContextBundle) -> StepAgentInfo {
+    let provider = &bundle.provider;
+    StepAgentInfo {
+        agent_name: bundle
+            .agent
+            .as_ref()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| provider.label()),
+        agent_scope: bundle.agent.as_ref().map(|a| a.origin.badge_label()),
+        provider: provider.label(),
+        model: bundle.model.clone().unwrap_or_else(|| "default".to_owned()),
+        sandbox: bundle.sandbox.label().to_owned(),
+        config: {
+            let base = if bundle.included_skill_ids.is_empty() {
+                "Isolated (repo rules allowed)".to_owned()
+            } else {
+                format!("Skills: {}", bundle.included_skill_ids.join(", "))
+            };
+            format!("{base} · {}", bundle.mcp.summary())
+        },
+        approvals: "Isolated".to_owned(),
+    }
+}
+
+/// Says an agent step is running, with what the step inspector shows about its agent. Said again
+/// when that changes before the agent's turn: once Bruk's agents have started, when the step
+/// waited for them.
+fn announce_agent_step(
+    env: &StepEnv<'_>,
+    step: &AgentTaskStepDef,
+    bundle: &StepContextBundle,
+    agent_info: StepAgentInfo,
+    step_index: usize,
+    attempt: Option<u32>,
+    max_attempts: Option<u32>,
+) {
+    let provider = &bundle.provider;
+    let actor_badge = match bundle.agent.as_ref() {
+        Some(agent) => format!("{} · {}", provider.label(), agent.id),
+        None => provider.label(),
+    };
+    let git_info = current_git_info(env);
+
+    let _ = env.tx.send(RunnerEvent::StepStarted {
+        step_index,
+        step_id: step.id.clone(),
+        title: step.name.clone(),
+        actor_badge,
+        attempt,
+        max_attempts,
+        agent_info: Box::new(agent_info),
+        git_info: Box::new(git_info),
+    });
+}
+
+/// Announces an agent step (and the steering notes its prompt got), and reports the secret and
+/// MCP problems found before its agent starts. Fails the step when one of them blocks it.
+#[allow(clippy::too_many_arguments)]
+fn begin_agent_step(
+    env: &StepEnv<'_>,
+    step: &AgentTaskStepDef,
+    bundle: &StepContextBundle,
+    agent_info: StepAgentInfo,
+    resolved: Option<&ResolvedSecrets>,
     steering: &[String],
     step_index: usize,
     started: Instant,
     attempt: Option<u32>,
     max_attempts: Option<u32>,
-) -> Result<StepOutputCapture, RunnerError> {
+) -> Result<(), RunnerError> {
+    announce_agent_step(
+        env,
+        step,
+        bundle,
+        agent_info,
+        step_index,
+        attempt,
+        max_attempts,
+    );
+
+    for note in steering {
+        let _ = env.tx.send(RunnerEvent::TranscriptAppended {
+            step_index,
+            entry: StepTranscriptEntry::UserSteering {
+                message: note.clone(),
+            },
+        });
+    }
+
+    // Report any dedicated blocking secret problems (e.g. broken AgentAndSteps or MCP secret).
+    let mut secret_blocking: Vec<String> = Vec::new();
+    for problem in &bundle.secret_problems {
+        if problem.blocking {
+            secret_blocking.push(problem.title());
+        }
+        report_secret_problem(env, step_index, &step.name, problem.clone());
+    }
+    if let Some(resolved) = resolved {
+        for failure in resolved.failures.values() {
+            let problem = failure.to_problem(Some(env.request.project_id));
+            if !bundle
+                .secret_problems
+                .iter()
+                .any(|p| p.dedupe_key() == problem.dedupe_key())
+            {
+                secret_blocking.push(problem.title());
+                report_secret_problem(env, step_index, &step.name, problem);
+            }
+        }
+    }
+    if !secret_blocking.is_empty() {
+        let summary = secret_blocking.join("; ");
+        let _ = env.tx.send(RunnerEvent::StepFinished {
+            step_index,
+            status: RunStepStatus::Failed,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output_preview: truncate_for_prompt(&summary, 240),
+            tokens_used: 0,
+            cost_micros: 0,
+            cost_is_estimate: false,
+            cost_unreported: false,
+        });
+        return Err(RunnerError::Secret(format!(
+            "step '{}' cannot run due to secret failure: {summary}",
+            step.name
+        )));
+    }
+
+    for problem in &bundle.mcp.problems {
+        report_mcp_problem(env, step_index, &step.name, problem.clone());
+    }
+    if let Some(summary) = bundle.mcp.blocking_summary() {
+        let _ = env.tx.send(RunnerEvent::StepFinished {
+            step_index,
+            status: RunStepStatus::Failed,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output_preview: truncate_for_prompt(&summary, 240),
+            tokens_used: 0,
+            cost_micros: 0,
+            cost_is_estimate: false,
+            cost_unreported: false,
+        });
+        return Err(RunnerError::Mcp(format!(
+            "step '{}' can't run without its MCP servers: {summary}",
+            step.name
+        )));
+    }
+    Ok(())
+}
+
+/// Shows an MCP problem in the step's transcript and passes it on for notifications.
+fn report_mcp_problem(env: &StepEnv<'_>, step_index: usize, step_title: &str, problem: McpProblem) {
+    let _ = env.tx.send(RunnerEvent::TranscriptAppended {
+        step_index,
+        entry: StepTranscriptEntry::McpProblem {
+            problem: problem.clone(),
+        },
+    });
+    let _ = env.tx.send(RunnerEvent::McpProblem {
+        step_index,
+        step_title: step_title.to_owned(),
+        problem,
+    });
+}
+
+/// Reports a server the agent failed to start: as a problem, and as the server's last error.
+fn report_mcp_failure(
+    env: &StepEnv<'_>,
+    step_index: usize,
+    step_title: &str,
+    provider: AgentProviderId,
+    problem: McpProblem,
+) {
+    if let Some(server) = problem.server.clone() {
+        let _ = env.tx.send(RunnerEvent::McpServerFailed {
+            step_title: step_title.to_owned(),
+            provider,
+            server,
+            reason: env.redactor.redact(&problem.reason),
+        });
+    }
+    report_mcp_problem(env, step_index, step_title, problem);
+}
+
+/// Runs one agent step through the agent's module: one session, one prompt (and the host's
+/// follow-ups after a refusal), then the session is closed. When a server the step needs
+/// doesn't start, the step waits for the user, who can start it again without that server. What
+/// its turn changed in the agents' settings goes in `settings_change`, however it ended.
+#[allow(clippy::too_many_arguments)]
+fn run_through_module(
+    env: &mut StepEnv<'_>,
+    step: &AgentTaskStepDef,
+    input: &StepInput<'_>,
+    bundle: StepContextBundle,
+    resolved: Option<ResolvedSecrets>,
+    steering: &[String],
+    started: Instant,
+    settings_change: &mut Option<StepSettingsChange>,
+) -> Result<StepOutput, RunnerError> {
+    let StepInput {
+        index: step_index,
+        attempt,
+        max_attempts,
+        ..
+    } = *input;
     let provider = bundle.provider.clone();
-    let modules = &cursor.request.agent_modules;
+    let modules = &env.request.agent_modules;
     let module_of = |host: &ModuleHost| {
         host.agent(provider.as_str()).map_or_else(
             || "not loaded".to_owned(),
@@ -1514,7 +1757,7 @@ pub(crate) fn execute_module_step(
         None => "not loaded".to_owned(),
     };
     begin_agent_step(
-        cursor,
+        env,
         step,
         &bundle,
         module_agent_info(&bundle, &shown),
@@ -1529,27 +1772,27 @@ pub(crate) fn execute_module_step(
     let host = modules.wait_for_host(
         &provider,
         || {
-            let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+            let _ = env.tx.send(RunnerEvent::TranscriptAppended {
                 step_index,
                 entry: StepTranscriptEntry::Notice {
                     message: STARTING_AGENTS.to_owned(),
                 },
             });
         },
-        &|| cursor.control.is_stopped(),
+        &|| env.control.is_stopped(),
     );
     let host = match host {
         Ok(host) => host,
-        Err(NoHost::Stopped) => return Err(stop_before_turn(cursor, step_index, started)),
+        Err(NoHost::Stopped) => return Err(stop_before_turn(env, step_index, started)),
         Err(NoHost::Unavailable(reason)) => {
             return Err(fail_before_turn(
-                cursor, step_index, started, reason, &no_usage,
+                env, step_index, started, reason, &no_usage,
             ));
         }
         // Its module was turned off (or the host came up without it) after the run looked
         // before the step: the run stops before it, as it would have then.
         Err(NoHost::NotProvided(why)) => {
-            return Err(hold_before_session(cursor, step, &bundle, step_index, &why));
+            return Err(hold_before_session(env, step, &bundle, step_index, &why));
         }
     };
     let agent = host.agent(provider.as_str());
@@ -1557,7 +1800,7 @@ pub(crate) fn execute_module_step(
     let loaded = module_of(&host);
     if loaded != shown {
         announce_agent_step(
-            cursor,
+            env,
             step,
             &bundle,
             module_agent_info(&bundle, &loaded),
@@ -1591,7 +1834,7 @@ pub(crate) fn execute_module_step(
     if let Some(agent) = &agent {
         for failure in unreachable_mcp_servers(&agent.descriptor, &transcript.mcp) {
             let server = failure.server.clone();
-            transcript.mcp_failure(cursor, failure.server, failure.reason, false);
+            transcript.mcp_failure(env, failure.server, failure.reason, false);
             transcript.mcp.leave_out(&[server]);
         }
     }
@@ -1600,7 +1843,7 @@ pub(crate) fn execute_module_step(
     // step loads before someone keeps the change or puts those files back (BRUK-154). Its
     // subagents never run in a wider mode than it, and what they change counts as its own.
     let settings_before = (sandbox_mode(bundle.sandbox) != SandboxMode::ReadOnly)
-        .then(|| AgentSettingsSnapshot::take(cursor.working_dir));
+        .then(|| AgentSettingsSnapshot::take(env.working_dir));
 
     let mut resolved = resolved;
     let mut used = StepUsage::default();
@@ -1609,24 +1852,23 @@ pub(crate) fn execute_module_step(
         let end = if transcript.mcp_blocking.is_empty() {
             log::info!(
                 "workflow.step.agent_module run_id={} step_index={step_index} step={:?} provider={} module={} sandbox={:?} mcp={}",
-                cursor.request.run_id,
+                env.request.run_id,
                 step.name,
                 provider.as_str(),
                 module.as_deref().unwrap_or("?"),
                 bundle.sandbox,
                 transcript.mcp.servers.len(),
             );
-            let request =
-                session_request(cursor, &provider, &bundle, &transcript, resolved.as_ref());
+            let request = session_request(env, &provider, &bundle, &transcript, resolved.as_ref());
             // What the session and its subagents do comes to this thread.
             let (signals, rx) = mpsc::channel::<Signal>();
-            let children = step_children(cursor, &host, &bundle, &transcript, &request, &signals);
+            let children = step_children(env, &host, &bundle, &transcript, &request, &signals);
             let request = match &children {
                 Some(children) => request.with_bruk_tools(children.subagents.bruk_tools()),
                 None => request,
             };
             let end = run_session(
-                cursor,
+                env,
                 &host,
                 request,
                 &bundle.rendered_prompt,
@@ -1639,7 +1881,7 @@ pub(crate) fn execute_module_step(
             // became of them.
             if let Some(children) = &children {
                 for (_, report) in children.subagents.finished() {
-                    used.add(cursor, report.usage.as_ref());
+                    used.add(env.usage.count(report.usage.as_ref()));
                 }
             }
             end
@@ -1648,13 +1890,13 @@ pub(crate) fn execute_module_step(
         };
         match &end {
             SessionEnd::Turn(Some(Ok(outcome))) => {
-                used.add(cursor, outcome.usage.as_ref());
+                used.add(env.usage.count(outcome.usage.as_ref()));
             }
             // A turn that failed still used what the agent reported until then.
-            SessionEnd::Turn(Some(Err(err))) => used.add(cursor, err.usage.as_deref()),
+            SessionEnd::Turn(Some(Err(err))) => used.add(env.usage.count(err.usage.as_deref())),
             _ => {}
         }
-        if cursor.control.is_stopped() {
+        if env.control.is_stopped() {
             break end;
         }
         // A session that didn't open in time can be tried again, unless the agent reported that a
@@ -1673,31 +1915,31 @@ pub(crate) fn execute_module_step(
         // The step's secrets don't wait in memory for the user either.
         drop(resolved.take());
         let again = match open_timeout {
-            Some(after_secs) => wait_to_try_again(cursor, &mut transcript, waits, after_secs),
-            None => wait_to_start_without(cursor, &mut transcript, waits),
+            Some(after_secs) => wait_to_try_again(env, &mut transcript, waits, after_secs),
+            None => wait_to_start_without(env, &mut transcript, waits),
         };
         if !again {
             break end;
         }
         waits += 1;
-        resolved = cursor.request.secret_resolver.as_ref().map(|resolver| {
+        resolved = env.request.secret_resolver.as_ref().map(|resolver| {
             let resolved = resolver.resolve_for_execution(
-                cursor.request.project_id,
-                &mut cursor.secrets_cache,
-                cursor.control.cancellation_token(),
+                env.request.project_id,
+                &mut env.secrets_cache,
+                env.control.cancellation_token(),
             );
-            cursor.redact_resolved(&resolved);
+            env.redact_resolved(&resolved);
             resolved
         });
     };
-    let stopped = cursor.control.is_stopped();
+    let stopped = env.control.is_stopped();
     // Its session and its subagents' are closed by now, so what they changed in the agents'
     // settings is all there, however the turn ended.
     if let Some(change) = settings_before
         .as_ref()
         .and_then(AgentSettingsSnapshot::changes)
     {
-        note_settings_change(cursor, step, &transcript, change);
+        *settings_change = Some(note_settings_change(env, step, &transcript, change));
     }
     // What the read-only check after the turn found and put back reaches the transcript however
     // the turn ended (BRUK-131): in a turn that finishes, as the step's failure.
@@ -1720,7 +1962,7 @@ pub(crate) fn execute_module_step(
     if let Some(report) = checked.and_then(ReadOnlyCheck::report)
         && !in_failure
     {
-        transcript.notice(cursor, cursor.redactor.redact(&report));
+        transcript.notice(env, env.redactor.redact(&report));
     }
     // A step whose agent turned out to be signed out holds the run at it (BRUK-117), whether its
     // own session or turn found it or one of its subagents' did (BRUK-126).
@@ -1729,7 +1971,7 @@ pub(crate) fn execute_module_step(
         && let Some((message, found_by)) = &found_signed_out
     {
         return Err(sign_in_step(
-            cursor,
+            env,
             step,
             &bundle,
             &transcript,
@@ -1746,7 +1988,7 @@ pub(crate) fn execute_module_step(
         && let Some(quiet) = transcript.went_quiet
     {
         return Err(time_out_step(
-            cursor,
+            env,
             step,
             &bundle,
             &transcript,
@@ -1763,7 +2005,7 @@ pub(crate) fn execute_module_step(
         && let Some(moved) = moved
     {
         return Err(hold_moved_step(
-            cursor,
+            env,
             step,
             &bundle,
             &transcript,
@@ -1785,7 +2027,7 @@ pub(crate) fn execute_module_step(
                 ),
                 err => format!("step '{}' couldn't start {label}: {err}", step.name),
             };
-            return Err(fail_before_turn(cursor, step_index, started, reason, &used));
+            return Err(fail_before_turn(env, step_index, started, reason, &used));
         }
         SessionEnd::NotOpened(_) | SessionEnd::Blocked | SessionEnd::Turn(None) if stopped => {
             (String::new(), None)
@@ -1794,11 +2036,11 @@ pub(crate) fn execute_module_step(
         SessionEnd::Turn(Some(Ok(outcome))) => {
             match outcome.stop_reason {
                 StopReason::MaxTokens => transcript.notice(
-                    cursor,
+                    env,
                     format!("{label} stopped because it reached its output limit."),
                 ),
                 StopReason::MaxTurnRequests => transcript.notice(
-                    cursor,
+                    env,
                     format!("{label} stopped because it reached its limit of requests in a turn."),
                 ),
                 _ => {}
@@ -1843,15 +2085,15 @@ pub(crate) fn execute_module_step(
     if mcp_blocking.is_empty() && !stopped {
         let servers = transcript.mcp_failures.healthy(&transcript.mcp);
         if !servers.is_empty() {
-            let _ = cursor
+            let _ = env
                 .tx
                 .send(RunnerEvent::McpServersReady { provider, servers });
         }
     }
     if !mcp_blocking.is_empty() && !stopped {
         let titles: Vec<String> = mcp_blocking.iter().map(McpProblem::title).collect();
-        let summary = cursor.redactor.redact(&titles.join("; "));
-        let _ = cursor.tx.send(RunnerEvent::StepFinished {
+        let summary = env.redactor.redact(&titles.join("; "));
+        let _ = env.tx.send(RunnerEvent::StepFinished {
             step_index,
             status: RunStepStatus::Failed,
             duration_ms,
@@ -1867,17 +2109,17 @@ pub(crate) fn execute_module_step(
         )));
     }
 
-    let output = cursor.redactor.redact(&message_text);
+    let output = env.redactor.redact(&message_text);
     let stderr = failure
         .as_deref()
-        .map(|reason| cursor.redactor.redact(reason))
+        .map(|reason| env.redactor.redact(reason))
         .unwrap_or_default();
     if !stderr.is_empty() {
-        transcript.notice(cursor, stderr.clone());
+        transcript.notice(env, stderr.clone());
     }
     let exit_code = i32::from(failure.is_some());
-    record_step_outputs(ctx, &step.id, exit_code, &output, &stderr, &output);
-    emit_live_diffs(cursor);
+    let outputs = step_outputs(&step.id, exit_code, &output, &stderr, &output);
+    emit_live_diffs(env);
 
     let step_status = if stopped {
         RunStepStatus::Stopped
@@ -1891,7 +2133,7 @@ pub(crate) fn execute_module_step(
     } else {
         &output
     };
-    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+    let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
         status: step_status,
         duration_ms,
@@ -1903,7 +2145,7 @@ pub(crate) fn execute_module_step(
     });
     log::info!(
         "workflow.step.agent_finished run_id={} step_index={step_index} step={:?} via=module status={step_status:?} duration_ms={duration_ms} tokens={tokens_used} cost_micros={cost_micros} estimate={cost_is_estimate} cost_unreported={cost_unreported}",
-        cursor.request.run_id,
+        env.request.run_id,
         step.name,
     );
 
@@ -1917,47 +2159,45 @@ pub(crate) fn execute_module_step(
             truncate_for_prompt(&stderr, 300)
         )));
     }
-    Ok(StepOutputCapture {
-        exit_code,
-        stdout: output.clone(),
-        stderr,
-        output,
+    Ok(StepOutput {
+        capture: StepOutputCapture {
+            exit_code,
+            stdout: output.clone(),
+            stderr,
+            output,
+        },
+        outputs,
     })
 }
 
-/// Keeps what an agent step's turn changed in the agents' settings, hooks or rules for someone to
-/// keep or put back (BRUK-154), and says so in its transcript: the run stops before its next agent
-/// step until someone does.
+/// Says in an agent step's transcript what its turn changed in the agents' settings, hooks or
+/// rules, and gives the change back for someone to keep or put back (BRUK-154): the run stops
+/// before its next agent step until someone does.
 fn note_settings_change(
-    cursor: &mut ExecutionCursor<'_>,
+    env: &StepEnv<'_>,
     step: &AgentTaskStepDef,
     transcript: &StepTranscript<'_>,
     change: AgentSettingsChange,
-) {
+) -> StepSettingsChange {
     let label = transcript.provider.label();
     transcript.notice(
-        cursor,
-        cursor.redactor.redact(&format!(
+        env,
+        env.redactor.redact(&format!(
             "{label} changed the agents' settings, hooks or rules: {}. No later agent step of this run starts until you keep the change or undo it.",
             change.listed()
         )),
     );
     log::info!(
         "workflow.step.settings_changed run_id={} step_index={} step={:?} files={}",
-        cursor.request.run_id,
+        env.request.run_id,
         transcript.step_index,
         step.name,
         change.files.len(),
     );
-    match &mut cursor.pending_settings {
-        Some(pending) => pending.change.merge(change, cursor.working_dir),
-        None => {
-            cursor.pending_settings = Some(StepSettingsChange {
-                step: step.name.clone(),
-                agent: label,
-                change,
-            });
-        }
+    StepSettingsChange {
+        step: step.name.clone(),
+        agent: label,
+        change,
     }
 }
 
@@ -1968,7 +2208,7 @@ fn note_settings_change(
 /// Nothing it said becomes its output.
 #[allow(clippy::too_many_arguments)]
 fn time_out_step(
-    cursor: &mut ExecutionCursor<'_>,
+    env: &StepEnv<'_>,
     step: &AgentTaskStepDef,
     bundle: &StepContextBundle,
     transcript: &StepTranscript<'_>,
@@ -1983,13 +2223,13 @@ fn time_out_step(
         &transcript.quiet_subagents,
     );
     transcript.notice(
-        cursor,
+        env,
         format!(
             "{cause}, so Bruk stopped this step. Retry Step runs it again, and the steps before it keep their work."
         ),
     );
     let duration_ms = started.elapsed().as_millis() as u64;
-    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+    let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
         status: RunStepStatus::TimedOut,
         duration_ms,
@@ -1999,19 +2239,16 @@ fn time_out_step(
         cost_is_estimate: used.cost_is_estimate,
         cost_unreported: used.cost_unreported,
     });
-    emit_live_diffs(cursor);
+    emit_live_diffs(env);
     log::info!(
         "workflow.step.timed_out run_id={} step_index={step_index} step={:?} quiet_ms={} quiet_subagents={} duration_ms={duration_ms} tokens={} cost_micros={}",
-        cursor.request.run_id,
+        env.request.run_id,
         step.name,
         quiet.as_millis(),
         transcript.quiet_subagents.len(),
         used.tokens,
         used.cost_micros,
     );
-    // Going on runs this step again, as the same step of the run view.
-    cursor.next_step_index = step_index;
-    let ahead = cursor.agent_steps_from(&WorkflowNodeDef::AgentTask(step.clone()));
     RunnerError::Held(Box::new(RunHeldAt {
         before: HeldStep {
             index: step_index,
@@ -2029,7 +2266,8 @@ fn time_out_step(
             needs_sign_in: false,
             cause,
         },
-        ahead,
+        // What comes after the step is for the walk to say.
+        ahead: Vec::new(),
         quiet: Some(quiet),
         quiet_subagents: transcript.quiet_subagents.clone(),
         signed_out: false,
@@ -2046,14 +2284,14 @@ fn time_out_step(
 /// never reached its agent, shows as queued again once the run is held, its transcript says why,
 /// and going on (Resume) runs it from the start.
 fn hold_before_session(
-    cursor: &mut ExecutionCursor<'_>,
+    env: &StepEnv<'_>,
     step: &AgentTaskStepDef,
     bundle: &StepContextBundle,
     step_index: usize,
     why: &NotProvided,
 ) -> RunnerError {
     let hold = not_provided_hold(why);
-    let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+    let _ = env.tx.send(RunnerEvent::TranscriptAppended {
         step_index,
         entry: StepTranscriptEntry::Notice {
             message: format!(
@@ -2064,13 +2302,10 @@ fn hold_before_session(
     });
     log::info!(
         "workflow.step.held_before_session run_id={} step_index={step_index} step={:?} provider={} why={why:?}",
-        cursor.request.run_id,
+        env.request.run_id,
         step.name,
         bundle.provider.as_str(),
     );
-    // Going on starts this step, as the same step of the run view.
-    cursor.next_step_index = step_index;
-    let ahead = cursor.agent_steps_from(&WorkflowNodeDef::AgentTask(step.clone()));
     RunnerError::Held(Box::new(RunHeldAt {
         before: HeldStep {
             index: step_index,
@@ -2085,7 +2320,8 @@ fn hold_before_session(
             },
         },
         hold,
-        ahead,
+        // What comes after the step is for the walk to say.
+        ahead: Vec::new(),
         quiet: None,
         quiet_subagents: Vec::new(),
         signed_out: false,
@@ -2112,7 +2348,7 @@ fn read_only_check(end: &SessionEnd) -> Option<&ReadOnlyCheck> {
 /// stop. Nothing it said becomes its output.
 #[allow(clippy::too_many_arguments)]
 fn hold_moved_step(
-    cursor: &mut ExecutionCursor<'_>,
+    env: &StepEnv<'_>,
     step: &AgentTaskStepDef,
     bundle: &StepContextBundle,
     transcript: &StepTranscript<'_>,
@@ -2121,19 +2357,19 @@ fn hold_moved_step(
     used: &StepUsage,
     moved: &str,
 ) -> RunnerError {
-    let moved = cursor.redactor.redact(moved);
+    let moved = env.redactor.redact(moved);
     let cause = format!(
         "{} {moved} in a read-only step",
         transcript.provider.label()
     );
     transcript.notice(
-        cursor,
+        env,
         format!(
             "{cause}, which Bruk doesn't undo, so it held the run here. Put the checkout back as it was, then Retry Step runs this step again, and the steps before it keep their work."
         ),
     );
     let duration_ms = started.elapsed().as_millis() as u64;
-    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+    let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
         status: RunStepStatus::Failed,
         duration_ms,
@@ -2143,18 +2379,15 @@ fn hold_moved_step(
         cost_is_estimate: used.cost_is_estimate,
         cost_unreported: used.cost_unreported,
     });
-    emit_live_diffs(cursor);
+    emit_live_diffs(env);
     log::info!(
         "workflow.step.checkout_moved run_id={} step_index={step_index} step={:?} provider={} duration_ms={duration_ms} tokens={} cost_micros={}",
-        cursor.request.run_id,
+        env.request.run_id,
         step.name,
         transcript.provider.as_str(),
         used.tokens,
         used.cost_micros,
     );
-    // Going on runs this step again, as the same step of the run view.
-    cursor.next_step_index = step_index;
-    let ahead = cursor.agent_steps_from(&WorkflowNodeDef::AgentTask(step.clone()));
     RunnerError::Held(Box::new(RunHeldAt {
         before: HeldStep {
             index: step_index,
@@ -2172,7 +2405,8 @@ fn hold_moved_step(
             needs_sign_in: false,
             cause,
         },
-        ahead,
+        // What comes after the step is for the walk to say.
+        ahead: Vec::new(),
         quiet: None,
         quiet_subagents: Vec::new(),
         signed_out: false,
@@ -2202,7 +2436,7 @@ fn signed_out(end: &SessionEnd) -> Option<String> {
 /// once the agent is signed in (Retry Step) or stop. Nothing it said becomes its output.
 #[allow(clippy::too_many_arguments)]
 fn sign_in_step(
-    cursor: &mut ExecutionCursor<'_>,
+    env: &StepEnv<'_>,
     step: &AgentTaskStepDef,
     bundle: &StepContextBundle,
     transcript: &StepTranscript<'_>,
@@ -2217,7 +2451,7 @@ fn sign_in_step(
     // The step's transcript names the subagent that found it; the run's banner says only that.
     let found = signed_out_cause(&label, found_by);
     // What the agent or its module said, which may say what the login lacks.
-    let said = cursor.redactor.redact(message.trim());
+    let said = env.redactor.redact(message.trim());
     let said = said.trim_end_matches('.');
     let stopped = if said.is_empty() {
         format!("{found}, so this step stopped.")
@@ -2225,13 +2459,13 @@ fn sign_in_step(
         format!("{found}, so this step stopped: {said}.")
     };
     transcript.notice(
-        cursor,
+        env,
         format!(
             "{stopped} Retry Step runs it again once it's signed in, and the steps before it keep their work."
         ),
     );
     let duration_ms = started.elapsed().as_millis() as u64;
-    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+    let _ = env.tx.send(RunnerEvent::StepFinished {
         step_index,
         status: RunStepStatus::NeedsSignIn,
         duration_ms,
@@ -2241,19 +2475,16 @@ fn sign_in_step(
         cost_is_estimate: used.cost_is_estimate,
         cost_unreported: used.cost_unreported,
     });
-    emit_live_diffs(cursor);
+    emit_live_diffs(env);
     log::info!(
         "workflow.step.signed_out run_id={} step_index={step_index} step={:?} provider={} by_subagent={} duration_ms={duration_ms} tokens={} cost_micros={}",
-        cursor.request.run_id,
+        env.request.run_id,
         step.name,
         transcript.provider.as_str(),
         found_by.is_some(),
         used.tokens,
         used.cost_micros,
     );
-    // Going on runs this step again, as the same step of the run view.
-    cursor.next_step_index = step_index;
-    let ahead = cursor.agent_steps_from(&WorkflowNodeDef::AgentTask(step.clone()));
     RunnerError::Held(Box::new(RunHeldAt {
         before: HeldStep {
             index: step_index,
@@ -2271,7 +2502,8 @@ fn sign_in_step(
             needs_sign_in: true,
             cause,
         },
-        ahead,
+        // What comes after the step is for the walk to say.
+        ahead: Vec::new(),
         quiet: None,
         quiet_subagents: Vec::new(),
         signed_out: true,

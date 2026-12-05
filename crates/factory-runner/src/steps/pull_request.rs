@@ -1,0 +1,260 @@
+//! Pull request steps: the run's branch, its changes committed in the run's own worktree, pushed
+//! to `origin`, and a pull request opened on it with `gh pr create`.
+
+use std::time::{Duration, Instant};
+
+use secrecy::{ExposeSecret, SecretString};
+
+use factory_github::github::{GH_DEBUG_ENV_VARS, GitHubAuth, resolve_gh_binary};
+use factory_types::{ChildCommand, IssueSourceAuthMode};
+use factory_workflows::{
+    definitions::OpenPullRequestStepDef,
+    workflow_run::{RunStepStatus, StepAgentInfo},
+};
+
+use super::{
+    Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult, current_git_info,
+    step_outputs,
+};
+use crate::{
+    RunnerError, RunnerEvent,
+    git::{git_command, git_output},
+};
+
+/// How long the `git push` that opens a pull request may take. It waits on the remote, and one
+/// that stops answering would otherwise hold the run until someone stops it.
+const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long `gh pr create` may take, for the same reason as [`GIT_PUSH_TIMEOUT`].
+const GH_PR_CREATE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+impl Step for OpenPullRequestStepDef {
+    fn run(&self, env: &mut StepEnv<'_>, input: &StepInput<'_>) -> StepResult {
+        open_pull_request(env, self, input).into()
+    }
+}
+
+fn open_pull_request(
+    env: &mut StepEnv<'_>,
+    step: &OpenPullRequestStepDef,
+    input: &StepInput<'_>,
+) -> Result<StepOutput, RunnerError> {
+    let step_index = input.index;
+    let ctx = input.template;
+    let started = Instant::now();
+
+    let rendered_title = env.redactor.redact(&ctx.render(&step.title));
+    let title = if rendered_title.trim().is_empty() {
+        format!(
+            "{} (run #{})",
+            env.request.workflow.name, env.request.run_number
+        )
+    } else {
+        rendered_title.trim().to_owned()
+    };
+    let mut body = env.redactor.redact(&ctx.render(&step.body));
+    if env.request.link_pr_closes_issue
+        && let Some(issue_no) = env.request.issue_number
+        && !body.contains(&format!("#{issue_no}"))
+    {
+        body.push_str(&format!("\n\nCloses #{issue_no}"));
+    }
+
+    let _ = env.tx.send(RunnerEvent::StepStarted {
+        step_index,
+        step_id: step.id.clone(),
+        title: step.name.clone(),
+        actor_badge: "GitHub PR".to_owned(),
+        attempt: None,
+        max_attempts: None,
+        agent_info: Box::new(StepAgentInfo {
+            agent_name: "Pull Request".to_owned(),
+            agent_scope: None,
+            provider: "gh CLI".to_owned(),
+            model: "—".to_owned(),
+            sandbox: "—".to_owned(),
+            config: "gh pr create".to_owned(),
+            approvals: "Auto".to_owned(),
+        }),
+        git_info: Box::new(current_git_info(env)),
+    });
+
+    let resolved_auth = resolve_github_auth(env)?;
+    let pr_result = create_pull_request(env, step, &title, &body, resolved_auth.as_ref())
+        .map(|url| env.redactor.redact(&url))
+        .map_err(|err| env.redactor.redact(&err));
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if pr_result.is_err() && env.control.is_stopped() {
+        let _ = env.tx.send(RunnerEvent::StepFinished {
+            step_index,
+            status: RunStepStatus::Stopped,
+            duration_ms,
+            output_preview: String::new(),
+            tokens_used: 0,
+            cost_micros: 0,
+            cost_is_estimate: false,
+            cost_unreported: false,
+        });
+        return Err(RunnerError::Stopped);
+    }
+    let pr_result = pr_result.map_err(RunnerError::Process);
+    match pr_result {
+        Ok(url) => {
+            let outputs = step_outputs(&step.id, 0, &url, "", &url);
+            let _ = env.tx.send(RunnerEvent::StepFinished {
+                step_index,
+                status: RunStepStatus::Done,
+                duration_ms,
+                output_preview: url.clone(),
+                tokens_used: 0,
+                cost_micros: 0,
+                cost_is_estimate: false,
+                cost_unreported: false,
+            });
+            Ok(StepOutput {
+                capture: StepOutputCapture {
+                    stdout: url.clone(),
+                    output: url,
+                    ..Default::default()
+                },
+                outputs,
+            })
+        }
+        Err(err) => {
+            let _ = env.tx.send(RunnerEvent::StepFinished {
+                step_index,
+                status: RunStepStatus::Failed,
+                duration_ms,
+                output_preview: err.to_string(),
+                tokens_used: 0,
+                cost_micros: 0,
+                cost_is_estimate: false,
+                cost_unreported: false,
+            });
+            Err(err)
+        }
+    }
+}
+
+/// Pushes the run's branch and opens the pull request with `gh pr create`, returning what `gh`
+/// printed (the pull request's URL), or why it couldn't, unredacted. Stopping the run ends
+/// whichever call is running, and the two that wait on GitHub have deadlines.
+fn create_pull_request(
+    env: &StepEnv<'_>,
+    step: &OpenPullRequestStepDef,
+    title: &str,
+    body: &str,
+    auth: Option<&GitHubAuth>,
+) -> Result<String, String> {
+    let gh_bin =
+        resolve_gh_binary(env.request.path_env.as_deref()).map_err(|err| err.to_string())?;
+    let branch = push_run_branch_for_pr(env, title)?;
+    let mut command = ChildCommand::new(gh_bin)
+        .current_dir(env.working_dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .args([
+            "pr", "create", "--head", &branch, "--title", title, "--body", body,
+        ])
+        .timeout(GH_PR_CREATE_TIMEOUT)
+        .new_session();
+    for var in GH_DEBUG_ENV_VARS {
+        command = command.env_remove(var);
+    }
+    let base = env.request.default_branch.trim();
+    if !base.is_empty() {
+        command = command.args(["--base", base]);
+    }
+    if step.draft.unwrap_or(env.request.open_prs_as_draft) {
+        command = command.arg("--draft");
+    }
+    if let Some(GitHubAuth::PersonalToken(tok)) = auth {
+        command = command.env("GH_TOKEN", tok);
+    }
+    let output = command
+        .run_cancellable(&|| env.control.is_stopped())
+        .map_err(|err| format!("failed to run gh pr create: {err}"))?;
+    if output.success() {
+        Ok(output.stdout_text().trim().to_owned())
+    } else {
+        Err(output.stderr_text().trim().to_owned())
+    }
+}
+
+/// Gets the run's branch onto `origin` so `gh pr create` has a head to open the pull request
+/// from, and returns the branch name. In the run's own worktree, outstanding changes (the diff
+/// the review gate approved) are committed first; the user's own checkout is never committed to.
+/// Stopping the run ends whichever `git` call is running.
+fn push_run_branch_for_pr(env: &StepEnv<'_>, title: &str) -> Result<String, String> {
+    let dir = env.working_dir;
+    let stopped = || env.control.is_stopped();
+    let git = |args: &[&str]| git_output(git_command(dir, args).run_cancellable(&stopped), args);
+    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let base = env.request.default_branch.trim();
+    if branch == "HEAD" || branch == base {
+        return Err(format!(
+            "Can't open a pull request from '{branch}'. Turn on isolated worktrees in Project \
+             Settings, or check out a feature branch first."
+        ));
+    }
+    if env.is_isolated_worktree && !git(&["status", "--porcelain"])?.is_empty() {
+        git(&["add", "-A"])?;
+        git(&["commit", "--quiet", "-m", title])?;
+    }
+    let push_args = ["push", "--quiet", "-u", "origin", &branch];
+    let mut push = git_command(dir, &push_args).timeout(GIT_PUSH_TIMEOUT);
+    if let Some(sock) = env
+        .request
+        .ssh_auth_sock
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push = push.env("SSH_AUTH_SOCK", sock);
+    }
+    git_output(push.run_cancellable(&stopped), &push_args)?;
+    Ok(branch)
+}
+
+/// The project's GitHub sign-in for the pull request: the token Bruk was given, the `gh` CLI's
+/// own, or the project's Personal Access Token, resolved now and added to the run's redactor.
+fn resolve_github_auth(env: &mut StepEnv<'_>) -> Result<Option<GitHubAuth>, RunnerError> {
+    if let Some(auth) = env.request.github_auth.as_ref() {
+        if let GitHubAuth::PersonalToken(tok) = auth
+            && !tok.trim().is_empty()
+        {
+            env.redact_internal(&SecretString::from(tok.clone()));
+        }
+        return Ok(Some(auth.clone()));
+    }
+    match env.request.github_auth_mode {
+        IssueSourceAuthMode::GitHubCli => Ok(Some(GitHubAuth::GitHubCli)),
+        IssueSourceAuthMode::PersonalToken => {
+            let Some(resolver) = env.request.secret_resolver.as_ref() else {
+                return Ok(None);
+            };
+            let Some(pat_id) = env.request.github_pat_secret_id.as_ref() else {
+                return Err(RunnerError::Secret(
+                    "GitHub Personal Access Token is not selected in Project Settings › General › Pull requests".to_owned(),
+                ));
+            };
+            match resolver.resolve_internal(pat_id, env.control.cancellation_token()) {
+                Ok(secret) => {
+                    let tok = secret.expose_secret().to_owned();
+                    env.redact_internal(&secret);
+                    Ok(Some(GitHubAuth::PersonalToken(tok)))
+                }
+                Err(failure) => {
+                    let problem = failure.to_problem(Some(env.request.project_id));
+                    let msg = problem.title();
+                    let _ = env.tx.send(RunnerEvent::SecretProblem {
+                        step_index: None,
+                        step_title: env.request.workflow.name.clone(),
+                        problem,
+                    });
+                    Err(RunnerError::Secret(msg))
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,294 @@
+//! The kinds of step a workflow runs: agent, shell, approval gate, issue, pull request and module
+//! steps, one file each. Every kind runs on its own behind one signature ([`Step::run`]): the
+//! run's step environment ([`StepEnv`]) and the step's definition in, the step's result
+//! ([`StepResult`]) out. A step knows nothing of where it is in the workflow: the walk over the
+//! workflow (`lib.rs`) numbers it, holds the run before it when it can't run or finish, says what
+//! the run could still reach when the step holds the run at itself, and keeps what the step gave
+//! for the steps after it.
+
+use std::{collections::BTreeMap, path::Path, sync::mpsc};
+
+use secrecy::{ExposeSecret, SecretString};
+
+use factory_module_api::agent::UsageReport;
+use factory_secrets::{ResolvedSecrets, RunSecretsCache, SecretProblem, SecretRedactor};
+use factory_workflows::{
+    run_hold::StepSettingsChange,
+    step_context::TemplateContext,
+    workflow_run::{StepGitInfo, StepTranscriptEntry},
+};
+
+use crate::{RunControlHandle, RunnerError, RunnerEvent, WorkflowRunRequest, git::RunDiffBase};
+
+mod agent;
+mod approval_gate;
+mod issue;
+mod module_step;
+mod pull_request;
+mod shell;
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+/// A kind of step, which runs on its own.
+pub(crate) trait Step {
+    /// Runs the step in `env` as `input` says, sending its events as it goes, and says how it
+    /// ended.
+    fn run(&self, env: &mut StepEnv<'_>, input: &StepInput<'_>) -> StepResult;
+}
+
+/// What every step of a run runs with.
+pub(crate) struct StepEnv<'a> {
+    pub(crate) request: &'a WorkflowRunRequest,
+    pub(crate) control: &'a RunControlHandle,
+    /// Where the steps' events go.
+    pub(crate) tx: &'a mpsc::Sender<RunnerEvent>,
+    /// The run's own worktree, or the project's checkout.
+    pub(crate) working_dir: &'a Path,
+    pub(crate) branch_name: &'a str,
+    pub(crate) is_isolated_worktree: bool,
+    /// What the run's diff is taken against: where its working directory stood when it started.
+    pub(crate) diff_base: RunDiffBase,
+    /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
+    pub(crate) secrets_cache: RunSecretsCache,
+    /// Structured redactor built from all resolved secrets used in this run (`run_secrets`). It
+    /// only ever gains values, so whatever any step could show stays covered to the end of the
+    /// run, its final error included.
+    pub(crate) redactor: SecretRedactor,
+    /// Every secret value resolved during this run, under the label its placeholder shows: the
+    /// steps' secrets and Bruk's internal credentials (the GitHub token). None is dropped, not
+    /// when a later step resolves without it and not when its secret changes while the run
+    /// waits at an approval gate. Like the redactor's patterns, they outlast that wait; only
+    /// `secrets_cache` is zeroized there.
+    pub(crate) run_secrets: Vec<(String, SecretString)>,
+    /// What the run's steps have used so far.
+    pub(crate) usage: RunUsageTotals,
+}
+
+impl StepEnv<'_> {
+    /// Adds the secrets a step resolved to the run's redactor.
+    pub(crate) fn redact_resolved(&mut self, resolved: &ResolvedSecrets) {
+        self.redact_secrets(resolved.secret_values());
+    }
+
+    /// Adds one of Bruk's internal credentials to the run's redactor.
+    pub(crate) fn redact_internal(&mut self, secret: &SecretString) {
+        self.redact_secrets([("internal", secret)]);
+    }
+
+    /// Adds the values the run hasn't seen yet and rebuilds the redactor when there are any. A
+    /// value seen before keeps the label it came with first.
+    fn redact_secrets<'s>(
+        &mut self,
+        secrets: impl IntoIterator<Item = (&'s str, &'s SecretString)>,
+    ) {
+        let known = self.run_secrets.len();
+        for (label, value) in secrets {
+            let raw = value.expose_secret();
+            if !self
+                .run_secrets
+                .iter()
+                .any(|(_, seen)| seen.expose_secret() == raw)
+            {
+                self.run_secrets.push((label.to_owned(), value.clone()));
+            }
+        }
+        if self.run_secrets.len() > known {
+            self.redactor = SecretRedactor::from_secrets(
+                self.run_secrets
+                    .iter()
+                    .map(|(label, value)| (label.as_str(), value)),
+            );
+        }
+    }
+}
+
+/// What a step runs as besides its definition, as the walk over the workflow gives it.
+pub(crate) struct StepInput<'a> {
+    /// Its number in the run, which its events carry.
+    pub(crate) index: usize,
+    /// The attempt of the loop it is in. Outside a loop (`None`), a step that fails fails the
+    /// run; inside one, how it went is for the loop's exit conditions to judge.
+    pub(crate) attempt: Option<u32>,
+    /// How many attempts the loop it is in makes.
+    pub(crate) max_attempts: Option<u32>,
+    /// What its templates render with.
+    pub(crate) template: &'a TemplateContext,
+}
+
+/// How a step ended.
+pub(crate) struct StepResult {
+    /// What it gave, or why it failed, stopped or held the run. A step that holds the run at
+    /// itself leaves the agent steps the run could still reach
+    /// ([`RunHeldAt::ahead`](crate::RunHeldAt::ahead)) to the walk.
+    pub(crate) outcome: Result<StepOutput, RunnerError>,
+    /// What it changed in the agents' settings, hooks or rules (BRUK-154), however it ended: the
+    /// run stops before its next agent step until someone keeps the change or undoes it.
+    pub(crate) settings_change: Option<StepSettingsChange>,
+}
+
+impl From<Result<StepOutput, RunnerError>> for StepResult {
+    fn from(outcome: Result<StepOutput, RunnerError>) -> Self {
+        Self {
+            outcome,
+            settings_change: None,
+        }
+    }
+}
+
+/// What a step that ran to its end gave.
+#[derive(Debug, Default)]
+pub(crate) struct StepOutput {
+    /// How it went, for the loop it is in to judge.
+    pub(crate) capture: StepOutputCapture,
+    /// What the steps after it read as `steps.<id>.<field>`, by `<id>.<field>`.
+    pub(crate) outputs: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StepOutputCapture {
+    pub(crate) exit_code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) output: String,
+}
+
+/// The `exit_code`, `stdout`, `stderr` and `output` the steps after step `step_id` read.
+pub(crate) fn step_outputs(
+    step_id: &str,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    output: &str,
+) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (format!("{step_id}.exit_code"), exit_code.to_string()),
+        (format!("{step_id}.stdout"), stdout.to_owned()),
+        (format!("{step_id}.stderr"), stderr.to_owned()),
+        (format!("{step_id}.output"), output.to_owned()),
+    ])
+}
+
+/// What a run's steps have used so far: its tokens, and what its steps reported costing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RunUsageTotals {
+    pub(crate) tokens: u64,
+    /// In millionths of a dollar, so that steps costing a fraction of a cent each still add up.
+    pub(crate) cost_micros: u64,
+    /// Some of `cost_micros` is an agent's own figure at list prices rather than billed.
+    pub(crate) cost_is_estimate: bool,
+    /// How much of `cost_micros` is such an estimate.
+    pub(crate) estimated_cost_micros: u64,
+    /// Some of the run's steps used tokens without reporting a cost: Bruk keeps no price list,
+    /// so `cost_micros` covers only the steps that reported one.
+    pub(crate) cost_unreported: bool,
+}
+
+impl RunUsageTotals {
+    /// Counts what one turn, subagent or module step reported using toward the run, and says
+    /// what it counted. Tokens it reported no cost for count with none: Bruk keeps no price list,
+    /// so the run's cost then covers only the steps that reported one.
+    pub(crate) fn count(&mut self, usage: Option<&UsageReport>) -> StepUsage {
+        let tokens = usage.map_or(0, UsageReport::total_tokens);
+        let reported = usage.and_then(|usage| usage.cost_micros);
+        let cost_micros = reported.unwrap_or(0);
+        let cost_is_estimate = reported.is_some() && usage.is_some_and(|u| u.cost_is_estimate);
+        let cost_unreported = tokens > 0 && reported.is_none();
+        self.tokens = self.tokens.saturating_add(tokens);
+        self.cost_micros = self.cost_micros.saturating_add(cost_micros);
+        self.cost_is_estimate |= cost_is_estimate;
+        if cost_is_estimate {
+            self.estimated_cost_micros = self.estimated_cost_micros.saturating_add(cost_micros);
+        }
+        self.cost_unreported |= cost_unreported;
+        StepUsage {
+            tokens,
+            cost_micros,
+            cost_is_estimate,
+            cost_unreported,
+        }
+    }
+}
+
+/// What a step used, as it reported it: for an agent step, every one of its sessions' turns and its
+/// subagents' (a step can start again without servers that didn't start after its first session
+/// already used tokens).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepUsage {
+    pub(crate) tokens: u64,
+    /// In millionths of a dollar, as agents report it, so that cheap turns still add up.
+    pub(crate) cost_micros: u64,
+    pub(crate) cost_is_estimate: bool,
+    /// It used tokens without reporting what they cost.
+    pub(crate) cost_unreported: bool,
+}
+
+impl StepUsage {
+    /// Adds what another of the step's turns, or one of its subagents, used.
+    pub(crate) fn add(&mut self, used: StepUsage) {
+        self.tokens = self.tokens.saturating_add(used.tokens);
+        self.cost_micros = self.cost_micros.saturating_add(used.cost_micros);
+        self.cost_is_estimate |= used.cost_is_estimate;
+        self.cost_unreported |= used.cost_unreported;
+    }
+}
+
+/// What the step inspector shows about where a step runs.
+pub(crate) fn current_git_info(env: &StepEnv<'_>) -> StepGitInfo {
+    StepGitInfo {
+        mode_badge: if env.is_isolated_worktree {
+            "Worktree".to_owned()
+        } else {
+            "Checkout".to_owned()
+        },
+        machine: "This Mac".to_owned(),
+        branch: env.branch_name.to_owned(),
+        checkout: env
+            .working_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("repo")
+            .to_owned(),
+        working_dir: env.working_dir.display().to_string(),
+    }
+}
+
+/// Sends what the run has changed so far, redacted, when it has changed anything.
+pub(crate) fn emit_live_diffs(env: &StepEnv<'_>) {
+    let mut diffs = env.diff_base.collect(env.working_dir);
+    env.redactor.redact_diffs(&mut diffs);
+    if !diffs.is_empty() {
+        let _ = env.tx.send(RunnerEvent::DiffUpdated { diffs });
+    }
+}
+
+/// Shows a secret problem in the step's transcript and passes it on for notifications.
+pub(crate) fn report_secret_problem(
+    env: &StepEnv<'_>,
+    step_index: usize,
+    step_title: &str,
+    problem: SecretProblem,
+) {
+    let _ = env.tx.send(RunnerEvent::TranscriptAppended {
+        step_index,
+        entry: StepTranscriptEntry::SecretProblem {
+            problem: problem.clone(),
+        },
+    });
+    let _ = env.tx.send(RunnerEvent::SecretProblem {
+        step_index: Some(step_index),
+        step_title: step_title.to_owned(),
+        problem,
+    });
+}
+
+pub(crate) fn truncate_for_prompt(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    }
+}

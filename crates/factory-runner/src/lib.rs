@@ -2,7 +2,7 @@
 //! approval gate signaling, and live `git diff` capture.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -15,61 +15,57 @@ use std::{
     time::{Duration, Instant},
 };
 
-use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use factory_config::{
     SandboxNetworkPolicy,
     inbox::ReviewFileStat,
-    mcp::{McpOrigin, McpProblem, load_project_mcp},
+    mcp::{McpOrigin, McpProblem},
 };
-use factory_github::github::{GH_DEBUG_ENV_VARS, GitHubAuth, resolve_gh_binary};
-use factory_module_api::{
-    CancelToken,
-    agent::UsageReport,
-    issues::IssueProject,
-    settings::SettingsMap,
-    steps::{StepLogEntry, StepLogLevel},
-};
-use factory_modules::{ChildOutcome, SessionEnvironment, StepRunRequest};
+use factory_github::github::GitHubAuth;
+use factory_module_api::{CancelToken, issues::IssueProject};
+use factory_modules::ChildOutcome;
 use factory_secrets::{
     CancellationToken, ResolvedSecrets, RunSecretsCache, SecretId, SecretProblem, SecretRedactor,
-    SecretResolver, SecretsCache,
+    SecretResolver,
 };
 use factory_types::{
-    AgentProviderId, ChildCommand, ChildError, ChildOutput, DiffFileChange, ExitField,
-    ExitOperator, IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode, ProjectId,
-    ProjectSandboxMode, ProviderLabel, SubagentEnd, SubagentStatus,
+    AgentProviderId, DiffFileChange, ExitField, ExitOperator, IssueSourceAuthMode,
+    LoopExhaustedAction, LoopRepeatMode, ProjectId, ProjectSandboxMode, ProviderLabel, SubagentEnd,
+    SubagentStatus,
 };
 use factory_workflows::{
     definitions::{
-        AgentTaskStepDef, BrukCatalog, CatalogError, CommentOnIssueStepDef, CompositeStepDef,
-        LoopNodeDef, ModuleStepDef, OpenPullRequestStepDef, SetIssueStatusStepDef,
-        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef, check_step_ids,
+        ApprovalGateStepDef, BrukCatalog, CatalogError, CompositeStepDef, LoopNodeDef, WorkflowDef,
+        WorkflowNodeDef, check_step_ids,
     },
     run_hold::{
         AgentStepRef, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
         StepAgentDefaults, StepSettingsChange, agent_steps, loop_fallback,
     },
     shell_safety::workflow_shell_step_problems,
-    step_context::{
-        StepContextBundle, StepMcpScope, TemplateContext, compile_step_context,
-        default_step_runtime_dir,
-    },
+    step_context::{TemplateContext, default_step_runtime_dir},
     workflow_run::{
         RunExecutionState, RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo,
-        StepOutputChip, StepProgressInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
-        ToolStatusTone, WorkflowRunViewData,
+        StepOutputChip, StepProgressInfo, StepTranscriptEntry, WorkflowRunViewData,
     },
     workflows_overview::module_step_actor,
 };
 
-mod agent_module;
 #[cfg(test)]
 mod agent_module_tests;
+mod git;
 #[cfg(test)]
 mod module_step_tests;
+mod steps;
+
+pub use git::collect_git_diffs;
+use git::{RunDiffBase, run_git};
+use steps::{
+    RunUsageTotals, Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult,
+    step_outputs,
+};
 
 pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, PromptSettled};
 
@@ -80,13 +76,6 @@ const RUN_DIFF_INDEX_FILE: &str = "diff-index";
 /// The folder of a run's runtime directory (`runs/<run_id>`) its isolated worktree is checked
 /// out in.
 pub const RUN_WORKTREE_DIR: &str = "worktree";
-
-/// How long the `git push` that opens a pull request may take. It waits on the remote, and one
-/// that stops answering would otherwise hold the run until someone stops it.
-const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-
-/// How long `gh pr create` may take, for the same reason as [`GIT_PUSH_TIMEOUT`].
-const GH_PR_CREATE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// Errors produced by workflow runner setup or execution.
 #[derive(Debug, Error)]
@@ -202,7 +191,9 @@ pub struct RunHeldAt {
     /// its agent signed out.
     pub blocked: AgentStepRef,
     pub hold: AgentHold,
-    /// Every agent step the run could still reach, the one it is held at included.
+    /// Every agent step the run could still reach, the one it is held at included. A step that
+    /// holds the run at itself leaves it empty, for the walk over the workflow to fill in on the
+    /// way up, as only the walk knows what comes after the step.
     pub ahead: Vec<AgentStepRef>,
     /// Set when the step `before` timed out (BRUK-116): its agent sent nothing for this long.
     pub quiet: Option<Duration>,
@@ -946,23 +937,29 @@ pub fn execute_workflow_blocking(
     };
 
     let mut state = ExecutionCursor {
-        request: &request,
-        control: &control,
-        tx: &tx,
-        working_dir: &working_dir,
-        branch_name: &branch_name,
-        is_isolated_worktree,
-        diff_base,
+        env: StepEnv {
+            request: &request,
+            control: &control,
+            tx: &tx,
+            working_dir: &working_dir,
+            branch_name: &branch_name,
+            is_isolated_worktree,
+            diff_base,
+            secrets_cache: RunSecretsCache::new(),
+            redactor: SecretRedactor::empty(),
+            run_secrets: Vec::new(),
+            usage: resume
+                .as_ref()
+                .map_or_else(RunUsageTotals::default, |r| RunUsageTotals {
+                    tokens: r.total_tokens,
+                    cost_micros: r.total_cost_micros,
+                    cost_is_estimate: r.cost_is_estimate,
+                    estimated_cost_micros: r.estimated_cost_micros,
+                    cost_unreported: r.cost_unreported,
+                }),
+        },
         next_step_index: resume.as_ref().map_or(0, |r| r.next_step_index),
-        total_tokens: resume.as_ref().map_or(0, |r| r.total_tokens),
-        total_cost_micros: resume.as_ref().map_or(0, |r| r.total_cost_micros),
-        cost_is_estimate: resume.as_ref().is_some_and(|r| r.cost_is_estimate),
-        estimated_cost_micros: resume.as_ref().map_or(0, |r| r.estimated_cost_micros),
-        cost_unreported: resume.as_ref().is_some_and(|r| r.cost_unreported),
         pending_settings: resume.as_ref().and_then(|r| r.pending_settings.clone()),
-        secrets_cache: RunSecretsCache::new(),
-        redactor: SecretRedactor::empty(),
-        run_secrets: Vec::new(),
         composite_stack: Vec::new(),
         ahead: Vec::new(),
         // Taken outermost first, as the run finds its way back to where it stopped.
@@ -975,7 +972,7 @@ pub fn execute_workflow_blocking(
     // Start-of-run AST secret preflight (`9): resolve all required workflow secrets in one batch
     // before step 1 begins.
     let preflight_result = match checkout {
-        Ok(_) => preflight_workflow_secrets(&mut state),
+        Ok(_) => preflight_workflow_secrets(&mut state.env),
         Err(err) => Err(err),
     };
     let result = match preflight_result {
@@ -983,11 +980,13 @@ pub fn execute_workflow_blocking(
         Err(err) => Err(err),
     };
     let steps_executed = state.next_step_index;
-    let total_tokens = state.total_tokens;
-    let total_cost_micros = state.total_cost_micros;
-    let cost_is_estimate = state.cost_is_estimate;
-    let estimated_cost_micros = state.estimated_cost_micros;
-    let cost_unreported = state.cost_unreported;
+    let RunUsageTotals {
+        tokens: total_tokens,
+        cost_micros: total_cost_micros,
+        cost_is_estimate,
+        estimated_cost_micros,
+        cost_unreported,
+    } = state.env.usage;
 
     let earlier_ms = resume.as_ref().map_or(0, |r| r.elapsed_ms);
     let total_duration_ms = earlier_ms + started_at.elapsed().as_millis() as u64;
@@ -1015,7 +1014,7 @@ pub fn execute_workflow_blocking(
             (status, summary, None)
         }
         Err(err) => {
-            let msg = state.redactor.redact(&err.to_string());
+            let msg = state.env.redactor.redact(&err.to_string());
             (
                 RunExecutionState::Failed,
                 format!("Failed '{}': {msg}", request.workflow.name),
@@ -1072,8 +1071,8 @@ pub fn execute_workflow_blocking(
             working_dir: working_dir.clone(),
             branch_name: branch_name.clone(),
             is_isolated_worktree,
-            diff_base_commit: state.diff_base.commit.clone(),
-            diff_base_snapshot: state.diff_base.snapshot.clone(),
+            diff_base_commit: state.env.diff_base.commit.clone(),
+            diff_base_snapshot: state.env.diff_base.snapshot.clone(),
             frames,
             template: template_ctx,
             next_step_index: state.next_step_index,
@@ -1287,42 +1286,15 @@ fn agent_defaults(request: &WorkflowRunRequest) -> StepAgentDefaults<'_> {
     }
 }
 
+/// The walk over a run's workflow: where the run is in it, and what every step runs with.
 struct ExecutionCursor<'a> {
-    request: &'a WorkflowRunRequest,
-    control: &'a RunControlHandle,
-    tx: &'a mpsc::Sender<RunnerEvent>,
-    working_dir: &'a Path,
-    branch_name: &'a str,
-    is_isolated_worktree: bool,
-    /// What the run's diff is taken against: where its working directory stood when it started.
-    diff_base: RunDiffBase,
+    /// What every step of the run runs with.
+    env: StepEnv<'a>,
+    /// The number the next step the run starts takes.
     next_step_index: usize,
-    total_tokens: u64,
-    /// What the run's steps have reported costing so far, in millionths of a dollar, so that
-    /// steps costing a fraction of a cent each still add up.
-    total_cost_micros: u64,
-    /// Some of `total_cost_micros` is an agent's own figure at list prices rather than billed.
-    cost_is_estimate: bool,
-    /// How much of `total_cost_micros` is such an estimate.
-    estimated_cost_micros: u64,
-    /// Some of the run's steps used tokens without reporting a cost: Bruk keeps no price list,
-    /// so `total_cost_micros` covers only the steps that reported one.
-    cost_unreported: bool,
     /// What an agent step changed in the agents' settings that nobody has kept or put back yet
     /// (BRUK-154): the run stops before its next agent step while there is one.
     pending_settings: Option<StepSettingsChange>,
-    /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
-    secrets_cache: RunSecretsCache,
-    /// Structured redactor built from all resolved secrets used in this run (`run_secrets`). It
-    /// only ever gains values, so whatever any step could show stays covered to the end of the
-    /// run, its final error included.
-    redactor: SecretRedactor,
-    /// Every secret value resolved during this run, under the label its placeholder shows: the
-    /// steps' secrets and Bruk's internal credentials (the GitHub token). None is dropped, not
-    /// when a later step resolves without it and not when its secret changes while the run
-    /// waits at an approval gate. Like the redactor's patterns, they outlast that wait; only
-    /// `secrets_cache` is zeroized there.
-    run_secrets: Vec<(String, SecretString)>,
     /// Canonical ids of the composites being executed, outermost first.
     composite_stack: Vec<String>,
     /// The agent steps the run could still reach after the step it is at, one list for each
@@ -1343,7 +1315,7 @@ impl ExecutionCursor<'_> {
     /// The agent steps the run could still reach from `node` on: its own, then every one after
     /// it, level by level outwards.
     fn agent_steps_from(&self, node: &WorkflowNodeDef) -> Vec<AgentStepRef> {
-        let mut ahead = agent_steps(std::slice::from_ref(node), agent_defaults(self.request));
+        let mut ahead = agent_steps(std::slice::from_ref(node), agent_defaults(self.env.request));
         for level in self.ahead.iter().rev() {
             ahead.extend(level.iter().cloned());
         }
@@ -1356,13 +1328,14 @@ impl ExecutionCursor<'_> {
     /// ([`RunAccess`]); the host that is up says too, for the agent of the step about to run, in
     /// case its module was turned off a moment ago.
     fn hold_before_step(&self, node: &WorkflowNodeDef) -> Result<(), RunnerError> {
-        let own = agent_steps(std::slice::from_ref(node), agent_defaults(self.request)).len();
+        let own = agent_steps(std::slice::from_ref(node), agent_defaults(self.env.request)).len();
         let ahead = self.agent_steps_from(node);
         let blocked = ahead.iter().enumerate().find_map(|(i, step)| {
-            let hold = self.request.access.hold_for(&step.agent).or_else(|| {
+            let hold = self.env.request.access.hold_for(&step.agent).or_else(|| {
                 (i < own)
                     .then(|| {
-                        self.request
+                        self.env
+                            .request
                             .agent_modules
                             .not_provided(&step.agent.provider)
                     })
@@ -1400,13 +1373,13 @@ impl ExecutionCursor<'_> {
             return Ok(());
         };
         // A step whose agent definition isn't in the catalog fails saying so once it runs.
-        let blocked = agent_defaults(self.request)
+        let blocked = agent_defaults(self.env.request)
             .agent_step(step)
             .unwrap_or_else(|| AgentStepRef {
                 step_id: step.id.clone(),
                 title: step.name.clone(),
                 agent: StepAgent {
-                    provider: self.request.default_provider.clone(),
+                    provider: self.env.request.default_provider.clone(),
                     model: None,
                 },
             });
@@ -1430,99 +1403,31 @@ impl ExecutionCursor<'_> {
         })))
     }
 
-    /// Adds the secrets a step resolved to the run's redactor.
-    fn redact_resolved(&mut self, resolved: &ResolvedSecrets) {
-        self.redact_secrets(resolved.secret_values());
-    }
-
-    /// Adds one of Bruk's internal credentials to the run's redactor.
-    fn redact_internal(&mut self, secret: &SecretString) {
-        self.redact_secrets([("internal", secret)]);
-    }
-
-    /// Adds the values the run hasn't seen yet and rebuilds the redactor when there are any. A
-    /// value seen before keeps the label it came with first.
-    fn redact_secrets<'s>(
-        &mut self,
-        secrets: impl IntoIterator<Item = (&'s str, &'s SecretString)>,
-    ) {
-        let known = self.run_secrets.len();
-        for (label, value) in secrets {
-            let raw = value.expose_secret();
-            if !self
-                .run_secrets
-                .iter()
-                .any(|(_, seen)| seen.expose_secret() == raw)
-            {
-                self.run_secrets.push((label.to_owned(), value.clone()));
-            }
-        }
-        if self.run_secrets.len() > known {
-            self.redactor = SecretRedactor::from_secrets(
-                self.run_secrets
-                    .iter()
-                    .map(|(label, value)| (label.as_str(), value)),
-            );
-        }
-    }
-
-    fn resolve_github_auth_for_step(&mut self) -> Result<Option<GitHubAuth>, RunnerError> {
-        if let Some(auth) = self.request.github_auth.as_ref() {
-            if let GitHubAuth::PersonalToken(tok) = auth
-                && !tok.trim().is_empty()
-            {
-                self.redact_internal(&SecretString::from(tok.clone()));
-            }
-            return Ok(Some(auth.clone()));
-        }
-        match self.request.github_auth_mode {
-            IssueSourceAuthMode::GitHubCli => Ok(Some(GitHubAuth::GitHubCli)),
-            IssueSourceAuthMode::PersonalToken => {
-                let Some(resolver) = self.request.secret_resolver.as_ref() else {
-                    return Ok(None);
-                };
-                let Some(pat_id) = self.request.github_pat_secret_id.as_ref() else {
-                    return Err(RunnerError::Secret(
-                        "GitHub Personal Access Token is not selected in Project Settings › General › Pull requests".to_owned(),
-                    ));
-                };
-                match resolver.resolve_internal(pat_id, self.control.cancellation_token()) {
-                    Ok(secret) => {
-                        let tok = secret.expose_secret().to_owned();
-                        self.redact_internal(&secret);
-                        Ok(Some(GitHubAuth::PersonalToken(tok)))
-                    }
-                    Err(failure) => {
-                        let problem = failure.to_problem(Some(self.request.project_id));
-                        let msg = problem.title();
-                        let _ = self.tx.send(RunnerEvent::SecretProblem {
-                            step_index: None,
-                            step_title: self.request.workflow.name.clone(),
-                            problem,
-                        });
-                        Err(RunnerError::Secret(msg))
-                    }
-                }
-            }
+    /// Keeps what a step changed in the agents' settings, hooks or rules with what earlier steps
+    /// changed that nobody has kept or put back yet (BRUK-154).
+    fn keep_settings_change(&mut self, change: StepSettingsChange) {
+        match &mut self.pending_settings {
+            Some(pending) => pending.change.merge(change.change, self.env.working_dir),
+            None => self.pending_settings = Some(change),
         }
     }
 }
 
 /// Start-of-run batched AST preflight (§9).
-fn preflight_workflow_secrets(cursor: &mut ExecutionCursor<'_>) -> Result<(), RunnerError> {
-    let Some(resolver) = cursor.request.secret_resolver.as_ref() else {
+fn preflight_workflow_secrets(env: &mut StepEnv<'_>) -> Result<(), RunnerError> {
+    let Some(resolver) = env.request.secret_resolver.as_ref() else {
         return Ok(());
     };
     let req = collect_workflow_secret_requirements(
-        &cursor.request.workflow,
-        &cursor.request.catalog,
-        cursor.request.github_auth_mode,
+        &env.request.workflow,
+        &env.request.catalog,
+        env.request.github_auth_mode,
     );
     let resolved = if req.needs_agent_and_steps {
         resolver.resolve_for_execution(
-            cursor.request.project_id,
-            &mut cursor.secrets_cache,
-            cursor.control.cancellation_token(),
+            env.request.project_id,
+            &mut env.secrets_cache,
+            env.control.cancellation_token(),
         )
     } else {
         ResolvedSecrets::default()
@@ -1531,53 +1436,45 @@ fn preflight_workflow_secrets(cursor: &mut ExecutionCursor<'_>) -> Result<(), Ru
     if !resolved.failures.is_empty() {
         let mut msgs = Vec::new();
         for failure in resolved.failures.values() {
-            let problem = failure.to_problem(Some(cursor.request.project_id));
+            let problem = failure.to_problem(Some(env.request.project_id));
             msgs.push(problem.title());
-            let _ = cursor.tx.send(RunnerEvent::SecretProblem {
+            let _ = env.tx.send(RunnerEvent::SecretProblem {
                 step_index: None,
-                step_title: cursor.request.workflow.name.clone(),
+                step_title: env.request.workflow.name.clone(),
                 problem,
             });
         }
         return Err(RunnerError::Secret(format!(
             "workflow '{}' cannot start: {}",
-            cursor.request.workflow.name,
+            env.request.workflow.name,
             msgs.join("; ")
         )));
     }
-    cursor.redact_resolved(&resolved);
+    env.redact_resolved(&resolved);
 
     // Preflight GitHub PAT if any GitHub step exists under PersonalToken auth mode.
     if req.needs_github_pat
-        && cursor.request.github_auth.is_none()
-        && let Some(pat_id) = cursor.request.github_pat_secret_id.as_ref()
+        && env.request.github_auth.is_none()
+        && let Some(pat_id) = env.request.github_pat_secret_id.as_ref()
     {
-        match resolver.resolve_internal(pat_id, cursor.control.cancellation_token()) {
-            Ok(secret) => cursor.redact_internal(&secret),
+        match resolver.resolve_internal(pat_id, env.control.cancellation_token()) {
+            Ok(secret) => env.redact_internal(&secret),
             Err(failure) => {
-                let problem = failure.to_problem(Some(cursor.request.project_id));
+                let problem = failure.to_problem(Some(env.request.project_id));
                 let msg = problem.title();
-                let _ = cursor.tx.send(RunnerEvent::SecretProblem {
+                let _ = env.tx.send(RunnerEvent::SecretProblem {
                     step_index: None,
-                    step_title: cursor.request.workflow.name.clone(),
+                    step_title: env.request.workflow.name.clone(),
                     problem,
                 });
                 return Err(RunnerError::Secret(format!(
                     "workflow '{}' cannot start: {msg}",
-                    cursor.request.workflow.name
+                    env.request.workflow.name
                 )));
             }
         }
     }
     Ok(())
-}
-
-#[derive(Debug, Default)]
-struct StepOutputCapture {
-    exit_code: i32,
-    stdout: String,
-    stderr: String,
-    output: String,
 }
 
 fn execute_node_list(
@@ -1592,12 +1489,12 @@ fn execute_node_list(
         Some(frame) => return Err(resume_mismatch(&frame, "a list of steps")),
     };
     for (index, node) in nodes.iter().enumerate().skip(start) {
-        if cursor.control.is_stopped() {
+        if cursor.env.control.is_stopped() {
             return Err(RunnerError::Stopped);
         }
         cursor.ahead.push(agent_steps(
             &nodes[index + 1..],
-            agent_defaults(cursor.request),
+            agent_defaults(cursor.env.request),
         ));
         let result = execute_node(cursor, node, ctx, None, None);
         cursor.ahead.pop();
@@ -1634,7 +1531,7 @@ fn execute_node(
     attempt: Option<u32>,
     max_attempts: Option<u32>,
 ) -> Result<StepOutputCapture, RunnerError> {
-    if cursor.control.is_stopped() {
+    if cursor.env.control.is_stopped() {
         return Err(RunnerError::Stopped);
     }
     // A step on its own (not a loop or a composite, which look before each of theirs) starts only
@@ -1654,697 +1551,77 @@ fn execute_node(
         cursor.hold_for_settings(node)?;
     }
 
-    match node {
-        WorkflowNodeDef::AgentTask(step) => {
-            execute_agent_step(cursor, step, ctx, attempt, max_attempts)
-        }
-        WorkflowNodeDef::ShellCommand(step) => {
-            execute_shell_step(cursor, step, ctx, attempt, max_attempts)
-        }
-        WorkflowNodeDef::ApprovalGate(step) => {
-            execute_approval_gate(cursor, &step.id, &step.name, &step.prompt, ctx)
-        }
-        WorkflowNodeDef::Composite(step) => execute_composite(cursor, step, ctx),
-        WorkflowNodeDef::Loop(lp) => execute_loop(cursor, lp, ctx),
-        WorkflowNodeDef::CommentOnIssue(step) => execute_comment_on_issue(cursor, step, ctx),
-        WorkflowNodeDef::SetIssueStatus(step) => execute_set_issue_status(cursor, step),
-        WorkflowNodeDef::OpenPullRequest(step) => execute_open_pr(cursor, step, ctx),
-        WorkflowNodeDef::ModuleStep(step) => {
-            execute_module_step(cursor, step, ctx, attempt, max_attempts)
-        }
+    let result = match node {
+        WorkflowNodeDef::Composite(step) => return execute_composite(cursor, step, ctx),
+        WorkflowNodeDef::Loop(lp) => return execute_loop(cursor, lp, ctx),
         WorkflowNodeDef::Condition(step) => {
             let rendered = ctx.render(&step.expression);
-            record_step_outputs(ctx, &step.id, 0, &rendered, "", &rendered);
-            Ok(StepOutputCapture {
+            ctx.step_outputs
+                .extend(step_outputs(&step.id, 0, &rendered, "", &rendered));
+            return Ok(StepOutputCapture {
                 output: rendered,
                 ..Default::default()
-            })
+            });
         }
-    }
-}
-
-fn execute_agent_step(
-    cursor: &mut ExecutionCursor<'_>,
-    step: &AgentTaskStepDef,
-    ctx: &mut TemplateContext,
-    attempt: Option<u32>,
-    max_attempts: Option<u32>,
-) -> Result<StepOutputCapture, RunnerError> {
-    let step_index = cursor.next_step_index;
-    cursor.next_step_index += 1;
-    let started = Instant::now();
-
-    let mut effective_step = step.clone();
-    let steering = cursor.control.drain_steering();
-    if !steering.is_empty() {
-        effective_step.prompt.push_str("\n\nOperator steering:\n");
-        for note in &steering {
-            effective_step.prompt.push_str("- ");
-            effective_step.prompt.push_str(note);
-            effective_step.prompt.push('\n');
+        WorkflowNodeDef::AgentTask(step) => run_step(cursor, step, ctx, attempt, max_attempts),
+        WorkflowNodeDef::ShellCommand(step) => run_step(cursor, step, ctx, attempt, max_attempts),
+        WorkflowNodeDef::ApprovalGate(step) => run_step(cursor, step, ctx, attempt, max_attempts),
+        WorkflowNodeDef::CommentOnIssue(step) => run_step(cursor, step, ctx, attempt, max_attempts),
+        WorkflowNodeDef::SetIssueStatus(step) => run_step(cursor, step, ctx, attempt, max_attempts),
+        WorkflowNodeDef::OpenPullRequest(step) => {
+            run_step(cursor, step, ctx, attempt, max_attempts)
         }
-    }
-    if let Some(att) = attempt
-        && att > 1
-        && !ctx.loop_previous.is_empty()
-    {
-        effective_step
-            .prompt
-            .push_str("\n\nPrevious loop attempt outputs:\n");
-        for (k, v) in &ctx.loop_previous {
-            let snippet = truncate_for_prompt(v, 2000);
-            effective_step
-                .prompt
-                .push_str(&format!("- {k}: {snippet}\n"));
-        }
-    }
-
-    // The project's MCP file, read from the run's working directory for every step, so the
-    // branch's servers apply (including edits an earlier step made to the file).
-    let project_mcp = load_project_mcp(cursor.working_dir);
-
-    // The agent's environment: plain project variables and "Agent and steps" secrets. The
-    // step's MCP servers get their `${VAR}`s from it too.
-    let resolved_secrets_opt = if let Some(resolver) = cursor.request.secret_resolver.as_ref() {
-        let res = resolver.resolve_for_execution(
-            cursor.request.project_id,
-            &mut cursor.secrets_cache,
-            cursor.control.cancellation_token(),
-        );
-        cursor.redact_resolved(&res);
-        Some(res)
-    } else {
-        None
+        WorkflowNodeDef::ModuleStep(step) => run_step(cursor, step, ctx, attempt, max_attempts),
     };
-
-    let bundle = compile_step_context(
-        &cursor.request.catalog,
-        &effective_step,
-        ctx,
-        cursor.request.default_provider.clone(),
-        cursor.request.default_sandbox,
-        cursor.request.model_override.as_deref(),
-        StepMcpScope {
-            project: &project_mcp,
-            env: &cursor.request.project_env,
-            resolved_secrets: resolved_secrets_opt.as_ref(),
-            project_id: Some(cursor.request.project_id),
-            left_out: &[],
-            sandbox: None,
-        },
-    )?;
-    agent_module::execute_module_step(
-        cursor,
-        step,
-        ctx,
-        bundle,
-        resolved_secrets_opt,
-        &steering,
-        step_index,
-        started,
-        attempt,
-        max_attempts,
-    )
-}
-
-/// What the run has changed so far, redacted: the files' diffs, and their summary for a gate's
-/// Inbox item.
-fn gate_diffs(cursor: &ExecutionCursor<'_>) -> (Vec<DiffFileChange>, Vec<ReviewFileStat>) {
-    let mut diffs = cursor.diff_base.collect(cursor.working_dir);
-    cursor.redactor.redact_diffs(&mut diffs);
-    let summary = diffs
-        .iter()
-        .map(|d| ReviewFileStat {
-            path: d.path.clone(),
-            additions: d.additions as u32,
-            deletions: d.deletions as u32,
-        })
-        .collect();
-    (diffs, summary)
-}
-
-/// What the step inspector shows about an agent step's agent.
-fn step_agent_info(bundle: &StepContextBundle) -> StepAgentInfo {
-    let provider = &bundle.provider;
-    StepAgentInfo {
-        agent_name: bundle
-            .agent
-            .as_ref()
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| provider.label()),
-        agent_scope: bundle.agent.as_ref().map(|a| a.origin.badge_label()),
-        provider: provider.label(),
-        model: bundle.model.clone().unwrap_or_else(|| "default".to_owned()),
-        sandbox: bundle.sandbox.label().to_owned(),
-        config: {
-            let base = if bundle.included_skill_ids.is_empty() {
-                "Isolated (repo rules allowed)".to_owned()
-            } else {
-                format!("Skills: {}", bundle.included_skill_ids.join(", "))
-            };
-            format!("{base} · {}", bundle.mcp.summary())
-        },
-        approvals: "Isolated".to_owned(),
-    }
-}
-
-/// Says an agent step is running, with what the step inspector shows about its agent. Said again
-/// when that changes before the agent's turn: once Bruk's agents have started, when the step
-/// waited for them.
-fn announce_agent_step(
-    cursor: &ExecutionCursor<'_>,
-    step: &AgentTaskStepDef,
-    bundle: &StepContextBundle,
-    agent_info: StepAgentInfo,
-    step_index: usize,
-    attempt: Option<u32>,
-    max_attempts: Option<u32>,
-) {
-    let provider = &bundle.provider;
-    let actor_badge = match bundle.agent.as_ref() {
-        Some(agent) => format!("{} · {}", provider.label(), agent.id),
-        None => provider.label(),
-    };
-    let git_info = current_git_info(cursor);
-
-    let _ = cursor.tx.send(RunnerEvent::StepStarted {
-        step_index,
-        step_id: step.id.clone(),
-        title: step.name.clone(),
-        actor_badge,
-        attempt,
-        max_attempts,
-        agent_info: Box::new(agent_info),
-        git_info: Box::new(git_info),
-    });
-}
-
-/// Announces an agent step (and the steering notes its prompt got), and reports the secret and
-/// MCP problems found before its agent starts. Fails the step when one of them blocks it.
-#[allow(clippy::too_many_arguments)]
-fn begin_agent_step(
-    cursor: &ExecutionCursor<'_>,
-    step: &AgentTaskStepDef,
-    bundle: &StepContextBundle,
-    agent_info: StepAgentInfo,
-    resolved: Option<&ResolvedSecrets>,
-    steering: &[String],
-    step_index: usize,
-    started: Instant,
-    attempt: Option<u32>,
-    max_attempts: Option<u32>,
-) -> Result<(), RunnerError> {
-    announce_agent_step(
-        cursor,
-        step,
-        bundle,
-        agent_info,
-        step_index,
-        attempt,
-        max_attempts,
-    );
-
-    for note in steering {
-        let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-            step_index,
-            entry: StepTranscriptEntry::UserSteering {
-                message: note.clone(),
-            },
-        });
-    }
-
-    // Report any dedicated blocking secret problems (e.g. broken AgentAndSteps or MCP secret).
-    let mut secret_blocking: Vec<String> = Vec::new();
-    for problem in &bundle.secret_problems {
-        if problem.blocking {
-            secret_blocking.push(problem.title());
+    // A step that holds the run at itself (an agent step that timed out, found its agent signed
+    // out, moved its checkout or found its module turned off) doesn't know what comes after it:
+    // the agent steps the run could still reach are its own, then every one after it.
+    result.map_err(|err| match err {
+        RunnerError::Held(mut at) => {
+            at.ahead = cursor.agent_steps_from(node);
+            RunnerError::Held(at)
         }
-        report_secret_problem(cursor, step_index, &step.name, problem.clone());
-    }
-    if let Some(resolved) = resolved {
-        for failure in resolved.failures.values() {
-            let problem = failure.to_problem(Some(cursor.request.project_id));
-            if !bundle
-                .secret_problems
-                .iter()
-                .any(|p| p.dedupe_key() == problem.dedupe_key())
-            {
-                secret_blocking.push(problem.title());
-                report_secret_problem(cursor, step_index, &step.name, problem);
-            }
-        }
-    }
-    if !secret_blocking.is_empty() {
-        let summary = secret_blocking.join("; ");
-        let _ = cursor.tx.send(RunnerEvent::StepFinished {
-            step_index,
-            status: RunStepStatus::Failed,
-            duration_ms: started.elapsed().as_millis() as u64,
-            output_preview: truncate_for_prompt(&summary, 240),
-            tokens_used: 0,
-            cost_micros: 0,
-            cost_is_estimate: false,
-            cost_unreported: false,
-        });
-        return Err(RunnerError::Secret(format!(
-            "step '{}' cannot run due to secret failure: {summary}",
-            step.name
-        )));
-    }
-
-    for problem in &bundle.mcp.problems {
-        report_mcp_problem(cursor, step_index, &step.name, problem.clone());
-    }
-    if let Some(summary) = bundle.mcp.blocking_summary() {
-        let _ = cursor.tx.send(RunnerEvent::StepFinished {
-            step_index,
-            status: RunStepStatus::Failed,
-            duration_ms: started.elapsed().as_millis() as u64,
-            output_preview: truncate_for_prompt(&summary, 240),
-            tokens_used: 0,
-            cost_micros: 0,
-            cost_is_estimate: false,
-            cost_unreported: false,
-        });
-        return Err(RunnerError::Mcp(format!(
-            "step '{}' can't run without its MCP servers: {summary}",
-            step.name
-        )));
-    }
-    Ok(())
-}
-
-/// Shows a secret problem in the step's transcript and passes it on for notifications.
-fn report_secret_problem(
-    cursor: &ExecutionCursor<'_>,
-    step_index: usize,
-    step_title: &str,
-    problem: SecretProblem,
-) {
-    let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-        step_index,
-        entry: StepTranscriptEntry::SecretProblem {
-            problem: problem.clone(),
-        },
-    });
-    let _ = cursor.tx.send(RunnerEvent::SecretProblem {
-        step_index: Some(step_index),
-        step_title: step_title.to_owned(),
-        problem,
-    });
-}
-
-/// Shows an MCP problem in the step's transcript and passes it on for notifications.
-fn report_mcp_problem(
-    cursor: &ExecutionCursor<'_>,
-    step_index: usize,
-    step_title: &str,
-    problem: McpProblem,
-) {
-    let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-        step_index,
-        entry: StepTranscriptEntry::McpProblem {
-            problem: problem.clone(),
-        },
-    });
-    let _ = cursor.tx.send(RunnerEvent::McpProblem {
-        step_index,
-        step_title: step_title.to_owned(),
-        problem,
-    });
-}
-
-/// Reports a server the agent failed to start: as a problem, and as the server's last error.
-fn report_mcp_failure(
-    cursor: &ExecutionCursor<'_>,
-    step_index: usize,
-    step_title: &str,
-    provider: AgentProviderId,
-    problem: McpProblem,
-) {
-    if let Some(server) = problem.server.clone() {
-        let _ = cursor.tx.send(RunnerEvent::McpServerFailed {
-            step_title: step_title.to_owned(),
-            provider,
-            server,
-            reason: cursor.redactor.redact(&problem.reason),
-        });
-    }
-    report_mcp_problem(cursor, step_index, step_title, problem);
-}
-
-fn execute_shell_step(
-    cursor: &mut ExecutionCursor<'_>,
-    step: &ShellCommandStepDef,
-    ctx: &mut TemplateContext,
-    attempt: Option<u32>,
-    max_attempts: Option<u32>,
-) -> Result<StepOutputCapture, RunnerError> {
-    let step_index = cursor.next_step_index;
-    cursor.next_step_index += 1;
-    let started = Instant::now();
-    let rendered_cmd = ctx.render(&step.command);
-    // Untrusted text reaches the command only as data, through variables it reads.
-    let step_env: BTreeMap<&str, String> = step
-        .env
-        .iter()
-        .map(|(name, value)| (name.as_str(), ctx.render(value)))
-        .collect();
-
-    let _ = cursor.tx.send(RunnerEvent::StepStarted {
-        step_index,
-        step_id: step.id.clone(),
-        title: step.name.clone(),
-        actor_badge: format!("Shell · {}", truncate_for_prompt(&rendered_cmd, 42)),
-        attempt,
-        max_attempts,
-        agent_info: Box::new(StepAgentInfo {
-            agent_name: "Shell".to_owned(),
-            agent_scope: None,
-            provider: "Local shell".to_owned(),
-            model: "sh".to_owned(),
-            sandbox: cursor.request.default_sandbox.label().to_owned(),
-            config: "Isolated env".to_owned(),
-            approvals: "Auto".to_owned(),
-        }),
-        git_info: Box::new(current_git_info(cursor)),
-    });
-
-    // Shell steps receive plain project vars + `AgentAndSteps` secrets ONLY, and explicitly strip
-    // excluded, unshared, undelivered, `Internal`, `GH_TOKEN`, and `OP_*` vars (§7).
-    let (shell_env, shell_env_remove) =
-        if let Some(resolver) = cursor.request.secret_resolver.as_ref() {
-            let resolved = resolver.resolve_for_execution(
-                cursor.request.project_id,
-                &mut cursor.secrets_cache,
-                cursor.control.cancellation_token(),
-            );
-            if !resolved.failures.is_empty() {
-                let mut msgs = Vec::new();
-                for failure in resolved.failures.values() {
-                    let problem = failure.to_problem(Some(cursor.request.project_id));
-                    msgs.push(problem.title());
-                    report_secret_problem(cursor, step_index, &step.name, problem);
-                }
-                let summary = msgs.join("; ");
-                let _ = cursor.tx.send(RunnerEvent::StepFinished {
-                    step_index,
-                    status: RunStepStatus::Failed,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    output_preview: truncate_for_prompt(&summary, 240),
-                    tokens_used: 0,
-                    cost_micros: 0,
-                    cost_is_estimate: false,
-                    cost_unreported: false,
-                });
-                return Err(RunnerError::Secret(format!(
-                    "shell step '{}' cannot run due to secret failure: {summary}",
-                    step.name
-                )));
-            }
-            cursor.redact_resolved(&resolved);
-            (
-                resolved.agent_and_steps_env(),
-                resolved.strip_from_child_env.clone(),
-            )
-        } else {
-            (cursor.request.project_env.clone(), BTreeSet::new())
-        };
-
-    // Its own session and process group, so Stop and quitting end what the command started too,
-    // and a command that would prompt on the terminal Bruk was started from fails instead.
-    let mut command = ChildCommand::new("/bin/sh")
-        .arg("-c")
-        .arg(&rendered_cmd)
-        .current_dir(cursor.working_dir)
-        .new_session();
-    for key in &shell_env_remove {
-        command = command.env_remove(key);
-    }
-    let command = command.envs(&shell_env).envs(&step_env);
-    let output = match command.run_cancellable(&|| cursor.control.is_stopped()) {
-        Ok(output) => output,
-        Err(ChildError::Cancelled) => return Err(RunnerError::Stopped),
-        Err(err) => {
-            return Err(RunnerError::Process(format!(
-                "failed to run shell command: {err}"
-            )));
-        }
-    };
-    if output.output_incomplete {
-        log::warn!(
-            "workflow.step.shell_output_incomplete run_id={} step_index={} step={:?} reason=pipes_held_open_after_exit",
-            cursor.request.run_id,
-            step_index,
-            step.name,
-        );
-    }
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let stdout_lines = output_lines(&output.stdout);
-    let stderr_lines = output_lines(&output.stderr);
-
-    let exit_code = output.status.code().unwrap_or(-1);
-    let redacted_stdout_lines: Vec<String> = stdout_lines
-        .iter()
-        .map(|l| cursor.redactor.redact(l))
-        .collect();
-    let redacted_stderr_lines: Vec<String> = stderr_lines
-        .iter()
-        .map(|l| cursor.redactor.redact(l))
-        .collect();
-    let stdout_str = redacted_stdout_lines.join("\n");
-    let stderr_str = redacted_stderr_lines.join("\n");
-
-    let mut terminal_lines: Vec<TerminalLine> = redacted_stdout_lines
-        .iter()
-        .take(80)
-        .map(|line| TerminalLine {
-            badge: None,
-            badge_tone: TerminalBadgeTone::Info,
-            text: line.clone(),
-            muted_suffix: None,
-        })
-        .collect();
-    for err_line in redacted_stderr_lines.iter().take(40) {
-        terminal_lines.push(TerminalLine {
-            badge: Some("ERR".to_owned()),
-            badge_tone: TerminalBadgeTone::Fail,
-            text: err_line.clone(),
-            muted_suffix: None,
-        });
-    }
-
-    let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-        step_index,
-        entry: StepTranscriptEntry::ToolCall {
-            verb: "Run".to_owned(),
-            target: cursor.redactor.redact(&rendered_cmd),
-            status_text: if exit_code == 0 {
-                "exit 0".to_owned()
-            } else {
-                format!("exit {exit_code}")
-            },
-            status_tone: if exit_code == 0 {
-                ToolStatusTone::Success
-            } else {
-                ToolStatusTone::Error
-            },
-            output_lines: terminal_lines,
-            expanded: exit_code != 0,
-        },
-    });
-
-    let combined = if stderr_str.is_empty() {
-        stdout_str.clone()
-    } else if stdout_str.is_empty() {
-        stderr_str.clone()
-    } else {
-        format!("{stdout_str}\n{stderr_str}")
-    };
-    record_step_outputs(
-        ctx,
-        &step.id,
-        exit_code,
-        &stdout_str,
-        &stderr_str,
-        &combined,
-    );
-    emit_live_diffs(cursor);
-
-    let step_status = if cursor.control.is_stopped() {
-        RunStepStatus::Stopped
-    } else if exit_code == 0 {
-        RunStepStatus::Done
-    } else {
-        RunStepStatus::Failed
-    };
-
-    let _ = cursor.tx.send(RunnerEvent::StepFinished {
-        step_index,
-        status: step_status,
-        duration_ms,
-        output_preview: truncate_for_prompt(&combined, 240),
-        tokens_used: 0,
-        cost_micros: 0,
-        cost_is_estimate: false,
-        cost_unreported: false,
-    });
-    log::info!(
-        "workflow.step.shell_finished run_id={} step_index={} step={:?} status={step_status:?} exit_code={exit_code} duration_ms={duration_ms}",
-        cursor.request.run_id,
-        step_index,
-        step.name,
-    );
-
-    if cursor.control.is_stopped() {
-        return Err(RunnerError::Stopped);
-    }
-    // Inside a loop (`attempt.is_some()`), non-zero exit codes are evaluated by loop exit conditions!
-    if exit_code != 0 && attempt.is_none() {
-        return Err(RunnerError::Process(format!(
-            "shell step '{}' exited with status {exit_code}",
-            step.name
-        )));
-    }
-
-    Ok(StepOutputCapture {
-        exit_code,
-        stdout: stdout_str,
-        stderr: stderr_str,
-        output: combined,
+        err => err,
     })
 }
 
-fn execute_approval_gate(
+/// Runs `step` as the run's next step, in the loop attempt `attempt` of `max_attempts` if it is
+/// in one, keeping what it gave for the steps after it and what it changed in the agents'
+/// settings for the agent steps after it.
+fn run_step(
     cursor: &mut ExecutionCursor<'_>,
-    step_id: &str,
-    step_name: &str,
-    prompt_template: &str,
+    step: &impl Step,
     ctx: &mut TemplateContext,
+    attempt: Option<u32>,
+    max_attempts: Option<u32>,
 ) -> Result<StepOutputCapture, RunnerError> {
-    let step_index = cursor.next_step_index;
+    let index = cursor.next_step_index;
     cursor.next_step_index += 1;
-    let started = Instant::now();
-    let rendered_prompt = ctx.render(prompt_template);
-
-    let _ = cursor.tx.send(RunnerEvent::StepStarted {
-        step_index,
-        step_id: step_id.to_owned(),
-        title: step_name.to_owned(),
-        actor_badge: "You".to_owned(),
-        attempt: None,
-        max_attempts: None,
-        agent_info: Box::new(StepAgentInfo {
-            agent_name: "Human approval".to_owned(),
-            agent_scope: None,
-            provider: "Operator".to_owned(),
-            model: "Manual gate".to_owned(),
-            sandbox: "—".to_owned(),
-            config: "Inbox".to_owned(),
-            approvals: "Required".to_owned(),
-        }),
-        git_info: Box::new(current_git_info(cursor)),
-    });
-
-    let (diffs, diff_summary) = gate_diffs(cursor);
-    let _ = cursor.tx.send(RunnerEvent::DiffUpdated { diffs });
-
-    let gate_id = format!("gate-{}-{step_index}", cursor.request.run_id);
-    // Open the gate before announcing it: listeners may resolve it as soon as they receive
-    // ApprovalRequested, possibly before this thread reaches wait_for_gate.
-    cursor.control.open_gate(&gate_id);
-    let _ = cursor.tx.send(RunnerEvent::ApprovalRequested {
-        gate_id: gate_id.clone(),
-        step_index,
-        step_title: step_name.to_owned(),
-        prompt: cursor.redactor.redact(&rendered_prompt),
-        branch_name: cursor.branch_name.to_owned(),
-        base_branch: cursor.request.default_branch.clone(),
-        diff_summary,
-    });
-
-    // Clear and zeroize RunSecrets immediately before suspending at an ApprovalGate (§4)
-    // so decrypted credentials never sit in RAM while waiting for human review.
-    cursor.secrets_cache.clear_and_zeroize();
-    log::info!(
-        "workflow.gate.requested run_id={} gate_id={gate_id} step={:?}",
-        cursor.request.run_id,
-        step_name,
-    );
-
-    let decision = cursor.control.wait_for_gate();
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let decision_label = match &decision {
-        GateDecision::Approve { .. } => "approve",
-        GateDecision::RequestChanges { .. } => "request_changes",
-        GateDecision::Stop | GateDecision::StartWithout { .. } => "stop",
+    let input = StepInput {
+        index,
+        attempt,
+        max_attempts,
+        template: ctx,
     };
-    log::info!(
-        "workflow.gate.decided run_id={} gate_id={gate_id} decision={decision_label} wait_ms={duration_ms}",
-        cursor.request.run_id,
-    );
-
-    match decision {
-        GateDecision::Approve { note } => {
-            let msg = match note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(n) => format!("Approved: {n}"),
-                None => "Approved by operator.".to_owned(),
-            };
-            let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-                step_index,
-                entry: StepTranscriptEntry::UserSteering {
-                    message: msg.clone(),
-                },
-            });
-            record_step_outputs(ctx, step_id, 0, &msg, "", &msg);
-            let _ = cursor.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                status: RunStepStatus::Done,
-                duration_ms,
-                output_preview: msg.clone(),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                cost_unreported: false,
-            });
-            Ok(StepOutputCapture {
-                exit_code: 0,
-                output: msg,
-                ..Default::default()
-            })
+    let StepResult {
+        outcome,
+        settings_change,
+    } = step.run(&mut cursor.env, &input);
+    if let Some(change) = settings_change {
+        cursor.keep_settings_change(change);
+    }
+    match outcome {
+        Ok(StepOutput { capture, outputs }) => {
+            ctx.step_outputs.extend(outputs);
+            Ok(capture)
         }
-        GateDecision::RequestChanges { note } => {
-            let reason = note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Changes requested at review gate");
-            let _ = cursor.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                status: RunStepStatus::Failed,
-                duration_ms,
-                output_preview: reason.to_owned(),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                cost_unreported: false,
-            });
-            Err(RunnerError::Process(reason.to_owned()))
+        // Going on runs the step again (or starts it, when it held the run before its agent
+        // started), as the same step of the run view.
+        Err(RunnerError::Held(at)) => {
+            cursor.next_step_index = index;
+            Err(RunnerError::Held(at))
         }
-        // Starting without MCP servers answers a step waiting for them, not an approval.
-        GateDecision::Stop | GateDecision::StartWithout { .. } => {
-            let _ = cursor.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                status: RunStepStatus::Stopped,
-                duration_ms,
-                output_preview: "Stopped at approval gate".to_owned(),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                cost_unreported: false,
-            });
-            Err(RunnerError::Stopped)
-        }
+        Err(err) => Err(err),
     }
 }
 
@@ -2354,6 +1631,7 @@ fn execute_composite(
     parent_ctx: &mut TemplateContext,
 ) -> Result<StepOutputCapture, RunnerError> {
     let comp = cursor
+        .env
         .request
         .catalog
         .resolve_composite(&step.uses)
@@ -2454,7 +1732,7 @@ fn execute_loop(
     };
 
     for attempt in first_attempt..=max_attempts {
-        if cursor.control.is_stopped() {
+        if cursor.env.control.is_stopped() {
             return Err(RunnerError::Stopped);
         }
 
@@ -2485,7 +1763,7 @@ fn execute_loop(
         for (index, child) in lp.steps.iter().enumerate().skip(start) {
             // Ahead of this step: the rest of the attempt, every step again while another
             // attempt may come, and the fallback step.
-            let defaults = agent_defaults(cursor.request);
+            let defaults = agent_defaults(cursor.env.request);
             let mut ahead = agent_steps(&lp.steps[index + 1..], defaults);
             if attempt < max_attempts {
                 ahead.extend(agent_steps(&lp.steps, defaults));
@@ -2562,15 +1840,19 @@ fn execute_loop(
             None => Err(loop_exhausted(lp, max_attempts)),
         },
         LoopExhaustedAction::FailRun => Err(loop_exhausted(lp, max_attempts)),
-        LoopExhaustedAction::AskApproval => execute_approval_gate(
+        LoopExhaustedAction::AskApproval => run_step(
             cursor,
-            &format!("{}_exhausted", lp.id),
-            &format!("{} exhausted", lp.name),
-            &format!(
-                "Loop '{}' reached {max_attempts} attempts without passing. Approve to continue anyway or stop.",
-                lp.name
-            ),
+            &ApprovalGateStepDef {
+                id: format!("{}_exhausted", lp.id),
+                name: format!("{} exhausted", lp.name),
+                prompt: format!(
+                    "Loop '{}' reached {max_attempts} attempts without passing. Approve to continue anyway or stop.",
+                    lp.name
+                ),
+            },
             ctx,
+            None,
+            None,
         ),
         LoopExhaustedAction::ContinueNext => Ok(last_capture),
     }
@@ -2604,7 +1886,7 @@ fn run_loop_fallback(
         }
         Err(RunnerError::Stopped) => return Err(RunnerError::Stopped),
         Ok(_) => None,
-        Err(err) => Some(cursor.redactor.redact(&process_failure(&err))),
+        Err(err) => Some(cursor.env.redactor.redact(&process_failure(&err))),
     };
     let ran_out = format!(
         "'{}' ran out of its {max_attempts} attempt{}, so its fallback step '{}' ran",
@@ -2620,7 +1902,7 @@ fn run_loop_fallback(
         Some(reason) => {
             log::warn!(
                 "workflow.loop.fallback_failed run_id={} loop={} step={:?} err={reason}",
-                cursor.request.run_id,
+                cursor.env.request.run_id,
                 lp.id,
                 fallback.id(),
             );
@@ -2636,7 +1918,7 @@ fn run_loop_fallback(
         }
     };
     if let Some(step_index) = cursor.next_step_index.checked_sub(1) {
-        let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+        let _ = cursor.env.tx.send(RunnerEvent::TranscriptAppended {
             step_index,
             entry: StepTranscriptEntry::Notice { message },
         });
@@ -2653,762 +1935,6 @@ fn process_failure(err: &RunnerError) -> String {
     }
 }
 
-/// The host that provides the run's issue source, telling the step's transcript while it waits
-/// for the host to start.
-fn issue_source_host(
-    cursor: &ExecutionCursor<'_>,
-    step_index: usize,
-    source: &RunIssueSource,
-) -> Result<Arc<factory_modules::ModuleHost>, RunnerError> {
-    cursor
-        .request
-        .agent_modules
-        .wait_for_issue_source(
-            &source.id,
-            || {
-                let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-                    step_index,
-                    entry: StepTranscriptEntry::Notice {
-                        message: factory_modules::STARTING_AGENTS.to_owned(),
-                    },
-                });
-            },
-            &|| cursor.control.is_stopped(),
-        )
-        .map_err(|err| match err {
-            factory_modules::NoHost::Stopped => RunnerError::Stopped,
-            factory_modules::NoHost::Unavailable(reason) => RunnerError::Process(reason),
-            factory_modules::NoHost::NotProvided(why) => RunnerError::Process(why.to_string()),
-        })
-}
-
-/// What an issue step shows about where it acts.
-fn issue_step_info(source: Option<&RunIssueSource>, config: &str) -> StepAgentInfo {
-    StepAgentInfo {
-        agent_name: source.map_or_else(|| "Issue source".to_owned(), |s| s.name.clone()),
-        agent_scope: None,
-        provider: source.map_or_else(|| "—".to_owned(), |s| format!("{} module", s.module_name)),
-        model: "—".to_owned(),
-        sandbox: "—".to_owned(),
-        config: config.to_owned(),
-        approvals: "Auto".to_owned(),
-    }
-}
-
-fn finish_issue_step(
-    cursor: &mut ExecutionCursor<'_>,
-    step_index: usize,
-    started: Instant,
-    outcome: Result<String, RunnerError>,
-) -> Result<String, RunnerError> {
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let (status, preview) = match &outcome {
-        Ok(msg) => (RunStepStatus::Done, truncate_for_prompt(msg, 240)),
-        Err(err) => (RunStepStatus::Failed, err.to_string()),
-    };
-    let _ = cursor.tx.send(RunnerEvent::StepFinished {
-        step_index,
-        status,
-        duration_ms,
-        output_preview: preview,
-        tokens_used: 0,
-        cost_micros: 0,
-        cost_is_estimate: false,
-        cost_unreported: false,
-    });
-    outcome
-}
-
-/// A module step's `with:` with every text in it rendered, however deep. The module gets it as
-/// data, never as code, so it may take untrusted text such as the issue's title.
-fn render_module_step_inputs(
-    with: &BTreeMap<String, serde_json::Value>,
-    ctx: &TemplateContext,
-) -> SettingsMap {
-    fn render(value: &serde_json::Value, ctx: &TemplateContext) -> serde_json::Value {
-        match value {
-            serde_json::Value::String(text) => serde_json::Value::String(ctx.render(text)),
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(|item| render(item, ctx)).collect())
-            }
-            serde_json::Value::Object(map) => serde_json::Value::Object(
-                map.iter()
-                    .map(|(key, item)| (key.clone(), render(item, ctx)))
-                    .collect(),
-            ),
-            other => other.clone(),
-        }
-    }
-    with.iter()
-        .map(|(key, value)| (key.clone(), render(value, ctx)))
-        .collect()
-}
-
-/// What the step inspector shows about a module step: its type and the module it comes from,
-/// once the host has said.
-fn module_step_info(
-    uses: &str,
-    step_type: Option<&factory_modules::StepTypeInfo>,
-) -> StepAgentInfo {
-    StepAgentInfo {
-        agent_name: step_type.map_or_else(|| uses.to_owned(), |info| info.descriptor.title.clone()),
-        agent_scope: step_type.map(|info| format!("Module · {}", info.module_name)),
-        provider: step_type.map_or_else(
-            || "Module".to_owned(),
-            |info| format!("{} module", info.module_name),
-        ),
-        model: "—".to_owned(),
-        sandbox: "—".to_owned(),
-        config: uses.to_owned(),
-        approvals: "Auto".to_owned(),
-    }
-}
-
-/// The step's log as lines of its transcript entry.
-fn module_step_log_line(entry: StepLogEntry, redactor: &SecretRedactor) -> TerminalLine {
-    let (badge, badge_tone) = match entry.level {
-        StepLogLevel::Error => (Some("ERR".to_owned()), TerminalBadgeTone::Fail),
-        StepLogLevel::Warning => (Some("WARN".to_owned()), TerminalBadgeTone::Runs),
-        _ => (None, TerminalBadgeTone::Info),
-    };
-    TerminalLine {
-        badge,
-        badge_tone,
-        text: redactor.redact(&entry.message),
-        muted_suffix: None,
-    }
-}
-
-/// What a module step used, as its outcome reported it.
-#[derive(Debug, Default, Clone, Copy)]
-struct ModuleStepUsage {
-    tokens: u64,
-    /// In millionths of a dollar.
-    cost_micros: u64,
-    cost_is_estimate: bool,
-    /// It reported tokens but no cost.
-    cost_unreported: bool,
-}
-
-/// Counts the usage a module step reported toward the run's tokens and cost. Tokens it reported
-/// no cost for count with none: Bruk keeps no price list, so the run's cost then covers only the
-/// steps that reported one.
-fn count_module_step_usage(
-    cursor: &mut ExecutionCursor<'_>,
-    usage: Option<&UsageReport>,
-) -> ModuleStepUsage {
-    let Some(usage) = usage else {
-        return ModuleStepUsage::default();
-    };
-    let tokens = usage.total_tokens();
-    let cost_micros = usage.cost_micros.unwrap_or(0);
-    let cost_is_estimate = usage.cost_micros.is_some() && usage.cost_is_estimate;
-    cursor.total_tokens = cursor.total_tokens.saturating_add(tokens);
-    cursor.total_cost_micros = cursor.total_cost_micros.saturating_add(cost_micros);
-    cursor.cost_is_estimate |= cost_is_estimate;
-    if cost_is_estimate {
-        cursor.estimated_cost_micros = cursor.estimated_cost_micros.saturating_add(cost_micros);
-    }
-    let cost_unreported = tokens > 0 && usage.cost_micros.is_none();
-    cursor.cost_unreported |= cost_unreported;
-    ModuleStepUsage {
-        tokens,
-        cost_micros,
-        cost_is_estimate,
-        cost_unreported,
-    }
-}
-
-/// Runs a step of a type a module contributes (`step.type`) through the module host, which
-/// prepares and checks its inputs and removes the run's secrets from what it reports; its
-/// summary and outputs become `steps.<id>.*` for the steps after it, and the usage it reports
-/// counts toward the run's tokens and cost.
-fn execute_module_step(
-    cursor: &mut ExecutionCursor<'_>,
-    step: &ModuleStepDef,
-    ctx: &mut TemplateContext,
-    attempt: Option<u32>,
-    max_attempts: Option<u32>,
-) -> Result<StepOutputCapture, RunnerError> {
-    let step_index = cursor.next_step_index;
-    cursor.next_step_index += 1;
-    let started = Instant::now();
-    let uses = step.uses.trim().to_owned();
-    let with = render_module_step_inputs(&step.with, ctx);
-    let announce = |cursor: &ExecutionCursor<'_>, info: StepAgentInfo| {
-        let _ = cursor.tx.send(RunnerEvent::StepStarted {
-            step_index,
-            step_id: step.id.clone(),
-            title: step.name.clone(),
-            actor_badge: module_step_actor(&uses),
-            attempt,
-            max_attempts,
-            agent_info: Box::new(info),
-            git_info: Box::new(current_git_info(cursor)),
-        });
-    };
-    announce(cursor, module_step_info(&uses, None));
-    let fail = |cursor: &ExecutionCursor<'_>, message: String| {
-        let message = cursor.redactor.redact(&message);
-        let _ = cursor.tx.send(RunnerEvent::StepFinished {
-            step_index,
-            status: RunStepStatus::Failed,
-            duration_ms: started.elapsed().as_millis() as u64,
-            output_preview: truncate_for_prompt(&message, 240),
-            tokens_used: 0,
-            cost_micros: 0,
-            cost_is_estimate: false,
-            cost_unreported: false,
-        });
-        RunnerError::ModuleStep(format!("step '{}' failed: {message}", step.name))
-    };
-
-    // The step's environment is what a shell step gets: plain project variables and "Agent and
-    // steps" secrets, never Bruk's own credentials. The module reaches it through a token.
-    let mut environment = match cursor.request.secret_resolver.as_ref() {
-        Some(resolver) => {
-            let resolved = resolver.resolve_for_execution(
-                cursor.request.project_id,
-                &mut cursor.secrets_cache,
-                cursor.control.cancellation_token(),
-            );
-            if !resolved.failures.is_empty() {
-                let mut msgs = Vec::new();
-                for failure in resolved.failures.values() {
-                    let problem = failure.to_problem(Some(cursor.request.project_id));
-                    msgs.push(problem.title());
-                    report_secret_problem(cursor, step_index, &step.name, problem);
-                }
-                return Err(fail(
-                    cursor,
-                    format!("its secrets couldn't be read: {}", msgs.join("; ")),
-                ));
-            }
-            cursor.redact_resolved(&resolved);
-            SessionEnvironment::from_resolved(&resolved)
-        }
-        None => cursor
-            .request
-            .project_env
-            .iter()
-            .fold(SessionEnvironment::new(), |env, (name, value)| {
-                env.with_plain_var(name, value)
-            }),
-    };
-    if let Some(sock) = cursor.request.ssh_auth_sock.as_deref() {
-        environment = environment.with_ssh_auth_sock(sock);
-    }
-
-    let host = match cursor.request.agent_modules.wait_for_step_type(
-        &uses,
-        || {
-            let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-                step_index,
-                entry: StepTranscriptEntry::Notice {
-                    message: factory_modules::STARTING_AGENTS.to_owned(),
-                },
-            });
-        },
-        &|| cursor.control.is_stopped(),
-    ) {
-        Ok(host) => host,
-        Err(factory_modules::NoHost::Stopped) => return Err(RunnerError::Stopped),
-        Err(factory_modules::NoHost::Unavailable(reason)) => return Err(fail(cursor, reason)),
-        Err(factory_modules::NoHost::NotProvided(why)) => {
-            return Err(fail(cursor, why.to_string()));
-        }
-    };
-    let step_type = host.step_type(&uses);
-    announce(cursor, module_step_info(&uses, step_type.as_ref()));
-
-    let lines: Arc<Mutex<Vec<TerminalLine>>> = Arc::default();
-    let log = {
-        let lines = Arc::clone(&lines);
-        let redactor = cursor.redactor.clone();
-        move |entry: StepLogEntry| {
-            let line = module_step_log_line(entry, &redactor);
-            lines
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(line);
-        }
-    };
-    let request = StepRunRequest::new(step.id.clone(), cursor.working_dir)
-        .with_run_id(cursor.request.run_id.clone())
-        .with_step_name(step.name.clone())
-        .with_inputs(with)
-        .with_project(
-            Some(cursor.request.project_id),
-            cursor.request.project_name.clone(),
-        )
-        .with_issue_number(cursor.request.issue_number)
-        .with_attempt(attempt)
-        .with_environment(environment)
-        .with_redactor(Arc::new(cursor.redactor.clone()));
-    let outcome = host.run_step(&uses, request, &log, cursor.control.agent_cancel());
-    let lines = std::mem::take(
-        &mut *lines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let transcript = |cursor: &ExecutionCursor<'_>,
-                      status_text: &str,
-                      ok: bool,
-                      mut lines: Vec<TerminalLine>| {
-        lines.truncate(120);
-        let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-            step_index,
-            entry: StepTranscriptEntry::ToolCall {
-                verb: "Run".to_owned(),
-                target: uses.clone(),
-                status_text: status_text.to_owned(),
-                status_tone: if ok {
-                    ToolStatusTone::Success
-                } else {
-                    ToolStatusTone::Error
-                },
-                output_lines: lines,
-                expanded: !ok,
-            },
-        });
-    };
-
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(err) if err.is_cancelled() || cursor.control.is_stopped() => {
-            transcript(cursor, "stopped", false, lines);
-            let _ = cursor.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                status: RunStepStatus::Stopped,
-                duration_ms,
-                output_preview: String::new(),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                cost_unreported: false,
-            });
-            return Err(RunnerError::Stopped);
-        }
-        Err(err) => {
-            let message = cursor.redactor.redact(&err.to_string());
-            let mut lines = lines;
-            lines.push(TerminalLine {
-                badge: Some("ERR".to_owned()),
-                badge_tone: TerminalBadgeTone::Fail,
-                text: message.clone(),
-                muted_suffix: None,
-            });
-            transcript(cursor, "error", false, lines);
-            log::warn!(
-                "workflow.step.module_failed run_id={} step_index={step_index} step={:?} uses={uses} err={message}",
-                cursor.request.run_id,
-                step.name,
-            );
-            return Err(fail(cursor, message));
-        }
-    };
-
-    let succeeded = outcome.is_success();
-    let exit_code = i32::from(!succeeded);
-    let summary = cursor.redactor.redact(&outcome.summary);
-    transcript(
-        cursor,
-        if succeeded { "done" } else { "failed" },
-        succeeded,
-        lines,
-    );
-    let used = count_module_step_usage(cursor, outcome.usage.as_ref());
-    record_step_outputs(ctx, &step.id, exit_code, &summary, "", &summary);
-    for (name, value) in &outcome.outputs {
-        ctx.step_outputs
-            .insert(format!("{}.{name}", step.id), cursor.redactor.redact(value));
-    }
-    emit_live_diffs(cursor);
-
-    let status = if cursor.control.is_stopped() {
-        RunStepStatus::Stopped
-    } else if succeeded {
-        RunStepStatus::Done
-    } else {
-        RunStepStatus::Failed
-    };
-    let _ = cursor.tx.send(RunnerEvent::StepFinished {
-        step_index,
-        status,
-        duration_ms,
-        output_preview: truncate_for_prompt(&summary, 240),
-        tokens_used: used.tokens,
-        cost_micros: used.cost_micros,
-        cost_is_estimate: used.cost_is_estimate,
-        cost_unreported: used.cost_unreported,
-    });
-    log::info!(
-        "workflow.step.module_finished run_id={} step_index={step_index} step={:?} uses={uses} status={status:?} outputs={} duration_ms={duration_ms} tokens={} cost_micros={} estimate={} cost_unreported={}",
-        cursor.request.run_id,
-        step.name,
-        outcome.outputs.len(),
-        used.tokens,
-        used.cost_micros,
-        used.cost_is_estimate,
-        used.cost_unreported,
-    );
-    if cursor.control.is_stopped() {
-        return Err(RunnerError::Stopped);
-    }
-    // Inside a loop, a failed step is for the loop's exit conditions to judge.
-    if !succeeded && attempt.is_none() {
-        return Err(RunnerError::ModuleStep(format!(
-            "step '{}' failed: {summary}",
-            step.name
-        )));
-    }
-    Ok(StepOutputCapture {
-        exit_code,
-        stdout: summary.clone(),
-        stderr: String::new(),
-        output: summary,
-    })
-}
-
-fn execute_comment_on_issue(
-    cursor: &mut ExecutionCursor<'_>,
-    step: &CommentOnIssueStepDef,
-    ctx: &mut TemplateContext,
-) -> Result<StepOutputCapture, RunnerError> {
-    let step_index = cursor.next_step_index;
-    cursor.next_step_index += 1;
-    let started = Instant::now();
-    let body = cursor.redactor.redact(&ctx.render(&step.body));
-    let source = cursor.request.issue_source.clone();
-
-    let _ = cursor.tx.send(RunnerEvent::StepStarted {
-        step_index,
-        step_id: step.id.clone(),
-        title: step.name.clone(),
-        actor_badge: "Issue source".to_owned(),
-        attempt: None,
-        max_attempts: None,
-        agent_info: Box::new(issue_step_info(source.as_ref(), "Issue comment")),
-        git_info: Box::new(current_git_info(cursor)),
-    });
-
-    let outcome = match (source, cursor.request.issue_number) {
-        (Some(source), Some(issue_no)) => {
-            issue_source_host(cursor, step_index, &source).and_then(|host| {
-                host.comment_on_issue(
-                    &source.id,
-                    &source.project,
-                    issue_no,
-                    &body,
-                    cursor.control.agent_cancel(),
-                )
-                .map(|()| format!("Posted comment on #{issue_no} in {}", source.name))
-                .map_err(|err| RunnerError::Process(cursor.redactor.redact(&err.to_string())))
-            })
-        }
-        _ => Ok(format!("Comment prepared (no linked issue): {body}")),
-    };
-
-    let msg = finish_issue_step(cursor, step_index, started, outcome)?;
-    record_step_outputs(ctx, &step.id, 0, &msg, "", &msg);
-    Ok(StepOutputCapture {
-        output: msg,
-        ..Default::default()
-    })
-}
-
-fn execute_set_issue_status(
-    cursor: &mut ExecutionCursor<'_>,
-    step: &SetIssueStatusStepDef,
-) -> Result<StepOutputCapture, RunnerError> {
-    let step_index = cursor.next_step_index;
-    cursor.next_step_index += 1;
-    let started = Instant::now();
-    let source = cursor.request.issue_source.clone();
-    let status = step
-        .status
-        .as_deref()
-        .map(str::trim)
-        .filter(|status| !status.is_empty())
-        .map(str::to_owned);
-
-    let _ = cursor.tx.send(RunnerEvent::StepStarted {
-        step_index,
-        step_id: step.id.clone(),
-        title: step.name.clone(),
-        actor_badge: "Issue source".to_owned(),
-        attempt: None,
-        max_attempts: None,
-        agent_info: Box::new(issue_step_info(
-            source.as_ref(),
-            if status.is_some() {
-                "Labels and status"
-            } else {
-                "Labels"
-            },
-        )),
-        git_info: Box::new(current_git_info(cursor)),
-    });
-
-    let outcome = match (source, cursor.request.issue_number) {
-        (Some(source), Some(issue_no)) => {
-            issue_source_host(cursor, step_index, &source).and_then(|host| {
-                let cancel = cursor.control.agent_cancel();
-                let mut failures = Vec::new();
-                if (!step.add_labels.is_empty() || !step.remove_labels.is_empty())
-                    && let Err(err) = host.update_issue_labels(
-                        &source.id,
-                        &source.project,
-                        issue_no,
-                        &step.add_labels,
-                        &step.remove_labels,
-                        cancel,
-                    )
-                {
-                    failures.push(err.to_string());
-                }
-                if let Some(status) = &status
-                    && let Err(err) =
-                        host.set_issue_status(&source.id, &source.project, issue_no, status, cancel)
-                {
-                    failures.push(format!("couldn't move it to '{status}': {err}"));
-                }
-                if failures.is_empty() {
-                    Ok(match &status {
-                        Some(status) => format!(
-                            "Updated #{issue_no} in {} and moved it to '{status}'",
-                            source.name
-                        ),
-                        None => format!("Updated labels on #{issue_no} in {}", source.name),
-                    })
-                } else {
-                    Err(RunnerError::Process(
-                        cursor.redactor.redact(&failures.join("; ")),
-                    ))
-                }
-            })
-        }
-        _ => Ok("No linked issue; labels unchanged".to_owned()),
-    };
-
-    finish_issue_step(cursor, step_index, started, outcome)?;
-    Ok(StepOutputCapture::default())
-}
-
-fn execute_open_pr(
-    cursor: &mut ExecutionCursor<'_>,
-    step: &OpenPullRequestStepDef,
-    ctx: &mut TemplateContext,
-) -> Result<StepOutputCapture, RunnerError> {
-    let step_index = cursor.next_step_index;
-    cursor.next_step_index += 1;
-    let started = Instant::now();
-
-    let rendered_title = cursor.redactor.redact(&ctx.render(&step.title));
-    let title = if rendered_title.trim().is_empty() {
-        format!(
-            "{} (run #{})",
-            cursor.request.workflow.name, cursor.request.run_number
-        )
-    } else {
-        rendered_title.trim().to_owned()
-    };
-    let mut body = cursor.redactor.redact(&ctx.render(&step.body));
-    if cursor.request.link_pr_closes_issue
-        && let Some(issue_no) = cursor.request.issue_number
-        && !body.contains(&format!("#{issue_no}"))
-    {
-        body.push_str(&format!("\n\nCloses #{issue_no}"));
-    }
-
-    let _ = cursor.tx.send(RunnerEvent::StepStarted {
-        step_index,
-        step_id: step.id.clone(),
-        title: step.name.clone(),
-        actor_badge: "GitHub PR".to_owned(),
-        attempt: None,
-        max_attempts: None,
-        agent_info: Box::new(StepAgentInfo {
-            agent_name: "Pull Request".to_owned(),
-            agent_scope: None,
-            provider: "gh CLI".to_owned(),
-            model: "—".to_owned(),
-            sandbox: "—".to_owned(),
-            config: "gh pr create".to_owned(),
-            approvals: "Auto".to_owned(),
-        }),
-        git_info: Box::new(current_git_info(cursor)),
-    });
-
-    let resolved_auth = cursor.resolve_github_auth_for_step()?;
-    let pr_result = create_pull_request(cursor, step, &title, &body, resolved_auth.as_ref())
-        .map(|url| cursor.redactor.redact(&url))
-        .map_err(|err| cursor.redactor.redact(&err));
-
-    let duration_ms = started.elapsed().as_millis() as u64;
-    if pr_result.is_err() && cursor.control.is_stopped() {
-        let _ = cursor.tx.send(RunnerEvent::StepFinished {
-            step_index,
-            status: RunStepStatus::Stopped,
-            duration_ms,
-            output_preview: String::new(),
-            tokens_used: 0,
-            cost_micros: 0,
-            cost_is_estimate: false,
-            cost_unreported: false,
-        });
-        return Err(RunnerError::Stopped);
-    }
-    let pr_result = pr_result.map_err(RunnerError::Process);
-    match pr_result {
-        Ok(url) => {
-            record_step_outputs(ctx, &step.id, 0, &url, "", &url);
-            let _ = cursor.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                status: RunStepStatus::Done,
-                duration_ms,
-                output_preview: url.clone(),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                cost_unreported: false,
-            });
-            Ok(StepOutputCapture {
-                stdout: url.clone(),
-                output: url,
-                ..Default::default()
-            })
-        }
-        Err(err) => {
-            let _ = cursor.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                status: RunStepStatus::Failed,
-                duration_ms,
-                output_preview: err.to_string(),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                cost_unreported: false,
-            });
-            Err(err)
-        }
-    }
-}
-
-/// Pushes the run's branch and opens the pull request with `gh pr create`, returning what `gh`
-/// printed (the pull request's URL), or why it couldn't, unredacted. Stopping the run ends
-/// whichever call is running, and the two that wait on GitHub have deadlines.
-fn create_pull_request(
-    cursor: &ExecutionCursor<'_>,
-    step: &OpenPullRequestStepDef,
-    title: &str,
-    body: &str,
-    auth: Option<&GitHubAuth>,
-) -> Result<String, String> {
-    let gh_bin =
-        resolve_gh_binary(cursor.request.path_env.as_deref()).map_err(|err| err.to_string())?;
-    let branch = push_run_branch_for_pr(cursor, title)?;
-    let mut command = ChildCommand::new(gh_bin)
-        .current_dir(cursor.working_dir)
-        .env("GH_PROMPT_DISABLED", "1")
-        .args([
-            "pr", "create", "--head", &branch, "--title", title, "--body", body,
-        ])
-        .timeout(GH_PR_CREATE_TIMEOUT)
-        .new_session();
-    for var in GH_DEBUG_ENV_VARS {
-        command = command.env_remove(var);
-    }
-    let base = cursor.request.default_branch.trim();
-    if !base.is_empty() {
-        command = command.args(["--base", base]);
-    }
-    if step.draft.unwrap_or(cursor.request.open_prs_as_draft) {
-        command = command.arg("--draft");
-    }
-    if let Some(GitHubAuth::PersonalToken(tok)) = auth {
-        command = command.env("GH_TOKEN", tok);
-    }
-    let output = command
-        .run_cancellable(&|| cursor.control.is_stopped())
-        .map_err(|err| format!("failed to run gh pr create: {err}"))?;
-    if output.success() {
-        Ok(output.stdout_text().trim().to_owned())
-    } else {
-        Err(output.stderr_text().trim().to_owned())
-    }
-}
-
-/// Gets the run's branch onto `origin` so `gh pr create` has a head to open the pull request
-/// from, and returns the branch name. In the run's own worktree, outstanding changes (the diff
-/// the review gate approved) are committed first; the user's own checkout is never committed to.
-/// Stopping the run ends whichever `git` call is running.
-fn push_run_branch_for_pr(cursor: &ExecutionCursor<'_>, title: &str) -> Result<String, String> {
-    let dir = cursor.working_dir;
-    let stopped = || cursor.control.is_stopped();
-    let git = |args: &[&str]| git_output(git_command(dir, args).run_cancellable(&stopped), args);
-    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let base = cursor.request.default_branch.trim();
-    if branch == "HEAD" || branch == base {
-        return Err(format!(
-            "Can't open a pull request from '{branch}'. Turn on isolated worktrees in Project \
-             Settings, or check out a feature branch first."
-        ));
-    }
-    if cursor.is_isolated_worktree && !git(&["status", "--porcelain"])?.is_empty() {
-        git(&["add", "-A"])?;
-        git(&["commit", "--quiet", "-m", title])?;
-    }
-    let push_args = ["push", "--quiet", "-u", "origin", &branch];
-    let mut push = git_command(dir, &push_args).timeout(GIT_PUSH_TIMEOUT);
-    if let Some(sock) = cursor
-        .request
-        .ssh_auth_sock
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        push = push.env("SSH_AUTH_SOCK", sock);
-    }
-    git_output(push.run_cancellable(&stopped), &push_args)?;
-    Ok(branch)
-}
-
-/// `git` with `args` in `dir`, in a session of its own so it can't prompt on a terminal.
-fn git_command(dir: &Path, args: &[&str]) -> ChildCommand {
-    ChildCommand::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .new_session()
-}
-
-/// Runs `git` in `dir` without a terminal, returning trimmed stdout, or the end of stderr.
-fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    git_output(git_command(dir, args).run(), args)
-}
-
-/// What a `git` call with `args` ended with: its trimmed stdout, or the end of its stderr.
-fn git_output(result: Result<ChildOutput, ChildError>, args: &[&str]) -> Result<String, String> {
-    let out = result.map_err(|err| format!("couldn't run git {}: {err}", args[0]))?;
-    if out.success() {
-        return Ok(out.stdout_text().trim().to_owned());
-    }
-    let stderr = out.stderr_text();
-    let lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let tail = lines[lines.len().saturating_sub(3)..].join(" ");
-    Err(if tail.is_empty() {
-        format!("git {} failed", args.join(" "))
-    } else {
-        format!("git {}: {tail}", args[0])
-    })
-}
-
 /// Waits the loop's `wait_between` before its attempt `attempt` (from 2), saying so in the run
 /// view while it does (BRUK-144). Stop ends the wait at once, and the run with it.
 fn wait_before_attempt(
@@ -3423,26 +1949,27 @@ fn wait_before_attempt(
     }
     log::info!(
         "workflow.loop.wait run_id={} loop={} attempt={attempt} wait_secs={wait_secs}",
-        cursor.request.run_id,
+        cursor.env.request.run_id,
         lp.id,
     );
-    let _ = cursor.tx.send(RunnerEvent::LoopWaiting {
+    let _ = cursor.env.tx.send(RunnerEvent::LoopWaiting {
         attempt,
         max_attempts,
         wait_secs,
     });
     if cursor
+        .env
         .control
         .wait_unless_stopped(Duration::from_secs(wait_secs))
     {
         log::info!(
             "workflow.loop.wait_stopped run_id={} loop={} attempt={attempt}",
-            cursor.request.run_id,
+            cursor.env.request.run_id,
             lp.id,
         );
         return Err(RunnerError::Stopped);
     }
-    let _ = cursor.tx.send(RunnerEvent::LoopWaitOver);
+    let _ = cursor.env.tx.send(RunnerEvent::LoopWaitOver);
     Ok(())
 }
 
@@ -3451,14 +1978,14 @@ fn wait_before_attempt(
 /// project's checkout, where the changes may be the user's own, so nothing is discarded there:
 /// the previous attempt's last step says so instead.
 fn discard_attempt_changes(cursor: &ExecutionCursor<'_>, lp: &LoopNodeDef, attempt: u32) {
-    if !cursor.is_isolated_worktree {
+    if !cursor.env.is_isolated_worktree {
         log::warn!(
             "workflow.loop.discard_refused run_id={} loop={} attempt={attempt} reason=not_isolated",
-            cursor.request.run_id,
+            cursor.env.request.run_id,
             lp.id,
         );
         if let Some(step_index) = cursor.next_step_index.checked_sub(1) {
-            let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+            let _ = cursor.env.tx.send(RunnerEvent::TranscriptAppended {
                 step_index,
                 entry: StepTranscriptEntry::Notice {
                     message: format!(
@@ -3473,13 +2000,13 @@ fn discard_attempt_changes(cursor: &ExecutionCursor<'_>, lp: &LoopNodeDef, attem
         }
         return;
     }
-    if !cursor.working_dir.join(".git").exists() {
+    if !cursor.env.working_dir.join(".git").exists() {
         return;
     }
-    if let Err(err) = run_git(cursor.working_dir, &["checkout", "--", "."]) {
+    if let Err(err) = run_git(cursor.env.working_dir, &["checkout", "--", "."]) {
         log::warn!(
             "workflow.loop.discard_failed run_id={} loop={} attempt={attempt} err={err}",
-            cursor.request.run_id,
+            cursor.env.request.run_id,
             lp.id,
         );
     }
@@ -3601,227 +2128,6 @@ fn is_git_repo_with_head(dir: &Path) -> bool {
             .current_dir(dir)
             .output()
             .is_ok_and(|out| out.status.success())
-}
-
-fn current_git_info(cursor: &ExecutionCursor<'_>) -> StepGitInfo {
-    StepGitInfo {
-        mode_badge: if cursor.is_isolated_worktree {
-            "Worktree".to_owned()
-        } else {
-            "Checkout".to_owned()
-        },
-        machine: "This Mac".to_owned(),
-        branch: cursor.branch_name.to_owned(),
-        checkout: cursor
-            .working_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("repo")
-            .to_owned(),
-        working_dir: cursor.working_dir.display().to_string(),
-    }
-}
-
-fn emit_live_diffs(cursor: &ExecutionCursor<'_>) {
-    let mut diffs = cursor.diff_base.collect(cursor.working_dir);
-    cursor.redactor.redact_diffs(&mut diffs);
-    if !diffs.is_empty() {
-        let _ = cursor.tx.send(RunnerEvent::DiffUpdated { diffs });
-    }
-}
-
-/// What a run's diff is taken against, captured before its first step.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct RunDiffBase {
-    /// The commit `HEAD` named when the run started: `None` outside a git repository, or
-    /// before its first commit.
-    commit: Option<String>,
-    /// A git tree of the working directory as it was when the run started, untracked files
-    /// included, for a run that started with changes there (a run in the project's checkout,
-    /// with the user's uncommitted work), so that its diff leaves them out.
-    snapshot: Option<String>,
-    /// Where the run builds the scratch git index its diffs are taken with.
-    scratch_index: PathBuf,
-}
-
-impl RunDiffBase {
-    /// Where `working_dir` stands now: its `HEAD`, and a snapshot of its changes when it has
-    /// any (or has no commit yet).
-    fn capture(working_dir: &Path, scratch_index: PathBuf) -> Self {
-        let commit = run_diff_git(working_dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
-            .ok()
-            .filter(|sha| !sha.is_empty());
-        let snapshot = match run_diff_git(
-            working_dir,
-            &["status", "--porcelain", "--untracked-files=normal"],
-        ) {
-            // Not a git repository: there is nothing to diff.
-            Err(_) => None,
-            Ok(changes) if changes.is_empty() && commit.is_some() => None,
-            Ok(_) => snapshot_working_tree(working_dir, &scratch_index)
-                .inspect_err(|err| {
-                    log::warn!(
-                        "workflow.diff.snapshot_failed dir={} err={err}",
-                        working_dir.display()
-                    );
-                })
-                .ok(),
-        };
-        Self {
-            commit,
-            snapshot,
-            scratch_index,
-        }
-    }
-
-    /// What the run has changed in `working_dir` since it started: nothing outside a git
-    /// repository.
-    fn collect(&self, working_dir: &Path) -> Vec<DiffFileChange> {
-        match self.snapshot.as_deref().or(self.commit.as_deref()) {
-            Some(base) => collect_git_diffs(working_dir, base, &self.scratch_index),
-            None => Vec::new(),
-        }
-    }
-}
-
-/// Everything changed in `working_dir` since `base`, the commit or tree a run started from, as
-/// [`DiffFileChange`] cards for the Diff tab: commits made since, staged and unstaged changes,
-/// deleted files, and new files git doesn't ignore.
-///
-/// New files are shown by marking them to be added (`git add --intent-to-add`) in a scratch
-/// copy of the repository's index at `scratch_index`, so nothing is written to the repository's
-/// own index or object store. Without that copy, the diff leaves new files out.
-pub fn collect_git_diffs(
-    working_dir: &Path,
-    base: &str,
-    scratch_index: &Path,
-) -> Vec<DiffFileChange> {
-    let index = match mark_untracked_files(working_dir, scratch_index) {
-        Ok(()) => Some(scratch_index),
-        Err(err) => {
-            log::warn!(
-                "workflow.diff.untracked_failed dir={} err={err}",
-                working_dir.display()
-            );
-            None
-        }
-    };
-    let args = [
-        "-c",
-        "diff.noprefix=false",
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "diff",
-        "--no-ext-diff",
-        "--no-color",
-        "--unified=3",
-        base,
-        "--",
-    ];
-    let output = diff_git_command(working_dir, &args, index).run();
-    let _ = fs::remove_file(scratch_index);
-    match output {
-        Ok(out) if out.success() => parse_unified_diff(&out.stdout_text()),
-        _ => Vec::new(),
-    }
-}
-
-/// Builds the scratch index at `scratch_index`: the repository's own, with every file git
-/// neither tracks nor ignores marked to be added, so `git diff` shows it as a new file without
-/// it being written to the object store.
-fn mark_untracked_files(working_dir: &Path, scratch_index: &Path) -> Result<(), String> {
-    seed_scratch_index(working_dir, scratch_index)?;
-    let list_args = [
-        "ls-files",
-        "--others",
-        "--exclude-standard",
-        "-z",
-        "--full-name",
-        ":/",
-    ];
-    let listed = diff_git_command(working_dir, &list_args, None)
-        .run()
-        .map_err(|err| format!("couldn't run git ls-files: {err}"))?;
-    if !listed.success() {
-        return git_output(Ok(listed), &list_args).map(drop);
-    }
-    // Each path from the top of the repository, taken literally rather than as a pattern.
-    let mut pathspecs = Vec::new();
-    for path in listed.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()) {
-        pathspecs.extend_from_slice(b":(top,literal)");
-        pathspecs.extend_from_slice(path);
-        pathspecs.push(0);
-    }
-    if pathspecs.is_empty() {
-        return Ok(());
-    }
-    let add_args = [
-        "-c",
-        "advice.addEmbeddedRepo=false",
-        "add",
-        "--intent-to-add",
-        "--pathspec-from-file=-",
-        "--pathspec-file-nul",
-    ];
-    let added = diff_git_command(working_dir, &add_args, Some(scratch_index))
-        .stdin_bytes(pathspecs)
-        .run();
-    git_output(added, &add_args[2..]).map(drop)
-}
-
-/// A git tree of `working_dir` as it is now: what `git stash create` would record, with the
-/// files git neither tracks nor ignores added. It is built in the scratch index at
-/// `scratch_index`, so the changed files are written to the object store, as a stash writes
-/// them, but the repository's own index is left alone.
-fn snapshot_working_tree(working_dir: &Path, scratch_index: &Path) -> Result<String, String> {
-    let tree = seed_scratch_index(working_dir, scratch_index).and_then(|()| {
-        let add_args = ["-c", "advice.addEmbeddedRepo=false", "add", "--all"];
-        git_output(
-            diff_git_command(working_dir, &add_args, Some(scratch_index)).run(),
-            &add_args[2..],
-        )?;
-        git_output(
-            diff_git_command(working_dir, &["write-tree"], Some(scratch_index)).run(),
-            &["write-tree"],
-        )
-    });
-    let _ = fs::remove_file(scratch_index);
-    tree
-}
-
-/// Copies the repository's index to `scratch_index`, so that git given the copy doesn't read
-/// unchanged files again. A repository with no index yet leaves the copy empty.
-fn seed_scratch_index(working_dir: &Path, scratch_index: &Path) -> Result<(), String> {
-    let _ = fs::remove_file(scratch_index);
-    let index = working_dir.join(run_diff_git(
-        working_dir,
-        &["rev-parse", "--git-path", "index"],
-    )?);
-    if index.is_file() {
-        fs::copy(&index, scratch_index)
-            .map_err(|err| format!("couldn't copy the git index: {err}"))?;
-    }
-    Ok(())
-}
-
-/// `git` with `args` in `dir`, for taking a run's diff: without a terminal, without the locks
-/// git can do without (so an agent's own git commands never find the index locked), and given
-/// the scratch index at `index` in place of the repository's own when there is one.
-fn diff_git_command(dir: &Path, args: &[&str], index: Option<&Path>) -> ChildCommand {
-    let command = git_command(dir, args).env("GIT_OPTIONAL_LOCKS", "0");
-    match index {
-        Some(index) => command.env(
-            "GIT_INDEX_FILE",
-            std::path::absolute(index).unwrap_or_else(|_| index.to_path_buf()),
-        ),
-        None => command,
-    }
-}
-
-/// Runs [`diff_git_command`] with the repository's own index, returning trimmed stdout, or the
-/// end of stderr.
-fn run_diff_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    git_output(diff_git_command(dir, args, None).run(), args)
 }
 
 /// Everything a workflow run needs from the secret resolver before step 1 begins.
@@ -4387,44 +2693,6 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
     }
 }
 
-fn record_step_outputs(
-    ctx: &mut TemplateContext,
-    step_id: &str,
-    exit_code: i32,
-    stdout: &str,
-    stderr: &str,
-    output: &str,
-) {
-    ctx.step_outputs
-        .insert(format!("{step_id}.exit_code"), exit_code.to_string());
-    ctx.step_outputs
-        .insert(format!("{step_id}.stdout"), stdout.to_owned());
-    ctx.step_outputs
-        .insert(format!("{step_id}.stderr"), stderr.to_owned());
-    ctx.step_outputs
-        .insert(format!("{step_id}.output"), output.to_owned());
-}
-
-/// A finished child's output as lines, with bytes that aren't UTF-8 replaced rather than ending
-/// the output there.
-fn output_lines(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
-fn truncate_for_prompt(raw: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_owned()
-    } else {
-        let mut s: String = trimmed.chars().take(max_chars).collect();
-        s.push('…');
-        s
-    }
-}
-
 fn format_duration_ms(ms: u64) -> String {
     let secs = ms / 1000;
     let mins = secs / 60;
@@ -4444,7 +2712,11 @@ mod tests {
         SecretStore, SecretsMetadataSnapshot,
     };
     use factory_types::LoopWaitBetween;
-    use factory_workflows::definitions::ApprovalGateStepDef;
+    use factory_workflows::definitions::{
+        ApprovalGateStepDef, CommentOnIssueStepDef, OpenPullRequestStepDef, SetIssueStatusStepDef,
+        ShellCommandStepDef,
+    };
+    use secrecy::SecretString;
 
     /// A subagent's run goes where its start call was, takes its entries as they come, says when a
     /// queued one starts and how each ended, and counts toward the step's totals as it ends, until
@@ -4800,7 +3072,7 @@ mod tests {
     }
 
     /// A run request with no module host, for workflows made of shell and GitHub steps.
-    fn tool_only_request(
+    pub(crate) fn tool_only_request(
         project_root: &Path,
         nodes: Vec<WorkflowNodeDef>,
         runtime_root: PathBuf,

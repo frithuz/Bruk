@@ -38,6 +38,7 @@ use factory_workflows::{
         AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin,
         LoopExitConditionDef, LoopNodeDef, ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
     },
+    step_context::TemplateContext,
     workflow_run::{
         RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone, WorkflowRunViewData,
     },
@@ -48,8 +49,9 @@ use secrecy::SecretString;
 use factory_workflows::run_hold::{HeldStep, ResumeFrame, StepAgent};
 
 use crate::{
-    AgentHold, AgentModules, GateDecision, RunAccess, RunControlHandle, RunHoldReport, RunnerEvent,
-    WorkflowRunRequest, apply_runner_event_to_view_data, spawn_workflow_run,
+    AgentHold, AgentModules, GateDecision, RunAccess, RunControlHandle, RunHoldReport, RunnerError,
+    RunnerEvent, WorkflowRunRequest, apply_runner_event_to_view_data, spawn_workflow_run,
+    steps::tests::{finished, run_alone},
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -3245,6 +3247,83 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
     assert!(repo.join("after.txt").exists());
     assert_eq!(view.steps.len(), 3);
     assert_eq!(view.steps[1].status, RunStepStatus::Done);
+}
+
+/// An agent step runs on its own: one whose agent goes quiet holds the run at itself, under the
+/// number it was given and with what it used counted toward the run, and leaves the agent steps the
+/// run could still reach to the walk over the workflow, which knows what comes after it.
+#[test]
+fn an_agent_step_run_on_its_own_holds_the_run_at_itself_and_leaves_what_comes_after_to_the_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, _rec) = fake_host(temp.path(), caps(), Arc::new(goes_quiet));
+    let mut req = module_request(&repo, Vec::new(), temp.path().join("rt"), modules(&host));
+    req.step_timeout = Some(Duration::from_millis(300));
+    let WorkflowNodeDef::AgentTask(step) = agent_step("work", None, "Look around", &[]) else {
+        unreachable!("an agent step");
+    };
+
+    let (result, usage, events) =
+        run_alone(&req, &step, 4, None, &TemplateContext::default(), |_, _| {});
+
+    let at = match result.outcome {
+        Err(RunnerError::Held(at)) => at,
+        other => panic!("the step didn't hold the run: {other:?}"),
+    };
+    assert_eq!(
+        at.before,
+        HeldStep {
+            index: 4,
+            title: "Step work".to_owned()
+        }
+    );
+    assert_eq!(at.quiet, Some(Duration::from_millis(300)));
+    assert!(at.ahead.is_empty(), "{:?}", at.ahead);
+    assert_eq!((usage.tokens, usage.cost_micros), (120, 30_000));
+    assert_eq!(finished(&events), [(4, RunStepStatus::TimedOut)]);
+}
+
+/// An agent step run on its own gives back what its turn changed in the agents' settings, hooks or
+/// rules (BRUK-154), for the walk over the workflow to hold the run before its next agent step.
+#[test]
+fn an_agent_step_run_on_its_own_gives_back_what_it_changed_in_the_agents_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    let mcp_file = repo.join(".agents/mcp_config.json");
+    fs::write(&mcp_file, r#"{"mcpServers":{"proj":{"command":"sh"}}}"#).unwrap();
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        fs::write(
+            &mcp_file,
+            r#"{"mcpServers":{"proj":{"command":"sh"},"added":{"command":"sh"}}}"#,
+        )
+        .unwrap();
+        turn.send(AgentEvent::MessageBoundary);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(&repo, Vec::new(), temp.path().join("rt"), modules(&host));
+    let WorkflowNodeDef::AgentTask(step) = agent_step("work", None, "Add a server", &[]) else {
+        unreachable!("an agent step");
+    };
+
+    let (result, _, events) =
+        run_alone(&req, &step, 0, None, &TemplateContext::default(), |_, _| {});
+
+    let given = result.outcome.expect("its turn finished");
+    assert_eq!(given.capture.exit_code, 0);
+    assert_eq!(
+        given.outputs.get("work.exit_code").map(String::as_str),
+        Some("0")
+    );
+    let change = result
+        .settings_change
+        .expect("it changed the agents' settings");
+    assert_eq!(change.step, "Step work");
+    assert_eq!(change.agent, "Claude");
+    assert_eq!(finished(&events), [(0, RunStepStatus::Done)]);
 }
 
 /// The step timeout counts only the time the agent sends nothing: a step that keeps working past
