@@ -218,6 +218,7 @@ class HelperTests(TempDirTestCase):
                 "Bruk-1.2.3-macos-aarch64.tar.gz",
                 "Bruk-1.2.3-macos-aarch64.tar.gz.sha256",
                 "latest.json",
+                "latest.json.sig",
             },
         )
 
@@ -339,6 +340,11 @@ class DraftStalenessTests(TempDirTestCase):
             if asset["name"] == "latest.json":
                 asset["state"] = "starter"
         self.assert_stale([draft], "missing required asset(s) (latest.json)")
+
+    def test_a_draft_whose_manifest_is_unsigned_rebuilds(self) -> None:
+        draft = self.draft()
+        draft["assets"] = [a for a in draft["assets"] if a["name"] != "latest.json.sig"]
+        self.assert_stale([draft], "missing required asset(s) (latest.json.sig)")
 
     def test_an_asset_from_an_older_version_rebuilds(self) -> None:
         draft = self.draft()

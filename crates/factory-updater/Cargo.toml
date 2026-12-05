@@ -9,8 +9,10 @@ doctest = false
 
 [dependencies]
 dirs.workspace = true
+flate2.workspace = true
 log.workspace = true
 nsh-updater.workspace = true
+tar.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]

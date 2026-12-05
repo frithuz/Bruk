@@ -1924,9 +1924,11 @@ name = "factory-updater"
 version = "0.0.0"
 dependencies = [
  "dirs",
+ "flate2",
  "log",
  "nsh-updater",
  "serde_json",
+ "tar",
  "tempfile",
  "ureq",
 ]

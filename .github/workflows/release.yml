@@ -290,36 +290,25 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Configure updater public key
+        # The app checks update manifests against this key and refuses to update without one, so
+        # a release needs the key and the signing key that signs its manifest (docs/building.md).
         env:
           UPDATER_PUBLIC_KEY: ${{ vars.UPDATER_PUBLIC_KEY }}
           UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
         run: |
           public_key="$(printf '%s' "$UPDATER_PUBLIC_KEY" | tr -d '[:space:]')"
-          has_secret=0
-          if [ -n "$(printf '%s' "$UPDATER_SIGNING_KEY" | tr -d '[:space:]')" ]; then
-            has_secret=1
+          signing_key="$(printf '%s' "$UPDATER_SIGNING_KEY" | tr -d '[:space:]')"
+          if [ -z "$public_key" ]; then
+            echo "error: the UPDATER_PUBLIC_KEY variable is not set, and a release needs it" >&2
+            exit 1
           fi
-
-          if [ -n "$public_key" ]; then
-            if [ "$has_secret" -ne 1 ]; then
-              echo "error: UPDATER_PUBLIC_KEY variable is set, so UPDATER_SIGNING_KEY secret is required" >&2
-              exit 1
-            fi
-            jq --arg pk "$public_key" '.updater.publicKey = $pk' nsh.json > nsh.json.tmp
-            mv nsh.json.tmp nsh.json
-            echo "Injected updater.publicKey from UPDATER_PUBLIC_KEY environment variable"
-          else
-            existing_key="$(jq -r '.updater.publicKey // empty' nsh.json)"
-            if [ -n "$existing_key" ] && [ "$has_secret" -ne 1 ]; then
-              echo "error: nsh.json sets updater.publicKey, so UPDATER_SIGNING_KEY secret is required" >&2
-              exit 1
-            fi
-            if [ -z "$existing_key" ] && [ "$has_secret" -eq 1 ]; then
-              echo "error: UPDATER_SIGNING_KEY secret is set, so UPDATER_PUBLIC_KEY variable is required" >&2
-              exit 1
-            fi
-            echo "No updater public key configured; release manifest will be published unsigned"
+          if [ -z "$signing_key" ]; then
+            echo "error: the UPDATER_SIGNING_KEY secret is not set, and a release needs it" >&2
+            exit 1
           fi
+          jq --arg pk "$public_key" '.updater.publicKey = $pk' nsh.json > nsh.json.tmp
+          mv nsh.json.tmp nsh.json
+          echo "Set updater.publicKey from the UPDATER_PUBLIC_KEY variable"
 
       - name: Install Native Shell CLI
         # Builds the nsh-cli crate at the nsh-core version in Cargo.lock, into pnpm's global bin
@@ -341,6 +330,21 @@ jobs:
           bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
           lipo -archs ".nsh/out/Bruk.app/Contents/MacOS/Bruk"
 
+      - name: Check the app's updater public key
+        # nsh package copies nsh.json's updater section into the app, which checks update
+        # manifests against its key.
+        env:
+          UPDATER_PUBLIC_KEY: ${{ vars.UPDATER_PUBLIC_KEY }}
+        run: |
+          config=".nsh/out/Bruk.app/Contents/Resources/nsh/assets/nsh-updater.json"
+          expected="$(printf '%s' "$UPDATER_PUBLIC_KEY" | tr -d '[:space:]')"
+          shipped="$(jq -r '.publicKey // empty' "$config")"
+          if [ -z "$shipped" ] || [ "$shipped" != "$expected" ]; then
+            echo "error: ${config} doesn't hold the UPDATER_PUBLIC_KEY variable's key" >&2
+            exit 1
+          fi
+          echo "The app checks update manifests against the UPDATER_PUBLIC_KEY variable's key"
+
       - name: Check the app runs Bruk's MCP relay
         # Agents start the app's own binary with --bruk-mcp-relay for subagents' tools. A build
         # that starts the app instead would open a second Bruk for every session with subagents.
@@ -351,6 +355,7 @@ jobs:
         run: sccache --show-stats
 
       - name: Sign macOS app bundle
+        id: sign
         env:
           CERTIFICATE_P12: ${{ secrets.CERTIFICATE_P12 }}
           CERTIFICATE_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
@@ -387,7 +392,19 @@ jobs:
             --keychain "$keychain_path" \
             ".nsh/out/Bruk.app"
 
-          codesign --verify --deep --strict --verbose=2 ".nsh/out/Bruk.app"
+          # The app refuses an update that doesn't satisfy its own designated requirement, which
+          # names the team that signed it. Check the app against the Developer ID requirement for
+          # that team, read from the signature just made, here and again once it's stapled.
+          team_id="$(codesign --display --verbose=2 ".nsh/out/Bruk.app" 2>&1 \
+            | awk -F= '$1 == "TeamIdentifier" { print $2; exit }')"
+          if [[ ! "$team_id" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "error: the signed app names no Developer ID team (TeamIdentifier: ${team_id:-none})" >&2
+            exit 1
+          fi
+          requirement="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"${team_id}\""
+          echo "requirement=${requirement}" >> "$GITHUB_OUTPUT"
+
+          codesign --verify --deep --strict --verbose=2 -R="$requirement" ".nsh/out/Bruk.app"
           codesign --display --verbose=2 --entitlements - ".nsh/out/Bruk.app"
 
       - name: Create and sign DMG
@@ -456,6 +473,7 @@ jobs:
           API_KEY_P8: ${{ secrets.API_KEY_P8 }}
           API_KEY_ID: ${{ vars.API_KEY_ID }}
           API_ISSUER_ID: ${{ vars.API_ISSUER_ID }}
+          CODE_REQUIREMENT: ${{ steps.sign.outputs.requirement }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
@@ -507,7 +525,7 @@ jobs:
           # verify Bruk.app, then archive it for Native Shell's auto-updater (`latest.json`).
           xcrun stapler staple -v ".nsh/out/Bruk.app"
           xcrun stapler validate -v ".nsh/out/Bruk.app"
-          codesign --verify --deep --strict --verbose=2 ".nsh/out/Bruk.app"
+          codesign --verify --deep --strict --verbose=2 -R="$CODE_REQUIREMENT" ".nsh/out/Bruk.app"
           spctl --assess --type execute --verbose=4 ".nsh/out/Bruk.app"
 
           archive="dist/Bruk-${RELEASE_VERSION}-macos-aarch64.tar.gz"
@@ -521,19 +539,10 @@ jobs:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           archive="dist/Bruk-${RELEASE_VERSION}-macos-aarch64.tar.gz"
-          manifest_args=("$archive" -o dist)
-          public_key="$(jq -r '.updater.publicKey // empty' nsh.json)"
-          if [ -n "$public_key" ]; then
-            if [ -z "$UPDATER_SIGNING_KEY" ]; then
-              echo "error: nsh.json sets updater.publicKey, so UPDATER_SIGNING_KEY secret is required" >&2
-              exit 1
-            fi
-            key_path="${RUNNER_TEMP}/updater.secret"
-            printf '%s\n' "$(printf '%s' "$UPDATER_SIGNING_KEY" | tr -d '[:space:]')" > "$key_path"
-            chmod 600 "$key_path"
-            manifest_args+=(--key "$key_path")
-          fi
-          nsh update-manifest "${manifest_args[@]}"
+          key_path="${RUNNER_TEMP}/updater.secret"
+          printf '%s\n' "$(printf '%s' "$UPDATER_SIGNING_KEY" | tr -d '[:space:]')" > "$key_path"
+          chmod 600 "$key_path"
+          nsh update-manifest "$archive" -o dist --key "$key_path"
           cat dist/latest.json
           ls -lh dist
 
@@ -569,10 +578,8 @@ jobs:
             "$archive" \
             "${archive}.sha256" \
             "dist/latest.json" \
+            "dist/latest.json.sig" \
             release-payload/assets/
-          if [ -f "dist/latest.json.sig" ]; then
-            cp "dist/latest.json.sig" release-payload/assets/
-          fi
           if [ -s "$notes_file" ]; then
             cp "$notes_file" release-payload/release-notes.md
           fi
@@ -655,10 +662,8 @@ jobs:
             --asset "$archive"
             --asset "${archive}.sha256"
             --asset "release-payload/assets/latest.json"
+            --asset "release-payload/assets/latest.json.sig"
           )
-          if [ -f "release-payload/assets/latest.json.sig" ]; then
-            sync_args+=(--asset "release-payload/assets/latest.json.sig")
-          fi
           if [ -s "$notes_file" ] && grep -q '[^[:space:]]' "$notes_file"; then
             sync_args+=(--notes-file "$notes_file")
           fi

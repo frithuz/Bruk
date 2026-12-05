@@ -273,6 +273,7 @@ def expected_required_assets(tag: str, version: str) -> set[str]:
         f"Bruk-{version}-macos-aarch64.tar.gz",
         f"Bruk-{version}-macos-aarch64.tar.gz.sha256",
         "latest.json",
+        "latest.json.sig",
     }
 
 

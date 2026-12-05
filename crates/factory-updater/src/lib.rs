@@ -4,13 +4,18 @@
 //! from `nsh.json`'s `"updater"` section. At runtime this module:
 //!
 //! 1. Reads that shipped configuration and checks `releases/latest/download/latest.json`
-//!    (plus `latest.json.sig` when `publicKey` is configured) via `ureq` with the OS
-//!    certificate verifier (`RootCerts::PlatformVerifier`).
+//!    and its signature `latest.json.sig` against the configuration's `publicKey`, via `ureq`
+//!    with the OS certificate verifier (`RootCerts::PlatformVerifier`).
 //! 2. Streams the verified `.tar.gz` update archive to a cache file while checking size
 //!    and SHA-256 incrementally with `nsh_updater::Download`.
-//! 3. Atomically replaces `Bruk.app` via `nsh_updater::install::Installation` (either
+//! 3. Checks that the app in the archive satisfies the running app's own designated
+//!    requirement, which names Bruk's Developer ID team (`signer`).
+//! 4. Atomically replaces `Bruk.app` via `nsh_updater::install::Installation` (either
 //!    immediately before `nsh_core::element::desktop::restart()`, or staged to swap cleanly
 //!    when the app quits).
+//!
+//! The release job puts the key in `nsh.json` and refuses to build without one. A bundle without
+//! it would take any manifest, so it neither checks for updates nor installs them.
 //!
 //! Development runs (`cargo run`, `nsh run`, and headless UI tests) have no packaged `.app`
 //! bundle with `nsh-updater.json`, so update checks cleanly report `Unavailable` without
@@ -33,6 +38,8 @@ use nsh_updater::{
     Available, CONFIG_ASSET, Config, Download,
     install::{Installation, Staged},
 };
+
+mod signer;
 
 /// Maximum manifest size accepted over HTTP (1 MiB, matching `nsh-core`).
 const MAX_MANIFEST_BYTES: usize = 1 << 20;
@@ -61,6 +68,9 @@ const HTTP_TIMEOUTS: HttpTimeouts = HttpTimeouts {
 const DEV_BUILD_VERSION: &str = "0.0.0";
 /// Reason shown when a check is skipped because the bundle is a development build.
 const DEV_BUILD_REASON: &str = "Update checks are off in development builds.";
+/// Reason shown when a check is skipped because the bundle has no key to check manifests with.
+const NO_PUBLIC_KEY_REASON: &str =
+    "Update checks are off in builds that have no key to verify updates with.";
 
 /// Metadata for an available newer release on GitHub Releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,8 +253,8 @@ pub fn check_for_update() -> Result<CheckOutcome, String> {
             "Auto-updates are only available in packaged Bruk.app releases.".to_owned(),
         ));
     };
-    if is_dev_build(&shipped.config) {
-        return Ok(CheckOutcome::Unavailable(DEV_BUILD_REASON.to_owned()));
+    if let Some(reason) = why_updates_are_off(&shipped.config) {
+        return Ok(CheckOutcome::Unavailable(reason.to_owned()));
     }
 
     let installation = Installation::of(&shipped.exe, &shipped.config.id, &shipped.raw);
@@ -262,9 +272,44 @@ pub fn check_for_update() -> Result<CheckOutcome, String> {
     )
 }
 
+/// Why a packaged bundle doesn't check for updates, if it doesn't: it's a development build, or it
+/// has no key to check manifests with, so it would take any.
+fn why_updates_are_off(config: &Config) -> Option<&'static str> {
+    if is_dev_build(config) {
+        Some(DEV_BUILD_REASON)
+    } else if config.public_key.is_none() {
+        Some(NO_PUBLIC_KEY_REASON)
+    } else {
+        None
+    }
+}
+
 /// Whether the bundle was packaged without a release version stamped into it.
 fn is_dev_build(config: &Config) -> bool {
     config.version == DEV_BUILD_VERSION
+}
+
+/// Refuses to `action` an update in a bundle with no key to check manifests with, as its update
+/// check would have taken any manifest, and so any archive.
+fn require_public_key(config: &Config, action: &str) -> Result<(), String> {
+    match config.public_key {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "Cannot {action}: this build has no key to verify updates with."
+        )),
+    }
+}
+
+/// The `.app` bundle a bundle executable is in (`<Name>.app/Contents/MacOS/<exe>`).
+fn bundle_of_exe(exe: &Path) -> Option<&Path> {
+    exe.parent()?.parent()?.parent()
+}
+
+/// Checks that the app in `archive` is signed as the running one is (`signer`).
+fn check_update_signer(shipped: &ShippedConfig, archive: &Path) -> Result<(), String> {
+    let running_app = bundle_of_exe(&shipped.exe)
+        .ok_or_else(|| "Cannot locate the installed Bruk.app bundle.".to_owned())?;
+    signer::check_update_signed_like(archive, running_app)
 }
 
 fn check_with_config(
@@ -441,7 +486,8 @@ fn download_update_into(
 
 /// Replaces the installed `Bruk.app` with the downloaded archive, invoking `before_swap` right
 /// before replacing the bundle (e.g. `nsh_core::restart::remember_program`) so the caller can
-/// immediately restart into the updated binary.
+/// immediately restart into the updated binary. Refuses in a bundle with no key to check manifests
+/// with, and refuses an app that isn't signed as the running one is (`signer`).
 /// Blocking; call from a background thread.
 pub fn install_downloaded_update(
     archive_path: &Path,
@@ -450,11 +496,23 @@ pub fn install_downloaded_update(
     let shipped = load_shipped_config()?.ok_or_else(|| {
         "Cannot install update: Bruk is not running from a packaged .app bundle.".to_owned()
     })?;
+    install_shipped_update(&shipped, archive_path, before_swap)
+}
+
+fn install_shipped_update(
+    shipped: &ShippedConfig,
+    archive_path: &Path,
+    before_swap: impl FnOnce(),
+) -> Result<(), String> {
+    require_public_key(&shipped.config, "install update")?;
     let installation = Installation::of(&shipped.exe, &shipped.config.id, &shipped.raw)
         .ok_or_else(|| "Cannot locate the installed Bruk.app bundle.".to_owned())?;
 
     // Drop any previously staged on-quit update before installing immediately.
     clear_staged_update();
+
+    check_update_signer(shipped, archive_path)
+        .map_err(|err| format!("Could not install update: {err}"))?;
 
     // Capture the original bundle path BEFORE swapping directories, since renaming the running
     // `.app` causes `current_exe()` to point at the moved/deleted bundle.
@@ -469,7 +527,8 @@ pub fn install_downloaded_update(
 }
 
 /// Unpacks and verifies the downloaded archive next to `Bruk.app` so it can be swapped in
-/// cleanly when the user quits (`finish_staged_update_on_quit`).
+/// cleanly when the user quits (`finish_staged_update_on_quit`). Refuses as
+/// `install_downloaded_update` does.
 /// Blocking; call from a background thread.
 pub fn stage_downloaded_update_for_quit(
     version: String,
@@ -478,10 +537,22 @@ pub fn stage_downloaded_update_for_quit(
     let shipped = load_shipped_config()?.ok_or_else(|| {
         "Cannot stage update: Bruk is not running from a packaged .app bundle.".to_owned()
     })?;
+    stage_shipped_update(&shipped, version, archive_path)
+}
+
+fn stage_shipped_update(
+    shipped: &ShippedConfig,
+    version: String,
+    archive_path: PathBuf,
+) -> Result<(), String> {
+    require_public_key(&shipped.config, "stage update")?;
     let installation = Installation::of(&shipped.exe, &shipped.config.id, &shipped.raw)
         .ok_or_else(|| "Cannot locate the installed Bruk.app bundle.".to_owned())?;
 
     clear_staged_update();
+
+    check_update_signer(shipped, &archive_path)
+        .map_err(|err| format!("Could not stage update for quit: {err}"))?;
 
     let staged = installation
         .stage(&archive_path)
@@ -1219,6 +1290,130 @@ mod tests {
         assert!(is_dev_build(&config_for("0.0.0")));
         assert!(!is_dev_build(&config_for("0.1.0")));
         assert!(!is_dev_build(&config_for("1.0.0")));
+    }
+
+    /// A shipped `nsh-updater.json` of version `version`, with `TEST_PUBLIC_KEY` when `keyed`.
+    fn shipped_config_json(version: &str, keyed: bool) -> Vec<u8> {
+        let mut json = serde_json::json!({
+            "id": "dev.frithuz.bruk",
+            "version": version,
+            "github": "frithuz/Bruk",
+        });
+        if keyed {
+            json["publicKey"] = TEST_PUBLIC_KEY.into();
+        }
+        serde_json::to_vec(&json).unwrap()
+    }
+
+    fn shipped_config(raw: Vec<u8>, exe: PathBuf) -> ShippedConfig {
+        let config = Config::parse(&raw).unwrap();
+        ShippedConfig { raw, config, exe }
+    }
+
+    #[test]
+    fn a_release_without_a_public_key_does_not_check_for_updates() {
+        let config_for = |version: &str, keyed: bool| {
+            Config::parse(&shipped_config_json(version, keyed)).unwrap()
+        };
+
+        assert_eq!(
+            why_updates_are_off(&config_for("0.2.0", false)),
+            Some(NO_PUBLIC_KEY_REASON)
+        );
+        assert_eq!(why_updates_are_off(&config_for("0.2.0", true)), None);
+        assert_eq!(
+            why_updates_are_off(&config_for("0.0.0", false)),
+            Some(DEV_BUILD_REASON)
+        );
+    }
+
+    #[test]
+    fn a_release_without_a_public_key_installs_no_update() {
+        let tmp = TempDir::new().unwrap();
+        let archive = tmp.path().join("update.tar.gz");
+        fs::write(&archive, "archive").unwrap();
+        let shipped = shipped_config(
+            shipped_config_json("0.2.0", false),
+            PathBuf::from("/Applications/Bruk.app/Contents/MacOS/Bruk"),
+        );
+
+        let mut swapped = false;
+        let err = install_shipped_update(&shipped, &archive, || swapped = true).unwrap_err();
+        assert_eq!(
+            err,
+            "Cannot install update: this build has no key to verify updates with."
+        );
+        assert!(!swapped);
+
+        let err = stage_shipped_update(&shipped, "0.3.0".to_owned(), archive.clone()).unwrap_err();
+        assert_eq!(
+            err,
+            "Cannot stage update: this build has no key to verify updates with."
+        );
+        assert_eq!(fs::read(&archive).unwrap(), b"archive");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_update_signed_by_someone_else_is_refused_now_and_at_quit() {
+        use signer::test_apps::{bruk_app, tar_gz};
+
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        let raw = shipped_config_json("0.1.0", true);
+        let installed = bruk_app(&apps, &raw, "1", true);
+        let shipped = shipped_config(raw.clone(), installed.join("Contents/MacOS/Bruk"));
+        // Bruk's id and layout, but signed by someone else: ad hoc, as anyone can.
+        let other = bruk_app(&tmp.path().join("build"), &raw, "2", true);
+        let archive = tar_gz(&other, &tmp.path().join("update.tar.gz"));
+
+        let mut swapped = false;
+        let err = install_shipped_update(&shipped, &archive, || swapped = true).unwrap_err();
+        assert!(
+            err.starts_with(
+                "Could not install update: it isn't signed by the developer who signed this copy"
+            ),
+            "{err}"
+        );
+        assert!(!swapped);
+
+        let err = stage_shipped_update(&shipped, "0.2.0".to_owned(), archive.clone()).unwrap_err();
+        assert!(
+            err.starts_with(
+                "Could not stage update for quit: it isn't signed by the developer who signed"
+            ),
+            "{err}"
+        );
+
+        // The installed app is as it was, with nothing staged beside it.
+        let plist = fs::read_to_string(installed.join("Contents/Info.plist")).unwrap();
+        assert!(plist.contains("<string>1</string>"), "{plist}");
+        let beside: Vec<_> = fs::read_dir(&apps)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(beside, ["Bruk.app"]);
+        assert!(archive.is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_update_signed_as_the_running_app_is_installs() {
+        use signer::test_apps::{bruk_app, tar_gz};
+
+        let tmp = TempDir::new().unwrap();
+        let raw = shipped_config_json("0.1.0", true);
+        let installed = bruk_app(&tmp.path().join("Applications"), &raw, "1", true);
+        let shipped = shipped_config(raw, installed.join("Contents/MacOS/Bruk"));
+        // The app as it was signed: a release would be a newer build signed by the same team.
+        let archive = tar_gz(&installed, &tmp.path().join("update.tar.gz"));
+
+        let mut swapped = false;
+        install_shipped_update(&shipped, &archive, || swapped = true).unwrap();
+        assert!(swapped);
+        assert!(installed.join("Contents/MacOS/Bruk").is_file());
+        assert!(!archive.exists());
     }
 
     #[test]

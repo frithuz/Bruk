@@ -80,3 +80,29 @@ and as a chat turn, so a change to a module or to the host's policy shows in eac
 
 A commit can carry a `Version-Bump` trailer (`Major`, `Minor` or `Patch`) with one or more
 `Changelog` trailers; CI checks them, and releases take their version and release notes from them.
+
+The release workflow needs these Actions variables and secrets. The build job runs in the
+`Mac App Signing` environment, and the jobs that read and write GitHub Releases in `GitHub Release`;
+each value can be set on the environment or on the repository.
+
+- `Mac App Signing`:
+  - `CERTIFICATE_P12` and `CERTIFICATE_PASSWORD` (secrets): the Developer ID Application
+    certificate as a base64 `.p12`, and its password. `SIGNING_IDENTITY` (variable) names it for
+    `codesign`.
+  - `API_KEY_P8` (secret), `API_KEY_ID` and `API_ISSUER_ID` (variables): the App Store Connect API
+    key that notarizes the DMG.
+  - `UPDATER_PUBLIC_KEY` (variable) and `UPDATER_SIGNING_KEY` (secret), required: the key pair from
+    `nsh keygen` that update manifests are checked against and signed with. The job fails before
+    packaging without either. The public key stays out of the repository: the job writes it into
+    `nsh.json`, and the app reads it from the `nsh-updater.json` that `nsh package` makes from
+    that.
+- `GitHub Release`: `RELEASE_TOKEN` (secret), a token that can create, edit and publish releases.
+- `PNPR_TOKEN` (secret), for the jobs that set up Rust: access to the sccache cache on
+  registry.frithuz.dev. Without it they build without the remote cache.
+
+The app checks each update's manifest against the key it was built with, and requires the new app to
+satisfy its own designated requirement, which names its identifier and the Developer ID team that
+signed it. So an installed app keeps the key and the team it shipped with. After changing
+`UPDATER_PUBLIC_KEY`, older installs refuse new manifests unless one more release is signed with the
+old key; after changing the signing team, they refuse the new team's apps. Either way, people can
+reinstall from the DMG.
