@@ -2557,23 +2557,11 @@ fn execute_loop(
 
     ctx.loop_attempt = None;
     match lp.on_exhausted {
-        LoopExhaustedAction::GoToFallbackStep => {
-            if let Some(fallback) = fallback
-                && let Err(RunnerError::Held(mut at)) =
-                    execute_node(cursor, fallback, ctx, None, None)
-            {
-                at.frames.push(ResumeFrame::LoopFallback);
-                return Err(RunnerError::Held(at));
-            }
-            Err(RunnerError::Process(format!(
-                "loop '{}' exhausted {max_attempts} attempts",
-                lp.name
-            )))
-        }
-        LoopExhaustedAction::FailRun => Err(RunnerError::Process(format!(
-            "loop '{}' exhausted {max_attempts} attempts",
-            lp.name
-        ))),
+        LoopExhaustedAction::GoToFallbackStep => match fallback {
+            Some(fallback) => run_loop_fallback(cursor, lp, fallback, ctx, max_attempts),
+            None => Err(loop_exhausted(lp, max_attempts)),
+        },
+        LoopExhaustedAction::FailRun => Err(loop_exhausted(lp, max_attempts)),
         LoopExhaustedAction::AskApproval => execute_approval_gate(
             cursor,
             &format!("{}_exhausted", lp.id),
@@ -2585,6 +2573,83 @@ fn execute_loop(
             ctx,
         ),
         LoopExhaustedAction::ContinueNext => Ok(last_capture),
+    }
+}
+
+/// Why a run fails when its loop `lp` ran out of its `max_attempts` without passing.
+fn loop_exhausted(lp: &LoopNodeDef, max_attempts: u32) -> RunnerError {
+    RunnerError::Process(format!(
+        "loop '{}' exhausted {max_attempts} attempts",
+        lp.name
+    ))
+}
+
+/// Runs `fallback`, the step of the loop `lp` for when it runs out of its `max_attempts` (to
+/// report on the issue, say), and then fails the run with the loop's reason: the run never goes
+/// on from it. The last step the run started, the fallback step itself unless it started none,
+/// says so in its transcript. A fallback step that fails says so there too, and in the run's
+/// error beside the loop's reason. A fallback step held or stopped holds or stops the run, as
+/// any step does.
+fn run_loop_fallback(
+    cursor: &mut ExecutionCursor<'_>,
+    lp: &LoopNodeDef,
+    fallback: &WorkflowNodeDef,
+    ctx: &mut TemplateContext,
+    max_attempts: u32,
+) -> Result<StepOutputCapture, RunnerError> {
+    let failure = match execute_node(cursor, fallback, ctx, None, None) {
+        Err(RunnerError::Held(mut at)) => {
+            at.frames.push(ResumeFrame::LoopFallback);
+            return Err(RunnerError::Held(at));
+        }
+        Err(RunnerError::Stopped) => return Err(RunnerError::Stopped),
+        Ok(_) => None,
+        Err(err) => Some(cursor.redactor.redact(&process_failure(&err))),
+    };
+    let ran_out = format!(
+        "'{}' ran out of its {max_attempts} attempt{}, so its fallback step '{}' ran",
+        lp.name,
+        if max_attempts == 1 { "" } else { "s" },
+        fallback.name()
+    );
+    let (message, error) = match &failure {
+        None => (
+            format!("{ran_out}. The run stops here, failed."),
+            loop_exhausted(lp, max_attempts),
+        ),
+        Some(reason) => {
+            log::warn!(
+                "workflow.loop.fallback_failed run_id={} loop={} step={:?} err={reason}",
+                cursor.request.run_id,
+                lp.id,
+                fallback.id(),
+            );
+            (
+                format!("{ran_out}, and it failed: {reason}. The run stops here, failed."),
+                RunnerError::Process(format!(
+                    "loop '{}' exhausted {max_attempts} attempts; its fallback step '{}' failed: \
+                     {reason}",
+                    lp.name,
+                    fallback.name()
+                )),
+            )
+        }
+    };
+    if let Some(step_index) = cursor.next_step_index.checked_sub(1) {
+        let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+            step_index,
+            entry: StepTranscriptEntry::Notice { message },
+        });
+    }
+    Err(error)
+}
+
+/// What `err` says went wrong, without the "process execution failed" every process error's
+/// message starts with.
+fn process_failure(err: &RunnerError) -> String {
+    match err {
+        RunnerError::Process(reason) => reason.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -5644,6 +5709,221 @@ mod tests {
         }
         assert_eq!(view.loop_wait, None);
         assert!(view.steps.iter().all(|step| step.next_callout.is_none()));
+    }
+
+    /// A loop of two attempts that never passes, with `fallback` for when it runs out, as the
+    /// built-in "Fix until tests pass" has, and a step after it.
+    fn loop_with_fallback(fallback: WorkflowNodeDef) -> Vec<WorkflowNodeDef> {
+        vec![
+            WorkflowNodeDef::Loop(LoopNodeDef {
+                id: "fix".to_owned(),
+                name: "Fix".to_owned(),
+                repeat: LoopRepeatMode::UntilCheckPasses,
+                max_attempts: 2,
+                wait_between: LoopWaitBetween::None,
+                pass_previous_outputs: false,
+                discard_file_changes: false,
+                exit_conditions: Vec::new(),
+                on_exhausted: LoopExhaustedAction::GoToFallbackStep,
+                fallback: Some(Box::new(fallback)),
+                steps: vec![shell_step("check", "exit 1")],
+            }),
+            shell_step("after", "echo after > after.txt"),
+        ]
+    }
+
+    /// The fallback step "Report failure", commenting on the issue.
+    fn report_failure_step() -> WorkflowNodeDef {
+        WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+            id: "report".to_owned(),
+            name: "Report failure".to_owned(),
+            body: "Out of attempts".to_owned(),
+        })
+    }
+
+    /// How the step at `step_index` finished.
+    fn step_status(events: &[RunnerEvent], step_index: usize) -> Option<RunStepStatus> {
+        events.iter().find_map(|e| match e {
+            RunnerEvent::StepFinished {
+                step_index: index,
+                status,
+                ..
+            } if *index == step_index => Some(*status),
+            _ => None,
+        })
+    }
+
+    /// The notices in the transcript of the step at `step_index`.
+    fn step_notices(events: &[RunnerEvent], step_index: usize) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::TranscriptAppended {
+                    step_index: index,
+                    entry: StepTranscriptEntry::Notice { message },
+                } if *index == step_index => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A loop out of attempts runs its fallback step and then fails the run with the loop's
+    /// reason, never going on to the step after it; the fallback step's transcript says so
+    /// (BRUK-146).
+    #[test]
+    fn a_loops_fallback_step_runs_and_then_the_run_fails_with_the_loops_reason() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut req = tool_only_request(
+            &repo,
+            loop_with_fallback(report_failure_step()),
+            temp.path().join("rt"),
+        );
+        let issues = fake_issues(None, None);
+        let _host = with_issue_source(&mut req, temp.path(), Arc::clone(&issues));
+
+        let events = run_to_end(req);
+
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        assert_eq!(
+            run_error(&events).as_deref(),
+            Some("process execution failed: loop 'Fix' exhausted 2 attempts")
+        );
+        assert_eq!(
+            *issues.calls.lock().unwrap(),
+            ["comment repo#7: Out of attempts"]
+        );
+        // Two attempts, then the fallback step, and nothing after it.
+        assert_eq!(steps_started(&events), 3, "{events:#?}");
+        assert_eq!(step_status(&events, 2), Some(RunStepStatus::Done));
+        assert_eq!(
+            step_notices(&events, 2),
+            [
+                "'Fix' ran out of its 2 attempts, so its fallback step 'Report failure' ran. The \
+              run stops here, failed."
+            ]
+        );
+        assert!(
+            !events.iter().any(
+                |e| matches!(e, RunnerEvent::StepStarted { step_id, .. } if step_id == "after")
+            ),
+            "the step after the loop ran"
+        );
+
+        let mut view = WorkflowRunViewData::empty("repo", "Fix");
+        for event in &events {
+            apply_runner_event_to_view_data(&mut view, event);
+        }
+        assert_eq!(view.execution_state, RunExecutionState::Failed);
+        assert_eq!(view.steps[2].title, "Report failure");
+        assert!(matches!(
+            view.steps[2].transcript.last(),
+            Some(StepTranscriptEntry::Notice { message })
+                if message.contains("fallback step 'Report failure' ran")
+        ));
+    }
+
+    /// A fallback step that fails says so in its transcript and in the run's error, beside the
+    /// loop's reason, rather than the run reporting only the loop (BRUK-146).
+    #[test]
+    fn a_loops_fallback_step_that_fails_is_reported_beside_the_loops_reason() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut req = tool_only_request(
+            &repo,
+            loop_with_fallback(report_failure_step()),
+            temp.path().join("rt"),
+        );
+        let issues = fake_issues(Some("the tracker is down"), None);
+        let _host = with_issue_source(&mut req, temp.path(), Arc::clone(&issues));
+
+        let events = run_to_end(req);
+
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        let error = run_error(&events).unwrap_or_default();
+        assert!(
+            error.starts_with(
+                "process execution failed: loop 'Fix' exhausted 2 attempts; its fallback step \
+                 'Report failure' failed: "
+            ) && error.contains("the tracker is down"),
+            "{error}"
+        );
+        assert_eq!(steps_started(&events), 3, "{events:#?}");
+        assert_eq!(step_status(&events, 2), Some(RunStepStatus::Failed));
+        let notices = step_notices(&events, 2);
+        assert!(
+            notices.len() == 1
+                && notices[0].starts_with(
+                    "'Fix' ran out of its 2 attempts, so its fallback step 'Report failure' \
+                     ran, and it failed: "
+                )
+                && notices[0].contains("the tracker is down")
+                && notices[0].ends_with(". The run stops here, failed."),
+            "{notices:?}"
+        );
+        assert!(
+            !events.iter().any(
+                |e| matches!(e, RunnerEvent::StepStarted { step_id, .. } if step_id == "after")
+            ),
+            "the step after the loop ran"
+        );
+    }
+
+    /// A shell fallback step that fails is reported the same way, with its exit status.
+    #[test]
+    fn a_loops_failing_shell_fallback_step_is_reported_with_its_exit_status() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let events = run_to_end(tool_only_request(
+            &repo,
+            loop_with_fallback(shell_step("report", "exit 3")),
+            temp.path().join("rt"),
+        ));
+
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        assert_eq!(
+            run_error(&events).as_deref(),
+            Some(
+                "process execution failed: loop 'Fix' exhausted 2 attempts; its fallback step \
+                 'report' failed: shell step 'report' exited with status 3"
+            )
+        );
+        assert_eq!(step_status(&events, 2), Some(RunStepStatus::Failed));
+        assert_eq!(
+            step_notices(&events, 2),
+            [
+                "'Fix' ran out of its 2 attempts, so its fallback step 'report' ran, and it failed: \
+              shell step 'report' exited with status 3. The run stops here, failed."
+            ]
+        );
+    }
+
+    /// Stop while a loop's fallback step runs stops the run, as it does at any other step.
+    #[test]
+    fn stop_during_a_loops_fallback_step_stops_the_run() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let req = tool_only_request(
+            &repo,
+            loop_with_fallback(shell_step("report", "sleep 30")),
+            temp.path().join("rt"),
+        );
+
+        let started = Instant::now();
+        let events = run_with(req, |control, event| {
+            if matches!(event, RunnerEvent::StepStarted { step_id, .. } if step_id == "report") {
+                control.stop();
+            }
+        });
+
+        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
+        assert_eq!(run_status(&events), Some(RunExecutionState::Stopped));
+        assert_eq!(run_error(&events), None);
+        assert!(step_notices(&events, 2).is_empty(), "{events:#?}");
     }
 
     /// While a loop waits before its next attempt, the run's state and the inspector of the step it

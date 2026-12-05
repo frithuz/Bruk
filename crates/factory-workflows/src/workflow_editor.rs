@@ -404,9 +404,13 @@ impl EditorLoopBlock {
             .join(" && ")
     }
 
+    /// What the loop's card says it does once out of attempts. A fallback step runs and then the
+    /// run stops, as the fallback card says.
     pub fn exhausted_prefix_and_target(&self) -> (&'static str, String) {
         match self.on_exhausted {
-            LoopExhaustedAction::GoToFallbackStep => ("Go to", self.fallback.name.clone()),
+            LoopExhaustedAction::GoToFallbackStep => {
+                ("Run", format!("{}, then stop", self.fallback.name))
+            }
             LoopExhaustedAction::FailRun => ("Action", "Fail workflow run".to_owned()),
             LoopExhaustedAction::AskApproval => ("Action", "Wait for approval".to_owned()),
             LoopExhaustedAction::ContinueNext => ("Action", "Continue to next step".to_owned()),
@@ -2757,7 +2761,7 @@ mod tests {
         );
         assert_eq!(
             loop_block.exhausted_prefix_and_target(),
-            ("Go to", "Report failure".to_owned())
+            ("Run", "Report failure, then stop".to_owned())
         );
         assert!(loop_block.pass_previous_outputs);
         assert!(!loop_block.discard_file_changes);

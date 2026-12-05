@@ -851,6 +851,7 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Shell · npm test"));
     assert!(app.screen().shows("steps.run_tests.exit_code = 0"));
     assert!(app.screen().shows("Out of attempts"));
+    assert!(app.screen().shows("Report failure, then stop"));
     assert!(app.screen().shows("If out of attempts"));
     assert!(app.screen().shows("Report failure"));
     assert!(app.screen().shows("Comment on issue · stop run"));
@@ -885,7 +886,8 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
             .shows("Discard file changes before each attempt")
     );
     assert!(app.screen().shows("If attempts run out"));
-    assert!(app.screen().shows("Go to step: Report failure"));
+    assert!(app.screen().shows("Run a step, then stop"));
+    assert!(!app.screen().shows("Go to step"));
 
     // Filter the step palette and clear it back.
     app.type_text("id:wfe-palette-search", "Waits for a person")

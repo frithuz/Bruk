@@ -182,9 +182,13 @@ set, `five_seconds`, `fifteen_seconds`, `thirty_seconds` or `one_minute`) is how
 before each attempt after the first, which its run view and the step's inspector say meanwhile
 ("Waiting 30 s before attempt 2"). Stop ends the wait at once. A held run that goes on at the start
 of an attempt, even after Bruk restarted, starts it without waiting again. Out of attempts, it does
-what `on_exhausted` says: `fail_run` (unless set), `go_to_fallback_step` (runs its `fallback` step,
-and then the run fails), `ask_approval` (waits in the Inbox for you to let the run go on or stop it)
-or `continue_next`.
+what `on_exhausted` says: `fail_run` (unless set), `go_to_fallback_step` (the editor's "Run a step,
+then stop": runs its `fallback` step, to comment on the issue, say, and then the run fails with the
+loop's reason, without going on to the steps after the loop), `ask_approval` (waits in the Inbox
+for you to let the run go on or stop it) or `continue_next`. The fallback step's transcript says the
+loop ran out and the run stops there. A fallback step that fails says so there too, and the run's error gives
+its error beside the loop's ("loop 'Fix until tests pass' exhausted 5 attempts; its fallback step
+'Report failure' failed: …"). Stopping the run during the fallback step stops it, as at any step.
 
 ## Composites
 

@@ -2208,7 +2208,6 @@ fn loop_between_attempts_section(
 
 fn loop_on_exhausted_select(loop_id: String) -> impl IntoElement {
     let id_label = loop_id.clone();
-    let id_items = loop_id.clone();
     let id_val = loop_id.clone();
     let id_chg = loop_id;
 
@@ -2229,8 +2228,8 @@ fn loop_on_exhausted_select(loop_id: String) -> impl IntoElement {
             text(move || {
                 store::active_workflow_editor()
                     .find_loop(&id_label)
-                    .map(|l| l.on_exhausted.label(&l.fallback.name))
-                    .unwrap_or_else(|| "Go to step: Report failure".to_owned())
+                    .map_or(LoopExhaustedAction::GoToFallbackStep, |l| l.on_exhausted)
+                    .label()
             })
             .text_size(px(12.5))
             .text_color(palette::text_primary()),
@@ -2242,13 +2241,9 @@ fn loop_on_exhausted_select(loop_id: String) -> impl IntoElement {
         .accessibility_label("If attempts run out")
         .w_full()
         .items(move || {
-            let fallback_name = store::active_workflow_editor()
-                .find_loop(&id_items)
-                .map(|l| l.fallback.name.clone())
-                .unwrap_or_else(|| "Report failure".to_owned());
             LoopExhaustedAction::ALL
                 .iter()
-                .map(|action| SelectItem::new(action.value(), action.label(&fallback_name)))
+                .map(|action| SelectItem::new(action.value(), action.label()))
                 .collect::<Vec<_>>()
         })
         .value(move || {
