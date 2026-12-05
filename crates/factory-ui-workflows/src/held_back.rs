@@ -8,7 +8,7 @@ use factory_store as store;
 use factory_ui_kit::{icons, palette};
 
 /// A banner saying why new runs of a workflow are held back, with what gives it back (adding the
-/// agent, Preferences › Modules, or the agent's page) and `note` under the message. Its parts'
+/// agent, Settings › Modules, or the agent's page) and `note` under the message. Its parts'
 /// test ids start with `prefix`: `<prefix>-held-banner`, `<prefix>-held-state`,
 /// `<prefix>-held-message`, and `<prefix>-held-add-agent`, `-open-modules` or `-open-agent`.
 pub(crate) fn held_back_banner(

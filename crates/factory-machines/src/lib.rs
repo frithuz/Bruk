@@ -180,7 +180,7 @@ impl MachineAgentKind {
 }
 
 /// Full local or remote machine record displayed in the Machines master-detail view
-/// and configured in Preferences › Machines.
+/// and configured in Settings › Machines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineRecord {
     pub id: u64,
@@ -259,7 +259,7 @@ impl MachineRecord {
         }
     }
 
-    /// Formatted host key summary row shown in Preferences › Machines › Access.
+    /// Formatted host key summary row shown in Settings › Machines › Access.
     pub fn host_key_summary(&self) -> String {
         if self.is_local {
             "Local IPC · no SSH host key".to_owned()
@@ -271,7 +271,7 @@ impl MachineRecord {
         }
     }
 
-    /// Formatted SSH key label shown in Preferences › Machines › SSH key.
+    /// Formatted SSH key label shown in Settings › Machines › SSH key.
     pub fn ssh_key_in_use_label(&self) -> String {
         if self.is_local {
             "Direct IPC · no SSH key".to_owned()
@@ -280,7 +280,7 @@ impl MachineRecord {
         }
     }
 
-    /// Detailed schema comparison line shown in Preferences › Machines › Bruk core.
+    /// Detailed schema comparison line shown in Settings › Machines › Bruk core.
     pub fn data_schema_detail(&self, bruk_schema: u32) -> String {
         if self.is_local {
             return format!("{} · bundled with this app · in sync", self.core_schema);

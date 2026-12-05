@@ -115,7 +115,7 @@ impl WorkflowStepHandler for ModelCall {
         else {
             notices::no_key(ctx);
             return Err(ModuleError::invalid_input(
-                "No OpenRouter key is picked. Pick yours under Preferences › Modules › OpenRouter, or on the step.",
+                "No OpenRouter key is picked. Pick yours under Settings › Modules › OpenRouter, or on the step.",
             ));
         };
         let key = match key::read_picked(ctx, reference) {
@@ -191,7 +191,7 @@ fn step_schema() -> SettingsSchema {
                 inputs::MODEL,
                 "Model",
                 FieldKind::Text {
-                    placeholder: Some("The default from Preferences › Modules › OpenRouter".to_owned()),
+                    placeholder: Some("The default from Settings › Modules › OpenRouter".to_owned()),
                     multiline: false,
                 },
             )
@@ -258,7 +258,7 @@ fn step_schema() -> SettingsSchema {
             inputs::API_KEY,
             "API key",
             FieldKind::SecretPicker {
-                placeholder: Some("The key from Preferences › Modules › OpenRouter".to_owned()),
+                placeholder: Some("The key from Settings › Modules › OpenRouter".to_owned()),
             },
         )
         .with_description("Pick another of Bruk's secrets for this step only."),

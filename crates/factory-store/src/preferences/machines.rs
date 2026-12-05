@@ -1,4 +1,4 @@
-//! Preferences › Machines: each remote machine's connection, core and the projects it may work on.
+//! Settings › Machines: each remote machine's connection, core and the projects it may work on.
 
 use factory_machines::{
     CoreUpdatePolicy, MachineAgentKind, MachinePlatform, MachineRecord, NewMachineDraft,

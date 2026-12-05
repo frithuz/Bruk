@@ -73,7 +73,7 @@ impl WorkflowHold {
                 "Turn the module on to run this workflow."
             }
             ChatLock::Frozen(FrozenChat::NoModule(_)) => {
-                "Preferences \u{203a} Modules says why a module didn't load."
+                "Settings \u{203a} Modules says why a module didn't load."
             }
             ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
                 "This workflow runs once it offers the model again, or with a model it offers."
@@ -111,7 +111,7 @@ impl WorkflowHold {
         format!("'{}' {state}. {}", self.workflow_name, self.message())
     }
 
-    /// What gives the workflow back, besides waiting: adding the agent, Preferences › Modules, or
+    /// What gives the workflow back, besides waiting: adding the agent, Settings › Modules, or
     /// the agent's page. Nothing gives back a model the agent no longer lists.
     pub fn action(&self) -> Option<ChatLockAction> {
         self.lock.action()

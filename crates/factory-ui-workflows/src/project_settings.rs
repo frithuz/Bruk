@@ -2089,7 +2089,7 @@ fn providers_tab() -> impl IntoElement {
                         if accounts.is_empty() {
                             accounts_card = accounts_card.child(card_divider()).child(static_row(
                                 "Agents",
-                                "None added yet · Add one in Preferences".to_owned(),
+                                "None added yet · Add one in Settings".to_owned(),
                                 false,
                             ));
                         }
@@ -2097,7 +2097,7 @@ fn providers_tab() -> impl IntoElement {
                             accounts_card = accounts_card.child(card_divider()).child(static_row(
                                 account.provider.label(),
                                 format!(
-                                    "{} · Inherited from Preferences",
+                                    "{} · Inherited from Settings",
                                     prefs.agent_list_subtitle(account)
                                 ),
                                 false,
@@ -2107,7 +2107,7 @@ fn providers_tab() -> impl IntoElement {
                     })
                     .child(view().flex_row().justify_end().child(secondary_button(
                         "ps-open-provider-prefs",
-                        "Open Provider Preferences...",
+                        "Open Provider Settings…",
                         || {
                             store::open_preferences_tab(factory_config::PreferencesTab::Providers);
                         },
@@ -3077,7 +3077,7 @@ fn agents_and_limits_tab() -> impl IntoElement {
                 .child(card_divider())
                 .child(setting_row(
                     "Subagents at once",
-                    "How many subagents one agent step or chat reply runs at the same time in this project; more wait their turn. Default follows Preferences, and stepping below 1 goes back to it. A workflow can set its own.",
+                    "How many subagents one agent step or chat reply runs at the same time in this project; more wait their turn. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
                     stepper_control(
                         match settings.max_concurrent_subagents {
                             Some(limit) => limit.to_string(),

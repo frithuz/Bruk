@@ -146,7 +146,7 @@ pub fn issue_source_unavailable(source: &IssueSourceKind) -> Option<String> {
     };
     Some(match host.module_for_issue_source(id) {
         Some(module) => format!(
-            "The {} module, which this source comes from, is turned off. Turn it on in Preferences \u{203a} Modules.",
+            "The {} module, which this source comes from, is turned off. Turn it on in Settings \u{203a} Modules.",
             module.manifest.name
         ),
         None => format!("No module provides the issue source `{id}` any more. Pick another."),

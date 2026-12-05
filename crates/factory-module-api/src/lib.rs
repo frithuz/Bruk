@@ -5,7 +5,7 @@
 //! - [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to,
 //!   configure, and run sessions with;
 //! - [`ModuleSettingsHandler`] (`settings.pane`): a settings page under the module in
-//!   Preferences › Modules, drawn by Bruk from a declarative [`settings::SettingsSchema`];
+//!   Settings › Modules, drawn by Bruk from a declarative [`settings::SettingsSchema`];
 //! - [`definitions::DefinitionBundle`] (`definitions`): agents, composites, workflows and skills
 //!   written as data, which Bruk adds to every project's catalog below the repository's own;
 //! - [`issues::IssueSourceProvider`] (`issues.backend`): an issue tracker a project can take its
@@ -32,8 +32,9 @@
 //!   the Workflow Editor, for the kinds of step it names ([`views::InspectorPanelContribution`],
 //!   [`steps::StepKind`]). Each carries the module's badge.
 //!
-//! Bruk's own agents (Claude, Codex, Antigravity) and its GitHub Issues source are modules built
-//! against this crate exactly as an external module would be, just compiled into the app.
+//! Bruk's own agents (Claude, Codex, Antigravity), its GitHub Issues source and OpenRouter's
+//! *Model call* step are modules built against this crate exactly as an external module would
+//! be, just compiled into the app.
 //!
 //! # Rules
 //!

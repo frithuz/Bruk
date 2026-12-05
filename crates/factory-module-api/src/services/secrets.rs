@@ -27,7 +27,7 @@ pub trait SecretsService: Send + Sync {
 
     /// The secret people picked in one of the module's
     /// [`FieldKind::SecretPicker`](crate::settings::FieldKind::SecretPicker) fields, by the
-    /// reference the field holds: one of the secrets Bruk keeps (Preferences › Secrets), read
+    /// reference the field holds: one of the secrets Bruk keeps (Settings › Secrets), read
     /// from the Keychain or the secret manager it comes from. `None` when no secret has that
     /// reference any more (it was deleted). Since API 0.2.
     ///

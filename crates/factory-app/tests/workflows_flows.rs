@@ -427,7 +427,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
 
     app.press("id:ps-tab-providers").unwrap();
     app.wait_for("Routing & credentials").unwrap();
-    assert!(app.screen().shows("Open Provider Preferences..."));
+    assert!(app.screen().shows("Open Provider Settings…"));
 
     app.press("id:ps-tab-workflows").unwrap();
     app.wait_for("Discovered workflows").unwrap();
@@ -724,7 +724,7 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
             .shows("Require approval before editing CI or deploy config")
     );
 
-    // Preferences › Advanced: no Verbose step logs.
+    // Settings › Advanced: no Verbose step logs.
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-tab-advanced").unwrap();
     app.press("id:prefs-tab-advanced").unwrap();

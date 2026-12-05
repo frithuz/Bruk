@@ -97,7 +97,7 @@ pub(crate) fn start_module_host() {
                     }),
                 )))
                 .with_handled_secrets(resolver.handled_secrets());
-            // The secrets people pick for modules on Preferences › Modules are read through this
+            // The secrets people pick for modules on Settings › Modules are read through this
             // folder's resolver.
             config =
                 config.with_picked_secrets(Arc::new(crate::module_pages::PickedFromBruk(resolver)));

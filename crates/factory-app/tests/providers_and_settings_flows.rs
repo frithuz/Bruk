@@ -1,4 +1,4 @@
-//! Headless Native Shell UI tests for the agents in Preferences › Providers, fonts, MCP, secrets,
+//! Headless Native Shell UI tests for the agents in Settings › Providers, fonts, MCP, secrets,
 //! and the Inbox item about the agents' move to their modules.
 //!
 //! No agent module loads in these tests (see `common::without_builtin_modules`); flows that run
@@ -45,7 +45,7 @@ fn project_settings_accounts(app: &nsh_testing::Headless) -> usize {
     app.screen()
         .texts()
         .iter()
-        .filter(|t| t.ends_with(" · Inherited from Preferences"))
+        .filter(|t| t.ends_with(" · Inherited from Settings"))
         .count()
 }
 
@@ -72,13 +72,10 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
         app.press("id:ps-tab-providers").unwrap();
         app.wait_for("Available accounts").unwrap();
         assert_eq!(project_settings_accounts(&app), 0);
-        assert!(
-            app.screen()
-                .shows("None added yet · Add one in Preferences")
-        );
+        assert!(app.screen().shows("None added yet · Add one in Settings"));
         assert!(!app.screen().matches("role:button[Codex]").unwrap());
 
-        // Preferences › Providers lists no agents, Claude included. (The main window goes back to
+        // Settings › Providers lists no agents, Claude included. (The main window goes back to
         // the Dashboard first: Project Settings' default provider picker shows Claude, the
         // project's default.)
         app.press_key("mod+shift+d").unwrap();
@@ -159,7 +156,7 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
                 screen
                     .texts()
                     .iter()
-                    .filter(|t| t.ends_with(" · Inherited from Preferences"))
+                    .filter(|t| t.ends_with(" · Inherited from Settings"))
                     .count()
                     == 3
             },
@@ -737,7 +734,7 @@ fn resetting_preferences_deletes_the_secrets_only_they_referred_to() {
     app.press("id:prefs-tab-advanced").unwrap();
     app.wait_for("id:prefs-reset-defaults").unwrap();
     app.press("id:prefs-reset-defaults").unwrap();
-    app.wait_for("Restored default preferences.").unwrap();
+    app.wait_for("Restored default settings.").unwrap();
 
     // The token and the manager's secret go, Keychain items and all; the app secret stays.
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();

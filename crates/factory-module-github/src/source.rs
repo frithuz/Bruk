@@ -87,7 +87,7 @@ impl IssueSourceProvider for GitHubIssues {
                 SelectChoice::new(settings::SIGN_IN_GH_CLI, "GitHub CLI (gh)")
                     .with_description("Your own `gh auth login`"),
                 SelectChoice::new(settings::SIGN_IN_TOKEN, "Personal access token")
-                    .with_description("One of the GitHub tokens in Preferences › Secrets"),
+                    .with_description("One of the GitHub tokens in Settings › Secrets"),
             ]),
         )
         .with_default(serde_json::Value::String(

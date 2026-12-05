@@ -47,7 +47,7 @@ pub enum NoHost {
 /// Why the host that is up doesn't run an agent's sessions ([`AgentModules::not_provided`]),
 /// for whoever says it in their own words: a run held for it says it as Bruk's settings would.
 /// As text, it says why and what to do: `"Claude runs through the Claude module, which is turned
-/// off. Turn it on in Preferences › Modules."`.
+/// off. Turn it on in Settings › Modules."`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotProvided {
     /// `provider` runs through the module named `module`, which is turned off.
@@ -68,7 +68,7 @@ impl fmt::Display for NotProvided {
         match self {
             Self::TurnedOff { provider, module } => write!(
                 f,
-                "{} runs through the {module} module, which is turned off. Turn it on in Preferences \u{203a} Modules.",
+                "{} runs through the {module} module, which is turned off. Turn it on in Settings \u{203a} Modules.",
                 provider.label()
             ),
             Self::NotLoaded { provider, failure } => {
@@ -226,7 +226,7 @@ impl AgentModules {
         }
         if let Some(module) = host.module_for_issue_source(source) {
             return Err(NoHost::Unavailable(format!(
-                "This project's issues come from the {} module, which is turned off. Turn it on in Preferences \u{203a} Modules.",
+                "This project's issues come from the {} module, which is turned off. Turn it on in Settings \u{203a} Modules.",
                 module.manifest.name
             )));
         }
@@ -272,7 +272,7 @@ impl AgentModules {
         }
         if let Some(module) = host.module_for_step_type(uses) {
             return Err(NoHost::Unavailable(format!(
-                "This step runs through the {} module, which is turned off. Turn it on in Preferences › Modules.",
+                "This step runs through the {} module, which is turned off. Turn it on in Settings › Modules.",
                 module.manifest.name
             )));
         }
@@ -475,7 +475,7 @@ mod tests {
         let modules = AgentModules::new(ModuleHostSlot::running(host), [agent("claude")]);
         assert_eq!(
             modules.unavailable(&agent("claude")).unwrap(),
-            "Claude runs through the Claude module, which is turned off. Turn it on in Preferences \u{203a} Modules."
+            "Claude runs through the Claude module, which is turned off. Turn it on in Settings \u{203a} Modules."
         );
         // Who asks gets the module's name rather than a message to take apart.
         let off = NotProvided::TurnedOff {

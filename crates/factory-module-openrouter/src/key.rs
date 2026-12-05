@@ -5,7 +5,7 @@ use factory_module_api::{ModuleContext, ModuleError, secret::SecretString};
 /// Why a picked key can't be used.
 #[derive(Debug)]
 pub(crate) enum KeyError {
-    /// No secret has the reference any more: it was deleted from Preferences › Secrets.
+    /// No secret has the reference any more: it was deleted from Settings › Secrets.
     Deleted,
     Empty,
     /// Bruk couldn't read it (the Keychain refused, say).
@@ -16,10 +16,10 @@ impl KeyError {
     pub(crate) fn into_module_error(self) -> ModuleError {
         match self {
             Self::Deleted => ModuleError::invalid_input(
-                "The OpenRouter key that was picked is no longer in Preferences › Secrets. Pick another under Preferences › Modules › OpenRouter.",
+                "The OpenRouter key that was picked is no longer in Settings › Secrets. Pick another under Settings › Modules › OpenRouter.",
             ),
             Self::Empty => ModuleError::invalid_input(
-                "The OpenRouter key that was picked is empty. Replace it in Preferences › Secrets.",
+                "The OpenRouter key that was picked is empty. Replace it in Settings › Secrets.",
             ),
             Self::Unreadable(err) => err,
         }

@@ -413,7 +413,7 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
                 "Turn the module on to retry the step."
             }
             ChatLock::Frozen(FrozenChat::NoModule(_)) => {
-                "Preferences \u{203a} Modules says why a module didn't load."
+                "Settings \u{203a} Modules says why a module didn't load."
             }
             ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
                 "Retry the step once it offers the model again."
@@ -456,7 +456,7 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
             "Turn the module on to resume, or restart fresh."
         }
         ChatLock::Frozen(FrozenChat::NoModule(_)) => {
-            "Preferences \u{203a} Modules says why a module didn't load. Or restart fresh."
+            "Settings \u{203a} Modules says why a module didn't load. Or restart fresh."
         }
         ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
             "Resume once it offers the model again, or restart fresh with a model it offers."
@@ -490,7 +490,7 @@ pub struct HeldRunBanner {
     /// Why it can't go on, naming the step it stopped before and what can't be reached, and what
     /// gives it back; or that it can. For a run that timed out, how long its step was quiet.
     pub message: String,
-    /// What gives it back, besides Resume and Restart Fresh: adding the agent, Preferences ›
+    /// What gives it back, besides Resume and Restart Fresh: adding the agent, Settings ›
     /// Modules, or the agent's page.
     pub action: Option<ChatLockAction>,
     /// Everything it needs is reachable again, so Resume goes on from where it stopped.

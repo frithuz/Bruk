@@ -114,7 +114,7 @@ nodes:
 | `description` | What it does. |
 | `draft` | `true` makes it a draft: marked Draft on the Workflows page, under its Drafts filter, and with its switch in Project Settings › Workflows off until turned on, so it starts no run. |
 | `inputs` | What a run of it is given, by name (see [Inputs](#inputs)). |
-| `max_concurrent_subagents` | How many [subagents](../agents/subagents.md) each of its agent steps runs at once, over Project Settings' and Preferences'. A whole number of at least 1, or the file doesn't load; more than 16 runs 16. |
+| `max_concurrent_subagents` | How many [subagents](../agents/subagents.md) each of its agent steps runs at once, over Project Settings' and Settings'. A whole number of at least 1, or the file doesn't load; more than 16 runs 16. |
 | `nodes` | Its steps, in order. |
 
 A file that still has `triggers:` loads, and Validate warns that it does nothing; saving the

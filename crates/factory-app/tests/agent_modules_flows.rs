@@ -1,5 +1,5 @@
 //! Headless Native Shell UI tests for flows that run an agent: each agent's page in
-//! Preferences › Providers, drawn from its agent module, and chats.
+//! Settings › Providers, drawn from its agent module, and chats.
 //!
 //! Every agent runs through its agent module, by way of the module host. The host is
 //! process-wide (each app start launches a new one and shuts the last one down), so the tests here
@@ -1741,7 +1741,7 @@ fn removing_an_agent_deletes_the_key_its_module_keeps_so_added_again_it_isnt_sig
     add_claude_again(&mut app);
 }
 
-/// Resetting Preferences takes every agent off the list, so their modules delete the keys they
+/// Resetting Settings takes every agent off the list, so their modules delete the keys they
 /// keep, and the message says so (BRUK-135).
 #[test]
 fn resetting_preferences_deletes_the_key_an_agents_module_keeps() {
@@ -1755,11 +1755,8 @@ fn resetting_preferences_deletes_the_key_an_agents_module_keeps() {
     app.wait_for_within("id:prefs-reset-defaults", WAIT)
         .unwrap();
     app.press("id:prefs-reset-defaults").unwrap();
-    app.wait_for_within(
-        &format!("Restored default preferences. {REMOVAL_NOTE}"),
-        WAIT,
-    )
-    .unwrap();
+    app.wait_for_within(&format!("Restored default settings. {REMOVAL_NOTE}"), WAIT)
+        .unwrap();
     wait_until(&mut app, "the module deleting the key", || {
         fake.kept_key().is_none()
     });
@@ -1768,7 +1765,7 @@ fn resetting_preferences_deletes_the_key_an_agents_module_keeps() {
     add_claude_again(&mut app);
 }
 
-/// Reset Preferences while Claude's module is off leaves the module to delete the key it keeps,
+/// Reset Settings while Claude's module is off leaves the module to delete the key it keeps,
 /// kept with Preferences, which it does as soon as it's turned on again (BRUK-157): added again,
 /// Claude isn't signed in with it.
 #[test]
@@ -1796,7 +1793,7 @@ fn resetting_preferences_while_an_agents_module_is_off_deletes_its_key_once_its_
         .unwrap();
     app.press("id:prefs-reset-defaults").unwrap();
     app.wait_for_within(
-        "Restored default preferences. Modules that are turned off, or still loading, delete what they keep for their agents once they load.",
+        "Restored default settings. Modules that are turned off, or still loading, delete what they keep for their agents once they load.",
         WAIT,
     )
     .unwrap();
@@ -3257,7 +3254,7 @@ fn antigravity_chats_stream_live_context_and_token_use() {
     );
 }
 
-// ---- Preferences › Modules -------------------------------------------------------------------
+// ---- Settings › Modules -------------------------------------------------------------------
 
 /// A module with a settings pane: which of Bruk's secrets it posts with, a region, and a button
 /// that shows what the module reads back from its saved settings.
@@ -3354,7 +3351,7 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
     ]);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
-    // A secret to pick, as Preferences › Secrets keeps it.
+    // A secret to pick, as Settings › Secrets keeps it.
     let token = factory_core::SecretRecord::new_keychain(
         "WEBHOOK_TOKEN",
         factory_core::SecretKind::Env {
@@ -3478,7 +3475,7 @@ fn project_settings_accounts(screen: &nsh_testing::Screen) -> usize {
     screen
         .texts()
         .iter()
-        .filter(|t| t.ends_with(" \u{b7} Inherited from Preferences"))
+        .filter(|t| t.ends_with(" \u{b7} Inherited from Settings"))
         .count()
 }
 
@@ -3526,7 +3523,7 @@ fn project_settings_leaves_out_an_agent_whose_module_is_turned_off() {
     .unwrap();
     assert!(
         app.screen()
-            .shows("None added yet \u{b7} Add one in Preferences")
+            .shows("None added yet \u{b7} Add one in Settings")
     );
     assert!(app.screen().matches("role:button[Claude]").unwrap());
 
@@ -3547,7 +3544,7 @@ fn project_settings_leaves_out_an_agent_whose_module_is_turned_off() {
     .unwrap();
 }
 
-/// Turns the fake module standing in for the agent `id` called `name` on or off in Preferences ›
+/// Turns the fake module standing in for the agent `id` called `name` on or off in Settings ›
 /// Modules, then closes Preferences.
 fn switch_agent_module(app: &mut Headless, id: &str, name: &str, on: bool) {
     app.press_key("mod+,").unwrap();
@@ -3601,7 +3598,7 @@ fn a_new_chat_offers_only_the_agents_whose_module_is_on() {
     // chat.
     switch_agent_module(&mut app, "codex", "Codex", false);
     app.wait_for_within(
-        "Turn on Claude's or Codex's module in Preferences \u{203a} Modules to start a chat.",
+        "Turn on Claude's or Codex's module in Settings \u{203a} Modules to start a chat.",
         WAIT,
     )
     .unwrap();
@@ -3610,10 +3607,8 @@ fn a_new_chat_offers_only_the_agents_whose_module_is_on() {
     app.type_text("id:chat-composer-input", "Hello there")
         .unwrap();
     app.press("id:chat-send-btn").unwrap();
-    app.wait_for(
-        "Turn on Claude's or Codex's module in Preferences \u{203a} Modules to start a chat",
-    )
-    .unwrap();
+    app.wait_for("Turn on Claude's or Codex's module in Settings \u{203a} Modules to start a chat")
+        .unwrap();
     assert!(!app.screen().matches("role:button[Hello there]").unwrap());
     // Open Modules goes where they're turned on.
     app.press("id:chat-new-open-modules").unwrap();
@@ -3771,7 +3766,7 @@ fn a_chat_freezes_while_its_agents_module_is_off_and_goes_on_once_its_back_on() 
     send_and_wait(&mut app, &claude, "Hello there", 1);
     let chat_id = only_chat_id(&db_path);
 
-    let frozen = "Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules, so this chat is frozen. Turn the module on to keep chatting, or start fresh.";
+    let frozen = "Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules, so this chat is frozen. Turn the module on to keep chatting, or start fresh.";
     switch_agent_module(&mut app, "claude", "Claude", false);
     wait_locked(&mut app, &chat_id, "Frozen", frozen);
     assert!(app.screen().matches("id:chat-start-fresh").unwrap());
@@ -4204,7 +4199,7 @@ fn a_workflow_whose_agents_module_is_off_starts_no_run_until_its_back_on() {
     app.wait_for_within("id:wfo-row-review-it-held", WAIT)
         .unwrap();
     app.press("id:wfo-row-review-it").unwrap();
-    let frozen = "Step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to run this workflow.";
+    let frozen = "Step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules. Turn the module on to run this workflow.";
     app.wait_for_within(frozen, WAIT).unwrap();
     let screen = app.screen();
     assert!(
@@ -4270,7 +4265,7 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
     wait_held(
         &mut app,
         "Frozen",
-        "Stopped before step 'Review': Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to resume, or restart fresh.",
+        "Stopped before step 'Review': Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules. Turn the module on to resume, or restart fresh.",
         "Frozen \u{b7} before step 3 of 4",
     );
     assert!(
@@ -4289,7 +4284,7 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
     // and the frozen run stays as it is.
     app.press("id:wf-held-restart-fresh").unwrap();
     app.wait_for_within(
-        "'review-it' is frozen. Step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to run this workflow.",
+        "'review-it' is frozen. Step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules. Turn the module on to run this workflow.",
         WAIT,
     )
     .unwrap();
@@ -5037,7 +5032,7 @@ fn an_issue_for_a_workflow_whose_module_is_off_waits_in_intake_and_starts_once_i
 
     switch_agent_module(&mut app, "claude", "Claude", false);
     sync_intake(&mut app);
-    let frozen = "Step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to run this workflow.";
+    let frozen = "Step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules. Turn the module on to run this workflow.";
     wait_held_back(&mut app, &db_path, &fake, "Frozen", frozen);
     assert!(
         app.screen()
@@ -5343,7 +5338,7 @@ fn a_modules_definitions_join_the_project_with_its_badge_until_it_is_turned_off(
     app.press("id:wfe-header-back").unwrap();
     app.wait_for("id:wfo-row-security-sweep").unwrap();
 
-    // Preferences › Modules says what it adds; turning it off takes it all away.
+    // Settings › Modules says what it adds; turning it off takes it all away.
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-tab-modules").unwrap();
     app.press("id:prefs-tab-modules").unwrap();
@@ -5489,7 +5484,7 @@ fn a_modules_step_types_join_the_palette_and_their_steps_are_set_up_on_their_for
         "{saved}"
     );
 
-    // Preferences › Modules says what it adds. Turned off, its step type leaves the palette, and
+    // Settings › Modules says what it adds. Turned off, its step type leaves the palette, and
     // its steps say why they can't be set up.
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-tab-modules").unwrap();
@@ -6245,7 +6240,7 @@ fn openrouters_item_about_a_missing_key_shows_in_the_inbox_until_a_key_is_picked
     let _serial = with_modules(modules);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
-    // A key to pick, as Preferences › Secrets keeps it, shared with no project, so that runs
+    // A key to pick, as Settings › Secrets keeps it, shared with no project, so that runs
     // don't need its value.
     let key = factory_core::SecretRecord::new_keychain(
         "OPENROUTER_API_KEY",
@@ -6286,11 +6281,11 @@ fn openrouters_item_about_a_missing_key_shows_in_the_inbox_until_a_key_is_picked
         assert!(screen.matches("id:inbox-why-module-badge").unwrap());
         assert!(screen.shows("Create a Key"));
         assert!(screen.shows(
-            "Model call steps fail until you pick your OpenRouter key under Preferences › Modules › OpenRouter."
+            "Model call steps fail until you pick your OpenRouter key under Settings › Modules › OpenRouter."
         ));
     }
 
-    // Picked under Preferences › Modules › OpenRouter, the key takes the item away.
+    // Picked under Settings › Modules › OpenRouter, the key takes the item away.
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-tab-modules").unwrap();
     app.press("id:prefs-tab-modules").unwrap();

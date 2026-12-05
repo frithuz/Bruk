@@ -1514,7 +1514,7 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
     }));
     assert_eq!(
         module_off.message(),
-        "Step 'Plan' can't run: Claude runs through the Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to run this workflow."
+        "Step 'Plan' can't run: Claude runs through the Claude module, which is turned off in Settings \u{203a} Modules. Turn the module on to run this workflow."
     );
     assert_eq!(module_off.action(), Some(ChatLockAction::OpenModules));
     let model_gone = held_for(ChatLock::Frozen(FrozenChat::ModelGone {

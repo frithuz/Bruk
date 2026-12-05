@@ -924,7 +924,7 @@ impl SecretResolver {
     }
 
     /// Resolves a secret someone picked for a module's settings (a secret picker field in
-    /// Preferences › Modules), by [`SecretId`]: only a secret [`SecretRecord::is_pickable`]
+    /// Settings › Modules), by [`SecretId`]: only a secret [`SecretRecord::is_pickable`]
     /// allows. `Ok(None)` when no secret has that id any more (it was deleted). MUST be called on
     /// a background worker thread, never the UI thread.
     pub fn resolve_picked(

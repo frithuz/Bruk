@@ -1,6 +1,6 @@
 # Settings panes
 
-A module can have a settings pane (`settings.pane`): a page under it in Preferences › Modules, for
+A module can have a settings pane (`settings.pane`): a page under it in Settings › Modules, for
 settings that belong to the module rather than to one of its agents, such as an endpoint, a default
 model, or which of Bruk's secrets to call an API with. A module that only adds a pane needs no
 agent at all. The OpenRouter module's pane, with the OpenRouter key picked from Bruk's secrets, a
@@ -67,10 +67,10 @@ finishes, the pane says so ("Test Connection: done.") or shows its error; one th
 
 ## Picking one of Bruk's secrets
 
-A `FieldKind::SecretPicker` field lets people pick one of the secrets Bruk keeps (Preferences ›
+A `FieldKind::SecretPicker` field lets people pick one of the secrets Bruk keeps (Settings ›
 Secrets: the app's "Agent and steps" secrets and its GitHub tokens) from a list of their names, so
 an API key is never typed into, or shown on, the module's page. The list groups them as *App
-secrets* and *GitHub tokens*, with *Manage Secrets…* to open Preferences › Secrets, and a field
+secrets* and *GitHub tokens*, with *Manage Secrets…* to open Settings › Secrets, and a field
 whose secret was deleted says *Secret not found*. The field's value is the picked secret's
 reference, an opaque string; read the secret it stands for when it's needed:
 
@@ -96,4 +96,4 @@ fn invoke_setting_action(
 the value from the Keychain or the secret manager it comes from. A module only learns a reference
 when someone picks a secret on its page, so it can't reach Bruk's other secrets, and Bruk removes
 the value from everything the module logs or reports once it has been read. Don't keep the value:
-people can replace it in Preferences › Secrets at any time. A secret picker can't have a default.
+people can replace it in Settings › Secrets at any time. A secret picker can't have a default.

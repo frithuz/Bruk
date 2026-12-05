@@ -735,7 +735,7 @@ fn the_token_sign_in_needs_a_picked_token_that_still_exists() {
         f.list(&token_project(), &[])
             .unwrap_err()
             .to_string()
-            .contains("is no longer in Preferences › Secrets")
+            .contains("is no longer in Settings › Secrets")
     );
     assert!(f.host.http().requests().is_empty());
 }

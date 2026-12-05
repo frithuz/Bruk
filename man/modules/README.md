@@ -3,7 +3,7 @@
 Modules extend Bruk. Its own agents (Claude, Codex and Antigravity), GitHub Issues and OpenRouter
 are all modules, built into the app.
 
-- [Managing modules](managing.md): turning modules on and off in Preferences › Modules, and what
+- [Managing modules](managing.md): turning modules on and off in Settings › Modules, and what
   they add to Bruk's window.
 
 The rest of this section is for developers writing a module.
@@ -19,7 +19,7 @@ This guide covers version 0.3 of the module API. It has thirteen contribution po
 
 - **agent providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run
   sessions with;
-- **settings panes** (`settings.pane`): a page of settings under the module in Preferences ›
+- **settings panes** (`settings.pane`): a page of settings under the module in Settings ›
   Modules, drawn by Bruk from a schema the module describes;
 - **definitions** (`definitions`): agents, composites, workflows and skills, written as data, that
   Bruk adds to every project's catalog below the repository's own;

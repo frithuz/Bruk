@@ -1,4 +1,4 @@
-//! Preferences › Appearance: light or dark, and the fonts.
+//! Settings › Appearance: light or dark, and the fonts.
 
 use factory_config::FontPreference;
 use factory_types::{AppearanceMode, AppearanceSettings};

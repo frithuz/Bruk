@@ -278,7 +278,7 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
 /// Says why the run is held before a step (BRUK-105): frozen, or needing its agent signed in,
 /// naming the step and what can't be reached; or that it timed out at a step whose agent went
 /// quiet, and for how long (BRUK-116). It offers what gives the run back (adding the agent,
-/// Preferences › Modules, or the agent's page), Resume once everything it needs is reachable (Retry
+/// Settings › Modules, or the agent's page), Resume once everything it needs is reachable (Retry
 /// Step for a run that timed out), Restart Fresh unless an agent needs signing in or the run timed
 /// out, and Stop Run. A run held for a change to the agents' settings (BRUK-154) shows how each file
 /// changed and offers Keep and Undo in place of Resume.

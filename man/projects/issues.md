@@ -90,7 +90,7 @@ Its settings, per project under Project Settings › Issues & intake, are:
 - **Repository**, filled in from the project's `origin`.
 - **Sign in with**: **GitHub CLI (gh)**, your own `gh`, found on your login shell's `PATH` and run
   with its prompts off, or a **Personal access token** picked from the GitHub tokens in
-  Preferences › Secrets and sent to `api.github.com`, with no `gh` needed. The token needs read and
+  Settings › Secrets and sent to `api.github.com`, with no `gh` needed. The token needs read and
   write access to the repository's issues.
 
 A sync lists the repository's open issues, oldest first, or searches them when the project has

@@ -15,7 +15,7 @@ those behind conditions, in loops, in a loop's fallback and in composites includ
 step's agent and model as the step, its agent definition and the project's settings resolve them.
 Bruk reads that the way it freezes a chat (see [Chats](../chats/README.md#frozen-chats)): the run
 is **Frozen** when a step's agent isn't added in Settings › Providers, its module is turned off in
-Preferences › Modules or didn't load, or its module no longer lists the step's model, and it
+Settings › Modules or didn't load, or its module no longer lists the step's model, and it
 **Needs sign-in** when the agent's last check found it signed out or not installed (or still
 installing). A session or turn that has just found the agent signed out stops other runs only once
 the check it starts says so too (see

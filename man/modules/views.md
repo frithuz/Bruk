@@ -3,7 +3,7 @@
 A view is something a module shows inside Bruk's window, written as data: a
 `views::ViewDocument`, a list of `views::ViewNode`s, which Bruk draws with its own controls. A
 module never draws anything itself and never depends on Bruk's UI, so its views look like the rest
-of Bruk (light and dark, the fonts chosen in Preferences › Appearance, Atkinson Hyperlegible unless
+of Bruk (light and dark, the fonts chosen in Settings › Appearance, Atkinson Hyperlegible unless
 changed, VoiceOver labels on every part) and carry Bruk's module badge.
 
 The manifest lists the module's views (`with_view(...)`, each titled with one line of at most 60

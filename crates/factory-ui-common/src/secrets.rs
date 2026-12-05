@@ -1,4 +1,4 @@
-//! Secrets management UI: Preferences › Secrets tab (App Env secrets, Bruk credentials,
+//! Secrets management UI: Settings › Secrets tab (App Env secrets, Bruk credentials,
 //! 1Password & Command secret managers) and the shared `secret_problem_banner`.
 
 use factory_config::display_with_tilde;
@@ -93,7 +93,7 @@ pub fn secret_problem_banner(problem: SecretProblem, project_name: Option<String
     row
 }
 
-/// Complete Preferences › Secrets tab.
+/// Complete Settings › Secrets tab.
 pub fn preferences_secrets_tab() -> impl IntoElement {
     let add_app_open = signal(false);
     let draft_name = signal(String::new());

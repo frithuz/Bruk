@@ -1,4 +1,4 @@
-//! Preferences › Modules (BRUK-77): the modules Bruk loaded, as the module host reports them.
+//! Settings › Modules (BRUK-77): the modules Bruk loaded, as the module host reports them.
 //!
 //! The list on the left has every module, on or off, and those that didn't load. The selected
 //! module's details show what its manifest says (version, author, license, the capabilities it

@@ -699,7 +699,7 @@ fn modules_turned_off_stay_off_across_launches_until_turned_on() {
     assert!(host.agents().is_empty());
     let err = host.status("fake").unwrap_err();
     assert!(matches!(err, HostError::ModuleOff { .. }), "{err:?}");
-    assert!(err.to_string().contains("Preferences › Modules"), "{err}");
+    assert!(err.to_string().contains("Settings › Modules"), "{err}");
     assert!(matches!(
         host.module_settings_schema("acme.pane"),
         Err(HostError::ModuleOff { .. })
@@ -953,6 +953,14 @@ fn a_module_cant_be_turned_off_while_a_session_of_its_agent_is_open() {
     let (session, _events) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
     let err = f.host.set_module_enabled("bruk.fake", false).unwrap_err();
     assert!(matches!(err, HostError::ModuleBusy { .. }), "{err:?}");
+    // It names everything that keeps a module on, not only agents' work.
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "the {} module is in use: turn it off once its workflow steps, chats, installs, sign-ins, issue syncs and other issue source calls, commands, views and settings pane actions have finished",
+            f.host.module_info("bruk.fake").unwrap().manifest.name
+        )
+    );
     assert!(
         f.host.provides("fake"),
         "a refused switch took the agent away"

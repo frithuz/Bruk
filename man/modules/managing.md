@@ -1,6 +1,6 @@
 # Managing modules
 
-Preferences › Modules (**Bruk › Modules…**, or the Modules tab of **Bruk › Settings…**) lists the
+Settings › Modules (**Bruk › Modules…**, or the Modules tab of **Bruk › Settings…**) lists the
 modules Bruk loaded, and those that didn't load with the reason. Each shows its version, id, the
 module API it was built against, description, author, license and website, the capabilities it
 asks for (*Asks for*) and what it contributes: its agents, settings pane, definitions, issue
@@ -29,7 +29,7 @@ why. The choice is kept in the Bruk folder, and the module's settings are kept e
 
 ## Settings
 
-A module's settings pane shows under it in Preferences › Modules while the module is on. Bruk saves
+A module's settings pane shows under it in Settings › Modules while the module is on. Bruk saves
 each change once it fits its field and the module has checked it; what's wrong shows under the
 field. A secret picker (on a settings pane, an agent's page, an issue source's settings or a module
 step's form) lists the app's "Agent and steps" secrets and GitHub tokens by name, with **Manage

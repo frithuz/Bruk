@@ -381,7 +381,7 @@ fn providers_left_rail(
 
 /// What Settings › Providers says when every agent module is turned off, leaving no agent to add.
 const NO_AGENT_MODULE_ON: &str =
-    "Turn on an agent module in Preferences \u{203a} Modules to add its agent.";
+    "Turn on an agent module in Settings \u{203a} Modules to add its agent.";
 
 /// The added agents Settings › Providers lists, in the order they were added: not those whose
 /// module is turned off, which stay added for when it's on again.
@@ -3088,7 +3088,7 @@ fn advanced_tab() -> impl IntoElement {
                                     .hover(|s| s.bg(palette::subtle_surface_bg()))
                                     .active(|s| s.opacity(0.8))
                                     .child(
-                                        text("Reset Preferences to Defaults")
+                                        text("Reset Settings to Defaults")
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette::destructive_text()),

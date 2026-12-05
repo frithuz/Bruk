@@ -21,12 +21,12 @@ included. **Add Account** adds Claude, Codex or Antigravity, and each agent's pa
 what its module installed stays, for when it's added again. Removing an agent deletes the secrets
 its module keeps for it, which the confirmation names, so it isn't signed in with them when it's
 added again: Claude's API key, and nothing of Codex's or Antigravity's, whose logins stay. **Reset
-Preferences to Defaults** in Preferences › Advanced takes every agent off the list the same way,
+Settings to Defaults** in Settings › Advanced takes every agent off the list the same way,
 and its message says what goes. A module that is turned off, or hasn't loaded yet (Bruk is still
-starting), can't delete anything then: Bruk keeps a note with Preferences, the reset's message says
+starting), can't delete anything then: Bruk keeps a note with its settings, the reset's message says
 those modules delete what they keep once they load, and each does as soon as it's turned on or
 loads, before anything checks its agents. Removing an agent then works the same way. An agent whose
-module is turned off in Preferences › Modules leaves the list and the Add Account menu until the
+module is turned off in Settings › Modules leaves the list and the Add Account menu until the
 module is on again.
 Only added agents run workflow steps and chats: a workflow with a step whose agent isn't added
 starts no new run (see [Held-back workflows](../workflows/held-runs.md#held-back-workflows)), a run
@@ -169,7 +169,7 @@ the page saves as you change it. Pick a level the list offers to replace it.
   files never starts.
 - **Environment.** The project's variables and its "Agent and steps" secrets are in the agent's
   environment, and so is an SSH agent socket: the project's own `SSH_AUTH_SOCK`, else the one set
-  in Preferences › Advanced, else the one Bruk found.
+  in Settings › Advanced, else the one Bruk found.
 
 ## Tool lists
 

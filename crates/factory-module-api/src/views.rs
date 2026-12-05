@@ -1110,7 +1110,7 @@ pub struct ViewContribution {
     /// What the view is called where it shows (a popover's title, a tab's), at most
     /// [`MAX_VIEW_TITLE_LEN`] characters.
     pub title: String,
-    /// A line about it, for Preferences › Modules.
+    /// A line about it, for Settings › Modules.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
 }

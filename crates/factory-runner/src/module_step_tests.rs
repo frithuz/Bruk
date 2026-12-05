@@ -579,7 +579,7 @@ fn a_module_step_that_cannot_run_fails_saying_why() {
     );
     assert_eq!(
         error(vec![post_step("notify", json!({ "channel": "#a" }))], "rt3"),
-        "step 'Notify' failed: This step runs through the Chat module, which is turned off. Turn it on in Preferences \u{203a} Modules."
+        "step 'Notify' failed: This step runs through the Chat module, which is turned off. Turn it on in Settings \u{203a} Modules."
     );
     assert!(lock(&post.requests).is_empty());
 }

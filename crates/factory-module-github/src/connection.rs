@@ -64,12 +64,12 @@ impl Connection {
             };
             let Some(token) = ctx.secrets().get_picked(reference)? else {
                 return Err(ModuleError::invalid_input(
-                    "The personal access token picked for this project is no longer in Preferences › Secrets. Pick another under Project Settings › Issues & intake.",
+                    "The personal access token picked for this project is no longer in Settings › Secrets. Pick another under Project Settings › Issues & intake.",
                 ));
             };
             if token.expose().trim().is_empty() {
                 return Err(ModuleError::invalid_input(
-                    "The personal access token picked for this project is empty. Replace it in Preferences › Secrets.",
+                    "The personal access token picked for this project is empty. Replace it in Settings › Secrets.",
                 ));
             }
             return Ok(Self::Token { token });

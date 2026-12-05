@@ -26,7 +26,7 @@ pub(crate) fn resolve_github_auth_off_thread(
             let raw = secret.expose_secret().to_owned();
             if raw.trim().is_empty() {
                 return Err(
-                    "The selected GitHub personal access token is empty. Replace it in Secrets Settings."
+                    "The selected GitHub personal access token is empty. Replace it in Settings › Secrets."
                         .to_owned(),
                 );
             }

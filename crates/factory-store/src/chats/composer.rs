@@ -23,7 +23,7 @@ impl ProjectSettingsState {
 
 impl Core {
     /// Whether new chats can pick `provider`: the user has added it, and its module isn't turned
-    /// off in Preferences › Modules.
+    /// off in Settings › Modules.
     pub(super) fn chat_provider_allowed(&self, provider: &AgentProviderId) -> bool {
         self.preferences.agent_account_for(provider).is_some()
             && !crate::agent_pages::agent_turned_off(provider)
@@ -64,13 +64,13 @@ impl Core {
 pub enum NoChatAgent {
     /// No agent is added in Settings › Providers.
     NoneAdded,
-    /// The agents added, every one of them with its module turned off in Preferences › Modules.
+    /// The agents added, every one of them with its module turned off in Settings › Modules.
     ModulesOff(Vec<AgentProviderId>),
 }
 
 impl NoChatAgent {
     /// What to do to start a chat, as the new chat and the status line say it: `"Turn on Claude's
-    /// module in Preferences › Modules to start a chat"`.
+    /// module in Settings › Modules to start a chat"`.
     pub fn message(&self) -> String {
         match self {
             Self::NoneAdded => {
@@ -86,7 +86,7 @@ impl NoChatAgent {
                     Some((last, [])) => last.clone(),
                     Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
                 };
-                format!("Turn on {modules} module in Preferences \u{203a} Modules to start a chat")
+                format!("Turn on {modules} module in Settings \u{203a} Modules to start a chat")
             }
         }
     }
@@ -419,7 +419,7 @@ pub fn set_chat_new_model(model: Option<String>) {
 }
 
 /// Puts the next new chat's model back to Default once its agent changes without anyone picking
-/// another one (its module turned off in Preferences › Modules, the agent removed in Settings ›
+/// another one (its module turned off in Settings › Modules, the agent removed in Settings ›
 /// Providers, a project with another default agent selected), as picking another agent does, so
 /// a model picked for one agent never goes to another and doesn't come back with its agent
 /// (BRUK-103). Call it once, from inside the window.

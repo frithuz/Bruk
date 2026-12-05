@@ -26,7 +26,7 @@ struct Checked {
     info: KeyInfo,
 }
 
-/// The module's settings pane in Preferences › Modules.
+/// The module's settings pane in Settings › Modules.
 #[derive(Debug, Default)]
 pub struct OpenRouterSettings {
     checked: Mutex<Option<Checked>>,
@@ -126,7 +126,7 @@ fn pane_schema(checked: Option<&KeyInfo>) -> SettingsSchema {
                 },
             )
             .with_description(
-                "Model call steps use this key unless a step picks its own. Add your key to Preferences › Secrets first; OpenRouter makes them under Settings › Keys.",
+                "Model call steps use this key unless a step picks its own. Add your key to Settings › Secrets first; OpenRouter makes them under Settings › Keys.",
             ),
         )
         .with_item(

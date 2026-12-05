@@ -1,4 +1,4 @@
-//! Preferences › Modules: the modules the module host loaded, turning them on and off, and their
+//! Settings › Modules: the modules the module host loaded, turning them on and off, and their
 //! settings panes (`settings.pane`, BRUK-77).
 //!
 //! The list comes from the host ([`ModuleHost::module_infos`]): each module's manifest (name,
@@ -33,7 +33,7 @@ use crate::{
 /// [`HOST_START_LIMIT`].
 const HOST_START_POLL: Duration = Duration::from_millis(250);
 
-/// What Preferences › Modules shows.
+/// What Settings › Modules shows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModulesPage {
     /// Why there is no list: the module host hasn't started, or didn't.
@@ -90,7 +90,7 @@ fn page_signal() -> Signal<Pages> {
     global::<Pages>()
 }
 
-/// Preferences › Modules as it stands (empty until [`ensure_modules_page`] has read it).
+/// Settings › Modules as it stands (empty until [`ensure_modules_page`] has read it).
 pub fn modules_page() -> ModulesPage {
     page_signal().with(|pages| pages.0.clone())
 }
@@ -343,7 +343,7 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
             });
             if switched.is_ok() {
                 load_modules_page();
-                // What its agents' removal or Reset Preferences left it to delete goes first
+                // What its agents' removal or Reset Settings left it to delete goes first
                 // (BRUK-157).
                 if enabled && !info.manifest.contributions.agent_providers.is_empty() {
                     crate::agent_pages::forget_pending_agent_secrets();
@@ -515,9 +515,9 @@ pub fn run_module_setting_action(module: &str, action_id: &str) {
     );
 }
 
-/// The secrets a module's secret picker offers on Preferences › Modules: the app's "Agent and
+/// The secrets a module's secret picker offers on Settings › Modules: the app's "Agent and
 /// steps" secrets and its GitHub tokens, by id (the reference the field keeps), named as
-/// Preferences › Secrets names them. Never their values.
+/// Settings › Secrets names them. Never their values.
 pub fn pickable_secrets() -> Vec<SelectChoice> {
     secrets().with(|s| {
         s.secrets

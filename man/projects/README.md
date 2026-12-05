@@ -18,7 +18,7 @@ Choosing a folder that already contains `bruk.db` reuses it as-is.
 Projects come in two kinds:
 
 - **Cloned** — Bruk runs `git clone` into the default projects directory, which is
-  `projects/<name>` in the Bruk folder unless changed in Preferences › General (accepts any git
+  `projects/<name>` in the Bruk folder unless changed in Settings › General (accepts any git
   URL, scp-style address, local path, or GitHub `owner/repo` shorthand).
 - **External** — a clone you already have stays where it is; Bruk only records its path.
 

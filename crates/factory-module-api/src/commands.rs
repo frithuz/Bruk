@@ -650,7 +650,8 @@ impl When {
     ///   `"work_queue"`, `"workflows"`, `"workflow_editor"`, `"workflow_run"`,
     ///   `"project_settings"`, `"register_project"`, `"chat"`, `"workspace"`), and `run_state`,
     ///   where the run it shows is (one of [`RunState::as_str`]: `"running"`, `"paused"`,
-    ///   `"needs_approval"`, `"succeeded"`, `"failed"`, `"stopped"`; without a run, no
+    ///   `"needs_approval"`, `"succeeded"`, `"failed"`, `"stopped"`, `"frozen"`,
+    ///   `"needs_sign_in"`, `"timed_out"`, `"settings_changed"`; without a run, no
     ///   `run_state == …` holds);
     /// - joined with `!`, `&&` and `||` (in that order of precedence), and parentheses.
     ///

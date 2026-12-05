@@ -6,6 +6,7 @@
 //! ├── bruk.db           SQLite: projects, preferences, project settings, secrets, run history
 //! ├── projects/<name>/  Repositories Bruk cloned for you
 //! ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
+//! ├── chats/<chat-id>/  Per-chat attachments and the chat's worktree
 //! └── modules/<id>/     Each module's own data, cache and scratch folders
 //! ```
 //!
@@ -41,7 +42,9 @@ pub const HOME_DATABASE_FILE: &str = "bruk.db";
 pub const HOME_PROJECTS_DIR: &str = "projects";
 /// Directory holding per-run step bundles and worktrees.
 pub const HOME_RUNS_DIR: &str = "runs";
-/// Per-chat runtime files (agent instructions, Codex's isolated home) inside the Bruk folder.
+/// Directory holding one folder per chat (`chats/<chat id>/`): the files attached to its
+/// messages (`attachments/`) and, for a chat that works in a new worktree, that worktree
+/// (`worktree/`).
 pub const HOME_CHATS_DIR: &str = "chats";
 /// Directory holding one folder per module (`modules/<module id>/{data,cache,tmp}`), which the
 /// module host hands out through its storage service.

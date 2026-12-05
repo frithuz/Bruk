@@ -1,6 +1,6 @@
 //! Agent settings pages drawn from what each agent module reports (BRUK-67).
 //!
-//! Preferences › Providers shows each agent's page built from its module, through the module
+//! Settings › Providers shows each agent's page built from its module, through the module
 //! host: who the agent is and its caveats
 //! ([`AgentDescriptor`]), whether it is installed and signed in ([`AgentStatus`]), and its
 //! settings ([`SettingsSchema`]). Bruk draws all of it itself; nothing here knows which agent it
@@ -215,7 +215,7 @@ fn host_for(provider: &AgentProviderId) -> Result<Arc<ModuleHost>, Unavailable> 
             .filter(|module| !module.enabled)
         {
             return Err(Unavailable::Missing(format!(
-                "{label} runs through the {} module, which is turned off. Turn it on in Preferences \u{203a} Modules.",
+                "{label} runs through the {} module, which is turned off. Turn it on in Settings \u{203a} Modules.",
                 module.manifest.name
             )));
         }
@@ -331,7 +331,7 @@ pub fn load_agent_module_page(provider: &AgentProviderId) {
 }
 
 /// Says on `provider`'s page and row whether it can run, after its module was turned on or off
-/// in Preferences › Modules: its page is read again if it was shown, and an added agent is checked
+/// in Settings › Modules: its page is read again if it was shown, and an added agent is checked
 /// again.
 pub(crate) fn agent_module_switched(provider: &AgentProviderId) {
     let shown = pages().with_untracked(|pages| pages.0.contains_key(provider.as_str()));
@@ -576,7 +576,7 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
             page.feedback = None;
         }
     });
-    // A forget Reset Preferences left for when the agent's module loads goes first, so no check
+    // A forget Reset Settings left for when the agent's module loads goes first, so no check
     // finds it signed in with what it was to forget.
     let forget_first = forget_pending(provider);
     let id = provider.clone();
@@ -1442,7 +1442,7 @@ pub fn sign_out_agent_module(provider: &AgentProviderId) {
 }
 
 /// Every agent the modules that are on provide, with what removing it deletes as its module says
-/// it ([`AgentDescriptor::removal_note`], empty when it keeps nothing), for Reset Preferences,
+/// it ([`AgentDescriptor::removal_note`], empty when it keeps nothing), for Reset Settings,
 /// which takes every agent off the list. None in Demo Mode, or while the module host isn't up.
 pub(crate) fn agents_to_forget() -> Vec<(AgentProviderId, String)> {
     if core().with_untracked(|s| s.demo_mode) {
@@ -1458,7 +1458,7 @@ pub(crate) fn agents_to_forget() -> Vec<(AgentProviderId, String)> {
 }
 
 /// The agents of the modules that are turned off, or of every module the host loads while it
-/// hasn't started: Reset Preferences leaves their modules to forget what they keep for them once
+/// hasn't started: Reset Settings leaves their modules to forget what they keep for them once
 /// they load ([`forget_agent_secrets`], BRUK-157). None in Demo Mode.
 pub(crate) fn agents_to_forget_later() -> Vec<AgentProviderId> {
     if core().with_untracked(|s| s.demo_mode) {
@@ -1482,7 +1482,7 @@ pub(crate) fn agents_to_forget_later() -> Vec<AgentProviderId> {
 
 /// Has their modules delete the secrets they keep for `providers`, such as Claude's API key
 /// ([`ModuleHost::forget_secrets`]), each on a worker thread, so an agent added again isn't
-/// signed in with them: an agent's when it's removed, and every agent's when Preferences are
+/// signed in with them: an agent's when it's removed, and every agent's when Settings are
 /// reset. An agent whose module is turned off, or hasn't loaded yet, gets a pending forget, kept
 /// with Preferences, which its module does as soon as it loads ([`forget_pending_agent_secrets`])
 /// and before any check of the agent (BRUK-157). Nothing is deleted in Demo Mode. A secret a
@@ -1739,7 +1739,7 @@ fn turned_off_agents() -> BTreeSet<AgentProviderId> {
     module_agents(|agents| agents.turned_off.keys().cloned().collect()).unwrap_or_default()
 }
 
-/// Whether `provider`'s module is turned off in Preferences › Modules, so Settings › Providers
+/// Whether `provider`'s module is turned off in Settings › Modules, so Settings › Providers
 /// and Project Settings leave the agent out. Known once the module host has started.
 pub fn agent_turned_off(provider: &AgentProviderId) -> bool {
     module_agents(|agents| agents.turned_off.contains_key(provider)).unwrap_or(false)
@@ -1752,7 +1752,7 @@ pub(crate) enum AgentModuleReach {
     Unknown,
     /// A module that is on provides the agent.
     Provided,
-    /// The agent runs through the module named, which is turned off in Preferences › Modules.
+    /// The agent runs through the module named, which is turned off in Settings › Modules.
     TurnedOff(String),
     /// No module the host loaded provides the agent.
     Missing,
@@ -1824,7 +1824,7 @@ pub(crate) fn refresh_module_agents_once_modules_start() {
         move || slot.wait(HOST_START_LIMIT, &|| false).is_ok(),
         |started| {
             if started == Ok(true) {
-                // What Reset Preferences left for the modules to forget goes as they load.
+                // What Reset Settings left for the modules to forget goes as they load.
                 forget_pending_agent_secrets();
                 refresh_module_agents();
             }

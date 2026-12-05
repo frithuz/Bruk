@@ -14,7 +14,7 @@ use crate::runs::registry::runner_registry;
 use crate::secrets::secrets;
 use crate::state::core;
 
-/// Deletes the run folders in the Bruk folder's `runs/` older than Preferences › Advanced › Log
+/// Deletes the run folders in the Bruk folder's `runs/` older than Settings › Advanced › Log
 /// retention, on a background thread at startup. A folder whose worktree has to stay (see
 /// [`sweep_run_folders`]) stays with it, and so does a run that is still going.
 pub(crate) fn sweep_old_run_folders_async() {

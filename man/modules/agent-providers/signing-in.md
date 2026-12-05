@@ -72,13 +72,13 @@ What Bruk does with the status:
 
 ## Removing the agent
 
-When people remove the agent in Settings › Providers, or reset Preferences, which takes every agent
+When people remove the agent in Settings › Providers, or reset Settings, which takes every agent
 off the list, Bruk calls `forget_secrets` (since API 0.3) on a worker thread. Delete the secrets the
 module keeps for the agent with `ctx.secrets()`, such as an API key it signs in with, so the agent
 added again isn't signed in with them, and say what goes in `AgentDescriptor::removal_note`, as
 sentences that name the agent: Bruk shows them when it asks people to confirm removing the agent,
-and in its message once Preferences are reset. Leave what's installed, and a login the agent keeps
-itself, alone, and never touch another app's login. An error is shown on Preferences. By default
+and in its message once Settings are reset. Leave what's installed, and a login the agent keeps
+itself, alone, and never touch another app's login. An error is shown in Settings. By default
 nothing is deleted and there's no note. While the module is turned off, or hasn't loaded yet, Bruk
 keeps a note and calls `forget_secrets` as soon as it loads, before it checks the agent.
 

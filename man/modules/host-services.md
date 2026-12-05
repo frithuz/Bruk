@@ -59,7 +59,7 @@ picked on the module's settings pane (see
 [Picking one of Bruk's secrets](settings-panes.md#picking-one-of-bruks-secrets)). An agent that
 keeps its own login, as Codex does with an API key, needs none of this. An agent provider deletes
 what it keeps for its agent in `forget_secrets`, which Bruk calls when people remove the agent or
-reset Preferences (see [Removing the agent](agent-providers/signing-in.md#removing-the-agent)).
+reset Settings (see [Removing the agent](agent-providers/signing-in.md#removing-the-agent)).
 
 ```rust
 // Claude: the key typed into the sign-in form, kept for starting the adapter with.

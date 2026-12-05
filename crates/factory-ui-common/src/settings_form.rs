@@ -2,8 +2,8 @@
 //!
 //! Modules never depend on Bruk's UI: they describe a page as sections of typed fields, read-only
 //! rows, callouts and buttons, and Bruk draws it with its own controls. The same renderer serves
-//! agent settings pages (Preferences › Providers) and, later, the other places modules contribute
-//! settings to (Preferences › Modules panes, issue backends, step types).
+//! agent settings pages (Settings › Providers) and, later, the other places modules contribute
+//! settings to (Settings › Modules panes, issue backends, step types).
 //!
 //! The form only draws and reports: [`SettingsForm::on_change`] gets a field's new value (or
 //! `None` to go back to its default) and [`SettingsForm::on_action`] an action button's id; the
@@ -690,11 +690,9 @@ impl SettingsForm {
         if self.secret_choices.is_empty() {
             list = list.child(
                 view().px(px(12.0)).py(px(9.0)).child(
-                    text(
-                        "Bruk has no secrets to pick yet. Add one in Preferences \u{203a} Secrets.",
-                    )
-                    .text_size(px(12.0))
-                    .text_color(palette::text_muted()),
+                    text("Bruk has no secrets to pick yet. Add one in Settings \u{203a} Secrets.")
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
                 ),
             );
         }

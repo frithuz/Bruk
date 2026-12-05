@@ -346,8 +346,7 @@ fn test_connection_says_what_is_wrong_with_the_key() {
     let err = f.test_connection(json!({ "api_key": "gone" })).unwrap_err();
     assert!(matches!(err, ModuleError::InvalidInput { .. }));
     assert!(
-        err.to_string()
-            .contains("no longer in Preferences › Secrets"),
+        err.to_string().contains("no longer in Settings › Secrets"),
         "{err}"
     );
     assert!(f.host.http().requests().is_empty());
@@ -742,7 +741,7 @@ fn without_a_key_it_can_use_the_step_says_where_to_pick_one() {
     assert!(matches!(err, ModuleError::InvalidInput { .. }));
     assert_eq!(
         err.to_string(),
-        "No OpenRouter key is picked. Pick yours under Preferences › Modules › OpenRouter, or on the step."
+        "No OpenRouter key is picked. Pick yours under Settings › Modules › OpenRouter, or on the step."
     );
     assert_eq!(f.active_notifications(), ["no-key"]);
 
@@ -751,8 +750,7 @@ fn without_a_key_it_can_use_the_step_says_where_to_pick_one() {
         .0
         .unwrap_err();
     assert!(
-        err.to_string()
-            .contains("no longer in Preferences › Secrets"),
+        err.to_string().contains("no longer in Settings › Secrets"),
         "{err}"
     );
     assert_eq!(f.active_notifications(), ["key-deleted:gone", "no-key"]);
@@ -764,7 +762,7 @@ fn without_a_key_it_can_use_the_step_says_where_to_pick_one() {
         .unwrap_err();
     assert_eq!(
         err.to_string(),
-        "The OpenRouter key that was picked is empty. Replace it in Preferences › Secrets."
+        "The OpenRouter key that was picked is empty. Replace it in Settings › Secrets."
     );
     assert!(f.host.http().requests().is_empty());
 

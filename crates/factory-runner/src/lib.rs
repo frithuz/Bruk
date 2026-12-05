@@ -337,7 +337,7 @@ pub struct WorkflowRunRequest {
     pub project_env: BTreeMap<String, String>,
     /// `PATH` searched for helper CLIs such as `gh`.
     pub path_env: Option<OsString>,
-    /// `SSH_AUTH_SOCK` for pushing the run's branch (Preferences › Advanced), when configured.
+    /// `SSH_AUTH_SOCK` for pushing the run's branch (Settings › Advanced), when configured.
     pub ssh_auth_sock: Option<String>,
     pub runtime_root: Option<PathBuf>,
     /// The module host that runs every agent step.
@@ -1239,7 +1239,7 @@ fn resumed_checkout(resume: &RunResume) -> Result<(PathBuf, String, bool), Strin
 }
 
 /// What a held run says it is: `"Frozen before step 'Review': Claude runs through the Claude
-/// module, which is turned off in Preferences › Modules"`, `"Timed out at step 'Implement':
+/// module, which is turned off in Settings › Modules"`, `"Timed out at step 'Implement':
 /// Claude sent nothing for 30 minutes"` (naming the subagents it waited for, when they had gone
 /// quiet too), `"Needs sign-in at step 'Implement': Claude isn't signed in"`, or `"Frozen at
 /// step 'Review': Antigravity checked out commit 1a2b3c4 in place of main in a read-only step"`
@@ -1260,12 +1260,12 @@ fn held_summary(held: &RunHeldAt) -> String {
 
 /// What holds a run whose step's agent the host that is up doesn't run, in the words a hold from
 /// Bruk's settings ([`RunAccess`]) puts it in, so the run says the same whichever saw it first:
-/// `"Claude runs through the Claude module, which is turned off in Preferences › Modules"`, or
+/// `"Claude runs through the Claude module, which is turned off in Settings › Modules"`, or
 /// `"No module Bruk loaded provides Codex"`.
 pub(crate) fn not_provided_hold(why: &factory_modules::NotProvided) -> AgentHold {
     let cause = match why {
         factory_modules::NotProvided::TurnedOff { provider, module } => format!(
-            "{} runs through the {module} module, which is turned off in Preferences \u{203a} Modules",
+            "{} runs through the {module} module, which is turned off in Settings \u{203a} Modules",
             provider.label()
         ),
         factory_modules::NotProvided::NotLoaded { provider, .. } => {
@@ -1483,7 +1483,7 @@ impl ExecutionCursor<'_> {
                 };
                 let Some(pat_id) = self.request.github_pat_secret_id.as_ref() else {
                     return Err(RunnerError::Secret(
-                        "GitHub Personal Access Token is not selected in Project Settings › Issues & intake".to_owned(),
+                        "GitHub Personal Access Token is not selected in Project Settings › General › Pull requests".to_owned(),
                     ));
                 };
                 match resolver.resolve_internal(pat_id, self.control.cancellation_token()) {
@@ -5250,6 +5250,30 @@ mod tests {
             fs::read_to_string(repo.join("status.txt")).unwrap(),
             "broken\n",
             "the user's checkout must not be committed to"
+        );
+    }
+
+    #[test]
+    fn a_pull_request_step_with_no_token_picked_says_where_to_pick_one() {
+        let temp = TempDir::new().unwrap();
+        let (_origin, repo) = repo_with_origin(temp.path());
+        let mut req = tool_only_request(&repo, vec![pr_step()], temp.path().join("rt"));
+        let (_store, resolver) = api_key_resolver("value");
+        req.github_auth_mode = IssueSourceAuthMode::PersonalToken;
+        req.secret_resolver = Some(resolver);
+        let events = run_to_end(req);
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Failed),
+            "{events:#?}"
+        );
+        let error = run_error(&events).unwrap_or_default();
+        assert!(
+            error.contains(
+                "GitHub Personal Access Token is not selected in Project Settings › General › Pull requests"
+            ),
+            "{error}"
         );
     }
 

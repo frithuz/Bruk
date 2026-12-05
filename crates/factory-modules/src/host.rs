@@ -285,8 +285,9 @@ impl Shared {
     }
 }
 
-/// Work in a module that turning it off waits for: sessions opening, installs, sign-ins and
-/// settings pane actions. Open sessions are counted from the host's list of them.
+/// Work in a module that turning it off waits for: sessions opening, installs, sign-ins, steps,
+/// syncs and other issue source calls, commands, views and settings pane actions. Open sessions
+/// are counted from the host's list of them.
 #[derive(Default)]
 pub(crate) struct ModuleActivity {
     busy: AtomicUsize,
@@ -319,7 +320,7 @@ pub(crate) struct LoadedAgent {
     activity: Arc<ModuleActivity>,
 }
 
-/// A module the host registered: on, or turned off in Preferences › Modules.
+/// A module the host registered: on, or turned off in Settings › Modules.
 pub(crate) struct ModuleEntry {
     pub(crate) manifest: ModuleManifest,
     module: Arc<dyn Module>,
@@ -369,7 +370,7 @@ pub struct AgentInfo {
     pub descriptor: AgentDescriptor,
 }
 
-/// A module the host loaded, as Preferences › Modules lists it.
+/// A module the host loaded, as Settings › Modules lists it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleInfo {
     pub manifest: ModuleManifest,
@@ -432,7 +433,7 @@ struct Pane {
 /// The runner, chats and settings pages reach agents only through the host: it opens sessions
 /// ([`ModuleHost::open_session`]) and wraps them in Bruk's redaction and permission policy, and
 /// routes status, settings, install and sign-in calls to the module that provides each agent.
-/// Preferences › Modules lists the modules ([`ModuleHost::module_infos`]), turns them on and off
+/// Settings › Modules lists the modules ([`ModuleHost::module_infos`]), turns them on and off
 /// ([`ModuleHost::set_module_enabled`]) and draws their settings panes
 /// ([`ModuleHost::module_settings_schema`]).
 /// Every call into a module may block; make them from worker threads, never the UI thread.
@@ -883,7 +884,7 @@ impl ModuleHost {
             .collect()
     }
 
-    /// The modules the host loaded, on or off, in load order, with what Preferences › Modules
+    /// The modules the host loaded, on or off, in load order, with what Settings › Modules
     /// shows about each.
     pub fn module_infos(&self) -> Vec<ModuleInfo> {
         self.modules
@@ -1016,15 +1017,16 @@ impl ModuleHost {
     // Turning modules on and off
     // -----------------------------------------------------------------------------------------
 
-    /// Turns a module on or off (Preferences › Modules), and keeps the choice for the next time
+    /// Turns a module on or off (Settings › Modules), and keeps the choice for the next time
     /// Bruk starts.
     ///
     /// Turning a module on initialises it and adds its agents and settings pane, as loading does;
     /// if that fails, it stays off and the error says why. Turning it off takes them away, clears
     /// its Inbox › Setup items and shuts it down. It is refused ([`HostError::ModuleBusy`]) while
     /// one of its agents has a session open (a workflow step or chat turn) or is opening one,
-    /// installing or signing in, or its settings pane runs an action. Its settings are kept
-    /// either way. Blocks; call it from a worker thread.
+    /// installing or signing in, or while the module runs a step, a sync or another call to its
+    /// issue source, a command, a view or a settings pane action. Its settings are kept either
+    /// way. Blocks; call it from a worker thread.
     pub fn set_module_enabled(&self, module: &str, enabled: bool) -> Result<(), HostError> {
         let _toggling = lock(&self.toggling);
         let entry = self.entry(module)?;
@@ -1524,7 +1526,7 @@ impl ModuleHost {
 
     /// Has the agent's module delete the secrets it keeps for it, such as an API key
     /// ([`AgentProvider::forget_secrets`]), so it isn't signed in with them when it's added again:
-    /// when people remove it, or reset Preferences. Blocks; call it from a worker thread.
+    /// when people remove it, or reset Settings. Blocks; call it from a worker thread.
     pub fn forget_secrets(&self, provider: &str) -> Result<(), HostError> {
         let agent = self.loaded(provider)?;
         self.call("deleting the agent's secrets", || {

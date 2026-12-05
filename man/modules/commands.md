@@ -95,7 +95,7 @@ that names a command the module doesn't list, a menu that runs the same command 
 twice, a missing or long title or one of more than one line, a toolbar menu with nothing in it, an
 icon Bruk can't draw (a monogram of other than one or two letters, or an SVG that isn't SVG markup
 or is over 16 KiB), or two of the module's commands asking for the same shortcut. Titles are at most
-60 characters. Preferences › Modules lists a module's commands, with the shortcut Bruk kept for
+60 characters. Settings › Modules lists a module's commands, with the shortcut Bruk kept for
 each, and where its items go.
 
 A status bar item can open one of the module's [views](views.md) in a popover above it instead of

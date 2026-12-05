@@ -13,8 +13,8 @@ pub enum HostError {
     #[error("no module provides the agent `{0}`")]
     UnknownAgent(AgentProviderId),
     /// The module that provides the agent, or whose settings pane this is, is turned off in
-    /// Preferences › Modules.
-    #[error("the {module} module is turned off: turn it on in Preferences › Modules")]
+    /// Settings › Modules.
+    #[error("the {module} module is turned off: turn it on in Settings › Modules")]
     ModuleOff { module: String },
     /// No loaded module provides this issue source (`issues.backend`).
     #[error("no module provides the issue source `{0}`")]
@@ -50,10 +50,11 @@ pub enum HostError {
     #[error("module `{0}` has no settings pane")]
     NoSettingsPane(ModuleId),
     /// The module can't be turned off yet: one of its agents is running a session (a workflow
-    /// step or chat turn) or opening one, installing or signing in, or its settings pane is
-    /// running an action.
+    /// step or chat turn) or opening one, installing or signing in, or the module is running a
+    /// step, a sync or another call to its issue source, a command, a view or a settings pane
+    /// action.
     #[error(
-        "the {module} module is in use: turn it off once its workflow steps, chats, installs and sign-ins have finished"
+        "the {module} module is in use: turn it off once its workflow steps, chats, installs, sign-ins, issue syncs and other issue source calls, commands, views and settings pane actions have finished"
     )]
     ModuleBusy { module: String },
     /// The session's workspace couldn't be prepared or checked, or the repository tracks a file

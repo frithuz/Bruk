@@ -8,7 +8,7 @@
 //!
 //! The same schema serves an agent's settings page
 //! ([`AgentProvider::settings_schema`](crate::agent::AgentProvider::settings_schema)) and a
-//! module's settings pane in Preferences › Modules
+//! module's settings pane in Settings › Modules
 //! ([`ModuleSettingsHandler`](crate::ModuleSettingsHandler)).
 
 use std::{
@@ -382,7 +382,7 @@ pub enum FieldKind {
         #[serde(default)]
         expect_array: bool,
     },
-    /// One of the secrets kept in Bruk (Preferences › Secrets), picked from a list, so the module
+    /// One of the secrets kept in Bruk (Settings › Secrets), picked from a list, so the module
     /// can use an API key or token without it ever being typed into, or shown on, its page.
     ///
     /// The value is the picked secret's reference: an opaque string, never the secret itself.

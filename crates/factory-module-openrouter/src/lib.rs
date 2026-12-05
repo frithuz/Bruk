@@ -3,7 +3,7 @@
 //! [OpenRouter](https://openrouter.ai) reaches many providers' models through one API, billed to
 //! one account. The module adds two things:
 //!
-//! - **A settings pane**, under it in Preferences › Modules: the API key, picked from Bruk's
+//! - **A settings pane**, under it in Settings › Modules: the API key, picked from Bruk's
 //!   secrets so it's never typed into the page; the model steps use unless they name one
 //!   ([`DEFAULT_MODEL`] to start with, which lets OpenRouter pick); notes about spend for whoever
 //!   sets Bruk up; and *Test Connection*, which asks OpenRouter about the key and shows its name,

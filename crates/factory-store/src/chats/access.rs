@@ -1,7 +1,7 @@
 //! Whether a chat's agent and model can be reached (BRUK-104).
 //!
 //! A chat is **frozen** when its agent isn't added in Settings › Providers, its agent's module is
-//! turned off in Preferences › Modules or no module Bruk loaded provides it, or its agent's module
+//! turned off in Settings › Modules or no module Bruk loaded provides it, or its agent's module
 //! no longer lists the chat's model. A chat **needs sign-in** when its agent's last check found it
 //! signed out or not installed. Either way its transcript stays readable, its composer is locked
 //! and it never sends; a frozen chat offers what gives it back and Start Fresh, and one that needs
@@ -51,7 +51,7 @@ pub enum ChatLock {
 pub enum FrozenChat {
     /// Its agent isn't added in Settings › Providers.
     NotAdded(AgentProviderId),
-    /// Its agent runs through the module named, which is turned off in Preferences › Modules.
+    /// Its agent runs through the module named, which is turned off in Settings › Modules.
     ModuleOff {
         provider: AgentProviderId,
         module: String,
@@ -103,7 +103,7 @@ impl SignInNeeded {
 pub enum ChatLockAction {
     /// Adds the agent in Settings › Providers and opens its page there.
     AddAgent(AgentProviderId),
-    /// Opens Preferences › Modules.
+    /// Opens Settings › Modules.
     OpenModules,
     /// Opens the agent's page in Settings › Providers, to sign in or install it there.
     OpenAgentPage(AgentProviderId, SignInNeeded),
@@ -151,7 +151,7 @@ impl ChatLock {
                 provider.label()
             ),
             Self::Frozen(FrozenChat::ModuleOff { provider, module }) => format!(
-                "{} runs through the {module} module, which is turned off in Preferences \u{203a} Modules",
+                "{} runs through the {module} module, which is turned off in Settings \u{203a} Modules",
                 provider.label()
             ),
             Self::Frozen(FrozenChat::NoModule(provider)) => {
@@ -226,7 +226,7 @@ impl ChatLock {
                 "{cause}, so this chat is frozen. Turn the module on to keep chatting, or start fresh."
             ),
             Self::Frozen(FrozenChat::NoModule(_)) => format!(
-                "{cause}, so this chat is frozen. Preferences \u{203a} Modules says why a module didn't load. Or start fresh."
+                "{cause}, so this chat is frozen. Settings \u{203a} Modules says why a module didn't load. Or start fresh."
             ),
             Self::Frozen(FrozenChat::ModelGone { .. }) => format!(
                 "{cause} this chat uses, so it is frozen. Start fresh to go on with a model it offers."
@@ -671,7 +671,7 @@ mod tests {
         });
         assert_eq!(
             module_off.message(),
-            "Claude runs through the Claude module, which is turned off in Preferences \u{203a} Modules, so this chat is frozen. Turn the module on to keep chatting, or start fresh."
+            "Claude runs through the Claude module, which is turned off in Settings \u{203a} Modules, so this chat is frozen. Turn the module on to keep chatting, or start fresh."
         );
         assert_eq!(module_off.action(), Some(ChatLockAction::OpenModules));
         assert!(module_off.offers_start_fresh());

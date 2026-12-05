@@ -49,7 +49,7 @@ pub(crate) fn no_key(ctx: &ModuleContext) {
         setup_item(
             NO_KEY.to_owned(),
             "OpenRouter needs an API key",
-            "Model call steps fail until you pick your OpenRouter key under Preferences › Modules › OpenRouter.".to_owned(),
+            "Model call steps fail until you pick your OpenRouter key under Settings › Modules › OpenRouter.".to_owned(),
             NotificationAction::new(
                 "Create a Key",
                 ActionTarget::OpenUrl {
@@ -67,7 +67,7 @@ pub(crate) fn key_deleted(ctx: &ModuleContext, reference: &str) {
         setup_item(
             deleted(reference),
             "The OpenRouter key was deleted",
-            "A Model call step's OpenRouter key is no longer in Preferences › Secrets. Pick another under Preferences › Modules › OpenRouter, or on the step.".to_owned(),
+            "A Model call step's OpenRouter key is no longer in Settings › Secrets. Pick another under Settings › Modules › OpenRouter, or on the step.".to_owned(),
             NotificationAction::new(
                 "Manage Keys",
                 ActionTarget::OpenUrl {
@@ -86,7 +86,7 @@ pub(crate) fn key_refused(ctx: &ModuleContext, reference: &str, message: &str) {
             refused(reference),
             "OpenRouter didn't accept an API key",
             format!(
-                "{message} Model call steps with this key fail until you pick a working one under Preferences › Modules › OpenRouter, or on the step."
+                "{message} Model call steps with this key fail until you pick a working one under Settings › Modules › OpenRouter, or on the step."
             ),
             NotificationAction::new(
                 "Manage Keys",

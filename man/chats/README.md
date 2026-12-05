@@ -2,7 +2,7 @@
 
 Next to workflows, each project has **Chats**: open-ended conversations with one of its agents
 (sidebar › project › Chats, or File › New Chat, ⌘T). A new chat picks a provider (one of the
-agents added in Settings › Providers whose module is on in Preferences › Modules; with none added,
+agents added in Settings › Providers whose module is on in Settings › Modules; with none added,
 it says to add one, and when every added agent's module is turned off, it says to turn one on), a
 model, an effort when the agent offers effort levels, an optional agent from the project's
 [definitions](../projects/definitions.md) (picking one switches to the provider and access it
@@ -27,7 +27,7 @@ See [Worktrees and changes](worktrees.md) for the Changes drawer, pruning merged
 archiving chats.
 
 A model picked for a new chat goes only to the agent it was picked for: once the new chat's agent
-changes, whether another one is picked or not (its module turned off in Preferences › Modules, the
+changes, whether another one is picked or not (its module turned off in Settings › Modules, the
 agent removed in Settings › Providers, a project with another default agent selected), the model
 goes back to Default, and stays there when that agent comes back.
 
@@ -54,7 +54,7 @@ The [subagents](../agents/subagents.md) the chat's agent declares don't enter it
 a tool to start each, described by the subagent's `description`, and hands them work. Each runs in
 a session of its own with no more access than the chat's, shows in the reply as a folded line that
 opens to what it did and its report, and up to **Subagents at once** (Project Settings › Agents &
-limits, else Preferences › General, 4 unless changed) run at the same time. The host answers the
+limits, else Settings › General, 4 unless changed) run at the same time. The host answers the
 agent's permission requests from the chat's access, its agent's tool lists and the project's
 network policy; a question that policy leaves to you shows in the reply with **Allow Once** and
 **Deny**, naming the subagent when one of them asks, and is denied if you don't answer in time (see
@@ -133,7 +133,7 @@ Every token and cent a chat uses is recorded per turn and counted on the Dashboa
 ## Frozen chats
 
 A chat whose agent can't be reached is **Frozen**: its agent isn't added in Settings › Providers
-any more, its agent's module is turned off in Preferences › Modules or didn't load, or the
+any more, its agent's module is turned off in Settings › Modules or didn't load, or the
 agent's module no longer lists the chat's model (before the module has listed any models, the
 model counts as unknown, not gone). A chat whose agent's last check found it signed out, not
 installed, still installing or failed to install **Needs sign-in**, and so does one whose message

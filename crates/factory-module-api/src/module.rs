@@ -30,7 +30,7 @@ use crate::{
 /// 4. [`Module::shutdown`], once, when the module is turned off or Bruk quits, after every
 ///    session it opened has been closed.
 ///
-/// People can turn a module off in Preferences › Modules. Bruk then skips steps 2 and 3 when it
+/// People can turn a module off in Settings › Modules. Bruk then skips steps 2 and 3 when it
 /// starts, until the module is turned on again; turning it on runs them, and turning it off runs
 /// step 4. A module that is off contributes nothing.
 ///
@@ -100,7 +100,7 @@ pub trait Module: Send + Sync {
     }
 }
 
-/// The module's settings pane (`settings.pane`): a page under the module in Preferences ›
+/// The module's settings pane (`settings.pane`): a page under the module in Settings ›
 /// Modules, for settings that belong to the module rather than to one of its agents (an API key
 /// picked from Bruk's secrets, a default model, an endpoint).
 ///

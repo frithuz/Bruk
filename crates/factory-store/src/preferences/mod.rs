@@ -146,7 +146,7 @@ pub fn open_providers_preferences() {
     open_preferences_tab(PreferencesTab::Providers);
 }
 
-/// Opens Preferences on Preferences › Modules, where modules are turned on and off.
+/// Opens Preferences on Settings › Modules, where modules are turned on and off.
 pub fn open_modules_preferences() {
     open_preferences_tab(PreferencesTab::Modules);
 }
@@ -470,7 +470,7 @@ pub fn reset_preferences_to_defaults() {
     let mut unreferenced: Vec<SecretId> = Vec::new();
     let agents = crate::agent_pages::agents_to_forget();
     let later = crate::agent_pages::agents_to_forget_later();
-    let feedback = std::iter::once("Restored default preferences.")
+    let feedback = std::iter::once("Restored default settings.")
         .chain(
             agents
                 .iter()

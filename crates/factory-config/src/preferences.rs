@@ -237,7 +237,7 @@ impl Default for MachinesSettings {
 /// What Preferences kept under Modules before the module host took modules over.
 ///
 /// Which modules are on, and their settings, live in `bruk.db` with the module host
-/// (`factory-modules`), which lists the modules it loaded in Preferences › Modules. Preferences
+/// (`factory-modules`), which lists the modules it loaded in Settings › Modules. Preferences
 /// saved before that also hold a list of sample modules (`entries`), which is ignored, and those
 /// saved before the repository's MCP file became the only MCP source an
 /// `allow_project_mcp_servers` switch, which is ignored too.
@@ -279,7 +279,7 @@ pub struct AgentModuleSettings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub kept_sign_outs: BTreeMap<String, AgentModuleCheck>,
     /// Agents whose module is to delete the secrets it keeps for them (Claude's API key) as soon
-    /// as it loads, by id: they were removed, or Preferences were reset, while their module was
+    /// as it loads, by id: they were removed, or Settings were reset, while their module was
     /// turned off or hadn't loaded yet.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_forgets: BTreeSet<String>,

@@ -21,5 +21,5 @@ runs, in tests as well.
 | `Capability::Secrets` | keep secrets of its own in the Keychain, and read the ones people pick for it from Bruk's | the API key Claude signs in with, the token or key people pick for GitHub Issues or OpenRouter |
 | `Capability::WorkspaceRead` | read what Bruk's window shows: the selected project, the open run, its steps, their output and its changes (since 0.3) | views that show a run; see [Reading what the window shows](views.md#reading-what-the-window-shows) |
 
-Ask for as little as you can. Preferences › Modules shows people what each module asks for, under
+Ask for as little as you can. Settings › Modules shows people what each module asks for, under
 *Asks for*.

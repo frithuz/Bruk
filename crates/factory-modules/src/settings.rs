@@ -1,5 +1,5 @@
 //! Module settings, stored in Bruk's database (`module_settings` in `bruk.db`), one row per
-//! module and scope, and which modules people turned off in Preferences › Modules
+//! module and scope, and which modules people turned off in Settings › Modules
 //! (`module_state`), one row per module they turned off or on again.
 
 use std::{

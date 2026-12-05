@@ -14,9 +14,6 @@ How to use Bruk, and how to build on its module API.
 | [Modules](modules/managing.md) | Turning modules on and off, and what they add to the window |
 | [Troubleshooting](troubleshooting/README.md) | Reading Bruk's [system logs](troubleshooting/logging.md) |
 
-Settings › … and Preferences › … name the same window, which **Bruk › Settings…** (⌘,) opens; the
-app's messages use both names, and so does this manual.
-
 ## Building on Bruk
 
 | Area | What's in it |

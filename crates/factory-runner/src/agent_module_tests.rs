@@ -2826,14 +2826,14 @@ fn a_step_whose_module_the_host_has_off_holds_the_run_before_it_saying_so() {
         report.hold,
         AgentHold {
             needs_sign_in: false,
-            cause: "Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules".to_owned(),
+            cause: "Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules".to_owned(),
         }
     );
     assert_eq!(started_steps(&events), [0]);
     assert!(lock(&rec.starts).is_empty());
     assert_eq!(
         view.subtitle,
-        "Frozen before step 'Step work': Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules"
+        "Frozen before step 'Step work': Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules"
     );
 }
 
@@ -2881,7 +2881,7 @@ fn a_module_turned_off_as_the_step_opens_its_session_holds_the_run_before_it() {
     let (status, error, _, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Frozen, "{error:?}");
     assert_eq!(error, None);
-    let cause = "Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules";
+    let cause = "Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules";
     let report = held(&events);
     assert_eq!(
         report.before,

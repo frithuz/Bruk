@@ -1,6 +1,6 @@
 //! Cleanup after workflow runs: a finished run's isolated worktree and branch (Project Settings ›
-//! "Clean up worktrees after successful runs", Preferences › Advanced › "Keep failed git
-//! worktrees"), and, at startup, the `runs/<run_id>` folders older than Preferences › Advanced ›
+//! "Clean up worktrees after successful runs", Settings › Advanced › "Keep failed git
+//! worktrees"), and, at startup, the `runs/<run_id>` folders older than Settings › Advanced ›
 //! "Log retention".
 //!
 //! The safety rules are chat pruning's. Only a run's own worktree is removed, never one with

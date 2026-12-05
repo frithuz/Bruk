@@ -1,6 +1,6 @@
 //! Secrets modules keep (an API key typed into a sign-in form, say), in the secret store Bruk keeps
 //! its own in: the Keychain, or memory in tests; and the secrets of Bruk's own that people picked
-//! for a module in a secret picker field (Preferences › Modules).
+//! for a module in a secret picker field (Settings › Modules).
 //!
 //! Each module's secrets are Keychain items of Bruk's service, under the account
 //! `<namespace>:module:<module id>:<name>`. The namespace is the Bruk database's instance id, as for
@@ -26,7 +26,7 @@ use crate::{
     log::{ActiveRedactors, RedactorLease},
 };
 
-/// Bruk's own secrets (Preferences › Secrets), as modules read the ones people picked for them in
+/// Bruk's own secrets (Settings › Secrets), as modules read the ones people picked for them in
 /// a secret picker field
 /// ([`FieldKind::SecretPicker`](factory_module_api::settings::FieldKind::SecretPicker)). The app
 /// implements it over its secret resolver; a reference is a secret's id.

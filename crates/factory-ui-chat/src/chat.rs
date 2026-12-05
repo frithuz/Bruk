@@ -1492,7 +1492,7 @@ fn archived_chat_banner(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement 
 }
 
 /// Stands in for the composer of a chat that is frozen or needs its agent signed in (BRUK-104):
-/// why, naming the agent or the model, with what gives the chat back (adding the agent, Preferences
+/// why, naming the agent or the model, with what gives the chat back (adding the agent, Settings
 /// › Modules, the agent's page, or Try Again for a sign-in its check can't verify, BRUK-157) and,
 /// for a frozen chat, Start Fresh. A reply that was running
 /// can still be stopped. It goes once access is back.

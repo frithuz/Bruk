@@ -19,12 +19,12 @@
    (`with_view(...)`). No other module may already provide one of its agents or issue sources.
    Menu, toolbar and status bar items are data in the manifest alone. When `init` fails, or what
    the module returns doesn't match (Bruk then calls `Module::shutdown`), the module isn't loaded,
-   and Preferences › Modules lists it under *Didn't load* with the reason.
+   and Settings › Modules lists it under *Didn't load* with the reason.
 4. When Bruk quits, it closes every session still open and then calls `Module::shutdown`. Turning
    the module off calls it too, once nothing of the module's is running (see below), and clears the
    module's Inbox › Setup items.
 
-People can turn any module off in Preferences › Modules, where Bruk lists each module with its
+People can turn any module off in Settings › Modules, where Bruk lists each module with its
 version, description, the capabilities it asks for and what it contributes. A module that is off
 is still checked as far as its manifest when Bruk starts, but isn't initialised, and contributes
 nothing: its agents can't run (a new run of a workflow with a step that asks for one doesn't start,

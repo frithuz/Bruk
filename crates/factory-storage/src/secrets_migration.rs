@@ -105,7 +105,7 @@ impl MigrationReport {
         }
         if !self.agent_and_steps_for_review.is_empty() {
             lines.push(format!(
-                "Migrated project env secret(s) kept as 'Agent and steps' to preserve existing workflows (review in Project Settings › Environment & Secrets): {}.",
+                "Migrated project env secret(s) kept as 'Agent and steps' to preserve existing workflows (review in Project Settings › Environment): {}.",
                 self.agent_and_steps_for_review.join(", ")
             ));
         }
@@ -165,7 +165,7 @@ pub fn mcp_only_secrets_notice_body(
         })
         .collect();
     format!(
-        "Bruk no longer gives secrets to MCP servers, so these secrets saved as \"MCP servers only\" are still stored but no longer reach anything: {}. An MCP server that needs one should use the agent's own sign-in for that server instead. Or switch the secret to \"Agent and steps\" (in Secrets settings, or the project's Environment & Secrets): that fills the server's ${{VAR}} again, but also makes the secret visible to the agent.",
+        "Bruk no longer gives secrets to MCP servers, so these secrets saved as \"MCP servers only\" are still stored but no longer reach anything: {}. An MCP server that needs one should use the agent's own sign-in for that server instead. Or switch the secret to \"Agent and steps\" (in Settings › Secrets, or the project's Environment & Secrets): that fills the server's ${{VAR}} again, but also makes the secret visible to the agent.",
         names.join(", ")
     )
 }
@@ -899,7 +899,7 @@ mod tests {
         );
     }
 
-    /// Bruk's old app-wide MCP servers (Preferences › Modules) go like a project's: their inline
+    /// Bruk's old app-wide MCP servers (Settings › Modules) go like a project's: their inline
     /// tokens leave transcripts, the notice names them, and preferences no longer have them.
     #[test]
     fn app_wide_mcp_servers_are_dropped_with_their_tokens_scrubbed_and_named() {

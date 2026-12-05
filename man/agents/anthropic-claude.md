@@ -16,7 +16,7 @@ apart from Claude Code's. It signs in:
 
 Each sign-in replaces the one before it, a kept key included. **Sign Out** signs Claude's own login
 out and deletes a kept key; your Claude Code, AWS and Google logins aren't touched. Removing Claude
-from Settings › Providers, or **Reset Preferences to Defaults** in Preferences › Advanced, deletes
+from Settings › Providers, or **Reset Settings to Defaults** in Settings › Advanced, deletes
 the kept key too, as the confirmation and the reset's message say, so Claude added again isn't
 signed in with it. With Claude's module turned off, or not loaded yet, the key goes as soon as the
 module loads. Only that key goes: Claude's own login stays in its config folder, as what's

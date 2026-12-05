@@ -174,7 +174,7 @@ fn default_projects_dir_follows_bruk_folder_and_redirects_clones_when_changed() 
     ))
     .unwrap();
 
-    // Point the default projects directory somewhere else in Preferences › General.
+    // Point the default projects directory somewhere else in Settings › General.
     app.press_key("mod+,").unwrap();
     app.press("id:prefs-tab-general").unwrap();
     app.wait_for("Default projects directory").unwrap();

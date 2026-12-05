@@ -226,8 +226,8 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
         let mut app = start_with_demo_db(db_path.clone());
         assert!(app.window_state("preferences").unwrap().is_none());
 
-        // Sidebar does not expose a Preferences button; open via the app menu shortcut (⌘,).
-        assert!(!app.screen().matches("role:button[Preferences]").unwrap());
+        // Sidebar does not expose a Settings button; open via the app menu shortcut (⌘,).
+        assert!(!app.screen().matches("role:button[Settings]").unwrap());
         app.press_key("mod+,").unwrap();
         app.wait_for("jonathan@garbee.me · Max").unwrap();
         assert!(app.window_state("preferences").unwrap().is_some());

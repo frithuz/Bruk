@@ -139,11 +139,11 @@ tool lists them as still running. The limit is the most specific of these that i
 
 1. for a workflow step, the workflow's own, `max_concurrent_subagents` in its file;
 2. Project Settings › Agents & limits › **Subagents at once** (stepping it below 1 goes back to
-   **Default**, which follows Preferences);
-3. Preferences › General › **Subagents at once**, 4 unless you change it.
+   **Default**, which follows Settings);
+3. Settings › General › **Subagents at once**, 4 unless you change it.
 
 It's kept between 1 and 16. A workflow's own has to be a whole number of at least 1 (see
-[Checks](#checks)). A chat has no workflow, so it takes the project's setting, or Preferences'
+[Checks](#checks)). A chat has no workflow, so it takes the project's setting, or Settings'
 when the project sets none.
 
 ```yaml

@@ -316,7 +316,7 @@ fn preferences_list_what_a_module_adds_and_turning_it_off_takes_it_away() {
     app.wait_for("Deploys OK").unwrap();
     let wait = std::time::Duration::from_secs(10);
 
-    // Preferences › Modules lists the module's commands, with the shortcut Bruk kept, and where
+    // Settings › Modules lists the module's commands, with the shortcut Bruk kept, and where
     // its items go.
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-tab-modules").unwrap();

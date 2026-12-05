@@ -798,7 +798,7 @@ pub fn preflight_mcp_servers_with_secrets(
                         "needs {name}, a secret saved as \"MCP servers only\", which Bruk no longer gives to MCP servers. Sign the server in through the agent instead, or switch {name} to \"Agent and steps\" in Environment & Secrets (the agent can see it then)."
                     ),
                     None => format!(
-                        "needs {var}, which isn't set. Add it in Project Settings › Environment & Secrets."
+                        "needs {var}, which isn't set. Add it in Project Settings › Environment."
                     ),
                 };
                 reasons.push((reason, McpFix::SetEnvVar(var.clone()), blocking));
@@ -1352,6 +1352,32 @@ mod tests {
             set.problems[0]
                 .title()
                 .contains("'tok' (.agents/mcp_config.json)")
+        );
+    }
+
+    #[test]
+    fn a_missing_variable_points_to_the_projects_environment_tab() {
+        let mut server = stdio("tok", "sh");
+        if let McpTransport::Stdio { env, .. } = &mut server.transport {
+            env.insert("TOKEN".into(), "${BRUK_TEST_UNSET_TOKEN_148}".into());
+        }
+        let project = loaded(ProjectMcpFile::AgentsMcpConfig, vec![server]);
+        let expected = "needs BRUK_TEST_UNSET_TOKEN_148, which isn't set. Add it in Project Settings › Environment.";
+
+        let mut set = resolve_mcp_servers(&project, &["tok".into()]);
+        preflight_mcp_servers(&mut set, &|_| None);
+        assert_eq!(set.problems.len(), 1, "{:?}", set.problems);
+        assert_eq!(set.problems[0].reason, expected);
+
+        let mut set = resolve_mcp_servers(&project, &["tok".into()]);
+        let secret_problems =
+            preflight_mcp_servers_with_secrets(&mut set, &ResolvedSecrets::default(), Some(1));
+        assert!(secret_problems.is_empty(), "{secret_problems:?}");
+        assert_eq!(set.problems.len(), 1, "{:?}", set.problems);
+        assert_eq!(set.problems[0].reason, expected);
+        assert_eq!(
+            set.problems[0].fix,
+            McpFix::SetEnvVar("BRUK_TEST_UNSET_TOKEN_148".into())
         );
     }
 

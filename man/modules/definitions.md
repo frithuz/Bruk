@@ -75,4 +75,4 @@ a copy into the project, which then wins. A definition that doesn't load is list
 on each project's Workflows page, named `<module id>/<folder>/<id>.<extension>` (see
 [Definitions](../projects/definitions.md) in the user guide), and the module's other definitions
 load anyway. Turning the module off takes its definitions out of every catalog, and turning it on
-puts them back. Preferences › Modules lists them under what the module contributes.
+puts them back. Settings › Modules lists them under what the module contributes.

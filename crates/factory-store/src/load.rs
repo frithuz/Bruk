@@ -279,7 +279,7 @@ impl AppState {
                             secret_name: None,
                             manager_id: Some("keychain".to_owned()),
                             reason: format!(
-                                "Database moved or cloned ({} → {}). Open Secrets Settings to confirm whether this database was moved or cloned before Keychain cleanup runs.",
+                                "Database moved or cloned ({} → {}). Open Settings › Secrets to confirm whether this database was moved or cloned before Keychain cleanup runs.",
                                 display_with_tilde(&old_path),
                                 display_with_tilde(&new_path)
                             ),

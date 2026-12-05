@@ -120,7 +120,7 @@ fn project_settings_and_preferences_offer_the_pending_settings() {
     );
     assert!(!app.screen().shows("Monthly project budget"));
 
-    // Preferences › Advanced: Verbose step logs.
+    // Settings › Advanced: Verbose step logs.
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-tab-advanced").unwrap();
     app.press("id:prefs-tab-advanced").unwrap();

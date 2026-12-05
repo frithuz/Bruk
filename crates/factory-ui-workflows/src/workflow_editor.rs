@@ -2612,7 +2612,7 @@ fn module_step_inputs(step_id: String) -> impl IntoElement {
                 .bg(palette::card_inset_bg())
                 .child(
                     text(format!(
-                        "No module that is on provides the step type \u{201c}{}\u{201d}. Turn its module on in Preferences \u{203a} Modules to edit this step; until then it fails when the workflow reaches it.",
+                        "No module that is on provides the step type \u{201c}{}\u{201d}. Turn its module on in Settings \u{203a} Modules to edit this step; until then it fails when the workflow reaches it.",
                         module.uses
                     ))
                     .text_size(px(12.0))

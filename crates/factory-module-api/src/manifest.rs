@@ -429,7 +429,7 @@ pub struct ContributionManifest {
     /// [`Module::agent_providers`](crate::Module::agent_providers).
     pub agent_providers: Vec<AgentProviderId>,
     /// The module has a settings pane (`settings.pane`): a page of its own under it in
-    /// Preferences › Modules, drawn from the schema of the
+    /// Settings › Modules, drawn from the schema of the
     /// [`ModuleSettingsHandler`](crate::ModuleSettingsHandler) that
     /// [`Module::settings_handler`](crate::Module::settings_handler) returns. Since API 0.2.
     #[serde(skip_serializing_if = "is_false")]

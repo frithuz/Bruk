@@ -28,7 +28,7 @@ it covers only the steps that reported one (see [Costs](../costs/README.md)).
 
 Bruk gives a module step the step's environment, the project's variables and "Agent and steps"
 secrets, as a shell step gets, and removes the run's secrets from its log, summary, outputs and
-errors. A module can't be turned off while it runs a step. Modules are managed in Preferences ›
+errors. A module can't be turned off while it runs a step. Modules are managed in Settings ›
 Modules (see [Managing modules](../modules/managing.md)); to write one, see
 [Step types](../modules/step-types.md).
 
@@ -50,7 +50,7 @@ nodes:
       model: openrouter/auto
 ```
 
-Pick your OpenRouter key from Bruk's secrets under Preferences › Modules › OpenRouter, where
+Pick your OpenRouter key from Bruk's secrets under Settings › Modules › OpenRouter, where
 *Test Connection* shows what the key has used and may still spend, and set the model steps use
 unless they name one (`openrouter/auto`, which lets OpenRouter pick, unless changed). A step can
 also pick its own key. Each call's tokens and cost, as OpenRouter reports them, show on the step
@@ -62,7 +62,7 @@ A key OpenRouter refuses, an account out of credits and a picked key that was de
 step, saying why, and so does a step that runs with no key picked. Each also puts an item in the
 Inbox's **Setup** list, with the OpenRouter module's badge, and shows a macOS notification whose
 title starts with the module's name ("OpenRouter: OpenRouter needs an API key"):
-*OpenRouter needs an API key* goes once you pick a key under Preferences › Modules › OpenRouter,
+*OpenRouter needs an API key* goes once you pick a key under Settings › Modules › OpenRouter,
 *OpenRouter didn't accept an API key* once *Test Connection* or a call takes that key, and
 *OpenRouter is out of credits* once a call with that key works; *The OpenRouter key was deleted*
 stays until you dismiss it. Each item's button (**Create a Key**, **Manage Keys** or **Add

@@ -243,7 +243,7 @@ pub struct AgentDescriptor {
     /// What removing the agent deletes ([`AgentProvider::forget_secrets`](super::AgentProvider::forget_secrets)),
     /// as sentences that name the agent (`"The API key Bruk keeps for Claude is deleted from the
     /// Keychain."`): Bruk shows them when it asks people to confirm removing the agent, and once
-    /// they have reset Preferences. Empty when the module keeps no secrets for it. Since API 0.3.
+    /// they have reset Settings. Empty when the module keeps no secrets for it. Since API 0.3.
     #[serde(default)]
     pub removal_note: String,
 }
