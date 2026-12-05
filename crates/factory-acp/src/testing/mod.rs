@@ -20,7 +20,9 @@
 //! after a turn does ([`FakeAcpAgent::add_cost`]). It can also start the stdio MCP
 //! servers a session is given, from ACP `mcpServers` or Codex's `CODEX_CONFIG`, as real processes,
 //! and call their tools during a turn ([`FakeAcpAgent::starting_mcp_servers`],
-//! [`FakeTurn::mcp_server`]).
+//! [`FakeTurn::mcp_server`]). The reply's message chunks can carry a `messageId`, as codex-acp's
+//! do for the model's own text ([`FakeAcpAgent::with_message_ids`]), next to chunks without one
+//! ([`FakeTurn::message_without_id`]).
 //!
 //! ```ignore
 //! let agent = FakeAcpAgent::new().on_prompt(|turn| {

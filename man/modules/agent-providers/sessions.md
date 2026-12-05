@@ -282,7 +282,13 @@ What the client does:
   through an `EventFilter` from `event_filter` (Codex's failed `mcp__<name>__startup` tool call).
   Its `end_turn` runs as the turn ends, however it ends, before the turn's boundary and usage, to
   report what `filter` held back until it knew what came after (Antigravity's last message, which
-  may be the server's error).
+  may be the server's error, and Codex's last message chunk without a `messageId`, which may be
+  Codex's error). Codex's module reads its errors that way because codex-acp 2.13.0 reports a
+  failure as one only to a client that declares JetBrains' typed session failures
+  (`_meta.jetbrains.air.sessionFailure`), and any `_meta.jetbrains.air` makes it treat the client
+  as JetBrains Air throughout: its approval requests change (in a read-only session, a command
+  that looks read-only could leave the sandbox without asking), so does how it reports tool output,
+  and each turn makes another model call.
 - **Permission requests** are filled in from the tool call they're about (`refine_permission`
   adds what only the agent's input says), and run off the connection's thread while the host
   decides. Claude's `allow-with-updates` and Codex's

@@ -5,8 +5,8 @@
 //! and how its permission requests are answered, the read-only copy Antigravity works in,
 //! attachments, messages sent mid-turn (steering Claude and Codex, queued for Antigravity), Stop,
 //! quitting mid-turn, reopening a chat with its model, effort and mode, an MCP server that fails
-//! to start, subagents, a turn that changes the agent's settings, an agent found signed out, and
-//! the tokens and cost a turn reports.
+//! to start, subagents, a turn that changes the agent's settings, an agent found signed out, a turn
+//! that fails however its agent reports it, and the tokens and cost a turn reports.
 
 use std::{
     collections::BTreeMap,
@@ -882,6 +882,83 @@ fn a_chat_that_finds_its_agent_signed_out_says_so_for_each_agent() {
                     .iter()
                     .any(|event| matches!(event, ChatEvent::AgentSignedOut)),
                 "{agent} at_open={at_open} {events:#?}"
+            );
+        }
+    }
+}
+
+// ---- Failed turns ----------------------------------------------------------------------------
+
+/// What the agent's error says when a turn fails.
+const FAILURE: &str = "The model is overloaded. Try again later.";
+
+/// The words a failed turn's error ends `agent`'s turn with: Antigravity's server puts its own
+/// words before the model's error.
+fn failure_words(agent: BuiltinAgent) -> String {
+    match agent {
+        BuiltinAgent::Antigravity => format!("Agent execution error: {FAILURE}"),
+        _ => FAILURE.to_owned(),
+    }
+}
+
+/// A turn that starts a reply and then fails as `agent` reports a failure (BRUK-151): Claude with
+/// an error; Codex as if it had worked, with its error as the last message chunk and no
+/// `messageId`; Antigravity the same way, in its own words, once its server has logged that the
+/// turn failed. Unless `failed`, the model only writes the same words at the end of its reply.
+fn failing_turn(agent: BuiltinAgent, turn: &mut FakeTurn, failed: bool) -> FakeTurnEnd {
+    turn.message("Working on it. ");
+    if !failed {
+        turn.message(&failure_words(agent));
+        return FakeTurnEnd::end_turn().with_usage(usage());
+    }
+    match agent {
+        BuiltinAgent::Claude => return FakeTurnEnd::failing(-32603, FAILURE),
+        BuiltinAgent::Codex => turn.message_without_id(&format!("{FAILURE}\n\n")),
+        BuiltinAgent::Antigravity => {
+            turn.stderr(&format!(
+                "ERROR:root:Antigravity SDK error processing prompt for session {}",
+                turn.session_id()
+            ));
+            turn.message(&failure_words(agent));
+        }
+    }
+    FakeTurnEnd::end_turn().with_usage(usage())
+}
+
+/// A turn that fails fails the chat's reply with the agent's error, whichever way its agent reports
+/// the failure: as an error, or as Codex and Antigravity do, as if the turn had worked with the
+/// error as the reply's last message (BRUK-151). The error isn't shown as part of the reply. The
+/// same words in the model's own reply are only a reply.
+#[test]
+fn a_failed_turn_fails_its_reply_however_each_agent_reports_it() {
+    for agent in BuiltinAgent::ALL {
+        for failed in [true, false] {
+            let fake = agent
+                .fake()
+                .on_prompt(move |turn| failing_turn(agent, turn, failed));
+            let f = fixture(agent, fake);
+            let events = turn(f.request(ProjectSandboxMode::WorkspaceWrite));
+            let (status, error) = finished(&events);
+            if !failed {
+                assert_eq!(status, ChatSessionStatus::Idle, "{agent} {error:?}");
+                assert!(
+                    reply(&events).contains(&failure_words(agent)),
+                    "{agent} {}",
+                    reply(&events)
+                );
+                continue;
+            }
+            assert_eq!(status, ChatSessionStatus::Failed, "{agent} {events:#?}");
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(FAILURE)),
+                "{agent} {error:?}"
+            );
+            assert!(
+                !reply(&events).contains(FAILURE),
+                "{agent} {}",
+                reply(&events)
             );
         }
     }

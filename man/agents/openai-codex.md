@@ -150,6 +150,24 @@ reports one that doesn't start as failed (see [MCP servers](mcp-servers.md)).
 Codex can't reach SSE servers. Bruk reports such a server before the session starts and leaves only
 that server out.
 
+## Failed turns
+
+Codex reports a sign-in error or a usage limit as the turn's error, but ends most other failed turns
+as if they had worked: a rate limit once Codex's own retries have run out, an overloaded service, a
+full context window or an error from the model's provider comes as Codex's message at the end of
+the reply. Bruk takes that message for the turn's error, not part of its reply: the step fails with
+it as the reason, so the next step doesn't run on it, and a chat shows it as the reply's error. What
+the model said before it stays, and what the turn used still counts. A usage limit fails the step
+or reply like any other error, and a sign-in error holds the run as Needs sign-in, or freezes the
+chat, as before (see [Signing in](#signing-in)). The retries Codex makes before it gives up aren't
+shown.
+
+Codex's adapter sends that message without the message id it gives every part of the model's own
+text, which is how Bruk tells them apart: the same words in the model's reply are only a reply,
+wherever they come. So are the adapter's own notes at the end of a turn: Codex's warnings and
+configuration warnings, that it compacted the conversation, and what a hook that blocked or stopped
+Codex said.
+
 ## Cost
 
 Codex reports tokens but no cost, so its steps and chat replies show their tokens and no cost, and

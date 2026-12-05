@@ -44,7 +44,7 @@ with a reason and the methods: the page shows "Sign-in unknown", offers signing 
 Sign Out on offer. A turn that works proves the login, so a module may say signed in after one
 until a session or turn finds the login gone (Antigravity's does, from launch or its last sign-in).
 A turn the agent ends as if it had worked, but with its own error as the reply, hasn't worked:
-Antigravity's module fails it, and it proves nothing.
+Antigravity's and Codex's modules fail it, and it proves nothing.
 When a session fails for lack of a login, note it, so the next status says signed out, and make
 the `AgentError::AuthRequired` say where to sign in again.
 

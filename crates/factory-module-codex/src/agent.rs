@@ -24,8 +24,9 @@ use factory_module_api::{
 
 use crate::{
     PROVIDER_ID, REGISTRY_ID,
-    adapter::CodexAdapter,
+    adapter::{CodexAdapter, TurnFailures},
     home::{LockedHome, storage_error},
+    session::CodexSession,
     settings,
 };
 
@@ -104,6 +105,19 @@ impl CodexAgent {
         request: Option<&SessionStartRequest>,
         cancel: &CancelToken,
     ) -> Result<Arc<AcpConnection>, AgentError> {
+        self.connect_with(ctx, home, request, TurnFailures::default(), cancel)
+    }
+
+    /// [`Self::connect`], its sessions' event filters leaving the error codex-acp ends a turn
+    /// with in `failures` ([`CodexSession`]).
+    fn connect_with(
+        &self,
+        ctx: &ModuleContext,
+        home: &LockedHome,
+        request: Option<&SessionStartRequest>,
+        failures: TurnFailures,
+        cancel: &CancelToken,
+    ) -> Result<Arc<AcpConnection>, AgentError> {
         let launch = self.installer.launch(ctx)?;
         home.write_config(request, &ctx.host().os)?;
         let spec = home.process(launch.process_spec(), request)?;
@@ -124,6 +138,7 @@ impl CodexAgent {
             Arc::new(CodexAdapter {
                 _launch: launch,
                 linked,
+                failures,
             }),
             cancel,
         )
@@ -397,8 +412,10 @@ impl AgentProvider for CodexAgent {
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         let home = LockedHome::open(ctx, cancel)?;
         home.current_login(self.user_auth_file(&home).as_deref())?;
-        let conn = self.connect(ctx, &home, Some(&request), cancel)?;
+        let failures = TurnFailures::default();
+        let conn = self.connect_with(ctx, &home, Some(&request), failures.clone(), cancel)?;
         drop(home);
-        Ok(conn.open_session(&request, callbacks, SessionOptions::new(), cancel)?)
+        let session = conn.open_session(&request, callbacks, SessionOptions::new(), cancel)?;
+        Ok(Arc::new(CodexSession::new(session, failures)))
     }
 }

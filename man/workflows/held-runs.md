@@ -109,7 +109,9 @@ refusing a session for its organization, or Antigravity unable to get a Gemini E
 or read its settings. Antigravity reports a login lost during a turn only in words, as its error at
 the end of the turn's reply, so Bruk counts those words only there, when Antigravity also logged
 that the turn failed: a reply that quotes them, even as its first words, holds nothing (see
-[Antigravity](../agents/google-antigravity.md#failed-turns)). A sign-in that can't work (Claude through Amazon Bedrock with no region, say)
+[Antigravity](../agents/google-antigravity.md#failed-turns)). Codex's other failures, which it
+sends as the last message of the turn's reply, fail the step with Codex's words whatever they say
+(see [Codex](../agents/openai-codex.md#failed-turns)). A sign-in that can't work (Claude through Amazon Bedrock with no region, say)
 holds runs before their steps saying why, as the agent's page does. An agent whose sign-in Bruk can't check (Antigravity's, until a run or chat has
 used it since Bruk started) holds nothing back for that: only a session or turn that finds it
 signed out does.

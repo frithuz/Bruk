@@ -76,7 +76,7 @@ impl Fixture {
         ])).with_auth_methods(json!([
             {"id":"api-key", "name":"API key"}, {"id":"chat-gpt-device-code","name":"Device code"},
             {"id":"chat-gpt","name":"Browser"}
-        ])).pushing_status_on_initialize().on_prompt(|turn| {
+        ])).pushing_status_on_initialize().with_message_ids().on_prompt(|turn| {
             turn.update(json!({"sessionUpdate":"tool_call","toolCallId":"startup","title":"mcp__docs__startup","status":"failed",
                 "content":[{"type":"content","content":{"type":"text","text":"The docs server timed out"}}]}));
             turn.update(json!({"sessionUpdate":"tool_call_update","toolCallId":"startup","content":[]}));
@@ -1347,5 +1347,67 @@ fn steering_and_refusals_reach_the_running_turn() {
         requests[0].options[0].kind,
         PermissionOptionKind::AllowAlways
     );
+    session.close().unwrap();
+}
+
+/// A turn codex-acp ends as if it had worked, with Codex's error as its last message chunk and no
+/// `messageId` (BRUK-151), fails with that error, which is left out of the reply, and still counts
+/// what it used. The same words with a `messageId`, a note of codex-acp's at the end, or more of
+/// the reply after them, are only a reply.
+#[test]
+fn a_turn_codex_ends_with_its_own_error_fails_with_it() {
+    const ERROR: &str =
+        "We're currently experiencing high demand, which may cause temporary errors.";
+    const WARNING: &str = "Warning: Model metadata for `gpt-x` not found.\n\n";
+    let f = Fixture::with(|fake| {
+        fake.on_prompt(|turn| {
+            turn.message("Let me look. ");
+            match turn.prompt_text().as_str() {
+                "fail" => turn.message_without_id(&format!("{ERROR}\n\n")),
+                "quote" => turn.message(ERROR),
+                "warn" => turn.message_without_id(WARNING),
+                _ => {
+                    turn.message_without_id(ERROR);
+                    turn.message(" It worked the second time.");
+                }
+            }
+            turn.context(800, 4096);
+            FakeTurnEnd::end_turn()
+                .with_usage(json!({"inputTokens": 600, "outputTokens": 30, "totalTokens": 630}))
+        })
+    });
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let cancel = CancelToken::new();
+    let session = f
+        .agent
+        .open_session(&f.ctx, f.request(), callbacks.clone(), &cancel)
+        .unwrap();
+    match session.prompt(PromptRequest::text("fail"), &cancel) {
+        Err(AgentError::Other { message }) => assert_eq!(message, ERROR),
+        other => panic!("expected Codex's error, got {other:?}"),
+    }
+    assert_eq!(callbacks.message_text(), "Let me look. ");
+    assert!(
+        callbacks.events().iter().any(|event| matches!(
+            event,
+            AgentEvent::Usage(report) if report.input_tokens == 600
+        )),
+        "{:#?}",
+        callbacks.events()
+    );
+
+    for (prompt, reply) in [
+        ("quote", format!("Let me look. {ERROR}")),
+        ("warn", format!("Let me look. {WARNING}")),
+        (
+            "more",
+            format!("Let me look. {ERROR} It worked the second time."),
+        ),
+    ] {
+        callbacks.clear();
+        let outcome = session.prompt(PromptRequest::text(prompt), &cancel);
+        assert!(outcome.is_ok(), "{prompt}: {outcome:?}");
+        assert_eq!(callbacks.message_text(), reply, "{prompt}");
+    }
     session.close().unwrap();
 }

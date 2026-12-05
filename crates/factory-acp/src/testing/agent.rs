@@ -211,6 +211,8 @@ struct Config {
     refused_options: Vec<String>,
     start_mcp_servers: bool,
     leave_mcp_servers_running: bool,
+    /// Every message chunk of a turn's reply carries a `messageId`, one per turn.
+    message_ids: bool,
     turn: TurnHandler,
 }
 
@@ -336,6 +338,7 @@ impl FakeAcpAgent {
                     refused_options: Vec::new(),
                     start_mcp_servers: false,
                     leave_mcp_servers_running: false,
+                    message_ids: false,
                     turn: Arc::new(echo),
                 }),
                 world: Mutex::default(),
@@ -514,6 +517,14 @@ impl FakeAcpAgent {
     #[must_use]
     pub fn leaving_mcp_servers_running(self) -> Self {
         self.configure(|config| config.leave_mcp_servers_running = true)
+    }
+
+    /// Sends every message chunk of a turn's reply ([`FakeTurn::message`]) with a `messageId`,
+    /// the same one for the whole turn, as codex-acp does for the model's own text. Without one by
+    /// default; [`FakeTurn::message_without_id`] always sends none.
+    #[must_use]
+    pub fn with_message_ids(self) -> Self {
+        self.configure(|config| config.message_ids = true)
     }
 
     /// The MCP servers the last open of `session_id` started.
@@ -1601,6 +1612,7 @@ impl Proc {
         let signals = Arc::new(TurnSignals::default());
         lock(&self.turns).insert(session_id.clone(), signals.clone());
         let handler = config.turn.clone();
+        let message_id = config.message_ids.then(|| format!("reply-{id}"));
         let process = self.clone();
         let id = id.clone();
         thread::spawn(move || {
@@ -1610,6 +1622,7 @@ impl Proc {
                 prompt,
                 signals,
                 reply: String::new(),
+                message_id,
             };
             let end = handler(&mut turn);
             lock(&process.turns).remove(&session_id);
@@ -1647,6 +1660,8 @@ pub struct FakeTurn {
     prompt: Vec<Value>,
     signals: Arc<TurnSignals>,
     reply: String,
+    /// The `messageId` of the reply's chunks ([`FakeAcpAgent::with_message_ids`]).
+    message_id: Option<String>,
 }
 
 impl std::fmt::Debug for FakeTurn {
@@ -1698,9 +1713,23 @@ impl FakeTurn {
         self.process.update(&self.session_id, update);
     }
 
-    /// More of the reply.
+    /// More of the reply, with the turn's `messageId` when the agent gives one
+    /// ([`FakeAcpAgent::with_message_ids`]).
     pub fn message(&mut self, text: &str) {
         self.reply.push_str(text);
+        let mut update = json!({
+            "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text }
+        });
+        if let Some(id) = &self.message_id {
+            update["messageId"] = json!(id);
+        }
+        self.update(update);
+    }
+
+    /// A message chunk without a `messageId`, whatever the agent gives the reply's, and not part
+    /// of the reply the session keeps: as codex-acp sends its own notes, and the error a turn
+    /// failed with.
+    pub fn message_without_id(&self, text: &str) {
         self.update(json!({
             "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text }
         }));

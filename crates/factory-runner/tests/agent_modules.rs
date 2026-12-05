@@ -4,7 +4,8 @@
 //! ([`factory_modules::testing`]). Each agent in each sandbox mode: the mode its session runs in
 //! and how its permission requests are answered, the read-only copy Antigravity works in, refusal
 //! recovery, tool lists and the MCP servers a step names, Stop, quitting mid-step, a step that goes
-//! quiet, an agent found signed out, and the tokens and cost a step reports.
+//! quiet, an agent found signed out, a turn that fails however its agent reports it, and the tokens
+//! and cost a step reports.
 
 use std::{
     collections::BTreeMap,
@@ -1052,6 +1053,106 @@ fn a_step_that_finds_its_agent_signed_out_holds_the_run_for_each_agent() {
                 "{agent} at_open={at_open} {error:?}"
             );
             assert!(reply(&events).contains("Done this time."), "{agent}");
+        }
+    }
+}
+
+// ---- Failed turns ----------------------------------------------------------------------------
+
+/// What the agent's error says when a turn fails.
+const FAILURE: &str = "The model is overloaded. Try again later.";
+
+/// The words a failed turn's error ends `agent`'s turn with: Antigravity's server puts its own
+/// words before the model's error.
+fn failure_words(agent: BuiltinAgent) -> String {
+    match agent {
+        BuiltinAgent::Antigravity => format!("Agent execution error: {FAILURE}"),
+        _ => FAILURE.to_owned(),
+    }
+}
+
+/// A turn that starts a reply and then fails as `agent` reports a failure (BRUK-151): Claude with
+/// an error; Codex as if it had worked, with its error as the last message chunk and no
+/// `messageId`; Antigravity the same way, in its own words, once its server has logged that the
+/// turn failed. Unless `failed`, the model only writes the same words at the end of its reply.
+fn failing_turn(agent: BuiltinAgent, turn: &mut FakeTurn, failed: bool) -> FakeTurnEnd {
+    turn.message("Working on it. ");
+    if !failed {
+        turn.message(&failure_words(agent));
+        return FakeTurnEnd::end_turn().with_usage(usage());
+    }
+    match agent {
+        BuiltinAgent::Claude => return FakeTurnEnd::failing(-32603, FAILURE),
+        BuiltinAgent::Codex => turn.message_without_id(&format!("{FAILURE}\n\n")),
+        BuiltinAgent::Antigravity => {
+            turn.stderr(&format!(
+                "ERROR:root:Antigravity SDK error processing prompt for session {}",
+                turn.session_id()
+            ));
+            turn.message(&failure_words(agent));
+        }
+    }
+    FakeTurnEnd::end_turn().with_usage(usage())
+}
+
+/// A turn that fails fails its step, whichever way its agent reports the failure: as an error, or
+/// as Codex and Antigravity do, as if the turn had worked with the error as the reply's last
+/// message (BRUK-151). The step shows the error, not the reply so far, still counts what the turn
+/// used, and the next step never runs on it. The same words in the model's own reply are only a
+/// reply, and the run goes on.
+#[test]
+fn a_failed_turn_fails_its_step_however_each_agent_reports_it() {
+    for agent in BuiltinAgent::ALL {
+        for failed in [true, false] {
+            let fake = agent
+                .fake()
+                .on_prompt(move |turn| failing_turn(agent, turn, failed));
+            let f = fixture(agent, fake);
+            let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+            let WorkflowNodeDef::AgentTask(first) = &req.workflow.nodes[0] else {
+                unreachable!("the run's step is an agent's")
+            };
+            let mut next = first.clone();
+            next.id = "next".to_owned();
+            next.name = "Go on".to_owned();
+            next.prompt = "Go on.".to_owned();
+            req.workflow.nodes.push(WorkflowNodeDef::AgentTask(next));
+            let events = run(req);
+            let (status, error) = run_status(&events);
+            let finished = step_finished(&events);
+            let prompts = f.fake().received("session/prompt").len();
+            if !failed {
+                assert_eq!(status, RunExecutionState::Succeeded, "{agent} {error:?}");
+                assert!(
+                    reply(&events).contains(&failure_words(agent)),
+                    "{agent} {}",
+                    reply(&events)
+                );
+                assert_eq!(prompts, 2, "{agent}");
+                continue;
+            }
+            assert_eq!(status, RunExecutionState::Failed, "{agent} {error:?}");
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(FAILURE)),
+                "{agent} {error:?}"
+            );
+            assert_eq!(finished.status, RunStepStatus::Failed, "{agent}");
+            assert!(
+                finished.output.contains(FAILURE) && !finished.output.contains("Working on it."),
+                "{agent} {}",
+                finished.output
+            );
+            assert!(
+                !reply(&events).contains(FAILURE),
+                "{agent} {}",
+                reply(&events)
+            );
+            if agent != BuiltinAgent::Claude {
+                assert_eq!(finished.tokens, TOKENS, "{agent}");
+            }
+            assert_eq!(prompts, 1, "{agent}: the next step ran");
         }
     }
 }

@@ -14,8 +14,8 @@
 //! status refreshes add nothing to what the fake receives.
 //!
 //! [`BuiltinAgent::fake`] sets the fake up to answer as each agent's adapter does when a session
-//! opens: its capabilities, sign-in methods, modes, models and effort levels. Turns are the test's
-//! (`FakeAcpAgent::on_prompt`).
+//! opens: its capabilities, sign-in methods, modes, models and effort levels, and for Codex a
+//! `messageId` on the reply's message chunks. Turns are the test's (`FakeAcpAgent::on_prompt`).
 //!
 //! Built with the `testing` feature, or in this crate's own tests.
 //!
@@ -138,6 +138,9 @@ impl BuiltinAgent {
     /// A fake agent that answers as this agent's adapter does when a session opens: its
     /// capabilities and sign-in methods, and the session options of [`BuiltinAgent::modes`],
     /// [`BuiltinAgent::models`] and [`BuiltinAgent::efforts`]. It is signed in from the start.
+    /// Codex's gives the reply's message chunks a `messageId`, as codex-acp does for the model's
+    /// own text: a chunk without one ending the turn is Codex's error
+    /// (`FakeTurn::message_without_id`).
     pub fn fake(self) -> FakeAcpAgent {
         let select = |id: &str, category: &str, (current, values): (&str, &[&str])| {
             json!({
@@ -171,7 +174,8 @@ impl BuiltinAgent {
                     { "id": "chat-gpt", "name": "Browser" },
                 ]))
                 .with_config_options(json!([mode, model, effort]))
-                .pushing_status_on_initialize(),
+                .pushing_status_on_initialize()
+                .with_message_ids(),
             // `antigravity-acp` 1.5.2: no ACP system prompt, `session/close` or `auth/status`.
             Self::Antigravity => FakeAcpAgent::new()
                 .with_capabilities(json!({

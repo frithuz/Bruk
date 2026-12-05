@@ -8,6 +8,7 @@
 mod adapter;
 mod agent;
 mod home;
+mod session;
 mod settings;
 #[cfg(test)]
 mod tests;
