@@ -46,7 +46,7 @@ def package(name: str, dependencies: list[dict], features: dict | None = None) -
 
 @unittest.skipUnless(
     has_command("jq"),
-    "sync-nsh-runners.sh needs jq: run `pnpm install`, then `pnpm exec task test:scripts`",
+    "sync-nsh-runners.sh needs jq: run `pnpm install`, then `pnpm test:scripts`",
 )
 class SyncNshRunnersTests(TempDirTestCase):
     def setUp(self) -> None:

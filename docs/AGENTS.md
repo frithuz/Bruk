@@ -3,7 +3,7 @@
 This directory holds internal documentation for people working on Bruk itself: how the code is laid
 out, what it takes to build, and what it targets. Keep it minimal and focused on what the code
 doesn't make obvious: the shape of things and the reasons behind them. Leave out step-by-step
-commands and exhaustive lists that go stale; the Taskfile, the scripts and the code are the
+commands and exhaustive lists that go stale; `package.json`, the scripts and the code are the
 reference for those.
 
 Documentation for people who use Bruk, and for developers writing modules against its API, is

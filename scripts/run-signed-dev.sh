@@ -24,7 +24,7 @@ if [ "$(uname -s)" = "Darwin" ] && [ -x "$BIN" ]; then
   if [ -n "$IDENTITY" ]; then
     codesign --force --sign "$IDENTITY" --identifier dev.frithuz.bruk --timestamp=none "$BIN"
   else
-    echo "note: no local dev signing identity found (run \`task macos:setup-dev-cert\` to avoid repeated macOS Keychain prompts); signing ad hoc" >&2
+    echo "note: no local dev signing identity found (run \`pnpm macos:setup-dev-cert\` to avoid repeated macOS Keychain prompts); signing ad hoc" >&2
     codesign --force --sign - --identifier dev.frithuz.bruk --timestamp=none "$BIN"
   fi
 fi

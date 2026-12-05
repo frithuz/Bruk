@@ -314,7 +314,7 @@ jobs:
         # Builds the nsh-cli crate at the nsh-core version in Cargo.lock, into pnpm's global bin
         # directory, which pnpm/setup put on PATH.
         run: |
-          pnpm exec task nsh:install
+          pnpm nsh:install
           nsh --version
 
       - name: Package macOS app bundle

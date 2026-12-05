@@ -22,10 +22,10 @@
   rustup isn't needed. It checks the crates `Cargo.lock` locks against their checksums and links
   them where Cargo builds them from offline. And it installs the tools
   `package.json` lists, from their publishers' releases, with each download's checksum in
-  `pnpm-lock.yaml`: [Task](https://taskfile.dev), which runs the project's tasks,
-  [cargo-nextest](https://nexte.st), which runs the tests, and sccache, git-cliff, zizmor and jq.
+  `pnpm-lock.yaml`: [cargo-nextest](https://nexte.st), which runs the tests, and sccache,
+  git-cliff, zizmor and jq.
 - The [Native Shell](https://nsh.dev) CLI, only to package the `.app` bundle or run through `nsh`.
-  `pnpm exec task nsh:install` builds it from the `nsh-cli` crate, at the version of `nsh-core` in
+  `pnpm nsh:install` builds it from the `nsh-cli` crate, at the version of `nsh-core` in
   `Cargo.lock`. nsh builds the app through a workspace it writes in `.nsh/rust`, which needs crates
   the app doesn't, for nsh's hosts on every platform. Cargo takes every crate in this repository
   from the ones pnpm vendors, so `factory-nsh-runners` locks those too, and the tasks start
@@ -33,10 +33,17 @@
   `pnpm exec bash scripts/sync-nsh-runners.sh` rewrites that crate from what nsh wrote.
 - Python 3, for the CI and release scripts and their tests.
 
-Run tasks through pnpm, which puts the toolchain and the tools on `PATH`: `pnpm exec task <name>`.
-`pnpm exec task` lists them and `pnpm exec task ci` runs what CI runs; Cargo runs the same way, as
-in `pnpm exec cargo build --workspace`. A clone that skips `pnpm install` still builds with rustup,
-which fetches the crates from crates.io itself, but without pnpm's checks.
+The project's tasks are the scripts in `package.json`, which pnpm runs with the toolchain and the
+tools on `PATH`: `pnpm <name>`, as in `pnpm test`, and `pnpm run` lists them. Arguments after the
+name go on the end of the script's command, with no `--` before them: `pnpm lint:commits main..HEAD`.
+Cargo runs the same way through `pnpm exec`, as in `pnpm exec cargo build --workspace`. A clone
+that skips `pnpm install` still builds with rustup, which fetches the crates from crates.io itself,
+but without pnpm's checks.
+
+`pnpm pipeline` runs what CI runs, the pipeline in `pnpm-workspace.yaml`: after a frozen install, it
+runs every check at once and reports each failure rather than stopping at the first. It runs them
+when anything differs from `origin/main`, and `pnpm pipeline --full` runs them regardless. pnpm
+marks `pnpm pipeline` experimental.
 
 `pnpm add rust@<version>` moves the Rust version, in `rust-toolchain.toml`. `pnpm outdated` lists
 the Rust release and the crates that have newer versions, and `pnpm update crate:<name>` updates a
@@ -52,7 +59,7 @@ Cargo's release profile strips debug info, which rustc does on macOS with the to
 ([rust-lang/rust#164063](https://github.com/rust-lang/rust/issues/164063), fixed in Rust 1.101.0),
 so rustc would only warn and leave the debug info in. Until `rust-toolchain.toml` moves to 1.101.0,
 `.cargo/config.toml` turns that stripping off, for nsh's workspace in `.nsh/rust` too, and
-`task nsh:install` turns it off for the nsh CLI, which pnpm builds outside this repository. The
+`pnpm nsh:install` turns it off for the nsh CLI, which pnpm builds outside this repository. The
 packaging tasks and the release workflow strip the app's executable with Xcode's `strip` instead,
 before it's signed, and fail if it still has debug map entries (`scripts/strip-macos-app.sh`).
 After the move, drop both settings.

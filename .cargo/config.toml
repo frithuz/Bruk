@@ -6,7 +6,7 @@
 # setting makes it in its own repository. `force` wins over values already in the shell.
 #
 # `cargo run` gets this too, so an app started that way commits and pushes without your git
-# setup; `task run` builds with Cargo and starts the binary itself, which keeps it.
+# setup; `pnpm dev` builds with Cargo and starts the binary itself, which keeps it.
 GIT_CONFIG_GLOBAL = { value = "/dev/null", force = true }
 GIT_CONFIG_NOSYSTEM = { value = "1", force = true }
 

@@ -1,6 +1,6 @@
 """Shared helpers for the tests of Bruk's CI and release scripts.
 
-Run every script test with `pnpm exec task test:scripts` (or
+Run every script test with `pnpm test:scripts` (or
 `pnpm exec python3 -m unittest discover -s scripts/tests -t scripts/tests`).
 They need only the Python standard library, git and bash, like the scripts
 themselves, and the jq pnpm installs for stamp-version.sh and sync-nsh-runners.sh.

@@ -12,8 +12,8 @@
 # feature of its members on, so the features a member turns on for a dependency (`dep/feature` in
 # its [features]) count as well as the ones it asks for.
 #
-# After moving nsh to another version, run nsh once so it writes .nsh/rust (`pnpm exec task
-# package`, which may then fail to find a crate), then this script, then `pnpm install`. It reads
+# After moving nsh to another version, run nsh once so it writes .nsh/rust (`pnpm package`, which
+# may then fail to find a crate), then this script, then `pnpm install`. It reads
 # the workspace with `cargo metadata --no-deps`, which resolves nothing ($CARGO names another
 # cargo), and needs jq, which package.json pins.
 set -euo pipefail
@@ -33,7 +33,7 @@ case "${1-}" in
 esac
 
 if [[ ! -f "$workspace" ]]; then
-  echo "error: no .nsh/rust/Cargo.toml; run nsh first (\`pnpm exec task package\`)" >&2
+  echo "error: no .nsh/rust/Cargo.toml; run nsh first (\`pnpm package\`)" >&2
   exit 1
 fi
 

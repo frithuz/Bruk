@@ -12,7 +12,7 @@ DESKTOP_MANIFEST = "crates/factory-desktop/Cargo.toml"
 
 
 @unittest.skipUnless(
-    has_command("jq"), "stamp-version.sh needs jq: run `pnpm install`, then `pnpm exec task test:scripts`"
+    has_command("jq"), "stamp-version.sh needs jq: run `pnpm install`, then `pnpm test:scripts`"
 )
 class StampVersionTests(TempDirTestCase):
     def setUp(self) -> None:

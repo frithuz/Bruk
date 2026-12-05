@@ -197,9 +197,6 @@ importers:
       sccache:
         specifier: aqua:mozilla/sccache@0.20.1
         version: aqua:mozilla/sccache@0.20.1
-      task:
-        specifier: aqua:go-task/task@3.55.0
-        version: aqua:go-task/task@3.55.0
       zizmor:
         specifier: aqua:zizmorcore/zizmor@1.33.1
         version: aqua:zizmorcore/zizmor@1.33.1
@@ -471,79 +468,6 @@ packages:
     version: 0.20.1
     hasBin: true
 
-  task@aqua:go-task/task@3.55.0:
-    resolution:
-      type: variations
-      variants:
-        - resolution:
-            archive: tarball
-            bin:
-              task: task
-            integrity: sha256-gu1CBy2VhHbuXaFhk2a8xr/wbMVn6xQD6DvjsDoh3QM=
-            type: binary
-            url: https://github.com/go-task/task/releases/download/v3.55.0/task_linux_amd64.tar.gz
-          targets:
-            - cpu: x64
-              os: linux
-            - cpu: x64
-              os: linux
-              libc: musl
-        - resolution:
-            archive: tarball
-            bin:
-              task: task
-            integrity: sha256-ba3P5ZLASxrEy7MXXPQ4imHgE1nOaZFkot30QaUNNts=
-            type: binary
-            url: https://github.com/go-task/task/releases/download/v3.55.0/task_linux_arm64.tar.gz
-          targets:
-            - cpu: arm64
-              os: linux
-            - cpu: arm64
-              os: linux
-              libc: musl
-        - resolution:
-            archive: tarball
-            bin:
-              task: task
-            integrity: sha256-xStpzdtVpJUZenCSbsOcEV++2mDAGPr6UPFPkxurcIg=
-            type: binary
-            url: https://github.com/go-task/task/releases/download/v3.55.0/task_darwin_amd64.tar.gz
-          targets:
-            - cpu: x64
-              os: darwin
-        - resolution:
-            archive: tarball
-            bin:
-              task: task
-            integrity: sha256-1mKc39paSQ5CkOjLqWQcEv5Qx6ghaJRi/HahuDreTII=
-            type: binary
-            url: https://github.com/go-task/task/releases/download/v3.55.0/task_darwin_arm64.tar.gz
-          targets:
-            - cpu: arm64
-              os: darwin
-        - resolution:
-            archive: zip
-            bin:
-              task: task.exe
-            integrity: sha256-8vWEu5cH2t3TUcYOlfGMzuDZIV6VFTNkoJ14oIqeWkw=
-            type: binary
-            url: https://github.com/go-task/task/releases/download/v3.55.0/task_windows_amd64.zip
-          targets:
-            - cpu: x64
-              os: win32
-        - resolution:
-            archive: zip
-            bin:
-              task: task.exe
-            integrity: sha256-/zw6izF8g7RPFwov7fDsqZaDICmLZdJW2GxCwGEUn6c=
-            type: binary
-            url: https://github.com/go-task/task/releases/download/v3.55.0/task_windows_arm64.zip
-          targets:
-            - cpu: arm64
-              os: win32
-    version: 3.55.0
-    hasBin: true
-
   zizmor@aqua:zizmorcore/zizmor@1.33.1:
     resolution:
       type: variations
@@ -612,7 +536,5 @@ snapshots:
   jq@aqua:jqlang/jq@1.8.2: {}
 
   sccache@aqua:mozilla/sccache@0.20.1: {}
-
-  task@aqua:go-task/task@3.55.0: {}
 
   zizmor@aqua:zizmorcore/zizmor@1.33.1: {}

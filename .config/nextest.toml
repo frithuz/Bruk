@@ -1,10 +1,10 @@
-# cargo-nextest settings, used by `task test`, `task test:core`, `task test:ui` and CI
+# cargo-nextest settings, used by `pnpm test`, `pnpm test:core`, `pnpm test:ui` and CI
 # (https://nexte.st/docs/configuration/).
 #
 # A run lists only the tests that fail, with their output, and ends with a count of the rest.
 # The other profiles show more: `verbose` lists every test, and `debug` also prints what each
 # passing test wrote to stdout and stderr. Pick one with `--profile verbose` or
-# `NEXTEST_PROFILE=debug`, or through Task with `task test VERBOSE=1` or `task test DEBUG=1`.
+# `NEXTEST_PROFILE=debug`, or through pnpm with `VERBOSE=1 pnpm test` or `DEBUG=1 pnpm test`.
 
 [profile.default]
 status-level = "fail"
