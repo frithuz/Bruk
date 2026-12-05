@@ -8,7 +8,7 @@
 
 use factory_module_api::{
     agent::{
-        AgentError, AgentEvent, AuthEvent, PermissionRequest, SessionConfigOption,
+        AgentError, AgentEvent, AuthEvent, McpServerConfig, PermissionRequest, SessionConfigOption,
         SessionStartRequest,
     },
     services::LogLevel,
@@ -224,6 +224,19 @@ pub trait AcpAdapter: Send + Sync {
         true
     }
 
+    /// Whether `server`, one of the session's MCP servers ([`SessionStartRequest::mcp_servers`]),
+    /// goes in ACP `mcpServers` on every open: yes by default. Codex takes the ones the
+    /// repository's own config also defines in `CODEX_CONFIG` instead, where Bruk's settings for
+    /// them win over the repository's, which an ACP entry's can't (BRUK-156). A server left out
+    /// here still counts as the session's when an error names it.
+    fn mcp_server_over_acp(
+        &self,
+        _request: &SessionStartRequest,
+        _server: &McpServerConfig,
+    ) -> bool {
+        true
+    }
+
     /// Puts the session's system prompt into the request's params: Bruk's instructions, and the
     /// repository's when [`repo_instructions`](Self::repo_instructions) has Bruk read them. The
     /// default is ACP's own `systemPrompt: {mode: "append", content: [...]}`, which Claude and
@@ -309,14 +322,16 @@ pub trait AcpAdapter: Send + Sync {
         None
     }
 
-    /// A warning for a new session about what of the repository's own settings, which a trusted
-    /// session loads ([`SessionStartRequest::include_repo_instructions`]), can loosen it past
-    /// Bruk's rules without the module being able to stop it: Claude's hooks that can approve tool
-    /// calls or run commands, in a session that isn't read-only, and its skills and commands that
-    /// allow tools while they run, Codex's rules. [`crate::sandbox`] works it out for Claude and
-    /// Codex. The default says nothing.
-    fn repository_settings_warning(&self, _request: &SessionStartRequest) -> Option<String> {
-        None
+    /// The warnings for a new session about what of the repository's own settings, which a
+    /// trusted session loads ([`SessionStartRequest::include_repo_instructions`]), can loosen it
+    /// past Bruk's rules, or keep Bruk from seeing what it does, without the module being able to
+    /// stop it: Claude's hooks that can approve tool calls or run commands, in a session that isn't
+    /// read-only, and its skills and commands that allow tools while they run; Codex's rules, and
+    /// the session's MCP servers the repository's config also defines, whose failed starts Bruk
+    /// can't report. [`crate::sandbox`] works it out for Claude and Codex. The default says
+    /// nothing.
+    fn repository_settings_warnings(&self, _request: &SessionStartRequest) -> Vec<String> {
+        Vec::new()
     }
 
     /// Whether costs the agent reports are worked out from list prices (Claude on a

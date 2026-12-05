@@ -130,7 +130,8 @@ the page saves as you change it. Pick a level the list offers to replace it.
   and effort, and the MCP servers Bruk gives the session, hold whatever the repository's settings
   say: a Claude allow rule in the repository still asks Bruk first, and a Codex `sandbox_mode`,
   `approval_policy` or `network_access` in it doesn't replace the session's, nor can its
-  `[features]` turn Codex's apps and plugins back on. Each agent's page says how, and what can't
+  `[features]` turn Codex's apps and plugins back on, nor its MCP server entries approve calls to
+  the servers Bruk gives the session. Each agent's page says how, and what can't
   be held. Nor can Bruk override a Claude deny rule in the repository: one that covers Bruk's own
   tools keeps a step or chat from its subagents, which it says, as Validate does (see
   [Subagents](subagents.md)).
@@ -161,7 +162,9 @@ the page saves as you change it. Pick a level the list offers to replace it.
   lists allow, and every agent gets them in its session the same way (see
   [MCP servers](mcp-servers.md)): Bruk passes them itself, so no agent starts one from the
   repository's own files (Claude's `.mcp.json`, Codex's `.codex/config.toml`), and none starts
-  twice. A step or chat whose agent declares subagents also gets Bruk's own
+  twice. On Codex, a server `.codex/config.toml` also defines keeps Bruk's settings and asks Bruk
+  before every call, but Bruk can't report it if that server fails to start, which the session says
+  (see [Codex](openai-codex.md#sessions)). A step or chat whose agent declares subagents also gets Bruk's own
   server, `bruk` (see [Subagents](subagents.md)); a server of that name in the repository's own
   files never starts.
 - **Environment.** The project's variables and its "Agent and steps" secrets are in the agent's

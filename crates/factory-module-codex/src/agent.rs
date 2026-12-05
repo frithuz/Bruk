@@ -25,7 +25,7 @@ use factory_module_api::{
 use crate::{
     PROVIDER_ID, REGISTRY_ID,
     adapter::{CodexAdapter, TurnFailures},
-    home::{LockedHome, storage_error},
+    home::{LockedHome, RepositoryServers, storage_error},
     session::CodexSession,
     settings,
 };
@@ -110,6 +110,11 @@ impl CodexAgent {
 
     /// [`Self::connect`], its sessions' event filters leaving the error codex-acp ends a turn
     /// with in `failures` ([`CodexSession`]).
+    ///
+    /// For a session, it reads what the repository's own Codex config defines of its MCP servers
+    /// first, and fails, naming the server, when the repository gives one of them the other
+    /// transport ([`RepositoryServers::read`]): Codex would refuse to open the session with its own
+    /// config error.
     fn connect_with(
         &self,
         ctx: &ModuleContext,
@@ -118,14 +123,19 @@ impl CodexAgent {
         failures: TurnFailures,
         cancel: &CancelToken,
     ) -> Result<Arc<AcpConnection>, AgentError> {
+        let servers = match request {
+            Some(request) => RepositoryServers::read(request)?,
+            None => RepositoryServers::default(),
+        };
         let launch = self.installer.launch(ctx)?;
         home.write_config(request, &ctx.host().os)?;
-        let spec = home.process(launch.process_spec(), request)?;
+        let spec = home.process(launch.process_spec(), request, &servers)?;
         // Codex gives each MCP server 30 s to start (its `startup_timeout_sec` default), but
         // `codex-acp` answers `session/new` without waiting for them unless asked to with
         // `_meta.mcpStartupAwaitTimeoutMs`, which Bruk doesn't send. So opening keeps the usual
         // limit, and a server that fails comes after the session opens, as a failed
-        // `mcp__<server>__startup` tool call (`StartupReports`).
+        // `mcp__<server>__startup` tool call (`StartupReports`), but for one in `CODEX_CONFIG`
+        // (`servers.moved`), which codex-acp 2.13.0 doesn't report.
         let options = ClientOptions::for_host(ctx.host()).with_elicitation_url(true);
         let linked = match login::PrivateLogin::read(&home.path).map_err(storage_error)? {
             login::PrivateLogin::Linked { target } => Some((home.path.clone(), target)),
@@ -139,6 +149,7 @@ impl CodexAgent {
                 _launch: launch,
                 linked,
                 failures,
+                moved_servers: servers.moved_names(),
             }),
             cancel,
         )

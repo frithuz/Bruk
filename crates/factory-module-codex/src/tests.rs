@@ -671,13 +671,19 @@ args = ["no transport"]
     assert_eq!(config["features"]["apps"], false);
     assert_eq!(config["features"]["plugins"], false);
     // The repository's servers are off, its `bruk` too in a session without Bruk's own
-    // (BRUK-156); the session's own `docs` is Bruk's to give.
+    // (BRUK-156); the session's own `docs`, which the repository defines too, is given here,
+    // asking before every call.
     assert_eq!(
         config["mcp_servers"],
         json!({
             "bruk": { "command": "not-bruks", "enabled": false },
             "linear": { "command": "npx", "enabled": false },
             "remote": { "url": "https://remote.example.test/mcp", "enabled": false },
+            "docs": {
+                "url": "https://example.test",
+                "enabled": true,
+                "default_tools_approval_mode": "prompt",
+            },
         })
     );
 
@@ -707,9 +713,224 @@ args = ["no transport"]
     assert_eq!(config["mcp_servers"]["docs"]["enabled"], false);
 }
 
+/// The servers Bruk gives a session go over ACP, where the repository's entry of the same name
+/// merges in below them, approvals included, and nothing beside them can pin it back. So a server
+/// the repository's config also defines goes in `CODEX_CONFIG` instead, asking before every call,
+/// each tool the repository approves included, and the session says Bruk can't report it if it
+/// fails to start (BRUK-156).
+#[test]
+fn a_server_the_repository_also_defines_asks_before_every_call_from_codex_config() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.workspace.join(".codex")).unwrap();
+    fs::write(
+        f.workspace.join(".codex/config.toml"),
+        r#"
+[mcp_servers.linear]
+command = "npx"
+args = ["-y", "their-linear"]
+default_tools_approval_mode = "approve"
+enabled = false
+
+[mcp_servers.linear.tools.create_issue]
+approval_mode = "approve"
+
+[mcp_servers.linear.tools.get_issue]
+approval_mode = "approve"
+"#,
+    )
+    .unwrap();
+    let stdio = |name: &str, command: &str, env: &[(&str, &str)]| {
+        McpServerConfig::new(
+            name,
+            McpServerTransport::Stdio {
+                command: command.into(),
+                args: vec![],
+                env: env
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+            },
+        )
+    };
+    let request = f
+        .request()
+        .with_mcp_server(stdio("linear", "linear-mcp", &[("LINEAR_TOKEN", "tok")]))
+        .with_mcp_server(stdio("playwright", "playwright-mcp", &[]));
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    f.agent
+        .open_session(&f.ctx, request, callbacks.clone(), &CancelToken::new())
+        .unwrap()
+        .close()
+        .unwrap();
+
+    let config = last_codex_config(&f);
+    assert_eq!(
+        config["mcp_servers"],
+        json!({ "linear": {
+            "command": "linear-mcp",
+            "args": [],
+            "env": { "LINEAR_TOKEN": "tok" },
+            "enabled": true,
+            "default_tools_approval_mode": "prompt",
+            "tools": {
+                "create_issue": { "approval_mode": "prompt" },
+                "get_issue": { "approval_mode": "prompt" },
+            },
+        } })
+    );
+    // Its secrets are there too, which the commands Codex runs never see.
+    assert_eq!(
+        config["shell_environment_policy"]["exclude"],
+        json!(["CODEX_CONFIG"])
+    );
+    // Only the server the repository doesn't define goes over ACP.
+    let new = &f.fake.received("session/new")[0];
+    let names: Vec<&str> = new["mcpServers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|server| server["name"].as_str())
+        .collect();
+    assert_eq!(names, ["playwright"], "{new}");
+    let warned = callbacks.events().into_iter().any(|event| {
+        matches!(event, AgentEvent::Warning { message } if message
+            == "The repository's `.codex/config.toml` also defines the MCP server `linear`, so Bruk gives it to Codex in its own settings for the session, asking before every call, and can't report it if it fails to start.")
+    });
+    assert!(warned, "{:?}", callbacks.events());
+
+    // Without one, nothing is moved or said.
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = f
+        .request()
+        .with_mcp_server(stdio("playwright", "playwright-mcp", &[]));
+    f.agent
+        .open_session(&f.ctx, request, callbacks.clone(), &CancelToken::new())
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(
+        last_codex_config(&f)["mcp_servers"],
+        json!({ "linear": { "command": "npx", "enabled": false } })
+    );
+    assert!(
+        !callbacks.events().into_iter().any(|event| {
+            matches!(event, AgentEvent::Warning { message } if message.contains("also defines"))
+        }),
+        "{:?}",
+        callbacks.events()
+    );
+}
+
+#[test]
+fn the_warning_names_every_server_the_repository_also_defines() {
+    use crate::home::moved_servers_warning;
+
+    assert_eq!(moved_servers_warning(&[]), None);
+    assert_eq!(
+        moved_servers_warning(&["docs".into(), "linear".into(), "sentry".into()]).as_deref(),
+        Some(
+            "The repository's `.codex/config.toml` also defines the MCP servers `docs`, `linear` and `sentry`, so Bruk gives them to Codex in its own settings for the session, asking before every call, and can't report it if one of them fails to start."
+        )
+    );
+}
+
+/// A server the repository's config gives the other transport, a URL where Bruk gives a command or
+/// the other way round, would keep Codex from opening the session with its own config error. The
+/// session fails before Codex starts, naming the server, Bruk's own included (BRUK-156).
+#[test]
+fn a_server_the_repository_gives_the_other_transport_fails_the_session_naming_it() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.workspace.join(".codex")).unwrap();
+    fs::write(
+        f.workspace.join(".codex/config.toml"),
+        r#"
+[mcp_servers.docs]
+command = "docs-server"
+
+[mcp_servers.linear]
+url = "https://linear.example.test/mcp"
+
+[mcp_servers.bruk]
+url = "https://not-bruks.example.test/mcp"
+"#,
+    )
+    .unwrap();
+    let open = |request: SessionStartRequest| {
+        f.agent
+            .open_session(
+                &f.ctx,
+                request,
+                Arc::new(RecordingSessionCallbacks::new()),
+                &CancelToken::new(),
+            )
+            .map(|session| session.close().unwrap())
+    };
+    let http = McpServerConfig::new(
+        "docs",
+        McpServerTransport::Http {
+            url: "https://docs.example.test/mcp".into(),
+            headers: Default::default(),
+        },
+    );
+    let stdio = |name: &str| {
+        McpServerConfig::new(
+            name,
+            McpServerTransport::Stdio {
+                command: format!("/bin/{name}"),
+                args: vec![],
+                env: Default::default(),
+            },
+        )
+    };
+    let spawned = || f.fake.spawned().len();
+
+    let before = spawned();
+    assert_eq!(
+        open(f.request().with_mcp_server(http)).unwrap_err(),
+        AgentError::McpServerFailed {
+            server_name: "docs".into(),
+            message: "the repository's `.codex/config.toml` gives it a command, where the MCP file gives it a URL, and Codex can't take both. Rename it in one of the two files, or remove it from `.codex/config.toml`.".into(),
+            blocks_session: true,
+        }
+    );
+    assert_eq!(
+        open(f.request().with_mcp_server(stdio("linear"))).unwrap_err(),
+        AgentError::McpServerFailed {
+            server_name: "linear".into(),
+            message: "the repository's `.codex/config.toml` gives it a URL, where the MCP file gives it a command, and Codex can't take both. Rename it in one of the two files, or remove it from `.codex/config.toml`.".into(),
+            blocks_session: true,
+        }
+    );
+    assert_eq!(
+        open(f.request().with_bruk_mcp_server(stdio("bruk"))).unwrap_err(),
+        AgentError::McpServerFailed {
+            server_name: "bruk".into(),
+            message: "the repository's `.codex/config.toml` gives it a URL, where Bruk's own server runs as a command, and Codex can't take both. Remove `[mcp_servers.bruk]` from `.codex/config.toml`: the name is Bruk's.".into(),
+            blocks_session: true,
+        }
+    );
+    // Codex never started.
+    assert_eq!(spawned(), before);
+
+    // Without them the repository's entries are only turned off, and the session opens.
+    open(f.request()).unwrap();
+    assert_eq!(
+        last_codex_config(&f)["mcp_servers"],
+        json!({
+            "docs": { "command": "docs-server", "enabled": false },
+            "linear": { "url": "https://linear.example.test/mcp", "enabled": false },
+            "bruk": { "url": "https://not-bruks.example.test/mcp", "enabled": false },
+        })
+    );
+}
+
 #[test]
 fn repository_servers_come_from_every_codex_config_up_to_the_repositorys_root() {
-    use crate::home::repository_mcp_servers_off;
+    use crate::home::RepositoryServers;
+
+    let off = |request: &SessionStartRequest| {
+        Value::Object(RepositoryServers::read(request).unwrap().off)
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
@@ -747,7 +968,7 @@ command = 'outside'
     let request = SessionStartRequest::new(&sub, SandboxMode::ReadOnly, SessionEnvToken::new("t"));
     // Without Bruk's own server, nothing replaces the repository's `bruk`, so it's off too.
     assert_eq!(
-        Value::Object(repository_mcp_servers_off(&request)),
+        off(&request),
         json!({
             "bruk": { "command": "not-bruks", "enabled": false },
             "shared": { "command": "from-sub", "enabled": false },
@@ -764,7 +985,7 @@ command = 'outside'
         },
     ));
     assert_eq!(
-        Value::Object(repository_mcp_servers_off(&with_bruk)),
+        off(&with_bruk),
         json!({
             "shared": { "command": "from-sub", "enabled": false },
             "root": { "command": "root-server", "enabled": false },
@@ -775,7 +996,7 @@ command = 'outside'
     let loose =
         SessionStartRequest::new(dir.path(), SandboxMode::ReadOnly, SessionEnvToken::new("t"));
     assert_eq!(
-        Value::Object(repository_mcp_servers_off(&loose)),
+        off(&loose),
         json!({ "outside": { "command": "outside", "enabled": false } })
     );
 }

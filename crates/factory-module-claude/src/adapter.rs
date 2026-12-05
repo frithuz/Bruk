@@ -101,8 +101,10 @@ impl AcpAdapter for ClaudeAdapter {
     // The repository's hooks may approve tool calls or run commands outside the sandbox in a
     // session that isn't read-only, and its skills and commands may allow tools while they run,
     // which nothing undoes.
-    fn repository_settings_warning(&self, request: &SessionStartRequest) -> Option<String> {
+    fn repository_settings_warnings(&self, request: &SessionStartRequest) -> Vec<String> {
         sandbox::repository_settings_warning(request)
+            .into_iter()
+            .collect()
     }
 
     fn event_filter(&self, request: &SessionStartRequest) -> Option<Box<dyn EventFilter>> {

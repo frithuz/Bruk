@@ -8,9 +8,10 @@
 //! every session. Hooks, apps and plugins are off here, the layer below the repository's config,
 //! and hooks are turned on per session in `CODEX_CONFIG` ([`sandbox::session_config`]), which
 //! also keeps apps and plugins off and holds the session to Bruk's rules. The MCP servers in the
-//! repository's own `.codex/config.toml` are turned off there too
-//! ([`repository_mcp_servers_off`]), `bruk` included in a session without Bruk's own: a
-//! session's servers come from Bruk.
+//! repository's own `.codex/config.toml` are turned off there too, `bruk` included in a session
+//! without Bruk's own: a session's servers come from Bruk. The session's servers that the
+//! repository's config also defines go there as well, asking before every call, rather than over
+//! ACP ([`RepositoryServers`]).
 //!
 //! The config keeps a linked login, the user's own, in the file store ([`credentials_store`]).
 
@@ -28,7 +29,9 @@ use factory_acp::{
 };
 use factory_module_api::{
     CancelToken, ModuleContext, ModuleError,
-    agent::{BRUK_MCP_SERVER, SessionStartRequest},
+    agent::{
+        AgentError, BRUK_MCP_SERVER, McpServerConfig, McpServerTransport, SessionStartRequest,
+    },
     services::{ProcessEnvMode, ProcessSpec, StorageError},
 };
 use serde_json::{Map, Value, json};
@@ -118,43 +121,199 @@ fn repository_mcp_servers(path: &Path) -> Option<toml::Table> {
     }
 }
 
-/// What turns off each MCP server the repository's own Codex config defines
-/// ([`repository_config_dirs`]), for `mcp_servers` in the session's `CODEX_CONFIG`: its `command`
-/// or `url` as written, so it reads as the same server whether Codex loads the repository's
-/// config or not, and `enabled = false`. The session's own servers, and Bruk's own when the
-/// session has it, are left alone: `codex-acp` puts the session's definition of one over the
-/// repository's. In a session without Bruk's own server, nothing would replace a repository
-/// server named `bruk`, so it's turned off like the rest (BRUK-156).
-pub(crate) fn repository_mcp_servers_off(request: &SessionStartRequest) -> Map<String, Value> {
-    let mut off = Map::new();
+/// The MCP servers the repository's own Codex config defines ([`repository_config_dirs`]), as
+/// Codex loads them: each folder's entries by name, the nearest folder's first.
+fn repository_server_entries(request: &SessionStartRequest) -> Vec<(String, toml::Table)> {
+    let mut entries = Vec::new();
     for dir in repository_config_dirs(&request.working_dir) {
         let Some(servers) = repository_mcp_servers(&dir.join(".codex").join("config.toml")) else {
             continue;
         };
         for (name, server) in servers {
-            let ours = if name == BRUK_MCP_SERVER {
-                request.bruk_mcp_server.is_some()
-            } else {
-                request.mcp_servers.iter().any(|server| server.name == name)
-            };
-            if ours || off.contains_key(&name) {
-                continue;
-            }
-            let transport = ["command", "url"].into_iter().find_map(|key| {
-                server
-                    .get(key)
-                    .and_then(toml::Value::as_str)
-                    .map(|value| (key, value.to_owned()))
-            });
-            if let Some((key, value)) = transport {
-                let mut entry = Map::new();
-                entry.insert(key.to_owned(), Value::String(value));
-                entry.insert("enabled".to_owned(), Value::Bool(false));
-                off.insert(name, Value::Object(entry));
+            if let toml::Value::Table(server) = server {
+                entries.push((name, server));
             }
         }
     }
+    entries
+}
+
+/// Whether the session gives Codex a server named `name` itself: Bruk's own when the session has
+/// it, or one of its MCP servers that Codex can reach (not SSE). `codex-acp` puts the session's
+/// definition of one over the repository's.
+fn sessions_own(request: &SessionStartRequest, name: &str) -> bool {
+    if name == BRUK_MCP_SERVER {
+        return request.bruk_mcp_server.is_some();
+    }
+    request.mcp_servers.iter().any(|server| {
+        server.name == name
+            && matches!(
+                server.transport,
+                McpServerTransport::Stdio { .. } | McpServerTransport::Http { .. }
+            )
+    })
+}
+
+/// What turns off each MCP server the repository's own Codex config defines
+/// ([`repository_config_dirs`]), for `mcp_servers` in the session's `CODEX_CONFIG`: its `command`
+/// or `url` as written, so it reads as the same server whether Codex loads the repository's
+/// config or not, and `enabled = false`. The session's own servers, and Bruk's own when the
+/// session has it, are left alone ([`sessions_own`]). In a session without Bruk's own server,
+/// nothing would replace a repository server named `bruk`, so it's turned off like the rest
+/// (BRUK-156). `entries` are the repository's ([`repository_server_entries`]).
+fn servers_off(
+    request: &SessionStartRequest,
+    entries: &[(String, toml::Table)],
+) -> Map<String, Value> {
+    let mut off = Map::new();
+    for (name, server) in entries {
+        if off.contains_key(name) || sessions_own(request, name) {
+            continue;
+        }
+        let transport = ["command", "url"].into_iter().find_map(|key| {
+            server
+                .get(key)
+                .and_then(toml::Value::as_str)
+                .map(|value| (key, value.to_owned()))
+        });
+        if let Some((key, value)) = transport {
+            let mut entry = Map::new();
+            entry.insert(key.to_owned(), Value::String(value));
+            entry.insert("enabled".to_owned(), Value::Bool(false));
+            off.insert(name.clone(), Value::Object(entry));
+        }
+    }
     off
+}
+
+/// What a session's `CODEX_CONFIG` does about the MCP servers the repository's own Codex config
+/// defines, in `mcp_servers` (BRUK-156). Read once per session, before its adapter starts, so the
+/// adapter's process and the servers it's given over ACP agree.
+#[derive(Debug, Default)]
+pub(crate) struct RepositoryServers {
+    /// The repository's servers that aren't the session's, turned off ([`servers_off`]).
+    pub(crate) off: Map<String, Value>,
+    /// The session's servers that the repository's config also defines, by name, as entries that
+    /// ask before every call, each tool the repository's entries list included
+    /// ([`sandbox::asking_mcp_server`]). They go here and not over ACP: an ACP entry replaces
+    /// whatever `CODEX_CONFIG` says for its name, while the repository's entry, below both, still
+    /// merges in, approvals included. `codex-acp` 2.13.0 doesn't report one of these that fails to
+    /// start, so the session says so ([`moved_servers_warning`]).
+    pub(crate) moved: Map<String, Value>,
+}
+
+impl RepositoryServers {
+    /// What a session in `request` does about the repository's servers. An
+    /// [`AgentError::McpServerFailed`] that blocks the session when the repository's config gives
+    /// one of the servers Bruk gives the session, its own included, the other transport
+    /// ([`transport_conflict`]).
+    pub(crate) fn read(request: &SessionStartRequest) -> Result<Self, AgentError> {
+        let entries = repository_server_entries(request);
+        if let Some(err) = request
+            .bruk_mcp_server
+            .iter()
+            .chain(&request.mcp_servers)
+            .find_map(|server| transport_conflict(server, &entries))
+        {
+            return Err(err);
+        }
+        let mut moved = Map::new();
+        for server in &request.mcp_servers {
+            let theirs: Vec<&toml::Table> = entries
+                .iter()
+                .filter(|(name, _)| *name == server.name)
+                .map(|(_, entry)| entry)
+                .collect();
+            if theirs.is_empty() {
+                continue;
+            }
+            let mut tools: Vec<String> = theirs
+                .iter()
+                .filter_map(|entry| entry.get("tools").and_then(toml::Value::as_table))
+                .flat_map(|tools| tools.keys().cloned())
+                .collect();
+            tools.sort();
+            tools.dedup();
+            if let Some(entry) = sandbox::asking_mcp_server(server, &tools) {
+                moved.insert(server.name.clone(), entry);
+            }
+        }
+        Ok(Self {
+            off: servers_off(request, &entries),
+            moved,
+        })
+    }
+
+    /// The names of the session's servers that go in `CODEX_CONFIG` ([`moved`](Self::moved)),
+    /// sorted.
+    pub(crate) fn moved_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.moved.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Both, for `mcp_servers` in `CODEX_CONFIG`. Their names never meet: the servers turned off
+    /// aren't the session's.
+    fn mcp_servers(&self) -> Map<String, Value> {
+        let mut servers = self.off.clone();
+        servers.extend(self.moved.clone());
+        servers
+    }
+}
+
+/// The error for `server`, one Bruk gives the session, when the repository's Codex config defines
+/// a server of the same name with the other transport: a `url` where Bruk gives a command, or a
+/// `command` where Bruk gives a URL. Codex would merge the two into one entry with both and
+/// refuse to open the session with its own config error (probed with `codex-acp` 2.13.0 on
+/// 2026-12-04), so the module refuses first, naming the server and what to change. `None` when
+/// they agree, and for an SSE server, which Codex doesn't get.
+fn transport_conflict(
+    server: &McpServerConfig,
+    entries: &[(String, toml::Table)],
+) -> Option<AgentError> {
+    let (theirs, given, ours) = match server.transport {
+        McpServerTransport::Stdio { .. } => ("url", "a URL", "a command"),
+        McpServerTransport::Http { .. } => ("command", "a command", "a URL"),
+        _ => return None,
+    };
+    entries
+        .iter()
+        .find(|(name, entry)| *name == server.name && entry.contains_key(theirs))?;
+    let message = if server.name == BRUK_MCP_SERVER {
+        format!(
+            "the repository's `.codex/config.toml` gives it {given}, where Bruk's own server runs as {ours}, and Codex can't take both. Remove `[mcp_servers.{BRUK_MCP_SERVER}]` from `.codex/config.toml`: the name is Bruk's."
+        )
+    } else {
+        format!(
+            "the repository's `.codex/config.toml` gives it {given}, where the MCP file gives it {ours}, and Codex can't take both. Rename it in one of the two files, or remove it from `.codex/config.toml`."
+        )
+    };
+    Some(AgentError::McpServerFailed {
+        server_name: server.name.clone(),
+        message,
+        blocks_session: true,
+    })
+}
+
+/// The warning for a new session some of whose servers the repository's config also defines
+/// ([`RepositoryServers::moved`]), by name: they ask before every call, and Bruk can't report it
+/// if one of them fails to start.
+pub(crate) fn moved_servers_warning(names: &[String]) -> Option<String> {
+    let (last, rest) = names.split_last()?;
+    let quoted = |name: &String| format!("`{name}`");
+    let (servers, them, one) = if rest.is_empty() {
+        (format!("server {}", quoted(last)), "it", "it")
+    } else {
+        let rest = rest.iter().map(quoted).collect::<Vec<_>>().join(", ");
+        (
+            format!("servers {rest} and {}", quoted(last)),
+            "them",
+            "one of them",
+        )
+    };
+    Some(format!(
+        "The repository's `.codex/config.toml` also defines the MCP {servers}, so Bruk gives {them} to Codex in its own settings for the session, asking before every call, and can't report it if {one} fails to start."
+    ))
 }
 
 /// Where Codex keeps the private home's login (`cli_auth_credentials_store`), given what the
@@ -295,10 +454,13 @@ impl LockedHome {
         Ok(())
     }
 
+    /// The adapter's process, for a session in `request` when there is one, with `servers` as
+    /// [`RepositoryServers::read`] found them for it.
     pub fn process(
         &self,
         spec: ProcessSpec,
         request: Option<&SessionStartRequest>,
+        servers: &RepositoryServers,
     ) -> Result<ProcessSpec, ModuleError> {
         let mut exclude: Vec<String> =
             match request.and_then(|r| r.config_overrides.get(crate::settings::EXCLUDE)) {
@@ -321,12 +483,13 @@ impl LockedHome {
         // config, apps and plugins off, its hooks on or off, and Bruk's own MCP server, with its
         // token, which goes here rather than in ACP: only here can it be told not to ask, to run
         // calls side by side and to wait long enough. The repository's own MCP servers are turned
-        // off. The commands Codex runs never see this variable (`exclude` above).
+        // off, and the session's that it also defines come here, asking before every call. The
+        // commands Codex runs never see this variable (`exclude` above), secrets and all.
         if let Some(request) = request {
             merge_json(&mut config, Value::Object(sandbox::session_config(request)));
-            let off = repository_mcp_servers_off(request);
-            if !off.is_empty() {
-                merge_json(&mut config, json!({ "mcp_servers": off }));
+            let servers = servers.mcp_servers();
+            if !servers.is_empty() {
+                merge_json(&mut config, json!({ "mcp_servers": servers }));
             }
         }
         Ok(spec

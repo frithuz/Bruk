@@ -38,6 +38,10 @@ starts without them, as below, and Validate warns about the steps it affects. To
 there, narrow the rule to the servers it's meant for, or leave the repository's settings out of
 the agent (`include_repo_instructions: false`).
 
+On Codex, a server named `bruk` in the repository's `.codex/config.toml` never replaces Bruk's
+own. One there with a URL stops a step or chat with subagents before Codex starts, saying to
+remove it: Codex can't take it together with Bruk's own server, which runs as a command.
+
 The agent starts that server itself, as a copy of Bruk run as a small relay to the Bruk you're
 using, which opens no window. When Bruk can't give the agent these tools, because the agent can't
 start such a server, this build of Bruk can't serve them or the repository's Claude settings deny

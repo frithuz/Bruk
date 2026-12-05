@@ -857,8 +857,10 @@ impl AcpConnection {
     ///   second, without replaying anything), and `session/load` otherwise, dropping what it
     ///   replays unless [`SessionStartRequest::replay_history`] asks for it.
     /// - Every open passes the working directory, the extra folders, the MCP servers the agent can
-    ///   reach (with Bruk's own, unless the adapter takes it elsewhere:
-    ///   [`bruk_mcp_server_over_acp`](super::AcpAdapter::bruk_mcp_server_over_acp)), the adapter's `_meta` and Bruk's instructions (where the adapter puts them),
+    ///   reach, but for those the adapter takes elsewhere
+    ///   ([`mcp_server_over_acp`](super::AcpAdapter::mcp_server_over_acp)), with Bruk's own unless
+    ///   the adapter takes it elsewhere too
+    ///   ([`bruk_mcp_server_over_acp`](super::AcpAdapter::bruk_mcp_server_over_acp)), the adapter's `_meta` and Bruk's instructions (where the adapter puts them),
     ///   followed by the repository's `CLAUDE.md` or `AGENTS.md` when the request includes them
     ///   and the adapter's [`repo_instructions`](super::AcpAdapter::repo_instructions) has Bruk
     ///   read them (read again on every open, see [`crate::instructions`]).
@@ -906,7 +908,12 @@ impl AcpConnection {
         };
 
         let adapter = shared.adapter.clone();
-        let mut acp_servers = request.mcp_servers.clone();
+        let mut acp_servers: Vec<_> = request
+            .mcp_servers
+            .iter()
+            .filter(|server| adapter.mcp_server_over_acp(request, server))
+            .cloned()
+            .collect();
         if adapter.bruk_mcp_server_over_acp()
             && let Some(server) = &request.bruk_mcp_server
         {
@@ -938,10 +945,8 @@ impl AcpConnection {
         {
             warnings.push(warning);
         }
-        if kind == OpenKind::New
-            && let Some(warning) = adapter.repository_settings_warning(request)
-        {
-            warnings.push(warning);
+        if kind == OpenKind::New {
+            warnings.extend(adapter.repository_settings_warnings(request));
         }
         let meta = adapter.session_meta(&SessionOpen {
             kind,

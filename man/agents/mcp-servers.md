@@ -32,7 +32,9 @@ names that start with `bruk__` (`bruk__db`), and `bruk_`. A server with one of t
 the file is left out of every step and chat, even one that names it, and the step's transcript or
 the chat says to rename it. A server named `bruk` in the repository's own `.codex/config.toml`
 doesn't start either: Codex gets Bruk's own server in its place, or, in a step or chat without
-subagents, Bruk turns it off. The agent starts Bruk's own server as a stdio server: Bruk's own app,
+subagents, Bruk turns it off. One there with a URL fails a step or chat with subagents, saying to
+remove it, since Codex can't take it together with Bruk's own (see
+[Codex](openai-codex.md#sessions)). The agent starts Bruk's own server as a stdio server: Bruk's own app,
 run as a small relay to the Bruk you're using, which opens no window and ends with the step's or
 chat's session (`ps` shows it as `Bruk --bruk-mcp-relay`).
 
@@ -84,8 +86,9 @@ one server are waiting, it asks about them without saying which tool each is: Br
 call when the tool lists allow every tool of that server, and refuses it, saying why, when they
 allow or deny only some of them. A Codex call that doesn't say which server it's for is refused,
 and the step's transcript or the chat says so: Bruk can't check it against the session's servers
-and the tool lists. In full access Codex and Antigravity call MCP tools without
-asking, so rules about some of a server's tools can't hold them there, and the session says so
+and the tool lists. The repository's own `.codex/config.toml` can't approve calls to a server
+Bruk gives Codex either (see [Codex](openai-codex.md#sessions)). In full access Codex and
+Antigravity call MCP tools without asking, so rules about some of a server's tools can't hold them there, and the session says so
 when it starts; a server the lists rule out entirely still doesn't start.
 
 **Read-only steps and chats** only get the servers their agent or step names, and none without
@@ -114,7 +117,8 @@ names stops the work when it fails; otherwise the agent carries on without it.
 **When the agent reports it.** No agent waits for its servers before it opens a session: each
 starts them alongside, and says which failed in its own way once the session is open. Claude says
 so as the first turn starts (one server by name, or several at once), Codex as soon as the session
-is open, and Antigravity, which starts its servers at the first turn, in its reply to it. So a
+is open (but not for a server the repository's `.codex/config.toml` also defines, which the
+session warns about: see [Codex](openai-codex.md#sessions)), and Antigravity, which starts its servers at the first turn, in its reply to it. So a
 server that fails shows as the step's or message's turn starts, not while the session opens, and
 a server that never finishes starting doesn't hold the session up: Claude gives up on it after its
 MCP start timeout (**Start timeout (ms)** under MCP servers on its settings page, 5 seconds unless

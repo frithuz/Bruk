@@ -81,6 +81,19 @@ the repository's `.codex/config.toml` are turned off, one named `bruk` included:
 the project's [MCP servers](mcp-servers.md) from Bruk, and Bruk's own server when its agent
 declares [subagents](subagents.md).
 
+A project server that `.codex/config.toml` also defines, by name, stays Bruk's: Bruk gives it to
+Codex in its own settings for the session, which the repository's entry can't loosen. Every call
+to its tools asks Bruk, whatever the entry's `default_tools_approval_mode` or a tool's
+`approval_mode` says, and the entry can't turn it off. The rest of that entry still applies, such
+as extra `env` variables or a start timeout. Codex doesn't report a server it gets that way that
+fails to start, so a session with one says that Bruk can't report it. Leave the project's servers
+out of `.codex/config.toml` to keep that. When the entry gives one of the session's servers a
+URL where Bruk gives it a command, or a command where Bruk gives it a URL, Codex can't take the
+two together, so the step or chat stops before Codex starts, naming the server and saying to
+rename it in one of the files or remove it from `.codex/config.toml`; **Start Without It** leaves
+that server out instead. An entry named `bruk` with a URL stops a step or chat with subagents the
+same way, saying to remove it.
+
 What can't be held: the repository's rules (`.codex/rules`) can let Codex run commands outside
 its sandbox without asking Bruk, in read-only sessions too, which a session whose repository has
 them says. Codex's ACP adapter marks every folder a session works in as trusted itself, over
@@ -145,7 +158,8 @@ transcript or the chat says so. In full access Codex doesn't ask, so rules about
 server's tools don't hold it there (see [MCP servers](mcp-servers.md)).
 
 Codex starts the session's MCP servers once the session is open, giving each 30 seconds, and
-reports one that doesn't start as failed (see [MCP servers](mcp-servers.md)).
+reports one that doesn't start as failed (see [MCP servers](mcp-servers.md)), except a server the
+repository's `.codex/config.toml` also defines (see [Sessions](#sessions)).
 
 Codex can't reach SSE servers. Bruk reports such a server before the session starts and leaves only
 that server out.

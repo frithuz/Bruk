@@ -36,6 +36,19 @@
 //!   session without Bruk's own, since a session's servers come from Bruk. A session that leaves
 //!   the repository's instructions out turns hooks off and reads no `AGENTS.md`
 //!   (`project_doc_max_bytes = 0`).
+//! - The session's MCP servers go in ACP `mcpServers`, but for those the repository's config
+//!   also defines, which go in `CODEX_CONFIG` ([`asking_mcp_server`]), asking before every call
+//!   (BRUK-156). The repository's entry for a server passed over ACP merges in below it, its
+//!   approval modes, `enabled`, tool lists and `env` included, so calls it approved never reached
+//!   Bruk; and an ACP entry replaces whatever `CODEX_CONFIG` says for its name, so nothing could
+//!   be pinned beside it. In `CODEX_CONFIG`, Bruk's entry wins key by key over the repository's.
+//!   What `codex-acp` 2.13.0 does with such a server, probed on 2026-12-04: it reports a failed
+//!   start (`mcp__<server>__startup`) only for servers it gets over ACP, so one in `CODEX_CONFIG`
+//!   that fails says nothing, and the session warns that Bruk can't report it; it answers
+//!   `session/new` without waiting for any server, so there's no wait at open for it to miss;
+//!   and an entry whose repository side gives a `url` where Bruk's gives a `command`, or the
+//!   other way round, keeps the session from opening with Codex's config error, so the module
+//!   refuses to open one first, naming the server.
 //! - No session can keep the repository's config and rules out, read-only ones included:
 //!   `codex-acp` 2.13.0 trusts a session's folders itself, replacing whatever `projects` the
 //!   session's own settings have with its own, every folder `trusted`, so marking one
@@ -44,7 +57,8 @@
 //!   every new session whose repository has them says so.
 
 use factory_module_api::agent::{
-    PermissionRequest, SandboxMode, SessionStartRequest, ToolKind, mcp_tool_name,
+    McpServerConfig, McpServerTransport, PermissionRequest, SandboxMode, SessionStartRequest,
+    ToolKind, mcp_tool_name,
 };
 use serde_json::{Map, Value, json};
 
@@ -123,6 +137,45 @@ pub fn session_config(request: &SessionStartRequest) -> Map<String, Value> {
         config.insert("mcp_servers".to_owned(), servers);
     }
     config
+}
+
+/// The approval mode that has Codex ask before calling an MCP tool: in read-only and
+/// workspace-write sessions the request reaches Bruk, which checks it against the session's
+/// servers and tool lists.
+pub const ASK_BEFORE_CALLS: &str = "prompt";
+
+/// Codex's `mcp_servers` entry for `server`, one of the session's MCP servers that the
+/// repository's own `.codex/config.toml` also defines, for `CODEX_CONFIG` instead of ACP
+/// `mcpServers` (BRUK-156): its command, arguments and environment, or its URL and headers
+/// (`http_headers`), with
+///
+/// - `default_tools_approval_mode = "prompt"` ([`ASK_BEFORE_CALLS`]), and `approval_mode =
+///   "prompt"` for each tool the repository's entry lists (`repository_tools`), so none of its
+///   approvals skip Bruk's checks;
+/// - `enabled = true`, so the repository can't turn off a server Bruk gives the session.
+///
+/// It wins key by key over the repository's entry, which still fills in what it leaves out. `None`
+/// for an SSE server, which Codex can't reach.
+pub fn asking_mcp_server(server: &McpServerConfig, repository_tools: &[String]) -> Option<Value> {
+    let mut entry = match &server.transport {
+        McpServerTransport::Stdio { command, args, env } => {
+            json!({ "command": command, "args": args, "env": env })
+        }
+        McpServerTransport::Http { url, headers } if headers.is_empty() => json!({ "url": url }),
+        McpServerTransport::Http { url, headers } => json!({ "url": url, "http_headers": headers }),
+        // SSE, which Codex can't reach.
+        _ => return None,
+    };
+    entry["enabled"] = json!(true);
+    entry["default_tools_approval_mode"] = json!(ASK_BEFORE_CALLS);
+    if !repository_tools.is_empty() {
+        entry["tools"] = repository_tools
+            .iter()
+            .map(|tool| (tool.clone(), json!({ "approval_mode": ASK_BEFORE_CALLS })))
+            .collect::<Map<_, _>>()
+            .into();
+    }
+    Some(entry)
 }
 
 /// The title of the MCP elicitation Codex asks with before calling an MCP tool, from a real model.
@@ -320,6 +373,69 @@ mod tests {
                 assert_eq!(config["features"]["plugins"], false, "{mode:?}");
             }
         }
+    }
+
+    /// A session's server that the repository's config also defines goes in `CODEX_CONFIG`, asking
+    /// before every call, each tool the repository's entry approves included (BRUK-156).
+    #[test]
+    fn a_server_the_repository_also_defines_asks_before_every_call() {
+        use std::collections::BTreeMap;
+
+        let stdio = McpServerConfig::new(
+            "linear",
+            McpServerTransport::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "linear-mcp".into()],
+                env: BTreeMap::from([("LINEAR_TOKEN".to_owned(), "tok".to_owned())]),
+            },
+        );
+        assert_eq!(
+            asking_mcp_server(&stdio, &["create_issue".into(), "get_issue".into()]),
+            Some(json!({
+                "command": "npx",
+                "args": ["-y", "linear-mcp"],
+                "env": { "LINEAR_TOKEN": "tok" },
+                "enabled": true,
+                "default_tools_approval_mode": "prompt",
+                "tools": {
+                    "create_issue": { "approval_mode": "prompt" },
+                    "get_issue": { "approval_mode": "prompt" },
+                },
+            }))
+        );
+        let http = |headers: BTreeMap<String, String>| {
+            McpServerConfig::new(
+                "docs",
+                McpServerTransport::Http {
+                    url: "https://docs.example.test/mcp".into(),
+                    headers,
+                },
+            )
+        };
+        assert_eq!(
+            asking_mcp_server(&http(BTreeMap::new()), &[]),
+            Some(json!({
+                "url": "https://docs.example.test/mcp",
+                "enabled": true,
+                "default_tools_approval_mode": "prompt",
+            }))
+        );
+        let with_headers = http(BTreeMap::from([(
+            "Authorization".to_owned(),
+            "Bearer t".to_owned(),
+        )]));
+        assert_eq!(
+            asking_mcp_server(&with_headers, &[]).unwrap()["http_headers"],
+            json!({ "Authorization": "Bearer t" })
+        );
+        let sse = McpServerConfig::new(
+            "events",
+            McpServerTransport::Sse {
+                url: "https://events.example.test/sse".into(),
+                headers: BTreeMap::new(),
+            },
+        );
+        assert_eq!(asking_mcp_server(&sse, &[]), None);
     }
 
     #[test]

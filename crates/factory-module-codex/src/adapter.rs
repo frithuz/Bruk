@@ -13,8 +13,8 @@ use factory_acp::{
     tools,
 };
 use factory_module_api::agent::{
-    AgentError, AgentEvent, AuthEvent, McpServerState, PermissionRequest, SessionConfigOption,
-    SessionStartRequest,
+    AgentError, AgentEvent, AuthEvent, McpServerConfig, McpServerState, PermissionRequest,
+    SessionConfigOption, SessionStartRequest,
 };
 use serde_json::{Map, Value, json};
 
@@ -27,6 +27,10 @@ pub(crate) struct CodexAdapter {
     pub(crate) linked: Option<(PathBuf, PathBuf)>,
     /// Where its sessions' filters leave the error codex-acp ended a turn with.
     pub(crate) failures: TurnFailures,
+    /// The session's MCP servers it was given in `CODEX_CONFIG` because the repository's config
+    /// also defines them, sorted ([`RepositoryServers`](crate::home::RepositoryServers)): they
+    /// aren't passed over ACP too.
+    pub(crate) moved_servers: Vec<String>,
 }
 
 impl AcpAdapter for CodexAdapter {
@@ -67,6 +71,12 @@ impl AcpAdapter for CodexAdapter {
         false
     }
 
+    // So do the session's servers the repository's config also defines, where they can be told to
+    // ask before every call (BRUK-156). An ACP entry would replace them.
+    fn mcp_server_over_acp(&self, _: &SessionStartRequest, server: &McpServerConfig) -> bool {
+        !self.moved_servers.contains(&server.name)
+    }
+
     // Codex names only its MCP tools, and runs commands in its sandbox (and in workspace-write
     // steps edits files in the workspace) without asking. In full access it asks about nothing.
     // The warning names only the rules the lists write, not the tools an allow list leaves out.
@@ -76,9 +86,16 @@ impl AcpAdapter for CodexAdapter {
 
     // The repository's rules can approve commands outside the sandbox, which nothing undoes:
     // `codex-acp` trusts every session's folders itself, so they load in read-only sessions and
-    // those that leave the repository out as well (BRUK-156).
-    fn repository_settings_warning(&self, request: &SessionStartRequest) -> Option<String> {
-        crate::home::repository_rules_warning(request)
+    // those that leave the repository out as well. And Bruk can't report it if a server the
+    // repository's config also defines fails to start (BRUK-156).
+    fn repository_settings_warnings(&self, request: &SessionStartRequest) -> Vec<String> {
+        [
+            crate::home::repository_rules_warning(request),
+            crate::home::moved_servers_warning(&self.moved_servers),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     fn steering_meta(&self) -> Option<Map<String, Value>> {
