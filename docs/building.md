@@ -10,21 +10,40 @@
   and module crates on Linux, and on macOS the app's crates and the few domain crates with
   macOS-only code that `scripts/ci-affected-crates.py` names. So most domain and module crates
   run on Linux only. Pushes to `main`, and pull requests that change the workspace's manifests,
-  lock file, toolchain or CI setup, test every domain and module crate on Linux and the whole
-  workspace on macOS.
+  lock files, toolchain, pnpm setup or CI setup, test every domain and module crate on Linux and
+  the whole workspace on macOS.
 
 ## Tools
 
 - Xcode Command Line Tools.
-- Rust, at the version pinned in `rust-toolchain.toml`, through `rustup`.
-- [Task](https://taskfile.dev), which runs the project's tasks; `task` lists them, and `task ci` runs
-  what CI runs.
+- [pnpm](https://pnpm.io), at the version `packageManager` in `package.json` pins; another pnpm 12
+  switches to it on its own. `pnpm install` is the one setup step. It installs Rust at the version
+  `rust-toolchain.toml` pins, with rustfmt, clippy and the standard library for both Mac
+  architectures, so rustup isn't needed. It checks the crates `Cargo.lock` locks against their
+  checksums and links them where Cargo builds them from offline. And it installs the tools
+  `package.json` lists, from their publishers' releases, with each download's checksum in
+  `pnpm-lock.yaml`: [Task](https://taskfile.dev), which runs the project's tasks,
+  [cargo-nextest](https://nexte.st), which runs the tests, and sccache, git-cliff, zizmor and jq.
 - The [Native Shell](https://nsh.dev) CLI, only to package the `.app` bundle or run through `nsh`.
-  The Taskfile pins its version.
+  `pnpm exec task nsh:install` builds it from the `nsh-cli` crate, at the version of `nsh-core` in
+  `Cargo.lock`. nsh builds the app through a workspace it writes in `.nsh/rust`, which needs crates
+  the app doesn't, for nsh's hosts on every platform. Cargo takes every crate in this repository
+  from the ones pnpm vendors, so `factory-nsh-runners` locks those too, and the tasks start
+  `.nsh/rust/Cargo.lock` from `Cargo.lock` (`scripts/nsh.sh`). After moving nsh to another version,
+  `pnpm exec bash scripts/sync-nsh-runners.sh` rewrites that crate from what nsh wrote.
 - Python 3, for the CI and release scripts and their tests.
 
-Tests run on [cargo-nextest](https://nexte.st), which `scripts/nextest.sh` downloads at a pinned,
-checksummed version, so there's nothing to install for it.
+Run tasks through pnpm, which puts the toolchain and the tools on `PATH`: `pnpm exec task <name>`.
+`pnpm exec task` lists them and `pnpm exec task ci` runs what CI runs; Cargo runs the same way, as
+in `pnpm exec cargo build --workspace`. A clone that skips `pnpm install` still builds with rustup,
+which fetches the crates from crates.io itself, but without pnpm's checks.
+
+`pnpm add rust@<version>` moves the Rust version, in `rust-toolchain.toml`. `pnpm outdated` lists
+the Rust release and the crates that have newer versions, and `pnpm update crate:<name>` updates a
+crate in `Cargo.lock`. Add a crate with `pnpm add crate:<name>` from inside the member crate's
+folder: it fails at the workspace root, which is a virtual manifest with no package of its own.
+pnpm's Cargo support is experimental and may change what it writes, so its version is pinned exactly
+and moved on purpose.
 
 ## Build flags
 

@@ -32,6 +32,7 @@ members = [
     "crates/factory-core",
     "crates/factory-app",
     "crates/factory-desktop",
+    "crates/factory-nsh-runners",
 ]
 default-members = ["crates/factory-desktop"]
 

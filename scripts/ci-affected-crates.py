@@ -69,6 +69,10 @@ GLOBAL_TRIGGER_FILES = frozenset(
         ".cargo/config.toml",
         ".config/nextest.toml",
         "rust-toolchain.toml",
+        # pnpm installs the toolchain, the crates and the tools CI runs.
+        "package.json",
+        "pnpm-workspace.yaml",
+        "pnpm-lock.yaml",
         "nsh.json",
         "scripts/ci-affected-crates.py",
         ".github/workflows/lint.yml",

@@ -44,7 +44,8 @@ awk -v ver="$version" '
 ' "$desktop_manifest" > "${desktop_manifest}.tmp"
 mv "${desktop_manifest}.tmp" "$desktop_manifest"
 
-# 2. Stamp .version in nsh.json (used by `nsh package` for Info.plist and nsh-updater.json)
+# 2. Stamp .version in nsh.json (used by `nsh package` for Info.plist and nsh-updater.json).
+# jq is the one package.json pins: CI puts pnpm's node_modules/.bin on PATH, as `pnpm exec` does.
 jq --arg v "$version" '.version = $v' nsh.json > nsh.json.tmp
 mv nsh.json.tmp nsh.json
 

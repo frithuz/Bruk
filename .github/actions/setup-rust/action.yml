@@ -1,5 +1,5 @@
 name: Set up Rust and sccache
-description: Install the pinned Rust toolchain, cache Cargo registry crates, and configure pnpr sccache WebDAV caching and optional cargo-nextest.
+description: Install the pinned pnpm, then the Rust toolchain, crates and tools it pins (cargo-nextest, sccache, git-cliff, jq and zizmor) from a cache of pnpm's store, and configure pnpr sccache WebDAV caching.
 
 inputs:
   pnpr-token:
@@ -7,21 +7,13 @@ inputs:
     required: false
     default: ""
   sccache-rw-mode:
-    description: WebDAV access mode for sccache (READ_ONLY or READ_WRITE).
+    description: WebDAV access mode for sccache (READ_ONLY or READ_WRITE). READ_WRITE also saves pnpm's store to the Actions cache; otherwise the job only restores it.
     required: false
     default: "READ_ONLY"
   enable-sccache:
-    description: Whether to install and configure sccache when pnpr-token is set.
+    description: Whether to configure sccache when pnpr-token is set.
     required: false
     default: "true"
-  enable-registry-cache:
-    description: Whether to cache ~/.cargo/registry/cache and index keyed on Cargo.lock.
-    required: false
-    default: "true"
-  install-nextest:
-    description: Whether to install pinned cargo-nextest for parallel test execution.
-    required: false
-    default: "false"
   compiler-cache-url:
     description: pnpr sccache WebDAV endpoint URL.
     required: false
@@ -30,88 +22,61 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Set up pinned Rust toolchain
+    - name: Install pnpm
+      uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+      with:
+        # The version comes from packageManager in package.json. The repository needs no
+        # JavaScript runtime, and the install runs below, after the store is restored.
+        node-version-file: "false"
+        install: "false"
+
+    - name: Locate pnpm's store
+      id: store
       shell: bash
-      env:
-        RUSTUP_AUTO_SELF_UPDATE: disable
+      run: echo "path=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+
+    # The store holds the Rust toolchain, the crates and the tools, so its key covers the three
+    # files that pin them.
+    - name: Cache pnpm's store (read-write)
+      if: inputs.sccache-rw-mode == 'READ_WRITE'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.store.outputs.path }}
+        key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml', 'rust-toolchain.toml') }}
+
+    - name: Restore pnpm's store (read-only)
+      if: inputs.sccache-rw-mode != 'READ_WRITE'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.store.outputs.path }}
+        key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml', 'rust-toolchain.toml') }}
+
+    - name: Install the Rust toolchain, crates and tools
+      shell: bash
       run: |
-        export PATH="$HOME/.cargo/bin:$PATH"
-        # rustup reads rust-toolchain.toml in the workspace root and installs the
-        # pinned channel and components automatically.
-        rustup show active-toolchain
+        # pnpm installs the toolchain rust-toolchain.toml names, the crates Cargo.lock locks and
+        # the tools package.json lists, and fails rather than change either lockfile.
+        pnpm install --frozen-lockfile
+
+        # Later steps run pnpm's copies rather than the runner's rustup: cargo, rustc, rustfmt
+        # and clippy from the toolchain pnpm links into .pnpm/rust, and cargo-nextest, sccache,
+        # git-cliff, jq and zizmor from node_modules/.bin.
+        {
+          echo "${GITHUB_WORKSPACE}/.pnpm/rust/bin"
+          echo "${GITHUB_WORKSPACE}/node_modules/.bin"
+        } >> "$GITHUB_PATH"
+        export PATH="${GITHUB_WORKSPACE}/node_modules/.bin:${GITHUB_WORKSPACE}/.pnpm/rust/bin:$PATH"
+        command -v cargo
         rustc --version
         cargo --version
 
-    - name: Cache Cargo registry (read-write)
-      if: inputs.enable-registry-cache == 'true' && inputs.sccache-rw-mode == 'READ_WRITE'
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-        key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-
-    - name: Restore Cargo registry (read-only)
-      if: inputs.enable-registry-cache == 'true' && inputs.sccache-rw-mode != 'READ_WRITE'
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-        key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-
-    - name: Install cargo-nextest
-      if: inputs.install-nextest == 'true'
-      shell: bash
-      env:
-        # The version and checksums scripts/nextest.sh pins for `task test`; change them together
-        # (scripts/tests/test_nextest.py checks that they agree).
-        NEXTEST_VERSION: "0.9.152"
-      run: |
-        case "${RUNNER_OS}-${RUNNER_ARCH}" in
-          macOS-ARM64)
-            target="universal-apple-darwin"
-            sha256="2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76"
-            ;;
-          Linux-X64)
-            target="x86_64-unknown-linux-musl"
-            sha256="521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71"
-            ;;
-          Linux-ARM64)
-            target="aarch64-unknown-linux-musl"
-            sha256="f168dbfe9c9c3a4b247cf10d9c260f3dac90a1373f5c4b1bfd3b0b8ac8d77095"
-            ;;
-          *)
-            echo "error: unsupported runner platform ${RUNNER_OS}-${RUNNER_ARCH} for cargo-nextest" >&2
-            exit 1
-            ;;
-        esac
-
-        archive="${RUNNER_TEMP}/cargo-nextest.tar.gz"
-        url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-${target}.tar.gz"
-
-        curl -fsSL "$url" -o "$archive"
-        if command -v sha256sum >/dev/null 2>&1; then
-          printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -
-        else
-          printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c -
-        fi
-
-        # Install into $HOME/.cargo/bin (already on PATH on GitHub macOS/Linux runners).
-        mkdir -p "$HOME/.cargo/bin"
-        tar -xzf "$archive" -C "$HOME/.cargo/bin" cargo-nextest
-        rm -f "$archive"
-        chmod +x "$HOME/.cargo/bin/cargo-nextest"
-        "$HOME/.cargo/bin/cargo-nextest" --version
-
-    - name: Install and configure sccache
+    - name: Configure sccache
       shell: bash
       env:
         PNPR_TOKEN: ${{ inputs.pnpr-token }}
         ENABLE_SCCACHE: ${{ inputs.enable-sccache }}
         SCCACHE_RW_MODE: ${{ inputs.sccache-rw-mode }}
         COMPILER_CACHE_URL: ${{ inputs.compiler-cache-url }}
-        SCCACHE_VERSION: "0.20.1"
       run: |
         if [ "$ENABLE_SCCACHE" != "true" ]; then
           echo "sccache disabled for this job."
@@ -132,43 +97,8 @@ runs:
             ;;
         esac
 
-        case "${RUNNER_OS}-${RUNNER_ARCH}" in
-          macOS-ARM64)
-            target="aarch64-apple-darwin"
-            sha256="d2658c9a24bab25a24fdc1917cb5b614b7c20a4ce8f363e5303d37b7e699d5ec"
-            ;;
-          Linux-X64)
-            target="x86_64-unknown-linux-musl"
-            sha256="c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9"
-            ;;
-          Linux-ARM64)
-            target="aarch64-unknown-linux-musl"
-            sha256="505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230"
-            ;;
-          *)
-            echo "error: unsupported runner platform ${RUNNER_OS}-${RUNNER_ARCH} for sccache" >&2
-            exit 1
-            ;;
-        esac
-
-        archive="${RUNNER_TEMP}/sccache.tar.gz"
-        asset_dir="sccache-v${SCCACHE_VERSION}-${target}"
-        url="https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${asset_dir}.tar.gz"
-
-        curl -fsSL "$url" -o "$archive"
-        if command -v sha256sum >/dev/null 2>&1; then
-          printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -
-        else
-          printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c -
-        fi
-
-        # Install into $HOME/.cargo/bin (already on PATH on GitHub macOS/Linux runners).
-        mkdir -p "$HOME/.cargo/bin"
-        tar -xzf "$archive" -C "$HOME/.cargo/bin" --strip-components=1 "${asset_dir}/sccache"
-        rm -f "$archive"
-        chmod +x "$HOME/.cargo/bin/sccache"
-
-        "$HOME/.cargo/bin/sccache" --version
+        # pnpm's sccache, from node_modules/.bin.
+        sccache --version
 
         {
           echo "RUSTC_WRAPPER=sccache"

@@ -9,3 +9,9 @@
 # setup; `task run` builds with Cargo and starts the binary itself, which keeps it.
 GIT_CONFIG_GLOBAL = { value = "/dev/null", force = true }
 GIT_CONFIG_NOSYSTEM = { value = "1", force = true }
+
+# >>> pnpm-managed cargo sources >>>
+[[include]]
+path = "../.pnpm/crates/config.toml"
+optional = true
+# <<< pnpm-managed cargo sources <<<

@@ -288,6 +288,7 @@ class PlanTests(TempDirTestCase):
             "Cargo.lock",
             ".cargo/config.toml",
             ".config/nextest.toml",
+            "rust-toolchain.toml",
             "scripts/ci-affected-crates.py",
             ".github/actions/setup-rust/action.yml",
         ):
@@ -297,6 +298,17 @@ class PlanTests(TempDirTestCase):
                 before = existing.read_text(encoding="utf-8") if existing.exists() else ""
                 base = self.repo.head()
                 head = self.repo.commit(f"touch {path}", {path: before + "# changed\n"})
+                outputs, stdout = self.plan("--base", base, "--head", head)
+                self.assertIn(f"global trigger changed: {path}", stdout)
+                self.assert_full_workspace(outputs)
+
+    def test_pnpm_setup_files_run_the_whole_workspace(self) -> None:
+        # pnpm installs the Rust toolchain, the crates and the tools, so a change to what it
+        # reads is a setup change, like one to Cargo.lock or rust-toolchain.toml.
+        for path in ("package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"):
+            with self.subTest(path=path):
+                base = self.repo.head()
+                head = self.repo.commit(f"touch {path}", {path: f"# {path} changed\n"})
                 outputs, stdout = self.plan("--base", base, "--head", head)
                 self.assertIn(f"global trigger changed: {path}", stdout)
                 self.assert_full_workspace(outputs)

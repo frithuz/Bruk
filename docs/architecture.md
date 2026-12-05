@@ -20,7 +20,9 @@ Bruk is a Rust workspace of crates under `crates/`, built into one macOS app wit
   Protocol client the agent modules use. The built-in modules are `factory-module-claude`,
   `-codex`, `-antigravity`, `-github` and `-openrouter`.
 - **Support**: build flags (`factory-flags`), system logging (`factory-logging`), self-update
-  (`factory-updater`) and fonts (`factory-fonts`).
+  (`factory-updater`) and fonts (`factory-fonts`). `factory-nsh-runners` holds no code and is never
+  built: it locks the crates of the workspace nsh builds the app through, so pnpm vendors them
+  (see [Building](building.md)).
 
 ## Everything goes through modules
 

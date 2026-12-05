@@ -2,11 +2,17 @@
 
 version: '3'
 
+# Run tasks through pnpm, which puts the tools package.json pins (Task among them) and the Rust
+# toolchain on PATH: `pnpm exec task <name>`, after `pnpm install`.
+
 vars:
   BRUK_LOCATOR: '{{.HOME}}/Library/Application Support/Bruk/location'
-  NSH_VERSION: 'v0.6.1'
+  # The nsh CLI is built from the nsh-cli crate at the version of nsh-core in Cargo.lock, so the
+  # CLI that packages the app always matches the nsh crates the app is built with.
+  NSH_VERSION:
+    sh: awk -F'"' '$0 == "name = \"nsh-core\"" { found=1; next } found && /^version = "/ { print $2; exit }' Cargo.lock
   NSH_BIN:
-    sh: command -v nsh 2>/dev/null || echo "{{.HOME}}/.local/bin/nsh"
+    sh: echo "$(pnpm bin -g 2>/dev/null)/nsh"
 
 tasks:
   default:
@@ -16,9 +22,13 @@ tasks:
       - task --list
 
   nsh:install:
-    desc: Install or update the Native Shell (nsh) CLI
+    desc: Build and install the Native Shell (nsh) CLI from the nsh-cli crate, at the nsh-core version in Cargo.lock
+    preconditions:
+      - sh: '[ -n "{{.NSH_VERSION}}" ]'
+        msg: "Cargo.lock locks no nsh-core, so there's no nsh version to install."
     cmds:
-      - NSH_VERSION={{.NSH_VERSION}} curl -fsSL https://nsh.dev/install.sh | sh
+      - pnpm add -g "crate:nsh-cli@{{.NSH_VERSION}}"
+      - '"{{.NSH_BIN}}" --version'
 
   macos:setup-dev-cert:
     desc: Create a local macOS code-signing cert ("Bruk Local Dev") for stable Keychain access in dev builds
@@ -35,9 +45,11 @@ tasks:
     desc: Run the macOS app with Native Shell CLI (auto-rebuilds on Rust changes)
     preconditions:
       - sh: '[ -x "{{.NSH_BIN}}" ]'
-        msg: "nsh CLI not found. Run `task nsh:install` first."
+        msg: "nsh CLI not found. Run `pnpm exec task nsh:install` first."
+      - sh: '"{{.NSH_BIN}}" --version | grep -qE "^nsh {{.NSH_VERSION}}( |$)"'
+        msg: "{{.NSH_BIN}} isn't nsh {{.NSH_VERSION}}, the nsh-core version in Cargo.lock. Run `pnpm exec task nsh:install`."
     cmds:
-      - '"{{.NSH_BIN}}" run --target macos {{.CLI_ARGS}}'
+      - NSH_BIN="{{.NSH_BIN}}" bash scripts/nsh.sh run --target macos {{.CLI_ARGS}}
 
   build:
     desc: Build all workspace crates (debug)
@@ -54,18 +66,22 @@ tasks:
     aliases: [package:macos]
     preconditions:
       - sh: '[ -x "{{.NSH_BIN}}" ]'
-        msg: "nsh CLI not found. Run `task nsh:install` first."
+        msg: "nsh CLI not found. Run `pnpm exec task nsh:install` first."
+      - sh: '"{{.NSH_BIN}}" --version | grep -qE "^nsh {{.NSH_VERSION}}( |$)"'
+        msg: "{{.NSH_BIN}} isn't nsh {{.NSH_VERSION}}, the nsh-core version in Cargo.lock. Run `pnpm exec task nsh:install`."
     cmds:
-      - '"{{.NSH_BIN}}" package --target macos {{.CLI_ARGS}}'
+      - NSH_BIN="{{.NSH_BIN}}" bash scripts/nsh.sh package --target macos {{.CLI_ARGS}}
       - bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
 
   package:run:
     desc: Package and launch the standalone macOS .app bundle
     preconditions:
       - sh: '[ -x "{{.NSH_BIN}}" ]'
-        msg: "nsh CLI not found. Run `task nsh:install` first."
+        msg: "nsh CLI not found. Run `pnpm exec task nsh:install` first."
+      - sh: '"{{.NSH_BIN}}" --version | grep -qE "^nsh {{.NSH_VERSION}}( |$)"'
+        msg: "{{.NSH_BIN}} isn't nsh {{.NSH_VERSION}}, the nsh-core version in Cargo.lock. Run `pnpm exec task nsh:install`."
     cmds:
-      - '"{{.NSH_BIN}}" package --target macos {{.CLI_ARGS}}'
+      - NSH_BIN="{{.NSH_BIN}}" bash scripts/nsh.sh package --target macos {{.CLI_ARGS}}
       - bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
       - open -n ".nsh/out/Bruk.app"
 
@@ -73,9 +89,11 @@ tasks:
     desc: Package a universal (arm64 + x86_64) macOS .app bundle
     preconditions:
       - sh: '[ -x "{{.NSH_BIN}}" ]'
-        msg: "nsh CLI not found. Run `task nsh:install` first."
+        msg: "nsh CLI not found. Run `pnpm exec task nsh:install` first."
+      - sh: '"{{.NSH_BIN}}" --version | grep -qE "^nsh {{.NSH_VERSION}}( |$)"'
+        msg: "{{.NSH_BIN}} isn't nsh {{.NSH_VERSION}}, the nsh-core version in Cargo.lock. Run `pnpm exec task nsh:install`."
     cmds:
-      - '"{{.NSH_BIN}}" package --target macos --arch universal {{.CLI_ARGS}}'
+      - NSH_BIN="{{.NSH_BIN}}" bash scripts/nsh.sh package --target macos --arch universal {{.CLI_ARGS}}
       - bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
 
   test:
@@ -84,19 +102,23 @@ tasks:
     # DEBUG also shows what passing tests printed. Set either on the command line or in the
     # environment (`task test VERBOSE=1`, `DEBUG=1 task test:core`). These are task vars rather
     # than global ones because global vars don't see variables given on the command line.
-    # The nextest profiles are in .config/nextest.toml, and scripts/nextest.sh pins the nextest version.
+    # The nextest profiles are in .config/nextest.toml, and package.json pins cargo-nextest.
     vars: &test-output-vars
       NEXTEST_PROFILE_ARGS: '{{if .DEBUG}}--profile debug{{else if .VERBOSE}}--profile verbose{{end}}'
       UNITTEST_VERBOSITY: '{{if or .DEBUG .VERBOSE}}-v{{else}}-q{{end}}'
+    preconditions: &needs-nextest
+      - sh: command -v cargo-nextest >/dev/null 2>&1
+        msg: "cargo-nextest not found. Run `pnpm install`, then run the task through pnpm: `pnpm exec task <name>`."
     cmds:
-      - bash scripts/nextest.sh run --workspace {{.NEXTEST_PROFILE_ARGS}} {{.CLI_ARGS}}
+      - cargo nextest run --workspace {{.NEXTEST_PROFILE_ARGS}} {{.CLI_ARGS}}
 
   test:core:
     desc: Run non-UI domain, agent module and SQLite storage tests, listing failures only (VERBOSE=1, DEBUG=1 for more)
     vars: *test-output-vars
+    preconditions: *needs-nextest
     cmds:
       - >-
-        bash scripts/nextest.sh run
+        cargo nextest run
         -p factory-types
         -p factory-flags
         -p factory-module-api
@@ -121,11 +143,12 @@ tasks:
   test:ui:
     desc: Run factory-app headless Native Shell UI flow tests, listing failures only (VERBOSE=1, DEBUG=1 for more)
     vars: *test-output-vars
+    preconditions: *needs-nextest
     cmds:
-      - bash scripts/nextest.sh run -p factory-app --tests {{.NEXTEST_PROFILE_ARGS}} {{.CLI_ARGS}}
+      - cargo nextest run -p factory-app --tests {{.NEXTEST_PROFILE_ARGS}} {{.CLI_ARGS}}
 
   test:scripts:
-    desc: Run the tests of the CI and release scripts in scripts/, listing failures only (VERBOSE=1 for more; needs python3, git, bash; jq for stamp-version.sh)
+    desc: Run the tests of the CI and release scripts in scripts/, listing failures only (VERBOSE=1 for more; needs python3, git, bash)
     vars: *test-output-vars
     cmds:
       - python3 -m unittest discover -s scripts/tests -t scripts/tests {{.UNITTEST_VERBOSITY}} {{.CLI_ARGS}}
@@ -164,7 +187,7 @@ tasks:
     desc: Preview the next release version and git-cliff changelog from unreleased Version-Bump trailers
     preconditions:
       - sh: command -v git-cliff >/dev/null 2>&1
-        msg: "git-cliff not found. Install it with `brew install git-cliff` or `cargo install git-cliff`."
+        msg: "git-cliff not found. Run `pnpm install`, then `pnpm exec task release:preview`."
     cmds:
       - |
         bump="$(bash scripts/compute-release-bump.sh HEAD)"

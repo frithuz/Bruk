@@ -1,9 +1,9 @@
 """Shared helpers for the tests of Bruk's CI and release scripts.
 
-Run every script test with `task test:scripts` (or
-`python3 -m unittest discover -s scripts/tests -t scripts/tests`). They need
-only the Python standard library, git and bash (and jq for stamp-version.sh),
-like the scripts themselves.
+Run every script test with `pnpm exec task test:scripts` (or
+`pnpm exec python3 -m unittest discover -s scripts/tests -t scripts/tests`).
+They need only the Python standard library, git and bash, like the scripts
+themselves, and the jq pnpm installs for stamp-version.sh and sync-nsh-runners.sh.
 """
 
 from __future__ import annotations

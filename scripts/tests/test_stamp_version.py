@@ -11,7 +11,9 @@ from support import REPO_ROOT, TempDirTestCase, has_command, run_script
 DESKTOP_MANIFEST = "crates/factory-desktop/Cargo.toml"
 
 
-@unittest.skipUnless(has_command("jq"), "stamp-version.sh needs jq")
+@unittest.skipUnless(
+    has_command("jq"), "stamp-version.sh needs jq: run `pnpm install`, then `pnpm exec task test:scripts`"
+)
 class StampVersionTests(TempDirTestCase):
     def setUp(self) -> None:
         super().setUp()

@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "packageManager": "pnpm@12.27.0",
+  "devDependencies": {
+    "cargo-nextest": "aqua:nextest-rs/nextest/cargo-nextest@0.9.152",
+    "git-cliff": "aqua:orhun/git-cliff@2.14.2",
+    "jq": "aqua:jqlang/jq@1.8.2",
+    "sccache": "aqua:mozilla/sccache@0.20.1",
+    "task": "aqua:go-task/task@3.55.0",
+    "zizmor": "aqua:zizmorcore/zizmor@1.33.1"
+  }
+}

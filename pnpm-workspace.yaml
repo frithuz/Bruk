@@ -1,0 +1,11 @@
+# `pnpm install` also installs the Rust toolchain rust-toolchain.toml names and vendors the crates
+# Cargo.lock locks. pnpm's Cargo support is experimental, so package.json pins pnpm exactly.
+cargo:
+  enabled: true
+
+# The platforms Bruk is built on: resolving fails if a tool stops publishing for one of them.
+supportedArchitectures:
+  required:
+    - darwin-arm64
+    - linux-x64
+    - linux-arm64

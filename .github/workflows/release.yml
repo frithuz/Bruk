@@ -211,22 +211,6 @@ jobs:
           pnpr-token: ${{ secrets.PNPR_TOKEN }}
           sccache-rw-mode: ${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && 'READ_WRITE' || 'READ_ONLY' }}
 
-      - name: Install git-cliff
-        if: github.event_name != 'workflow_dispatch'
-        env:
-          GIT_CLIFF_VERSION: "2.14.2"
-          GIT_CLIFF_SHA256: "a0be97e237d440d34c5e508ec21d070b2c85cbb8be48a46a56f9a4e8bd247f05"
-        run: |
-          archive="${RUNNER_TEMP}/git-cliff.tar.gz"
-          url="https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/git-cliff-${GIT_CLIFF_VERSION}-aarch64-apple-darwin.tar.gz"
-          curl -fsSL "$url" -o "$archive"
-          printf '%s  %s\n' "$GIT_CLIFF_SHA256" "$archive" | shasum -a 256 -c -
-          mkdir -p "$HOME/.local/bin"
-          tar -xzf "$archive" -C "$HOME/.local/bin" --strip-components=1 "git-cliff-${GIT_CLIFF_VERSION}/git-cliff"
-          rm -f "$archive"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/git-cliff" --version
-
       - name: Resolve release version, changelog, and stamp manifests
         id: release
         env:
@@ -338,22 +322,16 @@ jobs:
           fi
 
       - name: Install Native Shell CLI
+        # Builds the nsh-cli crate at the nsh-core version in Cargo.lock, into pnpm's global bin
+        # directory, which pnpm/setup put on PATH.
         run: |
-          nsh_version="$(awk -F'"' '$0 == "name = \"nsh-core\"" { found=1; next } found && /^version = "/ { print $2; exit }' Cargo.lock)"
-          if [ -z "$nsh_version" ]; then
-            echo "error: could not determine nsh-core version from Cargo.lock" >&2
-            exit 1
-          fi
-          export NSH_VERSION="v${nsh_version}"
-          echo "Installing Native Shell CLI ${NSH_VERSION}"
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
+          pnpm exec task nsh:install
           nsh --version
 
       - name: Package macOS app bundle
         run: |
-          nsh package --target macos
+          # scripts/nsh.sh starts nsh's own workspace from Cargo.lock, whose crates pnpm vendored.
+          bash scripts/nsh.sh package --target macos
           # Drop the pre-signing ad-hoc archive created by `nsh package`; we re-archive
           # Bruk.app below after applying Assets.car, Developer ID signing, and stapling.
           rm -f .nsh/out/*.tar.gz
