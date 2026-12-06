@@ -437,7 +437,12 @@ fn server_error(error: &McpServerError) -> View {
 
 /// "just now", "5 min ago", "3 h ago", "2 d ago" since a unix timestamp.
 fn ago(at: i64) -> String {
-    let elapsed = (current_unix_seconds() - at).max(0);
+    ago_at(at, current_unix_seconds())
+}
+
+/// [`ago`] as of `now`, a unix timestamp.
+fn ago_at(at: i64, now: i64) -> String {
+    let elapsed = now.saturating_sub(at).max(0);
     match elapsed {
         0..60 => "just now".to_owned(),
         60..3600 => format!("{} min ago", elapsed / 60),
@@ -536,4 +541,34 @@ fn problem_row(message: &str) -> impl IntoElement {
                 .text_size(px(12.0))
                 .text_color(palette::text_primary()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ago_counts_whole_units_since_then() {
+        let now = 1_700_000_000;
+        for (elapsed, label) in [
+            (0, "just now"),
+            (59, "just now"),
+            (60, "1 min ago"),
+            (3_599, "59 min ago"),
+            (3_600, "1 h ago"),
+            (86_399, "23 h ago"),
+            (86_400, "1 d ago"),
+            (3 * 86_400, "3 d ago"),
+            // A clock set back before then.
+            (-60, "just now"),
+        ] {
+            assert_eq!(ago_at(now - elapsed, now), label, "{elapsed}");
+        }
+        // Times as far apart as there are don't overflow.
+        assert_eq!(
+            ago_at(i64::MIN, i64::MAX),
+            format!("{} d ago", i64::MAX / 86_400)
+        );
+        assert_eq!(ago_at(i64::MAX, i64::MIN), "just now");
+    }
 }

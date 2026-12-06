@@ -423,8 +423,13 @@ impl DashboardDataset {
     /// A live dataset built on an earlier day than today, whose weeks and months may no longer
     /// be the calendar's, so it needs building again before it's shown.
     pub fn is_out_of_date(&self) -> bool {
-        self.built_on
-            .is_some_and(|day| day != Local::now().date_naive())
+        self.is_out_of_date_on(Local::now().date_naive())
+    }
+
+    /// [`DashboardDataset::is_out_of_date`] when it's `today`: a live dataset built on any
+    /// other day is.
+    pub fn is_out_of_date_on(&self, today: NaiveDate) -> bool {
+        self.built_on.is_some_and(|day| day != today)
     }
 
     /// The oldest and newest period offsets `granularity` has, to step between.
@@ -3083,6 +3088,33 @@ mod tests {
         let runs = [run("api", long_ago.timestamp(), 1_000, 0)];
         assert!(DashboardDataset::from_usage_at(&runs, &[], &long_ago).is_out_of_date());
         assert!(!DashboardDataset::empty().is_out_of_date());
+    }
+
+    /// A live dataset is out of date once the calendar of the zone it was built in moves on to
+    /// another day, and not before.
+    #[test]
+    fn a_dataset_is_out_of_date_once_its_day_is_over() {
+        let december = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        let runs = [run("api", noon(12, 1), 1_000, 0)];
+
+        let built_at_noon = DashboardDataset::from_usage_at(&runs, &[], &now());
+        assert!(!built_at_noon.is_out_of_date_on(december(2)));
+        assert!(built_at_noon.is_out_of_date_on(december(3)));
+        // A clock set back to an earlier day still builds it again.
+        assert!(built_at_noon.is_out_of_date_on(december(1)));
+
+        // The last second of 2 December in New York, already the 3rd in UTC.
+        let new_york = FixedOffset::west_opt(5 * 60 * 60).unwrap();
+        let last_second = new_york.with_ymd_and_hms(2026, 12, 2, 23, 59, 59).unwrap();
+        let built_at_midnight = DashboardDataset::from_usage_at(&runs, &[], &last_second);
+        assert!(!built_at_midnight.is_out_of_date_on(last_second.date_naive()));
+        let next_second = last_second + TimeDelta::seconds(1);
+        assert_eq!(next_second.date_naive(), december(3));
+        assert!(built_at_midnight.is_out_of_date_on(next_second.date_naive()));
+
+        // The sample and empty datasets weren't built on a day, and never are.
+        assert!(!DashboardDataset::sample().is_out_of_date_on(december(3)));
+        assert!(!DashboardDataset::empty().is_out_of_date_on(december(3)));
     }
 
     #[test]

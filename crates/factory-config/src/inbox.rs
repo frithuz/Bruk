@@ -4,6 +4,7 @@
 //! exhausted loop) lives in one shared [`InboxState`] so answering it in the
 //! menu bar popover, the Inbox window, or a workflow run clears it everywhere.
 
+use chrono::{Local, NaiveTime, TimeZone};
 use factory_module_api::{ModuleId, services::Notification};
 use factory_types::{AgentProviderId, GateChoice, current_unix_seconds};
 use serde::{Deserialize, Serialize};
@@ -436,16 +437,34 @@ impl AnsweredInboxItem {
     }
 }
 
-/// When the local day `at` falls on began, in Unix seconds. On a day whose midnight the clocks
-/// skipped, the earliest time there is, so that nothing answered that day counts as earlier.
-fn start_of_local_day(at: i64) -> i64 {
-    use chrono::{Local, TimeZone};
-    Local
-        .timestamp_opt(at, 0)
+/// When the day `at` falls on in `tz` began, in Unix seconds: its midnight, the first one on a
+/// day whose clocks went back over it. On a day whose midnight the clocks skipped, the earliest
+/// time there is, however long the gap and whether it began before midnight, so that nothing
+/// answered that day counts as earlier. `i64::MIN` for a time `tz` can't show, so that nothing
+/// counts as earlier then either.
+fn start_of_day_in<Tz: TimeZone>(at: i64, tz: &Tz) -> i64 {
+    let day_of = |time: i64| tz.timestamp_opt(time, 0).earliest().map(|t| t.date_naive());
+    let Some(day) = day_of(at) else {
+        return i64::MIN;
+    };
+    if let Some(midnight) = tz
+        .from_local_datetime(&day.and_time(NaiveTime::MIN))
         .earliest()
-        .and_then(|time| time.date_naive().and_hms_opt(0, 0, 0))
-        .and_then(|midnight| Local.from_local_datetime(&midnight).earliest())
-        .map_or(i64::MIN, |midnight| midnight.timestamp())
+    {
+        return midnight.timestamp();
+    }
+    // The clocks skipped midnight. The day began less than a day and its gap before `at`, at
+    // the earliest second whose date is `day`.
+    let (mut before, mut on) = (at.saturating_sub(26 * 60 * 60), at);
+    while on - before > 1 {
+        let middle = before + (on - before) / 2;
+        if day_of(middle).is_some_and(|middle_day| middle_day >= day) {
+            on = middle;
+        } else {
+            before = middle;
+        }
+    }
+    on
 }
 
 /// `project › context › run #N · machine`, leaving out an empty project or context and run 0.
@@ -1184,8 +1203,21 @@ impl InboxState {
         outcome: String,
         note: Option<&str>,
     ) -> Option<AnsweredInboxItem> {
-        let idx = self.pending.iter().position(|r| r.id == id)?;
         let now = current_unix_seconds();
+        self.resolve_request_at(id, outcome, note, now, start_of_day_in(now, &Local))
+    }
+
+    /// [`InboxState::resolve_request`] answered at `now`, forgetting the requests answered before
+    /// `cutoff`, both in Unix seconds.
+    fn resolve_request_at(
+        &mut self,
+        id: &str,
+        outcome: String,
+        note: Option<&str>,
+        now: i64,
+        cutoff: i64,
+    ) -> Option<AnsweredInboxItem> {
+        let idx = self.pending.iter().position(|r| r.id == id)?;
         let req = self.pending.remove(idx);
         let cleaned_note = note
             .map(str::trim)
@@ -1207,7 +1239,7 @@ impl InboxState {
             answered_ago: "Just now".to_owned(),
             answered_at: Some(now),
         };
-        self.forget_answered_before(start_of_local_day(now));
+        self.forget_answered_before(cutoff);
         self.answered_today.insert(0, answered.clone());
         Some(answered)
     }
@@ -1222,13 +1254,96 @@ impl InboxState {
     /// Drops the requests answered before today, by the local calendar: the Inbox lists only
     /// today's, and Bruk left open for days would otherwise keep every one.
     pub fn forget_answered_before_today(&mut self) {
-        self.forget_answered_before(start_of_local_day(current_unix_seconds()));
+        self.forget_answered_before(start_of_day_in(current_unix_seconds(), &Local));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, Offset, Utc};
+
+    /// A time zone whose clocks change once, from `before` to `after` seconds east of UTC at
+    /// `at`, in Unix seconds. The workspace has no time zone database, and setting `TZ` would
+    /// change `Local` for every test running beside it.
+    #[derive(Clone, Copy, Debug)]
+    struct ClocksChange {
+        at: i64,
+        before: i32,
+        after: i32,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct ClocksChangeOffset {
+        zone: ClocksChange,
+        east: FixedOffset,
+    }
+
+    impl Offset for ClocksChangeOffset {
+        fn fix(&self) -> FixedOffset {
+            self.east
+        }
+    }
+
+    impl ClocksChange {
+        /// Clocks that go from `before` to `after` minutes east of UTC when they show `local`.
+        fn when_showing(local: NaiveDateTime, before: i32, after: i32) -> Self {
+            let (before, after) = (before * 60, after * 60);
+            let at = local.and_utc().timestamp() - i64::from(before);
+            Self { at, before, after }
+        }
+
+        fn offset(self, east: i32) -> ClocksChangeOffset {
+            let east = FixedOffset::east_opt(east).unwrap();
+            ClocksChangeOffset { zone: self, east }
+        }
+    }
+
+    impl TimeZone for ClocksChange {
+        type Offset = ClocksChangeOffset;
+
+        fn from_offset(offset: &ClocksChangeOffset) -> Self {
+            offset.zone
+        }
+
+        fn offset_from_local_date(&self, local: &NaiveDate) -> MappedLocalTime<ClocksChangeOffset> {
+            self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &NaiveDateTime,
+        ) -> MappedLocalTime<ClocksChangeOffset> {
+            let local = local.and_utc().timestamp();
+            let before =
+                (local - i64::from(self.before) < self.at).then(|| self.offset(self.before));
+            let after = (local - i64::from(self.after) >= self.at).then(|| self.offset(self.after));
+            match (before, after) {
+                (Some(before), Some(after)) => MappedLocalTime::Ambiguous(before, after),
+                (Some(offset), None) | (None, Some(offset)) => MappedLocalTime::Single(offset),
+                (None, None) => MappedLocalTime::None,
+            }
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> ClocksChangeOffset {
+            self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> ClocksChangeOffset {
+            if utc.and_utc().timestamp() < self.at {
+                self.offset(self.before)
+            } else {
+                self.offset(self.after)
+            }
+        }
+    }
+
+    fn local(day: u32, hour: u32, minute: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 9, day)
+            .unwrap()
+            .and_hms_opt(hour, minute, 0)
+            .unwrap()
+    }
 
     #[test]
     fn breadcrumbs_leave_out_an_empty_project_and_run_zero() {
@@ -1343,24 +1458,102 @@ mod tests {
     #[test]
     fn answers_from_before_today_are_forgotten() {
         let mut state = InboxState::sample();
-        let answered_at =
-            |state: &InboxState, id: &str| state.answered_by_id(id).unwrap().answered_at;
-        state.allow_once("req-8f2c", None, None).unwrap();
-        let today = answered_at(&state, "req-8f2c").unwrap();
-        assert!(today >= start_of_local_day(today));
-        assert!(start_of_local_day(today) > today - 25 * 60 * 60);
+        // 10:00 on Wednesday 2 December 2026 in New York, a day that began at 05:00 UTC.
+        let new_york = FixedOffset::west_opt(5 * 60 * 60).unwrap();
+        let now = new_york
+            .with_ymd_and_hms(2026, 12, 2, 10, 0, 0)
+            .unwrap()
+            .timestamp();
+        let today = start_of_day_in(now, &new_york);
+        let five_utc = Utc.with_ymd_and_hms(2026, 12, 2, 5, 0, 0).unwrap();
+        assert_eq!(today, five_utc.timestamp());
+        let answer = |state: &mut InboxState, id: &str| {
+            state
+                .resolve_request_at(id, "Allowed once".to_owned(), None, now, today)
+                .unwrap()
+        };
+        assert_eq!(answer(&mut state, "req-8f2c").answered_at, Some(now));
 
-        // Answered yesterday, as Bruk left open overnight saw it.
-        state.answered_today[0].answered_at = Some(start_of_local_day(today) - 1);
-        state.deny("req-71d0", None).unwrap();
+        // Answered at midnight, and the second before it, as Bruk left open overnight saw them.
+        answer(&mut state, "req-5a19");
+        state.answered_today[0].answered_at = Some(today);
+        state.answered_today[1].answered_at = Some(today - 1);
+        answer(&mut state, "req-71d0");
         assert!(state.answered_by_id("req-8f2c").is_none());
+        assert!(state.answered_by_id("req-5a19").is_some());
         assert!(state.answered_by_id("req-71d0").is_some());
         // The sample's answers have no time, and stay.
-        assert_eq!(state.answered_today.len(), 7);
+        assert_eq!(state.answered_today.len(), 8);
 
         state.forget_answered_before(i64::MAX);
         assert_eq!(state.answered_today.len(), 6);
         assert!(state.answered_today.iter().all(|a| a.answered_at.is_none()));
+    }
+
+    /// On a day whose midnight the clocks skipped, the day begins when they changed, however long
+    /// the gap and whether it began before midnight, and the answers from the day before are
+    /// forgotten. The days either side begin at midnight.
+    #[test]
+    fn a_day_whose_midnight_the_clocks_skipped_begins_when_they_changed() {
+        let midnight = |zone: &ClocksChange, day: u32| {
+            zone.from_local_datetime(&local(day, 0, 0))
+                .unwrap()
+                .timestamp()
+        };
+        let gaps = [
+            // 00:00 to 01:00 on 6 September, as in Santiago.
+            ClocksChange::when_showing(local(6, 0, 0), -4 * 60, -3 * 60),
+            // 00:00 to 00:30.
+            ClocksChange::when_showing(local(6, 0, 0), 10 * 60 + 30, 11 * 60),
+            // 23:30 on the 5th to 00:30 on the 6th.
+            ClocksChange::when_showing(local(5, 23, 30), -4 * 60, -3 * 60),
+            // 00:00 to 02:00.
+            ClocksChange::when_showing(local(6, 0, 0), 0, 2 * 60),
+        ];
+        for zone in gaps {
+            assert!(
+                matches!(
+                    zone.from_local_datetime(&local(6, 0, 0)),
+                    MappedLocalTime::None
+                ),
+                "{zone:?}"
+            );
+            let noon = zone.from_local_datetime(&local(6, 12, 0)).unwrap();
+            let today = start_of_day_in(noon.timestamp(), &zone);
+            assert_eq!(today, zone.at, "{zone:?}");
+            let last_second = zone.from_local_datetime(&local(6, 23, 59)).unwrap();
+            assert_eq!(start_of_day_in(last_second.timestamp() + 59, &zone), today);
+            assert_eq!(start_of_day_in(today - 1, &zone), midnight(&zone, 5));
+            let seventh = midnight(&zone, 7);
+            assert_eq!(start_of_day_in(seventh + 12 * 60 * 60, &zone), seventh);
+
+            let mut state = InboxState::sample();
+            let yesterday = today - 1;
+            let cutoff = start_of_day_in(yesterday, &zone);
+            state
+                .resolve_request_at(
+                    "req-8f2c",
+                    "Allowed once".to_owned(),
+                    None,
+                    yesterday,
+                    cutoff,
+                )
+                .unwrap();
+            state
+                .resolve_request_at("req-71d0", "Denied".to_owned(), None, today, today)
+                .unwrap();
+            assert!(state.answered_by_id("req-8f2c").is_none(), "{zone:?}");
+            assert!(state.answered_by_id("req-71d0").is_some(), "{zone:?}");
+        }
+
+        // From 01:00 back to 00:00, so that midnight comes round twice: the day began the first
+        // time.
+        let back = ClocksChange::when_showing(local(6, 1, 0), -3 * 60, -4 * 60);
+        let MappedLocalTime::Ambiguous(first, _) = back.from_local_datetime(&local(6, 0, 0)) else {
+            panic!("midnight comes round twice");
+        };
+        let noon = back.from_local_datetime(&local(6, 12, 0)).unwrap();
+        assert_eq!(start_of_day_in(noon.timestamp(), &back), first.timestamp());
     }
 
     #[test]

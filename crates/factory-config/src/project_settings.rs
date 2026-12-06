@@ -761,6 +761,11 @@ impl ProjectSettings {
 
     /// Human-readable status text shown in the Issue source details card.
     pub fn source_status_text(&self) -> String {
+        self.source_status_text_at(current_unix_seconds())
+    }
+
+    /// [`ProjectSettings::source_status_text`] as of `now_unix`, in Unix seconds.
+    pub fn source_status_text_at(&self, now_unix: i64) -> String {
         match &self.issue_source {
             IssueSourceKind::Module(_) => {
                 if let Some(err) = self
@@ -774,7 +779,7 @@ impl ProjectSettings {
                     "Ready to verify · press Test & Sync".to_owned()
                 } else {
                     let synced = match self.last_synced_at {
-                        Some(ts) => format_synced_relative(ts, current_unix_seconds()),
+                        Some(ts) => format_synced_relative(ts, now_unix),
                         None => self.last_synced_label.clone(),
                     };
                     format!(
@@ -810,11 +815,21 @@ impl ProjectSettings {
 
     /// Records a successful sync with the project's issue source.
     pub fn apply_sync_success(&mut self, open_issues_count: u32, synced_at_unix: i64) {
+        self.apply_sync_success_at(open_issues_count, synced_at_unix, current_unix_seconds());
+    }
+
+    /// [`ProjectSettings::apply_sync_success`] as of `now_unix`, in Unix seconds.
+    pub fn apply_sync_success_at(
+        &mut self,
+        open_issues_count: u32,
+        synced_at_unix: i64,
+        now_unix: i64,
+    ) {
         self.source_connected = true;
         self.source_error = None;
         self.open_issues_count = open_issues_count;
         self.last_synced_at = Some(synced_at_unix);
-        self.last_synced_label = format_synced_relative(synced_at_unix, current_unix_seconds());
+        self.last_synced_label = format_synced_relative(synced_at_unix, now_unix);
     }
 
     /// Records a failed sync with the project's issue source.
@@ -1374,6 +1389,34 @@ mod tests {
         settings.archived = false;
         settings.set_issue_source(IssueSourceKind::ItsAPlan);
         assert!(!settings.checks_issues_by_itself());
+    }
+
+    /// How long ago a module's source synced is told from the time it's shown.
+    #[test]
+    fn a_sources_last_sync_is_told_from_the_time_its_shown() {
+        let synced_at = 1_700_000_000;
+        let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+        settings.apply_sync_success_at(3, synced_at, synced_at + 2 * 60 * 60);
+        assert_eq!(settings.last_synced_label, "synced 2 hr ago");
+
+        let status = |now| settings.source_status_text_at(now);
+        assert_eq!(
+            status(synced_at + 10),
+            "Connected · 3 open issues · synced just now"
+        );
+        assert_eq!(
+            status(synced_at + 3 * 60),
+            "Connected · 3 open issues · synced 3 min ago"
+        );
+        assert_eq!(
+            status(synced_at + 2 * 86_400),
+            "Connected · 3 open issues · synced 2 days ago"
+        );
+        // A clock set back before the sync says just now.
+        assert_eq!(
+            status(synced_at - 60),
+            "Connected · 3 open issues · synced just now"
+        );
     }
 
     #[test]

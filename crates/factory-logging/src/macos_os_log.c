@@ -124,10 +124,9 @@ double bruk_process_age_ms(void) {
     if (gettimeofday(&now, NULL) != 0) {
         return -1.0;
     }
-    double start_ms = (double)info.kp_proc.p_starttime.tv_sec * 1000.0
-                    + (double)info.kp_proc.p_starttime.tv_usec / 1000.0;
-    double now_ms = (double)now.tv_sec * 1000.0
-                  + (double)now.tv_usec / 1000.0;
-    double delta = now_ms - start_ms;
+    /* Subtract the whole seconds and microseconds before they become doubles, so that the
+       milliseconds since the Unix epoch don't cost the difference its precision. */
+    double delta = (double)(now.tv_sec - info.kp_proc.p_starttime.tv_sec) * 1000.0
+                 + (double)(now.tv_usec - info.kp_proc.p_starttime.tv_usec) / 1000.0;
     return delta >= 0.0 ? delta : 0.0;
 }

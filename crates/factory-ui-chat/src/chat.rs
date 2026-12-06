@@ -485,7 +485,12 @@ fn lock_badge(test_id: &str, lock: &store::ChatLock, compact: bool) -> impl Into
 
 /// "now", "5m", "3h", "2d" since a unix timestamp.
 fn relative_time(at: i64) -> String {
-    let elapsed = (current_unix_seconds() - at).max(0);
+    relative_time_at(at, current_unix_seconds())
+}
+
+/// [`relative_time`] as of `now`, a unix timestamp.
+fn relative_time_at(at: i64, now: i64) -> String {
+    let elapsed = now.saturating_sub(at).max(0);
     match elapsed {
         0..60 => "now".to_owned(),
         60..3600 => format!("{}m", elapsed / 60),
@@ -1804,7 +1809,17 @@ fn archived_note(
     workspace: ChatWorkspace,
     worktree: Option<&ChatWorktree>,
 ) -> String {
-    let when = match archived_at.map(relative_time).as_deref() {
+    archived_note_at(archived_at, workspace, worktree, current_unix_seconds())
+}
+
+/// [`archived_note`] as of `now`, a unix timestamp.
+fn archived_note_at(
+    archived_at: Option<i64>,
+    workspace: ChatWorkspace,
+    worktree: Option<&ChatWorktree>,
+    now: i64,
+) -> String {
+    let when = match archived_at.map(|at| relative_time_at(at, now)).as_deref() {
         Some("now") | None => "just now".to_owned(),
         Some(ago) => format!("{ago} ago"),
     };
@@ -5093,6 +5108,65 @@ mod tests {
         assert_eq!(
             archived_note(None, ChatWorkspace::Checkout, Some(&pruned)),
             "Archived just now. Unarchive to keep chatting."
+        );
+    }
+
+    #[test]
+    fn relative_times_count_whole_units_since_then() {
+        let now = 1_700_000_000;
+        for (elapsed, label) in [
+            (0, "now"),
+            (59, "now"),
+            (60, "1m"),
+            (3_599, "59m"),
+            (3_600, "1h"),
+            (86_399, "23h"),
+            (86_400, "1d"),
+            (3 * 86_400, "3d"),
+            // A clock set back before then.
+            (-60, "now"),
+        ] {
+            assert_eq!(relative_time_at(now - elapsed, now), label, "{elapsed}");
+        }
+        // Times as far apart as there are don't overflow.
+        assert_eq!(
+            relative_time_at(i64::MIN, i64::MAX),
+            format!("{}d", i64::MAX / 86_400)
+        );
+        assert_eq!(relative_time_at(i64::MAX, i64::MIN), "now");
+    }
+
+    #[test]
+    fn the_archived_banner_says_how_long_ago_the_chat_was_archived() {
+        let now = 1_700_000_000;
+        let note = |elapsed: i64| {
+            archived_note_at(Some(now - elapsed), ChatWorkspace::Checkout, None, now)
+        };
+        assert_eq!(note(30), "Archived just now. Unarchive to keep chatting.");
+        assert_eq!(note(5 * 60), "Archived 5m ago. Unarchive to keep chatting.");
+        assert_eq!(
+            note(3 * 3_600),
+            "Archived 3h ago. Unarchive to keep chatting."
+        );
+        assert_eq!(
+            note(2 * 86_400),
+            "Archived 2d ago. Unarchive to keep chatting."
+        );
+
+        let pruned = ChatWorktree {
+            path: std::env::temp_dir().join("bruk-test-worktree-archived-ago"),
+            branch: "agent/chat-merged".to_owned(),
+            pruned: true,
+        };
+        assert_eq!(
+            archived_note_at(
+                Some(now - 3_600),
+                ChatWorkspace::Worktree,
+                Some(&pruned),
+                now
+            ),
+            "Archived 1h ago: branch agent/chat-merged merged, so its worktree and branch were \
+             cleaned up. Unarchive to keep chatting; the next message starts a new worktree."
         );
     }
 }
