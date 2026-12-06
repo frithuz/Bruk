@@ -39,7 +39,7 @@ use factory_config::{
     mcp::{McpOrigin, McpProblem, ProjectMcpState, ResolvedMcpSet},
 };
 use factory_module_api::CancelToken;
-use factory_modules::{AgentModules, PermissionPrompt, PromptSettled, SubagentSettings};
+use factory_modules::{AgentModules, PermissionPrompt, PromptSettled, SubagentSettings, worktrees};
 use factory_secrets::{
     CancellationToken, ChatSecretsCache, ResolvedSecrets, SecretProblem, SecretRedactor,
     SecretResolver,
@@ -2043,13 +2043,10 @@ fn ensure_chat_worktree(setup: &ChatWorktreeSetup) -> Result<Option<String>, Str
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("couldn't create {}: {err}", parent.display()))?;
     }
-    let path = setup.path.to_string_lossy().into_owned();
-    let branch = unused_branch_name(&setup.project_root, &setup.branch);
-    match git_in(
-        &setup.project_root,
-        &["worktree", "add", "-b", &branch, &path, "HEAD"],
-    ) {
-        Ok(_) => {
+    // The branch's name is picked and the worktree registered holding the repository's worktree
+    // lock; it's checked out and the repository's `post-checkout` hook run without it (BRUK-190).
+    match worktrees::add_branch_worktree(&setup.project_root, &setup.path, "HEAD", &setup.branch) {
+        Ok(branch) => {
             log::info!(
                 "chat.worktree.created branch={branch} path={}",
                 setup.path.display()
@@ -2058,43 +2055,13 @@ fn ensure_chat_worktree(setup: &ChatWorktreeSetup) -> Result<Option<String>, Str
         }
         Err(err) => {
             log::error!(
-                "chat.worktree.create_failed branch={branch} path={} err={err}",
+                "chat.worktree.create_failed branch={} path={} err={err}",
+                setup.branch,
                 setup.path.display()
             );
             Err(err)
         }
     }
-}
-
-/// `wanted`, or `wanted-2`, `wanted-3`, … when `repo` already has a branch by that name (left
-/// from an earlier chat of the same title, or someone else's).
-fn unused_branch_name(repo: &Path, wanted: &str) -> String {
-    let taken = |name: &str| {
-        Command::new("git")
-            .args([
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{name}"),
-            ])
-            .current_dir(repo)
-            .stdin(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    };
-    if !taken(wanted) {
-        return wanted.to_owned();
-    }
-    (2..1000)
-        .map(|n| format!("{wanted}-{n}"))
-        .find(|name| !taken(name))
-        .unwrap_or_else(|| {
-            let millis = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or_default();
-            format!("{wanted}-{millis}")
-        })
 }
 
 /// Removes a chat's worktree folder and git's record of it. The branch, and any commits on it,
@@ -2104,7 +2071,20 @@ fn unused_branch_name(repo: &Path, wanted: &str) -> String {
 /// worktree's git folder (or, in the old layout, in the submodule folders), which goes with the
 /// worktree, so their unpushed commits would be lost. `git worktree remove --force` doesn't
 /// stop for that, and neither does deleting the folder.
+///
+/// Git removes and prunes holding the repository's worktree lock (BRUK-190), and deleting the
+/// folder, when git can't remove it, happens without it. When git can't say which repository
+/// `project_root` is (it was deleted or moved, say), there's no lock to hold, and the folder
+/// still goes.
 pub fn remove_chat_worktree(project_root: &Path, path: &Path) -> Result<(), String> {
+    let common_dir = worktrees::git_common_dir(project_root).ok();
+    let locked = |args: &[&str], timeout| {
+        let git = || worktrees::locked_git(project_root, args, timeout);
+        match &common_dir {
+            Some(common_dir) => worktrees::with_worktree_lock(common_dir, git),
+            None => git(),
+        }
+    };
     if path.exists() {
         if worktree_has_submodules(path) {
             log::warn!(
@@ -2117,7 +2097,12 @@ pub fn remove_chat_worktree(project_root: &Path, path: &Path) -> Result<(), Stri
             ));
         }
         let path_arg = path.to_string_lossy().into_owned();
-        if git_in(project_root, &["worktree", "remove", "--force", &path_arg]).is_ok() {
+        if locked(
+            &["worktree", "remove", "--force", &path_arg],
+            worktrees::GIT_WORKTREE_REMOVE_TIMEOUT,
+        )
+        .is_ok()
+        {
             log::info!("chat.worktree.removed path={}", path.display());
             return Ok(());
         }
@@ -2130,7 +2115,7 @@ pub fn remove_chat_worktree(project_root: &Path, path: &Path) -> Result<(), Stri
         })?;
         log::info!("chat.worktree.removed_fallback path={}", path.display());
     }
-    let _ = git_in(project_root, &["worktree", "prune"]);
+    let _ = locked(&["worktree", "prune"], worktrees::GIT_TIMEOUT);
     Ok(())
 }
 
@@ -2978,20 +2963,16 @@ mod tests {
         ] {
             git_in(&repo, args).unwrap();
         }
-        assert_eq!(
-            unused_branch_name(&repo, "agent/chat-new"),
-            "agent/chat-new"
-        );
-        assert_eq!(
-            unused_branch_name(&repo, "agent/chat-fix"),
-            "agent/chat-fix-3"
-        );
 
         let setup = |name: &str, branch: &str| ChatWorktreeSetup {
             project_root: repo.clone(),
             path: temp.path().join(name),
             branch: branch.to_owned(),
         };
+        assert_eq!(
+            ensure_chat_worktree(&setup("new", "agent/chat-new")),
+            Ok(Some("agent/chat-new".to_owned()))
+        );
         assert_eq!(
             ensure_chat_worktree(&setup("fix", "agent/chat-fix")),
             Ok(Some("agent/chat-fix-3".to_owned()))
@@ -3000,5 +2981,126 @@ mod tests {
         let err = ensure_chat_worktree(&setup("bad", "agent/chat..bad")).unwrap_err();
         assert!(err.contains("agent/chat..bad"), "{err}");
         assert!(!temp.path().join("bad").join(".git").exists());
+    }
+
+    /// Longer than anything here takes, so that what never happens fails a test rather than hangs
+    /// it.
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// Runs `f` on a thread of its own; what it returns comes on the receiver.
+    fn in_background<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> mpsc::Receiver<T> {
+        let (done, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(f());
+        });
+        outcome
+    }
+
+    /// A repository with one commit at `temp`/repo, its worktree lock's key, and a chat worktree
+    /// setup for it at `temp`/`name`.
+    fn chat_repo(temp: &Path, name: &str) -> (PathBuf, PathBuf, ChatWorktreeSetup) {
+        let repo = temp.join("repo");
+        if !repo.exists() {
+            std::fs::create_dir_all(&repo).unwrap();
+            for args in [
+                &["init", "-b", "main"][..],
+                &["config", "user.name", "Test User"],
+                &["config", "user.email", "test@example.com"],
+                &["config", "commit.gpgsign", "false"],
+                &["commit", "--allow-empty", "-m", "initial commit"],
+            ] {
+                git_in(&repo, args).unwrap();
+            }
+        }
+        let common = worktrees::git_common_dir(&repo).unwrap();
+        let setup = ChatWorktreeSetup {
+            project_root: repo.clone(),
+            path: temp.join(name),
+            branch: format!("agent/chat-{name}"),
+        };
+        (repo, common, setup)
+    }
+
+    /// Whether git lists a worktree at `path` for `repo`, there or not.
+    fn registered(repo: &Path, path: &Path) -> bool {
+        let parent = std::fs::canonicalize(path.parent().unwrap()).unwrap();
+        let path = parent.join(path.file_name().unwrap());
+        git_in(repo, &["worktree", "list", "--porcelain"])
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .any(|listed| {
+                std::fs::canonicalize(listed).unwrap_or_else(|_| PathBuf::from(listed)) == path
+            })
+    }
+
+    #[test]
+    fn a_chat_worktree_is_added_holding_the_repositorys_worktree_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, common, setup) = chat_repo(temp.path(), "lock");
+        let path = setup.path.clone();
+        let waits = worktrees::watch_worktree_lock_waits();
+        let held = worktrees::hold_worktree_lock(&common);
+        let added = in_background(move || ensure_chat_worktree(&setup));
+        assert!(waits.wait_for(&common, LIMIT), "the add never waited");
+        assert!(added.try_recv().is_err(), "the add went ahead of the lock");
+        held.release();
+        assert_eq!(
+            added.recv_timeout(LIMIT).unwrap(),
+            Ok(Some("agent/chat-lock".to_owned()))
+        );
+        assert!(registered(&repo, &path));
+    }
+
+    #[test]
+    fn a_chat_worktree_goes_and_one_already_gone_is_pruned_holding_the_repositorys_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let waits = worktrees::watch_worktree_lock_waits();
+        for gone_already in [false, true] {
+            let name = if gone_already { "gone" } else { "there" };
+            let (repo, common, setup) = chat_repo(temp.path(), name);
+            ensure_chat_worktree(&setup).unwrap();
+            let path = setup.path.clone();
+            if gone_already {
+                std::fs::remove_dir_all(&path).unwrap();
+            }
+            assert!(registered(&repo, &path));
+
+            let held = worktrees::hold_worktree_lock(&common);
+            let removed = {
+                let (repo, path) = (repo.clone(), path.clone());
+                in_background(move || remove_chat_worktree(&repo, &path))
+            };
+            assert!(waits.wait_for(&common, LIMIT), "{name}: never waited");
+            assert!(
+                removed.try_recv().is_err(),
+                "{name}: went ahead of the lock"
+            );
+            held.release();
+            assert_eq!(removed.recv_timeout(LIMIT).unwrap(), Ok(()), "{name}");
+            assert!(!path.exists(), "{name}");
+            assert!(!registered(&repo, &path), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_chat_worktrees_folder_goes_when_its_project_is_gone_or_isnt_a_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let not_a_repository = temp.path().join("plain");
+        std::fs::create_dir_all(&not_a_repository).unwrap();
+        for project_root in [temp.path().join("gone"), not_a_repository] {
+            let path = temp.path().join("chat");
+            std::fs::create_dir_all(path.join("src")).unwrap();
+            std::fs::write(path.join("src/work.txt"), "work\n").unwrap();
+            assert_eq!(
+                remove_chat_worktree(&project_root, &path),
+                Ok(()),
+                "{}",
+                project_root.display()
+            );
+            assert!(!path.exists(), "{}", project_root.display());
+        }
     }
 }

@@ -56,6 +56,9 @@
 //!   to be drawn again through the [`ViewRefreshSink`] Bruk's window sets, and read what the window
 //!   shows, behind the `workspace_read` capability, from the source it sets
 //!   ([`ModuleHost::set_workspace`]).
+//! - **Git worktrees.** [`worktrees`] adds, removes and prunes worktrees, and deletes branches,
+//!   holding a lock per repository for the whole process, so that throwaway copies, runs' and
+//!   chats' worktrees, and their cleanup never change a repository's `.git/worktrees/` at once.
 //! - **Everything else an agent does** (status, settings pages, installs) goes through the host
 //!   too, to the module that provides it.
 //!
@@ -115,6 +118,9 @@ mod views;
 #[cfg(test)]
 mod views_tests;
 mod workspace;
+pub mod worktrees;
+#[cfg(test)]
+mod worktrees_tests;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

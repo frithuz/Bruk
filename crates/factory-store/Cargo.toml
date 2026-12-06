@@ -30,4 +30,6 @@ secrecy.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+# Watching what waits for a repository's worktree lock, for the run cleanup's tests.
+factory-modules = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

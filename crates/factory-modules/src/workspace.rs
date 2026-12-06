@@ -26,7 +26,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+use crate::worktrees::{
+    GIT_TIMEOUT, add_detached_worktree_then, entry_common_dir, with_worktree_lock,
+};
 
 /// Files up to this size are kept in memory when a read-only step starts, so the host can put
 /// back what the agent changed even in files that already had uncommitted changes.
@@ -1213,8 +1215,8 @@ impl CopiesDir {
             _own: own,
         });
         let root = folders.root.clone();
-        add_worktree(&top, &root, &head)?;
-        folders.note_worktree(&root)?;
+        // Noted as soon as git has registered it, so that a checkout that fails still removes it.
+        add_detached_worktree_then(&top, &root, &head, |path| folders.note_worktree(path))?;
         // Where the agent works: the copy as the system names it, without symbolic links
         // (`/private/var` rather than `/var` on macOS), as agents report paths.
         let resolved = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
@@ -1328,16 +1330,20 @@ fn sweep_copies_in(folder: &Path) -> usize {
         let mut worktrees: Vec<PathBuf> = fs::read_to_string(&record)
             .unwrap_or_default()
             .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(PathBuf::from)
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| lexically_normal(Path::new(line)))
             .collect();
         worktrees.extend(worktree_entry(&copy));
         remove_folder(&copy);
         let places = [copy.clone(), canonical.join(name)];
         for entry in worktrees {
-            if records_worktree_in(&entry, &places) {
-                remove_folder(&entry);
-            }
+            // The copy is gone, so git can't be asked which repository it was of: the entry says.
+            with_entry_lock(&entry, || {
+                if records_worktree_in(&entry, &places) {
+                    remove_folder(&entry);
+                }
+            });
         }
         let _ = fs::remove_file(&record);
         log::info!(
@@ -1401,24 +1407,14 @@ fn remove_folder(folder: &Path) -> bool {
     }
 }
 
-/// Adds a worktree of the repository at `repo` at `path`, detached at `commit`. The repository's
-/// hooks don't run for a copy nobody keeps.
-fn add_worktree(repo: &Path, path: &Path, commit: &str) -> Result<(), String> {
-    let path = path.to_string_lossy().into_owned();
-    git(
-        repo,
-        &[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "worktree",
-            "add",
-            "--detach",
-            "--quiet",
-            &path,
-            commit,
-        ],
-    )
-    .map(|_| ())
+/// Runs `f` holding the worktree lock of the repository whose worktree `entry` records
+/// (`<repository>/.git/worktrees/<name>`), or without a lock when the repository is gone, as it
+/// can be by the time a copy goes: then there's nothing left to collide with.
+fn with_entry_lock<T>(entry: &Path, f: impl FnOnce() -> T) -> T {
+    match entry_common_dir(entry) {
+        Some(common_dir) => with_worktree_lock(&common_dir, f),
+        None => f(),
+    }
 }
 
 /// Copies each submodule checked out in `top` into `copy`, a copy of it (BRUK-150): a worktree of
@@ -1454,9 +1450,10 @@ fn copy_submodules(top: &Path, copy: &Path, folders: &CopyFolders) -> Result<(),
             fs::create_dir_all(parent)
                 .map_err(|err| format!("couldn't create {}: {err}", parent.display()))?;
         }
-        add_worktree(&checkout, &to, &commit)
+        // The submodule's own lock, taken and let go of before anything else is copied, so that
+        // it's never held with another.
+        add_detached_worktree_then(&checkout, &to, &commit, |path| folders.note_worktree(path))
             .map_err(|err| format!("couldn't copy submodule {path}: {err}"))?;
-        folders.note_worktree(&to)?;
         copy_changes(&checkout, &to)?;
         copy_submodules(&checkout, &to, folders)?;
     }
@@ -1522,7 +1519,7 @@ impl CopyFolders {
         }
         let gone = remove_folder(&self.root);
         for entry in &state.worktrees {
-            remove_folder(entry);
+            with_entry_lock(entry, || remove_folder(entry));
         }
         // A folder that wouldn't go stays in the record, for the next launch's sweep.
         if gone {
@@ -1925,6 +1922,9 @@ impl EventPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worktrees::{
+        add_detached_worktree, git_common_dir, hold_worktree_lock, watch_worktree_lock_waits,
+    };
 
     fn run(dir: &Path, args: &[&str]) {
         git(dir, args).unwrap();
@@ -2587,7 +2587,7 @@ mod tests {
             .unwrap();
         let copy = folder.join("repo-12345678");
         let head = git_line(repo, &["rev-parse", "HEAD"]).unwrap();
-        add_worktree(repo, &copy, &head).unwrap();
+        add_detached_worktree(repo, &copy, &head).unwrap();
         let entry = worktree_entry(&copy).unwrap();
         fs::write(
             folder.join(format!("repo-12345678.{RECORD_EXTENSION}")),
@@ -2648,11 +2648,11 @@ mod tests {
         let old = tempfile::tempdir().unwrap();
         let head = git_line(path, &["rev-parse", "HEAD"]).unwrap();
         let copy = old.path().join("helper-1-12345678");
-        add_worktree(path, &copy, &head).unwrap();
+        add_detached_worktree(path, &copy, &head).unwrap();
         // Someone's own worktree: a record naming it doesn't get it removed.
         let elsewhere = tempfile::tempdir().unwrap();
         let theirs = elsewhere.path().join("mine");
-        add_worktree(path, &theirs, &head).unwrap();
+        add_detached_worktree(path, &theirs, &head).unwrap();
         let entry = worktree_entry(&theirs).unwrap();
         fs::write(
             old.path()
@@ -2771,6 +2771,230 @@ mod tests {
                 .copy(tempfile::tempdir().unwrap().path(), Some("helper-1"))
                 .is_err()
         );
+    }
+
+    // ---- The repository's worktree lock (BRUK-190) -------------------------------------------
+
+    /// Longer than anything here takes, so that what never happens fails a test rather than hangs
+    /// it.
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// Runs `f` on a thread of its own; what it returns comes on the receiver.
+    fn in_background<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> mpsc::Receiver<T> {
+        let (done, outcome) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(f());
+        });
+        outcome
+    }
+
+    #[test]
+    fn copies_wait_for_their_repositorys_lock_across_hosts_and_linked_worktrees() {
+        let dir = repo();
+        let path = dir.path().to_path_buf();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let linked = elsewhere.path().join("linked");
+        add_detached_worktree(&path, &linked, "HEAD").unwrap();
+        let common = git_common_dir(&path).unwrap();
+        let waits = watch_worktree_lock_waits();
+
+        // Held as the linked worktree names it, while two hosts copy the main checkout and the
+        // linked worktree.
+        let held = hold_worktree_lock(&git_common_dir(&linked).unwrap());
+        let (_first_place, first_host) = copies();
+        let (_second_place, second_host) = copies();
+        let first = {
+            let path = path.clone();
+            in_background(move || first_host.copy(&path, Some("one")))
+        };
+        let second = in_background(move || second_host.copy(&linked, Some("two")));
+        assert!(waits.wait_for(&common, LIMIT), "a copy never waited");
+        assert!(waits.wait_for(&common, LIMIT), "a copy never waited");
+        assert!(first.try_recv().is_err() && second.try_recv().is_err());
+        held.release();
+        let first = first.recv_timeout(LIMIT).unwrap().unwrap();
+        let second = second.recv_timeout(LIMIT).unwrap().unwrap();
+        assert_eq!(worktrees(&path), 4);
+
+        // Going, a copy's worktree's entry waits too, though its folder goes at once.
+        let held = hold_worktree_lock(&common);
+        let root = first.root().to_path_buf();
+        let entry = worktree_entry(&root).unwrap();
+        let gone = in_background(move || drop(first));
+        assert!(
+            waits.wait_for(&common, LIMIT),
+            "removing the copy never waited"
+        );
+        assert!(gone.try_recv().is_err());
+        assert!(entry.exists());
+        held.release();
+        gone.recv_timeout(LIMIT).unwrap();
+        assert!(!root.exists());
+        assert!(!entry.exists());
+        drop(second);
+        assert_eq!(worktrees(&path), 2);
+    }
+
+    #[test]
+    fn a_sweep_finds_the_lock_of_a_copy_that_is_gone_from_a_record_that_isnt_normal() {
+        let dir = repo();
+        let path = dir.path().to_path_buf();
+        let common = git_common_dir(&path).unwrap();
+        let (place, copies) = copies();
+        let now = SystemTime::now();
+        let copy = left_over_folder(place.path(), &path, "999-ended", now);
+        let entry = worktree_entry(&copy).unwrap();
+        // Only the record is left, naming the entry the long way round.
+        fs::remove_dir_all(&copy).unwrap();
+        let name = entry.file_name().unwrap().to_string_lossy().into_owned();
+        let roundabout = format!(
+            "  {}/../worktrees/./{name}  ",
+            entry.parent().unwrap().display()
+        );
+        fs::write(
+            place
+                .path()
+                .join(format!("999-ended/{name}.{RECORD_EXTENSION}")),
+            format!("{roundabout}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            entry_common_dir(&lexically_normal(Path::new(roundabout.trim()))),
+            Some(common.clone())
+        );
+        assert_eq!(worktrees(&path), 2);
+
+        let waits = watch_worktree_lock_waits();
+        let held = hold_worktree_lock(&common);
+        let sweep = in_background(move || copies.sweep(now));
+        assert!(waits.wait_for(&common, LIMIT), "the sweep never waited");
+        assert!(sweep.try_recv().is_err());
+        assert!(entry.exists());
+        held.release();
+        assert_eq!(sweep.recv_timeout(LIMIT).unwrap(), 1);
+        assert!(!entry.exists());
+        assert_eq!(worktrees(&path), 1);
+    }
+
+    #[test]
+    fn a_copy_that_fails_at_a_submodule_is_removed_without_waiting_on_itself() {
+        let dir = repo();
+        let path = dir.path().to_path_buf();
+        let origin = tempfile::tempdir().unwrap();
+        run(origin.path(), &["init", "--quiet", "--initial-branch=main"]);
+        run(origin.path(), &["config", "user.email", "test@example.com"]);
+        run(origin.path(), &["config", "user.name", "Test"]);
+        run(origin.path(), &["config", "commit.gpgsign", "false"]);
+        fs::write(origin.path().join("lib.rs"), "committed\n").unwrap();
+        fs::write(origin.path().join(".gitattributes"), "*.rs filter=broken\n").unwrap();
+        run(origin.path(), &["add", "."]);
+        run(origin.path(), &["commit", "--quiet", "-m", "lib"]);
+        run(
+            &path,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                &origin.path().to_string_lossy(),
+                "vendor/lib",
+            ],
+        );
+        run(&path, &["commit", "--quiet", "-m", "add submodule"]);
+        let sub = path.join("vendor/lib");
+        let (place, copies) = copies();
+        let copies = Arc::new(copies);
+        let copy = |copies: &Arc<CopiesDir>| {
+            let (copies, path) = (Arc::clone(copies), path.clone());
+            in_background(move || copies.copy(&path, Some("broken")).map(drop))
+                .recv_timeout(LIMIT)
+                .expect("the copy never ended: did it wait on itself?")
+        };
+
+        // Its checkout fails, as a Git LFS download can.
+        run(&sub, &["config", "filter.broken.clean", "cat"]);
+        run(&sub, &["config", "filter.broken.smudge", "false"]);
+        run(&sub, &["config", "filter.broken.required", "true"]);
+        let err = copy(&copies).unwrap_err();
+        assert!(err.contains("couldn't copy submodule vendor/lib"), "{err}");
+        assert_eq!(worktrees(&path), 1);
+        assert_eq!(worktrees(&sub), 1);
+
+        // Git can't register it at all.
+        run(&sub, &["config", "--unset", "filter.broken.required"]);
+        let sub_worktrees = git_common_dir(&sub).unwrap().join("worktrees");
+        let _ = fs::remove_dir_all(&sub_worktrees);
+        fs::write(&sub_worktrees, "in the way").unwrap();
+        let err = copy(&copies).unwrap_err();
+        assert!(err.contains("couldn't copy submodule vendor/lib"), "{err}");
+        assert_eq!(worktrees(&path), 1);
+
+        // Nothing of either is left in the host's folder but its lock.
+        let own = copies.own().unwrap();
+        let left: Vec<_> = fs::read_dir(&own.path)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name != LOCK_FILE)
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        drop(place);
+    }
+
+    #[test]
+    fn many_copies_of_one_repository_made_at_once_while_others_go_all_succeed() {
+        let dir = repo();
+        let path = dir.path().to_path_buf();
+        let (_place, first_host) = copies();
+        let (_other_place, other_host) = copies();
+        let copies = Arc::new(first_host);
+        let other_host = Arc::new(other_host);
+        let going: Vec<ThrowawayCopy> = (0..8)
+            .map(|n| copies.copy(&path, Some(&format!("going-{n}"))).unwrap())
+            .collect();
+        const MADE: usize = 16;
+        let start = Arc::new(std::sync::Barrier::new(going.len() + MADE));
+        let removals: Vec<_> = going
+            .into_iter()
+            .map(|copy| {
+                let start = Arc::clone(&start);
+                thread::spawn(move || {
+                    start.wait();
+                    drop(copy);
+                })
+            })
+            .collect();
+        let made: Vec<_> = (0..MADE)
+            .map(|n| {
+                let start = Arc::clone(&start);
+                // Half of them by another host.
+                let host = Arc::clone(if n % 2 == 0 { &copies } else { &other_host });
+                let path = path.clone();
+                thread::spawn(move || {
+                    start.wait();
+                    host.copy(&path, Some(&format!("made-{n}")))
+                })
+            })
+            .collect();
+        for removal in removals {
+            removal.join().unwrap();
+        }
+        let made: Vec<ThrowawayCopy> = made
+            .into_iter()
+            .map(|copy| copy.join().unwrap().unwrap_or_else(|err| panic!("{err}")))
+            .collect();
+        assert_eq!(worktrees(&path), MADE + 1);
+        for copy in &made {
+            assert_eq!(
+                fs::read_to_string(copy.working_dir().join("tracked.txt")).unwrap(),
+                "original\n"
+            );
+        }
+        drop(made);
+        assert_eq!(worktrees(&path), 1);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -26,7 +26,7 @@ use factory_config::{
 };
 use factory_github::github::GitHubAuth;
 use factory_module_api::{CancelToken, issues::IssueProject};
-use factory_modules::ChildOutcome;
+use factory_modules::{ChildOutcome, worktrees};
 use factory_secrets::{
     CancellationToken, ResolvedSecrets, RunSecretsCache, SecretId, SecretProblem, SecretRedactor,
     SecretResolver,
@@ -2094,14 +2094,16 @@ fn prepare_checkout(
         ));
     }
 
-    let branch_name = unused_branch_name(&request.project_root, &wanted_branch);
     let worktree_dir = runtime_root.join(RUN_WORKTREE_DIR);
-    let worktree_arg = worktree_dir.to_string_lossy();
-    match run_git(
+    // The branch's name is picked and the worktree registered holding the repository's worktree
+    // lock; it's checked out and the repository's `post-checkout` hook run without it (BRUK-190).
+    match worktrees::add_branch_worktree(
         &request.project_root,
-        &["worktree", "add", "-b", &branch_name, &worktree_arg, "HEAD"],
+        &worktree_dir,
+        "HEAD",
+        &wanted_branch,
     ) {
-        Ok(_) => {
+        Ok(branch_name) => {
             log::info!(
                 "workflow.worktree.created run_id={} branch={branch_name} path={}",
                 request.run_id,
@@ -2111,7 +2113,7 @@ fn prepare_checkout(
         }
         Err(err) => {
             log::warn!(
-                "workflow.worktree.failed run_id={} branch={branch_name} err={err}",
+                "workflow.worktree.failed run_id={} branch={wanted_branch} err={err}",
                 request.run_id
             );
             Err(format!(
@@ -2119,38 +2121,6 @@ fn prepare_checkout(
             ))
         }
     }
-}
-
-/// `wanted`, or `wanted-2`, `wanted-3`, … when a branch by that name already exists (left over
-/// from an earlier run, or from a project that was removed and added again).
-fn unused_branch_name(repo: &Path, wanted: &str) -> String {
-    let taken = |name: &str| {
-        Command::new("git")
-            .args([
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{name}"),
-            ])
-            .current_dir(repo)
-            .stdin(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    };
-    if !taken(wanted) {
-        return wanted.to_owned();
-    }
-    (2..1000)
-        .map(|n| format!("{wanted}-{n}"))
-        .find(|name| !taken(name))
-        .unwrap_or_else(|| format!("{wanted}-{}", millis_suffix()))
-}
-
-fn millis_suffix() -> String {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().to_string())
-        .unwrap_or_default()
 }
 
 fn is_git_repo_with_head(dir: &Path) -> bool {
@@ -4723,6 +4693,46 @@ mod tests {
         assert_eq!(branch.as_deref(), Some("agent/fix-run-1-2"));
         assert!(runtime_root.join("worktree/marker.txt").exists());
         assert!(!repo.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn an_isolated_runs_worktree_waits_for_the_repositorys_worktree_lock_and_runs_its_hook() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        // The repository's post-checkout hook runs in the run's worktree, as `git worktree add`
+        // runs it.
+        let said = temp.path().join("hook.out");
+        write_fake_cli(
+            &repo.join(".git/hooks"),
+            "post-checkout",
+            &format!("#!/bin/sh\necho \"$3 $(pwd -P)\" > '{}'\n", said.display()),
+        );
+        let runtime_root = temp.path().join("rt");
+        let common = worktrees::git_common_dir(&repo).unwrap();
+        let waits = worktrees::watch_worktree_lock_waits();
+        let held = worktrees::hold_worktree_lock(&common);
+        let (done, finished) = mpsc::channel();
+        let req = tool_only_request(&repo, touch_marker_step(), runtime_root.clone());
+        std::thread::spawn(move || {
+            let _ = done.send(run_to_end(req));
+        });
+        assert!(
+            waits.wait_for(&common, Duration::from_secs(30)),
+            "the run's worktree never waited"
+        );
+        assert!(finished.try_recv().is_err());
+        assert!(!runtime_root.join("worktree/.git").exists());
+        held.release();
+
+        let events = finished.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(run_status(&events), Some(RunExecutionState::Succeeded));
+        assert!(runtime_root.join("worktree/marker.txt").exists());
+        let worktree = fs::canonicalize(runtime_root.join("worktree")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&said).unwrap().trim(),
+            format!("1 {}", worktree.display())
+        );
     }
 
     /// A loop of two attempts that discards file changes between them, whose step notes what

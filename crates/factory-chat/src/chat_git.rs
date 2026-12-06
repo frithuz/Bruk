@@ -23,6 +23,7 @@ use thiserror::Error;
 use factory_github::github::{
     GH_DEBUG_ENV_VARS, GitHubAuth, disable_gh_debug_output, resolve_gh_binary,
 };
+use factory_modules::worktrees;
 use factory_secrets::SecretRedactor;
 use factory_types::{
     ChildCommand, DiffFileChange, DiffLine, DiffLineKind, SSH_AUTH_SOCK_ENV, parse_unified_diff,
@@ -585,6 +586,10 @@ pub struct GitHubPullRequestLookup {
 
 /// Brings `origin/<base_branch>` up to date so merges done on the remote are seen. Does
 /// nothing when the repository has no `origin` remote.
+///
+/// It doesn't hold the repository's worktree lock (BRUK-190), though a fetch's connectivity check
+/// can read `.git/worktrees/`: it talks to the remote for up to [`GIT_FETCH_TIMEOUT`], too long
+/// to keep worktrees waiting, and its callers already carry on when it fails.
 pub fn fetch_base_branch(
     project_root: &Path,
     base_branch: &str,
@@ -737,7 +742,16 @@ pub fn delete_merged_branch(
     // Read the upstream before `git branch -D` drops the branch's config.
     let remote = merged_branch_remote(project_root, branch, base_branch);
 
-    let local = git_output(project_root, &["branch", "-D", branch]).map(|_| true);
+    // `git branch -D` reads every worktree's `HEAD`, so it holds the repository's worktree lock
+    // (BRUK-190), and only for that: not for the checks above, nor for the remote below.
+    let local = worktrees::with_worktree_lock_in(project_root, || {
+        worktrees::locked_git(
+            project_root,
+            &["branch", "-D", branch],
+            worktrees::GIT_TIMEOUT,
+        )
+    })
+    .map(|_| true);
     if local.is_ok() {
         log::info!(target: "bruk::chat", "chat.git.branch_deleted branch={branch} tip={tip}");
     }
@@ -980,9 +994,10 @@ pub fn verify_chat_worktree(project_root: &Path, path: &Path, branch: &str) -> R
             path.display()
         ));
     }
-    let [top, git_dir, common_dir] =
-        git_rev_parse_paths(path, ["--show-toplevel", "--git-dir", "--git-common-dir"])
-            .map_err(|err| format!("couldn't read its worktree: {err}"))?;
+    let [top, git_dir] = git_rev_parse_paths(path, ["--show-toplevel", "--git-dir"])
+        .map_err(|err| format!("couldn't read its worktree: {err}"))?;
+    let common_dir = worktrees::git_common_dir(path)
+        .map_err(|err| format!("couldn't read its worktree: {err}"))?;
     if top != canonical_or_raw(path) {
         return Err(format!(
             "its worktree folder {} is inside another checkout, not a worktree of its own",
@@ -995,7 +1010,7 @@ pub fn verify_chat_worktree(project_root: &Path, path: &Path, branch: &str) -> R
             path.display()
         ));
     }
-    let [project_common_dir] = git_rev_parse_paths(project_root, ["--git-common-dir"])
+    let project_common_dir = worktrees::git_common_dir(project_root)
         .map_err(|err| format!("couldn't read the project's repository: {err}"))?;
     if common_dir != project_common_dir {
         return Err(format!(
@@ -1796,6 +1811,38 @@ mod tests {
     fn add_worktree(repo: &Path, worktree: &Path, branch: &str) {
         let path = worktree.to_string_lossy().into_owned();
         git_output(repo, &["worktree", "add", "-b", branch, &path, "HEAD"]).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_merged_branch_waits_for_the_repositorys_worktree_lock() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_git_repo(&repo);
+        git_output(&repo, &["branch", "agent/chat-done"]).unwrap();
+        let common = worktrees::git_common_dir(&repo).unwrap();
+        let waits = worktrees::watch_worktree_lock_waits();
+        let held = worktrees::hold_worktree_lock(&common);
+        let (done, deleted) = std::sync::mpsc::channel();
+        let deleting = repo.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(delete_merged_branch(
+                &deleting,
+                "agent/chat-done",
+                "main",
+                None,
+            ));
+        });
+        assert!(
+            waits.wait_for(&common, Duration::from_secs(30)),
+            "deleting the branch never waited"
+        );
+        assert!(deleted.try_recv().is_err());
+        assert!(git_ref_exists(&repo, "refs/heads/agent/chat-done"));
+        held.release();
+        let cleanup = deleted.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(cleanup.local, Ok(true));
+        assert_eq!(cleanup.remote, RemoteBranchCleanup::NotOnRemote);
+        assert!(!git_ref_exists(&repo, "refs/heads/agent/chat-done"));
     }
 
     #[test]

@@ -35,6 +35,16 @@ runs them in throwaway copies. Work
 takes the host when it reaches an agent, not when it's queued, so work started while modules load,
 or while a host for another Bruk folder starts, waits for it.
 
+## One change at a time to a repository's worktrees
+
+Throwaway copies, runs' and chats' worktrees, and their cleanup add, remove and prune worktrees of
+the same repositories from many threads, and git fails when two of those, or a branch deletion,
+meet in one repository's `.git/worktrees/`. So all of them go through `factory_modules::worktrees`,
+which keeps a lock per repository (keyed by its common git dir) for the whole process, and holds
+it only for the change itself, whose git calls are time-limited. A worktree is registered under the
+lock with `--no-checkout`, then checked out and its `post-checkout` hook run without it, so a slow
+checkout, Git LFS download or hook never holds up a subagent's copy (BRUK-190).
+
 ## Bruk's own MCP server
 
 Bruk can give a session tools of its own (BRUK-110; subagents' start and wait tools use it), which

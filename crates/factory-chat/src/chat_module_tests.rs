@@ -1579,6 +1579,76 @@ fn a_turn_stopped_while_its_worktree_is_made_starts_no_agent_and_says_when_it_ha
 }
 
 #[test]
+fn other_worktrees_of_the_repository_come_and_go_while_a_chat_worktrees_hook_runs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|_: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    let repo = req.working_dir.clone();
+    git_repo(&repo);
+    // The post-checkout hook of the chat's worktree says it runs, then waits at a gate (BRUK-190).
+    let making = read_fifo_in_background(&temp.path().join("making-worktree"));
+    let go_on = Gate::new(temp.path().join("go-on"));
+    let hooks = temp.path().join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\necho making > '{}'\nread _ < '{}'\n",
+            temp.path().join("making-worktree").display(),
+            go_on.path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git_in(
+        &repo,
+        &["config", "core.hooksPath", &hooks.to_string_lossy()],
+    );
+    let worktree = req.runtime_dir.join("worktree");
+    req.working_dir = worktree.clone();
+    req.worktree = Some(ChatWorktreeSetup {
+        project_root: repo.clone(),
+        path: worktree.clone(),
+        branch: "agent/chat-explain".to_owned(),
+    });
+
+    let (control, rx) = spawn_chat_turn(req);
+    assert_eq!(
+        making
+            .recv_timeout(Duration::from_secs(30))
+            .expect("git never made the worktree"),
+        "making\n"
+    );
+    // Meanwhile, another worktree of the repository is added, and removed again.
+    let other = temp.path().join("other");
+    let (done, came_and_went) = mpsc::channel();
+    {
+        let (repo, other) = (repo.clone(), other.clone());
+        std::thread::spawn(move || {
+            let added = factory_modules::worktrees::add_detached_worktree(&repo, &other, "HEAD");
+            let _ = done.send(added.and_then(|()| remove_chat_worktree(&repo, &other)));
+        });
+    }
+    came_and_went
+        .recv_timeout(Duration::from_secs(30))
+        .expect("another worktree waited for the chat's hook")
+        .unwrap();
+    assert!(!other.exists());
+    assert!(!control.wait_until_ended(Duration::ZERO));
+    go_on.open();
+    assert!(control.wait_until_ended(Duration::from_secs(30)));
+
+    let events: Vec<ChatEvent> = rx.try_iter().collect();
+    assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
+    assert!(worktree.join("README.md").is_file());
+    assert_eq!(rec.sessions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn chat_turns_get_the_mcp_servers_of_their_working_directory() {
     let temp = tempfile::tempdir().unwrap();
     let script: Arc<Script> = Arc::new(|_: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));

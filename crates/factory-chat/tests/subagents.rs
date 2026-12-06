@@ -1403,9 +1403,10 @@ fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works
         req.quiet_timeout = Some(Duration::from_millis(500));
         req.prompt = "Go quiet.".to_owned();
         let events = turn_with(req, |_, event| {
-            // Its reply shows once the tool call after it has come, which is its last work: the
-            // step timeout passes from there, on the host's clock.
-            if matches!(event, ChatEvent::AssistantMessage { text } if text == "Thinking it over.")
+            // Its tool call is its last work, and shows only once the host has counted it: the
+            // step timeout passes from there, on the host's clock. Not its reply, which shows as
+            // the agent's adapter closes it, just before the tool call is counted.
+            if matches!(event, ChatEvent::ToolStarted { target, .. } if target == "Read README.md")
             {
                 clock.advance(Duration::from_millis(500));
             }

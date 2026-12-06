@@ -22,6 +22,9 @@ use factory_chat::{
     remote_branch_tip, verify_chat_worktree, worktree_has_submodules,
     worktree_has_uncommitted_changes,
 };
+use factory_modules::worktrees::{
+    self, GIT_TIMEOUT, GIT_WORKTREE_REMOVE_TIMEOUT, git_common_dir, locked_git,
+};
 use factory_runner::RUN_WORKTREE_DIR;
 use factory_workflows::RunExecutionState;
 
@@ -146,12 +149,22 @@ pub(crate) fn clean_up_run_checkout(
             return RunCheckoutCleanup::Failed(format!("couldn't read its changes: {err}"));
         }
     }
-    // Without --force, git refuses a worktree that has changes by now.
+    // Without --force, git refuses a worktree that has changes by now. Removed and pruned holding
+    // the repository's worktree lock (BRUK-190), let go of before the branch's cleanup, which can
+    // talk to a remote.
     let worktree_arg = worktree.to_string_lossy();
-    if let Err(err) = git(project_root, &["worktree", "remove", &worktree_arg]) {
+    let removed = worktrees::with_worktree_lock_in(project_root, || {
+        locked_git(
+            project_root,
+            &["worktree", "remove", &worktree_arg],
+            GIT_WORKTREE_REMOVE_TIMEOUT,
+        )?;
+        let _ = locked_git(project_root, &["worktree", "prune"], GIT_TIMEOUT);
+        Ok::<_, String>(())
+    });
+    if let Err(err) = removed {
         return RunCheckoutCleanup::Failed(err);
     }
-    let _ = git(project_root, &["worktree", "prune"]);
     log::info!(
         target: "bruk::workflow",
         "workflow.worktree.removed path={} branch={branch}",
@@ -210,8 +223,12 @@ fn clean_up_run_branch(
             }
         },
     };
-    // `git branch -D` refuses a branch checked out anywhere.
-    match git(project_root, &["branch", "-D", branch]) {
+    // `git branch -D` refuses a branch checked out anywhere, reading every worktree's `HEAD` to
+    // tell, so it holds the repository's worktree lock (BRUK-190).
+    let deleted = worktrees::with_worktree_lock_in(project_root, || {
+        locked_git(project_root, &["branch", "-D", branch], GIT_TIMEOUT)
+    });
+    match deleted {
         Ok(_) => {
             log::info!(
                 target: "bruk::workflow",
@@ -473,13 +490,6 @@ fn untouched_for(run_dir: &Path, retention: Duration, now: SystemTime) -> bool {
     now.duration_since(last).is_ok_and(|age| age > retention)
 }
 
-/// The repository folder git keeps for `dir`, shared by all of its worktrees, made canonical.
-fn git_common_dir(dir: &Path) -> Result<PathBuf, String> {
-    let common = git(dir, &["rev-parse", "--git-common-dir"])?;
-    let path = dir.join(common);
-    Ok(fs::canonicalize(&path).unwrap_or(path))
-}
-
 /// Runs git in `dir` without a terminal, returning trimmed stdout, or the end of stderr. For
 /// local calls: the ones that talk to a remote go through `factory_chat`, which bounds them.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -585,6 +595,66 @@ mod tests {
             .any(|listed| {
                 fs::canonicalize(listed).unwrap_or_else(|_| PathBuf::from(listed)) == path
             })
+    }
+
+    /// Runs `f` on a thread of its own; what it returns comes on the receiver.
+    fn in_background<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<T> {
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(f());
+        });
+        outcome
+    }
+
+    #[test]
+    fn removing_a_runs_worktree_and_deleting_its_branch_each_wait_for_the_repositorys_lock() {
+        const LIMIT: Duration = Duration::from_secs(30);
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let runs = temp.path().join("runs");
+        let common = git_common_dir(&repo).unwrap();
+        let waits = worktrees::watch_worktree_lock_waits();
+
+        // The worktree's removal waits, and its branch, in main's history, goes once it's let go.
+        let checkout = run_checkout(&runs, &repo, "run-locked");
+        let held = worktrees::hold_worktree_lock(&common);
+        let cleanup = {
+            let checkout = checkout.clone();
+            in_background(move || clean_up_run_checkout(&checkout, None))
+        };
+        assert!(waits.wait_for(&common, LIMIT), "removing never waited");
+        assert!(cleanup.try_recv().is_err());
+        assert!(checkout.worktree.exists());
+        held.release();
+        assert_eq!(
+            cleanup.recv_timeout(LIMIT).unwrap(),
+            RunCheckoutCleanup::Removed(RunBranchCleanup::Deleted {
+                kept_in: "in main".to_owned()
+            })
+        );
+        assert!(!registered(&repo, &checkout.worktree));
+
+        // Deleting a branch waits on its own.
+        git_ok(&repo, &["branch", "agent/run-done"]);
+        let held = worktrees::hold_worktree_lock(&common);
+        let deleted = {
+            let repo = repo.clone();
+            in_background(move || clean_up_run_branch(&repo, "agent/run-done", "main", None))
+        };
+        assert!(waits.wait_for(&common, LIMIT), "deleting never waited");
+        assert!(deleted.try_recv().is_err());
+        assert!(branch_exists(&repo, "agent/run-done"));
+        held.release();
+        assert_eq!(
+            deleted.recv_timeout(LIMIT).unwrap(),
+            RunBranchCleanup::Deleted {
+                kept_in: "in main".to_owned()
+            }
+        );
+        assert!(!branch_exists(&repo, "agent/run-done"));
     }
 
     #[test]
