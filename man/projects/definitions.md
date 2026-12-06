@@ -227,7 +227,9 @@ the id of the choice picked), `output` (the note, empty without one), and `exit_
 Request Changes, 0 otherwise); the steps after it read them as `{{ steps.<id>.choice }}` and so on,
 and a loop's `exit_conditions` can test `choice`. Request Changes fails the gate, with the note as
 the reason: directly in a loop, the attempt goes on and the loop judges it, as for any step that
-fails there.
+fails there, so with the gate last another attempt starts, which reads the note as
+`{{ loop.previous.<id>.output }}` (see
+[Sending work back from a review](../workflows/README.md#sending-work-back-from-a-review)).
 
 ### When a step fails
 

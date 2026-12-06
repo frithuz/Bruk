@@ -3585,6 +3585,116 @@ mod tests {
         assert_eq!(after.as_deref(), Some("done/Ship it"));
     }
 
+    /// Request Changes at a review gate directly in a loop (BRUK-172) is a failed step of the
+    /// attempt, like any other there: with the gate last, the attempt doesn't pass, and the next
+    /// one's steps read the note as `{{ loop.previous.<gate>.output }}`. Approve passes the
+    /// attempt, and the run goes on after the loop without its `on_failure:`. The gate's card says
+    /// which attempt it waits in.
+    #[test]
+    fn request_changes_in_a_review_loop_sends_the_work_back_with_its_note_until_approved() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let req = tool_only_request(
+            &repo,
+            vec![
+                WorkflowNodeDef::Loop(LoopNodeDef {
+                    id: "review_loop".to_owned(),
+                    name: "Review until approved".to_owned(),
+                    repeat: LoopRepeatMode::UntilCheckPasses,
+                    max_attempts: 3,
+                    wait_between: LoopWaitBetween::None,
+                    pass_previous_outputs: true,
+                    discard_file_changes: false,
+                    exit_conditions: Vec::new(),
+                    steps: vec![
+                        WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                            id: "implement".to_owned(),
+                            name: "Implement".to_owned(),
+                            command: "printf 'round:%s\\n' \"$NOTES\" >> rounds.txt".to_owned(),
+                            env: BTreeMap::from([(
+                                "NOTES".to_owned(),
+                                "{{ loop.previous.review.output }}".to_owned(),
+                            )]),
+                            on_failure: None,
+                        }),
+                        WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
+                            id: "review".to_owned(),
+                            name: "Review".to_owned(),
+                            prompt: "Review the diff.".to_owned(),
+                            choices: Vec::new(),
+                            on_failure: None,
+                        }),
+                    ],
+                    on_failure: Some(FailureHandlerDef {
+                        steps: vec![shell_step("report", "touch reported.txt")],
+                        then: Some(HandlerThen::Fail),
+                    }),
+                }),
+                WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                    id: "after".to_owned(),
+                    name: "after".to_owned(),
+                    command: "printf '%s/%s' \"$CHOICE\" \"$NOTE\"".to_owned(),
+                    env: BTreeMap::from([
+                        ("CHOICE".to_owned(), "{{ steps.review.choice }}".to_owned()),
+                        ("NOTE".to_owned(), "{{ steps.review.output }}".to_owned()),
+                    ]),
+                    on_failure: None,
+                }),
+            ],
+            temp.path().join("rt"),
+        );
+
+        let mut asked = 0;
+        let events = run_with(req, |control, event| {
+            if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+                asked += 1;
+                let decision = if asked == 1 {
+                    GateDecision::RequestChanges {
+                        note: Some("Rename the helper".to_owned()),
+                    }
+                } else {
+                    GateDecision::Approve {
+                        note: Some("Looks good".to_owned()),
+                    }
+                };
+                assert!(control.resolve_gate(gate_id, decision));
+            }
+        });
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(asked, 2, "sent back once, then approved");
+        let worktree = temp.path().join("rt/worktree");
+        assert_eq!(
+            fs::read_to_string(worktree.join("rounds.txt")).unwrap(),
+            "round:\nround:Rename the helper\n"
+        );
+        assert!(!worktree.join("reported.txt").exists());
+        let gate_rounds: Vec<(Option<u32>, Option<u32>)> = events
+            .iter()
+            .filter_map(|event| match event {
+                RunnerEvent::StepStarted {
+                    step_id,
+                    attempt,
+                    max_attempts,
+                    ..
+                } if step_id == "review" => Some((*attempt, *max_attempts)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gate_rounds, [(Some(1), Some(3)), (Some(2), Some(3))]);
+        let after = events.iter().rev().find_map(|event| match event {
+            RunnerEvent::StepFinished { output_preview, .. } => Some(output_preview.clone()),
+            _ => None,
+        });
+        assert_eq!(after.as_deref(), Some("approve/Looks good"));
+    }
+
     fn run_status(events: &[RunnerEvent]) -> Option<RunExecutionState> {
         events.iter().find_map(|e| match e {
             RunnerEvent::RunFinished { status, .. } => Some(*status),

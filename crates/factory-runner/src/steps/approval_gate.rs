@@ -37,7 +37,8 @@ impl Step for ApprovalGateStepDef {
 ///
 /// Request Changes fails the gate: outside a loop with its note as the error, which goes to the
 /// nearest `on_failure:` or fails the run; directly in a loop with exit code 1 and the note as its
-/// `output`, for the loop's exit conditions to judge, as any step that fails there does.
+/// `output`, for the loop's exit conditions to judge, as any step that fails there does, so another
+/// attempt can start, which reads the note as `{{ loop.previous.<id>.output }}` (BRUK-172).
 fn run_approval_gate(
     env: &mut StepEnv<'_>,
     step: &ApprovalGateStepDef,
@@ -56,8 +57,9 @@ fn run_approval_gate(
         step_id: step_id.to_owned(),
         title: step_name.to_owned(),
         actor_badge: "You".to_owned(),
-        attempt: None,
-        max_attempts: None,
+        // In a review loop, its card says which round it waits in.
+        attempt: input.attempt,
+        max_attempts: input.max_attempts,
         agent_info: Box::new(StepAgentInfo {
             agent_name: "Human approval".to_owned(),
             agent_scope: None,

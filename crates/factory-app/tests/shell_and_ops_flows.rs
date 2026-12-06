@@ -789,7 +789,7 @@ fn registered_project_without_demo_mode_shows_clean_empty_project_views() {
     assert!(!app.screen().shows("acme/my-service"));
 
     app.press("id:ps-tab-workflows").unwrap();
-    app.wait_for("builtin/workflows/fix-issue.yaml · 3 steps · Built-in")
+    app.wait_for("builtin/workflows/fix-issue.yaml · 5 steps · Built-in")
         .unwrap();
     assert!(!app.screen().shows(".agents/bruk/workflows/fix-issue.yaml"));
 

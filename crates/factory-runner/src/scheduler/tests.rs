@@ -1,7 +1,9 @@
 //! The scheduler on its own (BRUK-169): where a run goes from each step, and what it carries
 //! there, without running any step.
 
-use factory_workflows::definitions::{BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BrukCatalog};
+use factory_workflows::definitions::{
+    BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BrukCatalog, WorkflowNodeDef,
+};
 
 use super::*;
 use crate::steps::step_outputs;
@@ -317,6 +319,115 @@ steps:
     assert_eq!(step(&run), "after");
     assert!(run.attempts.is_empty());
     assert_eq!(at(&run).1.scope().step_outputs["decide.choice"], "done");
+}
+
+/// The built-in Fix issue workflow's review (BRUK-172): once the fix passes its tests, the
+/// implementer polishes it and a person reviews it. Request Changes fails the gate, so another
+/// round starts, whose polish has the note in its prompt; Approve goes on to the pull request. Sent
+/// back a third time, the review says so on the issue with the last note, and the run fails.
+#[test]
+fn the_fix_issue_workflows_review_sends_the_work_back_with_its_note_until_approved() {
+    let catalog = BrukCatalog::builtin_only();
+    let workflow = catalog.resolve_workflow("fix-issue").unwrap();
+    let graph = WorkflowGraph::compile(workflow, &catalog);
+    assert_eq!(graph.refusal(), None);
+
+    /// Where the run goes once a person answered the gate `schedule` starts: Request Changes with
+    /// `note`, or Approve.
+    fn answered(graph: &WorkflowGraph, schedule: Schedule, sent_back: Option<&str>) -> Schedule {
+        let position = only_position(schedule);
+        let id = position.node.id().unwrap().to_owned();
+        let (choice, exit_code, note) = match sent_back {
+            Some(note) => ("request_changes", 1, note),
+            None => ("approve", 0, ""),
+        };
+        let mut outputs = step_outputs(&id, exit_code, note, "", note);
+        outputs.insert(format!("{id}.choice"), choice.to_owned());
+        let end = StepEnd::Done {
+            capture: StepOutputCapture {
+                exit_code,
+                stdout: note.to_owned(),
+                stderr: String::new(),
+                output: note.to_owned(),
+            },
+            outputs,
+        };
+        advance(graph, position, end)
+    }
+    /// What the step `schedule` starts says, as the run renders it there: an agent step's prompt,
+    /// or a comment's body.
+    fn rendered(graph: &WorkflowGraph, schedule: &Schedule) -> String {
+        let (path, position) = at(schedule);
+        let node = graph.node_at(&path.parse().unwrap()).unwrap();
+        let text = match graph.node(node).step() {
+            Some(WorkflowNodeDef::AgentTask(step)) => &step.prompt,
+            Some(WorkflowNodeDef::CommentOnIssue(step)) => &step.body,
+            other => panic!("an agent step or a comment: {other:?}"),
+        };
+        position.scope().render(text)
+    }
+    /// The run of the fix-issue workflow, at its first review.
+    fn at_review(graph: &WorkflowGraph) -> Schedule {
+        let run = start(
+            graph,
+            inputs(&[
+                ("issue", "#7 App crashes on start"),
+                ("test_command", "make test"),
+                ("run.title", "Issue #7: App crashes on start"),
+            ]),
+        );
+        let run = done(graph, run, 0, "The plan");
+        assert_eq!(step(&run), "fix_loop/fix_loop/implement");
+        let run = done(graph, run, 0, "Fixed");
+        let run = done(graph, run, 0, "All passed");
+        assert_eq!(step(&run), "review_loop/polish");
+        let prompt = rendered(graph, &run);
+        assert!(
+            prompt.contains("run `make test`") && prompt.contains("The plan"),
+            "{prompt}"
+        );
+        let run = done(graph, run, 0, "Polished");
+        assert_eq!(step(&run), "review_loop/review_gate");
+        run
+    }
+
+    let run = answered(&graph, at_review(&graph), Some("Rename the helper"));
+    assert_eq!(attempts(&graph, &run), ["review_loop#2"]);
+    assert_eq!(step(&run), "review_loop/polish");
+    assert_eq!(
+        at(&run).1.scope().loop_previous["review_gate.output"],
+        "Rename the helper"
+    );
+    let prompt = rendered(&graph, &run);
+    assert!(prompt.contains("Rename the helper"), "{prompt}");
+    let run = done(&graph, run, 0, "Renamed");
+    let run = answered(&graph, run, None);
+    assert_eq!(step(&run), "open_pr");
+    assert!(run.attempts.is_empty());
+    assert_eq!(
+        at(&run).1.scope().step_outputs["review_gate.choice"],
+        "approve"
+    );
+    assert_eq!(
+        ending(&done(&graph, run, 0, "https://example.test/pull/9")),
+        Ok(())
+    );
+
+    // Sent back three times, the review is out of rounds.
+    let mut run = at_review(&graph);
+    for round in 1..=3 {
+        run = answered(&graph, run, Some(&format!("Not yet ({round})")));
+        if round < 3 {
+            run = done(&graph, run, 0, "Polished again");
+        }
+    }
+    assert_eq!(step(&run), "report_review");
+    let body = rendered(&graph, &run);
+    assert!(body.contains("Not yet (3)"), "{body}");
+    assert_eq!(
+        ending(&done(&graph, run, 0, "Commented")),
+        Err("loop 'Review until approved' exhausted 3 attempts".to_owned())
+    );
 }
 
 /// A loop out of attempts fails (BRUK-170): its `on_failure:` steps run, saying why in the

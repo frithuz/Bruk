@@ -85,10 +85,10 @@ fn every_built_in_workflow_and_composite_compiles_without_problems() {
     }
 }
 
-/// The fix-issue workflow, through its two composites: its steps under the composite steps that
-/// run them, the loop's check, and the edges a run takes between them.
+/// The fix-issue workflow, through its composite and its review loop: its steps under the composite
+/// step and the loops that run them, the loops' checks, and the edges a run takes between them.
 #[test]
-fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
+fn the_fix_issue_workflow_compiles_into_its_steps_loops_and_composite() {
     let catalog = BrukCatalog::builtin_only();
     let workflow = catalog.resolve_workflow("fix-issue").unwrap();
     let graph = WorkflowGraph::compile(workflow, &catalog);
@@ -101,12 +101,16 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
             "fix_loop/fix_loop/run_tests",
             "fix_loop/fix_loop",
             "fix_loop/report_failure",
-            "review_pr/review_gate",
-            "review_pr/open_pr",
+            "review_loop/polish",
+            "review_loop/review_gate",
+            "review_loop",
+            "report_review",
+            "open_pr",
         ]
     );
-    // A failure in the loop's attempt goes on in it; the loop's own, once it runs out of
-    // attempts, goes to its `on_failure:`, which fails the run once it's done (`then: fail`).
+    // A failure in a loop's attempt goes on in it; the loop's own, once it runs out of attempts,
+    // goes to its `on_failure:`, which fails the run once it's done (`then: fail`). Request
+    // Changes fails the review gate, last in its loop, so its loop judges the attempt (BRUK-172).
     assert_eq!(
         edges(&graph),
         [
@@ -118,19 +122,26 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
             "fix_loop/fix_loop/run_tests -Failure-> fix_loop/fix_loop",
             "fix_loop/fix_loop -LoopBack-> fix_loop/fix_loop/implement",
             "fix_loop/fix_loop -Failure-> fix_loop/report_failure",
-            "fix_loop/fix_loop -LoopExit-> review_pr/review_gate",
+            "fix_loop/fix_loop -LoopExit-> review_loop/polish",
             "fix_loop/report_failure -Next-> end:failed",
             "fix_loop/report_failure -Failure-> end:failed",
-            "review_pr/review_gate -Approve-> review_pr/open_pr",
-            "review_pr/review_gate -Failure-> end:failed",
-            "review_pr/open_pr -Next-> end:ok",
-            "review_pr/open_pr -Failure-> end:failed",
+            "review_loop/polish -Next-> review_loop/review_gate",
+            "review_loop/polish -Failure-> review_loop/review_gate",
+            "review_loop/review_gate -Approve-> review_loop",
+            "review_loop/review_gate -Failure-> review_loop",
+            "review_loop -LoopBack-> review_loop/polish",
+            "review_loop -Failure-> report_review",
+            "review_loop -LoopExit-> open_pr",
+            "report_review -Next-> end:failed",
+            "report_review -Failure-> end:failed",
+            "open_pr -Next-> end:ok",
+            "open_pr -Failure-> end:failed",
         ]
     );
     assert_eq!(graph.entry(), graph.node_at(&"read_plan".parse().unwrap()));
 
-    // The composites are regions with template scopes of their own; the loop is a region in one,
-    // and its `on_failure:` one beside it.
+    // The composite is a region with a template scope of its own, and the fix loop a region in it;
+    // the review loop is one at the top. Each loop's `on_failure:` is one beside it.
     let kinds: Vec<(String, Option<String>, &str)> = graph
         .regions()
         .iter()
@@ -162,7 +173,8 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
                 Some("fix_loop".to_owned()),
                 "handler"
             ),
-            ("review_pr".to_owned(), None, "composite"),
+            ("review_loop".to_owned(), None, "loop"),
+            ("review_loop".to_owned(), None, "handler"),
         ]
     );
     assert_eq!(
@@ -175,6 +187,10 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
             then: HandlerThen::Fail,
             handles: Handles::Region(RegionId(1)),
         }
+    );
+    assert_eq!(
+        graph.handler_of(Handles::Region(RegionId(3))),
+        Some(RegionId(4))
     );
     let report = graph
         .node_at(&"fix_loop/report_failure".parse().unwrap())
@@ -196,17 +212,30 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
     assert_eq!(graph.node(*check).kind, NodeKind::LoopCheck(RegionId(1)));
     assert_eq!(def.max_attempts, 5);
     assert!(def.steps.is_empty() && def.on_failure.is_none());
+    let review_gate = graph
+        .node_at(&"review_loop/review_gate".parse().unwrap())
+        .unwrap();
+    assert_eq!(graph.attempt_loop(review_gate), Some(RegionId(3)));
+    assert_eq!(graph.node(review_gate).scope, None);
+    let RegionKind::Loop { def, .. } = &graph.region(RegionId(3)).kind else {
+        panic!("a loop");
+    };
+    assert_eq!(def.max_attempts, 3);
+    assert!(def.pass_previous_outputs && !def.discard_file_changes);
+    assert_eq!(def.exit_conditions.len(), 1);
+    assert_eq!(def.exit_conditions[0].step, "review_gate");
 
-    // Walking it straight through visits the steps the run view plans, the loop's once, and not
-    // its `on_failure:` steps.
+    // Walking it straight through visits the steps the run view plans, each loop's once, and not
+    // their `on_failure:` steps.
     assert_eq!(
         planned(&graph),
         [
             "read_plan",
             "fix_loop/fix_loop/implement",
             "fix_loop/fix_loop/run_tests",
-            "review_pr/review_gate",
-            "review_pr/open_pr",
+            "review_loop/polish",
+            "review_loop/review_gate",
+            "open_pr",
         ]
     );
     assert_eq!(
@@ -216,8 +245,10 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
             "fix_loop/fix_loop/implement",
             "fix_loop/fix_loop/run_tests",
             "fix_loop/fix_loop",
-            "review_pr/review_gate",
-            "review_pr/open_pr",
+            "review_loop/polish",
+            "review_loop/review_gate",
+            "review_loop",
+            "open_pr",
         ]
     );
 }
@@ -1117,11 +1148,12 @@ fn straight_through(items: &[DiagramItem]) -> Vec<String> {
         .collect()
 }
 
-/// The fix-issue workflow's diagram, from its graph (BRUK-168): its composites and the loop in
-/// one of them as blocks with their steps inside, the loop's `on_failure:` as what runs once it
-/// runs out of attempts, each step with its title, kind and who runs it.
+/// The fix-issue workflow's diagram, from its graph (BRUK-168): its composite and the loops, one
+/// in it and the review loop after it (BRUK-172), as blocks with their steps inside, each loop's
+/// `on_failure:` as what runs once it runs out of attempts, each step with its title, kind and who
+/// runs it.
 #[test]
-fn the_fix_issue_workflow_draws_its_composites_and_loop_as_blocks() {
+fn the_fix_issue_workflow_draws_its_composite_and_loops_as_blocks() {
     let catalog = BrukCatalog::builtin_only();
     let workflow = catalog.resolve_workflow("fix-issue").unwrap();
     let diagram = WorkflowGraph::compile(workflow, &catalog).diagram();
@@ -1133,7 +1165,9 @@ fn the_fix_issue_workflow_draws_its_composites_and_loop_as_blocks() {
             "[composite fix_loop uses fix-until-tests-pass: [loop fix_loop/fix_loop max 5, passes \
              when steps.run_tests.exit_code = 0: fix_loop/fix_loop/implement, \
              fix_loop/fix_loop/run_tests; on failure fix_loop/report_failure then Fail]]",
-            "[composite review_pr uses review-and-open-pr: review_pr/review_gate, review_pr/open_pr]",
+            "[loop review_loop max 3, passes when steps.review_gate.choice = approve: \
+             review_loop/polish, review_loop/review_gate; on failure report_review then Fail]",
+            "open_pr",
         ]
     );
     let DiagramItem::Step(read_plan) = &diagram.items[0] else {
@@ -1146,6 +1180,10 @@ fn the_fix_issue_workflow_draws_its_composites_and_loop_as_blocks() {
         panic!("a block");
     };
     assert_eq!(fix_loop.title, "Fix until tests pass");
+    let DiagramItem::Block(review_loop) = &diagram.items[2] else {
+        panic!("a block");
+    };
+    assert_eq!(review_loop.title, "Review until approved");
 }
 
 /// Every built-in workflow draws each step a run plans once, in the order it plans them, and

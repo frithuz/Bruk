@@ -61,6 +61,52 @@ the run's end. Inside a loop, a failed step doesn't stop the attempt, and the lo
 judge it; a loop that runs out of attempts fails. See
 [When a step fails](../projects/definitions.md#when-a-step-fails).
 
+## Sending work back from a review
+
+**Request Changes** at an approval gate fails the gate, with the note sent with it as the reason
+(see [Approval gates](../projects/definitions.md#approval-gates)). Outside a loop, that fails the
+run, unless an `on_failure:` takes the failure. Inside a loop, it's a failed step like any other:
+the gate gives `exit_code` 1, `choice` `request_changes` and the note as its `output`, the
+attempt goes on, and the loop judges it. With an exit condition on the gate's `choice` being
+`approve`, or with the gate last and no exit conditions, the attempt doesn't pass, and the next one
+starts, up to the loop's `max_attempts`. Its steps read the note as `{{ loop.previous.<id>.output }}`, `<id>`
+being the gate's, and an agent step gets it in its prompt too, unless the loop's
+`pass_previous_outputs` is `false`. **Approve** passes the attempt, and
+the run goes on after the loop; a loop sent back until it runs out of attempts fails, and its
+`on_failure:` runs. The gate's card in the run's view says which attempt it's waiting in.
+
+```yaml
+  - kind: loop
+    id: review_loop
+    name: Review until approved
+    max_attempts: 3
+    exit_conditions:
+      - { step: review_gate, field: choice, operator: equals, expected: approve }
+    steps:
+      - kind: agent_task
+        id: polish
+        name: Polish for review
+        agent: implementer
+        prompt: |
+          Get the changes ready for review.
+          The reviewer's notes, if any: {{ loop.previous.review_gate.output }}
+      - kind: approval_gate
+        id: review_gate
+        name: Review gate
+        prompt: Review the diff.
+    on_failure:
+      steps:
+        - kind: comment_on_issue
+          id: report_review
+          name: Report review
+          body: "The review didn't pass after 3 rounds."
+```
+
+The built-in **Fix issue** workflow reviews this way. Once its fix passes the tests, the implementer
+gets it ready for review and you review it. Request Changes sends it back to the implementer with
+your note, for another round; Approve opens the pull request. Once you've sent it back three times,
+Bruk says so on the issue, with your last note, and the run fails.
+
 ## Agent steps
 
 Each agent step opens one session with its agent, in the run's working directory, with the step's

@@ -1,6 +1,6 @@
 id: fix-issue
 name: Fix issue
-description: Inspect the issue, plan a fix, iterate until tests pass, pause for review, and open a PR.
+description: Inspect the issue, plan a fix, iterate until tests pass, go round with a reviewer until they approve, and open a PR.
 draft: false
 inputs:
   issue:
@@ -11,7 +11,7 @@ inputs:
     type: string
     required: false
     default: cargo test --workspace
-    description: Verification command run inside the fix loop.
+    description: Verification command run inside the fix loop, and again before each review.
 steps:
   - kind: agent_task
     id: read_plan
@@ -27,9 +27,48 @@ steps:
     with:
       plan: "{{ steps.read_plan.output }}"
       test_command: "{{ inputs.test_command }}"
-  - kind: composite
-    id: review_pr
-    name: Review and open PR
-    uses: review-and-open-pr
-    with:
-      summary: "{{ inputs.run.title }}"
+  # The implementer gets the work ready and a person reviews it. Only Approve passes the attempt:
+  # Request Changes fails the gate, and another attempt starts, whose polish reads the note.
+  - kind: loop
+    id: review_loop
+    name: Review until approved
+    repeat: until_check_passes
+    max_attempts: 3
+    wait_between: none
+    pass_previous_outputs: true
+    discard_file_changes: false
+    exit_conditions:
+      - step: review_gate
+        field: choice
+        operator: equals
+        expected: approve
+    steps:
+      - kind: agent_task
+        id: polish
+        name: Polish for review
+        agent: implementer
+        prompt: |
+          Get the changes ready for review: check them against the plan, keep the diff minimal, and run `{{ inputs.test_command }}` to make sure the tests still pass.
+
+          The plan:
+          {{ steps.read_plan.output }}
+
+          The reviewer's notes on the last round, if any; address each one:
+          {{ loop.previous.review_gate.output }}
+      - kind: approval_gate
+        id: review_gate
+        name: Review gate
+        prompt: "Review the diff. Approve to open a pull request, or request changes with a note for the implementer."
+    # Once the reviewer has sent the work back three times, say so on the issue, and fail.
+    on_failure:
+      steps:
+        - kind: comment_on_issue
+          id: report_review
+          name: Report review
+          body: "The review didn't pass after 3 rounds. The last note:\n\n{{ steps.review_gate.output }}"
+      then: fail
+  - kind: open_pull_request
+    id: open_pr
+    name: Open pull request
+    title: "{{ inputs.run.title }}"
+    body: "Automated changes prepared by Bruk.\n\n{{ inputs.run.title }}"

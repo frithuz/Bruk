@@ -2274,7 +2274,7 @@ fn real_project_loads_layered_agents_bruk_catalog_and_copy_on_edit_saves_yaml() 
     assert!(app.screen().shows("Built-in"));
 
     app.press("id:wfe-header-validate").unwrap();
-    app.wait_for("Valid workflow — 3 steps, ready to run.")
+    app.wait_for("Valid workflow — 5 steps, 1 loop, all exit conditions resolved.")
         .unwrap();
 
     app.press("id:wfe-header-save").unwrap();

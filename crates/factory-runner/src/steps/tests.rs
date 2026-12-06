@@ -349,7 +349,7 @@ fn an_approval_gate_with_choices_takes_only_its_own_and_gives_back_the_one_picke
 
 /// Request Changes fails a gate (BRUK-171): outside a loop with the note as its error; directly
 /// in one with exit code 1, `request_changes` as its `choice` and the note as its `output`, for the
-/// loop's exit conditions to judge.
+/// loop's exit conditions to judge, in the attempt its card says (BRUK-172).
 #[test]
 fn request_changes_fails_a_gate_with_its_note_and_in_a_loop_gives_its_choice() {
     let dir = TempDir::new().unwrap();
@@ -385,6 +385,7 @@ fn request_changes_fails_a_gate_with_its_note_and_in_a_loop_gives_its_choice() {
         "{err:?}"
     );
     assert_eq!(finished(&events), [(0, RunStepStatus::Failed)]);
+    assert_eq!(started(&events), [(0, None)]);
 
     let (result, _, events) = run_alone(
         &request(&dir),
@@ -406,6 +407,8 @@ fn request_changes_fails_a_gate_with_its_note_and_in_a_loop_gives_its_choice() {
     );
     assert_eq!(output(&given.outputs, "review.exit_code"), Some("1"));
     assert_eq!(finished(&events), [(3, RunStepStatus::Failed)]);
+    // In a review loop, its card says which round it waits in (BRUK-172).
+    assert_eq!(started(&events), [(3, Some(1))]);
     assert!(events.iter().any(|event| matches!(
         event,
         RunnerEvent::TranscriptAppended {

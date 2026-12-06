@@ -4170,17 +4170,7 @@ mod tests {
     fn the_builtin_fix_issue_workflow_titles_its_pull_request_with_the_runs_title() {
         let catalog = BrukCatalog::builtin_only();
         let workflow = catalog.resolve_workflow("fix-issue").unwrap();
-        let review = workflow
-            .nodes
-            .iter()
-            .find_map(|node| match node {
-                WorkflowNodeDef::Composite(step) if step.uses == "review-and-open-pr" => Some(step),
-                _ => None,
-            })
-            .unwrap();
-        let open_pr_title = catalog
-            .resolve_composite(&review.uses)
-            .unwrap()
+        let open_pr_title = workflow
             .nodes
             .iter()
             .find_map(|node| match node {
@@ -4189,7 +4179,7 @@ mod tests {
             })
             .unwrap();
 
-        // The run's inputs, then the composite's, as the runner renders them.
+        // The run's inputs, as the runner renders them.
         let run = TemplateContext {
             inputs: BTreeMap::from([
                 (
@@ -4203,19 +4193,8 @@ mod tests {
             ]),
             ..TemplateContext::default()
         };
-        let composite = TemplateContext {
-            inputs: review
-                .with
-                .iter()
-                .map(|(key, expr)| (key.clone(), run.render(expr)))
-                .collect(),
-            ..TemplateContext::default()
-        };
 
-        assert_eq!(
-            composite.render(&open_pr_title),
-            "Issue #7: App crashes on start"
-        );
+        assert_eq!(run.render(&open_pr_title), "Issue #7: App crashes on start");
     }
 
     #[test]
