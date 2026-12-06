@@ -736,14 +736,12 @@ fn resetting_preferences_deletes_the_secrets_only_they_referred_to() {
     app.press("id:prefs-reset-defaults").unwrap();
     app.wait_for("Restored default settings.").unwrap();
 
-    // The token and the manager's secret go, Keychain items and all; the app secret stays.
+    // The token and the manager's secret go, Keychain items and all, on a worker thread; the app
+    // secret stays. Nothing on screen shows the deletes (the Secrets tab isn't open), so wait for
+    // the worker rather than for the screen.
+    factory_store::wait_for_background_jobs();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
-    app.wait_until(
-        "the secrets only preferences referred to are deleted",
-        WAIT,
-        |_| db.list_secrets().unwrap().len() == 1,
-    )
-    .unwrap();
+    assert_eq!(db.list_secrets().unwrap().len(), 1);
     assert_eq!(db.list_secrets().unwrap()[0].id, app_secret);
     assert!(db.get_secret(&op_token).unwrap().is_none());
     assert!(db.get_secret(&manager_token).unwrap().is_none());

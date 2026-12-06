@@ -41,6 +41,7 @@ nsh-base.workspace = true
 nsh-core.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 factory-core.workspace = true
 factory-flags = { workspace = true, features = ["test-override"] }
 # Bruk's own agent modules with the fake ACP agent in place of their agents, for the flows that run

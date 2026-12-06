@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tempfile::TempDir;
 
@@ -23,14 +23,24 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("runner-repo");
-    let pid_file = temp.path().join("sleep.pid");
+    // The step starts a process in the background that waits at a gate the test never opens, and
+    // says its pid. The process holds a pipe open as long as it runs, so the test hears it end.
+    let gate = Gate::new(temp.path().join("background.gate"));
+    let (pid_pipe, gone_pipe) = (
+        temp.path().join("background.pid"),
+        temp.path().join("background.gone"),
+    );
+    let pid = read_fifo_in_background(&pid_pipe);
+    let gone = read_fifo_in_background(&gone_pipe);
 
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/long-check.yaml"),
         format!(
-            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: 'sleep 30 & echo $! > {}; wait'\n",
-            pid_file.display()
+            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: '(read _ < {}) > {} & echo $! > {}; wait'\n",
+            gate.path().display(),
+            gone_pipe.display(),
+            pid_pipe.display()
         ),
     )
     .unwrap();
@@ -53,17 +63,13 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
     app.press("id:wfo-run-start").unwrap();
 
     // The step's command is running, with a process of its own in the background.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let pid = loop {
-        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
-        if !pid.trim().is_empty() {
-            break pid.trim().to_owned();
-        }
-        assert!(Instant::now() < deadline, "the shell step never started");
-        app.idle(Duration::from_millis(100)).unwrap();
-    };
-    assert!(running(&pid));
-    app.idle(Duration::from_millis(300)).unwrap();
+    let pid = pid
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the shell step never started");
+    let pid = pid.trim();
+    assert!(running(pid));
+    factory_store::wait_for_background_jobs();
+    app.catch_up();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     assert!(db.list_all_workflow_runs().unwrap().is_empty());
 
@@ -98,12 +104,6 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
     assert_view_rebuilds_from_history(&db_path, run);
 
     // What the step started went with Bruk, the background process included.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while running(&pid) {
-        assert!(
-            Instant::now() < deadline,
-            "quitting left the step's background process running"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    gone.recv_timeout(Duration::from_secs(5))
+        .expect("quitting left the step's background process running");
 }

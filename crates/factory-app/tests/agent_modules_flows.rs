@@ -11,11 +11,11 @@ mod common;
 
 use std::{
     io::{BufRead, BufReader, Write},
+    ops::{Deref, DerefMut},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    thread,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -59,6 +59,8 @@ const CHECK: &str = "id:prefs-claude-module-check";
 const LOGIN_URL: &str = "https://fake.example.com/login";
 const DEVICE_URL: &str = "https://fake.example.com/device";
 const WAIT: Duration = Duration::from_secs(10);
+/// How long a wait for something off screen waits for the app to draw before it looks again.
+const LOOK: Duration = Duration::from_millis(10);
 /// The secret the fake keeps an API key it signs in with as.
 const KEPT_KEY: &str = "api-key";
 
@@ -153,7 +155,41 @@ struct OpenedSession {
 type Script = Arc<dyn Fn(&Turn<'_>) -> PromptOutcome + Send + Sync>;
 
 #[derive(Clone, Default)]
-struct Fake(Arc<Mutex<FakeState>>);
+struct Fake(Arc<Shared>);
+
+/// The fake's state, and what wakes whoever waits for it to change.
+#[derive(Default)]
+struct Shared {
+    state: Mutex<FakeState>,
+    changed: Condvar,
+}
+
+/// The fake's state, locked: let go, it wakes whoever waits for it to change
+/// ([`Fake::wait_until`]), so the test and the fake needn't look again and again.
+struct StateGuard<'a> {
+    state: MutexGuard<'a, FakeState>,
+    changed: &'a Condvar,
+}
+
+impl Deref for StateGuard<'_> {
+    type Target = FakeState;
+
+    fn deref(&self) -> &FakeState {
+        &self.state
+    }
+}
+
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut FakeState {
+        &mut self.state
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        self.changed.notify_all();
+    }
+}
 
 impl Fake {
     fn installed(version: &str) -> Self {
@@ -186,8 +222,46 @@ impl Fake {
         self.state().script = Some(Arc::new(script));
     }
 
-    fn state(&self) -> MutexGuard<'_, FakeState> {
-        lock(&self.0)
+    fn state(&self) -> StateGuard<'_> {
+        StateGuard {
+            state: lock(&self.0.state),
+            changed: &self.0.changed,
+        }
+    }
+
+    /// Waits until `done` holds for the fake's state, `timeout` at most, or until `cancel` is
+    /// cancelled: whether `done` holds.
+    fn wait_until(
+        &self,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+        done: impl Fn(&FakeState) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        // Cancelling wakes the wait too.
+        let _woken_by_cancel = cancel.map(|cancel| {
+            let shared = Arc::clone(&self.0);
+            cancel.on_cancel(move || {
+                let _state = lock(&shared.state);
+                shared.changed.notify_all();
+            })
+        });
+        let mut state = lock(&self.0.state);
+        loop {
+            if done(&state) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || cancel.is_some_and(CancelToken::is_cancelled) {
+                return false;
+            }
+            state = self
+                .0
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 
     /// The text of each prompt sent, in order.
@@ -305,14 +379,16 @@ struct FakeAgent(Fake);
 impl FakeAgent {
     /// Waits until the test lets the sign-in finish, or Cancel is pressed.
     fn wait_for_sign_in(&self, cancel: &CancelToken) -> Result<(), ModuleError> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !self.0.state().finish_sign_in {
-            if cancel.is_cancelled() || Instant::now() > deadline {
-                return Err(ModuleError::Cancelled);
-            }
-            thread::sleep(Duration::from_millis(20));
+        if self
+            .0
+            .wait_until(Duration::from_secs(30), Some(cancel), |state| {
+                state.finish_sign_in
+            })
+        {
+            Ok(())
+        } else {
+            Err(ModuleError::Cancelled)
         }
-        Ok(())
     }
 
     fn signed_in_as(&self, account: &str) -> AuthStatus {
@@ -509,10 +585,8 @@ impl AgentProvider for FakeAgent {
         };
         if hold {
             self.0.state().holding = true;
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !self.0.state().release_status && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(20));
-            }
+            self.0
+                .wait_until(Duration::from_secs(30), None, |state| state.release_status);
             self.0.state().holding = false;
         }
         Ok(status)
@@ -534,12 +608,13 @@ impl AgentProvider for FakeAgent {
             50 * 1024 * 1024,
             Some(100 * 1024 * 1024),
         ));
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !self.0.state().finish_install {
-            if cancel.is_cancelled() || Instant::now() > deadline {
-                return Err(ModuleError::Cancelled);
-            }
-            thread::sleep(Duration::from_millis(20));
+        if !self
+            .0
+            .wait_until(Duration::from_secs(30), Some(cancel), |state| {
+                state.finish_install
+            })
+        {
+            return Err(ModuleError::Cancelled);
         }
         {
             let mut state = self.0.state();
@@ -799,10 +874,8 @@ impl Turn<'_> {
     /// Waits until the test sets `release_turn`, as a long reply would.
     fn hold(&self) {
         self.fake.state().turn_held = true;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !self.fake.state().release_turn && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
+        self.fake
+            .wait_until(Duration::from_secs(30), None, |state| state.release_turn);
         let mut state = self.fake.state();
         state.turn_held = false;
         state.release_turn = false;
@@ -1018,9 +1091,9 @@ fn open_module_page(db_path: PathBuf) -> Headless {
     app.press_key("mod+,").unwrap();
     app.wait_for_within("id:prefs-claude-module-install", WAIT)
         .unwrap();
-    // Claude is checked at launch and again as its page opens; let what those find redraw the
-    // page before anything is pressed (see `select_provider`).
-    app.idle(Duration::from_millis(750)).unwrap();
+    // Claude is checked at launch; let what that and reading the page find redraw it before
+    // anything is pressed (see `select_provider`).
+    settle_background_jobs(&mut app);
     app
 }
 
@@ -1079,24 +1152,22 @@ fn add_origin(dir: &Path, origin: &Path) {
     git(dir, &["push", "-u", "origin", "main"]);
 }
 
-/// Presses `selector` until `then` shows: a redraw landing mid-press drops the press.
-fn press_until(app: &mut Headless, selector: &str, then: &str) {
-    for _ in 0..5 {
-        app.wait_for_within(selector, WAIT).unwrap();
-        app.press(selector).unwrap();
-        if app.wait_for_within(then, Duration::from_secs(1)).is_ok() {
-            return;
-        }
-    }
+/// Presses `selector` once it shows and what the app's background jobs found has been drawn,
+/// and waits for `then` to show. Never while the fake holds a status check (see
+/// `settle_background_jobs`): press it directly then.
+fn press_for(app: &mut Headless, selector: &str, then: &str) {
+    app.wait_for_within(selector, WAIT).unwrap();
+    settle_background_jobs(app);
+    app.press(selector).unwrap();
     app.wait_for_within(then, WAIT).unwrap();
 }
 
-/// Waits until `done` holds, letting the app run meanwhile.
+/// Waits until `done` holds, applying what the app draws between looks.
 fn wait_until(app: &mut Headless, what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !done() {
         assert!(Instant::now() < deadline, "{what} never happened");
-        app.idle(Duration::from_millis(50)).unwrap();
+        app.next_change(LOOK).unwrap();
     }
 }
 
@@ -1146,7 +1217,7 @@ fn wait_for_saved(app: &mut Headless, fake: &Fake, field: &str, expected: Value)
             "{field} was never saved as {expected}: {:?}",
             fake.saved()
         );
-        app.idle(Duration::from_millis(50)).unwrap();
+        app.next_change(LOOK).unwrap();
     }
 }
 
@@ -1191,7 +1262,7 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
     assert!(!app.shows("Gateway URL"), "hidden until the gateway is on");
 
     // A choice, grouped and with what each option is for.
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-setting-model",
         "id:prefs-claude-setting-model-option-haiku",
@@ -1205,7 +1276,7 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
         .unwrap();
 
     // A model the list doesn't have can be typed in.
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-setting-model",
         "id:prefs-claude-setting-model-custom",
@@ -1217,7 +1288,7 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
     wait_for_saved(&mut app, &fake, "model", json!("claude-test-9"));
 
     // Switches save at once, and fields shown only when another is set appear.
-    press_until(
+    press_for(
         &mut app,
         "role:button[Use a gateway]",
         "id:prefs-claude-setting-gateway",
@@ -1281,7 +1352,7 @@ fn a_saved_value_the_agent_no_longer_offers_doesnt_stop_the_page_saving() {
     app.press("id:prefs-claude-setting-action-redetect")
         .unwrap();
     app.wait_for_within(HINT, WAIT).unwrap();
-    app.idle(Duration::from_millis(250)).unwrap();
+    settle_background_jobs(&mut app);
 
     // Another field saves, and the level stays.
     app.press("role:button[Fast mode]").unwrap();
@@ -1295,7 +1366,7 @@ fn a_saved_value_the_agent_no_longer_offers_doesnt_stop_the_page_saving() {
     );
 
     // A level the agent offers replaces it.
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-setting-effort",
         "id:prefs-claude-setting-effort-option-high",
@@ -1316,7 +1387,7 @@ fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
     app.wait_for_within("Not signed in", WAIT).unwrap();
 
     // A browser login the agent didn't open itself: Bruk opens it once and shows it.
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-sign-in-browser",
         "id:prefs-claude-module-sign-in-url",
@@ -1335,7 +1406,7 @@ fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
     assert!(fake.state().account.is_none());
 
     // A device code, which the test then lets finish.
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-sign-in-device",
         "id:prefs-claude-module-device-code",
@@ -1353,13 +1424,13 @@ fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
     app.wait_for_within("Max", WAIT).unwrap();
     app.wait_for_within("Ready", WAIT).unwrap();
     // Let the status read after signing in land before pressing anything.
-    app.idle(Duration::from_millis(500)).unwrap();
+    settle_background_jobs(&mut app);
 
     // Signing out says what it does to a linked login, and asks first.
     assert!(
         app.shows("Bruk uses your own Claude login, linked into its folder rather than copied.")
     );
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-sign-out",
         "id:prefs-claude-module-sign-out-confirm",
@@ -1399,7 +1470,7 @@ fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_
     // A login kept machine-wide is shared with the other apps that run the agent, not with the
     // user's own copy of it.
     assert!(app.shows("Other apps on this Mac that run the same Claude server share this login."));
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-sign-out",
         "id:prefs-claude-module-sign-out-confirm",
@@ -1413,7 +1484,7 @@ fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_
     // The agent can't say whether it is still signed in: the page says so and why, and offers
     // signing in again as well as signing out, which still signs the other apps out too.
     fake.state().unverified = true;
-    press_until(
+    press_for(
         &mut app,
         CHECK,
         "Found Claude 1.2.0. The agent can't say whether it is still signed in.",
@@ -1421,7 +1492,7 @@ fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_
     app.wait_for_within("Sign-in unknown", WAIT).unwrap();
     app.wait_for_within("id:prefs-claude-module-sign-in-browser", WAIT)
         .unwrap();
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-sign-out",
         "id:prefs-claude-module-sign-out-confirm",
@@ -1458,7 +1529,7 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
     }
 
     // Installing shows its progress, and can be cancelled.
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-install-button",
         "id:prefs-claude-module-install-progress",
@@ -1469,7 +1540,7 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
         .unwrap();
     assert!(fake.state().installed.is_none());
 
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-install-button",
         "id:prefs-claude-module-install-progress",
@@ -1478,29 +1549,29 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
     app.wait_for_within("Claude 1.2.0 is installed.", WAIT)
         .unwrap();
     // An install reads the status again afterwards; let it land before pressing anything.
-    app.idle(Duration::from_millis(500)).unwrap();
+    settle_background_jobs(&mut app);
 
     // Updates: checked, offered, kept back while pinned, and rolled back.
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-check-updates",
         "Claude 1.3.0 is available.",
     );
     app.wait_for_within("id:prefs-claude-module-update", WAIT)
         .unwrap();
-    app.idle(Duration::from_millis(500)).unwrap();
-    press_until(
+    settle_background_jobs(&mut app);
+    press_for(
         &mut app,
         "id:prefs-claude-module-pin",
         "1.2.0 (kept at this version)",
     );
     assert!(!app.shows("Update to 1.3.0"));
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-unpin",
         "id:prefs-claude-module-update",
     );
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-update",
         "id:prefs-claude-module-install-progress",
@@ -1508,9 +1579,9 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
     fake.state().finish_install = true;
     app.wait_for_within("Claude 1.3.0 is installed.", WAIT)
         .unwrap();
-    app.idle(Duration::from_millis(500)).unwrap();
+    settle_background_jobs(&mut app);
 
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-rollback",
         "id:prefs-claude-module-rollback-confirm",
@@ -1530,9 +1601,9 @@ fn checking_again_says_what_the_module_found_and_saves_it() {
     let db_path = temp.path().join("factory.db");
     let mut app = open_module_page(db_path.clone());
     app.wait_for_within("Not signed in", WAIT).unwrap();
-    app.idle(Duration::from_millis(500)).unwrap();
+    settle_background_jobs(&mut app);
 
-    press_until(
+    press_for(
         &mut app,
         CHECK,
         "Found Claude 1.2.0, but it isn\u{2019}t signed in.",
@@ -1540,7 +1611,7 @@ fn checking_again_says_what_the_module_found_and_saves_it() {
 
     // Signed in outside Bruk: checking again finds it, the agent's row says so, and it's saved.
     fake.state().account = Some("me@example.com".to_owned());
-    press_until(
+    press_for(
         &mut app,
         CHECK,
         "Verified Claude 1.2.0, signed in as me@example.com.",
@@ -1567,31 +1638,56 @@ fn an_older_status_answer_doesnt_replace_a_newer_one() {
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
     app.wait_for_within("Not signed in", WAIT).unwrap();
-    app.idle(Duration::from_millis(500)).unwrap();
+    settle_background_jobs(&mut app);
 
     // A check that finds the agent signed out answers slowly...
     fake.state().hold_next_status = true;
-    press_until(&mut app, CHECK, "Checking\u{2026}");
+    app.press(CHECK).unwrap();
+    app.wait_for_within("Checking\u{2026}", WAIT).unwrap();
     wait_until(&mut app, "the slow check starting", || fake.state().holding);
 
     // ...and is overtaken by one that finds it signed in.
     fake.state().account = Some("me@example.com".to_owned());
-    press_until(
-        &mut app,
-        CHECK,
-        "Verified Claude 1.2.0, signed in as me@example.com.",
-    );
+    app.press(CHECK).unwrap();
+    app.wait_for_within("Verified Claude 1.2.0, signed in as me@example.com.", WAIT)
+        .unwrap();
     app.wait_for_within("Ready", WAIT).unwrap();
 
     // The slow answer lands last and is dropped.
     fake.state().release_status = true;
-    wait_until(&mut app, "the slow check answering", || {
-        !fake.state().holding
-    });
-    app.idle(Duration::from_millis(500)).unwrap();
+    settle_background_jobs(&mut app);
+    assert!(!fake.state().holding);
     assert!(app.shows("Ready"));
     assert!(app.shows("Verified Claude 1.2.0, signed in as me@example.com."));
     assert!(!app.shows("Found Claude 1.2.0, but it isn\u{2019}t signed in."));
+}
+
+/// Opened while the check at launch is still out, an agent's page takes its status from that
+/// check rather than asking the module again; Check Again still asks.
+#[test]
+fn a_page_opened_during_the_launch_check_doesnt_check_the_agent_again() {
+    let fake = Fake::ready();
+    fake.state().hold_next_status = true;
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    wait_until(&mut app, "checking Claude at launch", || {
+        fake.state().holding
+    });
+
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within("A fake Claude for UI tests.", WAIT)
+        .unwrap();
+    app.wait_for_within("Checking\u{2026}", WAIT).unwrap();
+    fake.state().release_status = true;
+    settle_background_jobs(&mut app);
+    app.wait_for_within("Ready", WAIT).unwrap();
+    assert_eq!(fake.state().status_calls, 1);
+
+    app.press(CHECK).unwrap();
+    app.wait_for_within("Verified Claude 1.2.0, signed in as me@example.com.", WAIT)
+        .unwrap();
+    assert_eq!(fake.state().status_calls, 2);
 }
 
 #[test]
@@ -1642,7 +1738,7 @@ fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
     };
 
     let calls = fake.state().status_calls;
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-install-button",
         "id:prefs-claude-module-install-progress",
@@ -1653,7 +1749,7 @@ fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
     wait_until(&mut app, "checking again after installing", || {
         fake.state().status_calls > calls && saved_check(&db_path) == Some(signed_out.clone())
     });
-    app.idle(Duration::from_millis(500)).unwrap();
+    settle_background_jobs(&mut app);
 
     let calls = fake.state().status_calls;
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
@@ -1666,10 +1762,10 @@ fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
     wait_until(&mut app, "checking again after signing in", || {
         fake.state().status_calls > calls && saved_check(&db_path) == Some(ready_as("API key user"))
     });
-    app.idle(Duration::from_millis(500)).unwrap();
+    settle_background_jobs(&mut app);
 
     let calls = fake.state().status_calls;
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-module-sign-out",
         "id:prefs-claude-module-sign-out-confirm",
@@ -1696,7 +1792,7 @@ fn sign_in_with_key(app: &mut Headless, fake: &Fake) {
         .unwrap();
     assert_eq!(fake.kept_key().as_deref(), Some("sk-test-123"));
     // Let the status read after signing in land before pressing anything.
-    app.idle(Duration::from_millis(500)).unwrap();
+    settle_background_jobs(app);
 }
 
 /// Adds Claude again from an empty Settings › Providers and waits for its page to say it isn't
@@ -1724,7 +1820,7 @@ fn removing_an_agent_deletes_the_key_its_module_keeps_so_added_again_it_isnt_sig
     let mut app = open_module_page(temp.path().join("factory.db"));
     sign_in_with_key(&mut app, &fake);
 
-    press_until(
+    press_for(
         &mut app,
         "id:prefs-claude-remove",
         "id:prefs-claude-confirm-remove",
@@ -1831,7 +1927,7 @@ fn the_models_an_agents_module_lists_are_offered_for_a_new_chat() {
         saved_check(&db_path) == Some(ready_as("me@example.com"))
     });
     open_chats_for(&mut app, "models-repo", &repo_dir);
-    press_until(&mut app, "id:chat-new-model", "role:option[Fake Model 9]");
+    press_for(&mut app, "id:chat-new-model", "role:option[Fake Model 9]");
     app.press("role:option[Fake Model 9]").unwrap();
     app.wait_for_gone("role:option[Fake Model 9]", WAIT)
         .unwrap();
@@ -1869,7 +1965,7 @@ fn a_chat_whose_session_didnt_open_tries_again() {
     assert!(!app.screen().matches("id:chat-mcp-start-without").unwrap());
     let shown = app.screen().count("text:Look something up").unwrap();
 
-    press_until(&mut app, "id:chat-try-again", "Hello without broken.");
+    press_for(&mut app, "id:chat-try-again", "Hello without broken.");
     assert!(!app.screen().matches("id:chat-try-again").unwrap());
     assert_eq!(
         app.screen().count("text:Look something up").unwrap(),
@@ -1923,7 +2019,7 @@ fn a_step_whose_servers_fail_starts_without_the_one_chosen() {
     assert!(app.screen().shows("Start Without All of Them"));
 
     // Without `slow`, the step starts again with `stuck`, which works this time.
-    press_until(
+    press_for(
         &mut app,
         "id:wf-mcp-start-without-one >> nth=0",
         "Completed 'look-it-up' (1 step)",
@@ -1963,7 +2059,7 @@ fn a_step_whose_session_didnt_open_tries_again() {
             .shows("Claude didn't open the session within 60 s. Try again, or stop the run.")
     );
     assert!(!app.screen().matches("id:wf-mcp-start-without").unwrap());
-    press_until(
+    press_for(
         &mut app,
         "id:wf-open-try-again",
         "Completed 'review-it' (3 steps)",
@@ -2008,7 +2104,7 @@ fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
     let shown = app.screen().count("text:Look something up").unwrap();
 
     // Start Without It leaves the server out and sends the message again.
-    press_until(
+    press_for(
         &mut app,
         "id:chat-mcp-start-without",
         "Hello without broken.",
@@ -2037,7 +2133,7 @@ fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
         app.screen()
             .shows("This chat starts without MCP server 'broken'.")
     );
-    press_until(
+    press_for(
         &mut app,
         "id:chat-add-back-mcp-broken",
         "This chat starts with MCP server 'broken' again from now on.",
@@ -2052,6 +2148,34 @@ fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
         fake.state().session_servers.last(),
         Some(&vec!["broken".to_owned(), "ok".to_owned()])
     );
+}
+
+/// An issue source whose module Bruk doesn't load is read once as Issues & intake shows it: the
+/// failed read, which draws the page again, doesn't have it read again and again.
+#[test]
+fn an_issue_source_that_cant_be_read_isnt_read_again_and_again() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let repo_dir = temp.path().join("no-source");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    link_project(&mut app, "no-source", &repo_dir);
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for_within("id:ps-source-unavailable", WAIT)
+        .unwrap();
+
+    // Every background job ends: none keeps reading the page. Waited for on a thread of its own,
+    // so a page read again and again fails the test rather than hanging it.
+    let (settled, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        factory_store::wait_for_background_jobs();
+        let _ = settled.send(());
+    });
+    done.recv_timeout(WAIT)
+        .expect("the source's page is read again and again");
+    app.catch_up();
+    assert!(app.screen().matches("id:ps-source-unavailable").unwrap());
 }
 
 #[test]
@@ -2076,7 +2200,7 @@ fn a_chat_asks_before_reaching_a_host_the_project_doesnt_trust() {
 
     // The project asks about hosts it doesn't trust, and trusts one.
     app.press_key("mod+shift+,").unwrap();
-    press_until(
+    press_for(
         &mut app,
         "id:ps-tab-agents-limits",
         "Network & sandbox escapes",
@@ -2099,7 +2223,7 @@ fn a_chat_asks_before_reaching_a_host_the_project_doesnt_trust() {
     app.clear("id:ps-trusted-host-input").unwrap();
     app.type_text("id:ps-trusted-host-input", "registry.npmjs.org")
         .unwrap();
-    press_until(
+    press_for(
         &mut app,
         "id:ps-trusted-host-add",
         "Trusted registry.npmjs.org.",
@@ -2119,7 +2243,7 @@ fn a_chat_asks_before_reaching_a_host_the_project_doesnt_trust() {
     assert!(app.screen().shows("Claude is waiting for your answer…"));
     assert!(!app.screen().matches("id:chat-permission-warning").unwrap());
     assert!(!app.screen().shows("Always"));
-    press_until(
+    press_for(
         &mut app,
         "id:chat-permission-allow-once",
         "Fetched it once.",
@@ -2724,7 +2848,10 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
         .unwrap();
     factory_store::flush_chat_saves();
     assert!(db.list_chat_sessions().unwrap().is_empty());
-    app.idle(Duration::from_millis(300)).unwrap();
+    // Its removal waits for the turn, which the fake holds, so it is looked at now rather than
+    // after the background jobs: one is that removal. The agent finding it still there once let
+    // go says it stayed.
+    app.catch_up();
     assert!(worktree.is_dir());
     fake.state().release_turn = true;
     wait_until(&mut app, "removing the chat's folder", || {
@@ -3186,7 +3313,7 @@ fn antigravity_chats_stream_live_context_and_token_use() {
     assert!(!app.screen().matches("id:chat-new-provider-codex").unwrap());
 
     // The Effort picker offers the levels Claude's settings page has.
-    press_until(&mut app, "id:chat-new-effort", "role:option[Maximum]");
+    press_for(&mut app, "id:chat-new-effort", "role:option[Maximum]");
     assert!(!app.screen().matches("role:option[Medium]").unwrap());
     app.press("role:option[Maximum]").unwrap();
     app.wait_for_gone("role:option[Maximum]", WAIT).unwrap();
@@ -3201,7 +3328,7 @@ fn antigravity_chats_stream_live_context_and_token_use() {
     }
     app.wait_for_gone("Maximum", WAIT).unwrap();
     assert!(app.screen().matches("id:chat-new-model").unwrap());
-    press_until(&mut app, "id:chat-new-effort", "role:option[Medium]");
+    press_for(&mut app, "id:chat-new-effort", "role:option[Medium]");
     assert!(!app.screen().matches("role:option[Maximum]").unwrap());
     app.press("role:option[Extra high]").unwrap();
     app.wait_for_gone("role:option[Medium]", WAIT).unwrap();
@@ -3493,7 +3620,7 @@ fn project_settings_leaves_out_an_agent_whose_module_is_turned_off() {
 
     // Claude is listed while its module is on.
     app.press_key("mod+shift+,").unwrap();
-    press_until(&mut app, "id:ps-tab-providers", "Available accounts");
+    press_for(&mut app, "id:ps-tab-providers", "Available accounts");
     app.wait_until("Project Settings to list Claude", WAIT, |screen| {
         project_settings_accounts(screen) == 1
     })
@@ -3705,8 +3832,8 @@ fn check_claude_again(app: &mut Headless, found: &str) {
     app.press_key("mod+,").unwrap();
     app.wait_for_within(CHECK, WAIT).unwrap();
     // Claude is checked as its page opens; let that land before Check Again is pressed.
-    app.idle(Duration::from_millis(750)).unwrap();
-    press_until(app, CHECK, found);
+    settle_background_jobs(app);
+    press_for(app, CHECK, found);
     app.press_window_close("preferences").unwrap();
 }
 
@@ -3716,8 +3843,8 @@ fn sign_claude_out(app: &mut Headless, db_path: &Path) {
     app.press_key("mod+,").unwrap();
     app.wait_for_within("id:prefs-claude-module-sign-out", WAIT)
         .unwrap();
-    app.idle(Duration::from_millis(750)).unwrap();
-    press_until(
+    settle_background_jobs(app);
+    press_for(
         app,
         "id:prefs-claude-module-sign-out",
         "id:prefs-claude-module-sign-out-confirm",
@@ -3810,8 +3937,8 @@ fn a_chat_freezes_while_its_agent_is_removed_and_goes_on_once_its_added_again() 
 
     app.press_key("mod+,").unwrap();
     app.wait_for_within("id:prefs-claude-remove", WAIT).unwrap();
-    app.idle(Duration::from_millis(750)).unwrap();
-    press_until(
+    settle_background_jobs(&mut app);
+    press_for(
         &mut app,
         "id:prefs-claude-remove",
         "id:prefs-claude-confirm-remove",
@@ -3857,7 +3984,7 @@ fn a_chat_freezes_once_its_agent_stops_listing_its_model_and_goes_on_once_its_li
         saved_check(&db_path) == Some(ready_as("me@example.com"))
     });
     open_chats_for(&mut app, "frozen-model", &repo_dir);
-    press_until(&mut app, "id:chat-new-model", "role:option[Fake Model 9]");
+    press_for(&mut app, "id:chat-new-model", "role:option[Fake Model 9]");
     app.press("role:option[Fake Model 9]").unwrap();
     app.wait_for_gone("role:option[Fake Model 9]", WAIT)
         .unwrap();
@@ -3923,7 +4050,7 @@ fn a_chat_needs_sign_in_while_its_agent_is_signed_out_and_goes_on_once_its_signe
     app.press("id:chat-locked-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    app.idle(Duration::from_millis(750)).unwrap();
+    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -3941,7 +4068,7 @@ fn a_chat_needs_sign_in_while_its_agent_is_signed_out_and_goes_on_once_its_signe
     let calls = fake.state().status_calls;
     app.press("id:chat-new-btn").unwrap();
     app.wait_for_gone("id:chat-locked-banner", WAIT).unwrap();
-    press_until(
+    press_for(
         &mut app,
         &format!("id:chat-row-{chat_id}"),
         "Claude · 2 messages",
@@ -4051,7 +4178,7 @@ fn a_chat_turn_that_finds_its_agent_signed_out_freezes_it_and_holds_back_its_wor
 
     // Signed in again, the chat goes on.
     app.press("id:sidebar-chats-1").unwrap();
-    press_until(
+    press_for(
         &mut app,
         &format!("id:chat-row-{chat_id}"),
         "id:chat-locked-open-agent",
@@ -4059,7 +4186,7 @@ fn a_chat_turn_that_finds_its_agent_signed_out_freezes_it_and_holds_back_its_wor
     app.press("id:chat-locked-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    app.idle(Duration::from_millis(750)).unwrap();
+    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -4458,7 +4585,7 @@ fn a_run_needs_sign_in_before_a_step_whose_agent_is_signed_out_and_goes_on_once_
     app.press("id:wf-held-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    app.idle(Duration::from_millis(750)).unwrap();
+    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -4526,7 +4653,7 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
     app.press("id:wf-held-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    app.idle(Duration::from_millis(750)).unwrap();
+    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -4580,14 +4707,18 @@ fn start_run_that_finds_claude_signed_out(app: &mut Headless) {
 /// Approves run #1's gate, Check, from the Inbox.
 fn approve_check_in_inbox(app: &mut Headless) {
     app.press("id:sidebar-inbox-btn").unwrap();
-    press_until(app, "label:Select Check", "id:inbox-approve-review");
+    // Pressed directly: a test may hold Claude's check meanwhile.
+    app.wait_for_within("label:Select Check", WAIT).unwrap();
+    app.press("label:Select Check").unwrap();
+    app.wait_for_within("id:inbox-approve-review", WAIT)
+        .unwrap();
     app.press("id:inbox-approve-review").unwrap();
 }
 
 /// Opens held run #`number` from its Inbox item.
 fn open_held_run_from_inbox(app: &mut Headless, number: u32) {
     app.press("id:sidebar-inbox-btn").unwrap();
-    press_until(
+    press_for(
         app,
         &format!("label:/^Select Run #{number} /"),
         "id:inbox-held-open-run",
@@ -4693,7 +4824,7 @@ fn a_sign_out_the_check_confirms_holds_other_runs_before_their_next_step_until_s
     app.press("id:wf-held-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    app.idle(Duration::from_millis(750)).unwrap();
+    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -4855,7 +4986,7 @@ fn stop_run_ends_a_held_run() {
         factory_core::RunExecutionState::Stopped
     );
     app.press("id:sidebar-inbox-btn").unwrap();
-    app.idle(Duration::from_millis(300)).unwrap();
+    app.wait_for_within("id:inbox-empty-state", WAIT).unwrap();
     assert!(!app.screen().shows("Run #1 is frozen"));
 }
 
@@ -5166,7 +5297,7 @@ fn an_issue_for_a_workflow_whose_agent_is_signed_out_waits_until_its_signed_in()
     app.press("id:wq-inspector-held-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    app.idle(Duration::from_millis(750)).unwrap();
+    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -5180,7 +5311,7 @@ fn an_issue_for_a_workflow_whose_agent_is_signed_out_waits_until_its_signed_in()
 fn pick_fake_model_9(app: &mut Headless) {
     app.wait_for_within("id:chat-new-provider-claude", WAIT)
         .unwrap();
-    press_until(app, "id:chat-new-model", "role:option[Fake Model 9]");
+    press_for(app, "id:chat-new-model", "role:option[Fake Model 9]");
     app.press("role:option[Fake Model 9]").unwrap();
     app.wait_for_gone("role:option[Fake Model 9]", WAIT)
         .unwrap();
@@ -5322,7 +5453,7 @@ fn a_modules_definitions_join_the_project_with_its_badge_until_it_is_turned_off(
 
     // A new chat can pick the module's agent, which says whose it is.
     open_chats_for(&mut app, "kit-repo", &repo_dir);
-    press_until(
+    press_for(
         &mut app,
         "id:chat-new-agent",
         "role:option[Security reviewer (Module · Review Kit)]",
@@ -5567,7 +5698,7 @@ fn write_delegate_workflow(repo_dir: &Path) {
 /// Has the open project ask about hosts it doesn't trust (Project Settings › Agents & limits).
 fn ask_about_untrusted_hosts(app: &mut Headless) {
     app.press_key("mod+shift+,").unwrap();
-    press_until(app, "id:ps-tab-agents-limits", "Network & sandbox escapes");
+    press_for(app, "id:ps-tab-agents-limits", "Network & sandbox escapes");
     app.press("id:ps-network-requests-ask").unwrap();
 }
 
@@ -5876,7 +6007,7 @@ fn a_chats_subagents_show_in_the_chat_and_stay_with_it() {
         ask_about_untrusted_hosts(&mut app);
         app.press("id:sidebar-chats-1").unwrap();
         app.wait_for("Chat with an agent in lead-chat").unwrap();
-        press_until(&mut app, "id:chat-new-agent", "role:option[Lead]");
+        press_for(&mut app, "id:chat-new-agent", "role:option[Lead]");
         app.press("role:option[Lead]").unwrap();
         app.wait_for_gone("role:option[Lead]", WAIT).unwrap();
         app.type_text("id:chat-composer-input", "Lead the work.")
@@ -5916,7 +6047,7 @@ fn a_chats_subagents_show_in_the_chat_and_stay_with_it() {
             app.screen()
                 .shows("Allow Claude's subagent Helper (helper-2) to reach api.example.com?")
         );
-        press_until(
+        press_for(
             &mut app,
             "id:chat-permission-allow-once",
             "Both parts are in.",
@@ -6001,7 +6132,7 @@ fn validating_a_workflow_warns_about_subagents_that_run_otherwise_than_written()
     app.press("id:wfo-inspector-edit").unwrap();
 
     // Claude's models fill in once its check at launch is through.
-    press_until(
+    press_for(
         &mut app,
         "id:wfe-header-validate",
         "Valid workflow — 1 steps, ready to run, with 2 warnings.",
@@ -6080,7 +6211,7 @@ fn a_running_step_agrees_with_validate_about_its_subagents_models() {
     app.wait_for_within("id:wfo-row-delegate", WAIT).unwrap();
     app.press("id:wfo-row-delegate").unwrap();
     app.press("id:wfo-inspector-edit").unwrap();
-    press_until(
+    press_for(
         &mut app,
         "id:wfe-header-validate",
         "Valid workflow — 1 steps, ready to run, with 1 warning.",
@@ -6115,14 +6246,11 @@ fn a_running_step_agrees_with_validate_about_its_subagents_models() {
 /// The fake module's context, once the module host has started it, to post notifications as the
 /// module does.
 fn module_context(fake: &Fake) -> ModuleContext {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        if let Some(ctx) = fake.state().ctx.clone() {
-            return ctx;
-        }
-        assert!(Instant::now() < deadline, "the fake module never started");
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        fake.wait_until(WAIT, None, |state| state.ctx.is_some()),
+        "the fake module never started"
+    );
+    fake.state().ctx.clone().expect("the module has started")
 }
 
 /// What the fake Claude module posts when Claude can't find Node.js.
@@ -6153,7 +6281,7 @@ fn what_a_module_posts_waits_in_inbox_setup_until_it_is_cleared_dismissed_or_tur
     // It waits in Inbox › Setup, with the module's badge rather than an agent's, what the module
     // wrote, and its action as a button.
     app.press("id:sidebar-inbox-btn").unwrap();
-    press_until(
+    press_for(
         &mut app,
         "label:Select Claude needs Node.js",
         "id:inbox-module-notice",
@@ -6203,7 +6331,7 @@ fn what_a_module_posts_waits_in_inbox_setup_until_it_is_cleared_dismissed_or_tur
                 )),
         )
         .unwrap();
-    press_until(
+    press_for(
         &mut app,
         "label:Select Finish setting Claude up",
         "role:button[Open the Guide]",
@@ -6221,7 +6349,7 @@ fn what_a_module_posts_waits_in_inbox_setup_until_it_is_cleared_dismissed_or_tur
         .unwrap();
 
     // Dismissed, it goes, and comes back only when the module posts it again.
-    press_until(
+    press_for(
         &mut app,
         "label:Select Finish setting Claude up",
         "role:button[Open the Guide]",
@@ -6300,7 +6428,7 @@ fn openrouters_item_about_a_missing_key_shows_in_the_inbox_until_a_key_is_picked
     // A Model call step with no key picked fails, and OpenRouter's item says where to pick one.
     start_run(&mut app, "ask");
     app.press("id:sidebar-inbox-btn").unwrap();
-    press_until(
+    press_for(
         &mut app,
         "label:Select OpenRouter needs an API key",
         "id:inbox-module-notice",

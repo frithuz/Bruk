@@ -64,7 +64,17 @@ fn db_config(db_path: PathBuf, path_env: OsString) -> EngineConfig {
     ));
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
+    config.clock = manual_clock();
     config
+}
+
+/// The clock every app a test starts runs on: a manual one, standing at the time the test starts
+/// it, which moves only while a step waits for something (`Headless::wait_for`, `wait_until`,
+/// `next_frame`) or when the test moves it. A step is done as soon as the app is idle, rather than
+/// once it has drawn nothing for 100 ms of real time as on the system's clock, and timers come due
+/// as the waits move the clock, without waiting for them in real time.
+pub fn manual_clock() -> nsh_engine::Clock {
+    nsh_engine::Clock::manual(std::time::SystemTime::now())
 }
 
 /// The panics on one app's engine thread, the UI thread its views' code runs on. The core
@@ -116,28 +126,95 @@ impl EnginePanics {
     }
 }
 
-/// Waits for the launch-time agent checks to settle, then presses an agent's row in Preferences
-/// until that agent's detail pane shows `pane`.
+/// Waits for the work the apps in this process run on worker threads to finish and apply their
+/// answers (`factory_store::wait_for_background_jobs`: an agent's status check, a settings page
+/// read or saved, secrets deleted), and for `app` to draw what they changed, again while drawing
+/// it starts more (a page that shows reads itself). What the test does next then acts on the
+/// screen as it stays.
 ///
-/// Each added agent is checked through its module on a background thread after launch, and what
-/// the check finds rebuilds Preferences. `Headless::press` dispatches to the node it found on its
-/// last screen snapshot, so a check that lands mid-press swaps that node out and the press is
-/// silently dropped (a real pointer would hit-test the new row). Selecting an agent is
-/// idempotent, so pressing again is safe.
-pub fn select_provider(app: &mut Headless, row: &str, pane: &str) {
-    app.wait_for(row).unwrap();
-    // Let the launch checks and the redraws they trigger land before pressing anything.
-    app.idle(std::time::Duration::from_millis(750)).unwrap();
-    for _ in 0..5 {
-        app.press(row).unwrap();
-        if app
-            .wait_for_within(pane, std::time::Duration::from_secs(1))
-            .is_ok()
-        {
+/// Never call it while a fake holds such a job until the test lets it go: it would wait for it.
+pub fn settle_background_jobs(app: &mut Headless) {
+    // Bounded, for an app that keeps drawing (an animation).
+    for _ in 0..8 {
+        factory_store::wait_for_background_jobs();
+        let applied = app.applied();
+        app.settle();
+        if app.applied() == applied {
             return;
         }
     }
+}
+
+/// Presses an agent's row in Preferences, once the launch-time agent checks have landed, and waits
+/// for that agent's detail pane to show `pane`.
+pub fn select_provider(app: &mut Headless, row: &str, pane: &str) {
+    app.wait_for(row).unwrap();
+    settle_background_jobs(app);
+    app.press(row).unwrap();
     app.wait_for(pane).unwrap();
+}
+
+/// A named pipe (`mkfifo`) a shell step waits on, with `read _ < path`, until the test lets it
+/// go, rather than sleeping a set time or looking for a file over and over. Dropped before it was
+/// opened, it lets go of a step still waiting, so a test that fails leaves none behind.
+pub struct Gate {
+    path: PathBuf,
+    opened: std::cell::Cell<bool>,
+}
+
+impl Gate {
+    pub fn new(path: PathBuf) -> Self {
+        make_fifo(&path);
+        Self {
+            path,
+            opened: std::cell::Cell::new(false),
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Lets the step waiting at the gate go, waiting for it to come to the gate first.
+    pub fn open(&self) {
+        self.opened.set(true);
+        std::fs::write(&self.path, "\n").unwrap();
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        if self.opened.get() {
+            return;
+        }
+        // Writing waits for a step to read, which one that never started or was stopped never
+        // does: a thread of its own waits, for as long as the test process lasts.
+        let path = self.path.clone();
+        std::thread::spawn(move || {
+            let _ = std::fs::write(path, "\n");
+        });
+    }
+}
+
+/// Makes a named pipe at `path`.
+pub fn make_fifo(path: &std::path::Path) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo {}", path.display());
+}
+
+/// Makes a named pipe at `path` and reads it on a thread of its own: what was written to it comes
+/// once every process that opened it to write has closed it, or ended.
+pub fn read_fifo_in_background(path: &std::path::Path) -> std::sync::mpsc::Receiver<String> {
+    make_fifo(path);
+    let (sent, read) = std::sync::mpsc::channel();
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        let _ = sent.send(std::fs::read_to_string(path).unwrap_or_default());
+    });
+    read
 }
 
 pub fn enable_demo_mode_in_db(db_path: &std::path::Path) {
@@ -162,6 +239,7 @@ pub fn start_with_demo_db(db_path: PathBuf) -> Headless {
     ));
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
+    config.clock = manual_clock();
     let mut app = Headless::start(config).unwrap();
     app.wait_for("Issues resolved").unwrap();
     app
@@ -174,6 +252,7 @@ pub fn start_menubar_popover(db_path: PathBuf) -> Headless {
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_menubar_popover(db_path));
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
+    config.clock = manual_clock();
     Headless::start(config).unwrap()
 }
 
@@ -210,6 +289,7 @@ pub fn start_with_home_environment(environment: factory_core::HomeEnvironment) -
     ));
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
+    config.clock = manual_clock();
     Headless::start(config).unwrap()
 }
 
@@ -259,44 +339,36 @@ pub fn saved_run_history(
         .collect()
 }
 
-/// Waits up to ten seconds for the history the app at `db_path` saved of `run` to rebuild the
-/// view saved with it (BRUK-165), but for what changed in each file of its diff, which the history
-/// leaves out. A run's events are written on a thread of their own, so its last ones can land
-/// just after its record.
+/// Asserts that the history the app at `db_path` saved of `run` rebuilds the view saved with it
+/// (BRUK-165), but for what changed in each file of its diff, which the history leaves out. A
+/// run's events are written on a thread of their own, so its last ones can land just after its
+/// record: this waits for them first (`factory_store::flush_run_history`).
 pub fn assert_view_rebuilds_from_history(
     db_path: &std::path::Path,
     run: &factory_core::PersistedWorkflowRun,
 ) {
+    factory_store::flush_run_history();
     let mut saved = run.view.clone();
     saved.diffs = saved
         .diffs
         .iter()
         .map(factory_core::DiffFileChange::without_contents)
         .collect();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let history: Vec<factory_core::RunnerEvent> = saved_run_history(db_path, &run.id)
-            .into_iter()
-            .map(|(_, _, event)| event)
-            .collect();
-        let rebuilt = factory_core::runner::run_view_from_history(
-            &run.project_name,
-            &run.workflow_name,
-            run.run_number,
-            &history,
-        );
-        if rebuilt == saved {
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            assert_eq!(
-                rebuilt,
-                saved,
-                "run #{}'s view, rebuilt from its history of {} events",
-                run.run_number,
-                history.len()
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    let history: Vec<factory_core::RunnerEvent> = saved_run_history(db_path, &run.id)
+        .into_iter()
+        .map(|(_, _, event)| event)
+        .collect();
+    let rebuilt = factory_core::runner::run_view_from_history(
+        &run.project_name,
+        &run.workflow_name,
+        run.run_number,
+        &history,
+    );
+    assert_eq!(
+        rebuilt,
+        saved,
+        "run #{}'s view, rebuilt from its history of {} events",
+        run.run_number,
+        history.len()
+    );
 }

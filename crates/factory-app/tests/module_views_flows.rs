@@ -45,6 +45,8 @@ struct State {
     threshold: String,
     synced: u32,
     polled: bool,
+    /// What the poll waits for, on its thread, before it finishes, when a test holds it.
+    poll_release: Option<std::sync::mpsc::Receiver<()>>,
     /// The Deploys view fails until this is set.
     deploys_fixed: bool,
     actions: Vec<String>,
@@ -198,8 +200,12 @@ impl ViewProvider for Views {
             }
             ("poll", ViewActionValue::Press) => {
                 let ctx = lock(&self.ctx).clone().expect("initialised");
+                let release = state(|s| s.poll_release.take());
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(150));
+                    // Until the test lets it go, or gives up and drops the sender.
+                    if let Some(release) = release {
+                        let _ = release.recv();
+                    }
                     state(|s| s.polled = true);
                     ctx.ui_refresh().refresh_view(&coverage()).unwrap();
                 });
@@ -362,7 +368,13 @@ fn a_module_draws_its_view_again_from_a_thread_of_its_own() {
     app.wait_for("No poll yet").unwrap();
 
     // The module finishes its poll later, on its own thread, and asks for the view again.
+    let (release_poll, poll_released) = std::sync::mpsc::channel();
+    state(|s| s.poll_release = Some(poll_released));
     app.press(&format!("{CARD}-action-poll")).unwrap();
+    app.wait_for("Polling\u{2026}").unwrap();
+    assert!(app.screen().shows("No poll yet"));
+    assert!(!state(|s| s.polled));
+    release_poll.send(()).unwrap();
     app.wait_for_within("Poll finished", Duration::from_secs(10))
         .unwrap();
     assert!(state(|s| s.polled));

@@ -13,9 +13,10 @@ use std::collections::BTreeMap;
 use factory_module_api::{
     ProgressReport, ProgressUnit,
     agent::{
-        AgentCapabilities, AgentStatus, AuthMethod, AuthMethodKind, AuthStatus, DownloadPreview,
-        InstallRequest, InstallStatus,
+        AgentCapabilities, AuthMethod, AuthMethodKind, AuthStatus, DownloadPreview, InstallRequest,
+        InstallStatus,
     },
+    settings::{FieldProblem, Notice, SettingsMap, SettingsSchema},
 };
 use factory_store::{self as store, AgentModulePage, InstallActivity, SignInActivity};
 use factory_types::AgentProviderId;
@@ -95,155 +96,286 @@ pub fn readiness(page: &AgentModulePage) -> (String, bool) {
 }
 
 /// The page of `provider`'s agent module.
+///
+/// Each part of it is drawn again only when what it shows changes. A check landing (the one Bruk
+/// runs at launch, the one the page asks for as it opens, Check Again) or a setting saved draws
+/// again only the parts it changed, so it doesn't swap out the buttons and fields of the others
+/// while people press or type in them.
 pub fn agent_module_page(provider: AgentProviderId, ui: AgentModulePageUi) -> impl IntoElement {
     store::ensure_agent_module_page(&provider);
-    dynamic(move || {
-        let page = store::agent_module_page(&provider);
-        page_body(&provider, &page, ui)
+    let shown = page_part(&provider, PageShown::of);
+    dynamic(move || match shown.get() {
+        PageShown::Unavailable { reason, loading } => unavailable_card(&provider, reason, loading),
+        PageShown::Loading(name) => text(format!("Loading {name}\u{2019}s settings\u{2026}"))
+            .test_id(&id(&provider, "loading"))
+            .text_size(px(12.5))
+            .text_color(palette::text_muted())
+            .into_element(),
+        PageShown::Ready => page_body(&provider, ui),
     })
 }
 
-fn page_body(
+/// What `of` takes from `provider`'s page, kept up to date: what reads it is drawn again only
+/// when that changes, not with every change to the page.
+fn page_part<T: PartialEq + 'static>(
     provider: &AgentProviderId,
-    page: &AgentModulePage,
-    ui: AgentModulePageUi,
-) -> AnyElement {
-    let name = page.name(provider);
-    if let Some(reason) = &page.unavailable {
-        let mut body = card("Agent module")
-            .test_id(&id(provider, "unavailable"))
-            .child(card_divider())
-            .child(
-                view().px(px(16.0)).py(px(12.0)).child(
-                    text(reason.clone())
-                        .text_size(px(12.5))
-                        .text_color(palette::text_secondary()),
-                ),
-            );
-        if !page.loading {
-            body = body.child(
-                view().px(px(16.0)).pb(px(12.0)).flex_row().child(
-                    secondary_button("Try Again".to_owned(), {
-                        let provider = provider.clone();
-                        move || store::load_agent_module_page(&provider)
-                    })
-                    .test_id(&id(provider, "reload")),
-                ),
-            );
+    of: impl Fn(&AgentModulePage, &AgentProviderId) -> T + 'static,
+) -> Memo<T> {
+    let provider = provider.clone();
+    computed(move || of(&store::agent_module_page(&provider), &provider))
+}
+
+/// Which page shows: why there is none, that it's being read, or the page itself.
+#[derive(Debug, Clone, PartialEq)]
+enum PageShown {
+    Unavailable { reason: String, loading: bool },
+    Loading(String),
+    Ready,
+}
+
+impl PageShown {
+    fn of(page: &AgentModulePage, provider: &AgentProviderId) -> Self {
+        if let Some(reason) = &page.unavailable {
+            return Self::Unavailable {
+                reason: reason.clone(),
+                loading: page.loading,
+            };
         }
-        return body.into_element();
+        if page.descriptor.is_none() {
+            return Self::Loading(page.name(provider));
+        }
+        Self::Ready
     }
-    if page.descriptor.is_none() {
-        return text(format!("Loading {name}\u{2019}s settings\u{2026}"))
-            .test_id(&id(provider, "loading"))
-            .text_size(px(12.5))
-            .text_color(palette::text_muted())
-            .into_element();
+}
+
+/// Why the page can't be shown, with Try Again unless it is being read.
+fn unavailable_card(provider: &AgentProviderId, reason: String, loading: bool) -> AnyElement {
+    let mut body = card("Agent module")
+        .test_id(&id(provider, "unavailable"))
+        .child(card_divider())
+        .child(
+            view().px(px(16.0)).py(px(12.0)).child(
+                text(reason)
+                    .text_size(px(12.5))
+                    .text_color(palette::text_secondary()),
+            ),
+        );
+    if !loading {
+        body = body.child(
+            view().px(px(16.0)).pb(px(12.0)).flex_row().child(
+                secondary_button("Try Again".to_owned(), {
+                    let provider = provider.clone();
+                    move || store::load_agent_module_page(&provider)
+                })
+                .test_id(&id(provider, "reload")),
+            ),
+        );
     }
-    let capabilities = page
-        .descriptor
+    body.into_element()
+}
+
+/// The page once its module has said who the agent is: its warnings, installation, account,
+/// settings and caveats, and what the last thing done on it said, each drawn on its own.
+fn page_body(provider: &AgentProviderId, ui: AgentModulePageUi) -> AnyElement {
+    let warnings = page_part(provider, |page, _| {
+        page.status
+            .as_ref()
+            .map(|status| status.warnings.clone())
+            .unwrap_or_default()
+    });
+    let install = page_part(provider, InstallShown::of);
+    let account = page_part(provider, AccountShown::of);
+    let form = page_part(provider, FormShown::of);
+    let caveats = page_part(provider, |page, _| {
+        page.descriptor
+            .as_ref()
+            .map(|descriptor| descriptor.caveats.clone())
+            .unwrap_or_default()
+    });
+    let error = page_part(provider, |page, _| page.error.clone());
+    let feedback = page_part(provider, |page, _| page.feedback.clone());
+    view()
+        .gap(px(14.0))
+        .child(dynamic({
+            let provider = provider.clone();
+            move || {
+                warnings.with(|warnings| {
+                    warnings
+                        .iter()
+                        .map(|warning| {
+                            notice_banner(
+                                warning,
+                                &id(&provider, &format!("warning-{}", warning.id)),
+                            )
+                            .into_element()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            }
+        }))
+        .child(dynamic({
+            let provider = provider.clone();
+            move || install.with(|shown| install_card(&provider, shown, ui))
+        }))
+        .child(dynamic({
+            let provider = provider.clone();
+            move || account.with(|shown| account_card(&provider, shown, ui))
+        }))
+        .child(dynamic({
+            let provider = provider.clone();
+            move || settings_form(&provider, form.get(), ui)
+        }))
+        .child(dynamic({
+            let provider = provider.clone();
+            move || caveats.with(|caveats| caveats_card(&provider, caveats))
+        }))
+        .child(dynamic({
+            let provider = provider.clone();
+            move || {
+                error.get().map(|error| {
+                    text(error)
+                        .test_id(&id(&provider, "error"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::destructive_text())
+                })
+            }
+        }))
+        .child(dynamic({
+            let provider = provider.clone();
+            move || {
+                feedback.get().map(|feedback| {
+                    text(feedback)
+                        .test_id(&id(&provider, "feedback"))
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted())
+                })
+            }
+        }))
+        .into_element()
+}
+
+/// What the agent can do, as its module says.
+fn capabilities(page: &AgentModulePage) -> AgentCapabilities {
+    page.descriptor
         .as_ref()
         .map(|descriptor| descriptor.capabilities.clone())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    let mut column = view().gap(px(14.0));
-    if let Some(status) = &page.status {
-        for warning in &status.warnings {
-            column = column.child(notice_banner(
-                warning,
-                &id(provider, &format!("warning-{}", warning.id)),
-            ));
+/// What the page's settings form shows.
+#[derive(Debug, Clone, PartialEq)]
+struct FormShown {
+    schema: Option<SettingsSchema>,
+    values: SettingsMap,
+    problems: Vec<FieldProblem>,
+    hints: BTreeMap<String, String>,
+    action_running: Option<String>,
+}
+
+impl FormShown {
+    fn of(page: &AgentModulePage, provider: &AgentProviderId) -> Self {
+        Self {
+            schema: page.schema.clone(),
+            values: page.values.clone(),
+            problems: page.problems.clone(),
+            hints: page.hints(provider),
+            action_running: page.action_running.clone(),
         }
     }
-    column = column
-        .child(install_card(provider, page, &capabilities, &name, ui))
-        .child(account_card(provider, page, &capabilities, &name, ui));
+}
 
-    if let Some(schema) = page.schema.clone().filter(|schema| !schema.is_empty()) {
-        column = column.child(
-            SettingsForm::new(
-                format!("prefs-{}-setting", provider.as_str()),
-                schema,
-                page.values.clone(),
-                ui.form,
-            )
-            .problems(page.problems.clone())
-            .hints(page.hints(provider))
-            .action_running(page.action_running.clone())
-            .secret_choices(store::pickable_secrets())
-            .on_manage_secrets(|| {
-                store::open_preferences_tab(factory_config::PreferencesTab::Secrets)
-            })
-            .on_change({
-                let provider = provider.clone();
-                move |field, value| store::set_agent_module_setting(&provider, field, value)
-            })
-            .on_action({
-                let provider = provider.clone();
-                move |action| store::run_agent_module_action(&provider, action)
-            })
-            .render(),
-        );
-    }
+/// The module's settings, when it has any.
+fn settings_form(
+    provider: &AgentProviderId,
+    shown: FormShown,
+    ui: AgentModulePageUi,
+) -> Option<AnyElement> {
+    let schema = shown.schema.filter(|schema| !schema.is_empty())?;
+    Some(
+        SettingsForm::new(
+            format!("prefs-{}-setting", provider.as_str()),
+            schema,
+            shown.values,
+            ui.form,
+        )
+        .problems(shown.problems)
+        .hints(shown.hints)
+        .action_running(shown.action_running)
+        .secret_choices(store::pickable_secrets())
+        .on_manage_secrets(|| store::open_preferences_tab(factory_config::PreferencesTab::Secrets))
+        .on_change({
+            let provider = provider.clone();
+            move |field, value| store::set_agent_module_setting(&provider, field, value)
+        })
+        .on_action({
+            let provider = provider.clone();
+            move |action| store::run_agent_module_action(&provider, action)
+        })
+        .render()
+        .into_element(),
+    )
+}
 
-    if let Some(descriptor) = &page.descriptor
-        && !descriptor.caveats.is_empty()
-    {
-        let mut caveats = card("Good to know").test_id(&id(provider, "caveats"));
-        for caveat in &descriptor.caveats {
-            caveats = caveats
-                .child(card_divider())
-                .child(view().px(px(12.0)).py(px(10.0)).child(notice_banner(
-                    caveat,
-                    &id(provider, &format!("caveat-{}", caveat.id)),
-                )));
-        }
-        column = column.child(caveats);
+/// The module's caveats, when it has any.
+fn caveats_card(provider: &AgentProviderId, caveats: &[Notice]) -> Option<View> {
+    if caveats.is_empty() {
+        return None;
     }
-
-    if let Some(error) = &page.error {
-        column = column.child(
-            text(error.clone())
-                .test_id(&id(provider, "error"))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::destructive_text()),
-        );
+    let mut card = card("Good to know").test_id(&id(provider, "caveats"));
+    for caveat in caveats {
+        card = card
+            .child(card_divider())
+            .child(view().px(px(12.0)).py(px(10.0)).child(notice_banner(
+                caveat,
+                &id(provider, &format!("caveat-{}", caveat.id)),
+            )));
     }
-    if let Some(feedback) = &page.feedback {
-        column = column.child(
-            text(feedback.clone())
-                .test_id(&id(provider, "feedback"))
-                .text_size(px(12.0))
-                .text_color(palette::text_muted()),
-        );
-    }
-    column.into_element()
+    Some(card)
 }
 
 // --- Installation --------------------------------------------------------------------------
 
-fn install_card(
-    provider: &AgentProviderId,
-    page: &AgentModulePage,
-    capabilities: &AgentCapabilities,
-    name: &str,
-    ui: AgentModulePageUi,
-) -> View {
+/// What the Installation card shows.
+#[derive(Debug, Clone, PartialEq)]
+struct InstallShown {
+    install: Option<InstallActivity>,
+    /// What the last check found.
+    status: Option<InstallStatus>,
+    /// No check has answered yet, and one is running.
+    checking: bool,
+    capabilities: AgentCapabilities,
+    name: String,
+}
+
+impl InstallShown {
+    fn of(page: &AgentModulePage, provider: &AgentProviderId) -> Self {
+        Self {
+            install: page.install.clone(),
+            status: page.status.as_ref().map(|status| status.install.clone()),
+            checking: page.status.is_none() && page.checking_status,
+            capabilities: capabilities(page),
+            name: page.name(provider),
+        }
+    }
+}
+
+fn install_card(provider: &AgentProviderId, shown: &InstallShown, ui: AgentModulePageUi) -> View {
+    let (capabilities, name) = (&shown.capabilities, shown.name.as_str());
     let card = card("Installation")
         .test_id(&id(provider, "install"))
         .child(card_divider());
-    if let Some(activity) = &page.install {
+    if let Some(activity) = &shown.install {
         return card.child(install_progress(provider, activity, None));
     }
-    let Some(status) = &page.status else {
-        return card.child(muted_row(if page.checking_status {
+    let Some(status) = &shown.status else {
+        return card.child(muted_row(if shown.checking {
             "Checking\u{2026}"
         } else {
             "Bruk hasn't heard from the module yet."
         }));
     };
-    match &status.install {
+    match status {
         InstallStatus::NotInstalled { download_preview } => {
             let card = card.child(value_row("Status", "Not installed".to_owned(), false));
             match download_preview {
@@ -639,27 +771,59 @@ fn installed_actions(
 
 // --- Account -------------------------------------------------------------------------------
 
-fn account_card(
-    provider: &AgentProviderId,
-    page: &AgentModulePage,
-    capabilities: &AgentCapabilities,
-    name: &str,
-    ui: AgentModulePageUi,
-) -> View {
+/// What the Account card shows.
+#[derive(Debug, Clone, PartialEq)]
+struct AccountShown {
+    /// The sign-in running, but for its time left, which a line of its own follows
+    /// ([`sign_in_time_left`]), so the countdown doesn't draw the card again every second.
+    sign_in: Option<SignInActivity>,
+    /// What the last check found.
+    auth: Option<AuthStatus>,
+    /// The last check found a version installed that runs.
+    installed: bool,
+    /// No check has answered yet, and one is running.
+    checking: bool,
+    signing_out: bool,
+    capabilities: AgentCapabilities,
+    name: String,
+}
+
+impl AccountShown {
+    fn of(page: &AgentModulePage, provider: &AgentProviderId) -> Self {
+        Self {
+            sign_in: page.sign_in.clone().map(|mut activity| {
+                activity.seconds_left = 0;
+                activity
+            }),
+            auth: page.status.as_ref().map(|status| status.auth.clone()),
+            installed: page
+                .status
+                .as_ref()
+                .is_some_and(|status| status.install.usable_version().is_some()),
+            checking: page.status.is_none() && page.checking_status,
+            signing_out: page.signing_out,
+            capabilities: capabilities(page),
+            name: page.name(provider),
+        }
+    }
+}
+
+fn account_card(provider: &AgentProviderId, shown: &AccountShown, ui: AgentModulePageUi) -> View {
+    let (capabilities, name) = (&shown.capabilities, shown.name.as_str());
     let card = card("Account")
         .test_id(&id(provider, "account"))
         .child(card_divider());
-    if let Some(activity) = &page.sign_in {
+    if let Some(activity) = &shown.sign_in {
         return card.child(sign_in_progress(provider, activity));
     }
-    let Some(status) = &page.status else {
-        return card.child(muted_row(if page.checking_status {
+    let Some(auth) = &shown.auth else {
+        return card.child(muted_row(if shown.checking {
             "Checking\u{2026}"
         } else {
             "Bruk hasn't heard from the module yet."
         }));
     };
-    match &status.auth {
+    match auth {
         AuthStatus::SignedIn {
             account_label,
             plan,
@@ -675,7 +839,7 @@ fn account_card(
             plan.as_deref(),
             *shared_machine_wide,
             *linked_login,
-            page.signing_out,
+            shown.signing_out,
             ui,
         ),
         AuthStatus::SignedOut { methods, reason } => {
@@ -684,13 +848,13 @@ fn account_card(
             if let Some(reason) = reason {
                 card = card.child(muted_row(reason));
             }
-            sign_in_methods(provider, card, status, methods, name, ui)
+            sign_in_methods(provider, card, shown.installed, methods, name, ui)
         }
         AuthStatus::Unknown { reason, methods } => {
             let mut card = card.child(muted_row(reason));
             // It may still be signed in (Antigravity can't say), so signing out stays on offer
             // beside signing in, saying who else it signs out.
-            if capabilities.supports_sign_out && status.install.usable_version().is_some() {
+            if capabilities.supports_sign_out && shown.installed {
                 let warning = if capabilities.machine_wide_login {
                     format!(
                         "Other apps on this Mac that run the same {name} server share its login, so signing out here signs them out too."
@@ -701,14 +865,14 @@ fn account_card(
                 card = card.child(card_divider()).child(sign_out_control(
                     provider,
                     warning,
-                    page.signing_out,
+                    shown.signing_out,
                     ui,
                 ));
             }
             if methods.is_empty() {
                 return card;
             }
-            sign_in_methods(provider, card, status, methods, name, ui)
+            sign_in_methods(provider, card, shown.installed, methods, name, ui)
         }
         _ => card.child(muted_row("Bruk doesn\u{2019}t know this sign-in state.")),
     }
@@ -824,12 +988,12 @@ fn sign_out_control(
 fn sign_in_methods(
     provider: &AgentProviderId,
     mut card: View,
-    status: &AgentStatus,
+    installed: bool,
     methods: &[AuthMethod],
     name: &str,
     ui: AgentModulePageUi,
 ) -> View {
-    if status.install.usable_version().is_none() {
+    if !installed {
         return card
             .child(card_divider())
             .child(muted_row(&format!("Install {name} to sign in.")));
@@ -1046,12 +1210,6 @@ fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> An
                     ),
             );
     }
-    let minutes = activity.seconds_left / 60;
-    let left = if minutes > 0 {
-        format!("Bruk stops waiting in {minutes} min.")
-    } else {
-        format!("Bruk stops waiting in {} s.", activity.seconds_left)
-    };
     block
         .child(
             view()
@@ -1060,10 +1218,9 @@ fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> An
                 .justify_between()
                 .gap(px(12.0))
                 .child(
-                    text(if activity.stopping {
-                        "Stopping\u{2026}".to_owned()
-                    } else {
-                        left
+                    text({
+                        let provider = provider.clone();
+                        move || sign_in_time_left(&store::agent_module_page(&provider))
                     })
                     .text_size(px(11.5))
                     .text_color(palette::text_muted()),
@@ -1078,6 +1235,22 @@ fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> An
                 ),
         )
         .into_element()
+}
+
+/// How long Bruk waits yet for the sign-in running on `page`, or that it's stopping.
+fn sign_in_time_left(page: &AgentModulePage) -> String {
+    let Some(activity) = &page.sign_in else {
+        return String::new();
+    };
+    if activity.stopping {
+        return "Stopping\u{2026}".to_owned();
+    }
+    let minutes = activity.seconds_left / 60;
+    if minutes > 0 {
+        format!("Bruk stops waiting in {minutes} min.")
+    } else {
+        format!("Bruk stops waiting in {} s.", activity.seconds_left)
+    }
 }
 
 // --- Pieces --------------------------------------------------------------------------------

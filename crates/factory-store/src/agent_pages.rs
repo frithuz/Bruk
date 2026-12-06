@@ -241,17 +241,33 @@ enum Unavailable {
 }
 
 /// Reads `provider`'s page from its module unless it has been read (or is being read) already.
-/// Called when the page is shown.
+/// Called when the page is shown. A check already running (the one at launch) gives the page its
+/// status, so the page asks for none of its own.
 pub fn ensure_agent_module_page(provider: &AgentProviderId) {
     let page = page_untracked(provider);
     if page.loading || page.descriptor.is_some() {
         return;
     }
-    load_agent_module_page(provider);
+    load_page(provider, Reading::Shown);
 }
 
 /// Reads `provider`'s page from its module again: who it is, its settings and its status.
 pub fn load_agent_module_page(provider: &AgentProviderId) {
+    load_page(provider, Reading::Again);
+}
+
+/// Why a page is read from its module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// It is shown for the first time: a check already running brings its status.
+    Shown,
+    /// Something changed, or people asked (Try Again, Check Again, its module turned on or off):
+    /// it is checked again whatever is running, since a check that started before the change may
+    /// not have seen it.
+    Again,
+}
+
+fn load_page(provider: &AgentProviderId, reading: Reading) {
     let host = match host_for(provider) {
         Ok(host) => host,
         Err(Unavailable::Starting(reason)) => {
@@ -274,7 +290,7 @@ pub fn load_agent_module_page(provider: &AgentProviderId) {
                     }),
                     _ => {
                         update_page(&provider, |page| page.waiting_for_host = false);
-                        load_agent_module_page(&provider);
+                        load_page(&provider, reading);
                     }
                 });
             }
@@ -332,7 +348,10 @@ pub fn load_agent_module_page(provider: &AgentProviderId) {
                     }
                 }
             });
-            refresh_agent_module_status(provider);
+            // A page first shown while a check runs (the launch's) gets its status from that one.
+            if reading == Reading::Again || !page_untracked(provider).checking_status {
+                refresh_agent_module_status(provider);
+            }
         },
     );
 }

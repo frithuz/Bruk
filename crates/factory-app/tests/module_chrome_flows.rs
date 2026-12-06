@@ -293,8 +293,8 @@ fn module_chrome_follows_what_the_window_shows() {
     app.press_key("mod+k").unwrap();
     app.wait_for("id:command-palette").unwrap();
     app.press_key("escape").unwrap();
-    app.idle(std::time::Duration::from_millis(200)).unwrap();
-    assert!(!app.screen().matches("id:command-palette").unwrap());
+    app.wait_for_gone("id:command-palette", std::time::Duration::from_secs(2))
+        .unwrap();
 
     // On the Inbox, only the footer's module item is left.
     app.press_key("mod+i").unwrap();

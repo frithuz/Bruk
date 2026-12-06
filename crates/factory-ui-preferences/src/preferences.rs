@@ -248,16 +248,14 @@ fn providers_left_rail(
     active_editor: Signal<Option<ProviderEditor>>,
     add_menu_open: Signal<bool>,
 ) -> impl IntoElement {
+    let rows = computed(agent_rows);
+    let listed = computed(move || rows.with(|rows| !rows.is_empty()));
     view()
         .w(px(236.0))
         .flex_shrink_0()
         .gap(px(10.0))
         .child(dynamic(move || {
-            let prefs = store::preferences();
-            let accounts = listed_agent_accounts(&prefs);
-            let selected_id = shown_agent_id(&accounts, &store::selected_provider_id());
-
-            let mut card = view()
+            let card = view()
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(palette::border_color())
@@ -265,7 +263,7 @@ fn providers_left_rail(
                 .p(px(10.0))
                 .gap(px(10.0));
 
-            if accounts.is_empty() {
+            if !listed.get() {
                 return card
                     .child(
                         text("No agents yet")
@@ -287,20 +285,18 @@ fn providers_left_rail(
                         .text_color(palette::text_muted()),
                     );
             }
-            for account in accounts {
-                card =
-                    card.child(provider_group_header(&account.provider))
-                        .child(provider_list_row(
-                            account.id.clone(),
-                            account.provider.badge(),
-                            account.display_name.clone(),
-                            prefs.agent_list_subtitle(account),
-                            selected_id == account.id,
-                            active_editor,
-                            add_menu_open,
-                        ));
-            }
-            card
+            // A row per agent, kept while the agent stays listed: what a check finds or a
+            // selection changes updates its row in place.
+            card.child(each(
+                move || rows.get(),
+                |row: &AgentRow| row.id.clone(),
+                move |row, _| {
+                    [
+                        provider_group_header(&row.get_untracked().provider).into_element(),
+                        provider_list_row(row, active_editor, add_menu_open).into_element(),
+                    ]
+                },
+            ))
         }))
         .child(
             view()
@@ -393,6 +389,45 @@ fn listed_agent_accounts(prefs: &AppPreferences) -> Vec<&AgentAccount> {
         .collect()
 }
 
+/// An agent in Settings › Providers' left rail, as its row shows it.
+#[derive(Debug, Clone, PartialEq)]
+struct AgentRow {
+    id: String,
+    provider: AgentProviderId,
+    title: String,
+    subtitle: String,
+    selected: bool,
+}
+
+/// The rows of Settings › Providers' left rail: the listed agents, the one whose page shows
+/// selected.
+fn agent_rows() -> Vec<AgentRow> {
+    let prefs = store::preferences();
+    let accounts = listed_agent_accounts(&prefs);
+    let selected = shown_agent_id(&accounts, &store::selected_provider_id());
+    accounts
+        .into_iter()
+        .map(|account| AgentRow {
+            id: account.id.clone(),
+            provider: account.provider.clone(),
+            title: account.display_name.clone(),
+            subtitle: prefs.agent_list_subtitle(account),
+            selected: account.id == selected,
+        })
+        .collect()
+}
+
+/// The provider of the listed agent whose page shows (see [`shown_agent_id`]), if any.
+fn shown_agent() -> Option<AgentProviderId> {
+    let prefs = store::preferences();
+    let accounts = listed_agent_accounts(&prefs);
+    let shown = shown_agent_id(&accounts, &store::selected_provider_id());
+    accounts
+        .into_iter()
+        .find(|account| account.id == shown)
+        .map(|account| account.provider.clone())
+}
+
 /// The id of the listed agent whose page shows: the one selected, or the first when that one
 /// isn't listed. Empty when none is.
 fn shown_agent_id(accounts: &[&AgentAccount], selected: &str) -> String {
@@ -446,37 +481,27 @@ fn provider_group_header(kind: &AgentProviderId) -> impl IntoElement {
 }
 
 fn provider_list_row(
-    id: String,
-    badge: String,
-    title: String,
-    subtitle: String,
-    selected: bool,
+    row: ReadSignal<AgentRow>,
     active_editor: Signal<Option<ProviderEditor>>,
     add_menu_open: Signal<bool>,
 ) -> impl IntoElement {
-    let row_bg = if selected {
-        palette::nav_active_bg()
-    } else {
-        AdaptiveColor::TRANSPARENT
-    };
-    let badge_bg = if selected {
-        palette::provider_badge_selected_bg()
-    } else {
-        palette::provider_badge_bg()
-    };
-    let title_color = if selected {
-        palette::nav_active_fg()
-    } else {
-        palette::text_primary()
-    };
-    let subtitle_color = if selected {
-        AdaptiveColor::new(rgba(0xFFFFFFD9), rgba(0xFFFFFFD9))
-    } else {
-        palette::text_muted()
+    let AgentRow {
+        id,
+        provider,
+        title,
+        ..
+    } = row.get_untracked();
+    let selected = move || row.with(|row| row.selected);
+    let title_color = move || {
+        if selected() {
+            palette::nav_active_fg()
+        } else {
+            palette::text_primary()
+        }
     };
 
     button()
-        .accessibility_label(title.clone())
+        .accessibility_label(title)
         .on_press(move || {
             add_menu_open.set(false);
             active_editor.set(None);
@@ -486,13 +511,21 @@ fn provider_list_row(
         .rounded(px(8.0))
         .px(px(8.0))
         .py(px(7.0))
-        .bg(row_bg)
-        .hover(move |s| {
-            if selected {
-                s
+        .bg(move || {
+            if selected() {
+                palette::nav_active_bg()
             } else {
-                s.bg(palette::sidebar_hover_bg())
+                AdaptiveColor::TRANSPARENT
             }
+        })
+        .hover(move |s| {
+            s.bg(move || {
+                if selected() {
+                    palette::nav_active_bg()
+                } else {
+                    palette::sidebar_hover_bg()
+                }
+            })
         })
         .active(|s| s.opacity(0.85))
         .child(
@@ -508,9 +541,15 @@ fn provider_list_row(
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
-                        .bg(badge_bg)
+                        .bg(move || {
+                            if selected() {
+                                palette::provider_badge_selected_bg()
+                            } else {
+                                palette::provider_badge_bg()
+                            }
+                        })
                         .child(
-                            text(badge)
+                            text(provider.badge())
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(title_color),
@@ -522,15 +561,21 @@ fn provider_list_row(
                         .min_w(px(0.0))
                         .gap(px(1.5))
                         .child(
-                            text(title)
+                            text(move || row.with(|row| row.title.clone()))
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(title_color),
                         )
                         .child(
-                            text(subtitle)
+                            text(move || row.with(|row| row.subtitle.clone()))
                                 .text_size(px(11.5))
-                                .text_color(subtitle_color),
+                                .text_color(move || {
+                                    if selected() {
+                                        AdaptiveColor::new(rgba(0xFFFFFFD9), rgba(0xFFFFFFD9))
+                                    } else {
+                                        palette::text_muted()
+                                    }
+                                }),
                         ),
                 ),
         )
@@ -558,22 +603,16 @@ fn providers_detail_column(
     active_editor: Signal<Option<ProviderEditor>>,
     module_ui: AgentModulePageUi,
 ) -> impl IntoElement {
+    // Drawn again only when another agent's page shows: what a check finds or a setting saved
+    // changes in Preferences updates the parts of the page that show it.
+    let shown = computed(shown_agent);
     view()
         .flex_1()
         .min_w(px(0.0))
         .gap(px(14.0))
-        .child(dynamic(move || {
-            let prefs = store::preferences();
-            let accounts = listed_agent_accounts(&prefs);
-            let shown = shown_agent_id(&accounts, &store::selected_provider_id());
-            let account = accounts
-                .into_iter()
-                .find(|account| account.id == shown)
-                .cloned();
-            match account {
-                Some(account) => agent_detail_pane(&account, active_editor, module_ui),
-                None => agents_empty_pane().into_element(),
-            }
+        .child(dynamic(move || match shown.get() {
+            Some(provider) => agent_detail_pane(provider, active_editor, module_ui),
+            None => agents_empty_pane().into_element(),
         }))
 }
 
@@ -608,141 +647,192 @@ fn agents_empty_pane() -> impl IntoElement {
 /// An agent's page: what its module reports (see [`crate::agent_module_page`]), the projects that
 /// use it, and a way to take it off the list.
 fn agent_detail_pane(
-    account: &AgentAccount,
+    provider: AgentProviderId,
     active_editor: Signal<Option<ProviderEditor>>,
     module_ui: AgentModulePageUi,
 ) -> AnyElement {
-    let provider = &account.provider;
-    let provider_slug = provider.as_str();
-    let is_confirming_remove =
-        active_editor.get() == Some(ProviderEditor::ConfirmRemove(provider.clone()));
-    let projects_display = if account.used_by_projects.is_empty() {
-        "None".to_owned()
-    } else {
-        account.used_by_projects.join(" · ")
-    };
-    let mut pane = view()
+    let used_by = computed({
+        let provider = provider.clone();
+        move || {
+            store::preferences()
+                .agent_account_for(&provider)
+                .map(|account| account.used_by_projects.clone())
+                .unwrap_or_default()
+        }
+    });
+    let confirming_remove = computed({
+        let provider = provider.clone();
+        move || active_editor.get() == Some(ProviderEditor::ConfirmRemove(provider.clone()))
+    });
+    view()
         .gap(px(14.0))
-        .child(module_detail_header(provider))
+        .child(module_detail_header(&provider))
         .child(agent_module_page(provider.clone(), module_ui))
         .child(
             grouped_card("Used by")
                 .child(card_divider())
-                .child(static_row("Projects", projects_display, false)),
+                .child(dynamic(move || {
+                    let projects = used_by.get();
+                    let shown = if projects.is_empty() {
+                        "None".to_owned()
+                    } else {
+                        projects.join(" · ")
+                    };
+                    static_row("Projects", shown, false)
+                })),
         )
-        .child(preferences_error_banner());
-    if !is_confirming_remove {
-        pane = pane.child(
-            view().flex_row().items_center().child(
-                button()
-                    .test_id(&format!("prefs-{provider_slug}-remove"))
-                    .on_press({
-                        let provider = provider.clone();
-                        move || {
-                            store::clear_preferences_messages();
-                            active_editor
-                                .set(Some(ProviderEditor::ConfirmRemove(provider.clone())));
-                        }
-                    })
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(palette::border_color())
-                    .bg(palette::control_bg())
-                    .hover(|s| s.bg(palette::subtle_surface_bg()))
-                    .active(|s| s.opacity(0.8))
-                    .child(
-                        text("Remove...")
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::destructive_text()),
-                    ),
+        .child(preferences_error_banner())
+        .child(dynamic(move || {
+            if confirming_remove.get() {
+                confirm_remove_agent(&provider, active_editor).into_element()
+            } else {
+                remove_agent_button(&provider, active_editor).into_element()
+            }
+        }))
+        .child(preferences_feedback_caption())
+        .into_element()
+}
+
+/// Remove..., which asks first.
+fn remove_agent_button(
+    provider: &AgentProviderId,
+    active_editor: Signal<Option<ProviderEditor>>,
+) -> impl IntoElement {
+    view().flex_row().items_center().child(
+        button()
+            .test_id(&format!("prefs-{}-remove", provider.as_str()))
+            .on_press({
+                let provider = provider.clone();
+                move || {
+                    store::clear_preferences_messages();
+                    active_editor.set(Some(ProviderEditor::ConfirmRemove(provider.clone())));
+                }
+            })
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .active(|s| s.opacity(0.8))
+            .child(
+                text("Remove...")
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::destructive_text()),
             ),
-        );
-    }
-    if is_confirming_remove {
-        // What removing it deletes, as its module says it (Claude's API key).
-        let removal_note = store::agent_module_page(provider)
-            .descriptor
-            .map(|descriptor| descriptor.removal_note)
-            .filter(|note| !note.trim().is_empty());
-        let mut question = view().flex_1().min_w(px(0.0)).gap(px(4.0)).child(
+    )
+}
+
+/// Asks whether to remove the agent, saying what removing it deletes, as its module says it
+/// (Claude's API key).
+fn confirm_remove_agent(
+    provider: &AgentProviderId,
+    active_editor: Signal<Option<ProviderEditor>>,
+) -> impl IntoElement {
+    let provider_slug = provider.as_str();
+    let removal_note = {
+        let provider = provider.clone();
+        computed(move || {
+            store::agent_module_page(&provider)
+                .descriptor
+                .map(|descriptor| descriptor.removal_note)
+                .filter(|note| !note.trim().is_empty())
+        })
+    };
+    let question = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(4.0))
+        .child(
             text(format!("Remove {} from Bruk?", provider.label()))
                 .text_size(px(12.5))
                 .text_color(palette::text_primary()),
-        );
-        if let Some(note) = removal_note {
-            question = question.child(
+        )
+        .child(dynamic(move || {
+            removal_note.get().map(|note| {
                 text(note)
                     .text_size(px(12.0))
-                    .text_color(palette::text_muted()),
-            );
-        }
-        pane = pane.child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .p(px(12.0))
-                .rounded(px(9.0))
-                .border_1()
-                .border_color(palette::destructive_text())
-                .bg(palette::card_bg())
-                .child(question)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(secondary_button("Cancel", move || {
-                            active_editor.set(None);
-                        }))
-                        .child(
-                            button()
-                                .test_id(&format!("prefs-{provider_slug}-confirm-remove"))
-                                .on_press({
-                                    let provider = provider.clone();
-                                    move || {
-                                        store::remove_agent_account(&provider);
-                                        active_editor.set(None);
-                                    }
-                                })
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .bg(palette::destructive_text())
-                                .active(|s| s.opacity(0.8))
-                                .child(
-                                    text("Remove")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::nav_active_fg()),
-                                ),
-                        ),
-                ),
-        );
-    }
-    pane.child(preferences_feedback_caption()).into_element()
-}
-
-fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
-    let provider = provider.clone();
+                    .text_color(palette::text_muted())
+            })
+        }));
     view()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
-        .child(detail_badge(provider.badge()))
-        .child(dynamic(move || {
+        .justify_between()
+        .gap(px(12.0))
+        .p(px(12.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::destructive_text())
+        .bg(palette::card_bg())
+        .child(question)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(secondary_button("Cancel", move || {
+                    active_editor.set(None);
+                }))
+                .child(
+                    button()
+                        .test_id(&format!("prefs-{provider_slug}-confirm-remove"))
+                        .on_press({
+                            let provider = provider.clone();
+                            move || {
+                                store::remove_agent_account(&provider);
+                                active_editor.set(None);
+                            }
+                        })
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .bg(palette::destructive_text())
+                        .active(|s| s.opacity(0.8))
+                        .child(
+                            text("Remove")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::nav_active_fg()),
+                        ),
+                ),
+        )
+}
+
+/// The agent's name and what it is, whether it's ready, and Check Again. Each is drawn again only
+/// when it changes, and Check Again stays the same button while it says it's checking, so a check
+/// landing doesn't swap it out from under a press.
+fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
+    let about = {
+        let provider = provider.clone();
+        computed(move || {
             let page = store::agent_module_page(&provider);
-            let (state, ready) = readiness(&page);
             let description = page
                 .descriptor
                 .as_ref()
                 .map(|descriptor| descriptor.description.clone())
                 .filter(|description| !description.is_empty())
                 .unwrap_or_else(|| "Runs through its agent module.".to_owned());
+            (page.name(&provider), description)
+        })
+    };
+    let state = {
+        let provider = provider.clone();
+        computed(move || readiness(&store::agent_module_page(&provider)))
+    };
+    let checking = {
+        let provider = provider.clone();
+        computed(move || store::agent_module_page(&provider).checking_status)
+    };
+    let readiness_provider = provider.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(detail_badge(provider.badge()))
+        .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
@@ -750,13 +840,14 @@ fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .child(
+                .child(dynamic(move || {
+                    let (name, description) = about.get();
                     view()
                         .flex_1()
                         .min_w(px(0.0))
                         .gap(px(1.5))
                         .child(
-                            text(page.name(&provider))
+                            text(name)
                                 .text_size(px(15.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_primary()),
@@ -765,20 +856,25 @@ fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
                             text(description)
                                 .text_size(px(12.0))
                                 .text_color(palette::text_muted()),
-                        ),
-                )
+                        )
+                }))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(10.0))
-                        .child(module_readiness(&provider, state, ready))
+                        .child(dynamic(move || {
+                            let (state, ready) = state.get();
+                            module_readiness(&readiness_provider, state, ready).into_element()
+                        }))
                         .child(
                             secondary_button(
-                                if page.checking_status {
-                                    "Checking\u{2026}"
-                                } else {
-                                    "Check Again"
+                                move || {
+                                    if checking.get() {
+                                        "Checking\u{2026}"
+                                    } else {
+                                        "Check Again"
+                                    }
                                 },
                                 {
                                     let provider = provider.clone();
@@ -787,8 +883,8 @@ fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
                             )
                             .test_id(&format!("prefs-{}-module-check", provider.as_str())),
                         ),
-                )
-        }))
+                ),
+        )
 }
 
 /// Whether a module-backed agent is ready, beside its name.
@@ -3445,7 +3541,10 @@ fn form_field(label: &'static str, control: impl IntoElement) -> impl IntoElemen
         .child(control)
 }
 
-fn secondary_button(label: &'static str, on_press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+fn secondary_button(
+    label: impl IntoReactive<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
     button()
         .on_press(on_press)
         .px(px(12.0))

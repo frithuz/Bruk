@@ -722,7 +722,6 @@ fn workflow_overview_actions_stay_hidden_without_their_build_flag() {
 
     // File › Export Workflow… (⇧⌘E) is gone with them.
     let _ = app.press_key("mod+shift+e");
-    app.idle(std::time::Duration::from_millis(200)).unwrap();
     assert!(
         !app.screen()
             .shows("Exported 'Fix issue' to fix-issue.bruk-workflow")
@@ -1115,7 +1114,7 @@ exit 0
     }
 
     // Confirm `gh` received both the issue search and `issue edit --add-label agent-working`.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let log = std::fs::read_to_string(&gh_log).unwrap_or_default();
         if log.contains("issue edit 101 --repo acme/billing-api --add-label agent-working")
@@ -1150,7 +1149,7 @@ exit 0
 
         // Its issues have synced, so Bruk checks for new ones by itself once it has started
         // (BRUK-141), saying nothing on the status line.
-        wait_until("the check at launch", || {
+        wait_until(&mut reopened, "the check at launch", || {
             std::fs::read_to_string(&gh_log)
                 .unwrap_or_default()
                 .matches("search/issues")
@@ -1230,16 +1229,43 @@ fn github_settings_saved_before_the_module_become_its_settings() {
     );
 }
 
-/// Waits up to ten seconds for `ready` to hold.
+/// Waits up to ten seconds for `ready` to hold, applying what `app` draws between looks.
 #[cfg(unix)]
-fn wait_until(what: &str, ready: impl Fn() -> bool) {
+fn wait_until(app: &mut nsh_testing::Headless, what: &str, ready: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !ready() {
         assert!(
             std::time::Instant::now() < deadline,
             "timed out waiting for {what}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        app.next_change(std::time::Duration::from_millis(10))
+            .unwrap();
+    }
+}
+
+/// The workflow runs saved in `db_path`, once `ready` holds for them, waiting up to ten seconds
+/// and applying what `app` draws between looks.
+fn saved_runs_once(
+    app: &mut nsh_testing::Headless,
+    db_path: &std::path::Path,
+    what: &str,
+    ready: impl Fn(&[factory_core::PersistedWorkflowRun]) -> bool,
+) -> Vec<factory_core::PersistedWorkflowRun> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let runs = factory_core::ProjectDatabase::open(db_path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap();
+        if ready(&runs) {
+            return runs;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}: {runs:?}"
+        );
+        app.next_change(std::time::Duration::from_millis(10))
+            .unwrap();
     }
 }
 
@@ -1281,11 +1307,13 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
     let workflows = repo_dir.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&workflows).unwrap();
     let started = |id: &str| temp.path().join(format!("{id}.started"));
+    let gate = Gate::new(temp.path().join("fix-issue.gate"));
     std::fs::write(
         workflows.join("fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ndescription: Stand-in for the builtin\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      sleep 60\n",
-            started("fix-issue").display()
+            "id: fix-issue\nname: Fix issue\ndescription: Stand-in for the builtin\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      read _ < '{}'\n",
+            started("fix-issue").display(),
+            gate.path().display()
         ),
     )
     .unwrap();
@@ -1358,7 +1386,7 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
     // Stop & Re-queue stops #101's run, and the run's end takes the working label off.
     app.press("id:wq-inspector-start-now").unwrap();
     app.wait_for("Fix issue · run #1").unwrap();
-    wait_until("Fix issue's step to start", || {
+    wait_until(&mut app, "Fix issue's step to start", || {
         started("fix-issue").exists()
     });
     app.press("id:wq-inspector-stop").unwrap();
@@ -1371,10 +1399,11 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
         .unwrap();
     assert_eq!(runs.len(), 1);
     assert_view_rebuilds_from_history(&db_path, &runs[0]);
-    wait_until("the working label to come off #101", || {
+    wait_until(&mut app, "the working label to come off #101", || {
         label_edits().len() == 2
     });
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    factory_store::wait_for_background_jobs();
+    app.catch_up();
     assert_eq!(
         label_edits(),
         [
@@ -1431,13 +1460,13 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     let workflows = repo_dir.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&workflows).unwrap();
     let started = temp.path().join("fix.started");
-    let release = temp.path().join("fix.release");
+    let release = Gate::new(temp.path().join("fix.release"));
     std::fs::write(
         workflows.join("fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      while [ ! -e '{}' ]; do sleep 0.1; done\n",
+            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      read _ < '{}'\n",
             started.display(),
-            release.display()
+            release.path().display()
         ),
     )
     .unwrap();
@@ -1528,7 +1557,7 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     app.press("id:wq-card-201").unwrap();
     app.press("id:wq-inspector-start-now").unwrap();
     app.wait_for("Fix issue · run #1").unwrap();
-    wait_until("Fix issue's step to start", || started.exists());
+    wait_until(&mut app, "Fix issue's step to start", || started.exists());
 
     // Switched off, Fix issue starts nothing more.
     app.press_key("mod+shift+,").unwrap();
@@ -1579,7 +1608,7 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("ledger-api · GitHub Issues · acme/ledger-api")
         .unwrap();
-    std::fs::write(&release, "").unwrap();
+    release.open();
     app.wait_for_within("Run #1 succeeded", std::time::Duration::from_secs(30))
         .unwrap();
     let runs = factory_core::ProjectDatabase::open(&db_path)
@@ -1715,19 +1744,20 @@ fn projects_whose_issues_have_synced_check_for_new_ones_at_launch_without_being_
             .contains(&format!("q=repo:acme/{name} is:issue"))
     };
 
-    let app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
-    wait_until("alpha and beta to check for new issues", || {
+    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
+    wait_until(&mut app, "alpha and beta to check for new issues", || {
         searched("launch-alpha") && searched("launch-beta")
     });
     // Beta's queue has the issue its check found, though nobody opened it.
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
-    wait_until("beta's queue to keep #401", || {
+    wait_until(&mut app, "beta's queue to keep #401", || {
         db.load_project_work_queue(ids[1])
             .ok()
             .flatten()
             .is_some_and(|queue| queue.item(401).is_some())
     });
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    factory_store::wait_for_background_jobs();
+    app.catch_up();
     assert!(!searched("launch-gamma"));
     assert!(
         !app.screen()
@@ -1763,13 +1793,15 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
     std::fs::write(
         workflows.join("fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      while [ ! -e \"{dir}/$ISSUE_NUMBER.release\" ]; do sleep 0.1; done\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
+            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      read _ < \"{dir}/$ISSUE_NUMBER.release\"\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
             dir = marks.display()
         ),
     )
     .unwrap();
     let started = |issue: u32| marks.join(format!("{issue}.started")).exists();
-    let release = |issue: u32| std::fs::write(marks.join(format!("{issue}.release")), "").unwrap();
+    let gates =
+        [301, 302, 303].map(|issue| (issue, Gate::new(marks.join(format!("{issue}.release")))));
+    let release = |issue: u32| gates.iter().find(|(n, _)| *n == issue).unwrap().1.open();
 
     let search = temp.path().join("search.json");
     std::fs::write(&search, issue_search_json("relay-api", &[301, 302, 303])).unwrap();
@@ -1795,7 +1827,7 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
 
     // The check at launch queues the three issues and starts the first: one runs at once.
     let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
-    wait_until("#301's run to start", || started(301));
+    wait_until(&mut app, "#301's run to start", || started(301));
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("relay-api · GitHub Issues · acme/relay-api")
         .unwrap();
@@ -1806,7 +1838,7 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
 
     // #301's run finishes, and #302 starts in its place.
     release(301);
-    wait_until("#302's run to start", || started(302));
+    wait_until(&mut app, "#302's run to start", || started(302));
     assert!(!started(303));
 
     // With automatic starting off, #303 waits for Start Now, and #302's end starts nothing.
@@ -1821,7 +1853,8 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
     release(302);
     app.wait_for_within("Run #2 succeeded", std::time::Duration::from_secs(30))
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    factory_store::wait_for_background_jobs();
+    app.catch_up();
     assert!(!started(303));
 
     // Back on, with the slot free, #303 starts at the project's next check.
@@ -1919,12 +1952,13 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
     // The check at launch starts #311, whose failure starts #312, whose failure turns automatic
     // starting off, so #313 waits.
     let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
-    wait_until("#312's run to start", || started(312));
-    wait_until("automatic starting to turn off", || {
+    wait_until(&mut app, "#312's run to start", || started(312));
+    wait_until(&mut app, "automatic starting to turn off", || {
         !saved_settings().auto_start_matching_work
     });
     assert_eq!(counted(), [1, 2]);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    factory_store::wait_for_background_jobs();
+    app.catch_up();
     assert!(!started(313));
 
     // The Inbox says why, naming both runs and their errors.
@@ -1955,8 +1989,8 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("id:wq-card-313").unwrap();
     app.press_key("alt+mod+enter").unwrap();
-    wait_until("#314's run to start", || started(314));
-    wait_until("automatic starting to turn off again", || {
+    wait_until(&mut app, "#314's run to start", || started(314));
+    wait_until(&mut app, "automatic starting to turn off again", || {
         !saved_settings().auto_start_matching_work
     });
     assert_eq!(counted(), [3, 4]);
@@ -1965,7 +1999,7 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("id:ps-auto-start-checkbox").unwrap();
     app.press("id:ps-auto-start-checkbox").unwrap();
-    wait_until("automatic starting to be back on", || {
+    wait_until(&mut app, "automatic starting to be back on", || {
         saved_settings().auto_start_matching_work
     });
     assert!(counted().is_empty());
@@ -1977,8 +2011,8 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("id:wq-card-315").unwrap();
     app.press_key("alt+mod+enter").unwrap();
-    wait_until("#316's run to start", || started(316));
-    wait_until("automatic starting to turn off once more", || {
+    wait_until(&mut app, "#316's run to start", || started(316));
+    wait_until(&mut app, "automatic starting to turn off once more", || {
         !saved_settings().auto_start_matching_work
     });
     app.press("id:sidebar-inbox-btn").unwrap();
@@ -1988,9 +2022,12 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
     assert!(app.screen().shows("Runs #5 and #6 failed in a row."));
     app.press("id:inbox-auto-start-dismiss").unwrap();
     app.wait_for_gone(item, gone).unwrap();
-    wait_until("the runs to be forgotten", || counted().is_empty());
+    wait_until(&mut app, "the runs to be forgotten", || {
+        counted().is_empty()
+    });
     assert!(!saved_settings().auto_start_matching_work);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    factory_store::wait_for_background_jobs();
+    app.catch_up();
     assert!(!started(317));
 }
 
@@ -2060,6 +2097,8 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
     app.type_text("id:ps-source-setting-repository", "acme/filters-demo")
         .unwrap();
     app.press("id:ps-source-setting-repository-save").unwrap();
+    // The page draws again once the save lands.
+    settle_background_jobs(&mut app);
 
     app.press("id:ps-add-filter-btn").unwrap();
     app.wait_for("id:ps-filter-value").unwrap();
@@ -2189,6 +2228,8 @@ fn an_incomplete_issue_list_says_so_and_leaves_ready_work_in_place() {
     app.type_text("id:ps-source-setting-repository", "acme/billing-api")
         .unwrap();
     app.press("id:ps-source-setting-repository-save").unwrap();
+    // The page draws again once the save lands.
+    settle_background_jobs(&mut app);
     app.press("id:ps-add-filter-btn").unwrap();
     app.wait_for("id:ps-filter-value").unwrap();
     app.type_text("id:ps-filter-value", "agent-ready").unwrap();
@@ -2747,17 +2788,9 @@ steps:
         .unwrap();
     app.press("id:inbox-gate-choice-done").unwrap();
 
-    let mut runs = Vec::new();
-    for _ in 0..100 {
-        runs = factory_core::ProjectDatabase::open(&db_path)
-            .unwrap()
-            .list_all_workflow_runs()
-            .unwrap();
-        if !runs.is_empty() {
-            break;
-        }
-        app.idle(std::time::Duration::from_millis(100)).unwrap();
-    }
+    let runs = saved_runs_once(&mut app, &db_path, "the run to finish", |runs| {
+        !runs.is_empty()
+    });
     assert_eq!(runs.len(), 1, "the run finished");
     assert_eq!(
         runs[0].status,
@@ -2816,17 +2849,9 @@ fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     }
 
     let finished_runs = |app: &mut nsh_testing::Headless, count: usize| {
-        for _ in 0..100 {
-            let runs = factory_core::ProjectDatabase::open(&db_path)
-                .unwrap()
-                .list_all_workflow_runs()
-                .unwrap();
-            if runs.len() >= count {
-                return runs;
-            }
-            app.idle(std::time::Duration::from_millis(100)).unwrap();
-        }
-        panic!("expected {count} finished run(s)");
+        saved_runs_once(app, &db_path, &format!("{count} finished run(s)"), |runs| {
+            runs.len() >= count
+        })
     };
 
     // Approving one run's gate finishes that run only, and the other run's gate still works.
@@ -2915,24 +2940,21 @@ fn a_runs_worktree_goes_after_it_succeeds_and_stays_after_it_fails_by_default() 
     let worktree_of = |run: &factory_core::PersistedWorkflowRun| {
         temp.path().join("runs").join(&run.id).join("worktree")
     };
-    let mut runs = Vec::new();
-    for _ in 0..100 {
-        runs = factory_core::ProjectDatabase::open(&db_path)
-            .unwrap()
-            .list_all_workflow_runs()
-            .unwrap();
-        let branches = git(&["branch", "--list", "--format=%(refname:short)"]);
-        if runs.len() == 2
-            && runs.iter().any(|r| {
-                r.workflow_id == "pass"
-                    && !worktree_of(r).exists()
-                    && !branches.lines().any(|b| b == r.branch_name)
-            })
-        {
-            break;
-        }
-        app.idle(std::time::Duration::from_millis(100)).unwrap();
-    }
+    // Its branch's ref file goes with the branch, so the wait needn't run git at each look.
+    let refs = repo_dir.join(".git/refs/heads");
+    let runs = saved_runs_once(
+        &mut app,
+        &db_path,
+        "the successful run's worktree and branch to go",
+        |runs| {
+            runs.len() == 2
+                && runs.iter().any(|r| {
+                    r.workflow_id == "pass"
+                        && !worktree_of(r).exists()
+                        && !refs.join(&r.branch_name).exists()
+                })
+        },
+    );
     let run = |id: &str| runs.iter().find(|r| r.workflow_id == id).unwrap();
     let (passed, failed) = (run("pass"), run("fail"));
     assert_eq!(passed.status, factory_core::RunExecutionState::Succeeded);
@@ -2958,6 +2980,7 @@ fn a_runs_events_are_saved_in_order_and_rebuild_its_view() {
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("history-repo");
     let started = temp.path().join("long.started");
+    let gate = Gate::new(temp.path().join("long.gate"));
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     let shell = |id: &str, command: &str| {
         format!("  - kind: shell_command\n    id: {id}\n    name: {id}\n    command: {command}\n")
@@ -2972,7 +2995,14 @@ fn a_runs_events_are_saved_in_order_and_rebuild_its_view() {
         (
             "long",
             "Long",
-            shell("wait", &format!("touch '{}'; sleep 60", started.display())),
+            shell(
+                "wait",
+                &format!(
+                    "touch '{}'; read _ < '{}'",
+                    started.display(),
+                    gate.path().display()
+                ),
+            ),
         ),
     ] {
         std::fs::write(
@@ -3026,30 +3056,18 @@ fn a_runs_events_are_saved_in_order_and_rebuild_its_view() {
                 .unwrap(),
             _ => {
                 // Stop Run in the run view, once its step is going.
-                for _ in 0..300 {
-                    if started.exists() {
-                        break;
-                    }
-                    app.idle(std::time::Duration::from_millis(100)).unwrap();
-                }
-                assert!(started.exists(), "{name}'s step never started");
+                wait_until(&mut app, &format!("{name}'s step to start"), || {
+                    started.exists()
+                });
                 app.press("id:wf-header-stop").unwrap();
                 app.wait_for("Stopped 'Long' by operator").unwrap();
             }
         }
     }
 
-    let mut runs = Vec::new();
-    for _ in 0..100 {
-        runs = factory_core::ProjectDatabase::open(&db_path)
-            .unwrap()
-            .list_all_workflow_runs()
-            .unwrap();
-        if runs.len() == 3 {
-            break;
-        }
-        app.idle(std::time::Duration::from_millis(100)).unwrap();
-    }
+    let runs = saved_runs_once(&mut app, &db_path, "the three runs to be saved", |runs| {
+        runs.len() == 3
+    });
     let run = |id: &str| runs.iter().find(|r| r.workflow_id == id).unwrap();
     for (id, status) in [
         ("notes", factory_core::RunExecutionState::Succeeded),
@@ -3298,8 +3316,8 @@ fn startup_deletes_run_folders_older_than_log_retention_and_keeps_newer_ones() {
         .set_modified(long_ago)
         .unwrap();
 
-    let _app = start_with_db(db_path);
-    wait_until("the old run folder to go", || !old_run.exists());
+    let mut app = start_with_db(db_path);
+    wait_until(&mut app, "the old run folder to go", || !old_run.exists());
     assert!(new_run.join("step-1.log").is_file());
 }
 
@@ -3366,13 +3384,15 @@ fn startup_takes_the_history_of_an_old_run_that_never_ended_with_its_folder() {
             .len()
     };
 
-    let _app = start_with_db(db_path.clone());
-    wait_until("the old run folders to go", || {
+    let mut app = start_with_db(db_path.clone());
+    wait_until(&mut app, "the old run folders to go", || {
         !runs.join("unended-old").exists() && !runs.join("ended-old").exists()
     });
-    wait_until("the history of the old run that never ended to go", || {
-        history_len("unended-old") == 0
-    });
+    wait_until(
+        &mut app,
+        "the history of the old run that never ended to go",
+        || history_len("unended-old") == 0,
+    );
     assert_eq!(history_len("ended-old"), 1);
     assert!(runs.join("unended-new").is_dir());
     assert_eq!(history_len("unended-new"), 1);

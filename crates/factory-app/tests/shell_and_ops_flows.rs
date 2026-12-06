@@ -89,7 +89,7 @@ fn dashboard_period_buttons_step_back_to_a_recorded_run_outside_demo_mode() {
         let project = db
             .register_project("billing-api", "/workspace/billing-api", "main", "")
             .unwrap();
-        let started_at = factory_core::current_unix_seconds() - 8 * 24 * 60 * 60;
+        let started_at = in_last_week();
         db.save_workflow_run(&factory_core::PersistedWorkflowRun {
             id: "run-3".to_owned(),
             project_id: project.id,
@@ -116,13 +116,8 @@ fn dashboard_period_buttons_step_back_to_a_recorded_run_outside_demo_mode() {
     app.wait_for("This week").unwrap();
     assert!(!app.screen().shows(RUN));
 
-    // Eight days ago was last week, or the week before when today is a Monday.
     app.press("role:button[Previous period]").unwrap();
     app.wait_for("Last week").unwrap();
-    if !app.screen().shows(RUN) {
-        app.press("role:button[Previous period]").unwrap();
-        app.wait_for("2 weeks ago").unwrap();
-    }
     assert!(app.screen().shows(RUN));
     assert!(app.screen().shows("1 succeeded · 0 failed"));
     // Nothing was recorded before it.
@@ -131,6 +126,21 @@ fn dashboard_period_buttons_step_back_to_a_recorded_run_outside_demo_mode() {
             .enabled("role:button[Previous period]")
             .unwrap()
     );
+}
+
+/// Noon on the Thursday of last week by this Mac's calendar, which the Dashboard's weeks follow
+/// (they start on Mondays), in Unix seconds: in last week whatever day today is.
+fn in_last_week() -> i64 {
+    use chrono::{Datelike, Local, NaiveTime, TimeDelta};
+
+    let today = Local::now().date_naive();
+    let this_monday = today - TimeDelta::days(today.weekday().num_days_from_monday().into());
+    (this_monday - TimeDelta::days(4))
+        .and_time(NaiveTime::from_hms_opt(12, 0, 0).unwrap())
+        .and_local_timezone(Local)
+        .earliest()
+        .unwrap()
+        .timestamp()
 }
 
 #[test]
@@ -358,7 +368,6 @@ fn machines_stay_unreachable_without_the_machines_build_flag() {
         assert!(!app.screen().matches("id:sidebar-machines-btn").unwrap());
         assert!(!app.screen().shows("Machines"));
         let _ = app.press_key("alt+mod+m");
-        app.idle(std::time::Duration::from_millis(200)).unwrap();
         assert!(app.screen().shows("Issues resolved"));
         assert!(!app.screen().shows("Add Machine..."));
 
@@ -411,7 +420,6 @@ fn run_pause_controls_stay_hidden_without_the_run_pause_build_flag() {
         assert!(app.screen().matches("id:wf-header-stop").unwrap());
         assert!(!app.screen().matches("id:wf-header-pause").unwrap());
         let _ = app.press_key("mod+.");
-        app.idle(std::time::Duration::from_millis(200)).unwrap();
         assert!(app.screen().shows("Running · step 3 of 5"));
         app.press("id:wf-header-search").unwrap();
         app.wait_for("Switch to Diff tab").unwrap();
@@ -457,7 +465,6 @@ fn projects_open_on_their_work_queue_without_the_workspace_page_build_flag() {
 
         // Run › Run History (⌘Y) is gone, and the command palette doesn't offer it.
         let _ = app.press_key("mod+y");
-        app.idle(std::time::Duration::from_millis(200)).unwrap();
         assert!(
             app.screen()
                 .shows("api-gateway · GitHub Issues · acme/api-gateway")

@@ -260,14 +260,18 @@ fn active() -> Option<(String, String, Option<IssueProject>)> {
     })
 }
 
-/// Reads the settings page of the active project's issue source, unless it shows already or is
-/// being read. Called each time Issues & intake shows a module source.
+/// Reads the settings page of the active project's issue source, unless it shows already, is
+/// being read, or couldn't be read: the page says why rather than reading it again each time it
+/// draws, which the failed read itself has it do. Called each time Issues & intake shows a module
+/// source.
 pub fn ensure_issue_source_page() {
     let Some((project, source, _)) = active() else {
         return;
     };
     let page = page_untracked();
-    if page.is_for(&project, &source) && (page.loading || page.schema.is_some()) {
+    if page.is_for(&project, &source)
+        && (page.loading || page.schema.is_some() || page.error.is_some())
+    {
         return;
     }
     load_issue_source_page();
