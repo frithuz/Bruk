@@ -8,6 +8,7 @@ import json
 import os
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -66,7 +67,7 @@ class StubGitHub:
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self._thread = threading.Thread(
-            target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.005}, daemon=True
         )
         self._thread.start()
 
@@ -91,6 +92,7 @@ class StubGitHub:
     def close(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+        self._thread.join(timeout=1.0)
 
 
 class StubGitHubTestCase(TempDirTestCase):
@@ -162,12 +164,15 @@ class GitHubClientTests(StubGitHubTestCase):
         self.assertIsNone(self.client.get_published_release_by_tag(REPO, "v1.0.0+build.1"))
 
     def test_network_errors_are_retried_then_reported(self) -> None:
-        self.github.close()  # nothing listens on the port any more
-        with redirect_stderr(io.StringIO()), self.assertRaises(RuntimeError) as raised:
+        refused = mock.patch.object(
+            sync.urllib.request, "urlopen", side_effect=urllib.error.URLError("Connection refused")
+        )
+        with refused as urlopen, redirect_stderr(io.StringIO()), self.assertRaises(RuntimeError) as raised:
             self.client.list_releases(REPO)
         self.assertIn("Network error", str(raised.exception))
+        self.assertIn("Connection refused", str(raised.exception))
+        self.assertEqual(urlopen.call_count, sync.MAX_RETRIES)
         self.assertEqual(self.sleep.call_count, sync.MAX_RETRIES - 1)
-        self.github = StubGitHub()  # for the cleanup's close()
 
     def test_upload_replaces_a_stale_asset_left_by_an_earlier_upload(self) -> None:
         asset = self.tmp / "latest.json"

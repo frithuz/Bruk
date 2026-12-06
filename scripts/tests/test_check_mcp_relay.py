@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import os
+import select
+import signal
 import time
 import unittest
 from pathlib import Path
 
 from support import TempDirTestCase, run_script
+
+
+def kill_if_running(pid: int) -> None:
+    """Kills a process a failing test left running."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 class CheckMcpRelayTests(TempDirTestCase):
@@ -36,19 +46,36 @@ class CheckMcpRelayTests(TempDirTestCase):
         self.assertIn("answers --bruk-mcp-relay as the relay", proc.stdout)
 
     def test_fails_and_stops_a_binary_that_starts_the_app_instead(self) -> None:
-        marker = self.tmp / "still-running"
+        held = self.tmp / "held"
+        os.mkfifo(held)
+        # Each process that opens the pipe holds it until it exits: once none does, the pipe ends.
+        reader = os.open(held, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        pids = self.tmp / "pids"
+        # It ignores SIGTERM, starts a helper in its process group as the app would, and both wait
+        # on the pipe, which nothing writes, without using the CPU. Its pids are written whole.
         binary = self.fake_binary(
-            f'trap "" TERM\nwhile true; do touch "{marker}"; sleep 0.1; done\n'
+            'trap "" TERM\n'
+            f'exec 3<>"{held}"\n'
+            "read -r <&3 &\n"
+            f'echo "$$ $!" > "{pids}.part" && mv "{pids}.part" "{pids}"\n'
+            "read -r <&3\n"
         )
         started = time.monotonic()
-        proc = self.check(binary, "1")
+        proc = self.check(binary, "0.5")
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("still running after 1s", proc.stderr)
-        # The script stopped it: nothing touches the marker any more.
-        marker.unlink(missing_ok=True)
-        time.sleep(0.5)
-        self.assertFalse(marker.exists(), "the binary was left running")
+        self.assertIn("still running after 0.5s", proc.stderr)
+        binary_pid, helper_pid = (int(pid) for pid in pids.read_text(encoding="utf-8").split())
+        self.addCleanup(kill_if_running, helper_pid)
+        self.assertNotEqual(binary_pid, helper_pid)
+        # The script killed the binary and reaped it.
+        with self.assertRaises(ProcessLookupError):
+            os.kill(binary_pid, 0)
+        # It killed the helper with it: the pipe ends once the helper has exited too.
+        readable, _, _ = select.select([reader], [], [], 10)
+        self.assertTrue(readable, "the binary's helper was left running")
+        self.assertEqual(os.read(reader, 1), b"")
 
     def test_fails_when_the_binary_exits_without_relaying(self) -> None:
         proc = self.check(self.fake_binary("exit 0\n"))
@@ -61,6 +88,11 @@ class CheckMcpRelayTests(TempDirTestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("exited with 1", proc.stderr)
         self.assertIn("unknown option --bruk-mcp-relay", proc.stderr)
+
+    def test_fails_on_a_wait_that_isnt_a_number(self) -> None:
+        proc = self.check(self.fake_binary("exit 1\n"), "soon")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("'soon' isn't a number of seconds to wait", proc.stderr)
 
     def test_fails_without_a_binary(self) -> None:
         proc = self.check(self.tmp / "missing" / "Bruk")

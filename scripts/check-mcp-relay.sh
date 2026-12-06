@@ -8,7 +8,7 @@ set -euo pipefail
 # second Bruk for every session with subagents: it doesn't exit in time and is stopped, or exits
 # some other way, and the check fails.
 #
-# Usage: check-mcp-relay.sh [<binary>] [<seconds to wait>]
+# Usage: check-mcp-relay.sh [<binary>] [<seconds to wait, fractions allowed>]
 
 BINARY="${1:-.nsh/out/Bruk.app/Contents/MacOS/Bruk}"
 WAIT_SECONDS="${2:-30}"
@@ -19,33 +19,58 @@ if [ ! -f "$BINARY" ] || [ ! -x "$BINARY" ]; then
 fi
 
 TMP_DIR="$(mktemp -d)"
-pid=""
-cleanup() {
-  if [ -n "$pid" ]; then
-    kill -9 "$pid" 2>/dev/null || true
-  fi
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 socket="$TMP_DIR/missing.sock"
-# A Bruk folder of its own, should the binary start the app after all.
+# Python runs the binary rather than Bash: macOS's Bash 3.2 has no setsid and no clock finer than
+# a second, and a job it starts in the background shares the script's process group, so it
+# couldn't stop what the binary started without stopping itself. Python starts the binary in a
+# session of its own, whose process group it kills and reaps as a whole should the binary not
+# exit in time, and writes the binary's exit status, or "timeout", to the outcome file. The binary
+# gets a Bruk folder of its own, should it start the app after all.
 BRUK_HOME="$TMP_DIR/home" BRUK_MCP_TOKEN="release-check" \
-  "$BINARY" --bruk-mcp-relay "$socket" </dev/null >"$TMP_DIR/stdout" 2>"$TMP_DIR/stderr" &
-pid=$!
+  python3 - "$WAIT_SECONDS" "$TMP_DIR" "$BINARY" --bruk-mcp-relay "$socket" >"$TMP_DIR/outcome" <<'PY'
+import os
+import signal
+import subprocess
+import sys
 
-deadline=$((SECONDS + WAIT_SECONDS))
-while kill -0 "$pid" 2>/dev/null; do
-  if [ "$SECONDS" -ge "$deadline" ]; then
-    echo "error: $BINARY --bruk-mcp-relay was still running after ${WAIT_SECONDS}s: it started the app instead of the relay" >&2
-    exit 1
-  fi
-  sleep 0.2
-done
+wait_seconds, tmp_dir, *command = sys.argv[1:]
+try:
+    timeout = float(wait_seconds)
+except ValueError:
+    sys.exit(f"error: {wait_seconds!r} isn't a number of seconds to wait")
 
-status=0
-wait "$pid" || status=$?
-pid=""
+# Stopping the check, as a cancelled job does, stops the binary too.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+with open(os.path.join(tmp_dir, "stdout"), "wb") as stdout, open(
+    os.path.join(tmp_dir, "stderr"), "wb"
+) as stderr:
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=stdout,
+        stderr=stderr,
+        start_new_session=True,
+    )
+try:
+    status = proc.wait(timeout=timeout)
+    # A binary killed by a signal reads as Bash reports one: 128 plus the signal.
+    print(status if status >= 0 else 128 - status)
+except subprocess.TimeoutExpired:
+    print("timeout")
+finally:
+    if proc.returncode is None:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+PY
+outcome="$(cat "$TMP_DIR/outcome")"
+
+if [ "$outcome" = timeout ]; then
+  echo "error: $BINARY --bruk-mcp-relay was still running after ${WAIT_SECONDS}s: it started the app instead of the relay" >&2
+  exit 1
+fi
+status="$outcome"
 
 expected="bruk-mcp-relay: couldn't reach Bruk at $socket"
 if [ "$status" -ne 1 ] || ! grep -qF "$expected" "$TMP_DIR/stderr"; then
