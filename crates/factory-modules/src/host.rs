@@ -74,7 +74,7 @@ pub struct ModuleHostConfig {
     secret_namespace: String,
     transport: Option<Arc<dyn HttpTransport>>,
     sign_in_stop_grace: Duration,
-    /// What sign-ins read their timeouts by.
+    /// What sign-ins, and sessions' quiet timeouts, read their timeouts by.
     clock: SharedClock,
     /// Where the host's throwaway copies go ([`CopiesDir`]).
     copies_dir: PathBuf,
@@ -202,7 +202,11 @@ impl ModuleHostConfig {
     }
 
     /// Reads sign-ins' timeouts, and the grace after them, by `clock` rather than the system's
-    /// clock, for tests: a sign-in times out once the clock has been moved on past its timeout.
+    /// clock, for tests: a sign-in times out once the clock has been moved on past its timeout. So
+    /// do the quiet timeouts of the sessions the host opens from requests given no clock of their
+    /// own ([`SessionRequest::with_clock`](crate::SessionRequest::with_clock)), and the subagents
+    /// opened from clones of them: a test of a step's or a chat's quiet timeout gives it to the
+    /// host it runs on.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn with_clock(mut self, clock: FakeClock) -> Self {
@@ -479,6 +483,9 @@ pub struct ModuleHost {
     toggling: Mutex<()>,
     status: Arc<StatusGenerations>,
     sign_ins: SignIns,
+    /// What the quiet timeouts of sessions given no clock of their own read
+    /// ([`ModuleHostConfig::with_clock`]).
+    pub(crate) clock: SharedClock,
     pub(crate) sessions: Mutex<Vec<Weak<SessionInner>>>,
     /// The files agents write in the folders their open sessions work in, deleted once no
     /// session writes them there (BRUK-139).
@@ -559,7 +566,8 @@ impl ModuleHost {
             step_types: RwLock::default(),
             toggling: Mutex::default(),
             status: Arc::default(),
-            sign_ins: SignIns::new(config.sign_in_stop_grace, config.clock),
+            sign_ins: SignIns::new(config.sign_in_stop_grace, config.clock.clone()),
+            clock: config.clock,
             sessions: Mutex::new(Vec::new()),
             agent_files: Arc::default(),
             copies_dir,

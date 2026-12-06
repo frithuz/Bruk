@@ -270,6 +270,10 @@ impl SubagentLauncher for Launcher {
     fn on_wait(&self, wait: &SubagentWait) {
         lock(&self.waits).push(wait.clone());
     }
+
+    fn on_signed_out(&self, found: &ChildSignedOut) {
+        lock(&self.changes).push(format!("{} found the agent signed out", found.child));
+    }
 }
 
 struct Fixture {
@@ -672,8 +676,22 @@ fn a_child_that_finds_its_agent_signed_out_ends_its_parents_work_without_a_repor
     f.subagents.close(SURE);
     assert_eq!(lock(&f.seen.starts).len(), 2);
     let changes = f.changes();
-    assert!(
-        changes.contains(&"test-writer-1 failed".to_owned()),
+    // The parent's side heard of it once, before the child that found it ended.
+    let found = changes
+        .iter()
+        .position(|change| change == "Test writer (test-writer-1) found the agent signed out")
+        .unwrap_or_else(|| panic!("{changes:?}"));
+    let failed = changes
+        .iter()
+        .position(|change| change == "test-writer-1 failed")
+        .unwrap_or_else(|| panic!("{changes:?}"));
+    assert!(found < failed, "{changes:?}");
+    assert_eq!(
+        changes
+            .iter()
+            .filter(|change| change.ends_with("found the agent signed out"))
+            .count(),
+        1,
         "{changes:?}"
     );
     assert!(
@@ -711,6 +729,15 @@ fn a_child_whose_session_wont_open_for_a_sign_in_ends_its_parents_work_too() {
     let finished = f.subagents.finished();
     assert_eq!(finished[0].1.outcome, ChildOutcome::Failed);
     assert_eq!(finished[0].1.text, "Reviewer couldn't start: Not logged in");
+    assert_eq!(
+        f.changes(),
+        [
+            "reviewer-1 delegated",
+            "reviewer-1 started",
+            "Reviewer (reviewer-1) found the agent signed out",
+            "reviewer-1 failed",
+        ]
+    );
 }
 
 /// A step or reply that stops for a sign-in says whose agent it is, and which of its subagents

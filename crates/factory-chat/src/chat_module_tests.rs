@@ -25,8 +25,8 @@ use factory_module_api::{
     },
 };
 use factory_modules::{
-    AgentModules, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer, PermissionPrompt,
-    PromptSettled, STARTING_AGENTS, SubagentSettings,
+    AgentModules, FakeClock, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer,
+    PermissionPrompt, PromptSettled, STARTING_AGENTS, SubagentSettings,
 };
 use factory_types::ProjectSandboxMode;
 use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
@@ -56,13 +56,26 @@ struct Recorded {
     cancels: AtomicU32,
     closes: AtomicU32,
     /// Lets a waiting turn finish.
-    release: AtomicBool,
+    release: Mutex<bool>,
+    released: Condvar,
+    /// The host's clock, which its quiet timeouts read: it moves only when a test moves it on.
+    clock: FakeClock,
     /// What the agent reports once its turn has answered, before its session closes, as Claude
     /// does when its own work after the turn costs something.
     after_answer: Mutex<Vec<AgentEvent>>,
 }
 
 impl Recorded {
+    /// Lets the turn waiting for it finish ([`Turn::wait_for_release`]).
+    fn release(&self) {
+        *lock(&self.release) = true;
+        self.released.notify_all();
+    }
+
+    fn is_released(&self) -> bool {
+        *lock(&self.release)
+    }
+
     fn start(&self) -> SessionStartRequest {
         let starts = lock(&self.starts);
         assert_eq!(starts.len(), 1, "one session per turn");
@@ -97,22 +110,33 @@ impl Turn<'_> {
         self.callbacks.on_event(event);
     }
 
+    /// Waits until the turn is stopped either way, and says whether it was.
     fn wait_for_stop(&self, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        while Instant::now() < deadline {
-            if self.cancel.is_cancelled() || self.session_cancel.is_cancelled() {
-                return true;
+        let stopped = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake = || {
+            let stopped = Arc::clone(&stopped);
+            move || {
+                *lock(&stopped.0) = true;
+                stopped.1.notify_all();
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        false
+        };
+        // Either token wakes the wait, for as long as it lasts.
+        let _cancelled = self.cancel.on_cancel(wake());
+        let _session_cancelled = self.session_cancel.on_cancel(wake());
+        let (stopped, _) = stopped
+            .1
+            .wait_timeout_while(lock(&stopped.0), limit, |stopped| !*stopped)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *stopped
     }
 
     fn wait_for_release(&self, limit: Duration) {
-        let deadline = Instant::now() + limit;
-        while !self.rec.release.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        drop(
+            self.rec
+                .released
+                .wait_timeout_while(lock(&self.rec.release), limit, |released| !*released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
     }
 
     fn wait_for_steering(&self, limit: Duration) -> Vec<String> {
@@ -303,7 +327,7 @@ fn fake_host_leaving(
         }),
     };
     let host = ModuleHost::start(
-        ModuleHostConfig::new(dir.join("modules")),
+        ModuleHostConfig::new(dir.join("modules")).with_clock(rec.clock.clone()),
         vec![Arc::new(module)],
     );
     assert!(host.failures().is_empty(), "{:?}", host.failures());
@@ -339,6 +363,7 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
         sandbox_network: SandboxNetworkPolicy::default(),
         subagents: SubagentSettings::default(),
         quiet_timeout: None,
+        stop_times: None,
     }
 }
 
@@ -368,6 +393,64 @@ fn run(request: &ChatTurnRequest) -> (ChatSessionStatus, Vec<ChatEvent>) {
     let status = execute_chat_turn_blocking(request, &ChatTurnControl::new(), &tx);
     drop(tx);
     (status, rx.into_iter().collect())
+}
+
+/// A named pipe a script waits at, with `read _ < <path>`, until the test lets it go, rather than
+/// looking for a file again and again. Dropped before it was opened, it lets go of a script still
+/// waiting there, so a test that fails leaves none behind.
+struct Gate {
+    path: std::path::PathBuf,
+    opened: std::cell::Cell<bool>,
+}
+
+impl Gate {
+    fn new(path: std::path::PathBuf) -> Self {
+        make_fifo(&path);
+        Self {
+            path,
+            opened: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Lets the script waiting at the gate go, waiting for it to come to the gate first.
+    fn open(&self) {
+        self.opened.set(true);
+        fs::write(&self.path, "\n").unwrap();
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        if self.opened.get() {
+            return;
+        }
+        // Writing waits for a script to read, which one that never started or was stopped never
+        // does: a thread of its own waits, for as long as the test process lasts.
+        let path = self.path.clone();
+        std::thread::spawn(move || {
+            let _ = fs::write(path, "\n");
+        });
+    }
+}
+
+fn make_fifo(path: &Path) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo {}", path.display());
+}
+
+/// Makes a named pipe at `path` and reads it on a thread of its own: what was written to it comes
+/// once the script that opened it to write has closed it.
+fn read_fifo_in_background(path: &Path) -> mpsc::Receiver<String> {
+    make_fifo(path);
+    let (sent, read) = mpsc::channel();
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        let _ = sent.send(fs::read_to_string(path).unwrap_or_default());
+    });
+    read
 }
 
 /// Runs a turn on its own thread, calling `on_event` with each event as it arrives, and
@@ -830,7 +913,10 @@ fn messages_sent_while_it_works_reach_an_agent_that_can_be_steered() {
     let req = request(temp.path(), modules(&host));
     let mut pushed = false;
     let (control, events) = run_spawned(req, |control, event| {
-        if !pushed && matches!(event, ChatEvent::ProviderSessionStarted { .. }) {
+        // Sent once the agent has said it's working on it.
+        if !pushed
+            && matches!(event, ChatEvent::AssistantMessage { text } if text == "Working on it.")
+        {
             assert!(control.push_message("  check the tests too "));
             assert!(!control.push_message("   "));
             pushed = true;
@@ -879,7 +965,7 @@ fn messages_an_agent_cant_take_mid_turn_wait_for_the_next_turn() {
     let (control, events) = run_spawned(req, |control, event| {
         if matches!(event, ChatEvent::ProviderSessionStarted { .. }) {
             assert!(control.push_message("and then the docs"));
-            release.release.store(true, Ordering::SeqCst);
+            release.release();
         }
     });
     assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
@@ -895,6 +981,55 @@ fn messages_an_agent_cant_take_mid_turn_wait_for_the_next_turn() {
     let other = ChatTurnControl::new();
     assert!(!other.push_message("  "));
     assert!(other.take_messages().is_empty());
+}
+
+/// The running turn hears of each message as it's queued, for as long as it listens: an empty
+/// message isn't queued and wakes nothing.
+#[test]
+fn messages_wake_whoever_listens_until_they_stop() {
+    let control = ChatTurnControl::new();
+    let (woken_tx, woken) = mpsc::channel();
+    let listening = control.on_message(move || {
+        let _ = woken_tx.send(());
+    });
+    assert!(control.push_message(" and the docs "));
+    assert!(!control.push_message("   "));
+    assert_eq!(woken.try_iter().count(), 1);
+    assert_eq!(control.take_messages(), ["and the docs"]);
+    drop(listening);
+    assert!(control.push_message("later"));
+    assert_eq!(woken.try_iter().count(), 0);
+    assert_eq!(control.take_messages(), ["later"]);
+}
+
+/// A stopped turn that never comes back is given up on once Stop's grace and the wait after it are
+/// over, rather than holding the chat forever.
+#[test]
+fn a_stopped_turn_that_never_ends_is_given_up_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let returned = Arc::new(AtomicBool::new(false));
+    let turn_returned = Arc::clone(&returned);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Thinking hard"));
+        // Deaf to Stop, until the test lets it go.
+        turn.wait_for_release(Duration::from_secs(60));
+        turn_returned.store(true, Ordering::SeqCst);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    req.stop_times = Some((Duration::from_millis(10), Duration::from_millis(10)));
+    let (_, events) = run_spawned(req, |control, event| {
+        if matches!(event, ChatEvent::AssistantDelta { .. }) {
+            control.stop();
+        }
+    });
+    // The turn ended while its agent's turn still ran.
+    assert!(!returned.load(Ordering::SeqCst));
+    rec.release();
+    assert_eq!(finished(&events), (ChatSessionStatus::Stopped, None));
+    assert!(rec.cancels.load(Ordering::SeqCst) >= 1);
+    assert_eq!(rec.closes.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -1238,7 +1373,7 @@ fn a_message_that_waits_past_the_start_limit_fails_saying_bruks_agents_didnt_sta
     let req = request(
         temp.path(),
         AgentModules::new(slot, [AgentProviderId::from_static("claude")])
-            .with_start_limit(Duration::from_millis(200)),
+            .with_start_limit(Duration::ZERO),
     );
     let (status, events) = run(&req);
     assert_eq!(status, ChatSessionStatus::Failed);
@@ -1388,22 +1523,19 @@ fn a_turn_stopped_while_its_worktree_is_made_starts_no_agent_and_says_when_it_ha
     let mut req = request(temp.path(), modules(&host));
     let repo = req.working_dir.clone();
     git_repo(&repo);
-    // Git runs the post-checkout hook as it makes the worktree: this one says so, then waits
-    // there until the test lets it go on.
-    let making = temp.path().join("making-worktree");
-    let go_on = temp.path().join("go-on");
+    // Git runs the post-checkout hook as it makes the worktree: this one says so through a named
+    // pipe the test reads, then waits at another until the test lets it go on.
+    let making = read_fifo_in_background(&temp.path().join("making-worktree"));
+    let go_on = Gate::new(temp.path().join("go-on"));
     let hooks = temp.path().join("hooks");
     fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("post-checkout");
     fs::write(
         &hook,
         format!(
-            "#!/bin/sh\n\
-             touch '{}'\n\
-             i=0\n\
-             while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n",
-            making.display(),
-            go_on.display()
+            "#!/bin/sh\necho making > '{}'\nread _ < '{}'\n",
+            temp.path().join("making-worktree").display(),
+            go_on.path.display()
         ),
     )
     .unwrap();
@@ -1421,15 +1553,16 @@ fn a_turn_stopped_while_its_worktree_is_made_starts_no_agent_and_says_when_it_ha
     });
 
     let (control, rx) = spawn_chat_turn(req);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !making.exists() {
-        assert!(Instant::now() < deadline, "git never made the worktree");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(!control.wait_until_ended(Duration::from_millis(50)));
+    assert_eq!(
+        making
+            .recv_timeout(Duration::from_secs(30))
+            .expect("git never made the worktree"),
+        "making\n"
+    );
+    assert!(!control.wait_until_ended(Duration::ZERO));
     // Stopped (the chat deleted, say) while git makes the worktree.
     control.stop();
-    fs::write(&go_on, "").unwrap();
+    go_on.open();
     assert!(control.wait_until_ended(Duration::from_secs(30)));
 
     let events: Vec<ChatEvent> = rx.try_iter().collect();
@@ -1746,10 +1879,10 @@ fn a_server_the_agent_reports_ready_clears_its_errors_at_once() {
     let mut ready_while_running = Vec::new();
     let (_, events) = run_spawned(req, |_, event| {
         if let ChatEvent::McpServersReady(servers) = event
-            && !rec.release.load(Ordering::SeqCst)
+            && !rec.is_released()
         {
             ready_while_running.push(servers.clone());
-            rec.release.store(true, Ordering::SeqCst);
+            rec.release();
         }
     });
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -1968,6 +2101,9 @@ fn a_chats_questions_are_not_saved_with_it() {
     assert!(chat.permission_prompts.is_empty());
 }
 
+/// The step timeout of the chat turns that go quiet.
+const QUIET: Duration = Duration::from_millis(300);
+
 /// A turn whose agent sends nothing for the project's step timeout is cancelled, and the chat says
 /// so in a notice (BRUK-116): it ends as failed, keeps what it used, and the next message goes on
 /// in the same session.
@@ -1981,6 +2117,8 @@ fn a_quiet_chat_turn_is_stopped_with_a_notice_and_keeps_what_it_used() {
             .with_input_tokens(100)
             .with_output_tokens(20)
             .with_cost_micros(30_000);
+        // Then nothing, for the step timeout on the host's clock.
+        turn.rec.clock.advance(QUIET);
         if turn.wait_for_stop(Duration::from_secs(20)) {
             Ok(PromptOutcome::new(StopReason::Cancelled).with_usage(usage))
         } else {
@@ -1989,15 +2127,9 @@ fn a_quiet_chat_turn_is_stopped_with_a_notice_and_keeps_what_it_used() {
     });
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let mut req = request(temp.path(), modules(&host));
-    req.quiet_timeout = Some(Duration::from_millis(300));
+    req.quiet_timeout = Some(QUIET);
 
-    let started = Instant::now();
     let (status, events) = run(&req);
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
     let expected = "Claude sent nothing for 300 ms, so Bruk stopped this reply.";
     assert_eq!(status, ChatSessionStatus::Failed);
     assert_eq!(
@@ -2035,9 +2167,10 @@ fn a_quiet_chat_turn_is_stopped_with_a_notice_and_keeps_what_it_used() {
 fn a_chat_turn_isnt_stopped_while_it_works_or_waits_for_the_user() {
     let temp = tempfile::tempdir().unwrap();
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        // Busy for three times the timeout, on the host's clock.
         for n in 0..9 {
             turn.send(AgentEvent::thought(format!("Step {n}.")));
-            std::thread::sleep(Duration::from_millis(100));
+            turn.rec.clock.advance(QUIET / 3);
         }
         let decision = turn.callbacks.request_permission(
             PermissionRequest::new("esc", "curl", ToolKind::Execute)
@@ -2060,20 +2193,18 @@ fn a_chat_turn_isnt_stopped_while_it_works_or_waits_for_the_user() {
     });
     let (host, rec) = fake_host(temp.path(), caps(), script);
     let mut req = request(temp.path(), modules(&host));
-    req.quiet_timeout = Some(Duration::from_millis(300));
+    req.quiet_timeout = Some(QUIET);
     req.sandbox_network = SandboxNetworkPolicy {
         sandbox_escapes: SandboxRequestAnswer::Ask,
         ..SandboxNetworkPolicy::default()
     };
     let answering = Arc::clone(&host);
+    let clock = rec.clock.clone();
     let (_, events) = run_spawned(req, |_, event| {
         if let ChatEvent::PermissionRequested(prompt) = event {
-            let host = Arc::clone(&answering);
-            let id = prompt.id.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(1_000));
-                assert!(host.answer_permission(&id, PermissionAnswer::AllowOnce));
-            });
+            // Answered well after the step timeout.
+            clock.advance(QUIET * 4);
+            assert!(answering.answer_permission(&prompt.id, PermissionAnswer::AllowOnce));
         }
     });
     assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));

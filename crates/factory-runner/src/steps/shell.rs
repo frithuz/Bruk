@@ -121,6 +121,11 @@ fn run_shell_step(
         command = command.env_remove(key);
     }
     let command = command.envs(&shell_env).envs(&step_env);
+    #[cfg(test)]
+    let command = match env.request.test_hooks.shell_drain_timeout {
+        Some(drain_timeout) => command.drain_timeout(drain_timeout),
+        None => command,
+    };
     let output = match command.run_cancellable(&|| env.control.is_stopped()) {
         Ok(output) => output,
         Err(ChildError::Cancelled) => return Err(RunnerError::Stopped),

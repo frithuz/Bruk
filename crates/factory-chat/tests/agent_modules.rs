@@ -14,8 +14,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -334,15 +334,31 @@ fn report_cost(agent: BuiltinAgent, turn: &FakeTurn) {
     }
 }
 
-fn wait_until(done: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !done() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(10));
+/// Something a test or a fake agent's turn says has happened, which the other waits for.
+#[derive(Default)]
+struct Flag {
+    set: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Flag {
+    fn set(&self) {
+        *lock(&self.set) = true;
+        self.changed.notify_all();
     }
-    true
+
+    fn is_set(&self) -> bool {
+        *lock(&self.set)
+    }
+
+    /// Waits up to 20 seconds for the flag to be set, and says whether it was.
+    fn wait(&self) -> bool {
+        let (set, _) = self
+            .changed
+            .wait_timeout_while(lock(&self.set), Duration::from_secs(20), |set| !*set)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *set
+    }
 }
 
 // ---- Modes and policy ------------------------------------------------------------------------
@@ -428,7 +444,8 @@ fn each_agent_answers_a_chat_turn_in_each_sandbox_mode_through_its_module() {
             );
             if in_copy {
                 assert!(!f.repo.join("unasked.txt").exists(), "{agent}");
-                assert!(wait_until(|| !cwd.exists()), "{agent}: the copy is gone");
+                // The turn closed its session, and with it the copy, before it finished.
+                assert!(!cwd.exists(), "{agent}: the copy is gone");
             } else if agent == BuiltinAgent::Antigravity {
                 fs::remove_file(f.repo.join("unasked.txt")).unwrap();
             }
@@ -498,7 +515,7 @@ fn attachments_reach_each_agent_in_its_prompt() {
 fn a_message_mid_turn_steers_claude_and_codex_and_waits_for_antigravity() {
     for agent in BuiltinAgent::ALL {
         let steerable = agent != BuiltinAgent::Antigravity;
-        let pushed = Arc::new(AtomicBool::new(false));
+        let pushed = Arc::new(Flag::default());
         let fake = agent.fake().on_prompt({
             let pushed = Arc::clone(&pushed);
             move |turn| {
@@ -509,7 +526,7 @@ fn a_message_mid_turn_steers_claude_and_codex_and_waits_for_antigravity() {
                         .unwrap_or_default();
                     turn.message(&format!(" Also: {steered}"));
                 } else {
-                    wait_until(|| pushed.load(Ordering::SeqCst));
+                    assert!(pushed.wait(), "the message was never sent");
                 }
                 FakeTurnEnd::end_turn().with_usage(usage())
             }
@@ -518,11 +535,9 @@ fn a_message_mid_turn_steers_claude_and_codex_and_waits_for_antigravity() {
         let (control, events) = turn_with(
             f.request(ProjectSandboxMode::WorkspaceWrite),
             |control, event| {
-                if matches!(event, ChatEvent::ProviderSessionStarted { .. })
-                    && !pushed.load(Ordering::SeqCst)
-                {
+                if matches!(event, ChatEvent::ProviderSessionStarted { .. }) && !pushed.is_set() {
                     assert!(control.push_message("check the tests too"));
-                    pushed.store(true, Ordering::SeqCst);
+                    pushed.set();
                 }
             },
         );
@@ -549,12 +564,12 @@ fn a_message_mid_turn_steers_claude_and_codex_and_waits_for_antigravity() {
 #[test]
 fn stop_ends_each_agents_chat_turn() {
     for agent in BuiltinAgent::ALL {
-        let started = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Flag::default());
         let fake = agent.fake().on_prompt({
             let started = Arc::clone(&started);
             move |turn| {
                 turn.message("Thinking hard.");
-                started.store(true, Ordering::SeqCst);
+                started.set();
                 turn.wait_for_cancel(Duration::from_secs(20));
                 FakeTurnEnd::cancelled().with_usage(usage())
             }
@@ -568,7 +583,7 @@ fn stop_ends_each_agents_chat_turn() {
                     let control = control.clone();
                     let started = Arc::clone(&started);
                     thread::spawn(move || {
-                        if wait_until(|| started.load(Ordering::SeqCst)) {
+                        if started.wait() {
                             control.stop();
                         }
                     });
@@ -587,7 +602,7 @@ fn stop_ends_each_agents_chat_turn() {
 #[test]
 fn quitting_mid_turn_ends_each_agents_chat_session() {
     for agent in BuiltinAgent::ALL {
-        let started = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Flag::default());
         let session: Arc<Mutex<String>> = Arc::default();
         let fake = agent.fake().on_prompt({
             let started = Arc::clone(&started);
@@ -595,7 +610,7 @@ fn quitting_mid_turn_ends_each_agents_chat_session() {
             move |turn| {
                 *lock(&session) = turn.session_id().to_owned();
                 turn.message("Thinking hard.");
-                started.store(true, Ordering::SeqCst);
+                started.set();
                 turn.wait_for_cancel(Duration::from_secs(20));
                 FakeTurnEnd::cancelled().with_usage(usage())
             }
@@ -607,7 +622,7 @@ fn quitting_mid_turn_ends_each_agents_chat_session() {
                 let host = Arc::clone(&host);
                 let started = Arc::clone(&started);
                 thread::spawn(move || {
-                    if wait_until(|| started.load(Ordering::SeqCst)) {
+                    if started.wait() {
                         host.cancel_all_sessions();
                         host.shutdown();
                     }
@@ -747,14 +762,18 @@ fn a_server_that_fails_to_start_fails_each_agents_turn_until_its_left_out() {
         let f = fixture(agent, fake);
         let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
         req.agent = Some("lister".to_owned());
-        let begun = Instant::now();
         let events = turn(req.clone());
         let (status, _) = finished(&events);
         assert_eq!(status, ChatSessionStatus::Failed, "{agent} {events:#?}");
-        assert!(
-            begun.elapsed() < Duration::from_secs(5),
-            "{agent}: stopped at once"
-        );
+        // Claude's and Codex's turns, which go on after the failure, are stopped at once
+        // (Antigravity's ends by itself).
+        if agent != BuiltinAgent::Antigravity {
+            assert_eq!(
+                f.fake().received("session/cancel").len(),
+                1,
+                "{agent}: stopped at once"
+            );
+        }
         let failed: Vec<String> = events
             .iter()
             .filter_map(|event| match event {

@@ -2943,6 +2943,55 @@ fn a_turn_that_goes_quiet_is_cancelled_unless_a_session_sharing_its_clock_is_bus
     assert_eq!(f.agent.cancels.load(), 2);
 }
 
+/// A request given no clock of its own goes quiet by its host's (`ModuleHostConfig::with_clock`),
+/// and the session wakes what it was given with `SessionRequest::on_quiet` once the host cancels
+/// the turn, so the thread waiting on the turn needn't look again and again.
+#[test]
+fn a_session_given_no_clock_goes_quiet_by_its_hosts_and_wakes_what_waits_on_it() {
+    let limit = Duration::from_millis(200);
+    let clock = FakeClock::new();
+    let time = clock.clone();
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        let before = turn.cancels.load();
+        turn.callbacks.on_event(AgentEvent::message("Working."));
+        if turn.number == 1 {
+            // Then nothing, for the quiet timeout on the host's clock.
+            time.advance(limit);
+            turn.cancels.wait_past(before, SURE);
+            return Ok(PromptOutcome::new(StopReason::Cancelled));
+        }
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let f = host_configured(
+        FakeAgent::new("fake", AgentCapabilities::new().with_cancel(true), script),
+        |config| config.with_clock(clock),
+    );
+    let (woken_tx, woken) = mpsc::channel();
+    let woken_tx = Mutex::new(woken_tx);
+    let request = request(&f, SandboxMode::WorkspaceWrite)
+        .with_quiet_timeout(limit)
+        .on_quiet(move || {
+            let _ = lock(&woken_tx).send(());
+        });
+    let (session, _) = open(&f, request);
+
+    let outcome = session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    assert_eq!(session.went_quiet(), Some(limit));
+    assert_eq!(f.agent.cancels.load(), 1);
+    assert_eq!(woken.try_iter().count(), 1);
+
+    // A turn that doesn't go quiet wakes nothing.
+    let outcome = session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert_eq!(session.went_quiet(), None);
+    assert_eq!(woken.try_iter().count(), 0);
+}
+
 /// What an agent shows and asks of its calls of Bruk's own tools doesn't keep its turn from going
 /// quiet (BRUK-123): a turn whose agent does nothing but call them, waiting for subagents, is
 /// cancelled once the quiet timeout passes, however often it calls them and whichever way its

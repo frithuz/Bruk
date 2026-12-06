@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -367,6 +367,36 @@ pub struct WorkflowRunRequest {
     /// as the step's, though while they run, only the agent's own tool calls and questions do of
     /// what it sends. `None` never times a step out.
     pub step_timeout: Option<Duration>,
+    /// What this crate's tests change about how the run waits ([`TestHooks`]).
+    #[cfg(test)]
+    pub(crate) test_hooks: TestHooks,
+}
+
+/// What this crate's tests change about how a run waits, so that they needn't wait it out.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct TestHooks {
+    /// Called with a loop's wait between its attempts in place of waiting it (BRUK-144): the test
+    /// sees the wait, and does there what it would do while the run waits.
+    pub(crate) loop_wait: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
+    /// How long an agent step's Stop waits for its turn to end before the host stops the agent's
+    /// processes, and how much longer the step waits for the turn after that, rather than five
+    /// seconds each.
+    pub(crate) stop_times: Option<(Duration, Duration)>,
+    /// How long a shell step reads what its command printed once the command has exited, rather
+    /// than [`factory_types::DEFAULT_DRAIN_TIMEOUT`].
+    pub(crate) shell_drain_timeout: Option<Duration>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for TestHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestHooks")
+            .field("loop_wait", &self.loop_wait.is_some())
+            .field("stop_times", &self.stop_times)
+            .field("shell_drain_timeout", &self.shell_drain_timeout)
+            .finish()
+    }
 }
 
 /// How a run's agent steps run their subagents (BRUK-111): how many at once (the workflow's own
@@ -442,6 +472,43 @@ struct ControlShared {
     gate: Mutex<GateSlot>,
     gate_cv: Condvar,
     steering_queue: Mutex<Vec<String>>,
+    /// What [`RunControlHandle::on_steering`] registered, woken each time a note is queued.
+    steering_wakes: Mutex<SteeringWakes>,
+}
+
+/// The wakes [`RunControlHandle::on_steering`] registered, by their ids.
+#[derive(Default)]
+struct SteeringWakes {
+    next_id: u64,
+    wakes: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
+}
+
+/// Keeps a [`RunControlHandle::on_steering`] wake registered. Dropping it unregisters the wake.
+#[must_use = "dropping a SteeringWake unregisters it straight away"]
+pub(crate) struct SteeringWake {
+    shared: Weak<ControlShared>,
+    id: u64,
+}
+
+impl Drop for SteeringWake {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let removed = {
+            let mut wakes = shared
+                .steering_wakes
+                .lock()
+                .expect("steering mutex poisoned");
+            wakes
+                .wakes
+                .iter()
+                .position(|(id, _)| *id == self.id)
+                .map(|index| wakes.wakes.swap_remove(index))
+        };
+        // The wake (and what it captured) is dropped here, outside the lock.
+        drop(removed);
+    }
 }
 
 /// Thread-safe handle used by the UI or tests to stop, steer, or unblock approval gates.
@@ -466,6 +533,7 @@ impl RunControlHandle {
                 gate: Mutex::new(GateSlot::default()),
                 gate_cv: Condvar::new(),
                 steering_queue: Mutex::new(Vec::new()),
+                steering_wakes: Mutex::default(),
             }),
         }
     }
@@ -521,13 +589,45 @@ impl RunControlHandle {
     /// retry's).
     pub fn push_steering(&self, note: String) {
         let trimmed = note.trim();
-        if !trimmed.is_empty() {
-            let mut q = self
-                .shared
-                .steering_queue
-                .lock()
-                .expect("steering mutex poisoned");
-            q.push(trimmed.to_owned());
+        if trimmed.is_empty() {
+            return;
+        }
+        self.shared
+            .steering_queue
+            .lock()
+            .expect("steering mutex poisoned")
+            .push(trimmed.to_owned());
+        // The running agent step hears of it at once, to give it to its agent's turn.
+        let wakes: Vec<Arc<dyn Fn() + Send + Sync>> = self
+            .shared
+            .steering_wakes
+            .lock()
+            .expect("steering mutex poisoned")
+            .wakes
+            .iter()
+            .map(|(_, wake)| Arc::clone(wake))
+            .collect();
+        for wake in wakes {
+            wake();
+        }
+    }
+
+    /// Calls `wake` each time a steering note is queued ([`Self::push_steering`]) until the
+    /// returned [`SteeringWake`] is dropped, so the running agent step gives it to its agent as it
+    /// comes rather than looking for notes every so often. It runs on the thread that queues the
+    /// note: keep it short.
+    pub(crate) fn on_steering(&self, wake: impl Fn() + Send + Sync + 'static) -> SteeringWake {
+        let mut wakes = self
+            .shared
+            .steering_wakes
+            .lock()
+            .expect("steering mutex poisoned");
+        let id = wakes.next_id;
+        wakes.next_id += 1;
+        wakes.wakes.push((id, Arc::new(wake)));
+        SteeringWake {
+            shared: Arc::downgrade(&self.shared),
+            id,
         }
     }
 
@@ -588,6 +688,18 @@ impl RunControlHandle {
                 .0;
         }
         true
+    }
+
+    /// Whether the open gate has a decision waiting for [`Self::wait_for_gate`], for tests that
+    /// check that a decision it doesn't take never reached it.
+    #[cfg(test)]
+    fn has_pending_gate_decision(&self) -> bool {
+        self.shared
+            .gate
+            .lock()
+            .expect("gate mutex poisoned")
+            .decision
+            .is_some()
     }
 
     /// Blocks until the gate opened by [`Self::open_gate`] is resolved or the run is stopped.
@@ -1822,11 +1934,7 @@ impl GraphRun<'_> {
             max_attempts: lp.max_attempts.max(1),
             wait_secs,
         });
-        if self
-            .env
-            .control
-            .wait_unless_stopped(Duration::from_secs(wait_secs))
-        {
+        if self.wait_between_attempts(Duration::from_secs(wait_secs)) {
             log::info!(
                 "workflow.loop.wait_stopped run_id={} loop={} attempt={attempt}",
                 self.env.request.run_id,
@@ -1838,6 +1946,18 @@ impl GraphRun<'_> {
             node_path: path.clone(),
         });
         Ok(())
+    }
+
+    /// Waits a loop's `wait` between attempts unless the run is stopped first, and returns whether
+    /// it was ([`RunControlHandle::wait_unless_stopped`]). In tests, a loop wait hook
+    /// ([`TestHooks::loop_wait`]) is called in place of the wait.
+    fn wait_between_attempts(&self, wait: Duration) -> bool {
+        #[cfg(test)]
+        if let Some(hook) = &self.env.request.test_hooks.loop_wait {
+            hook(wait);
+            return self.env.control.is_stopped();
+        }
+        self.env.control.wait_unless_stopped(wait)
     }
 
     /// Puts the run's worktree back to its last commit before a loop's next attempt, for a loop
@@ -3379,12 +3499,12 @@ mod tests {
         let control = RunControlHandle::new();
         assert!(!control.resolve_gate("gate-1", GateDecision::Approve { note: None }));
         control.open_gate("gate-1");
+        // Nothing reached the gate, so its wait has nothing to take.
+        assert!(!control.has_pending_gate_decision());
         let waiter = {
             let control = control.clone();
             std::thread::spawn(move || control.wait_for_gate())
         };
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!waiter.is_finished());
         assert!(control.resolve_gate("gate-1", GateDecision::RequestChanges { note: None }));
         assert!(matches!(
             waiter.join().unwrap(),
@@ -3410,8 +3530,8 @@ mod tests {
             std::thread::spawn(move || control.wait_for_gate())
         };
         assert!(!control.resolve_gate("gate-run-0", GateDecision::Approve { note: None }));
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!waiter.is_finished());
+        // The stale decision didn't reach the gate, so its wait has nothing to take.
+        assert!(!control.has_pending_gate_decision());
         assert!(control.resolve_gate("gate-run-2", GateDecision::RequestChanges { note: None }));
         assert!(matches!(
             waiter.join().unwrap(),
@@ -3983,6 +4103,7 @@ mod tests {
             resume: None,
             subagents: SubagentSettings::default(),
             step_timeout: None,
+            test_hooks: TestHooks::default(),
         }
     }
 
@@ -4750,14 +4871,17 @@ mod tests {
         let repo = temp.path().join("repo");
         init_repo_with_commit(&repo);
         let runtime_root = temp.path().join("rt");
-        let req = tool_only_request(
+        let mut req = tool_only_request(
             &repo,
             polling_loop(LoopWaitBetween::FiveSeconds, 2),
             runtime_root.clone(),
         );
+        // The waits the run would wait, in place of waiting them.
+        let waited = Arc::new(Mutex::new(Vec::new()));
+        let waits = Arc::clone(&waited);
+        req.test_hooks.loop_wait = Some(Arc::new(move |wait| waits.lock().unwrap().push(wait)));
 
-        let mut arrived = Vec::new();
-        let events = run_with(req, |_, _| arrived.push(Instant::now()));
+        let events = run_to_end(req);
 
         assert_eq!(
             run_status(&events),
@@ -4796,16 +4920,47 @@ mod tests {
                 wait_secs: 5,
             } if *node_path == path("poll")
         ));
-        let wait = Duration::from_secs(5);
-        assert!(
-            arrived[first].duration_since(arrived[run_started]) < wait,
-            "the first attempt waited"
-        );
-        assert!(
-            arrived[second].duration_since(arrived[first_done]) >= wait,
-            "the second attempt started {:?} after the first ended",
-            arrived[second].duration_since(arrived[first_done])
-        );
+        // It waited five seconds once, before the second attempt, and not before the first.
+        assert!(run_started < first);
+        assert_eq!(*waited.lock().unwrap(), [Duration::from_secs(5)]);
+    }
+
+    /// A loop's wait between attempts lasts its time, unless Stop ends it first.
+    #[test]
+    fn a_wait_unless_stopped_lasts_its_time_or_ends_at_stop() {
+        let control = RunControlHandle::new();
+        let wait = Duration::from_millis(20);
+        let started = Instant::now();
+        assert!(!control.wait_unless_stopped(wait));
+        assert!(started.elapsed() >= wait);
+        assert!(!control.wait_unless_stopped(Duration::ZERO));
+
+        let waiter = {
+            let control = control.clone();
+            std::thread::spawn(move || control.wait_unless_stopped(Duration::from_secs(60)))
+        };
+        control.stop();
+        assert!(waiter.join().unwrap(), "Stop ended the wait");
+        assert!(control.wait_unless_stopped(Duration::from_secs(60)));
+    }
+
+    /// The running agent step hears of each steering note as it's queued, for as long as it
+    /// listens: an empty note isn't queued and wakes nothing.
+    #[test]
+    fn steering_notes_wake_whoever_listens_until_they_stop() {
+        let control = RunControlHandle::new();
+        let (woken_tx, woken) = mpsc::channel();
+        let listening = control.on_steering(move || {
+            let _ = woken_tx.send(());
+        });
+        control.push_steering("  check the tests ".to_owned());
+        control.push_steering("   ".to_owned());
+        assert_eq!(woken.try_iter().count(), 1);
+        assert_eq!(control.drain_steering(), ["check the tests"]);
+        drop(listening);
+        control.push_steering("later".to_owned());
+        assert_eq!(woken.try_iter().count(), 0);
+        assert_eq!(control.drain_steering(), ["later"]);
     }
 
     #[test]
@@ -5847,12 +6002,15 @@ mod tests {
     /// The most anything that should be prompt may take, generous for a loaded CI machine.
     const PROMPTLY: Duration = Duration::from_secs(10);
 
+    /// Whether process `pid` still exists: it does when `kill(pid, 0)` succeeds, or fails only
+    /// for want of permission to signal it.
     fn alive(pid: u32) -> bool {
-        Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        let pid = i32::try_from(pid).unwrap();
+        // SAFETY: signal 0 sends nothing; `kill` only checks that the process exists.
+        if unsafe { kill(pid, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
     }
 
     /// Whether `pid` is gone within `PROMPTLY`.
@@ -5867,12 +6025,14 @@ mod tests {
         true
     }
 
-    /// Waits for a script to write a pid to `path`.
+    /// Waits for a script to write a pid to `path`, with `echo`: once the line has ended, it's
+    /// all there.
     fn read_pid(path: &Path) -> u32 {
         let deadline = Instant::now() + PROMPTLY;
         loop {
             if let Ok(text) = fs::read_to_string(path)
-                && let Ok(pid) = text.trim().parse()
+                && let Some(line) = text.strip_suffix('\n')
+                && let Ok(pid) = line.trim().parse()
             {
                 return pid;
             }
@@ -5906,7 +6066,7 @@ mod tests {
         let repo = temp.path().join("repo");
         init_repo_with_commit(&repo);
         let runtime_root = temp.path().join("rt");
-        let req = tool_only_request(
+        let mut req = tool_only_request(
             &repo,
             vec![shell_step(
                 "serve",
@@ -5914,6 +6074,8 @@ mod tests {
             )],
             runtime_root.clone(),
         );
+        // What the command's background process holds is read for a moment only.
+        req.test_hooks.shell_drain_timeout = Some(Duration::from_millis(20));
 
         let started = Instant::now();
         let events = run_to_end(req);
@@ -6136,7 +6298,11 @@ mod tests {
 
     unsafe extern "C" {
         fn getsid(pid: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
     }
+
+    /// `kill`'s error for a process that exists but can't be signalled by this one.
+    const EPERM: i32 = 1;
 
     /// The session `pid` is in.
     fn session_of(pid: u32) -> i32 {
@@ -6147,22 +6313,63 @@ mod tests {
         session
     }
 
-    /// Shell lines that write the shell's pid to `<dir>/<name>.pid` and wait (for at most a
-    /// minute) until `<dir>/<name>.go` exists, so a test can look at the process while it runs.
-    fn hold_for_inspection(dir: &Path, name: &str) -> String {
-        format!(
-            "echo $$ > '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n",
-            dir.join(format!("{name}.pid")).display(),
-            dir.join(format!("{name}.go")).display(),
-        )
+    /// A named pipe a script waits at, with `read _ < <path>`, until the test lets it go, rather
+    /// than looking for a file again and again. Dropped before it was opened, it lets go of a
+    /// script still waiting there, so a test that fails leaves none behind.
+    struct Gate {
+        path: PathBuf,
+        opened: std::cell::Cell<bool>,
     }
 
-    /// The pid and session of the process [`hold_for_inspection`] holds as `name`, which then
-    /// goes on.
-    fn inspect_held(dir: &Path, name: &str) -> (u32, i32) {
+    impl Gate {
+        fn new(path: PathBuf) -> Self {
+            let made = Command::new("mkfifo").arg(&path).status().unwrap();
+            assert!(made.success(), "mkfifo {}", path.display());
+            Self {
+                path,
+                opened: std::cell::Cell::new(false),
+            }
+        }
+
+        /// Lets the script waiting at the gate go, waiting for it to come to the gate first.
+        fn open(&self) {
+            self.opened.set(true);
+            fs::write(&self.path, "\n").unwrap();
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            if self.opened.get() {
+                return;
+            }
+            // Writing waits for a script to read, which one that never started or was stopped
+            // never does: a thread of its own waits, for as long as the test process lasts.
+            let path = self.path.clone();
+            std::thread::spawn(move || {
+                let _ = fs::write(path, "\n");
+            });
+        }
+    }
+
+    /// Shell lines that write the shell's pid to `<dir>/<name>.pid` and wait at the returned
+    /// gate, so a test can look at the process while it runs.
+    fn hold_for_inspection(dir: &Path, name: &str) -> (String, Gate) {
+        let gate = Gate::new(dir.join(format!("{name}.go")));
+        let lines = format!(
+            "echo $$ > '{}'\nread _ < '{}'\n",
+            dir.join(format!("{name}.pid")).display(),
+            gate.path.display(),
+        );
+        (lines, gate)
+    }
+
+    /// The pid and session of the process [`hold_for_inspection`] holds as `name` at `gate`,
+    /// which then lets it go on.
+    fn inspect_held(dir: &Path, name: &str, gate: &Gate) -> (u32, i32) {
         let pid = read_pid(&dir.join(format!("{name}.pid")));
         let session = session_of(pid);
-        fs::write(dir.join(format!("{name}.go")), "").unwrap();
+        gate.open();
         (pid, session)
     }
 
@@ -6173,16 +6380,17 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         init_repo_with_commit(&repo);
+        let (lines, gate) = hold_for_inspection(temp.path(), "sh");
         let req = tool_only_request(
             &repo,
-            vec![shell_step("held", &hold_for_inspection(temp.path(), "sh"))],
+            vec![shell_step("held", &lines)],
             temp.path().join("rt"),
         );
 
         let mut held = None;
         let events = run_with(req, |_, event| {
             if matches!(event, RunnerEvent::StepStarted { step_index: 0, .. }) {
-                held = Some(inspect_held(temp.path(), "sh"));
+                held = Some(inspect_held(temp.path(), "sh", &gate));
             }
         });
 
@@ -6205,22 +6413,18 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let (_origin, repo) = repo_with_origin(temp.path());
         // A hook `git push` runs is in git's session.
+        let (push_lines, push_gate) = hold_for_inspection(temp.path(), "pre-push");
         write_fake_cli(
             &repo.join(".git/hooks"),
             "pre-push",
-            &format!(
-                "#!/bin/sh\n{}",
-                hold_for_inspection(temp.path(), "pre-push")
-            ),
+            &format!("#!/bin/sh\n{push_lines}"),
         );
         let bin = temp.path().join("bin");
+        let (gh_lines, gh_gate) = hold_for_inspection(temp.path(), "gh");
         write_fake_cli(
             &bin,
             "gh",
-            &format!(
-                "#!/bin/sh\n{}echo https://github.com/acme/repo/pull/9\n",
-                hold_for_inspection(temp.path(), "gh")
-            ),
+            &format!("#!/bin/sh\n{gh_lines}echo https://github.com/acme/repo/pull/9\n"),
         );
         let mut req = tool_only_request(&repo, vec![pr_step()], temp.path().join("rt"));
         req.path_env = Some(bin.into_os_string());
@@ -6228,8 +6432,8 @@ mod tests {
         let mut held = Vec::new();
         let events = run_with(req, |_, event| {
             if matches!(event, RunnerEvent::StepStarted { step_index: 0, .. }) {
-                held.push(inspect_held(temp.path(), "pre-push"));
-                held.push(inspect_held(temp.path(), "gh"));
+                held.push(inspect_held(temp.path(), "pre-push", &push_gate));
+                held.push(inspect_held(temp.path(), "gh", &gh_gate));
             }
         });
 

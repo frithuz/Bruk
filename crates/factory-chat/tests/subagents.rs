@@ -10,8 +10,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
@@ -40,8 +40,8 @@ use factory_module_api::{
     services::ProcessSpec,
 };
 use factory_modules::{
-    AgentModules, McpRelay, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer,
-    PromptSubagent, SubagentSettings,
+    AgentModules, FakeClock, McpRelay, ModuleHost, ModuleHostConfig, ModuleHostSlot,
+    PermissionAnswer, PromptSubagent, SubagentSettings,
 };
 use factory_types::{ProjectSandboxMode, SubagentStatus, SubagentWait};
 use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
@@ -65,6 +65,29 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Something a test or a fake agent's turn says has happened, which another waits for.
+#[derive(Default)]
+struct Flag {
+    set: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Flag {
+    fn set(&self) {
+        *lock(&self.set) = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits up to 20 seconds for the flag to be set, and says whether it was.
+    fn wait(&self) -> bool {
+        let (set, _) = self
+            .changed
+            .wait_timeout_while(lock(&self.set), Duration::from_secs(20), |set| !*set)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *set
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +303,14 @@ fn fixture<F>(agent: Agent, turn: F) -> Fixture
 where
     F: Fn(&mut FakeTurn) -> FakeTurnEnd + Send + Sync + 'static,
 {
+    fixture_on(agent, None, turn)
+}
+
+/// A [`fixture`] whose host reads its timeouts from `clock`, when it's given one.
+fn fixture_on<F>(agent: Agent, clock: Option<FakeClock>, turn: F) -> Fixture
+where
+    F: Fn(&mut FakeTurn) -> FakeTurnEnd + Send + Sync + 'static,
+{
     let (current, modes) = agent.modes();
     let choices: Vec<Value> = modes
         .iter()
@@ -322,6 +353,10 @@ where
     });
     let config = ModuleHostConfig::new(home.path().join("modules"))
         .with_mcp_relay(McpRelay::new(RELAY, Vec::<String>::new()));
+    let config = match clock {
+        Some(clock) => config.with_clock(clock),
+        None => config,
+    };
     let host = ModuleHost::start(config, vec![Arc::new(AgentModule(Arc::clone(&provider)))]);
     assert!(host.failures().is_empty(), "{:?}", host.failures());
     Fixture {
@@ -610,7 +645,6 @@ fn wait_talking(
         "status": "pending",
     }));
     if agent == Agent::Antigravity {
-        thread::sleep(Duration::from_millis(5));
         report(turn);
     }
     let answer = text_of(&server.call("wait_for_subagents", json!({ "ids": ids })));
@@ -667,6 +701,8 @@ fn child<'a>(
 #[test]
 fn a_chat_hands_work_to_its_subagents_and_their_usage_counts_toward_the_turn_and_the_chat() {
     for agent in AGENTS {
+        let announced = Arc::new(Flag::default());
+        let heard = Arc::clone(&announced);
         let f = fixture(agent, move |turn| {
             if turn.prompt_text() != CHAT_PROMPT {
                 let reply = format!("done: {}", turn.prompt_text());
@@ -690,8 +726,9 @@ fn a_chat_hands_work_to_its_subagents_and_their_usage_counts_toward_the_turn_and
                 "toolCallId": "start-1", "title": title, "kind": "other", "status": "completed",
             }));
             // An agent announces a call before it makes it; the call comes through another
-            // process (the relay), so give the announcement its head start.
-            thread::sleep(Duration::from_millis(100));
+            // process (the relay), so it's made once the chat has heard the announcement, which
+            // shows what it said before it.
+            assert!(heard.wait(), "the chat never heard the call");
             let ids = vec![
                 delegate(&server, "delegate_to_helper", "Count the files."),
                 delegate(&server, "delegate_to_scout", "Look around."),
@@ -700,7 +737,11 @@ fn a_chat_hands_work_to_its_subagents_and_their_usage_counts_toward_the_turn_and
             turn.message(&format!("tools={} {answers}", tools.join(",")));
             FakeTurnEnd::end_turn().with_usage(chat_usage())
         });
-        let events = turn(f.request(Duration::from_secs(10)));
+        let events = turn_with(f.request(Duration::from_secs(10)), |_, event| {
+            if matches!(event, ChatEvent::AssistantMessage { text } if text == "Handing it out.") {
+                announced.set();
+            }
+        });
         let (status, error) = finished(&events);
         assert_eq!(status, ChatSessionStatus::Idle, "{agent:?} {error:?}");
         let reply = reply(&events);
@@ -841,19 +882,34 @@ fn a_chat_whose_agent_declares_no_subagents_gets_no_bruk_tools() {
 #[test]
 fn a_child_that_outlasts_the_wait_limit_comes_back_through_repeated_waits() {
     for agent in AGENTS {
-        let f = fixture(agent, |turn| {
+        // Helper finishes once two waits have run out without it.
+        let waited = Arc::new(Flag::default());
+        let in_turn = Arc::clone(&waited);
+        let f = fixture(agent, move |turn| {
             if turn.prompt_text() != CHAT_PROMPT {
-                thread::sleep(Duration::from_millis(1200));
+                assert!(in_turn.wait(), "the chat's agent never waited twice");
                 turn.message("took my time");
                 return FakeTurnEnd::end_turn().with_usage(child_usage());
             }
             let server = turn.mcp_server("bruk").unwrap();
             let id = delegate(&server, "delegate_to_helper", "Take your time.");
-            let (answers, waits) = collect(&server, vec![id]);
-            turn.message(&format!("waits={waits} {answers}"));
+            let mut answers = String::new();
+            for _ in 0..2 {
+                let answer = text_of(&server.call("wait_for_subagents", json!({ "ids": [id] })));
+                assert_eq!(
+                    still_running(&answer),
+                    std::slice::from_ref(&id),
+                    "{answer}"
+                );
+                answers.push_str(&answer);
+                answers.push('\n');
+            }
+            in_turn.set();
+            let (rest, waits) = collect(&server, vec![id]);
+            turn.message(&format!("waits={} {answers}{rest}", waits + 2));
             FakeTurnEnd::end_turn()
         });
-        let events = turn(f.request(Duration::from_millis(300)));
+        let events = turn(f.request(Duration::from_millis(20)));
         let (status, error) = finished(&events);
         assert_eq!(status, ChatSessionStatus::Idle, "{agent:?} {error:?}");
         let reply = reply(&events);
@@ -874,18 +930,79 @@ fn a_child_that_outlasts_the_wait_limit_comes_back_through_repeated_waits() {
     }
 }
 
+/// Holds a chat's three running children until as many run at once as its limit lets them, or
+/// as are left, so a test sees the most that run together without timing them; the second of
+/// them also until the chat's first wait has returned, so that with one at once, that wait sees
+/// the third still queued.
+#[derive(Default)]
+struct Waves {
+    state: Mutex<Wave>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Wave {
+    /// How many children may run at once.
+    limit: u32,
+    running: u32,
+    most: u32,
+    finished: u32,
+    /// The chat's agent has started all three.
+    delegated: bool,
+    /// The chat's first wait has returned.
+    waited: bool,
+}
+
+impl Waves {
+    /// Starts over, for a turn that lets `limit` children run at once.
+    fn reset(&self, limit: u32) {
+        *lock(&self.state) = Wave {
+            limit,
+            ..Wave::default()
+        };
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Wave)) {
+        change(&mut lock(&self.state));
+        self.changed.notify_all();
+    }
+
+    /// Child `n` runs until its wave is full (for at most 20 seconds), then ends.
+    fn run(&self, n: u32) {
+        let mut wave = lock(&self.state);
+        wave.running += 1;
+        wave.most = wave.most.max(wave.running);
+        self.changed.notify_all();
+        let (mut wave, _) = self
+            .changed
+            .wait_timeout_while(wave, Duration::from_secs(20), |wave| {
+                let full = wave.delegated && wave.running >= wave.limit.min(3 - wave.finished);
+                !(full && (n != 2 || wave.waited))
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        wave.running -= 1;
+        wave.finished += 1;
+        drop(wave);
+        self.changed.notify_all();
+    }
+
+    fn most(&self) -> u32 {
+        lock(&self.state).most
+    }
+}
+
 #[test]
 fn children_beyond_the_limit_queue_under_the_projects_setting_or_else_the_apps() {
     for agent in AGENTS {
-        let running = Arc::new(AtomicU32::new(0));
-        let most = Arc::new(AtomicU32::new(0));
-        let (in_child, top) = (Arc::clone(&running), Arc::clone(&most));
+        let waves = Arc::new(Waves::default());
+        let in_turn = Arc::clone(&waves);
         let f = fixture(agent, move |turn| {
-            if turn.prompt_text() != CHAT_PROMPT {
-                let now = in_child.fetch_add(1, Ordering::SeqCst) + 1;
-                top.fetch_max(now, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(500));
-                in_child.fetch_sub(1, Ordering::SeqCst);
+            if let Some(n) = turn
+                .prompt_text()
+                .strip_prefix("Part ")
+                .and_then(|rest| rest.strip_suffix('.'))
+            {
+                in_turn.run(n.parse().unwrap());
                 turn.message("done");
                 return FakeTurnEnd::end_turn();
             }
@@ -893,24 +1010,23 @@ fn children_beyond_the_limit_queue_under_the_projects_setting_or_else_the_apps()
             let ids: Vec<String> = (1..=3)
                 .map(|n| delegate(&server, "delegate_to_helper", &format!("Part {n}.")))
                 .collect();
-            let (answers, _) = collect(&server, ids);
-            turn.message(&answers);
+            in_turn.update(|wave| wave.delegated = true);
+            let first = text_of(&server.call("wait_for_subagents", json!({ "ids": ids })));
+            in_turn.update(|wave| wave.waited = true);
+            let (rest, _) = collect(&server, still_running(&first));
+            turn.message(&format!("{first}\n{rest}"));
             FakeTurnEnd::end_turn()
         });
         // (project, app): the project's setting, and the app's when the project sets none.
         for (project, app, expected) in [(Some(1), 3, 1), (None, 2, 2)] {
-            most.store(0, Ordering::SeqCst);
+            waves.reset(expected);
             let mut req = f.request(Duration::from_secs(10));
             req.subagents.project_limit = project;
             req.subagents.app_limit = app;
             let events = turn(req);
             let (status, error) = finished(&events);
             assert_eq!(status, ChatSessionStatus::Idle, "{agent:?} {error:?}");
-            assert_eq!(
-                most.load(Ordering::SeqCst),
-                expected,
-                "{agent:?} {project:?} {app}"
-            );
+            assert_eq!(waves.most(), expected, "{agent:?} {project:?} {app}");
             let reply = reply(&events);
             for n in 1..=3 {
                 assert!(
@@ -1058,16 +1174,13 @@ fn a_childs_questions_show_in_the_chat_naming_it_and_its_tool_lists_and_access_a
     }
 }
 
-/// Waits until `flag` is set, then calls `then` on a thread of its own.
-fn when_set(flag: &Arc<AtomicBool>, then: impl FnOnce() + Send + 'static) {
+/// Waits until `flag` is set, then calls `then`, on a thread of its own.
+fn when_set(flag: &Arc<Flag>, then: impl FnOnce() + Send + 'static) {
     let flag = Arc::clone(flag);
     thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !flag.load(Ordering::SeqCst) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+        if flag.wait() {
+            then();
         }
-        thread::sleep(Duration::from_millis(100));
-        then();
     });
 }
 
@@ -1077,7 +1190,7 @@ struct Held {
     chat_session: Mutex<String>,
     child_session: Mutex<String>,
     child_had_bruk: AtomicBool,
-    child_started: Arc<AtomicBool>,
+    child_started: Arc<Flag>,
 }
 
 /// A chat whose agent starts Helper, then waits for it when `waits` and otherwise ends its turn
@@ -1090,7 +1203,7 @@ fn held_fixture(agent: Agent, waits: bool) -> (Fixture, Arc<Held>) {
             *lock(&seen.child_session) = turn.session_id().to_owned();
             seen.child_had_bruk
                 .store(turn.mcp_server("bruk").is_some(), Ordering::SeqCst);
-            seen.child_started.store(true, Ordering::SeqCst);
+            seen.child_started.set();
             turn.wait_for_cancel(Duration::from_secs(20));
             return FakeTurnEnd::cancelled().with_usage(child_usage());
         }
@@ -1099,10 +1212,7 @@ fn held_fixture(agent: Agent, waits: bool) -> (Fixture, Arc<Held>) {
         let id = delegate(&server, "delegate_to_helper", "Hold on.");
         if !waits {
             // Ends its turn once Helper is at work, without waiting for its report.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while !seen.child_started.load(Ordering::SeqCst) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
+            assert!(seen.child_started.wait(), "Helper never started");
             turn.message("Started Helper.");
             return FakeTurnEnd::end_turn().with_usage(chat_usage());
         }
@@ -1232,10 +1342,21 @@ fn children_the_agent_never_waited_for_end_with_its_turn() {
 #[test]
 fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works() {
     for agent in AGENTS {
-        let f = fixture(agent, move |turn| {
+        let clock = FakeClock::new();
+        // Each step of the subagent's work, once the chat has shown it.
+        let (shown, chat_shown) = mpsc::channel();
+        let chat_shown = Mutex::new(chat_shown);
+        // The chat's agent has waited twice for it.
+        let waited = Arc::new(Flag::default());
+        let in_turn = Arc::clone(&waited);
+        let f = fixture_on(agent, Some(clock.clone()), move |turn| {
             match turn.prompt_text().as_str() {
                 "Go quiet." => {
                     turn.message("Thinking it over.");
+                    turn.tool_call(json!({
+                        "toolCallId": "read-1", "title": "Read README.md", "kind": "read",
+                        "status": "completed",
+                    }));
                     // Then only usage reports, which aren't work (BRUK-152).
                     let deadline = Instant::now() + Duration::from_secs(20);
                     while !turn.wait_for_cancel(Duration::from_millis(100))
@@ -1245,12 +1366,18 @@ fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works
                     }
                     FakeTurnEnd::cancelled().with_usage(chat_usage())
                 }
-                // The subagent, busy for well past the step timeout.
+                // The subagent, busy for twice the step timeout on the host's clock, which moves
+                // on once the chat has shown each step of its work.
                 "Dig." => {
-                    for _ in 0..15 {
-                        turn.thought("Still digging.");
-                        thread::sleep(Duration::from_millis(100));
+                    for n in 1..=5 {
+                        turn.tool_call(json!({
+                            "toolCallId": format!("dig-{n}"), "title": "Dig deeper",
+                            "kind": "search", "status": "completed",
+                        }));
+                        let next = lock(&chat_shown).recv_timeout(Duration::from_secs(20));
+                        assert!(next.is_ok(), "the chat never showed dig-{n}");
                     }
+                    assert!(in_turn.wait(), "the chat's agent never waited twice");
                     turn.message("Found it.");
                     FakeTurnEnd::end_turn().with_usage(child_usage())
                 }
@@ -1275,7 +1402,14 @@ fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works
         let mut req = f.request(Duration::from_secs(10));
         req.quiet_timeout = Some(Duration::from_millis(500));
         req.prompt = "Go quiet.".to_owned();
-        let events = turn(req);
+        let events = turn_with(req, |_, event| {
+            // Its reply shows once the tool call after it has come, which is its last work: the
+            // step timeout passes from there, on the host's clock.
+            if matches!(event, ChatEvent::AssistantMessage { text } if text == "Thinking it over.")
+            {
+                clock.advance(Duration::from_millis(500));
+            }
+        });
         assert_eq!(
             finished(&events),
             (
@@ -1290,10 +1424,26 @@ fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works
         assert_eq!(turn_tokens(&events), CHAT_TOKENS, "{agent:?}");
         assert_eq!(f.fake.received("session/cancel").len(), 1, "{agent:?}");
 
-        // Waits end every 100 ms, so the chat's agent calls the wait tool again and again.
-        let mut req = f.request(Duration::from_millis(100));
+        // Waits end every 20 ms, so the chat's agent calls the wait tool again and again.
+        let mut req = f.request(Duration::from_millis(20));
         req.quiet_timeout = Some(Duration::from_millis(500));
-        let events = turn(req);
+        let mut waits_seen = 0;
+        let events = turn_with(req, |_, event| match event {
+            ChatEvent::SubagentEntry {
+                entry: ChatEntry::Tool { .. },
+                ..
+            } => {
+                clock.advance(Duration::from_millis(200));
+                shown.send(()).unwrap();
+            }
+            ChatEvent::SubagentWaited(_) => {
+                waits_seen += 1;
+                if waits_seen == 2 {
+                    waited.set();
+                }
+            }
+            _ => {}
+        });
         assert_eq!(
             finished(&events),
             (ChatSessionStatus::Idle, None),
@@ -1309,6 +1459,25 @@ fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works
     }
 }
 
+/// What a chat turn whose agent waits on a quiet subagent does with its events: once the chat has
+/// shown two waits, it moves the host's clock on by `quiet`, the step timeout, as if nothing had
+/// come all that time but more waits.
+fn quiet_after_two_waits(
+    clock: &FakeClock,
+    quiet: Duration,
+) -> impl FnMut(&ChatTurnControl, &ChatEvent) {
+    let clock = clock.clone();
+    let mut waits = 0;
+    move |_, event| {
+        if let ChatEvent::SubagentWaited(_) = event {
+            waits += 1;
+            if waits == 2 {
+                clock.advance(quiet);
+            }
+        }
+    }
+}
+
 /// A chat turn whose agent does nothing but wait for a subagent that has gone quiet is cancelled
 /// once the step timeout passes, however often it calls the wait tool, the same way for every
 /// agent: its calls of Bruk's tools aren't work (BRUK-123). The chat's notice names the subagent
@@ -1316,7 +1485,8 @@ fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works
 #[test]
 fn a_chat_turn_waiting_on_a_quiet_subagent_ends_however_often_it_waits() {
     for agent in AGENTS {
-        let f = fixture(agent, move |turn| {
+        let clock = FakeClock::new();
+        let f = fixture_on(agent, Some(clock.clone()), move |turn| {
             if turn.prompt_text() != CHAT_PROMPT {
                 // Hung, without a word.
                 turn.wait_for_cancel(Duration::from_secs(20));
@@ -1351,12 +1521,13 @@ fn a_chat_turn_waiting_on_a_quiet_subagent_ends_however_often_it_waits() {
             turn.message("Waited it out.");
             FakeTurnEnd::end_turn().with_usage(chat_usage())
         });
-        // Waits end every 100 ms, so the chat's agent calls the wait tool again and again.
-        let mut req = f.request(Duration::from_millis(100));
+        // Waits end every 20 ms, so the chat's agent calls the wait tool again and again.
+        let mut req = f.request(Duration::from_millis(20));
         req.quiet_timeout = Some(Duration::from_millis(600));
-        let started = Instant::now();
-        let events = turn(req);
-        assert!(started.elapsed() < Duration::from_secs(10), "{agent:?}");
+        let events = turn_with(
+            req,
+            quiet_after_two_waits(&clock, Duration::from_millis(600)),
+        );
         assert_eq!(
             finished(&events),
             (
@@ -1386,7 +1557,8 @@ fn a_chat_turn_waiting_on_a_quiet_subagent_ends_however_often_it_waits() {
 #[test]
 fn a_chat_turn_whose_agent_talks_between_waits_on_a_quiet_subagent_still_ends() {
     for agent in AGENTS {
-        let f = fixture(agent, move |turn| {
+        let clock = FakeClock::new();
+        let f = fixture_on(agent, Some(clock.clone()), move |turn| {
             if turn.prompt_text() != CHAT_PROMPT {
                 // Hung, without a word.
                 turn.wait_for_cancel(Duration::from_secs(20));
@@ -1414,15 +1586,12 @@ fn a_chat_turn_whose_agent_talks_between_waits_on_a_quiet_subagent_still_ends() 
             turn.message("Waited it out.");
             FakeTurnEnd::end_turn().with_usage(chat_usage())
         });
-        // Waits end every 100 ms, so the chat's agent talks and waits again and again.
-        let mut req = f.request(Duration::from_millis(100));
+        // Waits end every 20 ms, so the chat's agent talks and waits again and again.
+        let mut req = f.request(Duration::from_millis(20));
         req.quiet_timeout = Some(Duration::from_millis(600));
-        let started = Instant::now();
-        let events = turn(req);
-        let took = started.elapsed();
-        assert!(
-            took >= Duration::from_millis(600) && took < Duration::from_secs(10),
-            "{agent:?} {took:?}"
+        let events = turn_with(
+            req,
+            quiet_after_two_waits(&clock, Duration::from_millis(600)),
         );
         assert_eq!(
             finished(&events),
@@ -1464,7 +1633,7 @@ enum Finding {
 #[derive(Default)]
 struct SignOut {
     /// Scout's turn has started: it works until it's stopped.
-    scout_started: AtomicBool,
+    scout_started: Flag,
     /// What the chat's agent's wait for its subagents returned.
     answer: Mutex<String>,
     /// The chat's session.
@@ -1487,7 +1656,7 @@ fn signing_out_fixture(
     let f = fixture(agent, move |turn| {
         match turn.prompt_text().as_str() {
             "Look around." => {
-                turns.scout_started.store(true, Ordering::SeqCst);
+                turns.scout_started.set();
                 turn.wait_for_cancel(Duration::from_secs(20));
                 return FakeTurnEnd::cancelled().with_usage(child_usage());
             }
@@ -1497,10 +1666,7 @@ fn signing_out_fixture(
         *lock(&turns.chat_session) = turn.session_id().to_owned();
         let server = turn.mcp_server("bruk").unwrap();
         let scout = delegate(&server, "delegate_to_scout", "Look around.");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !turns.scout_started.load(Ordering::SeqCst) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert!(turns.scout_started.wait(), "Scout never started");
         if finding == Finding::Opening {
             signs_out.get().unwrap().set_signed_in(false);
         }
@@ -1596,18 +1762,6 @@ fn a_subagent_that_finds_its_agent_signed_out_freezes_the_chat_for_every_agent()
     }
 }
 
-/// Waits up to 20 seconds for `done`, and says whether it came.
-fn wait_until(done: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !done() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    true
-}
-
 /// What the turns of a chat and of its subagents saw.
 #[derive(Default)]
 struct Seen {
@@ -1617,7 +1771,9 @@ struct Seen {
     helper: Mutex<Option<PathBuf>>,
     helper_task: Mutex<String>,
     helper_found: Mutex<(Option<String>, bool)>,
-    helper_started: AtomicBool,
+    helper_started: Flag,
+    /// Scout has written `scout.txt`.
+    scout_wrote: Flag,
 }
 
 impl Seen {
@@ -1653,7 +1809,7 @@ fn a_read_only_child_leaves_the_edits_of_its_chat_and_its_siblings_alone() {
                 let server = turn.mcp_server("bruk").unwrap();
                 let helper = delegate(&server, "delegate_to_helper", "Look around.");
                 // Once Helper works, the chat's agent and Scout change the working directory.
-                wait_until(|| turns.helper_started.load(Ordering::SeqCst));
+                assert!(turns.helper_started.wait(), "Helper never started");
                 fs::write(cwd.join("chat.txt"), "the chat's work\n").unwrap();
                 let scout = delegate(&server, "delegate_to_scout", "Write scout.txt.");
                 let (answers, _) = collect(&server, vec![helper, scout]);
@@ -1662,14 +1818,16 @@ fn a_read_only_child_leaves_the_edits_of_its_chat_and_its_siblings_alone() {
             }
             "Write scout.txt." => {
                 fs::write(cwd.join("scout.txt"), "Scout's work\n").unwrap();
+                turns.scout_wrote.set();
                 turn.message("wrote it");
                 FakeTurnEnd::end_turn()
             }
             _ => {
-                // Helper ends once their changes are there.
-                turns.helper_started.store(true, Ordering::SeqCst);
+                // Helper ends once their changes are there: the chat's agent's, then Scout's.
+                turns.helper_started.set();
+                assert!(turns.scout_wrote.wait(), "Scout never wrote");
                 let chat = turns.chat().unwrap_or_default();
-                wait_until(|| chat.join("chat.txt").exists() && chat.join("scout.txt").exists());
+                assert!(chat.join("chat.txt").exists() && chat.join("scout.txt").exists());
                 turn.message("looked");
                 FakeTurnEnd::end_turn()
             }
@@ -1699,7 +1857,7 @@ fn a_read_only_child_leaves_the_edits_of_its_chat_and_its_siblings_alone() {
 /// and ends after that check, doesn't put the change back again (BRUK-122).
 #[test]
 fn a_read_only_chats_child_that_ends_after_its_turn_doesnt_put_its_change_back() {
-    let started = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(Flag::default());
     let helper_started = Arc::clone(&started);
     let f = fixture(Agent::Antigravity, move |turn| {
         if turn.prompt_text() == CHAT_PROMPT {
@@ -1708,12 +1866,12 @@ fn a_read_only_chats_child_that_ends_after_its_turn_doesnt_put_its_change_back()
             fs::write(cwd.join("chat.txt"), "written in a read-only chat\n").unwrap();
             let server = turn.mcp_server("bruk").unwrap();
             delegate(&server, "delegate_to_helper", "Outlast the turn.");
-            wait_until(|| helper_started.load(Ordering::SeqCst));
+            assert!(helper_started.wait(), "Helper never started");
             turn.message("Leaving it to Helper.");
             return FakeTurnEnd::end_turn();
         }
         // Helper works until it's stopped, once the chat's turn is over.
-        helper_started.store(true, Ordering::SeqCst);
+        helper_started.set();
         turn.wait_for_cancel(Duration::from_secs(20));
         FakeTurnEnd::cancelled()
     });

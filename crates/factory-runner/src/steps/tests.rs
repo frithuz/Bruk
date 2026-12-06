@@ -75,18 +75,19 @@ pub(crate) fn run_alone(
         });
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut events = Vec::new();
+        // The step's thread owns the sender, so the channel disconnects once the step has ended.
         loop {
-            match rx.recv_timeout(Duration::from_millis(20)) {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(event) => {
                     on_event(control, &event);
                     events.push(event);
                 }
+                // A sender the step left behind kept the channel open after it ended.
                 Err(mpsc::RecvTimeoutError::Timeout) if runner.is_finished() => break,
-                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() > deadline => {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
                     control.stop();
                     panic!("the step didn't finish within 60s: {events:#?}");
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }

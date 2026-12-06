@@ -107,9 +107,10 @@ impl WorkflowStepHandler for FakePost {
                     .with_output("message_id", format!("id-{key}")))
             }
             Behaviour::WaitForStop => {
-                while !cancel.is_cancelled() {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                assert!(
+                    cancel.wait_timeout(Duration::from_secs(30)),
+                    "never stopped"
+                );
                 Err(ModuleError::Cancelled)
             }
             Behaviour::Paid => Ok(StepExecOutcome::succeeded("Answered").with_usage(
@@ -266,6 +267,7 @@ fn request(
         resume: None,
         subagents: crate::SubagentSettings::default(),
         step_timeout: None,
+        test_hooks: crate::TestHooks::default(),
     }
 }
 

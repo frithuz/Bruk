@@ -13,8 +13,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -28,7 +28,7 @@ use factory_acp::{
 use factory_config::SandboxNetworkPolicy;
 use factory_module_api::agent::{SandboxMode, ToolPolicy};
 use factory_modules::{
-    McpRelay, ModuleHost, ModuleHostConfig, ModuleHostSlot,
+    FakeClock, McpRelay, ModuleHost, ModuleHostConfig, ModuleHostSlot,
     testing::{BuiltinAgent, ModuleUnderTest},
 };
 use factory_runner::{
@@ -113,6 +113,11 @@ struct Fixture {
 /// `tracker`, and a
 /// host with `agent`'s module starting `fake`.
 fn fixture(agent: BuiltinAgent, fake: FakeAcpAgent) -> Fixture {
+    fixture_on(agent, fake, None)
+}
+
+/// A [`fixture`] whose host reads its timeouts from `clock`, when it's given one.
+fn fixture_on(agent: BuiltinAgent, fake: FakeAcpAgent, clock: Option<FakeClock>) -> Fixture {
     let home = tempfile::tempdir().unwrap();
     let repo = home.path().join("repo");
     let agents = repo.join(BRUK_CONFIG_DIR).join("agents");
@@ -136,6 +141,10 @@ fn fixture(agent: BuiltinAgent, fake: FakeAcpAgent) -> Fixture {
     let module = ModuleUnderTest::new(agent, fake);
     let config = ModuleHostConfig::new(home.path().join("modules"))
         .with_mcp_relay(McpRelay::new(RELAY, Vec::<String>::new()));
+    let config = match clock {
+        Some(clock) => config.with_clock(clock),
+        None => config,
+    };
     let host = ModuleHost::start(config, vec![module.module()]);
     assert!(host.failures().is_empty(), "{:?}", host.failures());
     Fixture {
@@ -406,16 +415,27 @@ fn report_cost(agent: BuiltinAgent, turn: &FakeTurn) {
     }
 }
 
-/// Waits up to 20 seconds for `done`, and says whether it came.
-fn wait_until(done: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !done() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(10));
+/// Something a fake agent's turn says has happened, which a test waits for.
+#[derive(Default)]
+struct Flag {
+    set: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Flag {
+    fn set(&self) {
+        *lock(&self.set) = true;
+        self.changed.notify_all();
     }
-    true
+
+    /// Waits up to 20 seconds for the flag to be set, and says whether it was.
+    fn wait(&self) -> bool {
+        let (set, _) = self
+            .changed
+            .wait_timeout_while(lock(&self.set), Duration::from_secs(20), |set| !*set)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *set
+    }
 }
 
 // ---- Modes and policy ------------------------------------------------------------------------
@@ -745,7 +765,7 @@ fn a_server_that_fails_to_start_gates_each_agents_step_until_it_starts_without_i
 
 /// A turn that works until it's stopped: says so in `started`, and keeps its session's id.
 fn held_turn(
-    started: &Arc<AtomicBool>,
+    started: &Arc<Flag>,
     session: &Arc<Mutex<String>>,
 ) -> impl Fn(&mut FakeTurn) -> FakeTurnEnd + Send + Sync + 'static {
     let started = Arc::clone(started);
@@ -753,7 +773,7 @@ fn held_turn(
     move |turn| {
         *lock(&session) = turn.session_id().to_owned();
         turn.message("Working on it.");
-        started.store(true, Ordering::SeqCst);
+        started.set();
         turn.wait_for_cancel(Duration::from_secs(20));
         FakeTurnEnd::cancelled().with_usage(usage())
     }
@@ -764,7 +784,7 @@ fn held_turn(
 #[test]
 fn stop_cancels_each_agents_step() {
     for agent in BuiltinAgent::ALL {
-        let started = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Flag::default());
         let session: Arc<Mutex<String>> = Arc::default();
         let f = fixture(agent, agent.fake().on_prompt(held_turn(&started, &session)));
         let begun = Instant::now();
@@ -775,7 +795,7 @@ fn stop_cancels_each_agents_step() {
                     let control = control.clone();
                     let started = Arc::clone(&started);
                     thread::spawn(move || {
-                        if wait_until(|| started.load(Ordering::SeqCst)) {
+                        if started.wait() {
                             control.stop();
                         }
                     });
@@ -804,7 +824,7 @@ fn stop_cancels_each_agents_step() {
 #[test]
 fn quitting_mid_step_ends_each_agents_session() {
     for agent in BuiltinAgent::ALL {
-        let started = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Flag::default());
         let session: Arc<Mutex<String>> = Arc::default();
         let f = fixture(agent, agent.fake().on_prompt(held_turn(&started, &session)));
         let host = Arc::clone(&f.host);
@@ -813,7 +833,7 @@ fn quitting_mid_step_ends_each_agents_session() {
                 let host = Arc::clone(&host);
                 let started = Arc::clone(&started);
                 thread::spawn(move || {
-                    if wait_until(|| started.load(Ordering::SeqCst)) {
+                    if started.wait() {
                         host.cancel_all_sessions();
                         host.shutdown();
                     }
@@ -846,10 +866,16 @@ fn quitting_mid_step_ends_each_agents_session() {
 #[test]
 fn a_quiet_step_times_out_through_each_agents_module() {
     for agent in BuiltinAgent::ALL {
-        let f = fixture(
+        let clock = FakeClock::new();
+        let f = fixture_on(
             agent,
             agent.fake().on_prompt(|turn| {
                 turn.message("Thinking it over.");
+                turn.tool_call(json!({
+                    "toolCallId": "read-1", "title": "Read README.md", "kind": "read",
+                    "status": "completed",
+                }));
+                // Then usage reports only, until it's stopped.
                 let deadline = Instant::now() + Duration::from_secs(20);
                 while !turn.wait_for_cancel(Duration::from_millis(100)) && Instant::now() < deadline
                 {
@@ -857,10 +883,23 @@ fn a_quiet_step_times_out_through_each_agents_module() {
                 }
                 FakeTurnEnd::cancelled().with_usage(usage())
             }),
+            Some(clock.clone()),
         );
         let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
         req.step_timeout = Some(Duration::from_millis(500));
-        let events = run(req);
+        let events = run_with(req, |_, event| {
+            // Its reply shows once the tool call after it has come, which is its last activity:
+            // the step timeout passes from there, on the host's clock.
+            if matches!(
+                event,
+                RunnerEvent::TranscriptAppended {
+                    entry: StepTranscriptEntry::AgentTurn { .. },
+                    ..
+                }
+            ) {
+                clock.advance(Duration::from_millis(500));
+            }
+        });
         let (status, error) = run_status(&events);
         assert_eq!(status, RunExecutionState::TimedOut, "{agent} {error:?}");
         let finished = step_finished(&events);

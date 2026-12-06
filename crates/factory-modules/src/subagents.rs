@@ -428,6 +428,12 @@ pub trait SubagentLauncher: Send + Sync {
     /// A wait of the parent's agent returned this (one whose call was cancelled returned nothing,
     /// and isn't said).
     fn on_wait(&self, wait: &SubagentWait);
+
+    /// The first child to find the parent's agent signed out found it (BRUK-126):
+    /// [`Subagents::signed_out`] says so from now on. It comes before that child ends, while it
+    /// still runs, so that the parent's side can stop the others and the parent's turn at once.
+    /// Hand it on, and never call back into [`Subagents`] from it.
+    fn on_signed_out(&self, _found: &ChildSignedOut) {}
 }
 
 /// What a parent's side hears of its children, owned, so that its [`SubagentLauncher`] can hand it
@@ -902,6 +908,7 @@ impl Inner {
         // What a child does counts toward its parent's quiet timeout, through the clock its
         // request shares with the parent's, and it isn't timed out on its own (BRUK-116).
         request.quiet_timeout = None;
+        request.on_quiet = None;
         if cancel.is_cancelled() {
             return stopped(child);
         }
@@ -979,15 +986,20 @@ impl Inner {
         };
         let mut state = lock(&self.state);
         state.stopping = true;
-        if state.signed_out.is_none() {
+        let first = state.signed_out.is_none().then(|| {
             log::info!(target: "bruk::modules", "subagent.signed_out id={}", child.id);
-            state.signed_out = Some(ChildSignedOut {
+            let found = ChildSignedOut {
                 child: child.label(),
                 message: message.clone(),
-            });
-        }
+            };
+            state.signed_out = Some(found.clone());
+            found
+        });
         drop(state);
         self.changed.notify_all();
+        if let Some(found) = first {
+            self.launcher.on_signed_out(&found);
+        }
     }
 
     /// Records how `child` ended, tells its launcher, wakes the waits, and starts the next queued

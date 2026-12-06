@@ -7,7 +7,7 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -144,6 +144,8 @@ pub struct SessionRequest {
     /// clones of the request, so what the subagents opened from them do counts toward the parent's
     /// quiet timeout.
     pub(crate) activity: TurnActivity,
+    /// What [`SessionRequest::on_quiet`] wakes when the host cancels a turn for going quiet.
+    pub(crate) on_quiet: Option<QuietWake>,
     /// How long a turn cancelled for going quiet has to end before the host stops its agent's
     /// processes: [`QUIET_STOP_GRACE`] unless tests set it.
     pub(crate) quiet_stop_grace: Duration,
@@ -174,7 +176,20 @@ pub struct SessionRequest {
 #[derive(Clone)]
 pub(crate) struct TurnActivity {
     state: Arc<Mutex<ActivityClock>>,
-    clock: SharedClock,
+    /// The clock the request was given ([`SessionRequest::with_clock`]), or else the clock of the
+    /// host that first opens a session from the request or a clone of it
+    /// ([`TurnActivity::adopt`]).
+    clock: Arc<OnceLock<SharedClock>>,
+}
+
+/// What [`SessionRequest::on_quiet`] calls.
+#[derive(Clone)]
+pub(crate) struct QuietWake(Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for QuietWake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("QuietWake")
+    }
 }
 
 struct ActivityClock {
@@ -190,7 +205,14 @@ struct ActivityClock {
 
 impl Default for TurnActivity {
     fn default() -> Self {
-        Self::on(SharedClock::default())
+        Self {
+            state: Arc::new(Mutex::new(ActivityClock {
+                last: Instant::now(),
+                waiting: 0,
+                running: BTreeMap::new(),
+            })),
+            clock: Arc::new(OnceLock::new()),
+        }
     }
 }
 
@@ -209,13 +231,25 @@ impl TurnActivity {
                 waiting: 0,
                 running: BTreeMap::new(),
             })),
-            clock,
+            clock: Arc::new(OnceLock::from(clock)),
         }
+    }
+
+    /// The clock the activity is read by: the system's until it has been given one.
+    fn clock(&self) -> &SharedClock {
+        self.clock.get_or_init(SharedClock::default)
+    }
+
+    /// Reads the activity by `clock`, the host's, unless it was given a clock already: the request
+    /// was, or the host that opened a session from a clone of it gave it its own. Each turn starts
+    /// its clock again ([`TurnActivity::touch`]), so what it read before doesn't count.
+    pub(crate) fn adopt(&self, clock: &SharedClock) {
+        let _ = self.clock.set(clock.clone());
     }
 
     /// The agent did something: the clock starts again.
     fn touch(&self) {
-        let now = self.clock.now();
+        let now = self.clock().now();
         lock(&self.state).last = now;
     }
 
@@ -229,7 +263,7 @@ impl TurnActivity {
     /// Tool call `id` of session `session` started running: the clock stands still until it
     /// finishes, or has run for twice the quiet timeout (BRUK-128).
     fn call_started(&self, session: u64, id: &str) {
-        let now = self.clock.now();
+        let now = self.clock().now();
         lock(&self.state)
             .running
             .entry((session, id.to_owned()))
@@ -278,7 +312,7 @@ struct PersonWait<'a>(&'a TurnActivity);
 
 impl Drop for PersonWait<'_> {
     fn drop(&mut self) {
-        let now = self.0.clock.now();
+        let now = self.0.clock().now();
         let mut clock = lock(&self.0.state);
         clock.waiting = clock.waiting.saturating_sub(1);
         clock.last = now;
@@ -321,6 +355,7 @@ impl SessionRequest {
             replay_history: false,
             quiet_timeout: None,
             activity: TurnActivity::default(),
+            on_quiet: None,
             quiet_stop_grace: QUIET_STOP_GRACE,
             network_policy: SandboxNetworkPolicy::default(),
             permission_prompter: None,
@@ -443,10 +478,21 @@ impl SessionRequest {
         self
     }
 
+    /// Calls `wake` each time the host cancels a turn of the session for going quiet, once
+    /// [`HostSession::went_quiet`] says so, so that the thread that waits for the turn to end hears
+    /// of it at once rather than looking again and again. Keep it short: it runs on the thread
+    /// that watches the turn.
+    #[must_use]
+    pub fn on_quiet(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_quiet = Some(QuietWake(Arc::new(wake)));
+        self
+    }
+
     /// Reads the quiet timeout, and the grace after it, by `clock` rather than the system's clock,
     /// for tests: a turn goes quiet once the clock has been moved on past its timeout. The clones of
     /// the request made from now on share it, as they share what their sessions do. Call it before
-    /// cloning the request for a subagent.
+    /// cloning the request for a subagent. A request not given one is read by its host's clock
+    /// ([`ModuleHostConfig::with_clock`](crate::ModuleHostConfig::with_clock)).
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn with_clock(mut self, clock: FakeClock) -> Self {
@@ -965,10 +1011,11 @@ impl HostCallbacks {
             request.escapes_sandbox,
             self.permission_timeout.as_millis()
         );
-        prompter.show(&prompt);
         let settled = {
-            // The quiet timeout doesn't count the time a person takes to answer (BRUK-116).
+            // The quiet timeout doesn't count the time a person takes to answer (BRUK-116), from
+            // the moment they're asked.
             let _waiting = self.activity.wait_for_person();
+            prompter.show(&prompt);
             self.permissions.wait(&id, self.permission_timeout)
         };
         prompter.settled(&id, settled);
@@ -1099,6 +1146,8 @@ pub(crate) struct SessionInner {
     quiet_stop_grace: Duration,
     /// The quiet timeout the host cancelled the running or last turn after, if it did.
     went_quiet: Mutex<Option<Duration>>,
+    /// [`SessionRequest::on_quiet`].
+    on_quiet: Option<QuietWake>,
     /// In the user's own checkout or a folder without git: the session counted among those that
     /// write its agent's files there, which go once the last of them has closed (BRUK-139).
     agent_files: Mutex<Option<AgentFilesLease>>,
@@ -1154,6 +1203,9 @@ impl SessionInner {
     /// tool call for twice that without a word (BRUK-128).
     fn end_quiet_turn(&self, limit: Duration) {
         *lock(&self.went_quiet) = Some(limit);
+        if let Some(QuietWake(wake)) = &self.on_quiet {
+            wake();
+        }
         log::warn!(
             target: "bruk::modules",
             "{} turn.went_quiet after_ms={} running_tool_calls={}",
@@ -1396,7 +1448,7 @@ impl QuietWatch {
     /// Watches turn `turn` of `inner`'s session, cancelling it once it has gone quiet for `limit`.
     fn start(inner: &Arc<SessionInner>, limit: Duration, turn: u64) -> Self {
         let end = Arc::new(WatchEnd::default());
-        let clock = inner.callbacks.activity.clock.clone();
+        let clock = inner.callbacks.activity.clock().clone();
         // A clock that moves only when told to wakes the watch each time it does.
         let advanced: Arc<Waker> = {
             let end = Arc::downgrade(&end);
@@ -2037,6 +2089,9 @@ impl ModuleHost {
             None => redactor,
         };
         let redactor_lease = self.shared.redactors.register(Arc::clone(&redactor));
+        // A request given no clock of its own is read by the host's, as the subagents opened from
+        // clones of it are.
+        request.activity.adopt(&self.clock);
         let callbacks = Arc::new(HostCallbacks {
             sink,
             policy: PolicyContext::new(request.sandbox_mode, &request.working_dir)
@@ -2156,6 +2211,7 @@ impl ModuleHost {
             quiet_timeout: request.quiet_timeout,
             quiet_stop_grace: request.quiet_stop_grace,
             went_quiet: Mutex::new(None),
+            on_quiet: request.on_quiet.clone(),
             agent_files: Mutex::new(agent_files),
             copied: copy.as_ref().map(|copy| copy.copied().clone()),
             copy: Mutex::new(copy),

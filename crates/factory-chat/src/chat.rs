@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -1545,6 +1545,11 @@ pub struct ChatTurnRequest {
     /// only the agent's own tool calls and questions do of what it sends. `None` never stops a
     /// turn for going quiet.
     pub quiet_timeout: Option<Duration>,
+    /// How long Stop waits for the agent to end its turn before the host stops its processes, and
+    /// how much longer the turn waits for it after that, rather than five seconds each: for this
+    /// crate's tests.
+    #[cfg(test)]
+    pub(crate) stop_times: Option<(Duration, Duration)>,
 }
 
 impl ChatTurnRequest {
@@ -1602,6 +1607,40 @@ struct ChatTurnShared {
     /// Set once the turn's thread has ended ([`spawn_chat_turn`]).
     ended: Mutex<bool>,
     ended_changed: Condvar,
+    /// What [`ChatTurnControl::on_message`] registered, woken each time a message is queued.
+    message_wakes: Mutex<MessageWakes>,
+}
+
+/// The wakes [`ChatTurnControl::on_message`] registered, by their ids.
+#[derive(Default)]
+struct MessageWakes {
+    next_id: u64,
+    wakes: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
+}
+
+/// Keeps a [`ChatTurnControl::on_message`] wake registered. Dropping it unregisters the wake.
+#[must_use = "dropping a MessageWake unregisters it straight away"]
+pub(crate) struct MessageWake {
+    shared: Weak<ChatTurnShared>,
+    id: u64,
+}
+
+impl Drop for MessageWake {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let removed = {
+            let mut wakes = lock(&shared.message_wakes);
+            wakes
+                .wakes
+                .iter()
+                .position(|(id, _)| *id == self.id)
+                .map(|index| wakes.wakes.swap_remove(index))
+        };
+        // The wake (and what it captured) is dropped here, outside the lock.
+        drop(removed);
+    }
 }
 
 impl ChatTurnControl {
@@ -1629,7 +1668,31 @@ impl ChatTurnControl {
             return false;
         }
         lock(&self.shared.messages).push(text.to_owned());
+        // The running turn hears of it at once, to give it to an agent that can be steered.
+        let wakes: Vec<Arc<dyn Fn() + Send + Sync>> = lock(&self.shared.message_wakes)
+            .wakes
+            .iter()
+            .map(|(_, wake)| Arc::clone(wake))
+            .collect();
+        for wake in wakes {
+            wake();
+        }
         true
+    }
+
+    /// Calls `wake` each time a message is queued ([`Self::push_message`]) until the returned
+    /// [`MessageWake`] is dropped, so the running turn gives it to its agent as it comes rather
+    /// than looking for messages every so often. It runs on the thread that queues the message:
+    /// keep it short.
+    pub(crate) fn on_message(&self, wake: impl Fn() + Send + Sync + 'static) -> MessageWake {
+        let mut wakes = lock(&self.shared.message_wakes);
+        let id = wakes.next_id;
+        wakes.next_id += 1;
+        wakes.wakes.push((id, Arc::new(wake)));
+        MessageWake {
+            shared: Arc::downgrade(&self.shared),
+            id,
+        }
     }
 
     /// Takes the queued messages to give to the running turn.

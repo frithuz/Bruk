@@ -71,11 +71,11 @@ use factory_module_api::{
     },
 };
 use factory_modules::{
-    ChildChange, ChildModels, ChildOutcome, ChildSignal, HostError, HostSession, ModuleHost,
-    NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, ReadOnlyCheck,
-    STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild,
-    SubagentDef, SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message,
-    sandbox_mode,
+    ChildChange, ChildModels, ChildOutcome, ChildSignal, ChildSignedOut, HostError, HostSession,
+    ModuleHost, NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent,
+    ReadOnlyCheck, STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest,
+    SubagentChild, SubagentDef, SubagentLauncher, Subagents, TurnError, TurnOutcome,
+    open_timed_out_message, sandbox_mode,
     subagents::{is_subagent_tool_call, quiet_cause, signed_out_cause},
     unreachable_mcp_servers,
 };
@@ -101,8 +101,18 @@ use crate::{
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How much longer the turn waits for a stopped turn to come back before it gives up on it.
 const STOP_GIVE_UP: Duration = Duration::from_secs(5);
-/// How often the turn checks for Stop and new messages while the agent works.
-const POLL: Duration = Duration::from_millis(50);
+
+/// How long Stop waits for the agent to end its turn before the host stops its processes, and how
+/// much longer the turn waits for a stopped turn after that: [`STOP_GRACE`] and [`STOP_GIVE_UP`],
+/// unless a test set them.
+fn stop_times(request: &ChatTurnRequest) -> (Duration, Duration) {
+    #[cfg(test)]
+    if let Some(times) = request.stop_times {
+        return times;
+    }
+    let _ = request;
+    (STOP_GRACE, STOP_GIVE_UP)
+}
 
 type TurnResult = Result<(ChatSessionStatus, Option<String>), ChatTurnError>;
 
@@ -142,6 +152,15 @@ enum Signal {
     /// Something one of the chat's subagents did (BRUK-113): started, did something, ended, or
     /// was waited for, shown as its run in the chat.
     Subagent(ChildSignal),
+    /// Stop was pressed. This and the wakes below only wake the turn thread, so that it waits for
+    /// what it acts on rather than looking every so often.
+    Stop,
+    /// The user sent a message.
+    Message,
+    /// The host cancelled the turn for going quiet (BRUK-116).
+    WentQuiet,
+    /// One of the chat's subagents found the agent signed out (BRUK-126).
+    ChildSignedOut,
 }
 
 /// Puts a subagent's permission questions in the chat, as the chat's own are, naming the
@@ -297,6 +316,10 @@ impl SubagentLauncher for ChildLauncher {
 
     fn on_wait(&self, wait: &SubagentWait) {
         self.signal(ChildSignal::Waited(wait.clone()));
+    }
+
+    fn on_signed_out(&self, _found: &ChildSignedOut) {
+        let _ = self.signals.send(Signal::ChildSignedOut);
     }
 }
 
@@ -745,7 +768,11 @@ impl<'a> TurnTranscript<'a> {
             Signal::Event(event) => self.on_event(event),
             Signal::Child(event) => self.on_child(event),
             Signal::Subagent(signal) => self.on_subagent(signal),
-            Signal::Done(_) => {}
+            Signal::Done(_)
+            | Signal::Stop
+            | Signal::Message
+            | Signal::WentQuiet
+            | Signal::ChildSignedOut => {}
         }
     }
 
@@ -1296,12 +1323,18 @@ pub(crate) fn run_module_turn(
         Some(children) => session_request.with_bruk_tools(children.subagents.bruk_tools()),
         None => session_request,
     };
+    let (stop_grace, stop_give_up) = stop_times(request);
     // Children end before their parent, however its turn ends.
     let close_children = || {
         if let Some(children) = &children {
-            children.subagents.close(STOP_GRACE);
+            children.subagents.close(stop_grace);
         }
     };
+    // The host wakes the turn thread when it cancels the turn for going quiet.
+    let went_quiet = signals.clone();
+    let session_request = session_request.on_quiet(move || {
+        let _ = went_quiet.send(Signal::WentQuiet);
+    });
     let events = signals.clone();
     let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
         let _ = events.send(Signal::Event(event));
@@ -1396,6 +1429,8 @@ pub(crate) fn run_module_turn(
         via_module: true,
     });
 
+    // What wakes this thread besides the turn: Stop, and messages the user sends.
+    let wakes = signals.clone();
     // The turn's own token, cancelled by this thread on Stop right after the session is told to
     // stop, so module code reacting to it never runs on the thread that pressed Stop.
     let turn_cancel = CancelToken::new();
@@ -1425,6 +1460,16 @@ pub(crate) fn run_module_turn(
     }
 
     let mut steering_open = session.agent().capabilities.supports_steering;
+    // Stop and the user's messages wake this thread, as the turn's events and end do.
+    let _message_wake = steering_open.then(|| {
+        let sent = wakes.clone();
+        control.on_message(move || {
+            let _ = sent.send(Signal::Message);
+        })
+    });
+    let _stop_wake = control.agent_cancel().on_cancel(move || {
+        let _ = wakes.send(Signal::Stop);
+    });
     let mut stop_sent: Option<Instant> = None;
     let mut quiet_since: Option<Instant> = None;
     // The subagents still running when the turn went quiet, named before they're stopped.
@@ -1434,67 +1479,79 @@ pub(crate) fn run_module_turn(
             .as_ref()
             .and_then(|children| children.subagents.signed_out())
     };
+    // Whether the turn has been heard from: an agent can be steered only once its turn runs, so a
+    // message it couldn't take before then is tried again as the turn's events come.
+    let mut turn_heard = false;
     let mut signed_out_since: Option<Instant> = None;
     let mut cancelled_for_mcp = false;
     let result = loop {
-        match rx.recv_timeout(POLL) {
-            Ok(Signal::Done(result)) => break Some(result),
-            Ok(signal) => transcript.hear(signal),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
-        }
         // The host cancelled a turn that went quiet: its children end too, and a turn that doesn't
         // come back is given up on, as a stopped one is.
-        match quiet_since {
-            Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
-            Some(_) => {}
-            None if session.went_quiet().is_some() => {
-                quiet_subagents = Some(running_subagents(children.as_ref()));
-                close_children();
-                quiet_since = Some(Instant::now());
-            }
-            None => {}
+        if quiet_since.is_none() && session.went_quiet().is_some() {
+            quiet_subagents = Some(running_subagents(children.as_ref()));
+            close_children();
+            quiet_since = Some(Instant::now());
         }
         // A child found the agent signed out (BRUK-126): the other children end, and so does the
         // chat's own turn, which can't go on either, as Stop would end them.
-        match signed_out_since {
-            Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
-            Some(_) => {}
-            None if signed_out_child().is_some() => {
-                log::info!(
-                    "chat.turn.subagent_signed_out provider={}",
-                    provider.as_str()
-                );
-                close_children();
-                session.stop(STOP_GRACE);
-                turn_cancel.cancel();
-                signed_out_since = Some(Instant::now());
-            }
-            None => {}
+        if signed_out_since.is_none() && signed_out_child().is_some() {
+            log::info!(
+                "chat.turn.subagent_signed_out provider={}",
+                provider.as_str()
+            );
+            close_children();
+            session.stop(stop_grace);
+            turn_cancel.cancel();
+            signed_out_since = Some(Instant::now());
         }
         if control.is_stopped() {
-            match stop_sent {
-                None => {
-                    // The children first, and once they have ended, the chat's own turn.
-                    close_children();
-                    session.stop(STOP_GRACE);
-                    turn_cancel.cancel();
-                    stop_sent = Some(Instant::now());
+            if stop_sent.is_none() {
+                // The children first, and once they have ended, the chat's own turn.
+                close_children();
+                session.stop(stop_grace);
+                turn_cancel.cancel();
+                stop_sent = Some(Instant::now());
+            }
+        } else {
+            if !transcript.mcp_blocking.is_empty() && !cancelled_for_mcp {
+                // A server the chat needs didn't start: end the turn rather than work without it.
+                cancelled_for_mcp = true;
+                if let Err(err) = session.cancel() {
+                    log::warn!("chat.turn.agent_cancel_failed error={err}");
                 }
-                Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
-                Some(_) => {}
             }
-            continue;
-        }
-        if !transcript.mcp_blocking.is_empty() && !cancelled_for_mcp {
-            // A server the chat needs didn't start: end the turn rather than work without it.
-            cancelled_for_mcp = true;
-            if let Err(err) = session.cancel() {
-                log::warn!("chat.turn.agent_cancel_failed error={err}");
+            if steering_open {
+                steering_open =
+                    steer_running_turn(control, &session, &mut transcript) || !turn_heard;
             }
         }
-        if steering_open {
-            steering_open = steer_running_turn(control, &session, &mut transcript);
+        // Waits for whatever comes next, for as long as it takes, until the turn is being ended:
+        // then a turn that doesn't come back within Stop's grace and the wait after it is given up
+        // on.
+        let give_up_at = [stop_sent, quiet_since, signed_out_since]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|since| since + stop_grace + stop_give_up);
+        let signal = match give_up_at {
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            Some(at) => match at.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => rx.recv_timeout(left),
+                _ => Err(mpsc::RecvTimeoutError::Timeout),
+            },
+        };
+        match signal {
+            Ok(Signal::Done(result)) => break Some(result),
+            Ok(signal) => {
+                turn_heard |= matches!(
+                    signal,
+                    Signal::Event(_) | Signal::Child(_) | Signal::Subagent(_)
+                );
+                transcript.hear(signal);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                break None;
+            }
         }
     };
     drain(&rx, &mut transcript);

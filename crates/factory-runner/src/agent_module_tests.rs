@@ -26,7 +26,8 @@ use factory_module_api::{
     },
 };
 use factory_modules::{
-    ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer, PromptSettled, STARTING_AGENTS,
+    FakeClock, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer, PromptSettled,
+    STARTING_AGENTS,
 };
 use factory_secrets::SecretStore;
 use factory_types::{
@@ -75,10 +76,23 @@ struct Recorded {
     cancels: AtomicU32,
     closes: AtomicU32,
     /// Lets a waiting turn finish.
-    release: AtomicBool,
+    release: Mutex<bool>,
+    released: Condvar,
+    /// The host's clock, which its step timeouts read: it moves only when a test moves it on.
+    clock: FakeClock,
 }
 
 impl Recorded {
+    /// Lets the turn waiting for it finish ([`Turn::wait_for_release`]).
+    fn release(&self) {
+        *lock(&self.release) = true;
+        self.released.notify_all();
+    }
+
+    fn is_released(&self) -> bool {
+        *lock(&self.release)
+    }
+
     fn prompt_texts(&self) -> Vec<String> {
         lock(&self.prompts)
             .iter()
@@ -114,21 +128,31 @@ impl Turn<'_> {
 
     /// Waits until the turn is stopped either way, and says whether it was.
     fn wait_for_stop(&self, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        while Instant::now() < deadline {
-            if self.cancel.is_cancelled() || self.session_cancel.is_cancelled() {
-                return true;
+        let stopped = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake = || {
+            let stopped = Arc::clone(&stopped);
+            move || {
+                *lock(&stopped.0) = true;
+                stopped.1.notify_all();
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        false
+        };
+        // Either token wakes the wait, for as long as it lasts.
+        let _cancelled = self.cancel.on_cancel(wake());
+        let _session_cancelled = self.session_cancel.on_cancel(wake());
+        let (stopped, _) = stopped
+            .1
+            .wait_timeout_while(lock(&stopped.0), limit, |stopped| !*stopped)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *stopped
     }
 
     fn wait_for_release(&self, limit: Duration) {
-        let deadline = Instant::now() + limit;
-        while !self.rec.release.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        drop(
+            self.rec
+                .released
+                .wait_timeout_while(lock(&self.rec.release), limit, |released| !*released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
     }
 
     fn wait_for_steering(&self, limit: Duration) -> Vec<String> {
@@ -306,7 +330,7 @@ fn fake_host_leaving(
         }),
     };
     let host = ModuleHost::start(
-        ModuleHostConfig::new(dir.join("modules")),
+        ModuleHostConfig::new(dir.join("modules")).with_clock(rec.clock.clone()),
         vec![Arc::new(module)],
     );
     assert!(host.failures().is_empty(), "{:?}", host.failures());
@@ -400,6 +424,7 @@ fn module_request(
         resume: None,
         subagents: crate::SubagentSettings::default(),
         step_timeout: None,
+        test_hooks: crate::TestHooks::default(),
     }
 }
 
@@ -1505,10 +1530,10 @@ fn a_server_the_agent_reports_ready_clears_its_errors_at_once() {
     let mut ready_while_running = Vec::new();
     let events = run_with(req, |_, event| {
         if let RunnerEvent::McpServersReady { provider, servers } = event
-            && !rec.release.load(Ordering::SeqCst)
+            && !rec.is_released()
         {
             ready_while_running.push((provider.clone(), servers.clone()));
-            rec.release.store(true, Ordering::SeqCst);
+            rec.release();
         }
     });
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -1641,6 +1666,51 @@ fn stop_cancels_the_running_turn() {
     assert_eq!(rec.closes.load(Ordering::SeqCst), 1);
 }
 
+/// A stopped step whose turn never comes back is given up on once Stop's grace and the wait after
+/// it are over, rather than holding the run forever.
+#[test]
+fn a_stopped_step_whose_turn_never_ends_is_given_up_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let returned = Arc::new(AtomicBool::new(false));
+    let turn_returned = Arc::clone(&returned);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Working"));
+        turn.send(AgentEvent::MessageBoundary);
+        // Deaf to Stop, until the test lets it go.
+        turn.wait_for_release(Duration::from_secs(60));
+        turn_returned.store(true, Ordering::SeqCst);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    req.test_hooks.stop_times = Some((Duration::from_millis(10), Duration::from_millis(10)));
+    let events = run_with(req, |control, event| {
+        if matches!(
+            event,
+            RunnerEvent::TranscriptAppended {
+                entry: StepTranscriptEntry::AgentTurn { .. },
+                ..
+            }
+        ) {
+            control.stop();
+        }
+    });
+    // The run ended while the turn still ran.
+    assert!(!returned.load(Ordering::SeqCst));
+    rec.release();
+    assert_eq!(run_finished(&events).0, RunExecutionState::Stopped);
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Stopped);
+    assert!(rec.cancels.load(Ordering::SeqCst) >= 1);
+    assert_eq!(rec.closes.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn steering_reaches_the_running_turn_when_the_agent_can_be_steered() {
     let temp = tempfile::tempdir().unwrap();
@@ -1701,7 +1771,7 @@ fn steering_waits_for_the_next_step_when_the_agent_cant_be_steered() {
         if !pushed && matches!(event, RunnerEvent::StepStarted { .. }) {
             pushed = true;
             control.push_steering("Use the fast path".to_owned());
-            rec_for_events.release.store(true, Ordering::SeqCst);
+            rec_for_events.release();
         }
     });
     assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
@@ -1982,7 +2052,7 @@ fn a_step_that_waits_past_the_start_limit_fails_saying_bruks_agents_didnt_start(
         vec![agent_step("work", None, "Go", &[])],
         temp.path().join("rt"),
         AgentModules::new(slot, [AgentProviderId::from_static("claude")])
-            .with_start_limit(Duration::from_millis(200)),
+            .with_start_limit(Duration::ZERO),
     );
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
@@ -3241,14 +3311,21 @@ fn a_run_held_during_a_loops_wait_goes_straight_to_the_next_attempt_after_a_rest
         steps: vec![agent_step("work", None, "Attempt {{ loop.attempt }}", &[])],
         on_failure: None,
     })];
-    let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    // The agent is lost while the loop waits, which the test does in place of waiting.
     let access = req.access.clone();
-    let events = run_with(req, |_, event| {
-        if matches!(event, RunnerEvent::LoopWaiting { attempt: 2, .. }) {
-            access.set(claude_held(false));
-        }
-    });
+    req.test_hooks.loop_wait = Some(Arc::new(move |wait| {
+        assert_eq!(wait, Duration::from_secs(5));
+        access.set(claude_held(false));
+    }));
+    let events = run_with(req, |_, _| {});
     assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, RunnerEvent::LoopWaiting { attempt: 2, .. })),
+        "{events:#?}"
+    );
     assert_eq!(started_steps(&events), [0]);
     let report = held(&events);
     assert_eq!(report.before.index, 1);
@@ -3352,7 +3429,11 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
 
 // ---- Steps that go quiet (BRUK-116) ----------------------------------------------------------
 
-/// A turn that says something, reports what it used, then sends nothing until it's stopped.
+/// The step timeout of the steps that go quiet.
+const QUIET: Duration = Duration::from_millis(300);
+
+/// A turn that says something, reports what it used, then sends nothing until it's stopped: for
+/// the step timeout ([`QUIET`]) on the host's clock, which it moves on.
 fn goes_quiet(turn: &Turn<'_>) -> Result<PromptOutcome, AgentError> {
     turn.send(AgentEvent::message("Looking around."));
     turn.send(AgentEvent::MessageBoundary);
@@ -3360,6 +3441,7 @@ fn goes_quiet(turn: &Turn<'_>) -> Result<PromptOutcome, AgentError> {
         .with_input_tokens(100)
         .with_output_tokens(20)
         .with_cost_micros(30_000);
+    turn.rec.clock.advance(QUIET);
     if turn.wait_for_stop(Duration::from_secs(20)) {
         Ok(PromptOutcome::new(StopReason::Cancelled).with_usage(usage))
     } else {
@@ -3395,7 +3477,7 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
         shell("after", "echo done > after.txt"),
     ];
     let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
-    req.step_timeout = Some(Duration::from_millis(300));
+    req.step_timeout = Some(QUIET);
 
     let mut view = WorkflowRunViewData::empty("repo", "Work");
     let events = run_with(req, |_, event| {
@@ -3462,7 +3544,7 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
 
     // Retry Step runs the step again, as step 2, with what the steps before it gave.
     let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
-    req.step_timeout = Some(Duration::from_millis(300));
+    req.step_timeout = Some(QUIET);
     req.resume = Some(resume);
     let events = run_with(req, |_, event| {
         apply_runner_event_to_view_data(&mut view, event)
@@ -3494,7 +3576,7 @@ fn an_agent_step_run_on_its_own_holds_the_run_at_itself_and_leaves_what_comes_af
     init_repo(&repo);
     let (host, _rec) = fake_host(temp.path(), caps(), Arc::new(goes_quiet));
     let mut req = module_request(&repo, Vec::new(), temp.path().join("rt"), modules(&host));
-    req.step_timeout = Some(Duration::from_millis(300));
+    req.step_timeout = Some(QUIET);
     let WorkflowNodeDef::AgentTask(step) = agent_step("work", None, "Look around", &[]) else {
         unreachable!("an agent step");
     };
@@ -3570,10 +3652,10 @@ fn the_step_timeout_doesnt_count_activity_or_time_a_question_waits_for_a_person(
     let repo = temp.path().join("repo");
     init_repo(&repo);
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
-        // Busy for three times the timeout.
+        // Busy for three times the timeout, on the host's clock.
         for n in 0..9 {
             turn.send(AgentEvent::thought(format!("Step {n}.")));
-            std::thread::sleep(Duration::from_millis(100));
+            turn.rec.clock.advance(QUIET / 3);
         }
         let decision = turn.callbacks.request_permission(
             PermissionRequest::new("esc", "curl", ToolKind::Execute)
@@ -3601,21 +3683,18 @@ fn the_step_timeout_doesnt_count_activity_or_time_a_question_waits_for_a_person(
         temp.path().join("rt"),
         modules(&host),
     );
-    req.step_timeout = Some(Duration::from_millis(300));
+    req.step_timeout = Some(QUIET);
     req.sandbox_network = SandboxNetworkPolicy {
         sandbox_escapes: SandboxRequestAnswer::Ask,
         ..SandboxNetworkPolicy::default()
     };
     let answering = Arc::clone(&host);
+    let clock = rec.clock.clone();
     let events = run_with(req, |_, event| {
         if let RunnerEvent::PermissionRequested { prompt, .. } = event {
             // Answered in the Inbox well after the step timeout.
-            let host = Arc::clone(&answering);
-            let id = prompt.id.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(1_000));
-                assert!(host.answer_permission(&id, PermissionAnswer::AllowOnce));
-            });
+            clock.advance(QUIET * 4);
+            assert!(answering.answer_permission(&prompt.id, PermissionAnswer::AllowOnce));
         }
     });
     let (status, error, ..) = run_finished(&events);
@@ -3635,6 +3714,8 @@ fn a_step_without_a_step_timeout_isnt_stopped_for_going_quiet() {
     let repo = temp.path().join("repo");
     init_repo(&repo);
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Starting."));
+        turn.send(AgentEvent::MessageBoundary);
         turn.wait_for_release(Duration::from_secs(20));
         turn.send(AgentEvent::message("Done."));
         Ok(PromptOutcome::new(StopReason::EndTurn))
@@ -3647,14 +3728,17 @@ fn a_step_without_a_step_timeout_isnt_stopped_for_going_quiet() {
         modules(&host),
     );
     assert_eq!(req.step_timeout, None);
-    let releasing = Arc::clone(&rec);
     let events = run_with(req, |_, event| {
-        if matches!(event, RunnerEvent::StepStarted { .. }) {
-            let rec = Arc::clone(&releasing);
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(600));
-                rec.release.store(true, Ordering::SeqCst);
-            });
+        if matches!(
+            event,
+            RunnerEvent::TranscriptAppended {
+                entry: StepTranscriptEntry::AgentTurn { .. },
+                ..
+            }
+        ) {
+            // Quiet for an hour, on the host's clock.
+            rec.clock.advance(Duration::from_secs(3600));
+            rec.release();
         }
     });
     let (status, error, ..) = run_finished(&events);
@@ -4363,7 +4447,7 @@ fn retry_step_after_a_step_that_changed_the_agents_settings_holds_for_the_change
     let runtime_root = temp.path().join("rt");
     let nodes = vec![agent_step("work", None, "Ship", &[])];
     let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
-    req.step_timeout = Some(Duration::from_millis(300));
+    req.step_timeout = Some(QUIET);
     let events = run_with(req, |_, _| {});
     assert_eq!(run_finished(&events).0, RunExecutionState::TimedOut);
     let resume = held(&events).resume.unwrap();

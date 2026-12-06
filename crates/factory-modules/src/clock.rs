@@ -87,7 +87,8 @@ impl From<FakeClock> for SharedClock {
 ///
 /// Give it to a session's quiet timeout with
 /// [`SessionRequest::with_clock`](crate::SessionRequest::with_clock), which the subagents opened
-/// from clones of the request share, and to the host's sign-ins with
+/// from clones of the request share, and to the host's sign-ins, and the quiet timeouts of
+/// sessions given none of their own, with
 /// [`ModuleHostConfig::with_clock`](crate::ModuleHostConfig::with_clock). Move it on only once what
 /// the wait counts from has happened (the agent's last event, say), as a wait counts from the
 /// clock's reading when it starts.

@@ -101,8 +101,18 @@ use crate::{
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How much longer the step waits for a stopped turn to come back before it gives up on it.
 const STOP_GIVE_UP: Duration = Duration::from_secs(5);
-/// How often the step checks for Stop and steering while the agent works.
-const POLL: Duration = Duration::from_millis(50);
+
+/// How long Stop waits for the agent to end its turn before the host stops its processes, and how
+/// much longer the step waits for a stopped turn after that: [`STOP_GRACE`] and [`STOP_GIVE_UP`],
+/// unless a test set them.
+fn stop_times(request: &WorkflowRunRequest) -> (Duration, Duration) {
+    #[cfg(test)]
+    if let Some(times) = request.test_hooks.stop_times {
+        return times;
+    }
+    let _ = request;
+    (STOP_GRACE, STOP_GIVE_UP)
+}
 /// Lines of a tool's output kept in the transcript.
 const MAX_TOOL_OUTPUT_LINES: usize = 200;
 
@@ -352,6 +362,10 @@ impl SubagentLauncher for ChildLauncher {
     fn on_wait(&self, wait: &SubagentWait) {
         self.signal(ChildSignal::Waited(wait.clone()));
     }
+
+    fn on_signed_out(&self, _found: &ChildSignedOut) {
+        let _ = self.signals.send(Signal::ChildSignedOut);
+    }
 }
 
 /// A step session's subagents, and what their children need from the step.
@@ -432,13 +446,23 @@ fn step_children(
     })
 }
 
-/// What the step thread hears while the agent works.
+/// What the step thread hears while the agent works. Besides what the agent and its subagents
+/// do, it's woken for each thing it acts on, so that it waits for the next rather than looking
+/// every so often.
 enum Signal {
     Event(AgentEvent),
     Done(Result<TurnOutcome, TurnError>),
     /// Something one of the step's subagents did (BRUK-113), shown in order with the step's own
     /// events.
     Child(ChildSignal),
+    /// Stop was pressed.
+    Stop,
+    /// A steering note was queued.
+    Steer,
+    /// The host cancelled the step's turn for going quiet (BRUK-116).
+    WentQuiet,
+    /// One of the step's subagents found the agent signed out (BRUK-126).
+    ChildSignedOut,
 }
 
 /// A tool call the transcript hasn't shown yet.
@@ -605,7 +629,11 @@ impl<'a> StepTranscript<'a> {
         match signal {
             Signal::Event(event) => self.on_event(env, event),
             Signal::Child(signal) => self.on_child(env, signal),
-            Signal::Done(_) => {}
+            Signal::Done(_)
+            | Signal::Stop
+            | Signal::Steer
+            | Signal::WentQuiet
+            | Signal::ChildSignedOut => {}
         }
     }
 
@@ -1122,11 +1150,12 @@ fn run_session(
     tx: mpsc::Sender<Signal>,
     rx: mpsc::Receiver<Signal>,
 ) -> SessionEnd {
+    let (stop_grace, stop_give_up) = stop_times(env.request);
     // Children end before their parent, however its turn ends. What they did meanwhile comes in
     // on `rx`, so it's shown after.
     let close_children = |transcript: &mut StepTranscript<'_>| {
         if let Some(children) = children {
-            children.subagents.close(STOP_GRACE);
+            children.subagents.close(stop_grace);
             drain(env, &rx, transcript);
         }
     };
@@ -1135,6 +1164,11 @@ fn run_session(
     let events = tx.clone();
     let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
         let _ = events.send(Signal::Event(event));
+    });
+    // The host wakes this thread when it cancels the turn for going quiet.
+    let went_quiet = tx.clone();
+    let request = request.on_quiet(move || {
+        let _ = went_quiet.send(Signal::WentQuiet);
     });
     let cancel = env.control.agent_cancel().clone();
     let opened = host.open_session(request, sink, &cancel);
@@ -1176,6 +1210,8 @@ fn run_session(
             .set_offered(&session.config_options());
     }
 
+    // What wakes this thread besides the turn: Stop, and steering notes.
+    let wakes = tx.clone();
     // The turn's own token, cancelled by this thread on Stop right after the session is told to
     // stop, so module code reacting to it never runs on the thread that pressed Stop.
     let turn_cancel = CancelToken::new();
@@ -1207,6 +1243,19 @@ fn run_session(
     }
 
     let mut steering_open = session.agent().capabilities.supports_steering;
+    // Stop and steering notes wake this thread, as the turn's events and end do.
+    let _steering_wake = steering_open.then(|| {
+        let steered = wakes.clone();
+        env.control.on_steering(move || {
+            let _ = steered.send(Signal::Steer);
+        })
+    });
+    let _stop_wake = cancel.on_cancel(move || {
+        let _ = wakes.send(Signal::Stop);
+    });
+    // Whether the turn has been heard from: an agent can be steered only once its turn runs, so a
+    // note it couldn't take before then is tried again as the turn's events come.
+    let mut turn_heard = false;
     let mut stop_sent: Option<Instant> = None;
     let mut quiet_since: Option<Instant> = None;
     // The subagents still running when the turn went quiet, named before they're stopped.
@@ -1214,73 +1263,78 @@ fn run_session(
     let mut signed_out_since: Option<Instant> = None;
     let mut cancelled_for_mcp = false;
     let result = loop {
-        match rx.recv_timeout(POLL) {
-            Ok(Signal::Done(result)) => break Some(result),
-            Ok(signal) => transcript.hear(env, signal),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
-        }
         // The host cancelled a turn that went quiet: its children end too, and a turn that doesn't
         // come back is given up on, as a stopped one is.
-        match quiet_since {
-            Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
-            Some(_) => {}
-            None if session.went_quiet().is_some() => {
-                quiet_subagents = Some(running_subagents(children));
-                // Not drained here: the turn's end may be waiting on `rx` already.
-                if let Some(children) = children {
-                    children.subagents.close(STOP_GRACE);
-                }
-                quiet_since = Some(Instant::now());
+        if quiet_since.is_none() && session.went_quiet().is_some() {
+            quiet_subagents = Some(running_subagents(children));
+            // Not drained here: the turn's end may be waiting on `rx` already.
+            if let Some(children) = children {
+                children.subagents.close(stop_grace);
             }
-            None => {}
+            quiet_since = Some(Instant::now());
         }
         // A child found the agent signed out (BRUK-126): the other children end, and so does the
         // step's own turn, which can't go on either, as Stop would end them.
-        match signed_out_since {
-            Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
-            Some(_) => {}
-            None if signed_out_child(children).is_some() => {
-                log::info!(
-                    "workflow.step.subagent_signed_out run_id={} step_index={step_index}",
-                    env.request.run_id
-                );
-                // Not drained here: the turn's end may be waiting on `rx` already.
-                if let Some(children) = children {
-                    children.subagents.close(STOP_GRACE);
-                }
-                session.stop(STOP_GRACE);
-                turn_cancel.cancel();
-                signed_out_since = Some(Instant::now());
+        if signed_out_since.is_none() && signed_out_child(children).is_some() {
+            log::info!(
+                "workflow.step.subagent_signed_out run_id={} step_index={step_index}",
+                env.request.run_id
+            );
+            // Not drained here: the turn's end may be waiting on `rx` already.
+            if let Some(children) = children {
+                children.subagents.close(stop_grace);
             }
-            None => {}
+            session.stop(stop_grace);
+            turn_cancel.cancel();
+            signed_out_since = Some(Instant::now());
         }
         if env.control.is_stopped() {
-            match stop_sent {
-                None => {
-                    // The children first, and once they have ended, the step's own turn.
-                    close_children(transcript);
-                    session.stop(STOP_GRACE);
-                    turn_cancel.cancel();
-                    stop_sent = Some(Instant::now());
+            if stop_sent.is_none() {
+                // The children first, and once they have ended, the step's own turn.
+                close_children(transcript);
+                session.stop(stop_grace);
+                turn_cancel.cancel();
+                stop_sent = Some(Instant::now());
+            }
+        } else {
+            if !transcript.mcp_blocking.is_empty() && !cancelled_for_mcp {
+                // A server the step needs didn't start: end the turn rather than work without it.
+                cancelled_for_mcp = true;
+                if let Err(err) = session.cancel() {
+                    log::warn!(
+                        "workflow.step.agent_cancel_failed run_id={} step_index={step_index} error={err}",
+                        env.request.run_id
+                    );
                 }
-                Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
-                Some(_) => {}
             }
-            continue;
-        }
-        if !transcript.mcp_blocking.is_empty() && !cancelled_for_mcp {
-            // A server the step needs didn't start: end the turn rather than work without it.
-            cancelled_for_mcp = true;
-            if let Err(err) = session.cancel() {
-                log::warn!(
-                    "workflow.step.agent_cancel_failed run_id={} step_index={step_index} error={err}",
-                    env.request.run_id
-                );
+            if steering_open {
+                steering_open = steer_running_turn(env, transcript, &session) || !turn_heard;
             }
         }
-        if steering_open {
-            steering_open = steer_running_turn(env, transcript, &session);
+        // Waits for whatever comes next, for as long as it takes, until the turn is being ended:
+        // then a turn that doesn't come back within Stop's grace and the wait after it is given up
+        // on.
+        let give_up_at = [stop_sent, quiet_since, signed_out_since]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|since| since + stop_grace + stop_give_up);
+        let signal = match give_up_at {
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            Some(at) => match at.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => rx.recv_timeout(left),
+                _ => Err(mpsc::RecvTimeoutError::Timeout),
+            },
+        };
+        match signal {
+            Ok(Signal::Done(result)) => break Some(result),
+            Ok(signal) => {
+                turn_heard |= matches!(signal, Signal::Event(_) | Signal::Child(_));
+                transcript.hear(env, signal);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                break None;
+            }
         }
     };
     drain(env, &rx, transcript);
