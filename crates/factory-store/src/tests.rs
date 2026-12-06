@@ -469,6 +469,7 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
             additions: 3,
             deletions: 1,
         }],
+        choices: Vec::new(),
     })
     .unwrap()
     .attention_request("api", "Fix issue", 4);
@@ -487,6 +488,33 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
         ("agent/fix", "main")
     );
     assert_eq!(detail.files.len(), 1);
+    assert!(
+        detail.choices.is_empty(),
+        "it offers Approve and Request Changes"
+    );
+
+    // A gate with choices of its own offers them in its item instead (BRUK-171).
+    let choices = vec![factory_types::GateChoice {
+        id: "agent".to_owned(),
+        label: "Send to an agent".to_owned(),
+    }];
+    let gate = ReviewGate::from_event(&RunnerEvent::ApprovalRequested {
+        gate_id: "gate-run-1-4".to_owned(),
+        step_index: 4,
+        node_path: factory_workflows::NodePath::new().child("decide"),
+        step_title: "Decide".to_owned(),
+        prompt: "What now?".to_owned(),
+        branch_name: "agent/fix".to_owned(),
+        base_branch: "main".to_owned(),
+        diff_summary: Vec::new(),
+        choices: choices.clone(),
+    })
+    .unwrap()
+    .attention_request("api", "Fix issue", 4);
+    let AttentionRequestBody::Review(detail) = &gate.body else {
+        panic!("{:?}", gate.body);
+    };
+    assert_eq!(detail.choices, choices);
     assert!(
         ReviewGate::from_event(&RunnerEvent::StepResumed {
             step_index: 0,

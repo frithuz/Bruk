@@ -640,6 +640,44 @@ pub fn inbox_request_changes() {
     }
 }
 
+/// Answers the selected review with its gate's own choice `choice` (BRUK-171), by id, and the
+/// note drafted for it; nothing happens when the review doesn't offer that choice.
+pub fn inbox_choose_review(choice: &str) {
+    let mut closed_id = None;
+    let mut note_for_runner = None;
+    batch(|| {
+        shell().update(|shell| {
+            inbox().update(|inbox| {
+                let Some(id) = inbox.inbox_selected_id.clone() else {
+                    return;
+                };
+                let note = inbox.inbox_note_draft.clone();
+                if let Some(answered) = inbox.inbox.choose_review(&id, choice, Some(&note)) {
+                    closed_id = Some(answered.id.clone());
+                    note_for_runner = Some(note);
+                    inbox.inbox_feedback =
+                        Some(format!("{} — {}", answered.outcome, answered.context_label));
+                    shell.status_message = Some(format!(
+                        "{} for {}",
+                        answered.outcome, answered.context_label
+                    ));
+                    inbox.sync_inbox_selection_and_drafts();
+                }
+            })
+        })
+    });
+    if let Some(id) = closed_id {
+        resolve_runner_gate_by_id(
+            &id,
+            GateDecision::Choice {
+                id: choice.to_owned(),
+                note: note_for_runner.filter(|n| !n.trim().is_empty()),
+            },
+        );
+        nsh_core::element::close_notification(id);
+    }
+}
+
 pub fn inbox_grant_more_attempts() {
     let mut closed_id = None;
     batch(|| {

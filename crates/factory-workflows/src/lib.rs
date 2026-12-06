@@ -29,15 +29,15 @@ pub use definitions::{
     OpenPullRequestStepDef, PROJECT_NAMESPACE, RUN_TITLE_INPUT, ResolvedAgent,
     SetIssueStatusStepDef, ShellCommandStepDef, SkillDef, SubagentProblem, TRIGGERS_DO_NOTHING,
     UndeclaredInput, UnloadedDefinition, UnloadedKind, WorkflowDef, WorkflowInputSpec,
-    WorkflowNodeDef, check_step_ids, invalid_module_steps, invalid_step_ids, issue_problem,
-    sync_project_workflows_from_catalog, validate_identifier,
+    WorkflowNodeDef, check_step_ids, invalid_gate_choices, invalid_module_steps, invalid_step_ids,
+    issue_problem, sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use graph::{
     BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, EdgeKind, EdgeTarget,
-    GraphEdge, GraphNode, GraphProblem, HandlerThen, Handles, NodeId, NodeKind, Region, RegionId,
-    RegionKind, RunEnd, STEP_OUTPUTS, StepOutputProblem, WorkflowDiagram, WorkflowGraph,
-    step_actor_badge,
+    GATE_CHOICE_OUTPUT, GraphEdge, GraphNode, GraphProblem, HandlerThen, Handles, NodeId, NodeKind,
+    Region, RegionId, RegionKind, RunEnd, STEP_OUTPUTS, StepOutputProblem, WorkflowDiagram,
+    WorkflowGraph, step_actor_badge,
 };
 pub use node_path::{InvalidNodePath, NodePath};
 pub use repository_deny_rules::{ClaudeBrukDenials, claude_bruk_denial_warning};

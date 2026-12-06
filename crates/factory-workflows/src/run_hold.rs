@@ -384,6 +384,9 @@ pub struct LoopStepCapture {
     pub stdout: String,
     pub stderr: String,
     pub output: String,
+    /// What a person picked, when the step was an approval gate (BRUK-171).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
 }
 
 #[cfg(test)]

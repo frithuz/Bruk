@@ -1,7 +1,7 @@
 //! Live workflow run domain model, step transcripts, diffs, and mocked fixtures.
 
 use factory_types::{
-    SubagentRun, SubagentStatus, SubagentWait, cents_to_micros, format_cost_micros,
+    GateChoice, SubagentRun, SubagentStatus, SubagentWait, cents_to_micros, format_cost_micros,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -296,6 +296,10 @@ pub struct RunStepDetail {
     pub outputs: Vec<StepOutputChip>,
     pub transcript: Vec<StepTranscriptEntry>,
     pub next_callout: Option<(String, String)>,
+    /// The choices an approval gate offers while it waits, in place of Approve and Request
+    /// Changes (BRUK-171); empty for any other step, and for a gate that offers those two.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gate_choices: Vec<GateChoice>,
 }
 
 impl RunStepDetail {
@@ -622,6 +626,7 @@ impl WorkflowRunViewData {
                     "Next: draft changelog".to_owned(),
                     "Claude will turn the commit summary into user-facing release notes for v2.8.0.".to_owned(),
                 )),
+                gate_choices: Vec::new(),
             },
             RunStepDetail {
                 number: 2,
@@ -683,6 +688,7 @@ impl WorkflowRunViewData {
                     "Next: fix until tests pass".to_owned(),
                     "Codex will bump the package version and loop until the test suite passes cleanly.".to_owned(),
                 )),
+                gate_choices: Vec::new(),
             },
             RunStepDetail {
                 number: 3,
@@ -812,6 +818,7 @@ impl WorkflowRunViewData {
                     "Next: approval gate".to_owned(),
                     "You'll get a notification to review the diff and test report before the pull request opens.".to_owned(),
                 )),
+                gate_choices: Vec::new(),
             },
             RunStepDetail {
                 number: 4,
@@ -863,6 +870,7 @@ impl WorkflowRunViewData {
                     "Next: open pull request".to_owned(),
                     "After you approve, Claude will push release/2.8 and open the release pull request.".to_owned(),
                 )),
+                gate_choices: Vec::new(),
             },
             RunStepDetail {
                 number: 5,
@@ -911,6 +919,7 @@ impl WorkflowRunViewData {
                     body: "Queued behind Review gate. Will push branch release/2.8 and open a GitHub pull request with the v2.8.0 changelog summary.".to_owned(),
                 }],
                 next_callout: None,
+                gate_choices: Vec::new(),
             },
         ];
 

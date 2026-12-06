@@ -1633,57 +1633,46 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
                 .child(files_list),
         );
 
+    // A gate with choices of its own offers them in place of Approve and Request Changes
+    // (BRUK-171), the first as the main one.
+    let mut answers = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+    if detail.choices.is_empty() {
+        answers = answers
+            .child(review_answer_button(
+                "inbox-approve-review",
+                "Approve & Open PR",
+                true,
+                store::inbox_approve_review,
+            ))
+            .child(review_answer_button(
+                "inbox-request-changes",
+                "Request Changes",
+                false,
+                store::inbox_request_changes,
+            ));
+    } else {
+        for (index, choice) in detail.choices.iter().enumerate() {
+            let id = choice.id.clone();
+            answers = answers.child(review_answer_button(
+                &format!("inbox-gate-choice-{}", choice.id),
+                &choice.label,
+                index == 0,
+                move || store::inbox_choose_review(&id),
+            ));
+        }
+    }
+    let note_label = if detail.choices.is_empty() {
+        "(sent with Request Changes, optional)"
+    } else {
+        "(sent with your choice, optional)"
+    };
+
     let actions = view()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    button()
-                        .test_id("inbox-approve-review")
-                        .accessibility_label("Approve & Open PR")
-                        .on_press(store::inbox_approve_review)
-                        .h(px(34.0))
-                        .px(px(16.0))
-                        .rounded(px(8.0))
-                        .bg(palette::nav_active_bg())
-                        .items_center()
-                        .justify_center()
-                        .active(|s| s.opacity(0.85))
-                        .child(
-                            text("Approve & Open PR")
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
-                        ),
-                )
-                .child(
-                    button()
-                        .test_id("inbox-request-changes")
-                        .accessibility_label("Request Changes")
-                        .on_press(store::inbox_request_changes)
-                        .h(px(34.0))
-                        .px(px(14.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(
-                            text("Request Changes")
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        ),
-                ),
-        )
+        .child(answers)
         .child(
             button()
                 .test_id("inbox-stop-review-run")
@@ -1711,10 +1700,52 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
         .child(summary_card)
         .child(actions)
         .child(note_to_agent_section(
-            "(sent with Request Changes, optional)",
+            note_label,
             &req.note_placeholder,
             note_draft,
         ))
+}
+
+/// A button that answers a review: the main one filled, the others outlined.
+fn review_answer_button(
+    test_id: &str,
+    label: &str,
+    main: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let button = button()
+        .test_id(test_id)
+        .accessibility_label(label.to_owned())
+        .on_press(on_press)
+        .h(px(34.0))
+        .rounded(px(8.0))
+        .items_center()
+        .justify_center();
+    if main {
+        button
+            .px(px(16.0))
+            .bg(palette::nav_active_bg())
+            .active(|s| s.opacity(0.85))
+            .child(
+                text(label.to_owned())
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::nav_active_fg()),
+            )
+    } else {
+        button
+            .px(px(14.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .child(
+                text(label.to_owned())
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_primary()),
+            )
+    }
 }
 
 // --- Loop Exhausted Detail --------------------------------------------------------------

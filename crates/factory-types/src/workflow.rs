@@ -181,10 +181,19 @@ pub enum ExitField {
     Stdout,
     Stderr,
     Status,
+    /// What a person picked at an approval gate (BRUK-171): `approve`, `request_changes`, or
+    /// the id of one of the gate's own [`GateChoice`]s. Other steps give none.
+    Choice,
 }
 
 impl ExitField {
-    pub const ALL: &'static [Self] = &[Self::ExitCode, Self::Stdout, Self::Stderr, Self::Status];
+    pub const ALL: &'static [Self] = &[
+        Self::ExitCode,
+        Self::Stdout,
+        Self::Stderr,
+        Self::Status,
+        Self::Choice,
+    ];
 
     pub fn value(self) -> &'static str {
         match self {
@@ -192,6 +201,7 @@ impl ExitField {
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
             Self::Status => "status",
+            Self::Choice => "choice",
         }
     }
 
@@ -201,6 +211,7 @@ impl ExitField {
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
             Self::Status => "status",
+            Self::Choice => "choice",
         }
     }
 
@@ -209,9 +220,20 @@ impl ExitField {
             "stdout" => Self::Stdout,
             "stderr" => Self::Stderr,
             "status" => Self::Status,
+            "choice" => Self::Choice,
             _ => Self::ExitCode,
         }
     }
+}
+
+/// One of an approval gate's own choices (BRUK-171), which it offers in place of Approve and
+/// Request Changes: the `label` people pick it by in the Inbox and the run view, and the `id`
+/// the gate gives as its `choice` once they do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateChoice {
+    pub id: String,
+    pub label: String,
 }
 
 /// Comparison operator for a loop exit condition.

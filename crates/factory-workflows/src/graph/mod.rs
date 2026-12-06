@@ -38,7 +38,7 @@ pub use diagram::{
     BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, WorkflowDiagram,
     step_actor_badge,
 };
-pub use outputs::{STEP_OUTPUTS, StepOutputProblem};
+pub use outputs::{GATE_CHOICE_OUTPUT, STEP_OUTPUTS, StepOutputProblem};
 
 /// A node's place in its graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -137,8 +137,8 @@ pub enum EdgeKind {
     LoopBack,
     /// From a loop's check to what comes after the loop, once an attempt passes.
     LoopExit,
-    /// From an approval gate to what comes after it, once someone approves it. Request Changes
-    /// fails the gate, as a failure does.
+    /// From an approval gate to what comes after it, once someone approves it or picks one of its
+    /// own choices (BRUK-171). Request Changes fails the gate, as a failure does.
     Approve,
 }
 

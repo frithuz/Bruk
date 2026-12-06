@@ -2103,6 +2103,7 @@ fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
                 id: "review".to_owned(),
                 name: "Review gate".to_owned(),
                 prompt: "Approve the verified diff".to_owned(),
+                choices: Vec::new(),
                 on_failure: None,
             }),
         ],
@@ -2285,6 +2286,7 @@ fn an_agent_step_keeps_a_secrets_old_value_redacted_after_it_changes_during_an_a
                 id: "review".to_owned(),
                 name: "Review".to_owned(),
                 prompt: "Go on?".to_owned(),
+                choices: Vec::new(),
                 on_failure: None,
             }),
             agent_step("show", None, "Show the key", &[]),
@@ -2613,6 +2615,7 @@ fn gate(id: &str) -> WorkflowNodeDef {
         id: id.to_owned(),
         name: format!("Gate {id}"),
         prompt: "Go on?".to_owned(),
+        choices: Vec::new(),
         on_failure: None,
     })
 }

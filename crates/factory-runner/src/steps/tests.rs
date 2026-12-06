@@ -8,7 +8,7 @@ use std::{
 };
 
 use factory_secrets::{RunSecretsCache, SecretRedactor};
-use factory_types::IssueSourceAuthMode;
+use factory_types::{GateChoice, IssueSourceAuthMode};
 use factory_workflows::{
     definitions::{
         ApprovalGateStepDef, CommentOnIssueStepDef, ModuleStepDef, OpenPullRequestStepDef,
@@ -16,7 +16,7 @@ use factory_workflows::{
     },
     node_path::NodePath,
     step_context::TemplateContext,
-    workflow_run::RunStepStatus,
+    workflow_run::{RunStepStatus, StepTranscriptEntry},
 };
 use tempfile::TempDir;
 
@@ -222,6 +222,7 @@ fn an_approval_gate_runs_on_its_own_and_gives_back_the_note_it_was_approved_with
         id: "review".to_owned(),
         name: "Review".to_owned(),
         prompt: "Ship {{ inputs.name }}?".to_owned(),
+        choices: Vec::new(),
         on_failure: None,
     };
     let mut asked = Vec::new();
@@ -257,11 +258,161 @@ fn an_approval_gate_runs_on_its_own_and_gives_back_the_note_it_was_approved_with
     );
     let given = result.outcome.expect("it was approved");
     assert_eq!(given.capture.exit_code, 0);
+    assert_eq!(output(&given.outputs, "review.output"), Some("ship it"));
+    assert_eq!(output(&given.outputs, "review.choice"), Some("approve"));
+    assert_eq!(output(&given.outputs, "review.exit_code"), Some("0"));
+    assert_eq!(finished(&events), [(5, RunStepStatus::Done)]);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunnerEvent::TranscriptAppended {
+            entry: StepTranscriptEntry::UserSteering { message },
+            ..
+        } if message == "Approved: ship it"
+    )));
+}
+
+/// A gate with choices of its own (BRUK-171) offers them in the Inbox in place of Approve and
+/// Request Changes, which it doesn't take, nor a choice it doesn't have; once someone picks one, it
+/// gives the choice's id as its `choice` and their note as its `output`.
+#[test]
+fn an_approval_gate_with_choices_takes_only_its_own_and_gives_back_the_one_picked() {
+    let dir = TempDir::new().unwrap();
+    let choices = vec![
+        GateChoice {
+            id: "agent".to_owned(),
+            label: "Send to an agent".to_owned(),
+        },
+        GateChoice {
+            id: "myself".to_owned(),
+            label: "I'll resolve it".to_owned(),
+        },
+    ];
+    let gate = ApprovalGateStepDef {
+        id: "decide".to_owned(),
+        name: "Decide".to_owned(),
+        prompt: "What now?".to_owned(),
+        choices: choices.clone(),
+        on_failure: None,
+    };
+    let mut offered = Vec::new();
+
+    let (result, _, events) = run_alone(
+        &request(&dir),
+        &gate,
+        2,
+        None,
+        &inputs(&[]),
+        |control, event| {
+            if let RunnerEvent::ApprovalRequested {
+                gate_id, choices, ..
+            } = event
+            {
+                offered.clone_from(choices);
+                for refused in [
+                    GateDecision::Approve { note: None },
+                    GateDecision::RequestChanges { note: None },
+                    GateDecision::Choice {
+                        id: "nobody".to_owned(),
+                        note: None,
+                    },
+                ] {
+                    assert!(
+                        !control.resolve_gate(gate_id, refused.clone()),
+                        "{refused:?}"
+                    );
+                }
+                assert!(control.resolve_gate(
+                    gate_id,
+                    GateDecision::Choice {
+                        id: "myself".to_owned(),
+                        note: Some(" On it. ".to_owned()),
+                    }
+                ));
+            }
+        },
+    );
+
+    assert_eq!(offered, choices);
+    let given = result.outcome.expect("a choice was picked");
+    assert_eq!(given.capture.exit_code, 0);
+    assert_eq!(output(&given.outputs, "decide.choice"), Some("myself"));
+    assert_eq!(output(&given.outputs, "decide.output"), Some("On it."));
+    assert_eq!(finished(&events), [(2, RunStepStatus::Done)]);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunnerEvent::TranscriptAppended {
+            entry: StepTranscriptEntry::UserSteering { message },
+            ..
+        } if message == "Chose \"I'll resolve it\": On it."
+    )));
+}
+
+/// Request Changes fails a gate (BRUK-171): outside a loop with the note as its error; directly
+/// in one with exit code 1, `request_changes` as its `choice` and the note as its `output`, for the
+/// loop's exit conditions to judge.
+#[test]
+fn request_changes_fails_a_gate_with_its_note_and_in_a_loop_gives_its_choice() {
+    let dir = TempDir::new().unwrap();
+    let gate = ApprovalGateStepDef {
+        id: "review".to_owned(),
+        name: "Review".to_owned(),
+        prompt: "Ship it?".to_owned(),
+        choices: Vec::new(),
+        on_failure: None,
+    };
+    let request_changes = |control: &RunControlHandle, event: &RunnerEvent| {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+            assert!(control.resolve_gate(
+                gate_id,
+                GateDecision::RequestChanges {
+                    note: Some("Fix the typo".to_owned()),
+                }
+            ));
+        }
+    };
+
+    let (result, _, events) = run_alone(
+        &request(&dir),
+        &gate,
+        0,
+        None,
+        &inputs(&[]),
+        request_changes,
+    );
+    let err = result.outcome.unwrap_err();
+    assert!(
+        matches!(&err, RunnerError::Process(reason) if reason == "Fix the typo"),
+        "{err:?}"
+    );
+    assert_eq!(finished(&events), [(0, RunStepStatus::Failed)]);
+
+    let (result, _, events) = run_alone(
+        &request(&dir),
+        &gate,
+        3,
+        Some(1),
+        &inputs(&[]),
+        request_changes,
+    );
+    let given = result.outcome.expect("the loop judges it");
+    assert_eq!(given.capture.exit_code, 1);
+    assert_eq!(
+        output(&given.outputs, "review.choice"),
+        Some("request_changes")
+    );
     assert_eq!(
         output(&given.outputs, "review.output"),
-        Some("Approved: ship it")
+        Some("Fix the typo")
     );
-    assert_eq!(finished(&events), [(5, RunStepStatus::Done)]);
+    assert_eq!(output(&given.outputs, "review.exit_code"), Some("1"));
+    assert_eq!(finished(&events), [(3, RunStepStatus::Failed)]);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunnerEvent::TranscriptAppended {
+            entry: StepTranscriptEntry::UserSteering { message },
+            ..
+        } if message == "Requested changes: Fix the typo"
+    )));
 }
 
 /// Issue steps run on their own; with no linked issue they change nothing and say so, and only the

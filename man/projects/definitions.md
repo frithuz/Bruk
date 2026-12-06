@@ -156,7 +156,8 @@ Validate reports two that do, and Bruk doesn't run the workflow. A prompt, body 
 bring in `{{ inputs.<name> }}` and what an earlier step gave:
 `{{ steps.<id>.output }}`, and `.stdout`, `.stderr` and `.exit_code`. A `composite` step gives
 its composite's `outputs` instead (see [Composites](#composites)), a `module_step` also the
-outputs its type declares, and a `loop` or `set_issue_status` step gives nothing. An expression
+outputs its type declares, an `approval_gate` also `choice` (see [Approval gates](#approval-gates)),
+and a `loop` or `set_issue_status` step gives nothing. An expression
 that names nothing becomes empty, and Validate warns about a `steps.<id>.<name>` that names no
 step the workflow runs itself (one inside a composite doesn't count) or an output that step
 doesn't give, such as a misspelt `steps.plan.ouput`. It also warns about one whose step doesn't
@@ -173,7 +174,7 @@ workflow that runs it.
 | --- | --- | --- |
 | `agent_task` | `agent`, `provider`, `model`, `prompt`, `skills`, `mcp`, `inputs`, `outputs` | Runs a turn of an agent (see [Agent steps](../workflows/README.md#agent-steps)); `inputs` sets inputs for its prompt alone. `outputs` is accepted but adds nothing, and Validate warns about it: an agent step gives `output`, `stdout`, `stderr` and `exit_code`. |
 | `shell_command` | `command`, `env` | Runs `command` with `/bin/sh -c`. Text a person or an agent wrote, such as `inputs.prompt`, an `issue` input or a step's output, goes in through `env`, as a variable the command reads (`"$PROMPT"`); a command that takes it directly doesn't load, nor does an `env` name with anything but letters, digits and `_`, or starting with a digit. |
-| `approval_gate` | `prompt` | Waits for a person, in the Inbox. |
+| `approval_gate` | `prompt`, `choices` | Waits for a person, in the Inbox and the run view (see [Approval gates](#approval-gates)). |
 | `composite` | `uses`, `with` | Runs a composite, with `with` as its inputs. |
 | `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes` | Runs `steps` again (see below). |
 | `comment_on_issue` | `body` | Comments on the run's issue. |
@@ -185,8 +186,8 @@ workflow that runs it.
 A loop `repeat`s `until_check_passes` (unless set), `fixed_count` or `for_each_item`, at most
 `max_attempts` times (3 unless set). A `fixed_count` loop runs every attempt; the others end once
 each of their `exit_conditions` holds, or, with none, once an attempt's last step exits 0. Each
-condition compares a `step`'s `field` (`exit_code`, `stdout`, `stderr` or `status`, which is `ok` or
-`failed`) with `expected`, by an `operator` (`equals`, `not_equals`, `contains` or `less_than`,
+condition compares a `step`'s `field` (`exit_code`, `stdout`, `stderr`, `status`, which is `ok` or
+`failed`, or `choice`, what was picked at an `approval_gate`) with `expected`, by an `operator` (`equals`, `not_equals`, `contains` or `less_than`,
 which compares numbers). A condition reads only the loop's own steps, and Validate warns about one
 on any other step. A step that fails inside a loop doesn't stop the attempt: the attempt goes on
 with the next step, and the conditions judge it; a failure inside a composite in the loop ends that
@@ -202,6 +203,31 @@ of an attempt, even after Bruk restarted, starts it without waiting again. A loo
 attempts fails ("loop 'Fix until tests pass' exhausted 5 attempts"), and that failure goes to its
 `on_failure:` (see below), or fails the run. A `fixed_count` loop never runs out of attempts, so
 Validate warns that its `on_failure:` steps never run.
+
+### Approval gates
+
+An `approval_gate` waits for a person, who answers it in the Inbox or the run's view and can send a
+note with their answer. Unless it says otherwise, it offers **Approve** and **Request Changes**;
+`choices` offers its own in their place, each with an `id` (lowercase letters, digits, `-` and
+`_`) and the `label` its button shows:
+
+```yaml
+  - kind: approval_gate
+    id: resolve
+    name: Resolve the conflict
+    prompt: The branch doesn't merge cleanly. Who resolves it?
+    choices:
+      - { id: agent, label: Send to an agent }
+      - { id: myself, label: I'll resolve it }
+```
+
+A gate whose choices have an id that isn't one, the same id twice or no label doesn't load. **Stop
+Run** is always offered too. Once answered, a gate gives `choice` (`approve`, `request_changes` or
+the id of the choice picked), `output` (the note, empty without one), and `exit_code` (1 for
+Request Changes, 0 otherwise); the steps after it read them as `{{ steps.<id>.choice }}` and so on,
+and a loop's `exit_conditions` can test `choice`. Request Changes fails the gate, with the note as
+the reason: directly in a loop, the attempt goes on and the loop judges it, as for any step that
+fails there.
 
 ### When a step fails
 

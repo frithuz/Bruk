@@ -1319,30 +1319,32 @@ fn output_tab_view(
     }
 
     if step.status == RunStepStatus::NeedsApproval && !run.execution_state.is_terminal() {
-        stream_col = stream_col.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .pt(px(4.0))
-                .child(
-                    button()
-                        .test_id("wf-approve-gate-btn")
-                        .accessibility_label("Approve Review Gate")
-                        .on_press(store::approve_workflow_run_review_gate)
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(7.5))
-                        .bg(palette::nav_active_bg())
-                        .active(|s| s.opacity(0.85))
-                        .child(
-                            text("Approve & Continue")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
-                        ),
-                ),
-        );
+        let mut answers = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .pt(px(4.0));
+        if step.gate_choices.is_empty() {
+            answers = answers.child(gate_answer_button(
+                "wf-approve-gate-btn",
+                "Approve Review Gate",
+                "Approve & Continue",
+                store::approve_workflow_run_review_gate,
+            ));
+        } else {
+            // A gate with choices of its own offers them in place of Approve (BRUK-171).
+            for choice in &step.gate_choices {
+                let id = choice.id.clone();
+                answers = answers.child(gate_answer_button(
+                    &format!("wf-gate-choice-{}", choice.id),
+                    &choice.label,
+                    &choice.label,
+                    move || store::choose_at_workflow_run_review_gate(&id),
+                ));
+            }
+        }
+        stream_col = stream_col.child(answers);
     }
 
     stack = stack.child(
@@ -1379,6 +1381,30 @@ fn output_tab_view(
 /// step can do. When its agent couldn't start MCP servers the step needs, it can start again
 /// without each of them, or without all of them; when the session didn't open in time, it can try
 /// again. Either way the run can be stopped.
+/// A button under a review gate the run waits at that answers it.
+fn gate_answer_button(
+    test_id: &str,
+    accessibility_label: &str,
+    label: &str,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id(test_id)
+        .accessibility_label(accessibility_label.to_owned())
+        .on_press(on_press)
+        .px(px(14.0))
+        .py(px(7.0))
+        .rounded(px(7.5))
+        .bg(palette::nav_active_bg())
+        .active(|s| s.opacity(0.85))
+        .child(
+            text(label.to_owned())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::nav_active_fg()),
+        )
+}
+
 fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
     let agent = gate.provider.label();
     let quoted = |servers: &[String]| -> String {

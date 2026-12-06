@@ -20,8 +20,13 @@ use crate::step_context::{TemplateRef, template_expressions};
 
 /// What every step Bruk runs itself gives the steps after it, as the runner records it, but for a
 /// composite, a loop, *Set issue status* and a `fail` step: `steps.<id>.output`, `.stdout`,
-/// `.stderr` and `.exit_code`. A module step gives these and the outputs its step type declares.
+/// `.stderr` and `.exit_code`. A module step gives these and the outputs its step type declares,
+/// and an approval gate these and [`GATE_CHOICE_OUTPUT`].
 pub const STEP_OUTPUTS: [&str; 4] = ["output", "stdout", "stderr", "exit_code"];
+
+/// What a person picked at an approval gate (BRUK-171), which it gives beside [`STEP_OUTPUTS`]:
+/// `steps.<id>.choice` is `approve`, `request_changes` or the id of one of its own choices.
+pub const GATE_CHOICE_OUTPUT: &str = "choice";
 
 /// Something in a workflow or a composite that reads a step's output and would get nothing, or may
 /// get nothing, or an agent step's `outputs`, which nothing fills (BRUK-147). Validate warns about
@@ -159,19 +164,25 @@ impl GiverDef<'_> {
     }
 
     /// What it gives the steps after it, as the runner records it, by name; `None` when Validate
-    /// can't tell, so any name counts. [`STEP_OUTPUTS`], but for a composite, which gives its
-    /// `outputs` (the first in alphabetical order also as `output`), when `catalog` has it for a
-    /// composite step that stayed a step; a loop and *Set issue status*, which give nothing; and
-    /// a module step, whose step type only its module knows.
+    /// can't tell, so any name counts. [`STEP_OUTPUTS`], but for an approval gate, which gives
+    /// its `choice` too; a composite, which gives its `outputs` (the first in alphabetical order
+    /// also as `output`), when `catalog` has it for a composite step that stayed a step; a loop
+    /// and *Set issue status*, which give nothing; and a module step, whose step type only its
+    /// module knows.
     pub(super) fn gives(&self, catalog: Option<&BrukCatalog>) -> Option<Vec<String>> {
+        let step_outputs = || STEP_OUTPUTS.iter().map(|name| (*name).to_owned());
         match self {
             Self::Step(
                 WorkflowNodeDef::AgentTask(_)
                 | WorkflowNodeDef::ShellCommand(_)
-                | WorkflowNodeDef::ApprovalGate(_)
                 | WorkflowNodeDef::CommentOnIssue(_)
                 | WorkflowNodeDef::OpenPullRequest(_),
-            ) => Some(STEP_OUTPUTS.iter().map(|name| (*name).to_owned()).collect()),
+            ) => Some(step_outputs().collect()),
+            Self::Step(WorkflowNodeDef::ApprovalGate(_)) => Some(
+                step_outputs()
+                    .chain(std::iter::once(GATE_CHOICE_OUTPUT.to_owned()))
+                    .collect(),
+            ),
             Self::Step(WorkflowNodeDef::Composite(step)) => {
                 Some(composite_gives(catalog?.resolve_composite(&step.uses)?))
             }

@@ -271,6 +271,54 @@ steps:
     assert_eq!(ending(&done(&graph, run, 1, "failed")), Ok(()));
 }
 
+/// What a person picked at a gate (BRUK-171) is one of the outputs a loop's exit conditions read:
+/// the next attempt reads it as `loop.previous`, and the steps after the loop as
+/// `steps.<gate>.choice`.
+#[test]
+fn a_loops_exit_conditions_read_what_was_picked_at_its_gate() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: rounds
+    name: Rounds
+    max_attempts: 3
+    exit_conditions:
+      - { step: decide, field: choice, operator: equals, expected: done }
+    steps:
+      - { kind: shell_command, id: work, name: Work, command: make }
+      - kind: approval_gate
+        id: decide
+        name: Decide
+        choices: [{ id: again, label: Again }, { id: done, label: Done }]
+  - { kind: shell_command, id: after, name: After, command: echo after }
+",
+        &[],
+    );
+    fn picked(graph: &WorkflowGraph, schedule: Schedule, choice: &str) -> Schedule {
+        let position = only_position(schedule);
+        let mut outputs = step_outputs("decide", 0, "", "", "");
+        outputs.insert("decide.choice".to_owned(), choice.to_owned());
+        let end = StepEnd::Done {
+            capture: StepOutputCapture::default(),
+            outputs,
+        };
+        advance(graph, position, end)
+    }
+    let run = done(&graph, start(&graph, inputs(&[])), 0, "worked");
+    assert_eq!(step(&run), "rounds/decide");
+    let run = picked(&graph, run, "again");
+    assert_eq!(attempts(&graph, &run), ["rounds#2"]);
+    assert_eq!(step(&run), "rounds/work");
+    assert_eq!(at(&run).1.scope().loop_previous["decide.choice"], "again");
+    let run = done(&graph, run, 0, "worked");
+    let run = picked(&graph, run, "done");
+    assert_eq!(step(&run), "after");
+    assert!(run.attempts.is_empty());
+    assert_eq!(at(&run).1.scope().step_outputs["decide.choice"], "done");
+}
+
 /// A loop out of attempts fails (BRUK-170): its `on_failure:` steps run, saying why in the
 /// transcript, and then the run fails with the loop's reason (`then: fail`) or goes on after it
 /// (`then: continue`); with none, the run fails at once.

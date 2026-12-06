@@ -32,8 +32,8 @@ use factory_secrets::{
     SecretResolver,
 };
 use factory_types::{
-    AgentProviderId, DiffFileChange, IssueSourceAuthMode, ProjectId, ProjectSandboxMode,
-    ProviderLabel, SubagentEnd, SubagentStatus,
+    AgentProviderId, DiffFileChange, GateChoice, IssueSourceAuthMode, ProjectId,
+    ProjectSandboxMode, ProviderLabel, SubagentEnd, SubagentStatus,
 };
 use factory_workflows::{
     definitions::{BrukCatalog, LoopNodeDef, WorkflowDef, WorkflowNodeDef},
@@ -395,6 +395,12 @@ pub enum GateDecision {
     RequestChanges {
         note: Option<String>,
     },
+    /// One of the approval gate's own choices (BRUK-171), by its id, which a gate with choices
+    /// takes in place of `Approve` and `RequestChanges`.
+    Choice {
+        id: String,
+        note: Option<String>,
+    },
     Stop,
     /// At a step waiting for MCP servers its agent couldn't start
     /// ([`RunnerEvent::McpServersBlocked`]): start it again without these, rather than without
@@ -408,6 +414,24 @@ pub enum GateDecision {
 struct GateSlot {
     pending_gate_id: Option<String>,
     decision: Option<GateDecision>,
+    /// The ids of the choices the pending gate offers in place of Approve and Request Changes
+    /// (BRUK-171); empty for a gate that offers those two.
+    choices: Vec<String>,
+}
+
+impl GateSlot {
+    /// Whether the pending gate takes `decision`: a gate with choices takes one of them, any
+    /// other gate Approve and Request Changes, and every gate Stop (and `StartWithout`, which
+    /// stops the run anywhere but at a step waiting for MCP servers).
+    fn offers(&self, decision: &GateDecision) -> bool {
+        match decision {
+            GateDecision::Approve { .. } | GateDecision::RequestChanges { .. } => {
+                self.choices.is_empty()
+            }
+            GateDecision::Choice { id, .. } => self.choices.contains(id),
+            GateDecision::Stop | GateDecision::StartWithout { .. } => true,
+        }
+    }
 }
 
 struct ControlShared {
@@ -477,10 +501,14 @@ impl RunControlHandle {
     /// Unblocks the gate `gate_id` with the operator's decision, and returns whether it did.
     /// The decision is ignored unless the run is waiting at that gate and nothing has decided it
     /// yet, so an Inbox item left from a gate the run has already passed can't decide the gate
-    /// it waits at now.
+    /// it waits at now. It is ignored, too, when the gate doesn't offer it (BRUK-171): a choice
+    /// the gate doesn't have, or Approve or Request Changes at a gate with choices of its own.
     pub fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool {
         let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
-        if guard.pending_gate_id.as_deref() != Some(gate_id) || guard.decision.is_some() {
+        if guard.pending_gate_id.as_deref() != Some(gate_id)
+            || guard.decision.is_some()
+            || !guard.offers(&decision)
+        {
             return false;
         }
         guard.decision = Some(decision);
@@ -528,9 +556,16 @@ impl RunControlHandle {
     /// gate is announced (`ApprovalRequested`) so a decision that arrives before
     /// [`Self::wait_for_gate`] starts waiting is kept rather than overwritten.
     fn open_gate(&self, gate_id: &str) {
+        self.open_gate_offering(gate_id, Vec::new());
+    }
+
+    /// [`Self::open_gate`] for an approval gate that offers `choices`, by id, in place of
+    /// Approve and Request Changes (BRUK-171); none offers those two.
+    fn open_gate_offering(&self, gate_id: &str, choices: Vec<String>) {
         let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
         guard.pending_gate_id = Some(gate_id.to_owned());
         guard.decision = None;
+        guard.choices = choices;
     }
 
     /// Waits `wait`, unless the run is stopped first, and returns whether it was: Stop ends the
@@ -795,6 +830,11 @@ pub enum RunnerEvent {
         branch_name: String,
         base_branch: String,
         diff_summary: Vec<ReviewFileStat>,
+        /// The gate's own choices, which it offers in place of Approve and Request Changes
+        /// (BRUK-171): [`RunControlHandle::resolve_gate`] takes only `GateDecision::Choice`
+        /// with one of their ids, or Stop. Empty for a gate that offers those two.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        choices: Vec<GateChoice>,
     },
     /// The run stopped before a step, as a step it will definitely reach uses an agent or model that
     /// can't be reached, or at an agent step that went quiet for the project's step timeout or
@@ -2186,6 +2226,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     outputs: Vec::new(),
                     transcript: Vec::new(),
                     next_callout: None,
+                    gate_choices: Vec::new(),
                 })
                 .collect();
         }
@@ -2225,6 +2266,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     outputs: Vec::new(),
                     transcript: Vec::new(),
                     next_callout: None,
+                    gate_choices: Vec::new(),
                 });
             }
             let step = &mut view.steps[*step_index];
@@ -2419,12 +2461,16 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             view.diffs = diffs.clone();
         }
         RunnerEvent::ApprovalRequested {
-            step_index, prompt, ..
+            step_index,
+            prompt,
+            choices,
+            ..
         } => {
             let _ = view.change_status(RunStatusEvent::ApprovalRequested);
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = RunStepStatus::NeedsApproval;
                 step.next_callout = Some(("Review required".to_owned(), prompt.clone()));
+                step.gate_choices.clone_from(choices);
             }
         }
         RunnerEvent::RunHeld { report } => {
@@ -3197,6 +3243,7 @@ mod tests {
                 branch_name: "bruk/fix".to_owned(),
                 base_branch: "main".to_owned(),
                 diff_summary: Vec::new(),
+                choices: Vec::new(),
             },
             RunnerEvent::RunResumed {
                 step_index: 1,
@@ -3396,6 +3443,146 @@ mod tests {
             control.wait_for_gate(),
             GateDecision::RequestChanges { .. }
         ));
+    }
+
+    /// A gate with choices of its own (BRUK-171) takes one of them, or Stop, and nothing else; the
+    /// next gate opened without choices takes Approve and Request Changes again, and no choice.
+    #[test]
+    fn a_gate_with_choices_takes_only_one_of_them_or_stop() {
+        let control = RunControlHandle::new();
+        let pick = |id: &str| GateDecision::Choice {
+            id: id.to_owned(),
+            note: None,
+        };
+        control.open_gate_offering("gate-run-0", vec!["agent".to_owned(), "myself".to_owned()]);
+        assert!(!control.resolve_gate("gate-run-0", GateDecision::Approve { note: None }));
+        assert!(!control.resolve_gate("gate-run-0", GateDecision::RequestChanges { note: None }));
+        assert!(!control.resolve_gate("gate-run-0", pick("nobody")));
+        assert!(!control.resolve_gate("gate-run-1", pick("agent")));
+        assert!(control.resolve_gate("gate-run-0", pick("agent")));
+        assert!(!control.resolve_gate("gate-run-0", pick("myself")));
+        assert_eq!(control.wait_for_gate(), pick("agent"));
+
+        control.open_gate_offering("gate-run-1", vec!["agent".to_owned()]);
+        assert!(control.resolve_gate("gate-run-1", GateDecision::Stop));
+        assert_eq!(control.wait_for_gate(), GateDecision::Stop);
+
+        control.open_gate("gate-run-2");
+        assert!(!control.resolve_gate("gate-run-2", pick("agent")));
+        assert!(control.resolve_gate("gate-run-2", GateDecision::Approve { note: None }));
+    }
+
+    /// A loop whose exit condition tests what was picked at its gate (BRUK-171) goes round until
+    /// the person picks the choice it waits for; the gate's Inbox item and the run's view offer
+    /// the gate's choices, and the steps after the loop read the choice and the note sent with it.
+    #[test]
+    fn a_loop_goes_round_until_its_gate_is_answered_with_the_choice_it_waits_for() {
+        use factory_types::{ExitField, ExitOperator, GateChoice};
+        use factory_workflows::definitions::LoopExitConditionDef;
+
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let choices = vec![
+            GateChoice {
+                id: "again".to_owned(),
+                label: "Another round".to_owned(),
+            },
+            GateChoice {
+                id: "done".to_owned(),
+                label: "Done".to_owned(),
+            },
+        ];
+        let req = tool_only_request(
+            &repo,
+            vec![
+                WorkflowNodeDef::Loop(LoopNodeDef {
+                    id: "rounds".to_owned(),
+                    name: "Rounds".to_owned(),
+                    repeat: LoopRepeatMode::UntilCheckPasses,
+                    max_attempts: 3,
+                    wait_between: LoopWaitBetween::None,
+                    pass_previous_outputs: true,
+                    discard_file_changes: false,
+                    exit_conditions: vec![LoopExitConditionDef {
+                        step: "decide".to_owned(),
+                        field: ExitField::Choice,
+                        operator: ExitOperator::Equals,
+                        expected: "done".to_owned(),
+                    }],
+                    steps: vec![
+                        shell_step("work", "echo round >> rounds.txt"),
+                        WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
+                            id: "decide".to_owned(),
+                            name: "Decide".to_owned(),
+                            prompt: "Another round?".to_owned(),
+                            choices: choices.clone(),
+                            on_failure: None,
+                        }),
+                    ],
+                    on_failure: None,
+                }),
+                WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                    id: "after".to_owned(),
+                    name: "after".to_owned(),
+                    command: "printf '%s/%s' \"$CHOICE\" \"$NOTE\"".to_owned(),
+                    env: BTreeMap::from([
+                        ("CHOICE".to_owned(), "{{ steps.decide.choice }}".to_owned()),
+                        ("NOTE".to_owned(), "{{ steps.decide.output }}".to_owned()),
+                    ]),
+                    on_failure: None,
+                }),
+            ],
+            temp.path().join("rt"),
+        );
+
+        let mut view = WorkflowRunViewData::empty("repo", "Fix");
+        let mut asked = 0;
+        let mut offered_in_view = Vec::new();
+        let events = run_with(req, |control, event| {
+            apply_runner_event_to_view_data(&mut view, event);
+            if let RunnerEvent::ApprovalRequested {
+                gate_id,
+                step_index,
+                choices: offered,
+                ..
+            } = event
+            {
+                assert_eq!(*offered, choices);
+                offered_in_view.clone_from(&view.steps[*step_index].gate_choices);
+                asked += 1;
+                let (id, note) = if asked == 1 {
+                    ("again", None)
+                } else {
+                    ("done", Some("Ship it".to_owned()))
+                };
+                assert!(control.resolve_gate(
+                    gate_id,
+                    GateDecision::Choice {
+                        id: id.to_owned(),
+                        note,
+                    }
+                ));
+            }
+        });
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(asked, 2, "one round more, then done");
+        assert_eq!(offered_in_view, choices);
+        assert_eq!(
+            fs::read_to_string(temp.path().join("rt/worktree/rounds.txt")).unwrap(),
+            "round\nround\n"
+        );
+        let after = events.iter().rev().find_map(|event| match event {
+            RunnerEvent::StepFinished { output_preview, .. } => Some(output_preview.clone()),
+            _ => None,
+        });
+        assert_eq!(after.as_deref(), Some("done/Ship it"));
     }
 
     fn run_status(events: &[RunnerEvent]) -> Option<RunExecutionState> {
@@ -3762,6 +3949,7 @@ mod tests {
                     id: "review".to_owned(),
                     name: "Review".to_owned(),
                     prompt: "Go on?".to_owned(),
+                    choices: Vec::new(),
                     on_failure: None,
                 }),
                 shell_step(

@@ -1,12 +1,16 @@
 //! Approval gates: the run waits for a person, in the Inbox, with what it has changed so far.
+//! A gate offers Approve and Request Changes, or its own choices in their place (BRUK-171), and
+//! gives the steps after it what the person picked as its `choice`, with their note as its
+//! `output`.
 
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
 use factory_config::inbox::ReviewFileStat;
 use factory_secrets::SecretsCache;
 use factory_types::DiffFileChange;
 use factory_workflows::{
     definitions::ApprovalGateStepDef,
+    graph::GATE_CHOICE_OUTPUT,
     workflow_run::{RunStepStatus, StepAgentInfo, StepTranscriptEntry},
 };
 
@@ -16,14 +20,24 @@ use super::{
 };
 use crate::{GateDecision, RunnerError, RunnerEvent};
 
+/// The `choice` a gate gives once someone approves it.
+const APPROVE: &str = "approve";
+/// The `choice` a gate gives once someone requests changes.
+const REQUEST_CHANGES: &str = "request_changes";
+
 impl Step for ApprovalGateStepDef {
     fn run(&self, env: &mut StepEnv<'_>, input: &StepInput<'_>) -> StepResult {
         run_approval_gate(env, self, input).into()
     }
 }
 
-/// Waits for a person to approve the run's changes so far, or to request changes or stop the run.
-/// The run's secrets don't wait in memory meanwhile.
+/// Waits for a person to approve the run's changes so far, or to request changes or stop the run;
+/// at a gate with choices of its own, to pick one of them or stop the run. The run's secrets don't
+/// wait in memory meanwhile.
+///
+/// Request Changes fails the gate: outside a loop with its note as the error, which goes to the
+/// nearest `on_failure:` or fails the run; directly in a loop with exit code 1 and the note as its
+/// `output`, for the loop's exit conditions to judge, as any step that fails there does.
 fn run_approval_gate(
     env: &mut StepEnv<'_>,
     step: &ApprovalGateStepDef,
@@ -62,7 +76,13 @@ fn run_approval_gate(
     let gate_id = format!("gate-{}-{step_index}", env.request.run_id);
     // Open the gate before announcing it: listeners may resolve it as soon as they receive
     // ApprovalRequested, possibly before this thread reaches wait_for_gate.
-    env.control.open_gate(&gate_id);
+    env.control.open_gate_offering(
+        &gate_id,
+        step.choices
+            .iter()
+            .map(|choice| choice.id.clone())
+            .collect(),
+    );
     let _ = env.tx.send(RunnerEvent::ApprovalRequested {
         gate_id: gate_id.clone(),
         step_index,
@@ -72,6 +92,7 @@ fn run_approval_gate(
         branch_name: env.branch_name.to_owned(),
         base_branch: env.request.default_branch.clone(),
         diff_summary,
+        choices: step.choices.clone(),
     });
 
     // Clear and zeroize RunSecrets immediately before suspending at an ApprovalGate (§4)
@@ -86,83 +107,117 @@ fn run_approval_gate(
     let decision = env.control.wait_for_gate();
     let duration_ms = started.elapsed().as_millis() as u64;
     let decision_label = match &decision {
-        GateDecision::Approve { .. } => "approve",
-        GateDecision::RequestChanges { .. } => "request_changes",
+        GateDecision::Approve { .. } => APPROVE,
+        GateDecision::RequestChanges { .. } => REQUEST_CHANGES,
+        GateDecision::Choice { id, .. } => id.as_str(),
         GateDecision::Stop | GateDecision::StartWithout { .. } => "stop",
     };
     log::info!(
         "workflow.gate.decided run_id={} gate_id={gate_id} decision={decision_label} wait_ms={duration_ms}",
         env.request.run_id,
     );
+    let finish = |status: RunStepStatus, output_preview: &str| {
+        let _ = env.tx.send(RunnerEvent::StepFinished {
+            step_index,
+            node_path: node_path.clone(),
+            status,
+            duration_ms,
+            output_preview: output_preview.to_owned(),
+            tokens_used: 0,
+            cost_micros: 0,
+            cost_is_estimate: false,
+            cost_unreported: false,
+        });
+    };
+    let said = |message: &str| {
+        let _ = env.tx.send(RunnerEvent::TranscriptAppended {
+            step_index,
+            node_path: node_path.clone(),
+            entry: StepTranscriptEntry::UserSteering {
+                message: message.to_owned(),
+            },
+        });
+    };
 
     match decision {
         GateDecision::Approve { note } => {
-            let msg = match note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let note = given_note(note);
+            let msg = match &note {
                 Some(n) => format!("Approved: {n}"),
                 None => "Approved by operator.".to_owned(),
             };
-            let _ = env.tx.send(RunnerEvent::TranscriptAppended {
-                step_index,
-                node_path: node_path.clone(),
-                entry: StepTranscriptEntry::UserSteering {
-                    message: msg.clone(),
-                },
-            });
-            let outputs = step_outputs(step_id, 0, &msg, "", &msg);
-            let _ = env.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                node_path: node_path.clone(),
-                status: RunStepStatus::Done,
-                duration_ms,
-                output_preview: msg.clone(),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                cost_unreported: false,
-            });
-            Ok(StepOutput {
-                capture: StepOutputCapture {
-                    exit_code: 0,
-                    output: msg,
-                    ..Default::default()
-                },
-                outputs,
-            })
+            said(&msg);
+            finish(RunStepStatus::Done, &msg);
+            Ok(gate_output(step_id, APPROVE, 0, note, ""))
+        }
+        GateDecision::Choice { id, note } => {
+            let note = given_note(note);
+            let label = step
+                .choices
+                .iter()
+                .find(|choice| choice.id == id)
+                .map_or(id.as_str(), |choice| choice.label.as_str());
+            let msg = match &note {
+                Some(n) => format!("Chose \"{label}\": {n}"),
+                None => format!("Chose \"{label}\"."),
+            };
+            said(&msg);
+            finish(RunStepStatus::Done, &msg);
+            Ok(gate_output(step_id, &id, 0, note, ""))
         }
         GateDecision::RequestChanges { note } => {
+            let note = given_note(note);
             let reason = note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Changes requested at review gate");
-            let _ = env.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                node_path: node_path.clone(),
-                status: RunStepStatus::Failed,
-                duration_ms,
-                output_preview: reason.to_owned(),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                cost_unreported: false,
+                .clone()
+                .unwrap_or_else(|| "Changes requested at review gate".to_owned());
+            said(&match &note {
+                Some(n) => format!("Requested changes: {n}"),
+                None => "Requested changes.".to_owned(),
             });
-            Err(RunnerError::Process(reason.to_owned()))
+            finish(RunStepStatus::Failed, &reason);
+            // Inside a loop (`attempt.is_some()`), the loop's exit conditions judge it, as they do
+            // any step that fails there.
+            if input.attempt.is_none() {
+                return Err(RunnerError::Process(reason));
+            }
+            Ok(gate_output(step_id, REQUEST_CHANGES, 1, note, &reason))
         }
         // Starting without MCP servers answers a step waiting for them, not an approval.
         GateDecision::Stop | GateDecision::StartWithout { .. } => {
-            let _ = env.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                node_path: node_path.clone(),
-                status: RunStepStatus::Stopped,
-                duration_ms,
-                output_preview: "Stopped at approval gate".to_owned(),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-                cost_unreported: false,
-            });
+            finish(RunStepStatus::Stopped, "Stopped at approval gate");
             Err(RunnerError::Stopped)
         }
+    }
+}
+
+/// The note a person sent with their decision, without the blanks around it; `None` when they
+/// sent none, or only blanks.
+fn given_note(note: Option<String>) -> Option<String> {
+    note.map(|note| note.trim().to_owned())
+        .filter(|note| !note.is_empty())
+}
+
+/// What gate `step_id` gives once a person decided it: their `choice`, the `exit_code` it ends
+/// with, their note as its `output` (and `stdout`), and why it failed, if it did, as its `stderr`.
+fn gate_output(
+    step_id: &str,
+    choice: &str,
+    exit_code: i32,
+    note: Option<String>,
+    stderr: &str,
+) -> StepOutput {
+    let note = note.unwrap_or_default();
+    let mut outputs: BTreeMap<String, String> =
+        step_outputs(step_id, exit_code, &note, stderr, &note);
+    outputs.insert(format!("{step_id}.{GATE_CHOICE_OUTPUT}"), choice.to_owned());
+    StepOutput {
+        capture: StepOutputCapture {
+            exit_code,
+            stdout: note.clone(),
+            stderr: stderr.to_owned(),
+            output: note,
+        },
+        outputs,
     }
 }
 

@@ -9,8 +9,8 @@ use factory_runner::{
 };
 use factory_types::AgentProviderId;
 use factory_workflows::{
-    RunDetailTab, RunExecutionState, RunHold, RunStatusEvent, WorkflowEditorDocument,
-    WorkflowRunViewData,
+    RunDetailTab, RunExecutionState, RunHold, RunStatusEvent, RunStepStatus,
+    WorkflowEditorDocument, WorkflowRunViewData,
 };
 use nsh_core::prelude::*;
 
@@ -400,7 +400,21 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
     sent
 }
 
+/// Approves the review gate the open run waits at, unless the gate offers its own choices in
+/// place of Approve (BRUK-171).
 pub fn approve_workflow_run_review_gate() {
+    decide_workflow_run_review_gate(None);
+}
+
+/// Answers the review gate the open run waits at with its own choice `choice` (BRUK-171), by id,
+/// when the gate offers it.
+pub fn choose_at_workflow_run_review_gate(choice: &str) {
+    decide_workflow_run_review_gate(Some(choice));
+}
+
+/// Answers the review gate the open run waits at: with its own choice `choice`, or Approve when
+/// `None`. A gate takes only what it offers (BRUK-171), so nothing happens otherwise.
+fn decide_workflow_run_review_gate(choice: Option<&str>) {
     let mut gate_id = None;
     let mut closed_id = None;
     batch(|| {
@@ -425,6 +439,25 @@ pub fn approve_workflow_run_review_gate() {
                         let (project, workflow) = run_views.active_workflow_run_key.clone();
                         let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
                         let run_no = run.run_number;
+                        let offered = run
+                            .steps
+                            .iter()
+                            .find(|step| step.status == RunStepStatus::NeedsApproval)
+                            .map(|step| step.gate_choices.as_slice())
+                            .unwrap_or_default();
+                        let label = match choice {
+                            None if offered.is_empty() => None,
+                            Some(choice) => match offered.iter().find(|c| c.id == choice) {
+                                Some(offered) => Some(offered.label.clone()),
+                                None => return,
+                            },
+                            None => {
+                                shell.status_message = Some(format!(
+                                    "Run #{run_no}'s review gate offers its own choices: pick one of them"
+                                ));
+                                return;
+                            }
+                        };
                         let approved = match live_gate {
                             Some(gate) => {
                                 gate_id = gate;
@@ -441,14 +474,19 @@ pub fn approve_workflow_run_review_gate() {
                         if approved {
                             log::info!(
                                 target: "bruk::workflow",
-                                "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no} gate_id={gate_id:?}"
+                                "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no} gate_id={gate_id:?} choice={choice:?}"
                             );
-                            shell.status_message = Some(format!("Approved review gate for run #{run_no}"));
+                            shell.status_message = Some(match &label {
+                                Some(label) => format!(
+                                    "Chose \"{label}\" at the review gate for run #{run_no}"
+                                ),
+                                None => format!("Approved review gate for run #{run_no}"),
+                            });
                             // Answer the gate's Inbox item too: left there, it would decide a later gate.
-                            if let Some(answered) = gate_id
-                                .as_deref()
-                                .and_then(|id| inbox.inbox.approve_review(id, None))
-                            {
+                            if let Some(answered) = gate_id.as_deref().and_then(|id| match choice {
+                                Some(choice) => inbox.inbox.choose_review(id, choice, None),
+                                None => inbox.inbox.approve_review(id, None),
+                            }) {
                                 closed_id = Some(answered.id);
                                 inbox.sync_inbox_selection_and_drafts();
                             }
@@ -459,7 +497,14 @@ pub fn approve_workflow_run_review_gate() {
         })
     });
     if let Some(gate_id) = gate_id {
-        resolve_runner_gate_by_id(&gate_id, GateDecision::Approve { note: None });
+        let decision = match choice {
+            Some(choice) => GateDecision::Choice {
+                id: choice.to_owned(),
+                note: None,
+            },
+            None => GateDecision::Approve { note: None },
+        };
+        resolve_runner_gate_by_id(&gate_id, decision);
     }
     if let Some(id) = closed_id {
         nsh_core::element::close_notification(id);

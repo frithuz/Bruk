@@ -5,7 +5,7 @@
 //! menu bar popover, the Inbox window, or a workflow run clears it everywhere.
 
 use factory_module_api::{ModuleId, services::Notification};
-use factory_types::{AgentProviderId, current_unix_seconds};
+use factory_types::{AgentProviderId, GateChoice, current_unix_seconds};
 use serde::{Deserialize, Serialize};
 
 /// Filter tabs shown in the Inbox window toolbar (`All`, `Permissions`, `Questions`, `Reviews`).
@@ -141,6 +141,11 @@ pub struct ReviewDetail {
     pub base_branch: String,
     pub tests_summary: String,
     pub files: Vec<ReviewFileStat>,
+    /// The gate's own choices, offered in place of Approve and Request Changes (BRUK-171):
+    /// [`InboxState::choose_review`] answers it with one of them. Empty for a gate that offers
+    /// those two.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<GateChoice>,
 }
 
 /// One attempt entry inside a loop-exhausted escalation.
@@ -606,6 +611,7 @@ impl InboxState {
                                 deletions: 0,
                             },
                         ],
+                        choices: Vec::new(),
                     }),
                 },
                 AttentionRequest {
@@ -1039,12 +1045,55 @@ impl InboxState {
         self.resolve_request(id, "Let agent decide".to_owned(), None)
     }
 
+    /// Approves the review `id`; `None`, leaving it waiting, for one that offers its own
+    /// choices in place of Approve (BRUK-171).
     pub fn approve_review(&mut self, id: &str, note: Option<&str>) -> Option<AnsweredInboxItem> {
+        if self.offers_own_choices(id) {
+            return None;
+        }
         self.resolve_request(id, "Approved & opened PR".to_owned(), note)
     }
 
+    /// Requests changes at the review `id`; `None`, leaving it waiting, for one that offers its
+    /// own choices in place of Request Changes (BRUK-171).
     pub fn request_changes(&mut self, id: &str, note: Option<&str>) -> Option<AnsweredInboxItem> {
+        if self.offers_own_choices(id) {
+            return None;
+        }
         self.resolve_request(id, "Requested changes".to_owned(), note)
+    }
+
+    /// Answers the review `id` with its own choice `choice` (BRUK-171), by id; `None`, leaving
+    /// it waiting, when the review doesn't offer that choice.
+    pub fn choose_review(
+        &mut self,
+        id: &str,
+        choice: &str,
+        note: Option<&str>,
+    ) -> Option<AnsweredInboxItem> {
+        let label = self
+            .review_choices(id)?
+            .iter()
+            .find(|offered| offered.id == choice)?
+            .label
+            .clone();
+        self.resolve_request(id, format!("Chose \"{label}\""), note)
+    }
+
+    /// Whether `id` is a pending review that offers its own choices in place of Approve and
+    /// Request Changes.
+    pub fn offers_own_choices(&self, id: &str) -> bool {
+        self.review_choices(id)
+            .is_some_and(|choices| !choices.is_empty())
+    }
+
+    /// The choices the pending review `id` offers in place of Approve and Request Changes;
+    /// `None` when `id` isn't a pending review.
+    pub fn review_choices(&self, id: &str) -> Option<&[GateChoice]> {
+        match &self.pending_by_id(id)?.body {
+            AttentionRequestBody::Review(detail) => Some(&detail.choices),
+            _ => None,
+        }
     }
 
     pub fn grant_more_attempts(
@@ -1249,6 +1298,46 @@ mod tests {
         let vitest = state.pending_by_id("req-vitest").unwrap();
         assert!(!vitest.allows_menubar_quick_answer());
         assert_eq!(vitest.menubar_action_label(), "Review...");
+    }
+
+    /// A review whose gate offers its own choices (BRUK-171) is answered with one of them, by id,
+    /// and not with Approve, Request Changes or a choice it doesn't offer, which leave it waiting.
+    #[test]
+    fn a_review_with_choices_is_answered_only_with_one_of_them() {
+        let mut state = InboxState::sample();
+        assert!(!state.offers_own_choices("req-71d0"));
+        assert!(state.choose_review("req-71d0", "agent", None).is_none());
+        let Some(AttentionRequestBody::Review(detail)) = state
+            .pending
+            .iter_mut()
+            .find(|req| req.id == "req-71d0")
+            .map(|req| &mut req.body)
+        else {
+            panic!("req-71d0 is a review");
+        };
+        detail.choices = vec![
+            GateChoice {
+                id: "agent".to_owned(),
+                label: "Send to an agent".to_owned(),
+            },
+            GateChoice {
+                id: "myself".to_owned(),
+                label: "I'll resolve it".to_owned(),
+            },
+        ];
+
+        assert!(state.offers_own_choices("req-71d0"));
+        assert!(state.approve_review("req-71d0", None).is_none());
+        assert!(state.request_changes("req-71d0", None).is_none());
+        assert!(state.choose_review("req-71d0", "nobody", None).is_none());
+        assert!(state.pending_by_id("req-71d0").is_some());
+
+        let answered = state
+            .choose_review("req-71d0", "myself", Some(" On it "))
+            .unwrap();
+        assert_eq!(answered.outcome, "Chose \"I'll resolve it\"");
+        assert_eq!(answered.note.as_deref(), Some("On it"));
+        assert!(state.pending_by_id("req-71d0").is_none());
     }
 
     #[test]

@@ -1022,6 +1022,35 @@ steps:
     );
 }
 
+/// An approval gate gives the person's `choice` beside what every step gives (BRUK-171), whether
+/// it offers its own choices or Approve and Request Changes; no other step gives one.
+#[test]
+fn an_approval_gate_gives_the_choice_its_person_made() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: approval_gate
+    id: decide
+    name: Decide
+    choices: [{ id: agent, label: Send to an agent }]
+  - { kind: approval_gate, id: review, name: Review }
+  - { kind: shell_command, id: build, name: Build, command: make }
+  - kind: comment_on_issue
+    id: note
+    name: Note
+    body: \"{{ steps.decide.choice }} {{ steps.decide.output }} {{ steps.review.choice }} {{ steps.build.choice }}\"
+",
+        &[],
+    );
+    assert_eq!(
+        messages(&graph),
+        [
+            "step 'Note' reads '{{ steps.build.choice }}', which step 'Build' doesn't give: it gives output, stdout, stderr and exit_code"
+        ]
+    );
+}
+
 /// The diagram's items, each as one line: a step by its path, a block as `[kind path: …]` with
 /// its rows and a loop's `passes when`, and each with its `on_failure:`.
 fn draw(items: &[DiagramItem]) -> Vec<String> {

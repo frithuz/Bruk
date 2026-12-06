@@ -34,8 +34,8 @@ use factory_module_api::{
     definitions::{DefinitionBundle, DefinitionKind, DefinitionSource},
 };
 use factory_types::{
-    AgentProviderId, ClaudeModelOption, ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween,
-    ProjectSandboxMode, ProviderLabel, is_retired_provider,
+    AgentProviderId, ClaudeModelOption, ExitField, ExitOperator, GateChoice, LoopRepeatMode,
+    LoopWaitBetween, ProjectSandboxMode, ProviderLabel, is_retired_provider,
 };
 
 use crate::graph::{GraphProblem, WorkflowGraph};
@@ -150,6 +150,9 @@ pub enum CatalogError {
     InvalidModuleStep { step: String, uses: String },
     #[error("max_concurrent_subagents must be a whole number of at least 1, not {0}")]
     SubagentsAtOnce(String),
+    /// An approval gate's `choices:` can't be offered (BRUK-171): see [`invalid_gate_choices`].
+    #[error("approval gate '{step}' {reason}")]
+    InvalidGateChoice { step: String, reason: String },
 }
 
 /// Which layer supplied a definition.
@@ -939,6 +942,10 @@ pub struct ShellCommandStepDef {
 }
 
 /// Human review / approval gate that suspends the run and posts to Inbox.
+///
+/// It offers Approve and Request Changes, or its own `choices` in their place (BRUK-171), and
+/// always Stop Run. It gives the steps after it the person's `choice` (`approve`,
+/// `request_changes` or a choice's id) and the note they sent with it as its `output`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalGateStepDef {
@@ -946,6 +953,11 @@ pub struct ApprovalGateStepDef {
     pub name: String,
     #[serde(default)]
     pub prompt: String,
+    /// Its own choices, offered in place of Approve and Request Changes; none offers those two.
+    /// Each choice's id is an identifier no other of its choices has, and each has a label
+    /// ([`invalid_gate_choices`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<GateChoice>,
     /// What runs once it fails, and how the run goes on after that (BRUK-170).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<FailureHandlerDef>,
@@ -1287,6 +1299,7 @@ impl CompositeDef {
         check_step_ids(&parsed.nodes)?;
         check_shell_steps(&parsed.nodes)?;
         check_module_steps(&parsed.nodes)?;
+        check_gate_choices(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
         }
@@ -1394,6 +1407,7 @@ impl WorkflowDef {
         check_step_ids(&parsed.nodes)?;
         check_workflow_shell_steps(&parsed)?;
         check_module_steps(&parsed.nodes)?;
+        check_gate_choices(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
         }
@@ -3352,6 +3366,7 @@ impl BrukCatalog {
         check_step_ids(&workflow.nodes)?;
         check_workflow_shell_steps(workflow)?;
         check_module_steps(&workflow.nodes)?;
+        check_gate_choices(&workflow.nodes)?;
         let dir = project_workflows_dir(project_root.as_ref());
         fs::create_dir_all(&dir).map_err(|source| CatalogError::WriteFile {
             path: dir.clone(),
@@ -3500,6 +3515,55 @@ fn check_module_steps(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
         Some((step, uses)) => Err(CatalogError::InvalidModuleStep {
             step: (*step).to_owned(),
             uses: (*uses).to_owned(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// What's wrong with the `choices:` of the approval gates in `nodes`, inside loops and
+/// `on_failure:` handlers too (BRUK-171), as `(step id, why)`, in order: a choice whose id isn't
+/// an identifier by [`validate_identifier`]'s rule, an id two of one gate's choices share, and a
+/// choice with no label to show.
+pub fn invalid_gate_choices(nodes: &[WorkflowNodeDef]) -> Vec<(&str, String)> {
+    fn walk<'a>(nodes: &'a [WorkflowNodeDef], invalid: &mut Vec<(&'a str, String)>) {
+        for node in nodes {
+            if let WorkflowNodeDef::ApprovalGate(gate) = node {
+                for (index, choice) in gate.choices.iter().enumerate() {
+                    let reason = if validate_identifier(&choice.id).is_err() {
+                        format!(
+                            "has a choice whose id '{}' isn't lowercase letters, digits, '-' or '_'",
+                            choice.id
+                        )
+                    } else if gate.choices[..index]
+                        .iter()
+                        .any(|earlier| earlier.id == choice.id)
+                    {
+                        format!("has more than one choice with the id '{}'", choice.id)
+                    } else if choice.label.trim().is_empty() {
+                        format!("has a choice '{}' with no label", choice.id)
+                    } else {
+                        continue;
+                    };
+                    invalid.push((&gate.id, reason));
+                }
+            }
+            for list in node.step_lists() {
+                walk(list, invalid);
+            }
+        }
+    }
+    let mut invalid = Vec::new();
+    walk(nodes, &mut invalid);
+    invalid
+}
+
+/// Refuses a workflow or composite with an approval gate whose `choices:` can't be offered (see
+/// [`invalid_gate_choices`]).
+fn check_gate_choices(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
+    match invalid_gate_choices(nodes).into_iter().next() {
+        Some((step, reason)) => Err(CatalogError::InvalidGateChoice {
+            step: step.to_owned(),
+            reason,
         }),
         None => Ok(()),
     }
@@ -5432,6 +5496,75 @@ mod tests {
         let reparsed =
             WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
         assert_eq!(reparsed, workflow);
+    }
+
+    /// An approval gate can offer its own choices (BRUK-171), which survive saving, and a gate
+    /// without any writes none; a workflow with a gate whose choices can't be offered doesn't load,
+    /// inside a loop too.
+    #[test]
+    fn an_approval_gates_choices_load_and_ones_that_cant_be_offered_do_not() {
+        let raw = "id: wf\nname: Wf\nsteps:\n  - kind: approval_gate\n    id: decide\n    name: Decide\n    prompt: What now?\n    choices:\n      - { id: agent, label: Send to an agent }\n      - { id: myself, label: \"I'll resolve it\" }\n  - { kind: approval_gate, id: review, name: Review }\n";
+        let workflow =
+            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        let WorkflowNodeDef::ApprovalGate(gate) = &workflow.nodes[0] else {
+            panic!("expected a gate, got {:?}", workflow.nodes[0]);
+        };
+        assert_eq!(
+            gate.choices,
+            [
+                GateChoice {
+                    id: "agent".to_owned(),
+                    label: "Send to an agent".to_owned(),
+                },
+                GateChoice {
+                    id: "myself".to_owned(),
+                    label: "I'll resolve it".to_owned(),
+                },
+            ]
+        );
+        let yaml = workflow.to_yaml().unwrap();
+        assert_eq!(yaml.matches("choices:").count(), 1, "{yaml}");
+        let reparsed =
+            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        assert_eq!(reparsed, workflow);
+
+        for (choices, reason) in [
+            (
+                "[{ id: Agent, label: Agent }]",
+                "has a choice whose id 'Agent' isn't lowercase letters, digits, '-' or '_'",
+            ),
+            (
+                "[{ id: again, label: Again }, { id: again, label: Once more }]",
+                "has more than one choice with the id 'again'",
+            ),
+            (
+                "[{ id: again, label: ' ' }]",
+                "has a choice 'again' with no label",
+            ),
+        ] {
+            let raw = format!(
+                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: round\n    name: Round\n    steps:\n      - kind: approval_gate\n        id: decide\n        name: Decide\n        choices: {choices}\n"
+            );
+            let refused = WorkflowDef::parse_yaml("wf", &raw, DefinitionOrigin::BuiltIn, "wf.yaml");
+            assert!(
+                matches!(
+                    &refused,
+                    Err(CatalogError::InvalidGateChoice { step, reason: why })
+                        if step == "decide" && why == reason
+                ),
+                "{choices}: {refused:?}"
+            );
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!("approval gate 'decide' {reason}")
+            );
+        }
+        // A choice is an id and a label, and nothing else.
+        let unlabelled = "id: wf\nname: Wf\nsteps:\n  - kind: approval_gate\n    id: decide\n    name: Decide\n    choices: [{ id: again }]\n";
+        assert!(matches!(
+            WorkflowDef::parse_yaml("wf", unlabelled, DefinitionOrigin::BuiltIn, "wf.yaml"),
+            Err(CatalogError::YamlParse { .. })
+        ));
     }
 
     #[test]

@@ -2672,6 +2672,115 @@ fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
     assert_view_rebuilds_from_history(&db_path, &runs[0]);
 }
 
+/// A gate with choices of its own (BRUK-171) offers them, and not Approve or Request Changes, in
+/// the run view and in the Inbox, and the note typed in the Inbox goes with the one picked there.
+/// A loop whose exit condition tests the choice goes round until it's the one it waits for, and
+/// the step after the loop reads it.
+#[test]
+fn a_gates_own_choices_are_offered_in_the_run_view_and_the_inbox() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("runner-repo");
+
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/bruk/workflows/pick-a-path.yaml"),
+        "id: pick-a-path
+name: Pick A Path
+description: Goes round until someone picks Done
+steps:
+  - kind: loop
+    id: rounds
+    name: Rounds
+    max_attempts: 3
+    exit_conditions:
+      - { step: decide, field: choice, operator: equals, expected: done }
+    steps:
+      - kind: approval_gate
+        id: decide
+        name: Decide the path
+        prompt: Go another round?
+        choices:
+          - { id: again, label: Another round }
+          - { id: done, label: Done }
+  - kind: shell_command
+    id: after
+    name: After
+    command: test \"$CHOICE\" = done
+    env:
+      CHOICE: \"{{ steps.decide.choice }}\"
+",
+    )
+    .unwrap();
+
+    let mut app = start_with_db(db_path.clone());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "runner-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'runner-repo'").unwrap();
+
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("Pick A Path").unwrap();
+    app.press("id:wfo-row-pick-a-path").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
+
+    // The run view offers the gate's choices; picking one there sends the loop round again.
+    app.wait_for("id:wf-gate-choice-again").unwrap();
+    assert!(app.screen().matches("id:wf-gate-choice-done").unwrap());
+    assert!(!app.screen().matches("id:wf-approve-gate-btn").unwrap());
+    app.press("id:wf-gate-choice-again").unwrap();
+
+    // So does the gate's next Inbox item, whose note goes with the choice.
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for("id:inbox-gate-choice-done").unwrap();
+    assert!(app.screen().shows("Another round"));
+    assert!(!app.screen().matches("id:inbox-approve-review").unwrap());
+    assert!(!app.screen().matches("id:inbox-request-changes").unwrap());
+    assert!(app.screen().matches("id:inbox-stop-review-run").unwrap());
+    app.paste("id:inbox-note-input", &nsh_core::PasteEvent::new("Ship it"))
+        .unwrap();
+    app.press("id:inbox-gate-choice-done").unwrap();
+
+    let mut runs = Vec::new();
+    for _ in 0..100 {
+        runs = factory_core::ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap();
+        if !runs.is_empty() {
+            break;
+        }
+        app.idle(std::time::Duration::from_millis(100)).unwrap();
+    }
+    assert_eq!(runs.len(), 1, "the run finished");
+    assert_eq!(
+        runs[0].status,
+        factory_core::RunExecutionState::Succeeded,
+        "{}",
+        runs[0].summary
+    );
+    let said: Vec<&str> = runs[0]
+        .view
+        .steps
+        .iter()
+        .flat_map(|step| &step.transcript)
+        .filter_map(|entry| match entry {
+            factory_core::StepTranscriptEntry::UserSteering { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        said,
+        ["Chose \"Another round\".", "Chose \"Done\": Ship it"]
+    );
+}
+
 #[test]
 fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     let temp = TempDir::new().unwrap();

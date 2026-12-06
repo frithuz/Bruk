@@ -9,7 +9,7 @@ use factory_config::{
 };
 use factory_runner::{RunAccess, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
-use factory_types::{ProjectId, default_provider};
+use factory_types::{GateChoice, ProjectId, default_provider};
 use factory_workflows::{RunExecutionState, StepAgent, WorkflowRunViewData};
 
 #[derive(Default)]
@@ -184,6 +184,9 @@ pub(crate) struct ReviewGate {
     branch_name: String,
     base_branch: String,
     files: Vec<ReviewFileStat>,
+    /// The gate's own choices, which its Inbox item offers in place of Approve and Request
+    /// Changes (BRUK-171).
+    choices: Vec<GateChoice>,
 }
 
 impl ReviewGate {
@@ -197,6 +200,7 @@ impl ReviewGate {
                 branch_name,
                 base_branch,
                 diff_summary,
+                choices,
                 ..
             } => Some(Self {
                 gate_id: gate_id.clone(),
@@ -205,6 +209,7 @@ impl ReviewGate {
                 branch_name: branch_name.clone(),
                 base_branch: base_branch.clone(),
                 files: diff_summary.clone(),
+                choices: choices.clone(),
             }),
             _ => None,
         }
@@ -243,6 +248,7 @@ impl ReviewGate {
                 base_branch: self.base_branch,
                 tests_summary: "Workflow paused at approval gate".to_owned(),
                 files: self.files,
+                choices: self.choices,
             }),
         }
     }

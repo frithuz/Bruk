@@ -26,8 +26,8 @@ use factory_types::{ExitField, ExitOperator, LoopRepeatMode};
 use factory_workflows::{
     definitions::{LoopExitConditionDef, LoopNodeDef},
     graph::{
-        EdgeKind, EdgeTarget, HandlerThen, Handles, NodeId, NodeKind, RegionId, RegionKind, RunEnd,
-        WorkflowGraph,
+        EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT, HandlerThen, Handles, NodeId, NodeKind, RegionId,
+        RegionKind, RunEnd, WorkflowGraph,
     },
     node_path::NodePath,
     run_hold::{HandledFailure, LoopAttempt, LoopStepCapture, RunPosition},
@@ -230,9 +230,15 @@ pub(crate) fn advance(graph: &WorkflowGraph, position: RunPosition, end: StepEnd
             mover.fail(node, Failure::new(name, error))
         }
         StepEnd::Done { capture, outputs } => {
+            // What a person picked at a gate (BRUK-171) is for its loop's exit conditions too.
+            let choice = outputs.get(&format!("{id}.{GATE_CHOICE_OUTPUT}")).cloned();
             mover.position.scope_mut().step_outputs.extend(outputs);
             let exit_code = capture.exit_code;
-            mover.give_attempt(graph_node.region, id, loop_capture(capture));
+            let capture = LoopStepCapture {
+                choice,
+                ..loop_capture(capture)
+            };
+            mover.give_attempt(graph_node.region, id, capture);
             if exit_code != 0 && graph.attempt_loop(node).is_some() {
                 let error = RunnerError::Process(format!(
                     "step '{name}' failed with exit code {exit_code}"
@@ -528,8 +534,8 @@ impl<'g> Mover<'g> {
     }
 
     /// Keeps what the step or block `id`, which just ended, gave in the attempt of the loop it is
-    /// directly in (`region`), if it is in one: what the loop's exit conditions read, and what
-    /// passes the attempt when it has none.
+    /// directly in (`region`), if it is in one: what the loop's exit conditions read (a gate's
+    /// `choice` among them), and what passes the attempt when it has none.
     fn give_attempt(&mut self, region: Option<RegionId>, id: &str, capture: LoopStepCapture) {
         let graph = self.graph;
         let in_loop = region
@@ -549,6 +555,11 @@ impl<'g> Mover<'g> {
             (format!("{id}.output"), capture.output.clone()),
             (format!("{id}.status"), status.to_owned()),
         ]);
+        if let Some(choice) = &capture.choice {
+            attempt
+                .outputs
+                .insert(format!("{id}.{GATE_CHOICE_OUTPUT}"), choice.clone());
+        }
         attempt.last = capture;
     }
 
@@ -646,6 +657,7 @@ fn loop_capture(capture: StepOutputCapture) -> LoopStepCapture {
         stdout,
         stderr,
         output,
+        choice: None,
     }
 }
 
@@ -656,6 +668,7 @@ fn exit_condition_holds(cond: &LoopExitConditionDef, outputs: &BTreeMap<String, 
         ExitField::Stdout => "stdout",
         ExitField::Stderr => "stderr",
         ExitField::Status => "status",
+        ExitField::Choice => GATE_CHOICE_OUTPUT,
     };
     let actual = outputs
         .get(&format!("{}.{field}", cond.step))

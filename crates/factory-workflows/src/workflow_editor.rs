@@ -2357,6 +2357,9 @@ fn merge_editor_step(step: &EditorStep, loaded: &LoadedWorkflow) -> WorkflowNode
             new.body = old.body.clone();
             new.draft = old.draft;
         }
+        (WorkflowNodeDef::ApprovalGate(new), WorkflowNodeDef::ApprovalGate(old)) => {
+            new.choices = old.choices.clone();
+        }
         _ => {}
     }
     converted
@@ -2450,6 +2453,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             id: step.id.clone(),
             name: step.name.clone(),
             prompt: step.detail.clone(),
+            choices: Vec::new(),
             on_failure: None,
         }),
         StepTypeKind::CommentOnIssue => WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
@@ -2690,6 +2694,38 @@ mod tests {
         };
         assert_eq!(step.command, "printf '%s\\n' \"$PROMPT\"");
         assert_eq!(step.env, env);
+    }
+
+    /// The editor doesn't show a gate's own choices (BRUK-171), so editing the gate keeps them.
+    #[test]
+    fn editing_an_approval_gate_keeps_its_choices() {
+        let catalog = BrukCatalog::builtin_only();
+        let choices = vec![
+            factory_types::GateChoice {
+                id: "agent".to_owned(),
+                label: "Send to an agent".to_owned(),
+            },
+            factory_types::GateChoice {
+                id: "myself".to_owned(),
+                label: "I'll resolve it".to_owned(),
+            },
+        ];
+        let original = shell_workflow(vec![WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
+            id: "decide".to_owned(),
+            name: "Decide".to_owned(),
+            prompt: "What now?".to_owned(),
+            choices: choices.clone(),
+            on_failure: None,
+        })]);
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        doc.update_step_detail("decide", "The lanes conflict. What now?");
+
+        let WorkflowNodeDef::ApprovalGate(gate) = &doc.to_workflow_def().nodes[0] else {
+            panic!("decide should stay a gate");
+        };
+        assert_eq!(gate.prompt, "The lanes conflict. What now?");
+        assert_eq!(gate.choices, choices);
     }
 
     #[test]
