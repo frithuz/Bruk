@@ -34,7 +34,8 @@
 //! What the step returns ([`StepExecOutcome`]) becomes its outputs for the steps after it: the
 //! summary is `steps.<step id>.output`, each declared output is `steps.<step id>.<output>`, and
 //! `steps.<step id>.exit_code` is `0` when it succeeded and `1` when it failed. A failed step
-//! fails the run, unless it's in a loop, whose exit conditions decide.
+//! goes to the nearest `on_failure:` handler around it, or fails the run; directly in a loop, the
+//! attempt goes on and the loop's exit conditions decide.
 //!
 //! # Usage and cost
 //!
@@ -91,8 +92,8 @@ pub fn split_step_type_uses(uses: &str) -> Option<(ModuleId, StepTypeId)> {
 /// step it is for with these. Since API 0.3.
 ///
 /// It is written as text ([`StepKind::parse`]): `"agent_task"`, `"shell_command"`,
-/// `"approval_gate"`, `"composite"`, `"loop"`, `"condition"`, `"comment_on_issue"`,
-/// `"set_issue_status"`, `"open_pull_request"`, or `"<module id>/<step type id>"`
+/// `"approval_gate"`, `"composite"`, `"loop"`, `"comment_on_issue"`, `"set_issue_status"`,
+/// `"open_pull_request"`, `"fail"`, or `"<module id>/<step type id>"`
 /// (`"acme.chat/post"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -108,12 +109,13 @@ pub enum StepKind {
     Composite,
     /// Repeats the steps inside it.
     Loop,
-    Condition,
     /// Comments on the run's issue.
     CommentOnIssue,
     /// Labels the run's issue, or moves it to a state.
     SetIssueStatus,
     OpenPullRequest,
+    /// Fails on purpose, with its message.
+    Fail,
     /// A step of a type a module contributes (`step.type`).
     Module {
         module: ModuleId,
@@ -129,10 +131,10 @@ impl StepKind {
         StepKind::ApprovalGate,
         StepKind::Composite,
         StepKind::Loop,
-        StepKind::Condition,
         StepKind::CommentOnIssue,
         StepKind::SetIssueStatus,
         StepKind::OpenPullRequest,
+        StepKind::Fail,
     ];
 
     /// The step type `step_type` of module `module`.
@@ -180,10 +182,10 @@ impl StepKind {
             Self::ApprovalGate => "approval_gate",
             Self::Composite => "composite",
             Self::Loop => "loop",
-            Self::Condition => "condition",
             Self::CommentOnIssue => "comment_on_issue",
             Self::SetIssueStatus => "set_issue_status",
             Self::OpenPullRequest => "open_pull_request",
+            Self::Fail => "fail",
             Self::Module { .. } => return None,
         })
     }

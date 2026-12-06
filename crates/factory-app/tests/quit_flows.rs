@@ -29,7 +29,7 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/long-check.yaml"),
         format!(
-            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\nnodes:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: 'sleep 30 & echo $! > {}; wait'\n",
+            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: 'sleep 30 & echo $! > {}; wait'\n",
             pid_file.display()
         ),
     )

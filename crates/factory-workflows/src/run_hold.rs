@@ -5,7 +5,7 @@
 //! definitely reach uses an agent or model that can't be reached (BRUK-169): every step on its
 //! way from where it is, taking each step to succeed, each gate to be approved and each loop to
 //! pass at once. A loop's steps count once the run reaches the loop, as its first attempt always
-//! runs, and a loop's fallback step only once it starts. [`definite_agent_steps`] lists them,
+//! runs, and an `on_failure:` handler's steps only once it starts. [`definite_agent_steps`] lists them,
 //! with the agent and model each runs with, and [`agent_steps`] every agent step a run could
 //! reach. A run held that way keeps a [`HeldRunRecord`]: the workflow it ran, the steps still
 //! ahead, and, once it had started, the [`RunResume`] it goes on from, with its positions in its
@@ -24,12 +24,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use factory_types::{AgentProviderId, AgentSettingsChange, LoopExhaustedAction};
+use factory_types::{AgentProviderId, AgentSettingsChange};
 use serde::{Deserialize, Serialize};
 
-use crate::definitions::{
-    AgentTaskStepDef, BrukCatalog, LoopNodeDef, WorkflowDef, WorkflowNodeDef,
-};
+use crate::definitions::{AgentTaskStepDef, BrukCatalog, WorkflowDef, WorkflowNodeDef};
 use crate::graph::{NodeId, WorkflowGraph};
 use crate::node_path::NodePath;
 use crate::step_context::{TemplateContext, step_provider_and_model};
@@ -95,8 +93,8 @@ impl StepAgentDefaults<'_> {
 
 /// The agent steps a run of `graph`'s workflow at `from` will definitely reach, `from` itself
 /// included, in the order the workflow lists them: those on its straight-through walk from there
-/// ([`WorkflowGraph::walk_from`]). A loop's fallback step isn't among them until the run is in
-/// it. A run is held before its next step when one of them can't run.
+/// ([`WorkflowGraph::walk_from`]). An `on_failure:` handler's steps aren't among them until the
+/// run is in it. A run is held before its next step when one of them can't run.
 pub fn definite_agent_steps(
     graph: &WorkflowGraph,
     from: NodeId,
@@ -137,9 +135,8 @@ pub fn agent_steps(
 }
 
 /// Calls `visit` with each agent step `nodes` could run, in the order they come: the steps of the
-/// composites they use, as `catalog` has them, and of their loops, with the fallback step of a
-/// loop that goes to it once it runs out of attempts. A composite that uses itself isn't looked
-/// into again.
+/// composites they use, as `catalog` has them, of their loops, and of each `on_failure:` handler,
+/// after what it handles. A composite that uses itself isn't looked into again.
 pub fn visit_agent_steps(
     nodes: &[WorkflowNodeDef],
     catalog: &BrukCatalog,
@@ -167,41 +164,27 @@ fn visit_node(
 ) {
     match node {
         WorkflowNodeDef::AgentTask(step) => visit(step),
-        WorkflowNodeDef::Loop(lp) => {
-            visit_nodes(&lp.steps, catalog, composite_stack, visit);
-            if let Some(fallback) = loop_fallback(lp) {
-                visit_node(fallback, catalog, composite_stack, visit);
-            }
-        }
+        WorkflowNodeDef::Loop(lp) => visit_nodes(&lp.steps, catalog, composite_stack, visit),
         WorkflowNodeDef::Composite(step) => {
-            let Some(comp) = catalog.resolve_composite(&step.uses) else {
-                return;
-            };
-            let id = comp.canonical_id();
-            if composite_stack.contains(&id) {
-                return;
+            if let Some(comp) = catalog.resolve_composite(&step.uses) {
+                let id = comp.canonical_id();
+                if !composite_stack.contains(&id) {
+                    composite_stack.push(id);
+                    visit_nodes(&comp.nodes, catalog, composite_stack, visit);
+                    composite_stack.pop();
+                }
             }
-            composite_stack.push(id);
-            visit_nodes(&comp.nodes, catalog, composite_stack, visit);
-            composite_stack.pop();
         }
         WorkflowNodeDef::ShellCommand(_)
         | WorkflowNodeDef::ApprovalGate(_)
         | WorkflowNodeDef::CommentOnIssue(_)
         | WorkflowNodeDef::SetIssueStatus(_)
         | WorkflowNodeDef::OpenPullRequest(_)
-        | WorkflowNodeDef::Condition(_)
+        | WorkflowNodeDef::Fail(_)
         | WorkflowNodeDef::ModuleStep(_) => {}
     }
-}
-
-/// The step a loop goes to once it runs out of attempts, if it goes to one.
-pub fn loop_fallback(lp: &LoopNodeDef) -> Option<&WorkflowNodeDef> {
-    match lp.on_exhausted {
-        LoopExhaustedAction::GoToFallbackStep => lp.fallback.as_deref(),
-        LoopExhaustedAction::FailRun
-        | LoopExhaustedAction::AskApproval
-        | LoopExhaustedAction::ContinueNext => None,
+    if let Some(handler) = node.on_failure() {
+        visit_nodes(&handler.steps, catalog, composite_stack, visit);
     }
 }
 
@@ -337,8 +320,9 @@ pub struct RunResume {
 }
 
 /// Where a run is in its workflow's graph (BRUK-169): the step it runs next, what that step
-/// renders with, and the attempts of the loops it is in. The scheduler that runs the graph moves
-/// a run's positions from step to step, and a held run saves them to go on from.
+/// renders with, the attempts of the loops it is in, and the failures the `on_failure:` handlers
+/// it is in are handling. The scheduler that runs the graph moves a run's positions from step to
+/// step, and a held run saves them to go on from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunPosition {
     /// The step it runs next, by its place in the workflow.
@@ -348,6 +332,19 @@ pub struct RunPosition {
     pub scopes: Vec<TemplateContext>,
     /// The loops it is in, outermost first, each at its attempt.
     pub loops: Vec<LoopAttempt>,
+    /// The `on_failure:` handlers it is in, outermost first, each with the failure it handles
+    /// (BRUK-170): the run's error once a handler that goes on with `then: fail` is done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<HandledFailure>,
+}
+
+/// The failure an `on_failure:` handler a run is in handles (BRUK-170).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandledFailure {
+    /// The name of the step or block that failed, whose handler it is.
+    pub step: String,
+    /// What went wrong, as the run's error says it.
+    pub error: String,
 }
 
 impl RunPosition {
@@ -417,11 +414,11 @@ mod tests {
     }
 
     #[test]
-    fn every_agent_step_a_run_could_reach_counts_loops_fallbacks_and_composites_included() {
+    fn every_agent_step_a_run_could_reach_counts_loops_handlers_and_composites_included() {
         let (catalog, workflow) = catalog_with(
             "id: wf
 name: Wf
-nodes:
+steps:
   - kind: shell_command
     id: build
     name: Build
@@ -434,15 +431,16 @@ nodes:
   - kind: loop
     id: fix
     name: Fix
-    on_exhausted: go_to_fallback_step
-    fallback:
-      kind: agent_task
-      id: rescue
-      name: Rescue
     steps:
       - kind: agent_task
         id: patch
         name: Patch
+    on_failure:
+      steps:
+        - kind: agent_task
+          id: rescue
+          name: Rescue
+      then: fail
   - kind: composite
     id: review
     name: Review
@@ -452,7 +450,7 @@ nodes:
                 "review-pair",
                 "id: review-pair
 name: Review pair
-nodes:
+steps:
   - kind: agent_task
     id: look
     name: Look
@@ -494,28 +492,30 @@ nodes:
     }
 
     /// A run will definitely reach the agent steps on its way from where it is, a loop's included
-    /// once it reaches the loop, but not a loop's fallback step until it's in it, nor the steps
-    /// it has passed.
+    /// once it reaches the loop, but not an `on_failure:` handler's until it's in it, nor the
+    /// steps it has passed.
     #[test]
-    fn the_agent_steps_a_run_will_definitely_reach_leave_out_a_loops_fallback_until_it_starts() {
+    fn the_agent_steps_a_run_will_definitely_reach_leave_out_a_handler_until_it_starts() {
         let (catalog, workflow) = catalog_with(
             "id: wf
 name: Wf
-nodes:
+steps:
   - { kind: agent_task, id: plan, name: Plan, provider: codex }
   - kind: loop
     id: fix
     name: Fix
-    on_exhausted: go_to_fallback_step
-    fallback: { kind: agent_task, id: rescue, name: Rescue, model: claude-rescue }
     steps:
       - { kind: agent_task, id: patch, name: Patch }
       - { kind: shell_command, id: test, name: Test, command: make test }
+    on_failure:
+      steps:
+        - { kind: agent_task, id: rescue, name: Rescue, model: claude-rescue }
+      then: continue
   - { kind: composite, id: review, name: Review, uses: look-once }
 ",
             &[(
                 "look-once",
-                "id: look-once\nname: Look once\nnodes:\n  - { kind: agent_task, id: look, name: Look }\n",
+                "id: look-once\nname: Look once\nsteps:\n  - { kind: agent_task, id: look, name: Look }\n",
             )],
         );
         let claude = AgentProviderId::from_static("claude");
@@ -530,7 +530,7 @@ nodes:
         };
         let at = |path: &str| graph.node_at(&path.parse().unwrap()).unwrap();
 
-        // From the start: every agent step but the fallback's, which a run could still reach.
+        // From the start: every agent step but the handler's, which a run could still reach.
         assert_eq!(
             ids(definite_agent_steps_from_start(&graph, defaults)),
             ["plan", "patch", "look"]
@@ -544,9 +544,9 @@ nodes:
             ids(definite_agent_steps(&graph, at("fix/test"), defaults)),
             ["look"]
         );
-        // In the fallback step, only it: the run fails once it's done.
-        let rescue = definite_agent_steps(&graph, at("fix/rescue"), defaults);
-        assert_eq!(ids(rescue.clone()), ["rescue"]);
+        // In the handler, it and what comes after the loop: it goes on with `then: continue`.
+        let rescue = definite_agent_steps(&graph, at("rescue"), defaults);
+        assert_eq!(ids(rescue.clone()), ["rescue", "look"]);
         assert_eq!(rescue[0].agent.model.as_deref(), Some("claude-rescue"));
         assert_eq!(
             ids(definite_agent_steps(&graph, at("review/look"), defaults)),
@@ -557,7 +557,7 @@ nodes:
     #[test]
     fn a_held_run_record_reads_back_as_it_was_saved() {
         let (_, workflow) = catalog_with(
-            "id: wf\nname: Wf\nnodes:\n  - kind: agent_task\n    id: plan\n    name: Plan\n",
+            "id: wf\nname: Wf\nsteps:\n  - kind: agent_task\n    id: plan\n    name: Plan\n",
             &[],
         );
         let mut template = TemplateContext::default();
@@ -603,6 +603,10 @@ nodes:
                             output: "not yet".to_owned(),
                             ..LoopStepCapture::default()
                         },
+                    }],
+                    failures: vec![HandledFailure {
+                        step: "Run tests".to_owned(),
+                        error: "exit code 1".to_owned(),
                     }],
                 }],
                 next_step_index: 3,

@@ -126,10 +126,13 @@ its parent. Each agent's own subagents are turned off in `factory_acp::sandbox`,
 `factory-workflows/src/graph/` compiles a workflow, with the catalog its composites come from, into
 a `WorkflowGraph` (BRUK-167). Each step is a node keyed by its `NodePath`, and so is the point
 where a loop judges an attempt, at the loop's own path. Edges say how a run goes on from each:
-next, approve (from a gate), loop back and loop exit (from a loop's check), and failure (where a
-loop goes once it runs out of attempts: its fallback step, its gate, or on). A step's own failure
-has no edge yet, as nothing handles it. Loops and composites are regions; a composite's has a
-template scope of its own, what its steps' `inputs.` and `steps.` read. A composite the catalog
+next, approve (from a gate), loop back and loop exit (from a loop's check), and failure (BRUK-170:
+where a step's failure, or a loop's once it runs out of attempts, goes: to the first step of the
+nearest `on_failure:` handler outwards, on in the attempt of the loop it is directly in, or to the
+run's failed end; a `fail` step has only a failure edge). Loops, composites and handlers are
+regions; a composite's has a template scope of its own, what its steps' `inputs.` and `steps.`
+read. A handler's region is at the path of what it handles, its steps beside that in the same
+block, and directly in a loop its `then:` is always `continue`. A composite the catalog
 doesn't have, or one that uses itself, stays a step, as the run view lists it. A composite is also
 compiled on its own, for its own checks (`WorkflowGraph::compile_composite`).
 
@@ -152,23 +155,28 @@ and gives the new positions and the steps to start, the loop attempts to begin o
 waits its `wait_between` and discards its changes before each), or how the run ends. It follows
 the edges: in and out of regions it opens and closes their scopes (a composite's inputs, its
 outputs into the scope around it), at a loop's check it judges the attempt and goes back, on or
-along the failure edge, and a step's failure fails the run, wrapped by each loop whose fallback
-step it was in. It has its own tests, which run no step. The runner (`GraphRun` in `lib.rs`)
+along the failure edge. A failure travels with the move until a handler takes it, which keeps it in
+the position (`RunPosition::failures`) while its steps run and says why in the transcript; coming
+out of a handler, `then: fail` sends it on outwards, and a handler step's own failure goes on with
+both named. A failure that comes out of a composite or loop in an attempt is a failed step of the
+attempt, and a failure no handler took ends the run with it. Stop and holds never come here. It has
+its own tests, which run no step. The runner (`GraphRun` in `lib.rs`)
 starts each step it gives through the step code (`steps/`), one position at a time for now
 (branches and lanes come later), and sets the run's status through `end_status`.
 
 Before each step, the run holds for an agent or model that can't be reached only when a step it
 will definitely reach uses it (`definite_agent_steps`): those on the straight-through walk from
 the step (`WorkflowGraph::walk_from`), taking each step to succeed, each gate to be approved and
-each loop to pass. A loop's fallback step is off that walk until the run is in it, so it counts
-only once it starts; before the first step, and for a workflow held back from new runs, the walk
+each loop to pass. An `on_failure:` handler's steps are off that walk until the run is in them, so
+they count only once they start; before the first step, and for a workflow held back from new runs, the walk
 starts at the graph's entry. A held run saves its positions in `RunResume`, and Resume and Retry
 Step go on from them once `scheduler::resume` finds the workflow still has each one's step in the
 same blocks; a run held by a Bruk that walked workflows saved none and can't go on.
 
 A graph draws as a `WorkflowDiagram` (`WorkflowGraph::diagram`, BRUK-168): its steps in order, and
 each loop and composite a block of its steps in rows (one row for now; lanes and cases will stack
-theirs), a loop's block with its attempts, when one passes, and what runs once it's out of them.
+theirs), a loop's block with its attempts and when one passes, and each step and block with its
+`on_failure:` handler (`DiagramHandler`): its steps, and whether the run goes on after them.
 The runner sends the diagram with `RunStarted` and the run's view keeps it, so a run draws as its
 workflow was when it started, after a restart too; a run saved before has none, and its view lists
 its steps in a row. `WorkflowRunViewData::path_over_diagram` (`run_diagram.rs`) lays the run's

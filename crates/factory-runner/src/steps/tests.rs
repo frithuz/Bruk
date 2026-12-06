@@ -155,6 +155,7 @@ fn shell_step(id: &str, name: &str, command: &str) -> ShellCommandStepDef {
         name: name.to_owned(),
         command: command.to_owned(),
         env: BTreeMap::new(),
+        on_failure: None,
     }
 }
 
@@ -221,6 +222,7 @@ fn an_approval_gate_runs_on_its_own_and_gives_back_the_note_it_was_approved_with
         id: "review".to_owned(),
         name: "Review".to_owned(),
         prompt: "Ship {{ inputs.name }}?".to_owned(),
+        on_failure: None,
     };
     let mut asked = Vec::new();
 
@@ -272,6 +274,7 @@ fn issue_steps_run_on_their_own_and_change_nothing_without_a_linked_issue() {
         id: "note".to_owned(),
         name: "Note".to_owned(),
         body: "{{ inputs.name }} is done".to_owned(),
+        on_failure: None,
     };
     let status = SetIssueStatusStepDef {
         id: "label".to_owned(),
@@ -279,6 +282,7 @@ fn issue_steps_run_on_their_own_and_change_nothing_without_a_linked_issue() {
         add_labels: vec!["done".to_owned()],
         remove_labels: Vec::new(),
         status: None,
+        on_failure: None,
     };
 
     let (result, _, events) = run_alone(
@@ -311,6 +315,7 @@ fn a_module_step_runs_on_its_own_and_fails_without_a_module_to_run_it() {
         name: "Notify".to_owned(),
         uses: "acme.chat/post".to_owned(),
         with: BTreeMap::new(),
+        on_failure: None,
     };
 
     let (result, _, events) = run_alone(&request(&dir), &step, 2, None, &inputs(&[]), |_, _| {});
@@ -339,6 +344,7 @@ fn a_pull_request_step_runs_on_its_own_and_says_where_to_pick_its_token() {
         title: "Fix status".to_owned(),
         body: "Body".to_owned(),
         draft: None,
+        on_failure: None,
     };
 
     let (result, _, events) = run_alone(&request, &step, 6, None, &inputs(&[]), |_, _| {});

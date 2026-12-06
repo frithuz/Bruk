@@ -24,13 +24,13 @@ use factory_modules::{
     MemorySettings, ModuleHost, ModuleHostConfig, ModuleHostSlot, SettingsBackend,
 };
 use factory_types::{
-    ExitField, ExitOperator, IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode,
-    LoopWaitBetween, ProjectSandboxMode,
+    ExitField, ExitOperator, IssueSourceAuthMode, LoopRepeatMode, LoopWaitBetween,
+    ProjectSandboxMode,
 };
 use factory_workflows::{
     definitions::{
-        BrukCatalog, DefinitionOrigin, LoopExitConditionDef, LoopNodeDef, ModuleStepDef,
-        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
+        BrukCatalog, DefinitionOrigin, FailureHandlerDef, HandlerThen, LoopExitConditionDef,
+        LoopNodeDef, ModuleStepDef, ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
     },
     workflow_run::{
         RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone, WorkflowRunViewData,
@@ -198,6 +198,7 @@ fn module_step(id: &str, uses: &str, with: serde_json::Value) -> WorkflowNodeDef
         name: "Notify".to_owned(),
         uses: uses.to_owned(),
         with: serde_json::from_value(with).unwrap(),
+        on_failure: None,
     })
 }
 
@@ -210,6 +211,7 @@ fn shell_with_env(id: &str, command: &str, env: &[(&str, &str)]) -> WorkflowNode
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect(),
+        on_failure: None,
     })
 }
 
@@ -512,7 +514,8 @@ fn a_failed_module_step_fails_the_run_unless_a_loop_around_it_decides() {
     );
     assert_eq!(tool_calls(&events, 0)[0].1, "failed");
 
-    // In a loop, the exit conditions judge it, with the step's exit code.
+    // In a loop, the exit conditions judge it, with the step's exit code, and out of attempts the
+    // run goes on, as the loop's `on_failure:` says.
     let repeat = WorkflowNodeDef::Loop(LoopNodeDef {
         id: "again".to_owned(),
         name: "Again".to_owned(),
@@ -527,9 +530,11 @@ fn a_failed_module_step_fails_the_run_unless_a_loop_around_it_decides() {
             operator: ExitOperator::Equals,
             expected: "0".to_owned(),
         }],
-        on_exhausted: LoopExhaustedAction::ContinueNext,
-        fallback: None,
         steps: vec![post_step("notify", json!({ "channel": "#builds" }))],
+        on_failure: Some(FailureHandlerDef {
+            steps: Vec::new(),
+            then: Some(HandlerThen::Continue),
+        }),
     });
     lock(&post.requests).clear();
     let events = run_with(

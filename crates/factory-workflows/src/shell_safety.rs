@@ -139,23 +139,18 @@ impl<'a> Walk<'a> {
                         });
                     }
                 }
-                WorkflowNodeDef::Loop(lp) => {
-                    self.nodes(&lp.steps, untrusted);
-                    if let Some(fallback) = lp.fallback.as_deref() {
-                        self.nodes(std::slice::from_ref(fallback), untrusted);
-                    }
-                }
-                WorkflowNodeDef::Composite(step) => {
+                WorkflowNodeDef::Loop(lp) => self.nodes(&lp.steps, untrusted),
+                WorkflowNodeDef::Composite(step) => 'composite: {
                     // A composite that isn't in the catalog fails the run when it's reached.
                     let Some(composite) = self
                         .catalog
                         .and_then(|catalog| catalog.resolve_composite(&step.uses))
                     else {
-                        continue;
+                        break 'composite;
                     };
                     let canonical = composite.canonical_id();
                     if self.composites.contains(&canonical) {
-                        continue;
+                        break 'composite;
                     }
                     // The runner renders each `with:` value in the caller's context into the
                     // composite's input of that name.
@@ -185,8 +180,12 @@ impl<'a> Walk<'a> {
                 | WorkflowNodeDef::CommentOnIssue(_)
                 | WorkflowNodeDef::SetIssueStatus(_)
                 | WorkflowNodeDef::OpenPullRequest(_)
-                | WorkflowNodeDef::Condition(_)
+                | WorkflowNodeDef::Fail(_)
                 | WorkflowNodeDef::ModuleStep(_) => {}
+            }
+            // An `on_failure:` handler's steps render in the scope of what they handle.
+            if let Some(handler) = node.on_failure() {
+                self.nodes(&handler.steps, untrusted);
             }
         }
     }
@@ -251,9 +250,10 @@ mod tests {
 
     use super::*;
     use crate::definitions::{
-        BRUK_CONFIG_DIR, CommentOnIssueStepDef, CompositeStepDef, LoopNodeDef, ShellCommandStepDef,
+        BRUK_CONFIG_DIR, CommentOnIssueStepDef, CompositeStepDef, FailureHandlerDef, LoopNodeDef,
+        ShellCommandStepDef,
     };
-    use factory_types::{LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween};
+    use factory_types::{LoopRepeatMode, LoopWaitBetween};
 
     fn shell(id: &str, command: &str) -> WorkflowNodeDef {
         shell_with_env(id, command, &[])
@@ -268,6 +268,7 @@ mod tests {
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
+            on_failure: None,
         })
     }
 
@@ -280,6 +281,7 @@ mod tests {
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect(),
+            on_failure: None,
         })
     }
 
@@ -385,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn steps_inside_loops_and_loop_fallbacks_are_read_too() {
+    fn steps_inside_loops_and_on_failure_handlers_are_read_too() {
         let nodes = [WorkflowNodeDef::Loop(LoopNodeDef {
             id: "fix_loop".to_owned(),
             name: "Fix loop".to_owned(),
@@ -395,17 +397,20 @@ mod tests {
             pass_previous_outputs: true,
             discard_file_changes: false,
             exit_conditions: Vec::new(),
-            on_exhausted: LoopExhaustedAction::GoToFallbackStep,
-            fallback: Some(Box::new(shell("report", "echo {{ steps.run.stderr }}"))),
             steps: vec![
                 shell("run", "cargo test"),
                 WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
                     id: "note".to_owned(),
                     name: "Note".to_owned(),
                     body: "{{ steps.run.stdout }}".to_owned(),
+                    on_failure: None,
                 }),
                 shell("retry", "echo {{ loop.previous.run.stdout }}"),
             ],
+            on_failure: Some(FailureHandlerDef {
+                steps: vec![shell("report", "echo {{ steps.run.stderr }}")],
+                then: None,
+            }),
         })];
         assert_eq!(
             shell_step_problems(&nodes),
@@ -478,7 +483,7 @@ mod tests {
         // Hands its own input, by its bare name, to the built-in composite's shell command.
         fs::write(
             composites.join("wrap.yaml"),
-            "id: wrap\nname: Wrap\ninputs:\n  cmd:\n    type: string\nnodes:\n  - kind: composite\n    id: fix\n    name: Fix\n    uses: fix-until-tests-pass\n    with:\n      plan: Fix it\n      test_command: \"{{ cmd }}\"\n",
+            "id: wrap\nname: Wrap\ninputs:\n  cmd:\n    type: string\nsteps:\n  - kind: composite\n    id: fix\n    name: Fix\n    uses: fix-until-tests-pass\n    with:\n      plan: Fix it\n      test_command: \"{{ cmd }}\"\n",
         )
         .unwrap();
         let catalog = BrukCatalog::load_for_project(temp.path());
@@ -509,7 +514,7 @@ mod tests {
         fs::create_dir_all(&composites).unwrap();
         fs::write(
             composites.join("again.yaml"),
-            "id: again\nname: Again\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"{{ inputs.cmd }}\"\n  - kind: composite\n    id: recurse\n    name: Recurse\n    uses: again\n    with:\n      cmd: \"{{ steps.run.stdout }}\"\n",
+            "id: again\nname: Again\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"{{ inputs.cmd }}\"\n  - kind: composite\n    id: recurse\n    name: Recurse\n    uses: again\n    with:\n      cmd: \"{{ steps.run.stdout }}\"\n",
         )
         .unwrap();
         let catalog = BrukCatalog::load_for_project(temp.path());

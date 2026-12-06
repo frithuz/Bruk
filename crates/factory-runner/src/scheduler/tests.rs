@@ -95,8 +95,8 @@ fn attempts(graph: &WorkflowGraph, schedule: &Schedule) -> Vec<String> {
         .collect()
 }
 
-/// How `schedule` ends the run: `Ok(())`, or its error and the notices its fallback steps leave.
-fn ending(schedule: &Schedule) -> Result<(), (String, Vec<String>)> {
+/// How `schedule` ends the run: `Ok(())`, or its error.
+fn ending(schedule: &Schedule) -> Result<(), String> {
     assert!(
         schedule.start.is_empty(),
         "it goes on: {:?}",
@@ -104,11 +104,20 @@ fn ending(schedule: &Schedule) -> Result<(), (String, Vec<String>)> {
     );
     match schedule.end.as_ref().expect("the run ended") {
         Ending::Succeeded => Ok(()),
-        Ending::Failed { error, fallbacks } => Err((
-            error.to_string(),
-            fallbacks.iter().map(|ran| ran.notice.clone()).collect(),
-        )),
+        Ending::Failed(error) => Err(error.to_string()),
     }
+}
+
+/// The steps the run starts from `schedule` on, each running to its end with `exit_code` 0 and
+/// its path as its output, until the run ends: their paths, and how it ends.
+fn run_on(graph: &WorkflowGraph, mut schedule: Schedule) -> (Vec<String>, Result<(), String>) {
+    let mut ran = Vec::new();
+    while schedule.end.is_none() {
+        let path = step(&schedule);
+        ran.push(path.clone());
+        schedule = done(graph, schedule, 0, &path);
+    }
+    (ran, ending(&schedule))
 }
 
 #[test]
@@ -116,7 +125,7 @@ fn a_run_goes_from_step_to_step_keeping_what_each_gave_to_its_end() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - { kind: shell_command, id: build, name: Build, command: make }
   - { kind: approval_gate, id: review, name: Review, prompt: Ship it? }
   - { kind: shell_command, id: ship, name: Ship, command: make ship }
@@ -141,7 +150,7 @@ nodes:
 
 #[test]
 fn a_workflow_with_no_steps_ends_at_once() {
-    let graph = compile("id: wf\nname: Wf\nnodes: []\n", &[]);
+    let graph = compile("id: wf\nname: Wf\nsteps: []\n", &[]);
     assert_eq!(ending(&start(&graph, inputs(&[]))), Ok(()));
 }
 
@@ -150,7 +159,7 @@ fn a_step_that_fails_fails_the_run_with_its_error() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - { kind: shell_command, id: build, name: Build, command: make }
   - { kind: shell_command, id: ship, name: Ship, command: make ship }
 ",
@@ -159,8 +168,9 @@ nodes:
     let run = failed(&graph, start(&graph, inputs(&[])), "it broke");
     assert_eq!(
         ending(&run),
-        Err(("process execution failed: it broke".to_owned(), Vec::new()))
+        Err("process execution failed: it broke".to_owned())
     );
+    assert!(run.notices.is_empty());
 }
 
 /// A loop starts at its first attempt with nothing to wait for; each attempt that doesn't pass
@@ -171,7 +181,7 @@ fn a_loop_starts_another_attempt_until_one_passes_then_goes_on() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - kind: loop
     id: fix
     name: Fix
@@ -224,7 +234,7 @@ fn exit_conditions_and_fixed_counts_judge_a_loops_attempts() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - kind: loop
     id: poll
     name: Poll
@@ -261,116 +271,385 @@ nodes:
     assert_eq!(ending(&done(&graph, run, 1, "failed")), Ok(()));
 }
 
-/// A loop out of attempts runs its fallback step, and then the run fails with the loop's reason,
-/// saying so in the last step's transcript; a fallback step that fails is reported beside it.
+/// A loop out of attempts fails (BRUK-170): its `on_failure:` steps run, saying why in the
+/// transcript, and then the run fails with the loop's reason (`then: fail`) or goes on after it
+/// (`then: continue`); with none, the run fails at once.
 #[test]
-fn a_loop_out_of_attempts_runs_its_fallback_step_and_the_run_fails_with_its_reason() {
-    let graph = compile(
-        "id: wf
-name: Wf
-nodes:
-  - kind: loop
-    id: fix
-    name: Fix
-    max_attempts: 2
-    on_exhausted: go_to_fallback_step
-    fallback: { kind: comment_on_issue, id: report, name: Report failure, body: Gave up }
-    steps:
-      - { kind: shell_command, id: test, name: Test, command: make test }
-  - { kind: shell_command, id: after, name: After, command: echo after }
-",
-        &[],
-    );
-    let to_fallback = || {
-        let run = done(&graph, start(&graph, inputs(&[])), 1, "failed");
-        let run = done(&graph, run, 1, "failed again");
-        assert_eq!(step(&run), "fix/report");
-        // Out of attempts, the loop no longer has one.
-        assert_eq!(at(&run).1.scope().loop_attempt, None);
-        assert_eq!(at(&run).1.loops.len(), 1, "the fallback step is the loop's");
-        run
-    };
-
-    let run = done(&graph, to_fallback(), 0, "commented");
-    assert_eq!(
-        ending(&run),
-        Err((
-            "process execution failed: loop 'Fix' exhausted 2 attempts".to_owned(),
-            vec![
-                "'Fix' ran out of its 2 attempts, so its fallback step 'Report failure' ran. The \
-                 run stops here, failed."
-                    .to_owned()
-            ]
-        ))
-    );
-    let Some(Ending::Failed { fallbacks, .. }) = &run.end else {
-        panic!("it failed");
-    };
-    assert_eq!(
-        (fallbacks[0].loop_id.as_str(), fallbacks[0].step_id.as_str()),
-        ("fix", "report")
-    );
-    assert_eq!(fallbacks[0].failure, None);
-
-    let run = failed(&graph, to_fallback(), "the tracker is down");
-    assert_eq!(
-        ending(&run),
-        Err((
-            "process execution failed: loop 'Fix' exhausted 2 attempts; its fallback step 'Report \
-             failure' failed: the tracker is down"
-                .to_owned(),
-            vec![
-                "'Fix' ran out of its 2 attempts, so its fallback step 'Report failure' ran, and it \
-                 failed: the tracker is down. The run stops here, failed."
-                    .to_owned()
-            ]
-        ))
-    );
-}
-
-/// Out of attempts, a loop with no fallback step fails the run, asks its gate whether to go on,
-/// or goes on, as it says.
-#[test]
-fn a_loop_out_of_attempts_fails_asks_or_goes_on_as_it_says() {
-    let workflow = |on_exhausted: &str| {
+fn a_loop_out_of_attempts_runs_its_on_failure_steps_then_fails_or_goes_on() {
+    let workflow = |handler: &str| {
         compile(
             &format!(
                 "id: wf
 name: Wf
-nodes:
+steps:
   - kind: loop
     id: fix
     name: Fix
-    max_attempts: 1
-    on_exhausted: {on_exhausted}
+    max_attempts: 2
     steps:
       - {{ kind: shell_command, id: test, name: Test, command: make test }}
-  - {{ kind: shell_command, id: after, name: After, command: echo after }}
+{handler}  - {{ kind: shell_command, id: after, name: After, command: echo after }}
 "
             ),
             &[],
         )
     };
-    let graph = workflow("fail_run");
-    let run = done(&graph, start(&graph, inputs(&[])), 1, "failed");
+    let out_of_attempts = |graph: &WorkflowGraph| {
+        let run = done(graph, start(graph, inputs(&[])), 1, "failed");
+        done(graph, run, 1, "failed again")
+    };
+    let handler = |then: &str| {
+        format!(
+            "    on_failure:
+      steps:
+        - {{ kind: comment_on_issue, id: report, name: Report failure, body: Gave up }}
+{then}"
+        )
+    };
+
+    let graph = workflow("");
     assert_eq!(
-        ending(&run),
-        Err((
-            "process execution failed: loop 'Fix' exhausted 1 attempts".to_owned(),
-            Vec::new()
-        ))
+        ending(&out_of_attempts(&graph)),
+        Err("process execution failed: loop 'Fix' exhausted 2 attempts".to_owned())
     );
 
-    let graph = workflow("ask_approval");
-    let run = done(&graph, start(&graph, inputs(&[])), 1, "failed");
-    assert_eq!(step(&run), "fix/fix_exhausted");
-    let run = done(&graph, run, 0, "Approved");
-    assert_eq!(step(&run), "after");
-    assert_eq!(at(&run).1.loops, []);
+    let graph = workflow(&handler(""));
+    let run = out_of_attempts(&graph);
+    assert_eq!(step(&run), "report");
+    assert_eq!(
+        run.notices,
+        ["'Fix' failed, so its on_failure steps run. Loop 'Fix' exhausted 2 attempts."]
+    );
+    // The handler's steps are beside the loop, out of it, with the failure they handle.
+    let (_, position) = at(&run);
+    assert_eq!(position.loops, []);
+    assert_eq!(position.scope().loop_attempt, None);
+    assert_eq!(
+        position.failures,
+        [HandledFailure {
+            step: "Fix".to_owned(),
+            error: "loop 'Fix' exhausted 2 attempts".to_owned(),
+        }]
+    );
+    assert_eq!(position.scope().step_outputs["test.output"], "failed again");
+    let ended = done(&graph, run, 0, "commented");
+    assert_eq!(
+        ending(&ended),
+        Err("loop 'Fix' exhausted 2 attempts".to_owned())
+    );
+    assert!(matches!(
+        ended.end,
+        Some(Ending::Failed(RunnerError::Handled(_)))
+    ));
 
-    let graph = workflow("continue_next");
-    let run = done(&graph, start(&graph, inputs(&[])), 1, "failed");
+    let graph = workflow(&handler("      then: continue\n"));
+    let run = done(&graph, out_of_attempts(&graph), 0, "commented");
     assert_eq!(step(&run), "after");
+    assert_eq!(at(&run).1.failures, []);
+    assert_eq!(run_on(&graph, run), (vec!["after".to_owned()], Ok(())));
+}
+
+/// A step's own `on_failure:` runs once it fails, with the failure in the run's position while
+/// its steps run; then the run goes on after the step (`then: continue`) or fails with its error
+/// (`then: fail`, as with no `then:`). A step that succeeds never runs its handler.
+#[test]
+fn a_steps_on_failure_runs_once_it_fails_then_goes_on_or_fails() {
+    let workflow = |then: &str| {
+        compile(
+            &format!(
+                "id: wf
+name: Wf
+steps:
+  - kind: shell_command
+    id: build
+    name: Build
+    command: make
+    on_failure:
+      steps:
+        - {{ kind: comment_on_issue, id: tell, name: Tell, body: \"{{{{ steps.build.stderr }}}}\" }}
+        - {{ kind: shell_command, id: tidy, name: Tidy, command: make clean }}
+{then}  - {{ kind: shell_command, id: ship, name: Ship, command: make ship }}
+"
+            ),
+            &[],
+        )
+    };
+
+    let graph = workflow("      then: continue\n");
+    assert_eq!(
+        run_on(&graph, start(&graph, inputs(&[]))),
+        (vec!["build".to_owned(), "ship".to_owned()], Ok(()))
+    );
+    let run = failed(&graph, start(&graph, inputs(&[])), "it broke");
+    assert_eq!(step(&run), "tell");
+    assert_eq!(
+        run.notices,
+        ["'Build' failed, so its on_failure steps run. It broke."]
+    );
+    // Its on_failure steps read that it failed, and why.
+    let outputs = &at(&run).1.scope().step_outputs;
+    assert_eq!(outputs["build.exit_code"], "1");
+    assert_eq!(
+        outputs["build.stderr"],
+        "process execution failed: it broke"
+    );
+    assert_eq!(
+        at(&run).1.failures,
+        [HandledFailure {
+            step: "Build".to_owned(),
+            error: "it broke".to_owned(),
+        }]
+    );
+    let run = done(&graph, run, 0, "told");
+    assert_eq!(step(&run), "tidy");
+    assert_eq!(at(&run).1.failures.len(), 1);
+    let run = done(&graph, run, 0, "tidied");
+    assert_eq!(step(&run), "ship");
+    assert_eq!(at(&run).1.failures, []);
+    assert!(run.notices.is_empty());
+    assert_eq!(at(&run).1.scope().step_outputs["tidy.output"], "tidied");
+
+    for then in ["      then: fail\n", ""] {
+        let graph = workflow(then);
+        let run = failed(&graph, start(&graph, inputs(&[])), "it broke");
+        assert_eq!(
+            run_on(&graph, run),
+            (
+                vec!["tell".to_owned(), "tidy".to_owned()],
+                Err("it broke".to_owned())
+            ),
+            "{then:?}"
+        );
+    }
+}
+
+/// A handler step that fails goes on outwards, past its own handler, and the run's error names
+/// both failures (BRUK-170).
+#[test]
+fn a_failing_handler_step_goes_on_outwards_and_the_error_names_both_failures() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: composite
+    id: review
+    name: Review
+    uses: pair
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: tell, name: Tell, body: Review failed }
+  - { kind: shell_command, id: ship, name: Ship, command: make ship }
+",
+        &[(
+            "pair",
+            "id: pair
+name: Pair
+steps:
+  - kind: shell_command
+    id: look
+    name: Look
+    command: look
+    on_failure:
+      steps:
+        - { kind: shell_command, id: note, name: Note, command: note }
+      then: continue
+  - { kind: shell_command, id: check, name: Check, command: check }
+",
+        )],
+    );
+    // The look step's handler takes its failure; its own step failing goes to the composite's.
+    let run = failed(&graph, start(&graph, inputs(&[])), "look broke");
+    assert_eq!(step(&run), "review/note");
+    let run = failed(&graph, run, "note broke");
+    assert_eq!(step(&run), "tell");
+    assert_eq!(
+        run.notices,
+        [
+            "'Review' failed, so its on_failure steps run. Look broke; then its on_failure step \
+          'Note' failed too: note broke."
+        ]
+    );
+    // The composite's handler is beside it, in the workflow's own scope.
+    assert_eq!(at(&run).1.scopes.len(), 1);
+    assert_eq!(at(&run).1.failures.len(), 1);
+    let run = failed(&graph, run, "the tracker is down");
+    assert_eq!(
+        ending(&run),
+        Err(
+            "look broke; then its on_failure step 'Note' failed too: note broke; then its \
+             on_failure step 'Tell' failed too: the tracker is down"
+                .to_owned()
+        )
+    );
+
+    // A failure in the composite with no handler of its own goes to the composite's, and the
+    // composite's steps after it don't run.
+    let run = done(&graph, start(&graph, inputs(&[])), 0, "looked");
+    assert_eq!(step(&run), "review/check");
+    let run = failed(&graph, run, "check broke");
+    assert_eq!(step(&run), "tell");
+    assert_eq!(
+        at(&run).1.failures,
+        [HandledFailure {
+            step: "Review".to_owned(),
+            error: "check broke".to_owned(),
+        }]
+    );
+    assert_eq!(
+        run_on(&graph, run),
+        (vec!["tell".to_owned()], Err("check broke".to_owned()))
+    );
+}
+
+/// A `fail` step fails with its message, which goes to the nearest handler as any failure does
+/// (BRUK-170).
+#[test]
+fn a_fail_step_fails_with_its_message_to_the_nearest_handler() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: fail
+    id: stop
+    name: Stop
+    message: Not today
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: tell, name: Tell, body: Stopped }
+      then: continue
+  - { kind: fail, id: give_up, name: Give up, message: Never }
+  - { kind: shell_command, id: never, name: Never, command: \"true\" }
+",
+        &[],
+    );
+    let run = start(&graph, inputs(&[]));
+    assert_eq!(step(&run), "stop");
+    let run = advance(
+        &graph,
+        only_position(run),
+        StepEnd::Failed(RunnerError::Fail("Not today".to_owned())),
+    );
+    assert_eq!(step(&run), "tell");
+    assert_eq!(
+        run.notices,
+        ["'Stop' failed, so its on_failure steps run. Not today."]
+    );
+    let run = done(&graph, run, 0, "told");
+    assert_eq!(step(&run), "give_up");
+    let run = advance(
+        &graph,
+        only_position(run),
+        StepEnd::Failed(RunnerError::Fail("Never".to_owned())),
+    );
+    assert_eq!(ending(&run), Err("Never".to_owned()));
+    assert!(matches!(
+        run.end,
+        Some(Ending::Failed(RunnerError::Fail(_)))
+    ));
+}
+
+/// In a loop's attempt a failed step doesn't stop the attempt, and a failure in a block within it
+/// ends that block (BRUK-170): the attempt goes on, saying so, for the loop to judge. Directly in
+/// the loop, a handler runs and the attempt goes on whatever its `then:` says.
+#[test]
+fn in_a_loop_a_failure_ends_its_block_and_the_attempt_goes_on() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    max_attempts: 2
+    exit_conditions:
+      - { step: test, field: exit_code, operator: equals, expected: \"0\" }
+    steps:
+      - { kind: composite, id: review, name: Review, uses: pair }
+      - kind: shell_command
+        id: lint
+        name: Lint
+        command: lint
+        on_failure:
+          steps:
+            - { kind: shell_command, id: tidy, name: Tidy, command: tidy }
+          then: fail
+      - { kind: shell_command, id: test, name: Test, command: make test }
+  - { kind: shell_command, id: after, name: After, command: echo after }
+",
+        &[(
+            "pair",
+            "id: pair
+name: Pair
+steps:
+  - { kind: shell_command, id: look, name: Look, command: look }
+  - { kind: shell_command, id: check, name: Check, command: check }
+",
+        )],
+    );
+    // The composite's first step fails: the composite ends there, a failed step of the attempt.
+    let run = failed(&graph, start(&graph, inputs(&[])), "look broke");
+    assert_eq!(step(&run), "fix/lint");
+    assert_eq!(
+        run.notices,
+        ["'Review' failed, and the attempt goes on: loop 'Fix' judges it. Look broke."]
+    );
+    let (_, position) = at(&run);
+    assert_eq!(position.scopes.len(), 1);
+    assert_eq!(position.loops[0].outputs["review.status"], "failed");
+    assert_eq!(position.loops[0].outputs["review.stderr"], "look broke");
+
+    // Lint ends with a non-zero exit code: its handler runs, and the attempt goes on.
+    let run = done(&graph, run, 2, "lint errors");
+    assert_eq!(step(&run), "fix/tidy");
+    assert_eq!(
+        run.notices,
+        ["'Lint' failed, so its on_failure steps run. Step 'Lint' failed with exit code 2."]
+    );
+    let run = done(&graph, run, 0, "tidied");
+    assert_eq!(step(&run), "fix/test");
+    assert!(run.notices.is_empty());
+    assert_eq!(at(&run).1.failures, []);
+
+    // The test passes: the loop judges the attempt by it, and goes on after it.
+    let run = done(&graph, run, 0, "passed");
+    assert_eq!(step(&run), "after");
+
+    // A step that failed outright goes on in the attempt too, and fails the attempt.
+    let run = done(&graph, start(&graph, inputs(&[])), 0, "looked");
+    let run = done(&graph, run, 0, "checked");
+    let run = done(&graph, run, 0, "linted");
+    let run = failed(&graph, run, "no tests ran");
+    assert_eq!(attempts(&graph, &run), ["fix#2"]);
+    assert_eq!(step(&run), "fix/review/look");
+    assert_eq!(
+        run.notices,
+        ["'Test' failed, and the attempt goes on: loop 'Fix' judges it. No tests ran."]
+    );
+}
+
+/// An `on_failure:` with no steps and `then: continue` goes on after what failed at once, saying
+/// so.
+#[test]
+fn an_on_failure_with_no_steps_goes_on_at_once() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: shell_command
+    id: build
+    name: Build
+    command: make
+    on_failure: { then: continue }
+  - { kind: shell_command, id: ship, name: Ship, command: make ship }
+",
+        &[],
+    );
+    let run = failed(&graph, start(&graph, inputs(&[])), "it broke");
+    assert_eq!(step(&run), "ship");
+    assert_eq!(
+        run.notices,
+        ["'Build' failed, and the run goes on after it, as its on_failure says. It broke."]
+    );
 }
 
 /// A composite's steps render in a scope of their own, with its inputs as its step gives them,
@@ -381,7 +660,7 @@ fn a_composites_steps_render_in_a_scope_of_their_own_and_give_back_its_outputs()
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - { kind: shell_command, id: plan, name: Plan, command: plan }
   - kind: loop
     id: rounds
@@ -405,7 +684,7 @@ inputs:
   tone: { type: string, default: kind }
 outputs:
   verdict: '{{ steps.read.output }} about {{ inputs.topic }}'
-nodes:
+steps:
   - { kind: shell_command, id: read, name: Read, command: read }
 ",
         )],
@@ -451,7 +730,7 @@ fn a_held_run_goes_on_from_its_positions_while_its_workflow_still_has_them() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - { kind: shell_command, id: build, name: Build, command: make }
   - kind: loop
     id: fix
@@ -490,5 +769,44 @@ nodes:
     assert_eq!(
         resume(&graph, Vec::new()).unwrap_err(),
         "the Bruk that held it saved where it stopped in a way this one can't read"
+    );
+}
+
+/// A run held in an `on_failure:` handler saved the failure it handles, and goes on from there
+/// with it (BRUK-170); one saved without it is in other blocks.
+#[test]
+fn a_run_held_in_a_handler_goes_on_with_the_failure_it_handles() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: shell_command
+    id: build
+    name: Build
+    command: make
+    on_failure:
+      steps:
+        - { kind: agent_task, id: explain, name: Explain, prompt: Why? }
+  - { kind: shell_command, id: ship, name: Ship, command: make ship }
+",
+        &[],
+    );
+    let run = failed(&graph, start(&graph, inputs(&[])), "it broke");
+    let saved = only_position(run);
+    assert_eq!(saved.node.to_string(), "explain");
+    let resumed = resume(&graph, vec![saved.clone()]).unwrap();
+    assert_eq!(at(&resumed).1, &saved);
+    assert_eq!(
+        run_on(&graph, resumed),
+        (vec!["explain".to_owned()], Err("it broke".to_owned()))
+    );
+
+    let forgot = RunPosition {
+        failures: Vec::new(),
+        ..saved
+    };
+    assert_eq!(
+        resume(&graph, vec![forgot]).unwrap_err(),
+        "it stopped at 'explain', which its workflow now has in other blocks"
     );
 }

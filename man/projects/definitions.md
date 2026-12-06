@@ -100,7 +100,7 @@ inputs:
     required: true
     description: What to review.
 max_concurrent_subagents: 2
-nodes:
+steps:
   - kind: agent_task
     id: review
     name: Review the change
@@ -115,7 +115,7 @@ nodes:
 | `draft` | `true` makes it a draft: marked Draft on the Workflows page, under its Drafts filter, and with its switch in Project Settings › Workflows off until turned on, so it starts no run. |
 | `inputs` | What a run of it is given, by name (see [Inputs](#inputs)). |
 | `max_concurrent_subagents` | How many [subagents](../agents/subagents.md) each of its agent steps runs at once, over Project Settings' and Settings'. A whole number of at least 1, or the file doesn't load; more than 16 runs 16. |
-| `nodes` | Its steps, in order. |
+| `steps` | Its steps, in order (see [Steps](#steps)). A file with `nodes:`, the key before, doesn't load: rename it to `steps:`. |
 
 A file that still has `triggers:` loads, and Validate warns that it does nothing; saving the
 workflow in the editor leaves it out.
@@ -161,8 +161,10 @@ that names nothing becomes empty, and Validate warns about a `steps.<id>.<name>`
 step the workflow runs itself (one inside a composite doesn't count) or an output that step
 doesn't give, such as a misspelt `steps.plan.ouput`. It also warns about one whose step doesn't
 always run before the step that reads it, which may get nothing: a later step, a later step of the
-loop both are in (the previous attempt's is `{{ loop.previous.<id>.<name> }}`), or a loop's
-fallback step, which runs only once the loop is out of attempts. It checks a module step's outputs
+loop both are in (the previous attempt's is `{{ loop.previous.<id>.<name> }}`), or an
+`on_failure:` step, which runs only once what it handles fails. And it warns about one read after a
+step or block whose `on_failure:` goes on with `then: continue`, which may have failed and given
+nothing (its own `on_failure:` steps read it without a warning). It checks a module step's outputs
 once the modules that are on have said what their step types give, and in a composite only the
 expressions that name one of its own steps, since a composite's steps can also read those of the
 workflow that runs it.
@@ -173,11 +175,11 @@ workflow that runs it.
 | `shell_command` | `command`, `env` | Runs `command` with `/bin/sh -c`. Text a person or an agent wrote, such as `inputs.prompt`, an `issue` input or a step's output, goes in through `env`, as a variable the command reads (`"$PROMPT"`); a command that takes it directly doesn't load, nor does an `env` name with anything but letters, digits and `_`, or starting with a digit. |
 | `approval_gate` | `prompt` | Waits for a person, in the Inbox. |
 | `composite` | `uses`, `with` | Runs a composite, with `with` as its inputs. |
-| `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes`, `on_exhausted`, `fallback` | Runs `steps` again (see below). |
+| `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes` | Runs `steps` again (see below). |
 | `comment_on_issue` | `body` | Comments on the run's issue. |
 | `set_issue_status` | `add_labels`, `remove_labels`, `status` | Changes the run's issue's labels, and its state in the tracker's own words (GitHub: `open`, `closed` or `not_planned`). |
 | `open_pull_request` | `title`, `body`, `draft` | Opens a pull request from the run's branch, titled with the workflow's name and run number when `title` is empty; `draft` goes over Project Settings' **Open pull requests as drafts by default**. Its output is the pull request's address. |
-| `condition` | `expression` | Gives `expression`, filled in, as its output. |
+| `fail` | `message` | Fails on purpose, with `message` filled in as the reason ("step '<name>' failed on purpose" when it's empty); its failure goes to the nearest `on_failure:` as any step's does (see [When a step fails](#when-a-step-fails)). |
 | `module_step` | `uses`, `with` | Runs a step type a module adds (see [Module steps](../workflows/module-steps.md)). |
 
 A loop `repeat`s `until_check_passes` (unless set), `fixed_count` or `for_each_item`, at most
@@ -186,8 +188,9 @@ each of their `exit_conditions` holds, or, with none, once an attempt's last ste
 condition compares a `step`'s `field` (`exit_code`, `stdout`, `stderr` or `status`, which is `ok` or
 `failed`) with `expected`, by an `operator` (`equals`, `not_equals`, `contains` or `less_than`,
 which compares numbers). A condition reads only the loop's own steps, and Validate warns about one
-on any other step. An agent, shell or module step that fails inside a loop doesn't fail the
-run: the conditions judge it. The loop's steps can read the attempt's number, `{{ loop.attempt }}`,
+on any other step. A step that fails inside a loop doesn't stop the attempt: the attempt goes on
+with the next step, and the conditions judge it; a failure inside a composite in the loop ends that
+composite, which counts as a failed step of the attempt. The loop's steps can read the attempt's number, `{{ loop.attempt }}`,
 and the previous attempt's outputs, `{{ loop.previous.<id>.output }}`, which an agent step also gets
 in its prompt, unless `pass_previous_outputs` is `false`. `discard_file_changes: true` undoes an
 attempt's changes to tracked files before the next one starts, in a run's own worktree only; in the
@@ -195,22 +198,61 @@ project's checkout, Bruk keeps them and says so in the transcript. `wait_between
 set, `five_seconds`, `fifteen_seconds`, `thirty_seconds` or `one_minute`) is how long the run waits
 before each attempt after the first, which its run view and the step's inspector say meanwhile
 ("Waiting 30 s before attempt 2"). Stop ends the wait at once. A held run that goes on at the start
-of an attempt, even after Bruk restarted, starts it without waiting again. Out of attempts, it does
-what `on_exhausted` says: `fail_run` (unless set), `go_to_fallback_step` (the editor's "Run a step,
-then stop": runs its `fallback` step, to comment on the issue, say, and then the run fails with the
-loop's reason, without going on to the steps after the loop), `ask_approval` (waits in the Inbox
-for you to let the run go on or stop it) or `continue_next`. A `fixed_count` loop never runs out of
-attempts, so Validate warns that its fallback step never runs. The fallback step's transcript says the
-loop ran out and the run stops there. A fallback step that fails says so there too, and the run's error gives
-its error beside the loop's ("loop 'Fix until tests pass' exhausted 5 attempts; its fallback step
-'Report failure' failed: …"). Stopping the run during the fallback step stops it, as at any step.
+of an attempt, even after Bruk restarted, starts it without waiting again. A loop that runs out of
+attempts fails ("loop 'Fix until tests pass' exhausted 5 attempts"), and that failure goes to its
+`on_failure:` (see below), or fails the run. A `fixed_count` loop never runs out of attempts, so
+Validate warns that its `on_failure:` steps never run.
+
+### When a step fails
+
+Any step or block (a `composite` or `loop` step) can say what runs once it fails, in one form:
+
+```yaml
+  - kind: loop
+    id: fix
+    name: Fix until tests pass
+    steps:
+      - { kind: agent_task, id: implement, name: Implement fix, prompt: Fix it }
+      - { kind: shell_command, id: run_tests, name: Run tests, command: npm test }
+    on_failure:
+      steps:
+        - kind: comment_on_issue
+          id: report_failure
+          name: Report failure
+          body: "Gave up. Latest test output: {{ steps.run_tests.stderr }}"
+      then: fail
+```
+
+`steps` run once it fails, and `then` says how the run goes on after them: `fail` (unless set)
+sends the failure on outwards, and `continue` goes on with the step after the one that failed. A
+bare list of steps under `on_failure:` doesn't load; the error shows the `{ steps: …, then: … }`
+form.
+
+A failure goes to the nearest `on_failure:` outwards: the step's own, then that of each block
+around it, the composite it is in included, and once there is none left the run fails. A step
+failing inside a composite ends the composite, whose own `on_failure:` gets it. The transcript of
+the step that failed says that its `on_failure:` steps run, and why, and they can read it: a step
+that failed gives `exit_code` 1 and why in `stderr`. Once they are done, with
+`then: fail` the run's error is the step's ("tests failed"); and an `on_failure:` step that fails
+itself goes on outwards, past the handler it is in, the run's error naming both failures ("loop
+'Fix' exhausted 2 attempts; then its on_failure step 'Report failure' failed too: …"). The
+`on_failure:` steps of a step or block directly in a loop run, and then the attempt goes on,
+whatever `then:` says: the loop judges the attempt, and Validate warns that `then:` there has no
+effect. A step that reads an output of one whose `on_failure:` goes on with `then: continue` may
+read nothing, as it may have failed, and Validate warns about it. Stopping a run, or a run held
+before a step (see [Held runs](../workflows/held-runs.md)), runs no `on_failure:` steps; a run held
+before one of them goes on there with the failure it handles.
+
+A `fail` step fails on purpose, so a workflow can decide at run time to fail, or, inside an
+`on_failure:` with `then: continue` around it, to go on. Older files with `nodes:`, a
+`condition` step, or a loop's `on_exhausted` or `fallback` don't load: write them as above.
 
 ## Composites
 
 A composite is steps a workflow runs as one step (`kind: composite`): `id` and `name`, which
 every composite file has, `description`, `inputs` as a workflow's (the step's `with` sets them;
 its steps see only these, not the workflow's inputs), `outputs` (by name, each filled in from its
-steps' when it ends, the first in alphabetical order also being the step's `output`), and `nodes`.
+steps' when it ends, the first in alphabetical order also being the step's `output`), and `steps`.
 A composite can use others, but not itself, directly or by way of another: Bruk doesn't run a
 workflow whose composites use themselves, and Validate reports it.
 

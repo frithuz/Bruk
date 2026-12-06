@@ -60,10 +60,10 @@ pub use definitions::{
     AgentDef, AgentTaskStepDef, AgentToolsPolicy, ApprovalGateStepDef, BRUK_AGENTS_SUBDIR,
     BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BRUK_MANIFEST_FILE, BRUK_SKILLS_SUBDIR,
     BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BrukCatalog, BrukManifest, CatalogDiagnostic,
-    CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef, ConditionStepDef,
-    DefinitionOrigin, DefinitionRef, DiagnosticSeverity, InputParamDef, LoadedModuleInfo,
-    LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleDefinitions, ModuleSource,
-    OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
+    CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef, DefinitionOrigin,
+    DefinitionRef, DiagnosticSeverity, FailStepDef, FailureHandlerDef, InputParamDef,
+    LoadedModuleInfo, LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleDefinitions,
+    ModuleSource, OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
     ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
     sync_project_workflows_from_catalog, validate_identifier,
 };
@@ -131,9 +131,9 @@ pub use work_queue::{
     WorkQueueError, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
 };
 pub use workflow_editor::{
-    EditorFallbackStep, EditorLoopBlock, EditorNode, EditorRevision, EditorSelection, EditorStep,
-    ExitField, ExitOperator, LoopExhaustedAction, LoopExitCondition, LoopRepeatMode,
-    LoopWaitBetween, PaletteCategory, StepTypeKind, ValidationReport, WorkflowEditorDocument,
+    EditorLoopBlock, EditorNode, EditorRevision, EditorSelection, EditorStep, ExitField,
+    ExitOperator, LoopExitCondition, LoopRepeatMode, LoopWaitBetween, PaletteCategory,
+    StepTypeKind, ValidationReport, WorkflowEditorDocument,
 };
 pub use workflow_run::{
     AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, RunDetailTab, RunExecutionState,

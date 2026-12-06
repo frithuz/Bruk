@@ -227,8 +227,8 @@ inspector as they are. A view can show in several places at once (a status bar p
 sidebar section, say), but in each place at most once.
 
 A step's kind is a `steps::StepKind`: one of Bruk's own, as a workflow's `kind:` names it
-(`AgentTask`, `ShellCommand`, `ApprovalGate`, `Composite`, `Loop`, `Condition`,
-`CommentOnIssue`, `SetIssueStatus`, `OpenPullRequest`, written `"agent_task"`,
+(`AgentTask`, `ShellCommand`, `ApprovalGate`, `Composite`, `Loop`, `CommentOnIssue`,
+`SetIssueStatus`, `OpenPullRequest`, `Fail`, written `"agent_task"`,
 `"shell_command"` and so on), or a module's step type, written as its `uses:`
 (`StepKind::module(module, step_type)`, `"acme.chat/post"`). Steps of a run an older Bruk saved
 have no known kind, and only a panel for every step shows for them.

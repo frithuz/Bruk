@@ -30,14 +30,14 @@ use factory_modules::{
 };
 use factory_secrets::SecretStore;
 use factory_types::{
-    ExitField, ExitOperator, IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode,
-    LoopWaitBetween, ProjectSandboxMode,
+    ExitField, ExitOperator, IssueSourceAuthMode, LoopRepeatMode, LoopWaitBetween,
+    ProjectSandboxMode,
 };
 use factory_workflows::{
     definitions::{
         AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, CompositeStepDef,
-        DefinitionOrigin, LoopExitConditionDef, LoopNodeDef, ShellCommandStepDef, WorkflowDef,
-        WorkflowNodeDef,
+        DefinitionOrigin, FailureHandlerDef, LoopExitConditionDef, LoopNodeDef,
+        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
     },
     step_context::TemplateContext,
     workflow_run::{
@@ -345,6 +345,7 @@ fn agent_step(id: &str, agent: Option<&str>, prompt: &str, mcp: &[&str]) -> Work
         inputs: BTreeMap::new(),
         outputs: Vec::new(),
         mcp: mcp.iter().map(|name| (*name).to_owned()).collect(),
+        on_failure: None,
     })
 }
 
@@ -2085,8 +2086,6 @@ fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
                     operator: ExitOperator::Equals,
                     expected: "0".to_owned(),
                 }],
-                on_exhausted: LoopExhaustedAction::FailRun,
-                fallback: None,
                 steps: vec![
                     agent_step("fix", Some("implementer"), "Fix status file", &[]),
                     WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
@@ -2095,13 +2094,16 @@ fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
                         command: "grep -q fixed status.txt || { echo 'still broken' >&2; exit 1; }"
                             .to_owned(),
                         env: BTreeMap::new(),
+                        on_failure: None,
                     }),
                 ],
+                on_failure: None,
             }),
             WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
                 id: "review".to_owned(),
                 name: "Review gate".to_owned(),
                 prompt: "Approve the verified diff".to_owned(),
+                on_failure: None,
             }),
         ],
         runtime_root.clone(),
@@ -2283,6 +2285,7 @@ fn an_agent_step_keeps_a_secrets_old_value_redacted_after_it_changes_during_an_a
                 id: "review".to_owned(),
                 name: "Review".to_owned(),
                 prompt: "Go on?".to_owned(),
+                on_failure: None,
             }),
             agent_step("show", None, "Show the key", &[]),
         ],
@@ -2601,6 +2604,7 @@ fn shell(id: &str, command: &str) -> WorkflowNodeDef {
         name: format!("Shell {id}"),
         command: command.to_owned(),
         env: BTreeMap::new(),
+        on_failure: None,
     })
 }
 
@@ -2609,6 +2613,7 @@ fn gate(id: &str) -> WorkflowNodeDef {
         id: id.to_owned(),
         name: format!("Gate {id}"),
         prompt: "Go on?".to_owned(),
+        on_failure: None,
     })
 }
 
@@ -2734,11 +2739,11 @@ fn a_run_with_an_unreachable_step_ahead_never_starts() {
     );
 }
 
-/// A run whose loop's fallback step uses an agent that can't be reached starts, as it may never
-/// go there; it stops before the fallback step only once its loop runs out of attempts, and goes
-/// on from it once the agent is back (BRUK-169).
+/// A run whose loop's `on_failure:` step uses an agent that can't be reached starts, as it may
+/// never go there; it stops before that step only once its loop runs out of attempts, keeping the
+/// failure it handles, and goes on from it once the agent is back (BRUK-169, BRUK-170).
 #[test]
-fn a_run_holds_for_a_loops_fallback_agent_only_once_it_goes_to_the_fallback_step() {
+fn a_run_holds_for_a_loops_on_failure_agent_only_once_it_goes_to_its_on_failure_step() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
@@ -2754,9 +2759,11 @@ fn a_run_holds_for_a_loops_fallback_agent_only_once_it_goes_to_the_fallback_step
             pass_previous_outputs: false,
             discard_file_changes: false,
             exit_conditions: Vec::new(),
-            on_exhausted: LoopExhaustedAction::GoToFallbackStep,
-            fallback: Some(Box::new(agent_step("rescue", None, "Rescue", &[]))),
             steps: vec![shell("test", "echo tested >> tested.txt; exit 1")],
+            on_failure: Some(FailureHandlerDef {
+                steps: vec![agent_step("rescue", None, "Rescue", &[])],
+                then: None,
+            }),
         }),
         shell("after", "echo after > after.txt"),
     ];
@@ -2769,7 +2776,7 @@ fn a_run_holds_for_a_loops_fallback_agent_only_once_it_goes_to_the_fallback_step
     assert_eq!(started_paths(&events), ["fix/test"]);
     assert!(
         lock(&rec.starts).is_empty(),
-        "the fallback step never started"
+        "the on_failure step never started"
     );
     let report = held(&events);
     assert_eq!(
@@ -2777,7 +2784,7 @@ fn a_run_holds_for_a_loops_fallback_agent_only_once_it_goes_to_the_fallback_step
         HeldStep {
             index: 1,
             title: "Step rescue".to_owned(),
-            path: path("fix/rescue"),
+            path: path("rescue"),
         }
     );
     assert_eq!(report.blocked.step_id, "rescue");
@@ -2789,11 +2796,16 @@ fn a_run_holds_for_a_loops_fallback_agent_only_once_it_goes_to_the_fallback_step
     assert_eq!(ahead, ["rescue"]);
     let resume = report.resume.clone().expect("it can go on");
     let position = held_position(&resume);
-    assert_eq!(position.node, path("fix/rescue"));
-    assert_eq!(position.loops.len(), 1);
+    assert_eq!(position.node, path("rescue"));
+    assert_eq!(position.loops, []);
     assert_eq!(position.scope().loop_attempt, None);
+    assert_eq!(position.failures.len(), 1);
+    assert_eq!(position.failures[0].step, "Fix");
+    assert!(notices(&events, 0).contains(
+        &"'Fix' failed, so its on_failure steps run. Loop 'Fix' exhausted 1 attempts.".to_owned()
+    ));
 
-    // With Claude back, it goes on at the fallback step, after which the run fails, as the loop
+    // With Claude back, it goes on at the on_failure step, after which the run fails, as the loop
     // ran out of attempts.
     let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
     req.resume = Some(resume);
@@ -2802,13 +2814,8 @@ fn a_run_holds_for_a_loops_fallback_agent_only_once_it_goes_to_the_fallback_step
     assert_eq!(status, RunExecutionState::Failed);
     let error = error.expect("it says why");
     assert!(error.contains("loop 'Fix' exhausted 1 attempts"), "{error}");
-    assert_eq!(started_paths(&events), ["fix/rescue"]);
+    assert_eq!(started_paths(&events), ["rescue"]);
     assert_eq!(rec.prompt_texts(), ["Rescue"]);
-    assert!(notices(&events, 1).contains(
-        &"'Fix' ran out of its 1 attempt, so its fallback step 'Step rescue' ran. The run stops \
-          here, failed."
-            .to_owned()
-    ));
     assert_eq!(
         fs::read_to_string(repo.join("tested.txt")).unwrap(),
         "tested\n"
@@ -3074,13 +3081,12 @@ fn a_run_stopped_inside_a_loop_goes_on_in_the_same_attempt() {
         pass_previous_outputs: false,
         discard_file_changes: false,
         exit_conditions: Vec::new(),
-        on_exhausted: LoopExhaustedAction::FailRun,
-        fallback: None,
         steps: vec![
             shell("count", "echo x >> count.txt"),
             gate("check"),
             agent_step("work", None, "Attempt {{ loop.attempt }}", &[]),
         ],
+        on_failure: None,
     })];
     let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
     let access = req.access.clone();
@@ -3148,7 +3154,7 @@ fn a_run_held_inside_a_composite_names_the_step_by_its_place_in_it() {
     fs::create_dir_all(&composites).unwrap();
     fs::write(
         composites.join("review-pair.yaml"),
-        "id: review-pair\nname: Review pair\nnodes:\n  - kind: approval_gate\n    id: check\n    name: Gate check\n    prompt: Go on?\n  - kind: agent_task\n    id: work\n    name: Step work\n    prompt: Go\n",
+        "id: review-pair\nname: Review pair\nsteps:\n  - kind: approval_gate\n    id: check\n    name: Gate check\n    prompt: Go on?\n  - kind: agent_task\n    id: work\n    name: Step work\n    prompt: Go\n",
     )
     .unwrap();
     let (host, rec) = fake_host(temp.path(), caps(), ends_well());
@@ -3158,6 +3164,7 @@ fn a_run_held_inside_a_composite_names_the_step_by_its_place_in_it() {
         name: "Review".to_owned(),
         uses: "review-pair".to_owned(),
         with: BTreeMap::new(),
+        on_failure: None,
     })];
     let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
     req.catalog = BrukCatalog::load_for_project(&repo);
@@ -3228,9 +3235,8 @@ fn a_run_held_during_a_loops_wait_goes_straight_to_the_next_attempt_after_a_rest
         pass_previous_outputs: false,
         discard_file_changes: false,
         exit_conditions: Vec::new(),
-        on_exhausted: LoopExhaustedAction::FailRun,
-        fallback: None,
         steps: vec![agent_step("work", None, "Attempt {{ loop.attempt }}", &[])],
+        on_failure: None,
     })];
     let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
     let access = req.access.clone();
@@ -3286,6 +3292,7 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
             attempt: 1,
             ..LoopAttempt::default()
         }],
+        failures: Vec::new(),
     };
     let only_in_a_loop = RunPosition {
         node: path("only"),

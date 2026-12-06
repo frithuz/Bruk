@@ -3,21 +3,24 @@
 //! A step reads what an earlier step gave as `{{ steps.<id>.<name> }}`. It gets nothing when no
 //! step of its template scope has the id, when that step doesn't give `<name>`, or when that step
 //! doesn't always run before it: it comes later, or later in the loop both are in, or only once a
-//! loop runs out of attempts. Validate warns about each.
+//! step or block fails. It may get nothing, too, from a step that failed under an `on_failure:`
+//! that goes on with `then: continue` (BRUK-170). Validate warns about each.
 
 use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use super::{EdgeTarget, NodeId, NodeKind, RegionId, RegionKind, WorkflowGraph};
+use super::{
+    EdgeTarget, HandlerThen, Handles, NodeId, NodeKind, RegionId, RegionKind, WorkflowGraph,
+};
 use crate::definitions::{
     BrukCatalog, CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowNodeDef, node_templates,
 };
 use crate::step_context::{TemplateRef, template_expressions};
 
 /// What every step Bruk runs itself gives the steps after it, as the runner records it, but for a
-/// composite, a loop and *Set issue status*: `steps.<id>.output`, `.stdout`, `.stderr` and
-/// `.exit_code`. A module step gives these and the outputs its step type declares.
+/// composite, a loop, *Set issue status* and a `fail` step: `steps.<id>.output`, `.stdout`,
+/// `.stderr` and `.exit_code`. A module step gives these and the outputs its step type declares.
 pub const STEP_OUTPUTS: [&str; 4] = ["output", "stdout", "stderr", "exit_code"];
 
 /// Something in a workflow or a composite that reads a step's output and would get nothing, or may
@@ -67,6 +70,19 @@ pub enum StepOutputProblem {
         "{reader} reads '{{{{ {expression} }}}}' where it may be missing: step '{step}' doesn't always run before it"
     )]
     NotYetRun {
+        /// What reads it: `step '<name>'`, or a composite's `output '<name>'`.
+        reader: String,
+        /// The expression, as written.
+        expression: String,
+        /// The name of the step it names.
+        step: String,
+    },
+    /// A `{{ steps.<id>.<name> }}` read after its step's (or block's) `on_failure:` goes on with
+    /// `then: continue` (BRUK-170): once the step fails, the run goes on without what it gives.
+    #[error(
+        "{reader} reads '{{{{ {expression} }}}}' where it may be missing: step '{step}' may have failed, and its `on_failure:` goes on with `then: continue`"
+    )]
+    MayHaveFailed {
         /// What reads it: `step '<name>'`, or a composite's `output '<name>'`.
         reader: String,
         /// The expression, as written.
@@ -154,17 +170,18 @@ impl GiverDef<'_> {
                 | WorkflowNodeDef::ShellCommand(_)
                 | WorkflowNodeDef::ApprovalGate(_)
                 | WorkflowNodeDef::CommentOnIssue(_)
-                | WorkflowNodeDef::OpenPullRequest(_)
-                | WorkflowNodeDef::Condition(_),
+                | WorkflowNodeDef::OpenPullRequest(_),
             ) => Some(STEP_OUTPUTS.iter().map(|name| (*name).to_owned()).collect()),
             Self::Step(WorkflowNodeDef::Composite(step)) => {
                 Some(composite_gives(catalog?.resolve_composite(&step.uses)?))
             }
             Self::Composite { composite, .. } => Some(composite_gives(composite)),
             Self::Loop(_)
-            | Self::Step(WorkflowNodeDef::Loop(_) | WorkflowNodeDef::SetIssueStatus(_)) => {
-                Some(Vec::new())
-            }
+            | Self::Step(
+                WorkflowNodeDef::Loop(_)
+                | WorkflowNodeDef::SetIssueStatus(_)
+                | WorkflowNodeDef::Fail(_),
+            ) => Some(Vec::new()),
             Self::Step(WorkflowNodeDef::ModuleStep(_)) => None,
         }
     }
@@ -370,6 +387,15 @@ impl WorkflowGraph {
                                 step: def.name().to_owned(),
                             }
                         }
+                        _ if !check.references_only
+                            && at.is_some_and(|at| self.read_after_continue(*giver, at)) =>
+                        {
+                            StepOutputProblem::MayHaveFailed {
+                                reader: reader.to_owned(),
+                                expression: expression.to_owned(),
+                                step: def.name().to_owned(),
+                            }
+                        }
                         _ => continue,
                     }
                 }
@@ -384,7 +410,9 @@ impl WorkflowGraph {
                 NodeKind::Step(step) => GiverDef::Step(step),
                 NodeKind::LoopCheck(region) => match &self.region(*region).kind {
                     RegionKind::Loop { def, .. } => GiverDef::Loop(def),
-                    RegionKind::Composite { .. } => unreachable!("a loop's check is in its loop"),
+                    RegionKind::Composite { .. } | RegionKind::Handler { .. } => {
+                        unreachable!("a loop's check is in its loop")
+                    }
                 },
             },
             Giver::Region(region) => match &self.region(region).kind {
@@ -392,7 +420,48 @@ impl WorkflowGraph {
                     GiverDef::Composite { step, composite }
                 }
                 RegionKind::Loop { .. } => unreachable!("a loop gives as its check"),
+                RegionKind::Handler { .. } => unreachable!("a handler gives nothing itself"),
             },
+        }
+    }
+
+    /// Whether a run can read at `at` after `giver` failed and its `on_failure:` went on with
+    /// `then: continue`, out of a block that isn't a loop's own steps, where a failure goes on
+    /// anyway. The handler's own steps read what failed, which is what they're for.
+    fn read_after_continue(&self, giver: Giver, at: ReadAt) -> bool {
+        let handles = match giver {
+            Giver::Node(node) => match self.node(node).kind {
+                NodeKind::Step(_) => Handles::Node(node),
+                NodeKind::LoopCheck(region) => Handles::Region(region),
+            },
+            Giver::Region(region) => Handles::Region(region),
+        };
+        let Some(handler) = self.handler_of(handles) else {
+            return false;
+        };
+        let region = self.region(handler);
+        let in_attempt = region
+            .parent
+            .is_some_and(|parent| matches!(self.region(parent).kind, RegionKind::Loop { .. }));
+        if in_attempt
+            || !matches!(
+                region.kind,
+                RegionKind::Handler {
+                    then: HandlerThen::Continue,
+                    ..
+                }
+            )
+        {
+            return false;
+        }
+        let starts: Vec<NodeId> = (0..self.nodes.len())
+            .map(NodeId)
+            .filter(|&node| self.node(node).region == Some(handler))
+            .collect();
+        let (reached, succeeds) = self.reach_from(starts, |_, _| false);
+        match at {
+            ReadAt::Node(node) => !self.is_in(node, handler) && reached.contains(&node),
+            ReadAt::End => succeeds,
         }
     }
 

@@ -613,6 +613,7 @@ mod tests {
             inputs: BTreeMap::new(),
             outputs: Vec::new(),
             mcp: Vec::new(),
+            on_failure: None,
         };
         let mut ctx = TemplateContext::default();
         ctx.inputs
@@ -811,6 +812,7 @@ mod tests {
             inputs: BTreeMap::new(),
             outputs: Vec::new(),
             mcp: Vec::new(),
+            on_failure: None,
         }
     }
 

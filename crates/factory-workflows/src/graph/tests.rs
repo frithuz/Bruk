@@ -100,28 +100,37 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
             "fix_loop/fix_loop/implement",
             "fix_loop/fix_loop/run_tests",
             "fix_loop/fix_loop",
-            "fix_loop/fix_loop/report_failure",
+            "fix_loop/report_failure",
             "review_pr/review_gate",
             "review_pr/open_pr",
         ]
     );
+    // A failure in the loop's attempt goes on in it; the loop's own, once it runs out of
+    // attempts, goes to its `on_failure:`, which fails the run once it's done (`then: fail`).
     assert_eq!(
         edges(&graph),
         [
             "read_plan -Next-> fix_loop/fix_loop/implement",
+            "read_plan -Failure-> end:failed",
             "fix_loop/fix_loop/implement -Next-> fix_loop/fix_loop/run_tests",
+            "fix_loop/fix_loop/implement -Failure-> fix_loop/fix_loop/run_tests",
             "fix_loop/fix_loop/run_tests -Next-> fix_loop/fix_loop",
+            "fix_loop/fix_loop/run_tests -Failure-> fix_loop/fix_loop",
             "fix_loop/fix_loop -LoopBack-> fix_loop/fix_loop/implement",
-            "fix_loop/fix_loop -Failure-> fix_loop/fix_loop/report_failure",
+            "fix_loop/fix_loop -Failure-> fix_loop/report_failure",
             "fix_loop/fix_loop -LoopExit-> review_pr/review_gate",
-            "fix_loop/fix_loop/report_failure -Next-> end:failed",
+            "fix_loop/report_failure -Next-> end:failed",
+            "fix_loop/report_failure -Failure-> end:failed",
             "review_pr/review_gate -Approve-> review_pr/open_pr",
+            "review_pr/review_gate -Failure-> end:failed",
             "review_pr/open_pr -Next-> end:ok",
+            "review_pr/open_pr -Failure-> end:failed",
         ]
     );
     assert_eq!(graph.entry(), graph.node_at(&"read_plan".parse().unwrap()));
 
-    // The composites are regions with template scopes of their own; the loop is a region in one.
+    // The composites are regions with template scopes of their own; the loop is a region in one,
+    // and its `on_failure:` one beside it.
     let kinds: Vec<(String, Option<String>, &str)> = graph
         .regions()
         .iter()
@@ -134,6 +143,7 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
                 match &region.kind {
                     RegionKind::Loop { .. } => "loop",
                     RegionKind::Composite { .. } => "composite",
+                    RegionKind::Handler { .. } => "handler",
                 },
             )
         })
@@ -147,9 +157,30 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
                 Some("fix_loop".to_owned()),
                 "loop"
             ),
+            (
+                "fix_loop/fix_loop".to_owned(),
+                Some("fix_loop".to_owned()),
+                "handler"
+            ),
             ("review_pr".to_owned(), None, "composite"),
         ]
     );
+    assert_eq!(
+        graph.handler_of(Handles::Region(RegionId(1))),
+        Some(RegionId(2))
+    );
+    assert_eq!(
+        graph.region(RegionId(2)).kind,
+        RegionKind::Handler {
+            then: HandlerThen::Fail,
+            handles: Handles::Region(RegionId(1)),
+        }
+    );
+    let report = graph
+        .node_at(&"fix_loop/report_failure".parse().unwrap())
+        .unwrap();
+    assert_eq!(graph.node(report).region, Some(RegionId(2)));
+    assert_eq!(graph.node(report).scope, Some(RegionId(0)));
     let run_tests = graph
         .node_at(&"fix_loop/fix_loop/run_tests".parse().unwrap())
         .unwrap();
@@ -157,17 +188,17 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loop_and_composites() {
     assert_eq!(node.region, Some(RegionId(1)));
     assert_eq!(node.scope, Some(RegionId(0)));
     assert!(graph.is_in(run_tests, RegionId(0)));
-    assert!(!graph.is_in(run_tests, RegionId(2)));
+    assert!(!graph.is_in(run_tests, RegionId(3)));
     assert_eq!(graph.node(NodeId(0)).scope, None);
     let RegionKind::Loop { def, check } = &graph.region(RegionId(1)).kind else {
         panic!("a loop");
     };
     assert_eq!(graph.node(*check).kind, NodeKind::LoopCheck(RegionId(1)));
     assert_eq!(def.max_attempts, 5);
-    assert!(def.steps.is_empty() && def.fallback.is_none());
+    assert!(def.steps.is_empty() && def.on_failure.is_none());
 
     // Walking it straight through visits the steps the run view plans, the loop's once, and not
-    // its fallback step.
+    // its `on_failure:` steps.
     assert_eq!(
         planned(&graph),
         [
@@ -199,23 +230,23 @@ fn walking_the_graph_plans_the_steps_the_run_lists() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - { kind: agent_task, id: plan, name: Plan }
   - kind: loop
     id: fix
     name: Fix
-    on_exhausted: go_to_fallback_step
-    fallback: { kind: comment_on_issue, id: rescue, name: Rescue }
     steps:
       - { kind: agent_task, id: patch, name: Patch }
       - { kind: shell_command, id: test, name: Test, command: cargo test }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: rescue, name: Rescue }
   - { kind: composite, id: first, name: First, uses: pair }
   - { kind: composite, id: second, name: Second, uses: pair }
   - { kind: composite, id: missing, name: Missing, uses: nowhere }
   - kind: loop
     id: ask
     name: Ask
-    on_exhausted: ask_approval
     steps:
       - { kind: shell_command, id: poll, name: Poll, command: \"true\" }
   - { kind: module_step, id: notify, name: Notify, uses: acme.chat/post }
@@ -224,7 +255,7 @@ nodes:
             "pair",
             "id: pair
 name: Pair
-nodes:
+steps:
   - { kind: agent_task, id: look, name: Look }
   - kind: loop
     id: again
@@ -270,48 +301,48 @@ nodes:
             "acme.chat/post",
         ]
     );
-    // The handlers for a loop that runs out are in the graph, off the straight way through.
-    let gate = graph
-        .node_at(&"ask/ask_exhausted".parse().unwrap())
-        .unwrap();
-    assert_eq!(
-        graph.node(gate).step(),
-        Some(&WorkflowNodeDef::ApprovalGate(loop_exhausted_gate(
-            match &graph.region(graph.node(gate).region.unwrap()).kind {
-                RegionKind::Loop { def, .. } => def,
-                RegionKind::Composite { .. } => panic!("the gate is in its loop"),
-            }
-        )))
-    );
-    assert!(graph.node_at(&"fix/rescue".parse().unwrap()).is_some());
+    // A loop's `on_failure:` is in the graph, beside it and off the straight way through.
+    let rescue = graph.node_at(&"rescue".parse().unwrap()).unwrap();
+    assert!(matches!(
+        graph.region(graph.node(rescue).region.unwrap()).kind,
+        RegionKind::Handler { .. }
+    ));
 }
 
 /// From any step, walking the graph gives the steps a run there will definitely reach: the rest of
-/// its loop's attempt and what comes after the loop, but never a loop's fallback step until the
-/// run is in it (BRUK-169).
+/// its loop's attempt and what comes after the loop, but never an `on_failure:` handler's steps
+/// until the run is in it (BRUK-169), and from there on where the run goes once it's done
+/// (BRUK-170).
 #[test]
 fn walking_from_a_step_gives_what_a_run_there_will_definitely_reach() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
-  - { kind: agent_task, id: plan, name: Plan }
+steps:
+  - kind: agent_task
+    id: plan
+    name: Plan
+    on_failure:
+      steps:
+        - { kind: agent_task, id: replan, name: Replan }
+      then: continue
   - kind: loop
     id: fix
     name: Fix
-    on_exhausted: go_to_fallback_step
-    fallback: { kind: composite, id: rescue, name: Rescue, uses: pair }
     steps:
       - { kind: agent_task, id: patch, name: Patch }
       - { kind: composite, id: review, name: Review, uses: pair }
       - { kind: shell_command, id: test, name: Test, command: cargo test }
+    on_failure:
+      steps:
+        - { kind: composite, id: rescue, name: Rescue, uses: pair }
   - { kind: approval_gate, id: ship, name: Ship }
 ",
         &[(
             "pair",
             "id: pair
 name: Pair
-nodes:
+steps:
   - { kind: agent_task, id: look, name: Look }
   - { kind: shell_command, id: note, name: Note, command: \"true\" }
 ",
@@ -345,10 +376,20 @@ nodes:
         from("fix/review/note"),
         ["fix/review/note", "fix/test", "fix", "ship"]
     );
-    // In the fallback step, the run fails once it is over.
+    // In the loop's `on_failure:`, the run fails once it is over (`then: fail`).
+    assert_eq!(from("rescue/look"), ["rescue/look", "rescue/note"]);
+    // In the plan's, it goes on after the plan (`then: continue`).
     assert_eq!(
-        from("fix/rescue/look"),
-        ["fix/rescue/look", "fix/rescue/note"]
+        from("replan"),
+        [
+            "replan",
+            "fix/patch",
+            "fix/review/look",
+            "fix/review/note",
+            "fix/test",
+            "fix",
+            "ship",
+        ]
     );
 
     // Only the loop's own steps are its attempt's; a composite's in it and what comes once an
@@ -356,7 +397,14 @@ nodes:
     let fix = graph.node(at("fix/patch")).region;
     assert_eq!(graph.attempt_loop(at("fix/patch")), fix);
     assert_eq!(graph.attempt_loop(at("fix/test")), fix);
-    for path in ["plan", "fix/review/look", "fix", "fix/rescue/look", "ship"] {
+    for path in [
+        "plan",
+        "replan",
+        "fix/review/look",
+        "fix",
+        "rescue/look",
+        "ship",
+    ] {
         assert_eq!(graph.attempt_loop(at(path)), None, "{path}");
     }
 
@@ -364,17 +412,16 @@ nodes:
         regions(graph.regions_around(at("plan"))),
         Vec::<String>::new()
     );
+    // A handler's region is at the path of what it handles; its steps are beside it.
+    let handler = graph.handler_of(Handles::Region(fix.unwrap())).unwrap();
     assert_eq!(
-        regions(graph.regions_around(at("fix/rescue/note"))),
-        ["fix", "fix/rescue"]
+        graph.regions_around(at("rescue/note")),
+        [handler, graph.node(at("rescue/note")).region.unwrap()]
     );
-    assert_eq!(
-        regions(graph.fallback_loops(at("fix/rescue/note"))),
-        ["fix"]
-    );
-    for path in ["fix/test", "fix/review/look", "fix", "ship"] {
-        assert!(graph.fallback_loops(at(path)).is_empty(), "{path}");
-    }
+    assert_eq!(regions(vec![handler]), ["fix"]);
+    assert_eq!(graph.handled_name(Handles::Node(at("plan"))), "Plan");
+    assert_eq!(graph.handled_name(Handles::Region(fix.unwrap())), "Fix");
+    assert_eq!(graph.handler_of(Handles::Node(at("ship"))), None);
 }
 
 #[test]
@@ -382,18 +429,18 @@ fn a_composite_that_uses_itself_stays_a_step_and_keeps_the_workflow_from_running
     let (catalog, workflow) = catalog_with(
         "id: wf
 name: Wf
-nodes:
+steps:
   - { kind: shell_command, id: build, name: Build, command: make }
   - { kind: composite, id: outer, name: Outer, uses: ping }
 ",
         &[
             (
                 "ping",
-                "id: ping\nname: Ping\nnodes:\n  - { kind: composite, id: to_pong, name: To pong, uses: pong }\n",
+                "id: ping\nname: Ping\nsteps:\n  - { kind: composite, id: to_pong, name: To pong, uses: pong }\n",
             ),
             (
                 "pong",
-                "id: pong\nname: Pong\nnodes:\n  - { kind: shell_command, id: hit, name: Hit, command: \"true\" }\n  - { kind: composite, id: back, name: Back, uses: ping }\n",
+                "id: pong\nname: Pong\nsteps:\n  - { kind: shell_command, id: hit, name: Hit, command: \"true\" }\n  - { kind: composite, id: back, name: Back, uses: ping }\n",
             ),
         ],
     );
@@ -431,7 +478,7 @@ fn step_ids_that_arent_identifiers_or_are_used_twice_keep_the_workflow_from_runn
     let workflow: WorkflowDef = serde_json::from_value(serde_json::json!({
         "id": "wf",
         "name": "Wf",
-        "nodes": [
+        "steps": [
             { "kind": "shell_command", "id": "a/../../x", "name": "Escape", "command": "true" },
             { "kind": "loop", "id": "Loop", "name": "Loop", "steps": [
                 { "kind": "shell_command", "id": "build", "name": "Build", "command": "true" },
@@ -482,20 +529,21 @@ fn step_ids_that_arent_identifiers_or_are_used_twice_keep_the_workflow_from_runn
 #[test]
 fn a_used_composites_problems_are_its_own_but_still_keep_a_run_from_starting() {
     let (catalog, workflow) = catalog_with(
-        "id: wf\nname: Wf\nnodes:\n  - { kind: composite, id: fix, name: Fix, uses: twice }\n",
+        "id: wf\nname: Wf\nsteps:\n  - { kind: composite, id: fix, name: Fix, uses: twice }\n",
         &[(
             "twice",
             "id: twice
 name: Twice
-nodes:
+steps:
   - kind: loop
     id: lp
     name: Lp
     repeat: fixed_count
-    on_exhausted: go_to_fallback_step
-    fallback: { kind: comment_on_issue, id: rescue, name: Rescue }
     steps:
       - { kind: shell_command, id: work, name: Work, command: \"true\" }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: rescue, name: Rescue }
   - { kind: shell_command, id: work, name: Work again, command: \"true\" }
 ",
         )],
@@ -520,20 +568,21 @@ nodes:
 }
 
 /// How a loop goes on once its last step is done, for each way it can end: another attempt, on
-/// after it, or what it does once it runs out of attempts.
+/// after it, or failing once it runs out of attempts (BRUK-170): to its `on_failure:`, after
+/// which the run fails or goes on after it, or with none, the run's failed end. A failure among
+/// its steps goes on in the attempt.
 #[test]
-fn a_loops_check_goes_back_on_or_to_what_it_does_once_out_of_attempts() {
+fn a_loops_check_goes_back_on_or_fails_once_out_of_attempts() {
     let loop_edges = |settings: &str| {
         let graph = compile(
             &format!(
                 "id: wf
 name: Wf
-nodes:
+steps:
   - kind: loop
     id: lp
     name: Lp
 {settings}
-    fallback: {{ kind: comment_on_issue, id: rescue, name: Rescue }}
     steps:
       - {{ kind: shell_command, id: work, name: Work, command: \"true\" }}
   - {{ kind: approval_gate, id: after, name: After }}
@@ -543,69 +592,87 @@ nodes:
         );
         (edges(&graph), messages(&graph))
     };
+    let handler = |then: &str| {
+        format!(
+            "    on_failure:\n      steps:\n        - {{ kind: comment_on_issue, id: rescue, name: Rescue }}\n{then}"
+        )
+    };
 
-    let (fails, problems) = loop_edges("    on_exhausted: fail_run");
+    let (fails, problems) = loop_edges("    max_attempts: 2");
     assert_eq!(
         fails,
         [
             "lp/work -Next-> lp",
+            "lp/work -Failure-> lp",
             "lp -LoopBack-> lp/work",
             "lp -LoopExit-> after",
+            "lp -Failure-> end:failed",
             "after -Approve-> end:ok",
+            "after -Failure-> end:failed",
         ]
     );
-    // A fallback it never goes to isn't part of what runs.
     assert_eq!(problems, Vec::<String>::new());
 
-    let (continues, _) = loop_edges("    on_exhausted: continue_next");
-    assert_eq!(
-        continues,
-        [
-            "lp/work -Next-> lp",
-            "lp -LoopBack-> lp/work",
-            "lp -LoopExit-> after",
-            "lp -Failure-> after",
-            "after -Approve-> end:ok",
-        ]
-    );
-
-    let (asks, _) = loop_edges("    on_exhausted: ask_approval\n    max_attempts: 2");
-    assert_eq!(
-        asks,
-        [
-            "lp/work -Next-> lp",
-            "lp -LoopBack-> lp/work",
-            "lp -Failure-> lp/lp_exhausted",
-            "lp -LoopExit-> after",
-            "lp/lp_exhausted -Approve-> after",
-            "after -Approve-> end:ok",
-        ]
-    );
-
-    let (falls_back, _) = loop_edges("    on_exhausted: go_to_fallback_step\n    max_attempts: 1");
+    let (falls_back, _) = loop_edges(&format!("    max_attempts: 1\n{}", handler("")));
     assert_eq!(
         falls_back,
         [
             "lp/work -Next-> lp",
-            "lp -Failure-> lp/rescue",
+            "lp/work -Failure-> lp",
+            "lp -Failure-> rescue",
             "lp -LoopExit-> after",
-            "lp/rescue -Next-> end:failed",
+            "rescue -Next-> end:failed",
+            "rescue -Failure-> end:failed",
             "after -Approve-> end:ok",
+            "after -Failure-> end:failed",
         ]
     );
 
-    // A loop of a fixed count passes at its last attempt, so it never goes to its fallback step,
-    // which never runs.
-    let (fixed, problems) =
-        loop_edges("    repeat: fixed_count\n    on_exhausted: go_to_fallback_step");
+    let (goes_on, _) = loop_edges(&handler("      then: continue\n"));
+    assert_eq!(
+        goes_on,
+        [
+            "lp/work -Next-> lp",
+            "lp/work -Failure-> lp",
+            "lp -LoopBack-> lp/work",
+            "lp -Failure-> rescue",
+            "lp -LoopExit-> after",
+            "rescue -Next-> after",
+            "rescue -Failure-> end:failed",
+            "after -Approve-> end:ok",
+            "after -Failure-> end:failed",
+        ]
+    );
+
+    // A handler with no steps goes on (or fails) at once.
+    let (at_once, _) = loop_edges("    on_failure: { then: continue }");
+    assert_eq!(
+        at_once,
+        [
+            "lp/work -Next-> lp",
+            "lp/work -Failure-> lp",
+            "lp -LoopBack-> lp/work",
+            "lp -LoopExit-> after",
+            "lp -Failure-> after",
+            "after -Approve-> end:ok",
+            "after -Failure-> end:failed",
+        ]
+    );
+
+    // A loop of a fixed count passes at its last attempt, so it never fails, and its handler
+    // never runs.
+    let (fixed, problems) = loop_edges(&format!("    repeat: fixed_count\n{}", handler("")));
     assert_eq!(
         fixed,
         [
             "lp/work -Next-> lp",
+            "lp/work -Failure-> lp",
             "lp -LoopBack-> lp/work",
             "lp -LoopExit-> after",
-            "lp/rescue -Next-> end:failed",
+            "rescue -Next-> end:failed",
+            "rescue -Failure-> end:failed",
             "after -Approve-> end:ok",
+            "after -Failure-> end:failed",
         ]
     );
     assert_eq!(
@@ -616,55 +683,151 @@ nodes:
     );
 }
 
+/// A failure goes to the nearest `on_failure:` outwards (BRUK-170): a step's own, then its
+/// composite's, then on out of the workflow. A handler step's failure goes on outwards past its
+/// handler, and in a loop's attempt every failure goes on in the attempt.
 #[test]
-fn a_step_nothing_leads_to_never_runs() {
-    let mut graph = compile(
+fn a_failure_goes_to_the_nearest_handler_outwards() {
+    let graph = compile(
         "id: wf
 name: Wf
-nodes:
-  - { kind: shell_command, id: one, name: One, command: \"true\" }
-  - { kind: shell_command, id: two, name: Two, command: \"true\" }
-  - { kind: shell_command, id: three, name: Three, command: \"true\" }
+steps:
+  - kind: composite
+    id: review
+    name: Review
+    uses: pair
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: tell, name: Tell }
+      then: continue
+  - kind: loop
+    id: fix
+    name: Fix
+    steps:
+      - kind: composite
+        id: inner
+        name: Inner
+        uses: pair
+        on_failure:
+          steps:
+            - { kind: shell_command, id: tidy, name: Tidy, command: \"true\" }
+      - { kind: fail, id: stop, name: Stop, message: Stopped }
+  - { kind: shell_command, id: last, name: Last, command: \"true\" }
 ",
-        &[],
+        &[(
+            "pair",
+            "id: pair
+name: Pair
+steps:
+  - kind: agent_task
+    id: look
+    name: Look
+    on_failure:
+      steps:
+        - { kind: shell_command, id: note, name: Note, command: \"true\" }
+      then: fail
+  - { kind: shell_command, id: check, name: Check, command: \"true\" }
+",
+        )],
     );
-    assert_eq!(graph.never_run(&BTreeMap::new()), []);
-    // As a `fail` step will leave the steps after it (BRUK-170).
-    graph.edges.retain(|edge| edge.from != NodeId(0));
+    assert_eq!(graph.problems(), []);
     assert_eq!(
-        graph
-            .never_run(&BTreeMap::new())
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
+        edges(&graph),
         [
-            "step 'Two' never runs: nothing in the workflow leads to it",
-            "step 'Three' never runs: nothing in the workflow leads to it",
+            // The look step's own handler, which goes on with the failure: to the composite's.
+            "review/look -Failure-> review/note",
+            "review/look -Next-> review/check",
+            "review/note -Next-> tell",
+            "review/note -Failure-> tell",
+            "review/check -Failure-> tell",
+            "review/check -Next-> fix/inner/look",
+            // The composite's handler goes on after it.
+            "tell -Next-> fix/inner/look",
+            "tell -Failure-> end:failed",
+            // In the loop, the inner composite's failure goes to its handler, then on in the
+            // attempt, whatever its `then:` says.
+            "fix/inner/look -Failure-> fix/inner/note",
+            "fix/inner/look -Next-> fix/inner/check",
+            "fix/inner/note -Next-> fix/tidy",
+            "fix/inner/note -Failure-> fix/tidy",
+            "fix/inner/check -Failure-> fix/tidy",
+            "fix/inner/check -Next-> fix/stop",
+            "fix/tidy -Next-> fix/stop",
+            "fix/tidy -Failure-> fix/stop",
+            "fix/stop -Failure-> fix",
+            "fix -LoopBack-> fix/inner/look",
+            "fix -LoopExit-> last",
+            "fix -Failure-> end:failed",
+            "last -Next-> end:ok",
+            "last -Failure-> end:failed",
         ]
     );
-    assert_eq!(planned(&graph), ["one"]);
+}
+
+/// A step nothing leads to never runs: one after a `fail` step (BRUK-170), unless the fail
+/// step's `on_failure:` goes on after it.
+#[test]
+fn a_step_nothing_leads_to_never_runs() {
+    let workflow = |handler: &str| {
+        compile(
+            &format!(
+                "id: wf
+name: Wf
+steps:
+  - {{ kind: shell_command, id: one, name: One, command: \"true\" }}
+  - {{ kind: fail, id: two, name: Two, message: Stop here{handler} }}
+  - {{ kind: shell_command, id: three, name: Three, command: \"true\" }}
+"
+            ),
+            &[],
+        )
+    };
+    let graph = workflow("");
+    assert_eq!(
+        messages(&graph),
+        ["step 'Three' never runs: nothing in the workflow leads to it"]
+    );
+    assert_eq!(planned(&graph), ["one", "two"]);
+    assert_eq!(
+        edges(&graph),
+        [
+            "one -Next-> two",
+            "one -Failure-> end:failed",
+            "two -Failure-> end:failed",
+            "three -Next-> end:ok",
+            "three -Failure-> end:failed",
+        ]
+    );
+
+    let goes_on = workflow(", on_failure: { then: continue }");
+    assert_eq!(goes_on.problems(), []);
+    assert_eq!(planned(&goes_on), ["one", "two"]);
+    assert!(edges(&goes_on).contains(&"two -Failure-> three".to_owned()));
 }
 
 /// A step output is read where it may be missing when the step that gives it doesn't always run
 /// first: it comes later, later in the loop both are in, after a composite that reads it, or only
-/// once a loop runs out of attempts.
+/// once a step or block fails.
 #[test]
 fn a_step_output_read_before_its_step_always_runs_may_be_missing() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - { kind: agent_task, id: plan, name: Plan, prompt: \"{{ steps.review.output }} {{ steps.plan.output }}\" }
   - kind: loop
     id: fix
     name: Fix
-    on_exhausted: ask_approval
     steps:
       - kind: agent_task
         id: patch
         name: Patch
         prompt: \"{{ steps.test.stderr }} {{ loop.previous.test.stderr }} {{ steps.plan.output }}\"
       - { kind: shell_command, id: test, name: Test, command: cargo test }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: report, name: Report, body: \"{{ steps.test.stderr }}\" }
+      then: continue
   - kind: composite
     id: check
     name: Check
@@ -673,7 +836,7 @@ nodes:
   - kind: agent_task
     id: review
     name: Review
-    prompt: \"{{ steps.test.stdout }} {{ steps.fix_exhausted.output }} {{ steps.check.report }}\"
+    prompt: \"{{ steps.test.stdout }} {{ steps.report.output }} {{ steps.check.report }}\"
 ",
         &[(
             "checks",
@@ -681,7 +844,7 @@ nodes:
 name: Checks
 inputs: { notes: { required: false } }
 outputs: { report: \"{{ steps.lint.stdout }}\" }
-nodes:
+steps:
   - { kind: shell_command, id: lint, name: Lint, command: \"true\" }
 ",
         )],
@@ -700,7 +863,7 @@ nodes:
             may_be_missing("Plan", "steps.plan.output", "Plan"),
             may_be_missing("Patch", "steps.test.stderr", "Test"),
             may_be_missing("Check", "steps.review.output", "Review"),
-            may_be_missing("Review", "steps.fix_exhausted.output", "Fix exhausted"),
+            may_be_missing("Review", "steps.report.output", "Report"),
         ]
     );
     assert_eq!(
@@ -714,12 +877,13 @@ nodes:
         && problem.step().is_none()));
 }
 
-/// A composite's outputs are read once its steps are done, so one read from its fallback step,
-/// which runs only once its loop runs out of attempts (and the run then fails), may be missing.
+/// A composite's outputs are read once its steps are done, so one read from a loop's
+/// `on_failure:` step, which runs only once the loop runs out of attempts (and the run then
+/// fails), may be missing.
 #[test]
 fn a_composites_outputs_read_where_they_may_be_missing() {
     let (catalog, _) = catalog_with(
-        "id: wf\nname: Wf\nnodes:\n  - { kind: composite, id: fix, name: Fix, uses: retry }\n",
+        "id: wf\nname: Wf\nsteps:\n  - { kind: composite, id: fix, name: Fix, uses: retry }\n",
         &[(
             "retry",
             "id: retry
@@ -728,14 +892,15 @@ outputs:
   log: \"{{ steps.test.stdout }}\"
   report: \"{{ steps.report.output }}\"
   outer: \"{{ steps.plan.output }}\"
-nodes:
+steps:
   - kind: loop
     id: lp
     name: Lp
-    on_exhausted: go_to_fallback_step
-    fallback: { kind: comment_on_issue, id: report, name: Report, body: \"{{ steps.test.stderr }}\" }
     steps:
       - { kind: shell_command, id: test, name: Test, command: \"true\" }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: report, name: Report, body: \"{{ steps.test.stderr }}\" }
 ",
         )],
     );
@@ -749,12 +914,87 @@ nodes:
     );
 }
 
+/// A step output read after its step's `on_failure:` goes on with `then: continue` may be missing
+/// (BRUK-170): the step may have failed. The handler's own steps read it, which is what they're
+/// for, and a loop's attempt goes on past any failure, so neither is warned about; a `then:`
+/// directly inside a loop, which does nothing, is.
+#[test]
+fn reading_a_step_that_may_have_failed_and_then_inside_a_loop_are_warnings() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: shell_command
+    id: build
+    name: Build
+    command: make
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: tell, name: Tell, body: \"{{ steps.build.stderr }}\" }
+      then: continue
+  - { kind: comment_on_issue, id: after, name: After, body: \"{{ steps.build.stdout }}\" }
+  - kind: loop
+    id: fix
+    name: Fix
+    steps:
+      - kind: shell_command
+        id: test
+        name: Test
+        command: cargo test
+        on_failure:
+          steps:
+            - { kind: comment_on_issue, id: note, name: Note, body: \"{{ steps.test.stderr }}\" }
+          then: fail
+      - { kind: comment_on_issue, id: next, name: Next, body: \"{{ steps.test.stderr }}\" }
+",
+        &[],
+    );
+    assert_eq!(
+        graph.problems(),
+        [
+            GraphProblem::ThenInLoop {
+                step: "test".to_owned(),
+                name: "Test".to_owned(),
+            },
+            GraphProblem::Output(StepOutputProblem::MayHaveFailed {
+                reader: "step 'After'".to_owned(),
+                expression: "steps.build.stdout".to_owned(),
+                step: "Build".to_owned(),
+            }),
+        ]
+    );
+    assert_eq!(
+        messages(&graph),
+        [
+            "step 'Test': `then:` has no effect directly inside a loop; the loop judges the attempt",
+            "step 'After' reads '{{ steps.build.stdout }}' where it may be missing: step 'Build' may have failed, and its `on_failure:` goes on with `then: continue`",
+        ]
+    );
+    assert!(
+        graph
+            .problems()
+            .iter()
+            .all(|problem| problem.severity() == DiagnosticSeverity::Warning)
+    );
+    assert_eq!(graph.refusal(), None);
+    // Directly in the loop, the handler goes on in the attempt whatever it says.
+    let test = graph.node_at(&"fix/test".parse().unwrap()).unwrap();
+    let handler = graph.handler_of(Handles::Node(test)).unwrap();
+    assert!(matches!(
+        graph.region(handler).kind,
+        RegionKind::Handler {
+            then: HandlerThen::Continue,
+            ..
+        }
+    ));
+}
+
 #[test]
 fn a_module_steps_outputs_are_checked_against_what_its_type_declares() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - { kind: comment_on_issue, id: early, name: Early, body: \"{{ steps.post.message_id }}\" }
   - { kind: module_step, id: post, name: Post, uses: acme.chat/post }
   - { kind: comment_on_issue, id: note, name: Note, body: \"{{ steps.post.mesage_id }} {{ steps.post.message_id }}\" }
@@ -783,12 +1023,20 @@ nodes:
 }
 
 /// The diagram's items, each as one line: a step by its path, a block as `[kind path: …]` with
-/// its rows, and a loop's `passes when` and what it does once out of attempts.
+/// its rows and a loop's `passes when`, and each with its `on_failure:`.
 fn draw(items: &[DiagramItem]) -> Vec<String> {
     items
         .iter()
         .map(|item| match item {
-            DiagramItem::Step(step) => step.path.to_string(),
+            DiagramItem::Step(step) => match &step.on_failure {
+                Some(handler) => format!(
+                    "{} (on failure {} then {:?})",
+                    step.path,
+                    draw(&handler.steps).join(", "),
+                    handler.then
+                ),
+                None => step.path.to_string(),
+            },
             DiagramItem::Block(block) => {
                 let rows: Vec<String> = block.rows.iter().map(|row| draw(row).join(", ")).collect();
                 let mut drawn = match &block.kind {
@@ -841,7 +1089,7 @@ fn straight_through(items: &[DiagramItem]) -> Vec<String> {
 }
 
 /// The fix-issue workflow's diagram, from its graph (BRUK-168): its composites and the loop in
-/// one of them as blocks with their steps inside, the loop's fallback step as what runs once it
+/// one of them as blocks with their steps inside, the loop's `on_failure:` as what runs once it
 /// runs out of attempts, each step with its title, kind and who runs it.
 #[test]
 fn the_fix_issue_workflow_draws_its_composites_and_loop_as_blocks() {
@@ -855,7 +1103,7 @@ fn the_fix_issue_workflow_draws_its_composites_and_loop_as_blocks() {
             "read_plan",
             "[composite fix_loop uses fix-until-tests-pass: [loop fix_loop/fix_loop max 5, passes \
              when steps.run_tests.exit_code = 0: fix_loop/fix_loop/implement, \
-             fix_loop/fix_loop/run_tests; on failure fix_loop/fix_loop/report_failure then Fail]]",
+             fix_loop/fix_loop/run_tests; on failure fix_loop/report_failure then Fail]]",
             "[composite review_pr uses review-and-open-pr: review_pr/review_gate, review_pr/open_pr]",
         ]
     );
@@ -887,38 +1135,33 @@ fn every_built_in_workflow_draws_the_steps_a_run_plans_in_order() {
     }
 }
 
-/// A loop's block says when an attempt passes and what happens once it runs out of attempts: its
-/// fallback step and then the run fails, its gate and then the run goes on, the run going on at
-/// once, or nothing for a loop that fails the run or never runs out (BRUK-168).
+/// A loop's block says when an attempt passes, and its `on_failure:` what happens once it runs
+/// out of attempts: its steps and then the run fails, the run going on at once, or nothing for a
+/// loop that fails the run or never runs out (BRUK-168, BRUK-170).
 #[test]
 fn a_loops_block_says_when_an_attempt_passes_and_what_happens_once_it_runs_out() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - kind: loop
     id: rescue
     name: Rescue
     max_attempts: 2
-    on_exhausted: go_to_fallback_step
-    fallback: { kind: comment_on_issue, id: report, name: Report, body: Ran out }
     exit_conditions:
       - { step: test, field: exit_code, operator: equals, expected: \"0\" }
       - { step: test, field: stdout, operator: contains, expected: ok }
     steps:
       - { kind: shell_command, id: test, name: Test, command: cargo test }
-  - kind: loop
-    id: ask
-    name: Ask
-    on_exhausted: ask_approval
-    steps:
-      - { kind: shell_command, id: poll, name: Poll, command: \"true\" }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: report, name: Report, body: Ran out }
   - kind: loop
     id: go_on
     name: Go on
-    on_exhausted: continue_next
     steps:
       - { kind: shell_command, id: try_it, name: Try it, command: \"true\" }
+    on_failure: { then: continue }
   - kind: loop
     id: give_up
     name: Give up
@@ -929,7 +1172,6 @@ nodes:
     name: Thrice
     repeat: fixed_count
     max_attempts: 3
-    on_exhausted: continue_next
     steps:
       - { kind: shell_command, id: again, name: Again, command: \"true\" }
 ",
@@ -939,14 +1181,85 @@ nodes:
         draw(&graph.diagram().items),
         [
             "[loop rescue max 2, passes when steps.test.exit_code = 0 && steps.test.stdout ~ ok: \
-             rescue/test; on failure rescue/report then Fail]",
-            "[loop ask max 3, passes when its last step succeeds: ask/poll; on failure \
-             ask/ask_exhausted then Continue]",
+             rescue/test; on failure report then Fail]",
             "[loop go_on max 3, passes when its last step succeeds: go_on/try_it; on failure  then \
              Continue]",
             "[loop give_up max 3, passes when its last step succeeds: give_up/once]",
             "[loop thrice max 3, passes when -: thrice/again]",
         ]
+    );
+}
+
+/// A step's or block's `on_failure:` draws with it, under it (BRUK-170), saying how the run goes
+/// on once it's done: directly in a loop, the attempt goes on, whatever its `then:` says. A
+/// `fail` step draws as one.
+#[test]
+fn steps_and_blocks_draw_their_handlers_with_them() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: shell_command
+    id: build
+    name: Build
+    command: make
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: tell, name: Tell, body: Broke }
+      then: continue
+  - kind: composite
+    id: review
+    name: Review
+    uses: pair
+    on_failure:
+      steps:
+        - { kind: fail, id: stop, name: Stop, message: Review failed }
+  - kind: loop
+    id: fix
+    name: Fix
+    steps:
+      - kind: shell_command
+        id: test
+        name: Test
+        command: cargo test
+        on_failure:
+          steps:
+            - { kind: shell_command, id: tidy, name: Tidy, command: \"true\" }
+          then: fail
+",
+        &[(
+            "pair",
+            "id: pair\nname: Pair\nsteps:\n  - { kind: agent_task, id: look, name: Look }\n",
+        )],
+    );
+    let diagram = graph.diagram();
+    assert_eq!(
+        draw(&diagram.items),
+        [
+            "build (on failure tell then Continue)",
+            "[composite review uses pair: review/look; on failure stop then Fail]",
+            "[loop fix max 3, passes when its last step succeeds: fix/test (on failure fix/tidy then \
+             Continue)]",
+        ]
+    );
+    let DiagramItem::Block(review) = &diagram.items[1] else {
+        panic!("a block");
+    };
+    let Some(DiagramItem::Step(stop)) = review.on_failure.as_ref().map(|h| &h.steps[0]) else {
+        panic!("a step");
+    };
+    assert_eq!(stop.title, "Stop");
+    assert_eq!(stop.step_kind, "fail");
+    assert_eq!(stop.actor_badge, "Fail");
+    assert_eq!(
+        messages(&graph),
+        ["step 'Test': `then:` has no effect directly inside a loop; the loop judges the attempt"]
+    );
+    // It reads back as it was saved, handlers and all.
+    let saved = serde_json::to_string(&diagram).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WorkflowDiagram>(&saved).unwrap(),
+        diagram
     );
 }
 
@@ -957,7 +1270,7 @@ fn blocks_draw_inside_the_blocks_they_are_in() {
     let graph = compile(
         "id: wf
 name: Wf
-nodes:
+steps:
   - kind: loop
     id: outer
     name: Outer
@@ -976,7 +1289,7 @@ nodes:
             "pair",
             "id: pair
 name: Pair
-nodes:
+steps:
   - kind: loop
     id: again
     name: Again

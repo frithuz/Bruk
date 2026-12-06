@@ -122,7 +122,7 @@ fn a_run_gets_the_inputs_it_was_given_with_defaults_and_its_issue() {
         "id: wf\nname: Ship it\n",
         "inputs:\n  bug:\n    type: issue\n  target:\n    required: true\n",
         "  mode:\n    required: true\n    default: fast\n  note: {}\n",
-        "nodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+        "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
     ));
 
     let start = resolve_run_inputs(
@@ -203,7 +203,7 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
     let fix = workflow_from(concat!(
         "id: wf\nname: Fix it\ninputs:\n  issue:\n    type: issue\n    required: true\n",
         "  test_command:\n    required: true\n    default: cargo test\n",
-        "nodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+        "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
     ));
     let start = resolve_run_inputs(&fix, RunInputs::Issue(42), issue_42).unwrap();
     assert_eq!(start.issue_number, Some(42));
@@ -211,7 +211,7 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
 
     let needs_more = workflow_from(concat!(
         "id: wf\nname: Release\ninputs:\n  issue:\n    type: issue\n  version:\n    required: true\n",
-        "nodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+        "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
     ));
     let refused = resolve_run_inputs(&needs_more, RunInputs::Issue(42), issue_42).unwrap_err();
     assert!(refused.item_waits());
@@ -222,7 +222,7 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
 
     let no_issue_input = workflow_from(concat!(
         "id: wf\nname: Review\ninputs:\n  prompt:\n    required: true\n",
-        "nodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+        "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
     ));
     let refused = resolve_run_inputs(&no_issue_input, RunInputs::Issue(42), issue_42).unwrap_err();
     assert!(
@@ -236,7 +236,7 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
 #[test]
 fn a_workflow_switched_off_or_a_new_draft_starts_no_run() {
     let mut workflow = workflow_from(
-        "id: wf\nname: Ship it\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+        "id: wf\nname: Ship it\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
     );
     let mut settings = factory_config::ProjectSettings::empty("web", "/tmp/web", "main");
     assert!(!workflow_switched_off(Some(&settings), &workflow));
@@ -528,7 +528,7 @@ fn agent_check_stops_at_a_composite_that_uses_itself() {
     std::fs::create_dir_all(&composites).unwrap();
     std::fs::write(
         composites.join("again.yaml"),
-        "id: again\nname: Again\nnodes:\n  - kind: shell_command\n    id: touch\n    name: Touch\n    command: \"true\"\n  - kind: composite\n    id: recurse\n    name: Recurse\n    uses: again\n",
+        "id: again\nname: Again\nsteps:\n  - kind: shell_command\n    id: touch\n    name: Touch\n    command: \"true\"\n  - kind: composite\n    id: recurse\n    name: Recurse\n    uses: again\n",
     )
     .unwrap();
     let catalog = BrukCatalog::load_for_project(temp.path());
@@ -545,6 +545,7 @@ fn agent_check_stops_at_a_composite_that_uses_itself() {
                 name: "Outer".to_owned(),
                 uses: "again".to_owned(),
                 with: BTreeMap::new(),
+                on_failure: None,
             },
         )],
         max_concurrent_subagents: None,
@@ -1372,8 +1373,9 @@ fn a_chat_whose_agent_isnt_added_is_frozen_sends_nothing_and_starts_fresh_with_o
 
 /// A workflow is held back from new runs (BRUK-106) while a step a run of it will definitely reach
 /// can't run, with its agent as the step, its agent definition and the project's settings resolve
-/// it; one with no agent step never is, and nor is one whose only agent step is a loop's fallback
-/// step, which a run goes to only once the loop runs out of attempts (BRUK-169). What it says names the step, what can't be reached and what lets it run,
+/// it; one with no agent step never is, and nor is one whose only agent step is a loop's
+/// `on_failure:` step, which a run goes to only once the loop runs out of attempts (BRUK-169,
+/// BRUK-170). What it says names the step, what can't be reached and what lets it run,
 /// in the words a held run uses, and the work queue knows which of its waiting issues' workflows
 /// are held back.
 #[test]
@@ -1391,17 +1393,17 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
     std::fs::create_dir_all(&workflows_dir).unwrap();
     std::fs::write(
         workflows_dir.join("review.yaml"),
-        "id: review\nname: Review it\ninputs:\n  issue:\n    type: issue\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n  - kind: loop\n    id: fix\n    name: Fix\n    steps:\n      - kind: agent_task\n        id: plan\n        name: Plan\n",
+        "id: review\nname: Review it\ninputs:\n  issue:\n    type: issue\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n  - kind: loop\n    id: fix\n    name: Fix\n    steps:\n      - kind: agent_task\n        id: plan\n        name: Plan\n",
     )
     .unwrap();
     std::fs::write(
         workflows_dir.join("build.yaml"),
-        "id: build\nname: Build only\ninputs:\n  issue:\n    type: issue\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n",
+        "id: build\nname: Build only\ninputs:\n  issue:\n    type: issue\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n",
     )
     .unwrap();
     std::fs::write(
         workflows_dir.join("rescue.yaml"),
-        "id: rescue\nname: Rescue it\nnodes:\n  - kind: loop\n    id: fix\n    name: Fix\n    on_exhausted: go_to_fallback_step\n    fallback:\n      kind: agent_task\n      id: rescue\n      name: Rescue\n    steps:\n      - kind: shell_command\n        id: test\n        name: Test\n        command: make test\n",
+        "id: rescue\nname: Rescue it\nsteps:\n  - kind: loop\n    id: fix\n    name: Fix\n    steps:\n      - kind: shell_command\n        id: test\n        name: Test\n        command: make test\n    on_failure:\n      steps:\n        - kind: agent_task\n          id: rescue\n          name: Rescue\n",
     )
     .unwrap();
     let catalog = BrukCatalog::load_for_project(&root);
@@ -2284,6 +2286,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                     node: factory_workflows::NodePath::new().child("review"),
                     scopes: vec![Default::default()],
                     loops: Vec::new(),
+                    failures: Vec::new(),
                 }],
                 next_step_index: 1,
                 total_tokens: 120,

@@ -67,7 +67,8 @@ struct Placer<'r> {
 
 impl Placer<'_> {
     /// Places the run's steps `window` (their places among the view's steps, in the order they
-    /// started) over `items`.
+    /// started) over `items`, and over each one's `on_failure:` steps (BRUK-170), which are beside
+    /// it, in the block it is in.
     fn place(&mut self, items: &[DiagramItem], window: &[usize]) {
         for item in items {
             match item {
@@ -89,35 +90,27 @@ impl Placer<'_> {
                     self.block(block, &inside);
                 }
             }
+            if let Some(handler) = item.on_failure() {
+                self.place(&handler.steps, window);
+            }
         }
     }
 
-    fn block(&mut self, block: &DiagramBlock, inside: &[usize]) {
-        let handler = block
-            .on_failure
-            .as_ref()
-            .map_or(&[][..], |handler| handler.steps.as_slice());
-        let (handled, body): (Vec<usize>, Vec<usize>) = inside.iter().partition(|&&index| {
-            handler
-                .iter()
-                .any(|item| item.holds(&self.steps[index].node_path))
-        });
-        self.place(handler, &handled);
-
+    fn block(&mut self, block: &DiagramBlock, body: &[usize]) {
         let started = body
             .iter()
             .any(|&index| self.steps[index].status != RunStepStatus::Queued);
         let attempts = match block.kind {
             BlockKind::Loop { .. } if started => {
                 let row = block.rows.first().map_or(&[][..], Vec::as_slice);
-                split_attempts(row, &body, self.steps)
+                split_attempts(row, body, self.steps)
             }
             // A loop that hasn't started shows the steps the run plans, as any block does.
             _ => Vec::new(),
         };
         if attempts.is_empty() {
             for row in &block.rows {
-                self.place(row, &body);
+                self.place(row, body);
             }
             return;
         }
@@ -152,7 +145,8 @@ impl Placer<'_> {
 /// The runs `body` of the steps of a loop whose steps are `row`, split into its attempts, oldest
 /// first: an attempt ends where one of its steps comes again, or one comes that is before the
 /// one that ran last. The steps of a loop inside it can come again in one attempt; the steps of a
-/// composite inside it count as where they are in it.
+/// composite inside it count as where they are in it, and a step's or block's `on_failure:`
+/// steps as right after it.
 fn split_attempts(row: &[DiagramItem], body: &[usize], steps: &[RunStepDetail]) -> Vec<Vec<usize>> {
     let mut attempts: Vec<Vec<usize>> = Vec::new();
     let mut last: Option<Vec<usize>> = None;
@@ -178,20 +172,33 @@ fn split_attempts(row: &[DiagramItem], body: &[usize], steps: &[RunStepDetail]) 
 /// Where the step at `path` is among `items`: its place at each level down to it, and whether it
 /// can come again there, being in a loop inside them. `None` when it isn't among them.
 fn place_in(items: &[DiagramItem], path: &NodePath) -> Option<(Vec<usize>, bool)> {
-    items.iter().enumerate().find_map(|(at, item)| match item {
-        DiagramItem::Step(step) => (step.path == *path).then(|| (vec![at], false)),
-        DiagramItem::Block(block) if path.is_within(&block.path) => match block.kind {
-            BlockKind::Loop { .. } => Some((vec![at], true)),
-            BlockKind::Composite { .. } => {
-                block.rows.iter().enumerate().find_map(|(row, items)| {
-                    let (inner, repeats) = place_in(items, path)?;
-                    let mut place = vec![at, row];
-                    place.extend(inner);
-                    Some((place, repeats))
-                })
-            }
-        },
-        DiagramItem::Block(_) => None,
+    items.iter().enumerate().find_map(|(at, item)| {
+        let own = match item {
+            DiagramItem::Step(step) => (step.path == *path).then(|| (vec![at], false)),
+            DiagramItem::Block(block) if path.is_within(&block.path) => match block.kind {
+                BlockKind::Loop { .. } => Some((vec![at], true)),
+                BlockKind::Composite { .. } => {
+                    block.rows.iter().enumerate().find_map(|(row, items)| {
+                        let (inner, repeats) = place_in(items, path)?;
+                        let mut place = vec![at, row];
+                        place.extend(inner);
+                        Some((place, repeats))
+                    })
+                }
+            },
+            DiagramItem::Block(_) => None,
+        };
+        own.or_else(|| {
+            let (inner, repeats) = place_in(&item.on_failure()?.steps, path)?;
+            // After the step, or after the block's rows.
+            let after = match item {
+                DiagramItem::Step(_) => 0,
+                DiagramItem::Block(block) => block.rows.len(),
+            };
+            let mut place = vec![at, after];
+            place.extend(inner);
+            Some((place, repeats))
+        })
     })
 }
 
@@ -238,16 +245,17 @@ mod tests {
 
     const LOOP: &str = "id: wf
 name: Wf
-nodes:
+steps:
   - { kind: shell_command, id: first, name: First, command: \"true\" }
   - kind: loop
     id: fix
     name: Fix
-    on_exhausted: go_to_fallback_step
-    fallback: { kind: comment_on_issue, id: report, name: Report, body: Ran out }
     steps:
       - { kind: agent_task, id: patch, name: Patch }
       - { kind: shell_command, id: test, name: Test, command: cargo test }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: report, name: Report, body: Ran out }
   - { kind: shell_command, id: last, name: Last, command: \"true\" }
 ";
 
@@ -268,13 +276,13 @@ nodes:
         assert_eq!(
             shows(
                 &run_path,
-                &["first", "fix/patch", "fix/test", "fix/report", "last"]
+                &["first", "fix/patch", "fix/test", "report", "last"]
             ),
             [
                 ("first", Some(0)),
                 ("fix/patch", Some(1)),
                 ("fix/test", Some(2)),
-                ("fix/report", None),
+                ("report", None),
                 ("last", Some(3)),
             ]
         );
@@ -337,10 +345,11 @@ nodes:
         );
     }
 
-    /// A loop's fallback step is its own, beside its attempts: it shows whichever attempt the loop
-    /// does, and the run going on after it never reached the last step.
+    /// A loop's `on_failure:` steps are beside it, not in its attempts (BRUK-170): they show
+    /// whichever attempt the loop does, and the run that failed after them never reached the last
+    /// step.
     #[test]
-    fn a_loops_fallback_step_shows_beside_its_attempts() {
+    fn a_loops_on_failure_steps_show_beside_its_attempts() {
         let run = run_of(
             LOOP,
             &[
@@ -351,14 +360,14 @@ nodes:
                 ("fix/test", Failed),
                 ("fix/patch", Done),
                 ("fix/test", Failed),
-                ("fix/report", Done),
+                ("report", Done),
             ],
         );
         for selected in [1, 7] {
             let run_path = run.path_over_diagram(selected);
             assert_eq!(
-                shows(&run_path, &["fix/report", "last"]),
-                [("fix/report", Some(7)), ("last", None)]
+                shows(&run_path, &["report", "last"]),
+                [("report", Some(7)), ("last", None)]
             );
             assert_eq!(
                 run_path.attempts(&path("fix")).map(|a| a.picks.clone()),
@@ -381,6 +390,66 @@ nodes:
         );
     }
 
+    /// A step's `on_failure:` steps are beside it (BRUK-170): in a loop, they are part of the
+    /// attempt of the step they handle, right after it.
+    #[test]
+    fn a_steps_on_failure_steps_show_in_the_attempt_of_the_step_they_handle() {
+        let run = run_of(
+            "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    steps:
+      - { kind: agent_task, id: patch, name: Patch }
+      - kind: shell_command
+        id: test
+        name: Test
+        command: cargo test
+        on_failure:
+          steps:
+            - { kind: shell_command, id: tidy, name: Tidy, command: \"true\" }
+  - { kind: shell_command, id: last, name: Last, command: \"true\" }
+",
+            &[
+                ("fix/patch", Done),
+                ("fix/test", Failed),
+                ("fix/tidy", Done),
+                ("fix/patch", Done),
+                ("fix/test", Done),
+                ("last", Running),
+            ],
+        );
+        let first = run.path_over_diagram(2);
+        assert_eq!(
+            first.attempts(&path("fix")),
+            Some(&LoopAttempts {
+                picks: vec![2, 3],
+                shown: 0,
+            })
+        );
+        assert_eq!(
+            shows(&first, &["fix/patch", "fix/test", "fix/tidy"]),
+            [
+                ("fix/patch", Some(0)),
+                ("fix/test", Some(1)),
+                ("fix/tidy", Some(2)),
+            ]
+        );
+        let latest = run.path_over_diagram(5);
+        assert_eq!(latest.attempts(&path("fix")).unwrap().shown, 1);
+        assert_eq!(
+            shows(&latest, &["fix/patch", "fix/test", "fix/tidy", "last"]),
+            [
+                ("fix/patch", Some(3)),
+                ("fix/test", Some(4)),
+                ("fix/tidy", None),
+                ("last", Some(5)),
+            ]
+        );
+    }
+
     /// The steps of a composite inside a loop start a new attempt where one of them comes again,
     /// and the steps of a loop inside a loop come again within one attempt of the outer loop.
     #[test]
@@ -388,7 +457,7 @@ nodes:
         let run = run_of(
             "id: wf
 name: Wf
-nodes:
+steps:
   - kind: loop
     id: outer
     name: Outer

@@ -1,12 +1,11 @@
 //! Visual Workflow Editor page: breadcrumb header with unsaved badge & actions,
-//! left step-types palette, centered visual flow canvas with loop & fallback branch,
+//! left step-types palette, centered visual flow canvas with loops and `on_failure:` handlers,
 //! and contextual right-hand inspector matching `13 WorkflowEditor.png`.
 
 use factory_config::PreferencesTab;
-use factory_types::{
-    ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
-};
+use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 use factory_ui_common::settings_form::{SettingsForm, SettingsFormState};
+use factory_workflows::graph::{BlockKind, DiagramHandler, DiagramItem, HandlerThen};
 use factory_workflows::{
     EditorLoopBlock, EditorSelection, EditorStep, LoopExitCondition, ModuleStepType,
     PaletteCategory, SpineItem, StepTypeKind, WorkflowEditorDocument,
@@ -23,7 +22,8 @@ use crate::run_form::run_form_card;
 const PALETTE_WIDTH: f32 = 252.0;
 const INSPECTOR_WIDTH: f32 = 316.0;
 const CANVAS_FLOW_WIDTH: f32 = 564.0;
-const FALLBACK_BRANCH_WIDTH: f32 = 186.0;
+/// How far a step's or block's `on_failure:` card sits in from the left of the spine.
+const HANDLER_INDENT: f32 = 36.0;
 
 // --- Top Header Bar (Full-Width Editor Mode) --------------------------------------------
 
@@ -1043,15 +1043,13 @@ fn inputs_header_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
 }
 
 /// The workflow's steps top to bottom, laid out from its diagram as the run view draws a run's
-/// (BRUK-168): each loop with its steps inside, and its fallback step beside the steps after it.
+/// (BRUK-168): each loop with its steps inside, and each step or loop with its `on_failure:`
+/// handler under it (BRUK-170).
 fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
-    let items = doc.spine();
     let mut spine = view().w_full().gap(px(0.0));
-    let mut idx = 0;
-
-    while idx < items.len() {
-        match &items[idx] {
-            SpineItem::Step(step) => {
+    for item in &doc.spine() {
+        match item {
+            SpineItem::Step { step, on_failure } => {
                 let number = doc.step_number(&step.id).unwrap_or(1);
                 let is_selected = doc.selected == EditorSelection::Step(step.id.clone());
                 spine = spine.child(vertical_connector(18.0)).child(step_card(
@@ -1059,53 +1057,21 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
                     number,
                     is_selected,
                 ));
-                idx += 1;
+                if let Some(handler) = on_failure {
+                    spine = spine.child(on_failure_card(&step.id, handler));
+                }
             }
             SpineItem::Loop {
                 block,
                 steps,
-                fallback,
+                on_failure,
             } => {
                 let is_loop_selected = doc.selected == EditorSelection::Loop(block.id.clone());
                 spine = spine
                     .child(vertical_connector(18.0))
                     .child(loop_container_card(doc, block, steps, is_loop_selected));
-
-                // Collect any immediately trailing steps so they align cleanly beside the
-                // right-hand `If out of attempts` fallback branch, matching `13 WorkflowEditor.png`.
-                let mut trailing_steps: Vec<&EditorStep> = Vec::new();
-                let mut lookahead = idx + 1;
-                while let Some(SpineItem::Step(next_step)) = items.get(lookahead) {
-                    trailing_steps.push(next_step);
-                    lookahead += 1;
-                }
-
-                if *fallback && !trailing_steps.is_empty() {
-                    let is_last_segment = lookahead == items.len();
-                    spine = spine.child(post_loop_split_section(
-                        doc,
-                        block,
-                        &trailing_steps,
-                        is_last_segment,
-                    ));
-                    idx = lookahead;
-                    if is_last_segment {
-                        return spine;
-                    }
-                } else {
-                    if *fallback {
-                        let is_fb_selected =
-                            doc.selected == EditorSelection::Fallback(block.id.clone());
-                        spine = spine.child(
-                            view().w_full().flex_row().justify_end().child(
-                                view()
-                                    .w(px(FALLBACK_BRANCH_WIDTH))
-                                    .child(amber_connector(14.0))
-                                    .child(fallback_branch_card(block, is_fb_selected)),
-                            ),
-                        );
-                    }
-                    idx += 1;
+                if let Some(handler) = on_failure {
+                    spine = spine.child(on_failure_card(&block.id, handler));
                 }
             }
         }
@@ -1120,45 +1086,95 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
     )
 }
 
-fn post_loop_split_section(
-    doc: &WorkflowEditorDocument,
-    block: &EditorLoopBlock,
-    trailing_steps: &[&EditorStep],
-    include_add_button: bool,
-) -> impl IntoElement {
-    let mut left_col = view().flex_1().min_w(px(0.0)).gap(px(0.0));
-    for step in trailing_steps {
-        let number = doc.step_number(&step.id).unwrap_or(1);
-        let is_selected = doc.selected == EditorSelection::Step(step.id.clone());
-        left_col =
-            left_col
-                .child(vertical_connector(16.0))
-                .child(step_card(step, number, is_selected));
-    }
-    if include_add_button {
-        left_col = left_col.child(
+/// The `on_failure:` handler of the step or loop `owner`, under it (BRUK-170): the steps that run
+/// once it fails (for a loop, once it runs out of attempts), and how the run goes on after them.
+/// The editor shows it as the workflow file has it; it is edited there.
+fn on_failure_card(owner: &str, handler: &DiagramHandler) -> impl IntoElement {
+    let then = match (handler.then, handler.steps.is_empty()) {
+        (HandlerThen::Fail, true) => "The failure goes on.",
+        (HandlerThen::Fail, false) => "Then the failure goes on.",
+        (HandlerThen::Continue, true) => "The run goes on.",
+        (HandlerThen::Continue, false) => "Then the run goes on.",
+    };
+    let mut steps_col = view().w_full().gap(px(4.0));
+    for item in &handler.steps {
+        let (title, badge) = match item {
+            DiagramItem::Step(step) => (step.title.clone(), step.actor_badge.clone()),
+            DiagramItem::Block(block) => (
+                block.title.clone(),
+                match block.kind {
+                    BlockKind::Loop { .. } => "Loop".to_owned(),
+                    BlockKind::Composite { .. } => "Composite".to_owned(),
+                },
+            ),
+        };
+        steps_col = steps_col.child(
             view()
                 .w_full()
+                .flex_row()
                 .items_center()
-                .pt(px(16.0))
-                .child(add_step_canvas_button()),
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(title)
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(5.5))
+                        .border_1()
+                        .border_color(palette::editor_fallback_border())
+                        .child(
+                            text(badge)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::text_muted()),
+                        ),
+                ),
         );
     }
 
-    let is_fb_selected = doc.selected == EditorSelection::Fallback(block.id.clone());
-    let right_col = view()
-        .w(px(FALLBACK_BRANCH_WIDTH))
-        .flex_shrink_0()
-        .child(amber_connector(16.0))
-        .child(fallback_branch_card(block, is_fb_selected));
-
     view()
         .w_full()
-        .flex_row()
-        .items_start()
-        .gap(px(14.0))
-        .child(left_col)
-        .child(right_col)
+        .pl(px(HANDLER_INDENT))
+        .child(amber_connector(10.0))
+        .child(
+            view()
+                .test_id(&format!("wfe-on-failure-{owner}"))
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .gap(px(6.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette::editor_fallback_border())
+                .bg(palette::editor_fallback_bg())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icons::alert_circle(palette::editor_unsaved_text()))
+                        .child(
+                            text("On failure")
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::editor_unsaved_text()),
+                        ),
+                )
+                .child(steps_col)
+                .child(
+                    text(then)
+                        .text_size(px(11.0))
+                        .text_color(palette::text_muted()),
+                ),
+        )
 }
 
 fn vertical_connector(height: f32) -> impl IntoElement {
@@ -1280,22 +1296,24 @@ fn step_card(step: &EditorStep, number: u32, is_selected: bool) -> impl IntoElem
 fn loop_container_card(
     doc: &WorkflowEditorDocument,
     block: &EditorLoopBlock,
-    steps: &[&EditorStep],
+    steps: &[(&EditorStep, Option<DiagramHandler>)],
     is_selected: bool,
 ) -> impl IntoElement {
     let loop_id_header = block.id.clone();
     let loop_id_footer = block.id.clone();
     let test_id = format!("wfe-node-{}", block.id);
-    let (exhausted_prefix, exhausted_target) = block.exhausted_prefix_and_target();
 
     let mut inner_steps_col = view().flex_1().min_w(px(0.0)).gap(px(0.0));
-    for (idx, child_step) in steps.iter().enumerate() {
+    for (idx, (child_step, on_failure)) in steps.iter().enumerate() {
         if idx > 0 {
             inner_steps_col = inner_steps_col.child(vertical_connector(10.0));
         }
         let number = doc.step_number(&child_step.id).unwrap_or(1);
         let child_selected = doc.selected == EditorSelection::Step(child_step.id.clone());
         inner_steps_col = inner_steps_col.child(step_card(child_step, number, child_selected));
+        if let Some(handler) = on_failure {
+            inner_steps_col = inner_steps_col.child(on_failure_card(&child_step.id, handler));
+        }
     }
 
     let outer = view()
@@ -1388,105 +1406,27 @@ fn loop_container_card(
                 .px(px(14.0))
                 .py(px(10.0))
                 .child(
-                    view()
-                        .w_full()
-                        .gap(px(5.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.5))
-                                .child(icons::check(palette::success_text()))
-                                .child(
-                                    text("Exit when")
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::success_text()),
-                                )
-                                .child(
-                                    text(block.exit_expression())
-                                        .app_class("font-mono")
-                                        .text_size(px(11.5))
-                                        .text_color(palette::text_secondary()),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.5))
-                                .child(icons::alert_circle(palette::editor_unsaved_text()))
-                                .child(
-                                    text("Out of attempts")
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::editor_unsaved_text()),
-                                )
-                                .child(
-                                    text(exhausted_prefix)
-                                        .text_size(px(11.5))
-                                        .text_color(palette::text_muted()),
-                                )
-                                .child(
-                                    text(exhausted_target)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::text_primary()),
-                                ),
-                        ),
+                    view().w_full().gap(px(5.0)).child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.5))
+                            .child(icons::check(palette::success_text()))
+                            .child(
+                                text("Exit when")
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::success_text()),
+                            )
+                            .child(
+                                text(block.exit_expression())
+                                    .app_class("font-mono")
+                                    .text_size(px(11.5))
+                                    .text_color(palette::text_secondary()),
+                            ),
+                    ),
                 ),
         )
-}
-
-fn fallback_branch_card(block: &EditorLoopBlock, is_selected: bool) -> impl IntoElement {
-    let loop_id = block.id.clone();
-
-    let card = button()
-        .test_id("wfe-node-fallback")
-        .accessibility_label(format!("Fallback step: {}", block.fallback.name))
-        .on_press(move || {
-            store::select_workflow_editor_node(EditorSelection::Fallback(loop_id.clone()));
-        })
-        .w_full()
-        .rounded(px(10.0))
-        .bg(palette::editor_fallback_bg())
-        .hover(|s| s.opacity(0.92))
-        .active(|s| s.opacity(0.85));
-
-    let card = if is_selected {
-        card.border_2().border_color(palette::editor_unsaved_text())
-    } else {
-        card.border_1()
-            .border_color(palette::editor_fallback_border())
-    };
-
-    card.child(
-        view()
-            .w_full()
-            .px(px(12.0))
-            .py(px(11.0))
-            .gap(px(4.0))
-            .child(
-                text("If out of attempts")
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::editor_unsaved_text()),
-            )
-            .child(
-                text(block.fallback.name.clone())
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text_primary()),
-            )
-            .child(
-                text(format!(
-                    "{} · {}",
-                    block.fallback.action_label, block.fallback.outcome_label
-                ))
-                .text_size(px(11.0))
-                .text_color(palette::text_muted()),
-            ),
-    )
 }
 
 fn add_step_canvas_button() -> impl IntoElement {
@@ -1531,9 +1471,6 @@ fn right_inspector_pane() -> impl IntoElement {
                 .child(dynamic(move || match selection.get() {
                     EditorSelection::Loop(loop_id) => loop_inspector(&loop_id).into_element(),
                     EditorSelection::Step(step_id) => step_inspector(&step_id).into_element(),
-                    EditorSelection::Fallback(loop_id) => {
-                        fallback_inspector(&loop_id).into_element()
-                    }
                     EditorSelection::Inputs => inputs_inspector().into_element(),
                 })),
         )
@@ -1553,7 +1490,6 @@ fn loop_inspector(loop_id: &str) -> impl IntoElement {
     let id_wait = loop_id.to_owned();
     let id_pass = loop_id.to_owned();
     let id_discard = loop_id.to_owned();
-    let id_exhausted = loop_id.to_owned();
 
     view()
         .w_full()
@@ -1667,14 +1603,7 @@ fn loop_inspector(loop_id: &str) -> impl IntoElement {
                         ),
                 )
                 // Between attempts checkboxes
-                .child(loop_between_attempts_section(id_pass, id_discard))
-                // If attempts run out dropdown
-                .child(
-                    view()
-                        .gap(px(6.0))
-                        .child(inspector_field_label("If attempts run out"))
-                        .child(loop_on_exhausted_select(id_exhausted)),
-                ),
+                .child(loop_between_attempts_section(id_pass, id_discard)),
         )
 }
 
@@ -2207,71 +2136,7 @@ fn loop_between_attempts_section(
         )
 }
 
-fn loop_on_exhausted_select(loop_id: String) -> impl IntoElement {
-    let id_label = loop_id.clone();
-    let id_val = loop_id.clone();
-    let id_chg = loop_id;
-
-    let trigger = view()
-        .w_full()
-        .h(px(32.0))
-        .px(px(10.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::control_bg())
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .hover(|s| s.bg(palette::subtle_surface_bg()))
-        .child(
-            text(move || {
-                store::active_workflow_editor()
-                    .find_loop(&id_label)
-                    .map_or(LoopExhaustedAction::GoToFallbackStep, |l| l.on_exhausted)
-                    .label()
-            })
-            .text_size(px(12.5))
-            .text_color(palette::text_primary()),
-        )
-        .child(icons::chevron_down(palette::text_muted()));
-
-    select()
-        .test_id("wfe-loop-on-exhausted")
-        .accessibility_label("If attempts run out")
-        .w_full()
-        .items(move || {
-            LoopExhaustedAction::ALL
-                .iter()
-                .map(|action| SelectItem::new(action.value(), action.label()))
-                .collect::<Vec<_>>()
-        })
-        .value(move || {
-            let val = store::active_workflow_editor()
-                .find_loop(&id_val)
-                .map(|l| l.on_exhausted.value())
-                .unwrap_or("go_to_fallback");
-            SelectValue::from(val)
-        })
-        .on_change(move |value: &Option<SharedString>| {
-            if let Some(val) = value.as_deref() {
-                store::set_workflow_editor_loop_on_exhausted(
-                    &id_chg,
-                    LoopExhaustedAction::from_value(val),
-                );
-            }
-        })
-        .cover(false)
-        .placement(Placement::Bottom)
-        .align(Align::Start)
-        .offset(px(4.0))
-        .popup_class("rounded-lg border border-border bg-popover p-1 shadow-md")
-        .item_class("px-2.5 py-1.5 rounded-md text-xs text-popover-foreground focus:bg-accent selected:font-medium")
-        .trigger(trigger)
-}
-
-// --- Contextual Inspectors for Steps, Inputs, and Fallback ------------------------------
+// --- Contextual Inspectors for Steps and Inputs -----------------------------------------
 
 fn step_inspector(step_id: &str) -> impl IntoElement {
     let id_hdr = step_id.to_owned();
@@ -2670,116 +2535,6 @@ fn module_step_inputs(step_id: String) -> impl IntoElement {
             )
             .into_element()
     })
-}
-
-fn fallback_inspector(loop_id: &str) -> impl IntoElement {
-    let id_name_val = loop_id.to_owned();
-    let id_name_chg = loop_id.to_owned();
-    let id_meta = loop_id.to_owned();
-    let id_back = loop_id.to_owned();
-
-    view()
-        .w_full()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(7.0))
-                .px(px(16.0))
-                .py(px(12.0))
-                .border_b_1()
-                .border_color(palette::border_color())
-                .child(icons::alert_circle(palette::editor_unsaved_text()))
-                .child(
-                    text("Fallback · If out of attempts")
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_secondary()),
-                ),
-        )
-        .child(
-            view()
-                .p(px(16.0))
-                .gap(px(14.0))
-                .child(
-                    view()
-                        .gap(px(6.0))
-                        .child(inspector_field_label("Fallback step name"))
-                        .child(
-                            input()
-                                .test_id("wfe-fallback-name")
-                                .value(move || {
-                                    store::active_workflow_editor()
-                                        .find_loop(&id_name_val)
-                                        .map(|l| l.fallback.name.clone())
-                                        .unwrap_or_default()
-                                })
-                                .on_change(move |next: &str| {
-                                    store::update_workflow_editor_fallback_name(&id_name_chg, next);
-                                })
-                                .h(px(32.0))
-                                .px(px(10.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::control_bg())
-                                .text_size(px(12.5))
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .child(
-                    view()
-                        .gap(px(6.0))
-                        .child(inspector_field_label("Behavior"))
-                        .child(
-                            view()
-                                .p(px(10.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::divider_color())
-                                .bg(palette::card_inset_bg())
-                                .child(
-                                    text(move || {
-                                        store::active_workflow_editor()
-                                            .find_loop(&id_meta)
-                                            .map(|l| {
-                                                format!(
-                                                    "{} · {}",
-                                                    l.fallback.action_label,
-                                                    l.fallback.outcome_label
-                                                )
-                                            })
-                                            .unwrap_or_default()
-                                    })
-                                    .text_size(px(12.0))
-                                    .text_color(palette::text_secondary()),
-                                ),
-                        ),
-                )
-                .child(
-                    button()
-                        .on_press(move || {
-                            store::select_workflow_editor_node(EditorSelection::Loop(
-                                id_back.clone(),
-                            ));
-                        })
-                        .h(px(30.0))
-                        .px(px(10.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(
-                            text("Back to Loop settings")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        ),
-                ),
-        )
 }
 
 fn inputs_inspector() -> impl IntoElement {

@@ -153,7 +153,7 @@ max_concurrent_subagents: 2
 inputs:
   prompt:
     required: true
-nodes:
+steps:
   - kind: agent_task
     id: lead
     name: Lead the review

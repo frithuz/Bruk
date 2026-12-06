@@ -50,6 +50,6 @@ pub use util::{
 };
 pub use workflow::{
     DiffFileChange, DiffLine, DiffLineKind, ExitField, ExitOperator, GITHUB_ISSUE_SOURCE,
-    IssueSourceAuthMode, IssueSourceKind, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
-    ProjectSandboxMode, parse_unified_diff,
+    IssueSourceAuthMode, IssueSourceKind, LoopRepeatMode, LoopWaitBetween, ProjectSandboxMode,
+    parse_unified_diff,
 };

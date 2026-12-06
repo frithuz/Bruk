@@ -13,9 +13,12 @@
 //!
 //! The runner runs the graph (BRUK-169): its scheduler follows the edges from step to step, and
 //! holds a run for an agent only when a step on the run's straight-through walk from where it is
-//! uses it ([`WorkflowGraph::walk_from`]). Branches, parallel lanes and `on_failure:` handlers
-//! bring the edges and regions they need (case, else, fork, join, merge conflict and choice edges,
-//! branch and parallel regions).
+//! uses it ([`WorkflowGraph::walk_from`]). A step's or block's `on_failure:` handler (BRUK-170) is
+//! a region of its own, beside what it handles, and a failure edge leads from each step to where
+//! its failure goes: the first step of the nearest handler outwards, on in the attempt of the loop
+//! it is directly in, or the run's failed end. Branches and parallel lanes bring the edges and
+//! regions they need (case, else, fork, join, merge conflict and choice edges, branch and parallel
+//! regions).
 
 mod checks;
 mod compile;
@@ -26,17 +29,14 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use factory_types::LoopExhaustedAction;
-
-use crate::definitions::{
-    ApprovalGateStepDef, CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowNodeDef,
-};
+use crate::definitions::{CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowNodeDef};
 use crate::node_path::NodePath;
 
+pub use crate::definitions::HandlerThen;
 pub use checks::GraphProblem;
 pub use diagram::{
-    BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, HandlerThen,
-    WorkflowDiagram, step_actor_badge,
+    BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, WorkflowDiagram,
+    step_actor_badge,
 };
 pub use outputs::{STEP_OUTPUTS, StepOutputProblem};
 
@@ -68,7 +68,8 @@ pub struct GraphNode {
     /// Where it is in the workflow. A loop's check is at the loop's own path.
     pub path: NodePath,
     pub kind: NodeKind,
-    /// The innermost loop or composite it is in; `None` at the workflow's top level.
+    /// The innermost loop, composite or `on_failure:` handler it is in; `None` at the workflow's
+    /// top level.
     pub region: Option<RegionId>,
     /// The composite whose template scope it renders in, what its `inputs.` and `steps.` read;
     /// `None` for the workflow's own.
@@ -89,9 +90,7 @@ impl GraphNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeKind {
     /// A step the run runs. Never a loop, and a composite step only when its composite can't be
-    /// opened: the catalog doesn't have it, or it uses itself. A loop's gate for when it runs out
-    /// of attempts (`ask_approval`) is one too, under the loop's path
-    /// ([`loop_exhausted_gate`]).
+    /// opened: the catalog doesn't have it, or it uses itself.
     Step(Box<WorkflowNodeDef>),
     /// Where the loop of this region judges an attempt, once its last step is done: by its exit
     /// conditions, or its last step's exit code. Its edges say where the run goes from there.
@@ -122,17 +121,16 @@ pub enum RunEnd {
 }
 
 /// What takes a run along an edge.
-///
-/// A step's own failure has no edge yet: it fails the run, but for an agent, shell or module step
-/// directly in a loop, whose attempt goes on to its next step as if it had succeeded, for the
-/// loop's check to judge. `on_failure:` handlers (BRUK-170) bring failure edges of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeKind {
-    /// The step after, once the step is done; or the run's end, once its last step is.
+    /// The step after, once the step is done; or the run's end, once its last step is. From the
+    /// last step of an `on_failure:` handler, where the run goes once the handler is done: after
+    /// what it handles (`then: continue`), or on with the failure (`then: fail`).
     Next,
-    /// Where a loop goes when it runs out of attempts: its fallback step, its gate asking whether
-    /// the run goes on, or (`continue_next`) what comes after the loop. A loop that fails the
-    /// run when it runs out, or never runs out (`fixed_count`), has none.
+    /// Where a step's failure goes, or a loop's once it runs out of attempts (BRUK-170): the first
+    /// step of the nearest `on_failure:` handler outwards; directly in a loop, what comes after
+    /// the step or block in the attempt, which goes on; with neither, the run's failed end. A
+    /// `fail` step has only this way on, and a loop that never runs out (`fixed_count`) none.
     Failure,
     /// From a loop's check back to its first step, for its next attempt. A loop of one attempt
     /// has none.
@@ -140,7 +138,7 @@ pub enum EdgeKind {
     /// From a loop's check to what comes after the loop, once an attempt passes.
     LoopExit,
     /// From an approval gate to what comes after it, once someone approves it. Request Changes
-    /// fails the run.
+    /// fails the gate, as a failure does.
     Approve,
 }
 
@@ -168,8 +166,9 @@ pub struct Region {
 /// What a region is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegionKind {
-    /// A loop: how it repeats, as its step says, with its steps and its fallback step taken out
-    /// (they are the region's nodes), and the node where it judges each attempt.
+    /// A loop: how it repeats, as its step says, with its steps and its `on_failure:` taken out
+    /// (they are the nodes of the region and of its handler's), and the node where it judges each
+    /// attempt.
     Loop { def: LoopNodeDef, check: NodeId },
     /// A composite step's composite, as the catalog has it, with its steps taken out (they are
     /// the region's nodes). Its steps render in a template scope of their own: its inputs, from
@@ -179,13 +178,27 @@ pub enum RegionKind {
         step: CompositeStepDef,
         composite: CompositeDef,
     },
+    /// The `on_failure:` handler of the step or block at the region's path (BRUK-170): the steps
+    /// that run once it fails. It is in the block what it handles is in, and its steps render in
+    /// the same template scope. How the run goes on once they're done is `then`: directly in a
+    /// loop, where `then:` has no effect, the attempt goes on (`Continue`).
+    Handler { then: HandlerThen, handles: Handles },
+}
+
+/// What an `on_failure:` handler is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handles {
+    /// A step.
+    Node(NodeId),
+    /// A loop or composite.
+    Region(RegionId),
 }
 
 /// A workflow, or a composite, compiled into a graph ([`WorkflowGraph::compile`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowGraph {
     /// In the order the workflow lists them, a composite's in its place: a loop's steps, then its
-    /// check, then its fallback step or its gate.
+    /// check; a step's or block's `on_failure:` steps right after it.
     nodes: Vec<GraphNode>,
     paths: BTreeMap<NodePath, NodeId>,
     edges: Vec<GraphEdge>,
@@ -256,7 +269,7 @@ impl WorkflowGraph {
 
     /// The nodes a run that goes straight through visits ([`EdgeKind::is_straight_through`]),
     /// in the order the workflow lists them: each step on the way, each loop's steps once, and no
-    /// failure handler.
+    /// `on_failure:` handler.
     pub fn walk(&self) -> Vec<NodeId> {
         self.entry
             .map(|entry| self.walk_from(entry))
@@ -266,8 +279,8 @@ impl WorkflowGraph {
     /// The nodes a run at `from` visits from there on when it goes straight through, `from`
     /// included, in the order the workflow lists them: the steps it will definitely reach, taking
     /// each step to succeed, each gate to be approved and each loop to pass at once. From inside a
-    /// loop, that is the rest of the attempt and what comes after the loop; from inside a loop's
-    /// fallback step, the rest of it.
+    /// loop, that is the rest of the attempt and what comes after the loop; from inside an
+    /// `on_failure:` handler, the rest of it and where the run goes once it's done.
     pub fn walk_from(&self, from: NodeId) -> Vec<NodeId> {
         let mut seen = BTreeSet::new();
         let mut ahead = vec![from];
@@ -297,30 +310,36 @@ impl WorkflowGraph {
     }
 
     /// The loop whose attempts `node` is one of the steps of, directly: `None` outside a loop,
-    /// for a step of a composite or loop inside one, and for a loop's check, its fallback step and
-    /// its gate, which come once an attempt is over.
+    /// for a step of a composite, loop or `on_failure:` handler inside one, and for a loop's
+    /// check, which comes once an attempt is over.
     pub fn attempt_loop(&self, node: NodeId) -> Option<RegionId> {
         let region = self.node(node).region?;
         match &self.region(region).kind {
-            // A loop's steps come before its check, and what it does once out of attempts after.
-            RegionKind::Loop { check, .. } if node < *check => Some(region),
-            RegionKind::Loop { .. } | RegionKind::Composite { .. } => None,
+            RegionKind::Loop { check, .. } if node != *check => Some(region),
+            RegionKind::Loop { .. } | RegionKind::Composite { .. } | RegionKind::Handler { .. } => {
+                None
+            }
         }
     }
 
-    /// The loops whose fallback step `node` is, or is in, innermost first: a run that fails there
-    /// fails with what each of them says once its fallback step has run. A loop's gate for when it
-    /// runs out of attempts isn't a fallback step.
-    pub fn fallback_loops(&self, node: NodeId) -> Vec<RegionId> {
-        let mut loops = self.regions_around(node);
-        loops.retain(|&region| match &self.region(region).kind {
-            RegionKind::Loop { def, check } => {
-                node > *check && def.on_exhausted == LoopExhaustedAction::GoToFallbackStep
-            }
-            RegionKind::Composite { .. } => false,
-        });
-        loops.reverse();
-        loops
+    /// The `on_failure:` handler of the step or block `handles` is, if it has one.
+    pub fn handler_of(&self, handles: Handles) -> Option<RegionId> {
+        self.regions.iter().position(|region| {
+            matches!(region.kind, RegionKind::Handler { handles: of, .. } if of == handles)
+        })
+        .map(RegionId)
+    }
+
+    /// The name of the step or block `handles` is, as the workflow has it.
+    pub fn handled_name(&self, handles: Handles) -> &str {
+        match handles {
+            Handles::Node(node) => self.node(node).step().map_or("", WorkflowNodeDef::name),
+            Handles::Region(region) => match &self.region(region).kind {
+                RegionKind::Loop { def, .. } => &def.name,
+                RegionKind::Composite { step, .. } => &step.name,
+                RegionKind::Handler { .. } => "",
+            },
+        }
     }
 
     /// The steps a run plans to run, as its run view lists them before it starts: those of
@@ -363,19 +382,5 @@ impl WorkflowGraph {
             at = region.parent;
         }
         own
-    }
-}
-
-/// The gate a loop asks once it runs out of attempts, when it's set to (`ask_approval`): approving
-/// it goes on after the loop. It is the loop's own, so it is in the loop, as a fallback step is.
-pub fn loop_exhausted_gate(lp: &LoopNodeDef) -> ApprovalGateStepDef {
-    ApprovalGateStepDef {
-        id: format!("{}_exhausted", lp.id),
-        name: format!("{} exhausted", lp.name),
-        prompt: format!(
-            "Loop '{}' reached {} attempts without passing. Approve to continue anyway or stop.",
-            lp.name,
-            lp.max_attempts.max(1)
-        ),
     }
 }

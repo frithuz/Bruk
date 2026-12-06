@@ -2,16 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use factory_types::{LoopExhaustedAction, LoopRepeatMode};
+use factory_types::LoopRepeatMode;
 
 use super::outputs::{Giver, OutputCheck, Reader};
 use super::{
-    EdgeKind, EdgeTarget, GraphEdge, GraphNode, GraphProblem, NodeId, NodeKind, Region, RegionId,
-    RegionKind, RunEnd, WorkflowGraph, loop_exhausted_gate,
+    EdgeKind, EdgeTarget, GraphEdge, GraphNode, GraphProblem, HandlerThen, Handles, NodeId,
+    NodeKind, Region, RegionId, RegionKind, RunEnd, WorkflowGraph,
 };
 use crate::definitions::{
-    BrukCatalog, CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowDef, WorkflowNodeDef,
-    validate_identifier,
+    BrukCatalog, CompositeDef, CompositeStepDef, FailureHandlerDef, LoopNodeDef, WorkflowDef,
+    WorkflowNodeDef, validate_identifier,
 };
 use crate::node_path::NodePath;
 
@@ -37,11 +37,13 @@ impl WorkflowGraph {
     }
 }
 
-/// What compiling some steps gave: the node a run starts them at, and the ways out of them, to
-/// whatever comes after them.
+/// What compiling some steps gave: the node a run starts them at, the ways out of them to whatever
+/// comes after them, and the ways a failure leaves them, to wherever a failure of them as a whole
+/// goes (BRUK-170): the `on_failure:` of the step or block they are, or are in, or on outwards.
 struct Fragment {
     first: Option<NodeId>,
     exits: Vec<(NodeId, EdgeKind)>,
+    failures: Vec<(NodeId, EdgeKind)>,
 }
 
 impl Fragment {
@@ -49,6 +51,7 @@ impl Fragment {
         Self {
             first: None,
             exits: Vec::new(),
+            failures: Vec::new(),
         }
     }
 }
@@ -58,7 +61,7 @@ struct Compiler<'c> {
     graph: WorkflowGraph,
     /// The block the steps being compiled are in.
     path: NodePath,
-    /// The innermost loop or composite they are in.
+    /// The innermost loop, composite or `on_failure:` handler they are in.
     region: Option<RegionId>,
     /// The innermost composite they are in, whose template scope they render in.
     scope: Option<RegionId>,
@@ -105,9 +108,11 @@ impl<'c> Compiler<'c> {
         outputs: Option<&BTreeMap<String, String>>,
         open: bool,
     ) -> WorkflowGraph {
-        let fragment = self.list(nodes);
+        let fragment = self.list(nodes, false);
         self.graph.entry = fragment.first;
         self.connect(fragment.exits, EdgeTarget::End(RunEnd::Succeeded));
+        // A failure no handler takes fails the run.
+        self.connect(fragment.failures, EdgeTarget::End(RunEnd::Failed));
         // Each node's edges together, in the order they were made.
         self.graph.edges.sort_by_key(|edge| edge.from);
         if let Some(outputs) = outputs {
@@ -130,54 +135,75 @@ impl<'c> Compiler<'c> {
         self.graph
     }
 
-    /// Compiles `nodes`, one after another.
-    fn list(&mut self, nodes: &[WorkflowNodeDef]) -> Fragment {
+    /// Compiles `nodes`, one after another. `in_attempt` says they are a loop's own steps, where
+    /// a failure doesn't stop the attempt: once a step or block fails (and its `on_failure:` has
+    /// run), the attempt goes on after it, for the loop to judge.
+    fn list(&mut self, nodes: &[WorkflowNodeDef], in_attempt: bool) -> Fragment {
         let mut list = Fragment::empty();
         for node in nodes {
-            let fragment = self.node(node);
+            let mut fragment = self.node(node, in_attempt);
+            if in_attempt {
+                let failures = std::mem::take(&mut fragment.failures);
+                fragment.exits.extend(failures);
+            }
             if let Some(first) = fragment.first {
                 let exits = std::mem::take(&mut list.exits);
                 self.connect(exits, EdgeTarget::Node(first));
                 list.first.get_or_insert(first);
             }
             list.exits.extend(fragment.exits);
+            list.failures.extend(fragment.failures);
         }
         list
     }
 
-    fn node(&mut self, node: &WorkflowNodeDef) -> Fragment {
-        match node {
+    /// Compiles `node`, with its `on_failure:` beside it; `in_attempt` says it is directly in a
+    /// loop.
+    fn node(&mut self, node: &WorkflowNodeDef, in_attempt: bool) -> Fragment {
+        let (fragment, handles) = match node {
             WorkflowNodeDef::Loop(lp) => self.loop_block(lp),
             WorkflowNodeDef::Composite(step) => self.composite(step, node),
             _ => self.step(node),
+        };
+        match node.on_failure() {
+            Some(handler) => self.handler(node, handler, handles, fragment, in_attempt),
+            None => fragment,
         }
     }
 
     /// A step that runs on its own: its way on is its `Next` edge, or for a gate its `Approve`
-    /// one.
-    fn step(&mut self, step: &WorkflowNodeDef) -> Fragment {
+    /// one, and its failure its `Failure` edge. A `fail` step has only that.
+    fn step(&mut self, step: &WorkflowNodeDef) -> (Fragment, Handles) {
         self.check_id(step.id());
-        let id = self.add_node(
-            self.path.child(step.id()),
-            NodeKind::Step(Box::new(step.clone())),
-        );
+        // Its `on_failure:` is a region of its own, beside it.
+        let mut shape = step.clone();
+        *shape.on_failure_mut() = None;
+        let id = self.add_node(self.path.child(step.id()), NodeKind::Step(Box::new(shape)));
         self.add_giver(step.id(), Giver::Node(id));
         if self.scope.is_none() {
             self.graph.readers.push(Reader::Step(id));
         }
         let way_on = match step {
-            WorkflowNodeDef::ApprovalGate(_) => EdgeKind::Approve,
-            _ => EdgeKind::Next,
+            WorkflowNodeDef::ApprovalGate(_) => Some(EdgeKind::Approve),
+            WorkflowNodeDef::Fail(_) => None,
+            _ => Some(EdgeKind::Next),
         };
-        Fragment {
+        let fragment = Fragment {
             first: Some(id),
-            exits: vec![(id, way_on)],
-        }
+            exits: way_on.map(|kind| (id, kind)).into_iter().collect(),
+            failures: vec![(id, EdgeKind::Failure)],
+        };
+        (fragment, Handles::Node(id))
     }
 
     /// A composite step: its composite's steps, in a region with a template scope of their own. One
-    /// the catalog doesn't have, or that uses itself, stays a step: the run fails at it.
-    fn composite(&mut self, step: &CompositeStepDef, node: &WorkflowNodeDef) -> Fragment {
+    /// the catalog doesn't have, or that uses itself, stays a step: the run fails at it. A failure
+    /// in it that none of its steps' handlers takes is the composite step's.
+    fn composite(
+        &mut self,
+        step: &CompositeStepDef,
+        node: &WorkflowNodeDef,
+    ) -> (Fragment, Handles) {
         let Some(composite) = self.catalog.resolve_composite(&step.uses) else {
             return self.step(node);
         };
@@ -201,6 +227,9 @@ impl<'c> Compiler<'c> {
         self.check_id(&step.id);
         let mut shape = composite.clone();
         shape.nodes.clear();
+        let mut step_shape = step.clone();
+        step_shape.on_failure = None;
+        let step = &step_shape;
         let region = self.add_region(
             self.path.child(&step.id),
             RegionKind::Composite {
@@ -222,7 +251,7 @@ impl<'c> Compiler<'c> {
         self.path.push(&step.id);
         self.composites.push(canonical);
         self.ids.push(BTreeSet::new());
-        let fragment = self.list(&composite.nodes);
+        let fragment = self.list(&composite.nodes, false);
         self.ids.pop();
         self.composites.pop();
         self.path.pop();
@@ -233,16 +262,17 @@ impl<'c> Compiler<'c> {
         {
             *at = fragment.first;
         }
-        fragment
+        (fragment, Handles::Region(region))
     }
 
-    /// A loop: its steps, then its check, which goes back for another attempt, on after the loop,
-    /// or to what it does once it runs out of attempts.
-    fn loop_block(&mut self, lp: &LoopNodeDef) -> Fragment {
+    /// A loop: its steps, then its check, which goes back for another attempt, or on after the
+    /// loop, or fails it once it runs out of attempts. A failure among its steps doesn't leave the
+    /// loop: the attempt goes on after the step or block that failed.
+    fn loop_block(&mut self, lp: &LoopNodeDef) -> (Fragment, Handles) {
         self.check_id(&lp.id);
         let mut shape = lp.clone();
         shape.steps.clear();
-        shape.fallback = None;
+        shape.on_failure = None;
         let region = self.add_region(
             self.path.child(&lp.id),
             RegionKind::Loop {
@@ -261,7 +291,7 @@ impl<'c> Compiler<'c> {
         let outer = self.region;
         self.region = Some(region);
         self.path.push(&lp.id);
-        let body = self.list(&lp.steps);
+        let body = self.list(&lp.steps, true);
         let check = self.add_node(self.path.clone(), NodeKind::LoopCheck(region));
         if let RegionKind::Loop { check: at, .. } = &mut self.graph.regions[region.0].kind {
             *at = check;
@@ -273,54 +303,92 @@ impl<'c> Compiler<'c> {
         {
             self.edge(check, EdgeTarget::Node(first), EdgeKind::LoopBack);
         }
-
-        let mut exits = vec![(check, EdgeKind::LoopExit)];
-        // A loop of a fixed count passes at its last attempt: it never runs out.
-        let runs_out = lp.repeat != LoopRepeatMode::FixedCount;
-        match lp.on_exhausted {
-            LoopExhaustedAction::GoToFallbackStep => {
-                if let Some(fallback) = lp.fallback.as_deref() {
-                    let start = self.graph.nodes.len();
-                    let handler = self.node(fallback);
-                    match handler.first {
-                        Some(first) if runs_out => {
-                            self.edge(check, EdgeTarget::Node(first), EdgeKind::Failure);
-                        }
-                        _ => {
-                            let why = format!(
-                                "loop '{}' repeats a fixed number of times, so it never runs out \
-                                 of attempts",
-                                lp.name
-                            );
-                            for id in start..self.graph.nodes.len() {
-                                self.never_runs.insert(NodeId(id), why.clone());
-                            }
-                        }
-                    }
-                    // The run fails once its fallback step is done, however that went.
-                    self.connect(handler.exits, EdgeTarget::End(RunEnd::Failed));
-                }
-            }
-            LoopExhaustedAction::AskApproval if runs_out => {
-                let gate = self.step(&WorkflowNodeDef::ApprovalGate(loop_exhausted_gate(lp)));
-                if let Some(first) = gate.first {
-                    self.edge(check, EdgeTarget::Node(first), EdgeKind::Failure);
-                }
-                exits.extend(gate.exits);
-            }
-            LoopExhaustedAction::ContinueNext if runs_out => {
-                exits.push((check, EdgeKind::Failure));
-            }
-            LoopExhaustedAction::FailRun
-            | LoopExhaustedAction::AskApproval
-            | LoopExhaustedAction::ContinueNext => {}
-        }
         self.path.pop();
         self.region = outer;
 
-        Fragment {
+        // A loop of a fixed count passes at its last attempt: it never runs out.
+        let runs_out = lp.repeat != LoopRepeatMode::FixedCount;
+        let fragment = Fragment {
             first: body.first.or(Some(check)),
+            exits: vec![(check, EdgeKind::LoopExit)],
+            failures: if runs_out {
+                vec![(check, EdgeKind::Failure)]
+            } else {
+                Vec::new()
+            },
+        };
+        (fragment, Handles::Region(region))
+    }
+
+    /// `handler`, the `on_failure:` of `node` (compiled as `fragment`, the step or block
+    /// `handles`): its steps, in a region beside it, which its failures lead to. Once they're
+    /// done, the run goes on after it (`then: continue`), or the failure goes on outwards
+    /// (`then: fail`); a failure of one of them goes on outwards too. Directly in a loop
+    /// (`in_attempt`), the attempt goes on either way, and a `then:` written there is a warning.
+    fn handler(
+        &mut self,
+        node: &WorkflowNodeDef,
+        handler: &FailureHandlerDef,
+        handles: Handles,
+        fragment: Fragment,
+        in_attempt: bool,
+    ) -> Fragment {
+        if in_attempt && handler.then.is_some() {
+            let problem = GraphProblem::ThenInLoop {
+                step: self.own_step(node.id()),
+                name: node.name().to_owned(),
+            };
+            self.problem(problem);
+        }
+        let then = if in_attempt {
+            HandlerThen::Continue
+        } else {
+            handler.then()
+        };
+        let region = self.add_region(
+            self.path.child(node.id()),
+            RegionKind::Handler { then, handles },
+        );
+        let outer = self.region;
+        self.region = Some(region);
+        let start = self.graph.nodes.len();
+        let steps = self.list(&handler.steps, false);
+        self.region = outer;
+
+        let Fragment {
+            first,
+            mut exits,
+            failures: handled,
+        } = fragment;
+        if handled.is_empty()
+            && let WorkflowNodeDef::Loop(lp) = node
+        {
+            let why = format!(
+                "loop '{}' repeats a fixed number of times, so it never runs out of attempts",
+                lp.name
+            );
+            for id in start..self.graph.nodes.len() {
+                self.never_runs.insert(NodeId(id), why.clone());
+            }
+        }
+        let mut failures = Vec::new();
+        let (done, way_on) = match steps.first {
+            Some(first) => {
+                self.connect(handled, EdgeTarget::Node(first));
+                (steps.exits, steps.failures)
+            }
+            // With no steps, the run goes on (or the failure goes on) at once.
+            None => (handled, Vec::new()),
+        };
+        match then {
+            HandlerThen::Continue => exits.extend(done),
+            HandlerThen::Fail => failures.extend(done),
+        }
+        failures.extend(way_on);
+        Fragment {
+            first,
             exits,
+            failures,
         }
     }
 

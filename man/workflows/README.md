@@ -38,14 +38,28 @@ A run's view draws its workflow left to right, as it was when the run started, w
 over it. Each step's card says how the step went (done, running, waiting or failed) and selects it
 for the inspector; a step the run hasn't come to shows as **Queued**, with nothing to select. A loop
 is a box around its steps that says how many attempts it has ("Up to 5 attempts", or "Attempt 2 of
-5" once it starts), when an attempt passes (**Exit when**), and what runs once it's out of attempts:
-its fallback step, and whether the run then fails or goes on. It shows its latest attempt, or the
+5" once it starts) and when an attempt passes (**Exit when**). It shows its latest attempt, or the
 attempt of the step you selected; the numbered buttons beside it pick another attempt, selecting
 the selected step's run in it, or else its first step. A composite step is a box around its steps
-too. The diagram scrolls sideways when it's long, and a run's view draws the same after Bruk
-restarts. A run an older Bruk saved shows its steps in a row, in the order they started.
+too. A step or box with an `on_failure:` (see
+[When a step fails](../projects/definitions.md#when-a-step-fails)) has it under it: its steps, as
+the run went through them, and whether the run then goes on or the failure goes on ("If out of
+attempts" for a loop, "If it fails" otherwise). The diagram scrolls sideways when it's long, and a
+run's view draws the same after Bruk restarts. A run an older Bruk saved shows its steps in a row,
+in the order they started.
 
-The workflow editor lays out its steps from the same diagram, top to bottom.
+The workflow editor lays out its steps from the same diagram, top to bottom, each step's and loop's
+`on_failure:` under it, as the workflow file has it (it is edited in the file). Its palette's
+**Fail** step fails on purpose, with a message.
+
+## When a step fails
+
+A failed step fails the run, unless an `on_failure:` takes the failure: the step's own, or that of
+a composite or loop around it. Its steps run, and then the run goes on after what failed
+(`then: continue`) or the failure goes on outwards (`then: fail`), to the next `on_failure:` or
+the run's end. Inside a loop, a failed step doesn't stop the attempt, and the loop's exit conditions
+judge it; a loop that runs out of attempts fails. See
+[When a step fails](../projects/definitions.md#when-a-step-fails).
 
 ## Agent steps
 
@@ -92,7 +106,8 @@ An agent step's `output` and `stdout` are the agent's reply text, its `stderr` s
 and its `exit_code` is 0, or 1 when the step failed; it gives nothing else, so an `outputs:` list
 on it adds nothing, and Validate warns about that list and about a `{{ steps.<id>.<name> }}`
 naming an output a step doesn't give (see [Definitions](../projects/definitions.md#steps)). A
-failed step fails the run, except in a loop, whose exit conditions judge it.
+failed step fails the run, unless an `on_failure:` takes the failure, and in a loop the attempt
+goes on (see [When a step fails](#when-a-step-fails)).
 
 A step whose agent reports that it couldn't start an MCP server the step needs (or any server,
 when that keeps the session from starting) waits for you, with **Start Without It** (or **Start

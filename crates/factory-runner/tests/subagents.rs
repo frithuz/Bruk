@@ -366,6 +366,7 @@ impl Fixture {
                     inputs: BTreeMap::new(),
                     outputs: Vec::new(),
                     mcp: Vec::new(),
+                    on_failure: None,
                 })],
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,

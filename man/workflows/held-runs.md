@@ -14,10 +14,12 @@ step it will definitely reach uses an agent or model that can't be reached: ever
 from where it is to its end, taking each step to succeed, each gate to be approved and each loop to
 pass at its first attempt, with each step's agent and model as the step, its agent definition and
 the project's settings resolve them. A loop's steps count once the run gets to the loop, since its
-first attempt always runs, and so do a composite's steps. A loop's fallback step counts only once
-the loop has run out of attempts and the run goes to it: a run whose fallback step's agent can't be
-reached starts and goes on as usual, and stops before the fallback step only if it gets there, and
-Resume then runs the fallback step, after which the run fails, as the loop ran out of attempts.
+first attempt always runs, and so do a composite's steps. An `on_failure:` step (see
+[When a step fails](../projects/definitions.md#when-a-step-fails)) counts only once what it handles
+has failed and the run goes to it: a run whose `on_failure:` step's agent can't be reached starts
+and goes on as usual, and stops before that step only if it gets there, keeping the failure it
+handles; Resume then runs it, after which the run goes on as its `then:` says. A run held or
+stopped runs no `on_failure:` steps.
 Bruk reads that the way it freezes a chat (see [Chats](../chats/README.md#frozen-chats)): the run
 is **Frozen** when a step's agent isn't added in Settings › Providers, its module is turned off in
 Settings › Modules or didn't load, or its module no longer lists the step's model, and it

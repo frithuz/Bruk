@@ -12,7 +12,7 @@ inputs:
     required: false
     default: cargo test --workspace
     description: Verification command run inside the fix loop.
-nodes:
+steps:
   - kind: agent_task
     id: read_plan
     name: Read issue & plan

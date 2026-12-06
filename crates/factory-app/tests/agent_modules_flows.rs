@@ -4089,7 +4089,7 @@ fn write_held_workflow(repo_dir: &Path, id: &str, gate: bool, model: Option<&str
     std::fs::write(
         dir.join(format!("{id}.yaml")),
         format!(
-            "id: {id}\nname: {id}\ninputs:\n  issue:\n    type: issue\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n{gate}  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n{model}    prompt: \"Review {{{{ steps.build.output }}}}\"\n  - kind: shell_command\n    id: after\n    name: After\n    command: echo after\n"
+            "id: {id}\nname: {id}\ninputs:\n  issue:\n    type: issue\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n{gate}  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n{model}    prompt: \"Review {{{{ steps.build.output }}}}\"\n  - kind: shell_command\n    id: after\n    name: After\n    command: echo after\n"
         ),
     )
     .unwrap();
@@ -4108,7 +4108,7 @@ fn write_mcp_workflow(repo_dir: &Path, id: &str) {
     std::fs::write(
         dir.join(format!("{id}.yaml")),
         format!(
-            "id: {id}\nname: {id}\nnodes:\n  - kind: agent_task\n    id: look\n    name: Look\n    provider: claude\n    prompt: Look it up\n    mcp: [slow, stuck, ok]\n"
+            "id: {id}\nname: {id}\nsteps:\n  - kind: agent_task\n    id: look\n    name: Look\n    provider: claude\n    prompt: Look it up\n    mcp: [slow, stuck, ok]\n"
         ),
     )
     .unwrap();
@@ -5283,11 +5283,11 @@ fn review_kit() -> DefinitionBundle {
         )
         .with_composite(
             "two-model-review",
-            "id: two-model-review\nname: Two-model review\ndescription: Two agents review the diff\nnodes:\n  - kind: agent_task\n    id: security\n    name: Security review\n    agent: security-reviewer\n    prompt: Review the diff.\n",
+            "id: two-model-review\nname: Two-model review\ndescription: Two agents review the diff\nsteps:\n  - kind: agent_task\n    id: security\n    name: Security review\n    agent: security-reviewer\n    prompt: Review the diff.\n",
         )
         .with_workflow(
             "security-sweep",
-            "id: security-sweep\nname: Security sweep\nnodes:\n  - kind: composite\n    id: review\n    name: Review\n    uses: two-model-review\n",
+            "id: security-sweep\nname: Security sweep\nsteps:\n  - kind: composite\n    id: review\n    name: Review\n    uses: two-model-review\n",
         )
 }
 
@@ -5454,7 +5454,7 @@ fn a_modules_step_types_join_the_palette_and_their_steps_are_set_up_on_their_for
     std::fs::create_dir_all(&workflows).unwrap();
     std::fs::write(
         workflows.join("notify.yaml"),
-        "id: notify\nname: Notify the team\nnodes:\n  - kind: module_step\n    id: post\n    name: Tell the channel\n    uses: acme.chat/post\n    with:\n      channel: \"#builds\"\n",
+        "id: notify\nname: Notify the team\nsteps:\n  - kind: module_step\n    id: post\n    name: Tell the channel\n    uses: acme.chat/post\n    with:\n      channel: \"#builds\"\n",
     )
     .unwrap();
     let mut app = start_with_claude(db_path);
@@ -5559,7 +5559,7 @@ fn write_delegate_workflow(repo_dir: &Path) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("delegate.yaml"),
-        "id: delegate\nname: Delegate\nmax_concurrent_subagents: 1\nnodes:\n  - kind: agent_task\n    id: lead\n    name: Lead the work\n    agent: lead\n    provider: claude\n    prompt: Lead the work.\n",
+        "id: delegate\nname: Delegate\nmax_concurrent_subagents: 1\nsteps:\n  - kind: agent_task\n    id: lead\n    name: Lead the work\n    agent: lead\n    provider: claude\n    prompt: Lead the work.\n",
     )
     .unwrap();
 }
@@ -6291,7 +6291,7 @@ fn openrouters_item_about_a_missing_key_shows_in_the_inbox_until_a_key_is_picked
     std::fs::create_dir_all(&workflows).unwrap();
     std::fs::write(
         workflows.join("ask.yaml"),
-        "id: ask\nname: Ask a model\nnodes:\n  - kind: module_step\n    id: ask\n    name: Ask\n    uses: bruk.openrouter/model_call\n    with:\n      prompt: Hi\n",
+        "id: ask\nname: Ask a model\nsteps:\n  - kind: module_step\n    id: ask\n    name: Ask\n    uses: bruk.openrouter/model_call\n    with:\n      prompt: Hi\n",
     )
     .unwrap();
     let mut app = start_with_claude(db_path);

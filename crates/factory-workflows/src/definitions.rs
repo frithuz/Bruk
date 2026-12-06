@@ -34,8 +34,8 @@ use factory_module_api::{
     definitions::{DefinitionBundle, DefinitionKind, DefinitionSource},
 };
 use factory_types::{
-    AgentProviderId, ClaudeModelOption, ExitField, ExitOperator, LoopExhaustedAction,
-    LoopRepeatMode, LoopWaitBetween, ProjectSandboxMode, ProviderLabel, is_retired_provider,
+    AgentProviderId, ClaudeModelOption, ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween,
+    ProjectSandboxMode, ProviderLabel, is_retired_provider,
 };
 
 use crate::graph::{GraphProblem, WorkflowGraph};
@@ -803,6 +803,89 @@ pub struct LoopExitConditionDef {
     pub expected: String,
 }
 
+/// How a run goes on once an `on_failure:` handler's steps are done (BRUK-170).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandlerThen {
+    /// The failure goes on outwards, to the handler of the block around the step or block that
+    /// failed, and fails the run once no handler is left.
+    #[default]
+    Fail,
+    /// The run goes on after the step or block that failed.
+    Continue,
+}
+
+/// The one way `on_failure:` is written, as the error for a bare list of steps under it says.
+pub const ON_FAILURE_FORM: &str = "`on_failure:` is `{ steps: [ … ], then: fail }` (or `then: continue`), not a bare list of steps";
+
+/// A step's or block's `on_failure:` handler (BRUK-170): the steps that run once it fails, and
+/// how the run goes on after them. It is always written `{ steps: …, then: … }`: a bare list of
+/// steps is refused, saying so ([`ON_FAILURE_FORM`]).
+///
+/// A failure goes to the nearest handler outwards: the step's own, then each enclosing block's.
+/// Directly inside a loop, `then:` has no effect: the handler runs and the attempt goes on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FailureHandlerDef {
+    pub steps: Vec<WorkflowNodeDef>,
+    /// How the run goes on once its steps are done; `None` when it isn't written, which is
+    /// [`HandlerThen::Fail`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub then: Option<HandlerThen>,
+}
+
+impl FailureHandlerDef {
+    /// How the run goes on once its steps are done.
+    pub fn then(&self) -> HandlerThen {
+        self.then.unwrap_or_default()
+    }
+}
+
+/// The keys an `on_failure:` may have, so a misspelt one fails to load.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FailureHandlerFile {
+    #[serde(default)]
+    steps: Vec<WorkflowNodeDef>,
+    #[serde(default)]
+    then: Option<HandlerThen>,
+}
+
+impl<'de> Deserialize<'de> for FailureHandlerDef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HandlerVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for HandlerVisitor {
+            type Value = FailureHandlerDef;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("`{ steps: [ … ], then: fail | continue }`")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                _: A,
+            ) -> Result<Self::Value, A::Error> {
+                Err(serde::de::Error::custom(ON_FAILURE_FORM))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let file = FailureHandlerFile::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(FailureHandlerDef {
+                    steps: file.steps,
+                    then: file.then,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(HandlerVisitor)
+    }
+}
+
 /// Agent invocation step, run by the agent's module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -831,6 +914,9 @@ pub struct AgentTaskStepDef {
     /// MCP servers this step needs, on top of its agent's; when set, it gets only these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
 }
 
 /// Deterministic shell command step run inside the workflow checkout.
@@ -847,6 +933,9 @@ pub struct ShellCommandStepDef {
     pub command: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
 }
 
 /// Human review / approval gate that suspends the run and posts to Inbox.
@@ -857,6 +946,9 @@ pub struct ApprovalGateStepDef {
     pub name: String,
     #[serde(default)]
     pub prompt: String,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
 }
 
 /// Invocation of a reusable composite subgraph.
@@ -868,6 +960,9 @@ pub struct CompositeStepDef {
     pub uses: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub with: BTreeMap<String, String>,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
 }
 
 /// Repeat container wrapping one or more child steps.
@@ -889,12 +984,11 @@ pub struct LoopNodeDef {
     pub discard_file_changes: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exit_conditions: Vec<LoopExitConditionDef>,
-    #[serde(default = "default_exhausted_action")]
-    pub on_exhausted: LoopExhaustedAction,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback: Option<Box<WorkflowNodeDef>>,
     #[serde(default)]
     pub steps: Vec<WorkflowNodeDef>,
+    /// What runs once it fails, out of attempts, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
 }
 
 fn default_repeat_mode() -> LoopRepeatMode {
@@ -905,10 +999,6 @@ fn default_wait_between() -> LoopWaitBetween {
     LoopWaitBetween::None
 }
 
-fn default_exhausted_action() -> LoopExhaustedAction {
-    LoopExhaustedAction::FailRun
-}
-
 /// Posts a comment back to the linked GitHub issue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -917,6 +1007,9 @@ pub struct CommentOnIssueStepDef {
     pub name: String,
     #[serde(default)]
     pub body: String,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
 }
 
 /// Updates labels / status on the linked issue, through the project's issue source.
@@ -933,6 +1026,9 @@ pub struct SetIssueStatusStepDef {
     /// `open`, `closed` or `not_planned`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
 }
 
 /// Opens a pull request via `gh pr create`.
@@ -947,6 +1043,9 @@ pub struct OpenPullRequestStepDef {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<bool>,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
 }
 
 /// A step of a type a Bruk module contributes (`step.type`), run by that module.
@@ -962,6 +1061,9 @@ pub struct ModuleStepDef {
     pub uses: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub with: BTreeMap<String, serde_json::Value>,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
 }
 
 impl ModuleStepDef {
@@ -971,14 +1073,18 @@ impl ModuleStepDef {
     }
 }
 
-/// Conditional guard step.
+/// Fails on purpose, with its `message:` filled in (BRUK-170): its failure goes to the nearest
+/// `on_failure:` outwards, as any step's does, so a run can decide at run time whether it goes on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ConditionStepDef {
+pub struct FailStepDef {
     pub id: String,
     pub name: String,
     #[serde(default)]
-    pub expression: String,
+    pub message: String,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
 }
 
 /// Executable node in a workflow or composite YAML document.
@@ -993,7 +1099,8 @@ pub enum WorkflowNodeDef {
     CommentOnIssue(CommentOnIssueStepDef),
     SetIssueStatus(SetIssueStatusStepDef),
     OpenPullRequest(OpenPullRequestStepDef),
-    Condition(ConditionStepDef),
+    /// Fails on purpose (BRUK-170).
+    Fail(FailStepDef),
     /// A step of a type a module contributes (`step.type`).
     ModuleStep(ModuleStepDef),
 }
@@ -1009,7 +1116,7 @@ impl WorkflowNodeDef {
             Self::CommentOnIssue(s) => &s.id,
             Self::SetIssueStatus(s) => &s.id,
             Self::OpenPullRequest(s) => &s.id,
-            Self::Condition(s) => &s.id,
+            Self::Fail(s) => &s.id,
             Self::ModuleStep(s) => &s.id,
         }
     }
@@ -1024,7 +1131,7 @@ impl WorkflowNodeDef {
             Self::CommentOnIssue(s) => &s.name,
             Self::SetIssueStatus(s) => &s.name,
             Self::OpenPullRequest(s) => &s.name,
-            Self::Condition(s) => &s.name,
+            Self::Fail(s) => &s.name,
             Self::ModuleStep(s) => &s.name,
         }
     }
@@ -1042,12 +1149,61 @@ impl WorkflowNodeDef {
             Self::CommentOnIssue(_) => StepKind::CommentOnIssue,
             Self::SetIssueStatus(_) => StepKind::SetIssueStatus,
             Self::OpenPullRequest(_) => StepKind::OpenPullRequest,
-            Self::Condition(_) => StepKind::Condition,
+            Self::Fail(_) => StepKind::Fail,
             Self::ModuleStep(step) => {
                 let (module, step_type) = step.step_type()?;
                 StepKind::module(module, step_type)
             }
         })
+    }
+
+    /// Its `on_failure:` handler, if it has one (BRUK-170).
+    pub fn on_failure(&self) -> Option<&FailureHandlerDef> {
+        self.on_failure_slot().as_ref()
+    }
+
+    /// Its `on_failure:` handler, to set or take.
+    pub fn on_failure_mut(&mut self) -> &mut Option<FailureHandlerDef> {
+        match self {
+            Self::AgentTask(s) => &mut s.on_failure,
+            Self::ShellCommand(s) => &mut s.on_failure,
+            Self::ApprovalGate(s) => &mut s.on_failure,
+            Self::Composite(s) => &mut s.on_failure,
+            Self::Loop(l) => &mut l.on_failure,
+            Self::CommentOnIssue(s) => &mut s.on_failure,
+            Self::SetIssueStatus(s) => &mut s.on_failure,
+            Self::OpenPullRequest(s) => &mut s.on_failure,
+            Self::Fail(s) => &mut s.on_failure,
+            Self::ModuleStep(s) => &mut s.on_failure,
+        }
+    }
+
+    fn on_failure_slot(&self) -> &Option<FailureHandlerDef> {
+        match self {
+            Self::AgentTask(s) => &s.on_failure,
+            Self::ShellCommand(s) => &s.on_failure,
+            Self::ApprovalGate(s) => &s.on_failure,
+            Self::Composite(s) => &s.on_failure,
+            Self::Loop(l) => &l.on_failure,
+            Self::CommentOnIssue(s) => &s.on_failure,
+            Self::SetIssueStatus(s) => &s.on_failure,
+            Self::OpenPullRequest(s) => &s.on_failure,
+            Self::Fail(s) => &s.on_failure,
+            Self::ModuleStep(s) => &s.on_failure,
+        }
+    }
+
+    /// The lists of steps it holds itself, in the order they come: a loop's steps, then its
+    /// `on_failure:` steps. A composite step's steps are its composite's, which the catalog has.
+    pub fn step_lists(&self) -> Vec<&[WorkflowNodeDef]> {
+        let mut lists = Vec::new();
+        if let Self::Loop(lp) = self {
+            lists.push(lp.steps.as_slice());
+        }
+        if let Some(handler) = self.on_failure() {
+            lists.push(handler.steps.as_slice());
+        }
+        lists
     }
 }
 
@@ -1065,6 +1221,8 @@ pub struct CompositeDef {
     pub inputs: BTreeMap<String, InputParamDef>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, String>,
+    /// Its steps, in order, written `steps:`.
+    #[serde(rename = "steps")]
     pub nodes: Vec<WorkflowNodeDef>,
     #[serde(skip)]
     pub origin: DefinitionOrigin,
@@ -1084,7 +1242,7 @@ struct CompositeFile {
     #[serde(default)]
     outputs: BTreeMap<String, String>,
     #[serde(default)]
-    nodes: Vec<WorkflowNodeDef>,
+    steps: Vec<WorkflowNodeDef>,
     /// From before the project's MCP file became the only MCP source; still read, and ignored.
     #[serde(default, rename = "mcp_sources")]
     _mcp_sources: IgnoredAny,
@@ -1098,7 +1256,7 @@ impl From<CompositeFile> for CompositeDef {
             description: file.description,
             inputs: file.inputs,
             outputs: file.outputs,
-            nodes: file.nodes,
+            nodes: file.steps,
             origin: DefinitionOrigin::default(),
         }
     }
@@ -1154,6 +1312,8 @@ pub struct WorkflowDef {
     pub draft: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, InputParamDef>,
+    /// Its steps, in order, written `steps:` (BRUK-170; `nodes:` before).
+    #[serde(rename = "steps")]
     pub nodes: Vec<WorkflowNodeDef>,
     /// How many subagents each of its agent steps runs at once, over the project's setting and
     /// Preferences' (`max_concurrent_subagents`); `None` leaves it to them.
@@ -1184,7 +1344,7 @@ struct WorkflowFile {
     #[serde(default)]
     inputs: BTreeMap<String, InputParamDef>,
     #[serde(default)]
-    nodes: Vec<WorkflowNodeDef>,
+    steps: Vec<WorkflowNodeDef>,
     #[serde(default, deserialize_with = "deserialize_subagents_at_once")]
     max_concurrent_subagents: Option<u32>,
     /// From before the project's MCP file became the only MCP source; still read, and ignored.
@@ -1200,7 +1360,7 @@ impl From<WorkflowFile> for WorkflowDef {
             description: file.description,
             draft: file.draft,
             inputs: file.inputs,
-            nodes: file.nodes,
+            nodes: file.steps,
             max_concurrent_subagents: file.max_concurrent_subagents,
             has_triggers: file.triggers.is_some(),
             origin: DefinitionOrigin::default(),
@@ -2806,14 +2966,14 @@ impl BrukCatalog {
                         self.push_unloaded_reference(UnloadedKind::Skill, skill, &mut push);
                     }
                 }
-                WorkflowNodeDef::Composite(step) => {
+                WorkflowNodeDef::Composite(step) => 'composite: {
                     self.push_unloaded_reference(UnloadedKind::Composite, &step.uses, &mut push);
                     let Some(composite) = self.resolve_composite(&step.uses) else {
-                        continue;
+                        break 'composite;
                     };
                     let canonical = composite.canonical_id();
                     if !visited.insert(canonical.clone()) {
-                        continue;
+                        break 'composite;
                     }
                     // The catalog's own checks of a composite read the composites it uses too.
                     if within.is_none() {
@@ -2843,22 +3003,17 @@ impl BrukCatalog {
                 }
                 WorkflowNodeDef::Loop(lp) => {
                     self.push_used_definition_problems(&lp.steps, within, visited, problems);
-                    if let Some(fallback) = lp.fallback.as_deref() {
-                        self.push_used_definition_problems(
-                            std::slice::from_ref(fallback),
-                            within,
-                            visited,
-                            problems,
-                        );
-                    }
                 }
                 WorkflowNodeDef::ShellCommand(_)
                 | WorkflowNodeDef::ApprovalGate(_)
                 | WorkflowNodeDef::CommentOnIssue(_)
                 | WorkflowNodeDef::SetIssueStatus(_)
                 | WorkflowNodeDef::OpenPullRequest(_)
-                | WorkflowNodeDef::Condition(_)
+                | WorkflowNodeDef::Fail(_)
                 | WorkflowNodeDef::ModuleStep(_) => {}
+            }
+            if let Some(handler) = node.on_failure() {
+                self.push_used_definition_problems(&handler.steps, within, visited, problems);
             }
         }
     }
@@ -3168,14 +3323,6 @@ impl BrukCatalog {
                         });
                     }
                     self.validate_nodes(subject, &lp.steps, visited_composites, diagnostics);
-                    if let Some(fallback) = lp.fallback.as_deref() {
-                        self.validate_nodes(
-                            subject,
-                            std::slice::from_ref(fallback),
-                            visited_composites,
-                            diagnostics,
-                        );
-                    }
                 }
                 // Which modules are on is the host's to know; `uses` was checked when the file
                 // loaded, and the runner says which module a missing step type needs.
@@ -3183,8 +3330,11 @@ impl BrukCatalog {
                 | WorkflowNodeDef::CommentOnIssue(_)
                 | WorkflowNodeDef::SetIssueStatus(_)
                 | WorkflowNodeDef::OpenPullRequest(_)
-                | WorkflowNodeDef::Condition(_)
+                | WorkflowNodeDef::Fail(_)
                 | WorkflowNodeDef::ModuleStep(_) => {}
+            }
+            if let Some(handler) = node.on_failure() {
+                self.validate_nodes(subject, &handler.steps, visited_composites, diagnostics);
             }
         }
     }
@@ -3294,7 +3444,7 @@ fn project_workflow_file(dir: &Path, origin: &DefinitionOrigin) -> Option<PathBu
     is_workflow_file.then(|| file_path.clone())
 }
 
-/// Refuses a workflow or composite with a step, inside loops and their fallbacks too, whose id
+/// Refuses a workflow or composite with a step, inside loops and `on_failure:` handlers too, whose id
 /// isn't an identifier (see [`invalid_step_ids`]).
 pub fn check_step_ids(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
     match invalid_step_ids(nodes).first() {
@@ -3303,7 +3453,7 @@ pub fn check_step_ids(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
     }
 }
 
-/// The ids of the steps in `nodes`, inside loops and their fallbacks too, that aren't
+/// The ids of the steps in `nodes`, inside loops and `on_failure:` handlers too, that aren't
 /// identifiers by [`validate_identifier`]'s rule, in order.
 ///
 /// A step's id names its outputs (`steps.<id>.output`) and can end up in the names of files and
@@ -3314,11 +3464,8 @@ pub fn invalid_step_ids(nodes: &[WorkflowNodeDef]) -> Vec<&str> {
             if validate_identifier(node.id()).is_err() {
                 invalid.push(node.id());
             }
-            if let WorkflowNodeDef::Loop(lp) = node {
-                walk(&lp.steps, invalid);
-                if let Some(fallback) = lp.fallback.as_deref() {
-                    walk(std::slice::from_ref(fallback), invalid);
-                }
+            for list in node.step_lists() {
+                walk(list, invalid);
             }
         }
     }
@@ -3327,22 +3474,18 @@ pub fn invalid_step_ids(nodes: &[WorkflowNodeDef]) -> Vec<&str> {
     invalid
 }
 
-/// The module steps in `nodes`, inside loops and their fallbacks too, whose `uses` isn't
+/// The module steps in `nodes`, inside loops and `on_failure:` handlers too, whose `uses` isn't
 /// `<module id>/<step type id>`, as `(step id, uses)`, in order.
 pub fn invalid_module_steps(nodes: &[WorkflowNodeDef]) -> Vec<(&str, &str)> {
     fn walk<'a>(nodes: &'a [WorkflowNodeDef], invalid: &mut Vec<(&'a str, &'a str)>) {
         for node in nodes {
-            match node {
-                WorkflowNodeDef::ModuleStep(step) if step.step_type().is_none() => {
-                    invalid.push((&step.id, &step.uses));
-                }
-                WorkflowNodeDef::Loop(lp) => {
-                    walk(&lp.steps, invalid);
-                    if let Some(fallback) = lp.fallback.as_deref() {
-                        walk(std::slice::from_ref(fallback), invalid);
-                    }
-                }
-                _ => {}
+            if let WorkflowNodeDef::ModuleStep(step) = node
+                && step.step_type().is_none()
+            {
+                invalid.push((&step.id, &step.uses));
+            }
+            for list in node.step_lists() {
+                walk(list, invalid);
             }
         }
     }
@@ -3427,24 +3570,22 @@ fn undeclared_in_nodes(
                     push_undeclared(workflow, node.name(), text, None, found);
                 }
             }
-            WorkflowNodeDef::Loop(lp) => {
-                undeclared_in_nodes(workflow, &lp.steps, found);
-                if let Some(fallback) = lp.fallback.as_deref() {
-                    undeclared_in_nodes(workflow, std::slice::from_ref(fallback), found);
-                }
-            }
+            WorkflowNodeDef::Loop(_) => {}
             _ => {
                 for text in node_templates(node) {
                     push_undeclared(workflow, node.name(), text, None, found);
                 }
             }
         }
+        for list in node.step_lists() {
+            undeclared_in_nodes(workflow, list, found);
+        }
     }
 }
 
 /// The text `node` renders itself, `{{ }}` expressions and all: an agent step's prompt and its
 /// `inputs`, a shell step's command and `env`, what a composite step passes in `with:`, and so
-/// on. A loop renders none: its steps do.
+/// on. A loop renders none: its steps do, as an `on_failure:` handler's steps do theirs.
 pub(crate) fn node_templates(node: &WorkflowNodeDef) -> Vec<&str> {
     fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
         match value {
@@ -3477,7 +3618,7 @@ pub(crate) fn node_templates(node: &WorkflowNodeDef) -> Vec<&str> {
             texts.push(&step.title);
             texts.push(&step.body);
         }
-        WorkflowNodeDef::Condition(step) => texts.push(&step.expression),
+        WorkflowNodeDef::Fail(step) => texts.push(&step.message),
         WorkflowNodeDef::ModuleStep(step) => {
             step.with
                 .values()
@@ -3674,13 +3815,13 @@ fn capitalized(message: &str) -> String {
 
 /// The name of the step `id` among `nodes`, those of a loop included.
 fn node_name<'a>(nodes: &'a [WorkflowNodeDef], id: &str) -> Option<&'a str> {
-    nodes.iter().find_map(|node| match node {
-        WorkflowNodeDef::Loop(lp) if lp.id != id => node_name(&lp.steps, id).or_else(|| {
-            lp.fallback
-                .as_deref()
-                .and_then(|fallback| node_name(std::slice::from_ref(fallback), id))
-        }),
-        other => (other.id() == id).then(|| other.name()),
+    nodes.iter().find_map(|node| {
+        if node.id() == id {
+            return Some(node.name());
+        }
+        node.step_lists()
+            .into_iter()
+            .find_map(|list| node_name(list, id))
     })
 }
 
@@ -4029,7 +4170,7 @@ mod tests {
         .unwrap();
         fs::write(
             project_bruk.join("workflows/triage.yaml"),
-            "id: triage\nname: Triage\nnodes:\n  - kind: agent_task\n    id: sum\n    name: Summarize\n    provider: open_router\n    prompt: Summarize the issue\n",
+            "id: triage\nname: Triage\nsteps:\n  - kind: agent_task\n    id: sum\n    name: Summarize\n    provider: open_router\n    prompt: Summarize the issue\n",
         )
         .unwrap();
 
@@ -4063,7 +4204,7 @@ mod tests {
         .unwrap();
         fs::write(
             project_bruk.join("workflows/review.yaml"),
-            "id: review\nname: Review\nnodes:\n  - kind: agent_task\n    id: look\n    name: Look\n    provider: gemini\n    prompt: Review the change\n",
+            "id: review\nname: Review\nsteps:\n  - kind: agent_task\n    id: look\n    name: Look\n    provider: gemini\n    prompt: Review the change\n",
         )
         .unwrap();
 
@@ -4109,11 +4250,11 @@ mod tests {
                 )
                 .with_composite(
                     "two-model-review",
-                    "id: two-model-review\nname: Kit Two-model review\nnodes:\n  - kind: agent_task\n    id: security\n    name: Security\n    agent: acme.review-kit/security-reviewer\n    prompt: Review the diff.\n",
+                    "id: two-model-review\nname: Kit Two-model review\nsteps:\n  - kind: agent_task\n    id: security\n    name: Security\n    agent: acme.review-kit/security-reviewer\n    prompt: Review the diff.\n",
                 )
                 .with_workflow(
                     "fix-issue",
-                    "id: fix-issue\nname: Kit Fix Issue\nnodes:\n  - kind: agent_task\n    id: review\n    name: Review\n    agent: reviewer\n    prompt: Review the fix.\n",
+                    "id: fix-issue\nname: Kit Fix Issue\nsteps:\n  - kind: agent_task\n    id: review\n    name: Review\n    agent: reviewer\n    prompt: Review the fix.\n",
                 )
                 .with_skill("threat-model", "---\nname: Threat model\n---\nList what an attacker controls.\n"),
         )
@@ -4142,7 +4283,7 @@ mod tests {
         .unwrap();
         fs::write(
             bruk.join("composites/two-model-review.yaml"),
-            "id: two-model-review\nname: Project Two-model review\nnodes:\n  - kind: approval_gate\n    id: gate\n    name: Gate\n    prompt: Look.\n",
+            "id: two-model-review\nname: Project Two-model review\nsteps:\n  - kind: approval_gate\n    id: gate\n    name: Gate\n    prompt: Look.\n",
         )
         .unwrap();
         project
@@ -4300,10 +4441,10 @@ mod tests {
             DefinitionBundle::new()
                 .with_agent("good", "---\nname: Good\ncolour: blue\n---\nFine.\n")
                 .with_agent("renamed", "---\nid: other\n---\nWrong id.\n")
-                .with_composite("bad-yaml", "id: bad-yaml\nname: Bad\nnodes: [\n")
+                .with_composite("bad-yaml", "id: bad-yaml\nname: Bad\nsteps: [\n")
                 .with_workflow(
                     "untrusted",
-                    "id: untrusted\nname: Untrusted\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.prompt }}\n",
+                    "id: untrusted\nname: Untrusted\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.prompt }}\n",
                 ),
         );
         // The project's definition pack is called `acme`, so a module with that id adds nothing;
@@ -4477,7 +4618,7 @@ mod tests {
         .unwrap();
         fs::write(
             project_bruk.join("workflows/custom-check.yaml"),
-            "id: custom-check\nname: Custom Check\nnodes:\n  - kind: agent_task\n    id: rev\n    name: Review\n    agent: reviewer\n    prompt: Check diff\n",
+            "id: custom-check\nname: Custom Check\nsteps:\n  - kind: agent_task\n    id: rev\n    name: Review\n    agent: reviewer\n    prompt: Check diff\n",
         )
         .unwrap();
 
@@ -4598,6 +4739,7 @@ mod tests {
                     name: "Clippy".to_owned(),
                     command: "cargo clippy --workspace --all-targets -- -D warnings".to_owned(),
                     env: BTreeMap::new(),
+                    on_failure: None,
                 }),
                 WorkflowNodeDef::AgentTask(AgentTaskStepDef {
                     id: "review".to_owned(),
@@ -4610,6 +4752,7 @@ mod tests {
                     inputs: BTreeMap::new(),
                     outputs: Vec::new(),
                     mcp: Vec::new(),
+                    on_failure: None,
                 }),
             ],
             max_concurrent_subagents: None,
@@ -4640,7 +4783,7 @@ mod tests {
         assert!(reloaded.resolve_workflow("audit-repo").is_none());
     }
 
-    const SHIP_WORKFLOW_YAML: &str = "id: ship\nname: Ship\nnodes:\n  - kind: shell_command\n    id: test\n    name: Test\n    command: cargo test\n";
+    const SHIP_WORKFLOW_YAML: &str = "id: ship\nname: Ship\nsteps:\n  - kind: shell_command\n    id: test\n    name: Test\n    command: cargo test\n";
 
     #[test]
     fn a_workflow_is_saved_back_to_the_file_it_was_loaded_from() {
@@ -4751,7 +4894,7 @@ mod tests {
         .unwrap();
         // The definition pack and the project each override the built-in `fix-issue` and define
         // `ship` once, which is how layers work.
-        let fix_issue = "id: fix-issue\nname: Fix\nnodes:\n  - kind: shell_command\n    id: test\n    name: Test\n    command: cargo test\n";
+        let fix_issue = "id: fix-issue\nname: Fix\nsteps:\n  - kind: shell_command\n    id: test\n    name: Test\n    command: cargo test\n";
         fs::write(module_workflows.join("fix-issue.yaml"), fix_issue).unwrap();
         fs::write(project_workflows.join("fix-issue.yaml"), fix_issue).unwrap();
         fs::write(module_workflows.join("ship.yaml"), SHIP_WORKFLOW_YAML).unwrap();
@@ -4763,7 +4906,7 @@ mod tests {
         )
         .unwrap();
         // Two definition pack files use `release`.
-        let release = "id: release\nname: Release\nnodes:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: git tag\n";
+        let release = "id: release\nname: Release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: git tag\n";
         fs::write(module_workflows.join("release.yaml"), release).unwrap();
         fs::write(module_workflows.join("tag.yaml"), release).unwrap();
 
@@ -4899,16 +5042,16 @@ mod tests {
         // No `name:`, in a file not named after its id.
         write(
             bruk.join("workflows/release.yaml"),
-            "id: ship\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+            "id: ship\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
         );
         // A key Bruk doesn't read.
         write(
             bruk.join("workflows/typo.yml"),
-            "id: typo\nname: Typo\ncolour: red\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+            "id: typo\nname: Typo\ncolour: red\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
         );
         write(
             bruk.join("composites/fixer.yaml"),
-            "id: fixer\nname: Fixer\nnodes: [\n",
+            "id: fixer\nname: Fixer\nsteps: [\n",
         );
         write(
             bruk.join("agents/scout.md"),
@@ -5022,7 +5165,7 @@ mod tests {
         let pack = temp.path().join("acme-pack");
         write(
             pack.join("workflows/broken.yaml"),
-            "id: broken\nname: Broken\nnodes: 3\n",
+            "id: broken\nname: Broken\nsteps: 3\n",
         );
         let packed = temp.path().join("packed");
         write(
@@ -5159,7 +5302,7 @@ mod tests {
         fs::create_dir_all(repo.join(".agents/bruk/workflows")).unwrap();
         fs::write(
             repo.join(".agents/bruk/workflows/strict.yaml"),
-            "id: strict\nname: Strict\nmcp_sources: project\nnodes:\n  - kind: agent_task\n    id: browse\n    name: Browse\n    prompt: Go\n    mcp:\n      - playwright\n",
+            "id: strict\nname: Strict\nmcp_sources: project\nsteps:\n  - kind: agent_task\n    id: browse\n    name: Browse\n    prompt: Go\n    mcp:\n      - playwright\n",
         )
         .unwrap();
         fs::write(
@@ -5200,7 +5343,7 @@ mod tests {
     fn workflows_and_composites_whose_commands_take_untrusted_text_do_not_load() {
         let workflow = WorkflowDef::parse_yaml(
             "wf",
-            "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.prompt }}\n",
+            "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.prompt }}\n",
             DefinitionOrigin::BuiltIn,
             "wf.yaml",
         );
@@ -5214,7 +5357,7 @@ mod tests {
         );
         let composite = CompositeDef::parse_yaml(
             "comp",
-            "id: comp\nname: Comp\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"{{ steps.plan.output }}\"\n",
+            "id: comp\nname: Comp\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"{{ steps.plan.output }}\"\n",
             DefinitionOrigin::BuiltIn,
             "comp.yaml",
         );
@@ -5228,7 +5371,7 @@ mod tests {
         );
         let bad_env = WorkflowDef::parse_yaml(
             "wf",
-            "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n    env:\n      BAD-NAME: x\n",
+            "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n    env:\n      BAD-NAME: x\n",
             DefinitionOrigin::BuiltIn,
             "wf.yaml",
         );
@@ -5250,7 +5393,7 @@ mod tests {
         fs::create_dir_all(&workflows).unwrap();
         fs::write(
             workflows.join("leaky.yaml"),
-            "id: leaky\nname: Leaky\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: git commit -m \"{{ issue.title }}\"\n",
+            "id: leaky\nname: Leaky\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: git commit -m \"{{ issue.title }}\"\n",
         )
         .unwrap();
         let catalog = BrukCatalog::load_for_project(temp.path());
@@ -5270,7 +5413,7 @@ mod tests {
 
     #[test]
     fn shell_step_env_survives_yaml() {
-        let raw = "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: printf '%s' \"$PROMPT\"\n    env:\n      PROMPT: \"{{ inputs.prompt }}\"\n      MODE: ci\n  - kind: shell_command\n    id: plain\n    name: Plain\n    command: \"true\"\n";
+        let raw = "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: printf '%s' \"$PROMPT\"\n    env:\n      PROMPT: \"{{ inputs.prompt }}\"\n      MODE: ci\n  - kind: shell_command\n    id: plain\n    name: Plain\n    command: \"true\"\n";
         let workflow =
             WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
         let WorkflowNodeDef::ShellCommand(step) = &workflow.nodes[0] else {
@@ -5293,7 +5436,7 @@ mod tests {
 
     #[test]
     fn a_workflow_can_say_how_many_subagents_its_steps_run_at_once() {
-        let raw = "id: wf\nname: Wf\nmax_concurrent_subagents: 2\nnodes: []\n";
+        let raw = "id: wf\nname: Wf\nmax_concurrent_subagents: 2\nsteps: []\n";
         let workflow =
             WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
         assert_eq!(workflow.max_concurrent_subagents, Some(2));
@@ -5334,6 +5477,7 @@ mod tests {
                 name: "Run".to_owned(),
                 command: "echo {{ steps.plan.output }}".to_owned(),
                 env: BTreeMap::new(),
+                on_failure: None,
             })],
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
@@ -5366,7 +5510,7 @@ mod tests {
         fs::create_dir_all(&workflows).unwrap();
         fs::write(
             workflows.join("relay.yaml"),
-            "id: relay\nname: Relay\nnodes:\n  - kind: composite\n    id: fix\n    name: Fix\n    uses: fix-until-tests-pass\n    with:\n      plan: Fix it\n      test_command: \"{{ inputs.prompt }}\"\n",
+            "id: relay\nname: Relay\nsteps:\n  - kind: composite\n    id: fix\n    name: Fix\n    uses: fix-until-tests-pass\n    with:\n      plan: Fix it\n      test_command: \"{{ inputs.prompt }}\"\n",
         )
         .unwrap();
 
@@ -5389,7 +5533,7 @@ mod tests {
     fn workflows_and_composites_whose_step_ids_are_not_identifiers_do_not_load() {
         let workflow = WorkflowDef::parse_yaml(
             "wf",
-            "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: a/../../x\n    name: Run\n    command: \"true\"\n",
+            "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: a/../../x\n    name: Run\n    command: \"true\"\n",
             DefinitionOrigin::BuiltIn,
             "wf.yaml",
         );
@@ -5399,7 +5543,7 @@ mod tests {
         );
         let in_loop = CompositeDef::parse_yaml(
             "comp",
-            "id: comp\nname: Comp\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: /../worktree\n        name: Run\n        command: \"true\"\n",
+            "id: comp\nname: Comp\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: /../worktree\n        name: Run\n        command: \"true\"\n",
             DefinitionOrigin::BuiltIn,
             "comp.yaml",
         );
@@ -5407,15 +5551,15 @@ mod tests {
             matches!(&in_loop, Err(CatalogError::InvalidStepId(id)) if id == "/../worktree"),
             "{in_loop:?}"
         );
-        let as_fallback = WorkflowDef::parse_yaml(
+        let in_handler = WorkflowDef::parse_yaml(
             "wf",
-            "id: wf\nname: Wf\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    fallback:\n      kind: comment_on_issue\n      id: Report.Failure\n      name: Report\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"true\"\n",
+            "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"true\"\n    on_failure:\n      steps:\n        - kind: comment_on_issue\n          id: Report.Failure\n          name: Report\n",
             DefinitionOrigin::BuiltIn,
             "wf.yaml",
         );
         assert!(
-            matches!(&as_fallback, Err(CatalogError::InvalidStepId(id)) if id == "Report.Failure"),
-            "{as_fallback:?}"
+            matches!(&in_handler, Err(CatalogError::InvalidStepId(id)) if id == "Report.Failure"),
+            "{in_handler:?}"
         );
 
         // A project file like that is reported, and the rest of the catalog loads.
@@ -5427,7 +5571,7 @@ mod tests {
         fs::create_dir_all(&workflows).unwrap();
         fs::write(
             workflows.join("escape.yaml"),
-            "id: escape\nname: Escape\nnodes:\n  - kind: shell_command\n    id: ../../worktree\n    name: Run\n    command: \"true\"\n",
+            "id: escape\nname: Escape\nsteps:\n  - kind: shell_command\n    id: ../../worktree\n    name: Run\n    command: \"true\"\n",
         )
         .unwrap();
         let catalog = BrukCatalog::load_for_project(temp.path());
@@ -5459,6 +5603,7 @@ mod tests {
                 name: "Run".to_owned(),
                 command: "true".to_owned(),
                 env: BTreeMap::new(),
+                on_failure: None,
             })],
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
@@ -5482,8 +5627,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_step_ids_lists_every_bad_id_in_loops_and_fallbacks() {
-        let raw = "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: ok_1\n    name: Ok\n    command: \"true\"\n  - kind: loop\n    id: Loop\n    name: Loop\n    fallback:\n      kind: comment_on_issue\n      id: \"\"\n      name: Report\n    steps:\n      - kind: shell_command\n        id: ok-2\n        name: Ok\n        command: \"true\"\n      - kind: shell_command\n        id: \"two words\"\n        name: Bad\n        command: \"true\"\n";
+    fn invalid_step_ids_lists_every_bad_id_in_loops_and_handlers() {
+        let raw = "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: ok_1\n    name: Ok\n    command: \"true\"\n  - kind: loop\n    id: Loop\n    name: Loop\n    steps:\n      - kind: shell_command\n        id: ok-2\n        name: Ok\n        command: \"true\"\n      - kind: shell_command\n        id: \"two words\"\n        name: Bad\n        command: \"true\"\n    on_failure:\n      steps:\n        - kind: comment_on_issue\n          id: \"\"\n          name: Report\n";
         // Read without parse_yaml, which would refuse it.
         let workflow: WorkflowDef = serde_saphyr::from_str(raw).unwrap();
 
@@ -5504,23 +5649,23 @@ mod tests {
             ),
             (
                 "promt",
-                "id: wf\nname: Wf\nnodes:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    promt: Plan the fix\n",
+                "id: wf\nname: Wf\nsteps:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    promt: Plan the fix\n",
             ),
             (
                 "max_attempt",
-                "id: wf\nname: Wf\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    max_attempt: 3\n",
+                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    max_attempt: 3\n",
             ),
             (
                 "timeout",
-                "id: wf\nname: Wf\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"true\"\n        timeout: 30\n",
+                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"true\"\n        timeout: 30\n",
             ),
             (
                 "message",
-                "id: wf\nname: Wf\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    fallback:\n      kind: comment_on_issue\n      id: report\n      name: Report\n      message: Gave up\n",
+                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    on_failure:\n      steps:\n        - kind: comment_on_issue\n          id: report\n          name: Report\n          message: Gave up\n",
             ),
             (
                 "when",
-                "id: wf\nname: Wf\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    exit_conditions:\n      - step: run\n        field: exit_code\n        operator: equals\n        expected: \"0\"\n        when: always\n",
+                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    exit_conditions:\n      - step: run\n        field: exit_code\n        operator: equals\n        expected: \"0\"\n        when: always\n",
             ),
         ];
         for (key, raw) in workflows {
@@ -5538,7 +5683,7 @@ mod tests {
             ("output", "id: comp\nname: Comp\noutput:\n  result: done\n"),
             (
                 "titel",
-                "id: comp\nname: Comp\nnodes:\n  - kind: open_pull_request\n    id: pr\n    name: Open PR\n    titel: Fix\n",
+                "id: comp\nname: Comp\nsteps:\n  - kind: open_pull_request\n    id: pr\n    name: Open PR\n    titel: Fix\n",
             ),
         ];
         for (key, raw) in composites {
@@ -5558,7 +5703,7 @@ mod tests {
         // loads, and does nothing.
         let composite = CompositeDef::parse_yaml(
             "comp",
-            "id: comp\nname: Comp\nmcp_sources: project\nnodes: []\n",
+            "id: comp\nname: Comp\nmcp_sources: project\nsteps: []\n",
             DefinitionOrigin::BuiltIn,
             "comp.yaml",
         )
@@ -5574,7 +5719,7 @@ mod tests {
         fs::create_dir_all(&workflows).unwrap();
         fs::write(
             workflows.join("typo.yaml"),
-            "id: typo\nname: Typo\nnodes:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    agnet: planner\n    prompt: Plan the fix\n",
+            "id: typo\nname: Typo\nsteps:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    agnet: planner\n    prompt: Plan the fix\n",
         )
         .unwrap();
         let catalog = BrukCatalog::load_for_project(temp.path());
@@ -5589,6 +5734,101 @@ mod tests {
                     && d.message.contains("unknown field `agnet`")),
             "{:?}",
             catalog.load_diagnostics
+        );
+    }
+
+    /// Steps are under `steps:`, any step or block may have `on_failure: { steps, then }`, and a
+    /// `fail` step fails with its message (BRUK-170). A bare list under `on_failure:` is refused
+    /// with the form it takes, as are the keys and the kind the new format replaced.
+    #[test]
+    fn on_failure_is_its_steps_and_then_and_a_fail_step_has_a_message() {
+        let raw = "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n    on_failure:\n      steps:\n        - kind: fail\n          id: stop\n          name: Stop\n          message: \"Build broke: {{ steps.build.stderr }}\"\n      then: continue\n  - kind: loop\n    id: fix\n    name: Fix\n    steps:\n      - kind: fail\n        id: again\n        name: Again\n    on_failure: { steps: [] }\n";
+        let workflow =
+            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        let build = workflow.nodes[0].on_failure().unwrap();
+        assert_eq!(build.then, Some(HandlerThen::Continue));
+        assert_eq!(
+            build.steps,
+            [WorkflowNodeDef::Fail(FailStepDef {
+                id: "stop".to_owned(),
+                name: "Stop".to_owned(),
+                message: "Build broke: {{ steps.build.stderr }}".to_owned(),
+                on_failure: None,
+            })]
+        );
+        // Without `then:`, the failure goes on outwards.
+        let fix = workflow.nodes[1].on_failure().unwrap();
+        assert_eq!((fix.then, fix.then()), (None, HandlerThen::Fail));
+        let WorkflowNodeDef::Loop(lp) = &workflow.nodes[1] else {
+            panic!("a loop");
+        };
+        assert!(matches!(&lp.steps[0], WorkflowNodeDef::Fail(step) if step.message.is_empty()));
+
+        // It saves as it was written, and reads back the same.
+        let saved = workflow.to_yaml().unwrap();
+        assert!(
+            saved.contains("steps:") && !saved.contains("nodes:"),
+            "{saved}"
+        );
+        assert!(
+            saved.contains("then: continue") && !saved.contains("then: fail"),
+            "{saved}"
+        );
+        assert_eq!(
+            WorkflowDef::parse_yaml("wf", &saved, DefinitionOrigin::BuiltIn, "wf.yaml")
+                .unwrap()
+                .nodes,
+            workflow.nodes
+        );
+
+        let refused = [
+            (
+                "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n    on_failure:\n      - kind: comment_on_issue\n        id: report\n        name: Report\n",
+                ON_FAILURE_FORM,
+            ),
+            (
+                "id: wf\nname: Wf\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n    on_failure: { steps: [], then: retry }\n",
+                "unknown variant `retry`",
+            ),
+            (
+                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    on_exhausted: go_to_fallback_step\n",
+                "unknown field `on_exhausted`",
+            ),
+            (
+                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: again\n    name: Again\n    fallback:\n      kind: comment_on_issue\n      id: report\n      name: Report\n",
+                "unknown field `fallback`",
+            ),
+            (
+                "id: wf\nname: Wf\nsteps:\n  - kind: condition\n    id: check\n    name: Check\n    expression: \"true\"\n",
+                "condition",
+            ),
+            (
+                "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+                "unknown field `nodes`",
+            ),
+        ];
+        for (raw, wants) in refused {
+            let workflow = WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml");
+            assert!(
+                matches!(
+                    &workflow,
+                    Err(CatalogError::YamlParse { message, .. }) if message.contains(wants)
+                ),
+                "{wants}: {workflow:?}"
+            );
+        }
+        let composite = CompositeDef::parse_yaml(
+            "comp",
+            "id: comp\nname: Comp\nsteps:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    on_failure:\n      - kind: fail\n        id: stop\n        name: Stop\n",
+            DefinitionOrigin::BuiltIn,
+            "comp.yaml",
+        );
+        assert!(
+            matches!(
+                &composite,
+                Err(CatalogError::YamlParse { message, .. }) if message.contains(ON_FAILURE_FORM)
+            ),
+            "{composite:?}"
         );
     }
 
@@ -5884,7 +6124,7 @@ mod tests {
             ("true", "true"),
             ("99999999999", "99999999999"),
         ] {
-            let raw = format!("id: wf\nname: Wf\nmax_concurrent_subagents: {value}\nnodes: []\n");
+            let raw = format!("id: wf\nname: Wf\nmax_concurrent_subagents: {value}\nsteps: []\n");
             let message = WorkflowDef::parse_yaml("wf", &raw, DefinitionOrigin::BuiltIn, "wf.yaml")
                 .unwrap_err()
                 .to_string();
@@ -5905,7 +6145,7 @@ mod tests {
         // Left empty, it's left to the project and Preferences, as when it's left out.
         let empty = WorkflowDef::parse_yaml(
             "wf",
-            "id: wf\nname: Wf\nmax_concurrent_subagents:\nnodes: []\n",
+            "id: wf\nname: Wf\nmax_concurrent_subagents:\nsteps: []\n",
             DefinitionOrigin::BuiltIn,
             "wf.yaml",
         )
@@ -5921,7 +6161,7 @@ mod tests {
         fs::create_dir_all(&workflows).unwrap();
         fs::write(
             workflows.join("wf.yaml"),
-            "id: wf\nname: Wf\nmax_concurrent_subagents: 0\nnodes: []\n",
+            "id: wf\nname: Wf\nmax_concurrent_subagents: 0\nsteps: []\n",
         )
         .unwrap();
         let catalog = BrukCatalog::load_for_project(temp.path());
@@ -5980,7 +6220,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let catalog = catalog_with_workflow(
             &temp,
-            "id: wf\nname: Wf\ntriggers:\n  work_queue: false\n  ad_hoc: true\n  issue_labels:\n    - bug\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+            "id: wf\nname: Wf\ntriggers:\n  work_queue: false\n  ad_hoc: true\n  issue_labels:\n    - bug\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
         );
         let workflow = catalog
             .resolve_workflow("wf")
@@ -6006,7 +6246,7 @@ mod tests {
         let other = TempDir::new().unwrap();
         let catalog = catalog_with_workflow(
             &other,
-            "id: wf\nname: Wf\ntriggers:\n  issue_label: [bug]\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+            "id: wf\nname: Wf\ntriggers:\n  issue_label: [bug]\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
         );
         assert!(
             catalog
@@ -6026,7 +6266,7 @@ mod tests {
             concat!(
                 "id: wf\nname: Wf\n",
                 "inputs:\n  bug:\n    type: issue\n    required: true\n  target:\n    default: main\n",
-                "nodes:\n",
+                "steps:\n",
                 "  - kind: agent_task\n    id: plan\n    name: Plan\n    inputs:\n      focus: \"{{ inputs.target }}\"\n",
                 "    prompt: \"{{ inputs.bug }} {{ inputs.bug.title }} {{ focus }} {{ inputs.run.title }} {{ inputs.prompt }}\"\n",
                 "  - kind: comment_on_issue\n    id: note\n    name: Note\n",
@@ -6061,7 +6301,7 @@ mod tests {
     fn an_issue_input_is_untrusted_text_for_shell_steps_whatever_its_name() {
         let refused = WorkflowDef::parse_yaml(
             "wf",
-            "id: wf\nname: Wf\ninputs:\n  bug:\n    type: issue\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.bug.title }}\n",
+            "id: wf\nname: Wf\ninputs:\n  bug:\n    type: issue\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.bug.title }}\n",
             DefinitionOrigin::BuiltIn,
             "wf.yaml",
         );
@@ -6072,7 +6312,7 @@ mod tests {
 
         let through_env = WorkflowDef::parse_yaml(
             "wf",
-            "id: wf\nname: Wf\ninputs:\n  bug:\n    type: issue\n  bugs_dir:\n    default: bugs\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo \"$TITLE\" > {{ inputs.bugs_dir }}/latest\n    env:\n      TITLE: \"{{ inputs.bug.title }}\"\n",
+            "id: wf\nname: Wf\ninputs:\n  bug:\n    type: issue\n  bugs_dir:\n    default: bugs\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo \"$TITLE\" > {{ inputs.bugs_dir }}/latest\n    env:\n      TITLE: \"{{ inputs.bug.title }}\"\n",
             DefinitionOrigin::BuiltIn,
             "wf.yaml",
         );
@@ -6109,7 +6349,7 @@ mod tests {
         let catalog = catalog_with_workflow(
             &temp,
             concat!(
-                "id: wf\nname: Wf\nnodes:\n",
+                "id: wf\nname: Wf\nsteps:\n",
                 "  - kind: agent_task\n    id: plan\n    name: Plan\n    prompt: Plan it.\n",
                 "    outputs: [verdict]\n",
                 "  - kind: loop\n    id: retry\n    name: Retry\n    exit_conditions:\n",
@@ -6194,13 +6434,13 @@ mod tests {
         fs::create_dir_all(&composites).unwrap();
         fs::write(
             composites.join("ping.yaml"),
-            "id: ping\nname: Ping\nnodes:\n  - { kind: composite, id: back, name: Back, uses: ping }\n",
+            "id: ping\nname: Ping\nsteps:\n  - { kind: composite, id: back, name: Back, uses: ping }\n",
         )
         .unwrap();
         let catalog = catalog_with_workflow(
             &temp,
             concat!(
-                "id: wf\nname: Wf\nnodes:\n",
+                "id: wf\nname: Wf\nsteps:\n",
                 "  - { kind: comment_on_issue, id: early, name: Early, body: \"{{ steps.run.stdout }}\" }\n",
                 "  - { kind: shell_command, id: run, name: Run, command: \"true\" }\n",
                 "  - { kind: shell_command, id: run, name: Run again, command: \"true\" }\n",
@@ -6250,7 +6490,7 @@ mod tests {
             concat!(
                 "id: checks\nname: Checks\n",
                 "outputs:\n  report: \"{{ steps.lint.stdot }}\"\n  plan: \"{{ steps.plan.output }}\"\n",
-                "nodes:\n",
+                "steps:\n",
                 "  - kind: shell_command\n    id: lint\n    name: Lint\n    command: \"true\"\n",
                 "  - kind: agent_task\n    id: review\n    name: Review\n    outputs: [verdict]\n",
                 "    prompt: \"{{ steps.lint.output }} {{ steps.lint.verdict }} {{ steps.plan.anything }}\"\n",
@@ -6260,7 +6500,7 @@ mod tests {
             BRUK_WORKFLOWS_SUBDIR,
             "wf.yaml",
             concat!(
-                "id: wf\nname: Wf\nnodes:\n",
+                "id: wf\nname: Wf\nsteps:\n",
                 "  - kind: shell_command\n    id: plan\n    name: Plan\n    command: \"true\"\n",
                 "  - kind: composite\n    id: check\n    name: Check\n    uses: checks\n",
                 "  - kind: comment_on_issue\n    id: note\n    name: Note\n",

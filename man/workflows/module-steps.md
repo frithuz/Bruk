@@ -6,7 +6,7 @@ from what its type describes, and the workflow keeps the step as a `module_step`
 as `<module id>/<step type id>`:
 
 ```yaml
-nodes:
+steps:
   - kind: module_step
     id: notify
     name: Tell the channel
@@ -40,7 +40,7 @@ output, as text or as JSON (any JSON object, or one that matches a JSON Schema; 
 `steps.<id>.json`):
 
 ```yaml
-nodes:
+steps:
   - kind: module_step
     id: summarize
     name: Summarize the plan

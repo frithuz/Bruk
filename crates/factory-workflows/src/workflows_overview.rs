@@ -1620,7 +1620,7 @@ fn actor_label_for_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> String
             "Issue source".to_owned()
         }
         WorkflowNodeDef::OpenPullRequest(_) => "GitHub PR".to_owned(),
-        WorkflowNodeDef::Condition(_) => "Condition".to_owned(),
+        WorkflowNodeDef::Fail(_) => "Fail".to_owned(),
         WorkflowNodeDef::ModuleStep(step) => module_step_actor(&step.uses),
     }
 }

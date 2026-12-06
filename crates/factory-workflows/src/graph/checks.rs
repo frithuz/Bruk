@@ -47,6 +47,17 @@ pub enum GraphProblem {
         name: String,
         why: String,
     },
+    /// A step or block directly in a loop whose `on_failure:` says `then:` (BRUK-170): there the
+    /// handler runs and the attempt goes on whatever it says, for the loop to judge.
+    #[error(
+        "step '{name}': `then:` has no effect directly inside a loop; the loop judges the attempt"
+    )]
+    ThenInLoop {
+        /// The step of the workflow's own it is, or is in.
+        step: String,
+        /// Its name.
+        name: String,
+    },
     /// A step output read where it gives nothing, or may give nothing.
     #[error(transparent)]
     Output(StepOutputProblem),
@@ -58,7 +69,9 @@ impl GraphProblem {
             Self::CompositeCycle { .. }
             | Self::InvalidStepId { .. }
             | Self::DuplicateStepId { .. } => DiagnosticSeverity::Error,
-            Self::Unreachable { .. } | Self::Output(_) => DiagnosticSeverity::Warning,
+            Self::Unreachable { .. } | Self::ThenInLoop { .. } | Self::Output(_) => {
+                DiagnosticSeverity::Warning
+            }
         }
     }
 
@@ -74,7 +87,8 @@ impl GraphProblem {
             Self::CompositeCycle { step, .. }
             | Self::InvalidStepId { step, .. }
             | Self::DuplicateStepId { step, .. }
-            | Self::Unreachable { step, .. } => Some(step),
+            | Self::Unreachable { step, .. }
+            | Self::ThenInLoop { step, .. } => Some(step),
             Self::Output(_) => None,
         }
     }
@@ -113,9 +127,18 @@ impl WorkflowGraph {
         &self,
         skip: impl Fn(NodeId, &GraphEdge) -> bool,
     ) -> (BTreeSet<NodeId>, bool) {
+        self.reach_from(self.entry.into_iter().collect(), skip)
+    }
+
+    /// [`Self::reach`] from `starts` rather than where a run starts, `starts` included.
+    pub(super) fn reach_from(
+        &self,
+        starts: Vec<NodeId>,
+        skip: impl Fn(NodeId, &GraphEdge) -> bool,
+    ) -> (BTreeSet<NodeId>, bool) {
         let mut reached = BTreeSet::new();
         let mut succeeds = false;
-        let mut ahead: Vec<NodeId> = self.entry.into_iter().collect();
+        let mut ahead = starts;
         while let Some(node) = ahead.pop() {
             if !reached.insert(node) {
                 continue;

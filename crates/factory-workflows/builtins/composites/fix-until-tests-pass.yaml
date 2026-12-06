@@ -13,7 +13,7 @@ inputs:
     description: Verification command executed after each implementation attempt.
 outputs:
   test_output: "{{ steps.run_tests.stdout }}"
-nodes:
+steps:
   - kind: loop
     id: fix_loop
     name: Fix until tests pass
@@ -27,12 +27,6 @@ nodes:
         field: exit_code
         operator: equals
         expected: "0"
-    on_exhausted: go_to_fallback_step
-    fallback:
-      kind: comment_on_issue
-      id: report_failure
-      name: Report failure
-      body: "Automated fix exhausted max attempts. Latest test output:\n\n{{ steps.run_tests.stderr }}"
     steps:
       - kind: agent_task
         id: implement
@@ -47,3 +41,11 @@ nodes:
         id: run_tests
         name: Run tests
         command: "{{ inputs.test_command }}"
+    # Once the loop runs out of attempts, report the latest test output on the issue, and fail.
+    on_failure:
+      steps:
+        - kind: comment_on_issue
+          id: report_failure
+          name: Report failure
+          body: "Automated fix exhausted max attempts. Latest test output:\n\n{{ steps.run_tests.stderr }}"
+      then: fail

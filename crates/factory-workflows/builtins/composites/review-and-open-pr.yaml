@@ -8,7 +8,7 @@ inputs:
     default: "Automated workflow changes"
 outputs:
   pr_url: "{{ steps.open_pr.stdout }}"
-nodes:
+steps:
   - kind: approval_gate
     id: review_gate
     name: Review gate

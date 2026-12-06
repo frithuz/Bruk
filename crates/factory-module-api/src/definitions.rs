@@ -297,7 +297,7 @@ mod tests {
             )
             .with_composite(
                 "two-model-review",
-                "id: two-model-review\nname: Two\nnodes: []\n",
+                "id: two-model-review\nname: Two\nsteps: []\n",
             )
             .with_skill("threat-model", "List what an attacker controls.\n")
     }

@@ -7,7 +7,7 @@ inputs:
     type: string
     required: true
     description: Branch, PR reference, or scope to review.
-nodes:
+steps:
   - kind: agent_task
     id: review_diff
     name: Review changes

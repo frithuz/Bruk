@@ -2,9 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use factory_types::{
-    ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
-};
+use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 use factory_workflows::{
     AgentModels, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, ClaudeBrukDenials, ClaudeRepositoryHooks,
     DefinitionOrigin, EditorSelection, StepTypeKind, ValidationReport, WorkflowEditorDocument,
@@ -172,7 +170,7 @@ pub fn active_workflow_editor() -> WorkflowEditorDocument {
 }
 
 /// The step selected in the Workflow Editor, as modules learn of it; `None` while the selection is
-/// a loop, a fallback or the inputs.
+/// a loop or the inputs.
 pub(crate) fn selected_editor_step() -> Option<factory_module_api::commands::SelectedStep> {
     let pick = |doc: &WorkflowEditorDocument| {
         let EditorSelection::Step(id) = &doc.selected else {
@@ -510,17 +508,6 @@ pub fn toggle_workflow_editor_loop_discard_changes(loop_id: &str) {
     });
 }
 
-pub fn set_workflow_editor_loop_on_exhausted(loop_id: &str, action: LoopExhaustedAction) {
-    let loop_id = loop_id.to_owned();
-    core().with_untracked(|core| {
-        workflow_editors().update(|editors| {
-            editors
-                .ensure_workflow_editor_mut(core)
-                .set_loop_on_exhausted(&loop_id, action);
-        })
-    });
-}
-
 pub fn add_workflow_editor_exit_condition(loop_id: &str) {
     let loop_id = loop_id.to_owned();
     core().with_untracked(|core| {
@@ -590,18 +577,6 @@ pub fn update_workflow_editor_step_detail(step_id: &str, detail: &str) {
             editors
                 .ensure_workflow_editor_mut(core)
                 .update_step_detail(&step_id, &detail);
-        })
-    });
-}
-
-pub fn update_workflow_editor_fallback_name(loop_id: &str, name: &str) {
-    let loop_id = loop_id.to_owned();
-    let name = name.to_owned();
-    core().with_untracked(|core| {
-        workflow_editors().update(|editors| {
-            editors
-                .ensure_workflow_editor_mut(core)
-                .update_fallback_name(&loop_id, &name);
         })
     });
 }

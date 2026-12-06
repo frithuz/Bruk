@@ -97,7 +97,7 @@ session says which servers it started without. To use a server in a read-only st
 the step's or its agent's `mcp:` list. A read-only chat uses its agent's list.
 
 ```yaml
-nodes:
+steps:
   - kind: agent_task
     id: triage
     name: Triage

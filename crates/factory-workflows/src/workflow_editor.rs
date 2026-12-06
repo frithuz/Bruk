@@ -12,13 +12,13 @@ use factory_types::{AgentProviderId, ProviderLabel};
 use crate::{
     definitions::{
         AgentDef, AgentModels, AgentTaskStepDef, ApprovalGateStepDef, BrukCatalog, CatalogError,
-        CommentOnIssueStepDef, CompositeDef, CompositeStepDef, ConditionStepDef, DefinitionOrigin,
-        DiagnosticSeverity, LoopExitConditionDef, LoopNodeDef, ModuleStepDef,
+        CommentOnIssueStepDef, CompositeDef, CompositeStepDef, DefinitionOrigin,
+        DiagnosticSeverity, FailStepDef, LoopExitConditionDef, LoopNodeDef, ModuleStepDef,
         OpenPullRequestStepDef, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef,
         SubagentProblem, TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
         invalid_module_steps, invalid_step_ids,
     },
-    graph::{BlockKind, DiagramItem, GraphProblem, HandlerThen, WorkflowDiagram, WorkflowGraph},
+    graph::{BlockKind, DiagramHandler, DiagramItem, GraphProblem, WorkflowDiagram, WorkflowGraph},
     shell_safety::{ShellStepProblem, workflow_shell_step_problems},
     workflows_overview::{
         WorkflowOverviewEntry, WorkflowStepGroup, WorkflowStepPreview, module_step_actor,
@@ -66,7 +66,8 @@ pub enum StepTypeKind {
     CodexTask,
     AntigravityTask,
     Loop,
-    Condition,
+    /// A `fail` step (BRUK-170), which fails on purpose with its message.
+    Fail,
     ApprovalGate,
     ShellCommand,
     CompositeFixUntilTestsPass,
@@ -86,7 +87,7 @@ impl StepTypeKind {
         Self::CodexTask,
         Self::AntigravityTask,
         Self::Loop,
-        Self::Condition,
+        Self::Fail,
         Self::ApprovalGate,
         Self::ShellCommand,
         Self::CompositeFixUntilTestsPass,
@@ -98,7 +99,7 @@ impl StepTypeKind {
     pub fn category(self) -> PaletteCategory {
         match self {
             Self::ClaudeTask | Self::CodexTask | Self::AntigravityTask => PaletteCategory::Agents,
-            Self::Loop | Self::Condition | Self::ApprovalGate | Self::ShellCommand => {
+            Self::Loop | Self::Fail | Self::ApprovalGate | Self::ShellCommand => {
                 PaletteCategory::Control
             }
             Self::CompositeFixUntilTestsPass | Self::CompositeReviewAndOpenPr => {
@@ -115,7 +116,7 @@ impl StepTypeKind {
             Self::CodexTask => "Codex task",
             Self::AntigravityTask => "Antigravity task",
             Self::Loop => "Loop",
-            Self::Condition => "Condition",
+            Self::Fail => "Fail",
             Self::ApprovalGate => "Approval gate",
             Self::ShellCommand => "Shell command",
             Self::CompositeFixUntilTestsPass => "Fix until tests pass",
@@ -132,7 +133,7 @@ impl StepTypeKind {
             Self::CodexTask => "Codex in the project",
             Self::AntigravityTask => "Antigravity in the project",
             Self::Loop => "Repeat steps until a check passes",
-            Self::Condition => "Branch on an output",
+            Self::Fail => "Fails with a message",
             Self::ApprovalGate => "Waits for a person",
             Self::ShellCommand => "Allow-listed commands only",
             Self::CompositeFixUntilTestsPass => "Repository · plan → diff, tests",
@@ -150,7 +151,7 @@ impl StepTypeKind {
             Self::CodexTask => Some("Cx"),
             Self::AntigravityTask => Some("Ag"),
             Self::Loop => None,
-            Self::Condition => Some("If"),
+            Self::Fail => Some("Fl"),
             Self::ApprovalGate => Some("Ap"),
             Self::ShellCommand => Some("Sh"),
             Self::CompositeFixUntilTestsPass | Self::CompositeReviewAndOpenPr => None,
@@ -173,7 +174,7 @@ impl StepTypeKind {
             Self::CodexTask => "Codex",
             Self::AntigravityTask => "Antigravity",
             Self::Loop => "Loop",
-            Self::Condition => "Condition",
+            Self::Fail => "Fail",
             Self::ApprovalGate => "You",
             Self::ShellCommand => "Shell · npm test",
             Self::CompositeFixUntilTestsPass => "Composite",
@@ -190,7 +191,7 @@ impl StepTypeKind {
             Self::CodexTask => "wfe-palette-codex-task",
             Self::AntigravityTask => "wfe-palette-antigravity-task",
             Self::Loop => "wfe-palette-loop",
-            Self::Condition => "wfe-palette-condition",
+            Self::Fail => "wfe-palette-fail",
             Self::ApprovalGate => "wfe-palette-approval-gate",
             Self::ShellCommand => "wfe-palette-shell-command",
             Self::CompositeFixUntilTestsPass => "wfe-palette-comp-fix-tests",
@@ -212,9 +213,7 @@ impl StepTypeKind {
     }
 }
 
-pub use factory_types::{
-    ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
-};
+pub use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 
 /// One structured exit condition evaluated after each loop attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,14 +345,6 @@ impl ModuleStepType {
     }
 }
 
-/// Fallback branch card rendered beside the main flow when a loop runs out of attempts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EditorFallbackStep {
-    pub name: String,
-    pub action_label: String,
-    pub outcome_label: String,
-}
-
 /// Visual loop container wrapping one or more child steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorLoopBlock {
@@ -365,8 +356,6 @@ pub struct EditorLoopBlock {
     pub wait_between: LoopWaitBetween,
     pub pass_previous_outputs: bool,
     pub discard_file_changes: bool,
-    pub on_exhausted: LoopExhaustedAction,
-    pub fallback: EditorFallbackStep,
     pub steps: Vec<EditorStep>,
 }
 
@@ -404,19 +393,6 @@ impl EditorLoopBlock {
             .collect::<Vec<_>>()
             .join(" && ")
     }
-
-    /// What the loop's card says it does once out of attempts. A fallback step runs and then the
-    /// run stops, as the fallback card says.
-    pub fn exhausted_prefix_and_target(&self) -> (&'static str, String) {
-        match self.on_exhausted {
-            LoopExhaustedAction::GoToFallbackStep => {
-                ("Run", format!("{}, then stop", self.fallback.name))
-            }
-            LoopExhaustedAction::FailRun => ("Action", "Fail workflow run".to_owned()),
-            LoopExhaustedAction::AskApproval => ("Action", "Wait for approval".to_owned()),
-            LoopExhaustedAction::ContinueNext => ("Action", "Continue to next step".to_owned()),
-        }
-    }
 }
 
 /// Top-level node in the visual workflow spine.
@@ -428,18 +404,30 @@ pub enum EditorNode {
 }
 
 /// One item of the editor's spine, top to bottom, laid out from the workflow's diagram
-/// ([`WorkflowEditorDocument::spine`]).
+/// ([`WorkflowEditorDocument::spine`]), each with its `on_failure:` handler (BRUK-170), drawn
+/// under it as the diagram has it: the steps that run once it fails, and how the run goes on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpineItem<'d> {
-    Step(&'d EditorStep),
+    Step {
+        step: &'d EditorStep,
+        on_failure: Option<DiagramHandler>,
+    },
     Loop {
         block: &'d EditorLoopBlock,
-        /// Its steps, in the order its block draws them.
-        steps: Vec<&'d EditorStep>,
-        /// Whether its block has a fallback step, which runs once it runs out of attempts and
-        /// fails the run.
-        fallback: bool,
+        /// Its steps, in the order its block draws them, each with its `on_failure:` handler.
+        steps: Vec<(&'d EditorStep, Option<DiagramHandler>)>,
+        /// What runs once it runs out of attempts.
+        on_failure: Option<DiagramHandler>,
     },
+}
+
+impl SpineItem<'_> {
+    /// Its `on_failure:` handler, if it has one.
+    pub fn on_failure(&self) -> Option<&DiagramHandler> {
+        match self {
+            Self::Step { on_failure, .. } | Self::Loop { on_failure, .. } => on_failure.as_ref(),
+        }
+    }
 }
 
 /// Currently selected element in the Visual Workflow Editor.
@@ -450,7 +438,6 @@ pub enum EditorSelection {
     Inputs,
     Step(String),
     Loop(String),
-    Fallback(String),
 }
 
 /// Recorded revision entry shown in the Version History drawer.
@@ -607,12 +594,6 @@ impl WorkflowEditorDocument {
                     wait_between: LoopWaitBetween::None,
                     pass_previous_outputs: true,
                     discard_file_changes: false,
-                    on_exhausted: LoopExhaustedAction::GoToFallbackStep,
-                    fallback: EditorFallbackStep {
-                        name: "Report failure".to_owned(),
-                        action_label: "Comment on issue".to_owned(),
-                        outcome_label: "stop run".to_owned(),
-                    },
                     steps: vec![
                         EditorStep {
                             id: "step-implement-fix".to_owned(),
@@ -691,7 +672,7 @@ impl WorkflowEditorDocument {
                 },
                 EditorRevision {
                     version: 3,
-                    label: "Added Report failure fallback branch".to_owned(),
+                    label: "Added Report failure to the loop's on_failure".to_owned(),
                     timestamp: "Today · 08:12".to_owned(),
                 },
                 EditorRevision {
@@ -799,12 +780,6 @@ impl WorkflowEditorDocument {
                         wait_between: LoopWaitBetween::None,
                         pass_previous_outputs: true,
                         discard_file_changes: false,
-                        on_exhausted: LoopExhaustedAction::GoToFallbackStep,
-                        fallback: EditorFallbackStep {
-                            name: "Report failure".to_owned(),
-                            action_label: "Comment on issue".to_owned(),
-                            outcome_label: "stop run".to_owned(),
-                        },
                         steps: inner_steps,
                     }));
                 }
@@ -922,17 +897,20 @@ impl WorkflowEditorDocument {
                             .rows
                             .iter()
                             .flatten()
-                            .filter_map(&mut step_for)
+                            .filter_map(|item| {
+                                step_for(item).map(|step| (step, item.on_failure().cloned()))
+                            })
                             .collect(),
-                        fallback: diagram_block.on_failure.as_ref().is_some_and(|handler| {
-                            handler.then == HandlerThen::Fail && !handler.steps.is_empty()
-                        }),
+                        on_failure: diagram_block.on_failure.clone(),
                     });
                     continue;
                 }
             }
             if let Some(step) = step_for(item) {
-                spine.push(SpineItem::Step(step));
+                spine.push(SpineItem::Step {
+                    step,
+                    on_failure: item.on_failure().cloned(),
+                });
             }
         }
         spine
@@ -1003,7 +981,6 @@ impl WorkflowEditorDocument {
         match &self.selected {
             EditorSelection::Loop(_) => Some(StepTypeKind::Loop),
             EditorSelection::Step(step_id) => self.find_step(step_id).map(|s| s.kind),
-            EditorSelection::Fallback(_) => Some(StepTypeKind::CommentOnIssue),
             EditorSelection::Inputs => None,
         }
     }
@@ -1093,12 +1070,6 @@ impl WorkflowEditorDocument {
                 wait_between: LoopWaitBetween::None,
                 pass_previous_outputs: true,
                 discard_file_changes: false,
-                on_exhausted: LoopExhaustedAction::GoToFallbackStep,
-                fallback: EditorFallbackStep {
-                    name: "Report failure".to_owned(),
-                    action_label: "Comment on issue".to_owned(),
-                    outcome_label: "stop run".to_owned(),
-                },
                 steps: vec![
                     EditorStep {
                         id: step_a_id,
@@ -1257,15 +1228,6 @@ impl WorkflowEditorDocument {
         }
     }
 
-    pub fn set_loop_on_exhausted(&mut self, loop_id: &str, action: LoopExhaustedAction) {
-        if let Some(block) = self.find_loop_mut(loop_id)
-            && block.on_exhausted != action
-        {
-            block.on_exhausted = action;
-            self.has_unsaved_changes = true;
-        }
-    }
-
     pub fn add_loop_exit_condition(&mut self, loop_id: &str) {
         let next_id = self.next_id_counter;
         self.next_id_counter += 1;
@@ -1366,15 +1328,6 @@ impl WorkflowEditorDocument {
                     format!("Shell · {cmd}")
                 };
             }
-            self.has_unsaved_changes = true;
-        }
-    }
-
-    pub fn update_fallback_name(&mut self, loop_id: &str, name: &str) {
-        if let Some(block) = self.find_loop_mut(loop_id)
-            && block.fallback.name != name
-        {
-            block.fallback.name = name.to_owned();
             self.has_unsaved_changes = true;
         }
     }
@@ -1581,23 +1534,6 @@ impl WorkflowEditorDocument {
                             expected: cond.expected.clone(),
                         })
                         .collect();
-                    let fallback = match lp.fallback.as_deref() {
-                        Some(WorkflowNodeDef::CommentOnIssue(s)) => EditorFallbackStep {
-                            name: s.name.clone(),
-                            action_label: "Comment on issue".to_owned(),
-                            outcome_label: "stop run".to_owned(),
-                        },
-                        Some(other) => EditorFallbackStep {
-                            name: other.name().to_owned(),
-                            action_label: "Fallback step".to_owned(),
-                            outcome_label: "stop run".to_owned(),
-                        },
-                        None => EditorFallbackStep {
-                            name: "Report failure".to_owned(),
-                            action_label: "Comment on issue".to_owned(),
-                            outcome_label: "stop run".to_owned(),
-                        },
-                    };
                     if default_selection.is_none() {
                         default_selection = Some(EditorSelection::Loop(lp.id.clone()));
                     }
@@ -1610,8 +1546,6 @@ impl WorkflowEditorDocument {
                         wait_between: lp.wait_between,
                         pass_previous_outputs: lp.pass_previous_outputs,
                         discard_file_changes: lp.discard_file_changes,
-                        on_exhausted: lp.on_exhausted,
-                        fallback,
                         steps,
                     }));
                 }
@@ -2261,13 +2195,13 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             mcp: Vec::new(),
             module_step: None,
         },
-        WorkflowNodeDef::Condition(step) => EditorStep {
+        WorkflowNodeDef::Fail(step) => EditorStep {
             id: step.id.clone(),
             name: step.name.clone(),
-            kind: StepTypeKind::Condition,
-            actor_badge: "Condition".to_owned(),
+            kind: StepTypeKind::Fail,
+            actor_badge: "Fail".to_owned(),
             subtitle: None,
-            detail: step.expression.clone(),
+            detail: step.message.clone(),
             agent_ref: None,
             composite_ref: None,
             skills: Vec::new(),
@@ -2344,7 +2278,7 @@ fn rename_workflow_node(node: &mut WorkflowNodeDef, name: &str) {
         WorkflowNodeDef::CommentOnIssue(s) => &mut s.name,
         WorkflowNodeDef::SetIssueStatus(s) => &mut s.name,
         WorkflowNodeDef::OpenPullRequest(s) => &mut s.name,
-        WorkflowNodeDef::Condition(s) => &mut s.name,
+        WorkflowNodeDef::Fail(s) => &mut s.name,
         WorkflowNodeDef::ModuleStep(s) => &mut s.name,
     };
     *slot = name.to_owned();
@@ -2352,7 +2286,7 @@ fn rename_workflow_node(node: &mut WorkflowNodeDef, name: &str) {
 
 /// Converts an editor node back into a workflow node, starting from the node with the same id in
 /// the workflow the document was opened from: an untouched node is written back as it was, and
-/// an edited one keeps the settings the editor doesn't show.
+/// an edited one keeps the settings the editor doesn't show, its `on_failure:` among them.
 fn merge_editor_node(node: &EditorNode, loaded: &LoadedWorkflow) -> WorkflowNodeDef {
     let id = editor_node_id(node);
     let original = loaded
@@ -2366,17 +2300,7 @@ fn merge_editor_node(node: &EditorNode, loaded: &LoadedWorkflow) -> WorkflowNode
             let WorkflowNodeDef::Loop(mut merged) = editor_node_to_workflow_node(node) else {
                 unreachable!("an editor loop converts to a loop");
             };
-            if let Some(fallback) = source_loop.fallback.as_deref() {
-                let mut fallback = fallback.clone();
-                let renamed = match original {
-                    Some(EditorNode::Loop(original)) => original.fallback.name != lp.fallback.name,
-                    _ => false,
-                };
-                if renamed {
-                    rename_workflow_node(&mut fallback, &lp.fallback.name);
-                }
-                merged.fallback = Some(Box::new(fallback));
-            }
+            merged.on_failure.clone_from(&source_loop.on_failure);
             merged.steps = lp
                 .steps
                 .iter()
@@ -2407,6 +2331,7 @@ fn merge_editor_step(step: &EditorStep, loaded: &LoadedWorkflow) -> WorkflowNode
     }
     let kind_unchanged = original.is_some_and(|original| original.kind == step.kind);
     let mut converted = editor_step_to_workflow_node(step);
+    *converted.on_failure_mut() = source.on_failure().cloned();
     match (&mut converted, source) {
         (WorkflowNodeDef::AgentTask(new), WorkflowNodeDef::AgentTask(old)) => {
             new.model = old.model.clone();
@@ -2458,15 +2383,8 @@ fn editor_node_to_workflow_node(node: &EditorNode) -> WorkflowNodeDef {
                     expected: c.expected.clone(),
                 })
                 .collect(),
-            on_exhausted: lp.on_exhausted,
-            fallback: Some(Box::new(WorkflowNodeDef::CommentOnIssue(
-                CommentOnIssueStepDef {
-                    id: format!("{}_fallback", slugify_identifier(&lp.id)),
-                    name: lp.fallback.name.clone(),
-                    body: format!("Loop '{}' exhausted max attempts.", lp.name),
-                },
-            ))),
             steps: lp.steps.iter().map(editor_step_to_workflow_node).collect(),
+            on_failure: None,
         }),
     }
 }
@@ -2478,6 +2396,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             name: step.name.clone(),
             uses: comp_ref.to_owned(),
             with: BTreeMap::new(),
+            on_failure: None,
         });
     }
     match step.kind {
@@ -2492,6 +2411,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             inputs: BTreeMap::new(),
             outputs: Vec::new(),
             mcp: step.mcp.clone(),
+            on_failure: None,
         }),
         StepTypeKind::CodexTask => WorkflowNodeDef::AgentTask(AgentTaskStepDef {
             id: step.id.clone(),
@@ -2504,6 +2424,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             inputs: BTreeMap::new(),
             outputs: Vec::new(),
             mcp: step.mcp.clone(),
+            on_failure: None,
         }),
         StepTypeKind::AntigravityTask => WorkflowNodeDef::AgentTask(AgentTaskStepDef {
             id: step.id.clone(),
@@ -2516,22 +2437,26 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             inputs: BTreeMap::new(),
             outputs: Vec::new(),
             mcp: step.mcp.clone(),
+            on_failure: None,
         }),
         StepTypeKind::ShellCommand => WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
             id: step.id.clone(),
             name: step.name.clone(),
             command: step.detail.clone(),
             env: BTreeMap::new(),
+            on_failure: None,
         }),
         StepTypeKind::ApprovalGate => WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
             id: step.id.clone(),
             name: step.name.clone(),
             prompt: step.detail.clone(),
+            on_failure: None,
         }),
         StepTypeKind::CommentOnIssue => WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
             id: step.id.clone(),
             name: step.name.clone(),
             body: step.detail.clone(),
+            on_failure: None,
         }),
         StepTypeKind::ModuleStep => {
             let module = step.module_step.clone();
@@ -2543,6 +2468,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
                     .map(|module| module.uses.clone())
                     .unwrap_or_default(),
                 with: module.map(|module| module.with).unwrap_or_default(),
+                on_failure: None,
             })
         }
         StepTypeKind::SetIssueStatus => WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
@@ -2557,17 +2483,20 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
                 .collect(),
             remove_labels: Vec::new(),
             status: None,
+            on_failure: None,
         }),
-        StepTypeKind::Condition => WorkflowNodeDef::Condition(ConditionStepDef {
+        StepTypeKind::Fail => WorkflowNodeDef::Fail(FailStepDef {
             id: step.id.clone(),
             name: step.name.clone(),
-            expression: step.detail.clone(),
+            message: step.detail.clone(),
+            on_failure: None,
         }),
         StepTypeKind::CompositeFixUntilTestsPass => WorkflowNodeDef::Composite(CompositeStepDef {
             id: step.id.clone(),
             name: step.name.clone(),
             uses: "fix-until-tests-pass".to_owned(),
             with: BTreeMap::new(),
+            on_failure: None,
         }),
         StepTypeKind::CompositeReviewAndOpenPr => {
             if step.actor_badge == "GitHub PR" {
@@ -2577,6 +2506,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
                     title: step.detail.clone(),
                     body: String::new(),
                     draft: None,
+                    on_failure: None,
                 })
             } else {
                 WorkflowNodeDef::Composite(CompositeStepDef {
@@ -2584,6 +2514,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
                     name: step.name.clone(),
                     uses: "review-and-open-pr".to_owned(),
                     with: BTreeMap::new(),
+                    on_failure: None,
                 })
             }
         }
@@ -2592,6 +2523,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             name: step.name.clone(),
             command: step.detail.clone(),
             env: BTreeMap::new(),
+            on_failure: None,
         }),
     }
 }
@@ -2747,6 +2679,7 @@ mod tests {
             name: "Run".to_owned(),
             command: "printf '%s' \"$PROMPT\"".to_owned(),
             env: env.clone(),
+            on_failure: None,
         })]);
         let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
 
@@ -2767,6 +2700,7 @@ mod tests {
             name: "Run".to_owned(),
             command: "cargo test".to_owned(),
             env: BTreeMap::new(),
+            on_failure: None,
         })]);
         let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
         assert!(doc.validate().is_valid, "{:?}", doc.validate().issues);
@@ -2798,6 +2732,7 @@ mod tests {
             name: "Run".to_owned(),
             command: "cargo test".to_owned(),
             env: BTreeMap::new(),
+            on_failure: None,
         })]);
         let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
 
@@ -2825,6 +2760,7 @@ mod tests {
                 ("plan".to_owned(), "Fix it".to_owned()),
                 ("test_command".to_owned(), "{{ inputs.prompt }}".to_owned()),
             ]),
+            on_failure: None,
         })]);
         let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
 
@@ -2893,10 +2829,6 @@ mod tests {
         assert_eq!(
             loop_block.exit_expression(),
             "steps.run_tests.exit_code = 0"
-        );
-        assert_eq!(
-            loop_block.exhausted_prefix_and_target(),
-            ("Run", "Report failure, then stop".to_owned())
         );
         assert!(loop_block.pass_previous_outputs);
         assert!(!loop_block.discard_file_changes);
@@ -2970,7 +2902,7 @@ mod tests {
                 )
                 .with_composite(
                     "two-model-review",
-                    "id: two-model-review\nname: Two-model review\nnodes:\n  - kind: approval_gate\n    id: gate\n    name: Gate\n    prompt: Look.\n",
+                    "id: two-model-review\nname: Two-model review\nsteps:\n  - kind: approval_gate\n    id: gate\n    name: Gate\n    prompt: Look.\n",
                 ),
         )]);
         let mut doc = WorkflowEditorDocument::empty("api-gateway", "Review");
@@ -3142,7 +3074,7 @@ mod tests {
 
     #[test]
     fn a_module_step_in_a_workflow_file_opens_and_saves_back_unchanged() {
-        let raw = "id: notify\nname: Notify\nnodes:\n  - kind: module_step\n    id: post\n    name: Tell the channel\n    uses: acme.chat/post\n    with:\n      channel: \"#builds\"\n      message: \"Plan: {{ steps.plan.output }}\"\n      retries: 2\n";
+        let raw = "id: notify\nname: Notify\nsteps:\n  - kind: module_step\n    id: post\n    name: Tell the channel\n    uses: acme.chat/post\n    with:\n      channel: \"#builds\"\n      message: \"Plan: {{ steps.plan.output }}\"\n      retries: 2\n";
         let workflow =
             WorkflowDef::parse_yaml("notify", raw, DefinitionOrigin::BuiltIn, "notify.yaml")
                 .unwrap();
@@ -3181,7 +3113,7 @@ mod tests {
     fn a_module_step_must_name_a_modules_step_type() {
         for uses in ["post", "acme.chat/", "Acme/post", "acme.chat/post/now"] {
             let raw = format!(
-                "id: notify\nname: Notify\nnodes:\n  - kind: module_step\n    id: post\n    name: Post\n    uses: {uses}\n"
+                "id: notify\nname: Notify\nsteps:\n  - kind: module_step\n    id: post\n    name: Post\n    uses: {uses}\n"
             );
             let err =
                 WorkflowDef::parse_yaml("notify", &raw, DefinitionOrigin::BuiltIn, "notify.yaml")
@@ -3193,7 +3125,7 @@ mod tests {
                 )
             );
         }
-        let typo = "id: notify\nname: Notify\nnodes:\n  - kind: module_step\n    id: post\n    name: Post\n    uses: acme.chat/post\n    width: {}\n";
+        let typo = "id: notify\nname: Notify\nsteps:\n  - kind: module_step\n    id: post\n    name: Post\n    uses: acme.chat/post\n    width: {}\n";
         assert!(
             WorkflowDef::parse_yaml("notify", typo, DefinitionOrigin::BuiltIn, "notify.yaml")
                 .is_err()
@@ -3222,6 +3154,7 @@ mod tests {
             inputs: BTreeMap::new(),
             outputs: Vec::new(),
             mcp: Vec::new(),
+            on_failure: None,
         })
     }
 
@@ -3366,11 +3299,11 @@ mod tests {
         write("agents/scout.md", "---\nsandbox: sometimes\n---\nScout.\n");
         write(
             "composites/fixer.yaml",
-            "id: fixer\nname: Fixer\nnodes: [\n",
+            "id: fixer\nname: Fixer\nsteps: [\n",
         );
         write(
             "composites/checks.yaml",
-            "id: checks\nname: Checks\nnodes:\n  - kind: agent_task\n    id: replan\n    name: Plan again\n    agent: planner\n    prompt: Plan\n    skills: [nowhere]\n",
+            "id: checks\nname: Checks\nsteps:\n  - kind: agent_task\n    id: replan\n    name: Plan again\n    agent: planner\n    prompt: Plan\n    skills: [nowhere]\n",
         );
         let catalog = BrukCatalog::load_for_project(temp.path());
         let reason = |id: &str| {
@@ -3387,6 +3320,7 @@ mod tests {
                 name: name.to_owned(),
                 uses: uses.to_owned(),
                 with: BTreeMap::new(),
+                on_failure: None,
             })
         };
         let original = shell_workflow(vec![
@@ -3482,6 +3416,7 @@ mod tests {
                 name: "Run".to_owned(),
                 command: "cargo test".to_owned(),
                 env: BTreeMap::new(),
+                on_failure: None,
             })]);
         original.max_concurrent_subagents = Some(0);
         let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
@@ -3509,6 +3444,7 @@ mod tests {
                     ("PROMPT".to_owned(), "{{ inputs.prompt }}".to_owned()),
                     ("TARGET".to_owned(), "{{ inputs.target }}".to_owned()),
                 ]),
+                on_failure: None,
             })]);
         original.has_triggers = true;
         let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
@@ -3544,6 +3480,7 @@ mod tests {
                     ("channel".to_owned(), json!("#builds")),
                     ("message".to_owned(), json!("{{ steps.planner.output }}")),
                 ]),
+                on_failure: None,
             }),
             WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
                 id: "note".to_owned(),
@@ -3551,6 +3488,7 @@ mod tests {
                 body: "{{ steps.planner.output }} {{ steps.planner.verdict }} {{ steps.plan.output }} \
                        {{ steps.post.message_id }} {{ steps.post.mesage_id }}"
                     .to_owned(),
+                    on_failure: None,
             }),
         ]);
         let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
@@ -3581,24 +3519,39 @@ mod tests {
     }
 
     /// The editor's spine is laid out from the workflow's diagram, as the run view's is (BRUK-168):
-    /// its steps and loops in order, each loop with its steps and whether it has a fallback step,
-    /// and each the editor's own step or loop, the second of two with one id included.
+    /// its steps and loops in order, each loop with its steps, each step and loop with its
+    /// `on_failure:` handler under it (BRUK-170), and each the editor's own step or loop, the
+    /// second of two with one id included.
     #[test]
     fn the_editors_spine_is_laid_out_from_the_workflows_diagram() {
         let catalog = BrukCatalog::builtin_only();
         let node = |value: Value| -> WorkflowNodeDef { serde_json::from_value(value).unwrap() };
         let original = shell_workflow(vec![
-            node(json!({ "kind": "comment_on_issue", "id": "plan", "name": "Plan", "body": "Hi" })),
             node(json!({
-                "kind": "loop", "id": "fix", "name": "Fix", "on_exhausted": "go_to_fallback_step",
-                "fallback": { "kind": "comment_on_issue", "id": "report", "name": "Report", "body": "No" },
-                "steps": [
-                    { "kind": "shell_command", "id": "patch", "name": "Patch", "command": "true" },
-                    { "kind": "shell_command", "id": "test", "name": "Test", "command": "true" }
-                ]
+                "kind": "comment_on_issue", "id": "plan", "name": "Plan", "body": "Hi",
+                "on_failure": {
+                    "steps": [{ "kind": "shell_command", "id": "tidy", "name": "Tidy", "command": "true" }],
+                    "then": "continue"
+                }
             })),
             node(json!({
-                "kind": "loop", "id": "ask", "name": "Ask", "on_exhausted": "ask_approval",
+                "kind": "loop", "id": "fix", "name": "Fix",
+                "steps": [
+                    { "kind": "shell_command", "id": "patch", "name": "Patch", "command": "true" },
+                    {
+                        "kind": "shell_command", "id": "test", "name": "Test", "command": "true",
+                        "on_failure": {
+                            "steps": [{ "kind": "comment_on_issue", "id": "note", "name": "Note", "body": "No" }],
+                            "then": "fail"
+                        }
+                    }
+                ],
+                "on_failure": {
+                    "steps": [{ "kind": "comment_on_issue", "id": "report", "name": "Report", "body": "No" }]
+                }
+            })),
+            node(json!({
+                "kind": "loop", "id": "ask", "name": "Ask",
                 "steps": [{ "kind": "shell_command", "id": "poll", "name": "Poll", "command": "true" }]
             })),
             node(
@@ -3611,32 +3564,46 @@ mod tests {
         ]);
         let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
 
+        let described = |handler: Option<&DiagramHandler>| {
+            handler.map_or(String::new(), |handler| {
+                let steps: Vec<&str> = handler
+                    .steps
+                    .iter()
+                    .map(|step| match step {
+                        DiagramItem::Step(step) => step.title.as_str(),
+                        DiagramItem::Block(block) => block.title.as_str(),
+                    })
+                    .collect();
+                format!(" on_failure [{}] then {:?}", steps.join(", "), handler.then)
+            })
+        };
         let drawn: Vec<String> = doc
             .spine()
             .iter()
-            .map(|item| match item {
-                SpineItem::Step(step) => step.name.clone(),
-                SpineItem::Loop {
-                    block,
-                    steps,
-                    fallback,
-                } => format!(
-                    "{} [{}]{}",
-                    block.name,
-                    steps
-                        .iter()
-                        .map(|step| step.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    if *fallback { " + fallback" } else { "" }
-                ),
+            .map(|item| {
+                let handler = described(item.on_failure());
+                match item {
+                    SpineItem::Step { step, .. } => format!("{}{handler}", step.name),
+                    SpineItem::Loop { block, steps, .. } => format!(
+                        "{} [{}]{handler}",
+                        block.name,
+                        steps
+                            .iter()
+                            .map(|(step, handler)| {
+                                format!("{}{}", step.name, described(handler.as_ref()))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
+                }
             })
             .collect();
         assert_eq!(
             drawn,
             [
-                "Plan",
-                "Fix [Patch, Test] + fallback",
+                "Plan on_failure [Tidy] then Continue",
+                // Directly in the loop, the attempt goes on once its handler is done.
+                "Fix [Patch, Test on_failure [Note] then Continue] on_failure [Report] then Fail",
                 "Ask [Poll]",
                 // The editor edits a composite step as one step, so it draws as one.
                 "Review",
@@ -3673,7 +3640,7 @@ mod tests {
             .spine()
             .iter()
             .map(|item| match item {
-                SpineItem::Step(_) => 1,
+                SpineItem::Step { .. } => 1,
                 SpineItem::Loop { steps, .. } => 1 + steps.len(),
             })
             .sum::<usize>();
@@ -3699,6 +3666,7 @@ mod tests {
                 id: id.to_owned(),
                 name: name.to_owned(),
                 body: body.to_owned(),
+                on_failure: None,
             })
         };
         let original = shell_workflow(vec![

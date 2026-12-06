@@ -765,7 +765,8 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Control"));
     assert!(app.screen().shows("Loop"));
     assert!(app.screen().shows("Repeat steps until a check passes"));
-    assert!(app.screen().shows("Condition"));
+    assert!(app.screen().shows("Fails with a message"));
+    assert!(app.screen().matches("id:wfe-palette-fail").unwrap());
     assert!(app.screen().shows("Approval gate"));
     assert!(app.screen().shows("Shell command"));
     // Composites come from the catalog, Demo Mode's too: Bruk's own, with their badge, and no
@@ -809,11 +810,8 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Run tests"));
     assert!(app.screen().shows("Shell · npm test"));
     assert!(app.screen().shows("steps.run_tests.exit_code = 0"));
-    assert!(app.screen().shows("Out of attempts"));
-    assert!(app.screen().shows("Report failure, then stop"));
-    assert!(app.screen().shows("If out of attempts"));
-    assert!(app.screen().shows("Report failure"));
-    assert!(app.screen().shows("Comment on issue · stop run"));
+    // The loop card has no fallback of its own any more (BRUK-170).
+    assert!(!app.screen().shows("Out of attempts"));
     assert!(app.screen().shows("Review gate"));
     assert!(app.screen().shows("Open pull request"));
     assert!(app.screen().shows("Comment on issue"));
@@ -844,8 +842,7 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
         app.screen()
             .shows("Discard file changes before each attempt")
     );
-    assert!(app.screen().shows("If attempts run out"));
-    assert!(app.screen().shows("Run a step, then stop"));
+    assert!(!app.screen().shows("If attempts run out"));
     assert!(!app.screen().shows("Go to step"));
 
     // Filter the step palette and clear it back.
@@ -886,15 +883,15 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     app.wait_for("Unsaved changes").unwrap();
     assert!(app.screen().shows("Step 7 · Approval gate"));
 
-    // Select the fallback card to inspect it, then return to Workflows via the back button.
-    app.press("id:wfe-node-fallback").unwrap();
-    app.wait_for("Fallback · If out of attempts").unwrap();
+    // Select the loop to inspect it, then return to Workflows via the back button.
+    app.press("id:wfe-node-loop-fix-tests").unwrap();
+    app.wait_for("Loop · wraps steps 2–3").unwrap();
 
     // Toggle inspector visibility via View › Hide Inspector (⌥⌘I).
     app.press_key("alt+mod+i").unwrap();
-    assert!(!app.screen().shows("Fallback · If out of attempts"));
+    assert!(!app.screen().shows("Loop · wraps steps 2–3"));
     app.press_key("alt+mod+i").unwrap();
-    app.wait_for("Fallback · If out of attempts").unwrap();
+    app.wait_for("Loop · wraps steps 2–3").unwrap();
 
     // Navigate back to Workflows overview.
     app.press("id:wfe-header-back").unwrap();
@@ -959,7 +956,7 @@ fn github_intake_syncs_real_issues_persists_settings_and_updates_working_label()
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ndescription: Stand-in for the builtin\ninputs:\n  issue:\n    type: issue\n    required: true\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: |\n      printf '%s\\n---\\n%s' \"$ISSUE\" \"$TITLE\" > '{}'\n    env:\n      ISSUE: \"{{{{ inputs.issue }}}}\"\n      TITLE: \"{{{{ inputs.run.title }}}}\"\n",
+            "id: fix-issue\nname: Fix issue\ndescription: Stand-in for the builtin\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: |\n      printf '%s\\n---\\n%s' \"$ISSUE\" \"$TITLE\" > '{}'\n    env:\n      ISSUE: \"{{{{ inputs.issue }}}}\"\n      TITLE: \"{{{{ inputs.run.title }}}}\"\n",
             run_inputs.display()
         ),
     )
@@ -1287,7 +1284,7 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
     std::fs::write(
         workflows.join("fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ndescription: Stand-in for the builtin\ninputs:\n  issue:\n    type: issue\n    required: true\nnodes:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      sleep 60\n",
+            "id: fix-issue\nname: Fix issue\ndescription: Stand-in for the builtin\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      sleep 60\n",
             started("fix-issue").display()
         ),
     )
@@ -1438,7 +1435,7 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     std::fs::write(
         workflows.join("fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nnodes:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      while [ ! -e '{}' ]; do sleep 0.1; done\n",
+            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      while [ ! -e '{}' ]; do sleep 0.1; done\n",
             started.display(),
             release.display()
         ),
@@ -1446,7 +1443,7 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     .unwrap();
     std::fs::write(
         workflows.join("release-notes.yaml"),
-        "id: release-notes\nname: Release notes\ninputs:\n  issue:\n    type: issue\n  version:\n    required: true\nnodes:\n  - kind: shell_command\n    id: notes\n    name: Notes\n    command: \"true\"\n",
+        "id: release-notes\nname: Release notes\ninputs:\n  issue:\n    type: issue\n  version:\n    required: true\nsteps:\n  - kind: shell_command\n    id: notes\n    name: Notes\n    command: \"true\"\n",
     )
     .unwrap();
 
@@ -1766,7 +1763,7 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
     std::fs::write(
         workflows.join("fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nnodes:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      while [ ! -e \"{dir}/$ISSUE_NUMBER.release\" ]; do sleep 0.1; done\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
+            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      while [ ! -e \"{dir}/$ISSUE_NUMBER.release\" ]; do sleep 0.1; done\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
             dir = marks.display()
         ),
     )
@@ -1870,7 +1867,7 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
     std::fs::write(
         workflows.join("fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nnodes:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      exit 3\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
+            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      exit 3\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
             dir = marks.display()
         ),
     )
@@ -2236,7 +2233,7 @@ fn real_project_loads_layered_agents_bruk_catalog_and_copy_on_edit_saves_yaml() 
     std::fs::create_dir_all(module_dir.join("workflows")).unwrap();
     std::fs::write(
         module_dir.join("workflows/security-scan.yaml"),
-        "id: security-scan\nname: Security Scan\ndescription: Company security check\nnodes:\n  - kind: agent_task\n    id: audit\n    name: Security review\n    agent: reviewer\n    prompt: Audit diff\n",
+        "id: security-scan\nname: Security Scan\ndescription: Company security check\nsteps:\n  - kind: agent_task\n    id: audit\n    name: Security review\n    agent: reviewer\n    prompt: Audit diff\n",
     )
     .unwrap();
 
@@ -2306,7 +2303,7 @@ fn a_project_workflow_is_saved_and_deleted_by_the_file_it_was_loaded_from() {
     let source = workflows.join("release.yml");
     std::fs::write(
         &source,
-        "id: ship\nname: Ship\ndescription: Runs one shell step\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+        "id: ship\nname: Ship\ndescription: Runs one shell step\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
     )
     .unwrap();
     let git = |args: &[&str]| {
@@ -2389,12 +2386,12 @@ fn definitions_that_dont_load_show_with_why_and_validate_reports_their_agents_pr
     .unwrap();
     std::fs::write(
         bruk_dir.join("workflows/nameless.yaml"),
-        "id: nameless\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+        "id: nameless\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
     )
     .unwrap();
     std::fs::write(
         bruk_dir.join("workflows/typo.yaml"),
-        "id: typo\nname: Typo\ncolour: red\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+        "id: typo\nname: Typo\ncolour: red\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
     )
     .unwrap();
     // Would change the sandbox Bruk's planner sets.
@@ -2405,7 +2402,7 @@ fn definitions_that_dont_load_show_with_why_and_validate_reports_their_agents_pr
     .unwrap();
     std::fs::write(
         bruk_dir.join("workflows/plan.yaml"),
-        "id: plan\nname: Plan\nnodes:\n  - kind: agent_task\n    id: plan\n    name: Plan it\n    agent: planner\n    provider: claude\n    prompt: Plan the change\n",
+        "id: plan\nname: Plan\nsteps:\n  - kind: agent_task\n    id: plan\n    name: Plan it\n    agent: planner\n    provider: claude\n    prompt: Plan the change\n",
     )
     .unwrap();
 
@@ -2498,7 +2495,7 @@ fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/shell-and-approve.yaml"),
-        "id: shell-and-approve\nname: Shell And Approve\ndescription: Runs a real shell command then waits in Inbox\nnodes:\n  - kind: shell_command\n    id: hello\n    name: Run check\n    command: echo 'hello from real runner'\n  - kind: approval_gate\n    id: gate\n    name: Final approval\n    prompt: Please approve the real run\n",
+        "id: shell-and-approve\nname: Shell And Approve\ndescription: Runs a real shell command then waits in Inbox\nsteps:\n  - kind: shell_command\n    id: hello\n    name: Run check\n    command: echo 'hello from real runner'\n  - kind: approval_gate\n    id: gate\n    name: Final approval\n    prompt: Please approve the real run\n",
     )
     .unwrap();
 
@@ -2552,7 +2549,7 @@ fn starting_a_run_touches_nothing_of_the_page_it_replaces() {
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/gate.yaml"),
-        "id: gate\nname: Gate\ndescription: Waits at a gate\ninputs:\n  note:\n    required: true\n    description: What to approve.\n  reviewer:\n    required: true\n    default: the team\nnodes:\n  - kind: approval_gate\n    id: approve\n    name: Approval\n    prompt: \"{{ inputs.reviewer }}: approve {{ inputs.note }}\"\n",
+        "id: gate\nname: Gate\ndescription: Waits at a gate\ninputs:\n  note:\n    required: true\n    description: What to approve.\n  reviewer:\n    required: true\n    default: the team\nsteps:\n  - kind: approval_gate\n    id: approve\n    name: Approval\n    prompt: \"{{ inputs.reviewer }}: approve {{ inputs.note }}\"\n",
     )
     .unwrap();
 
@@ -2631,7 +2628,7 @@ fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/two-gates.yaml"),
-        "id: two-gates\nname: Two Gates\ndescription: Runs a shell command then waits at two gates\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n  - kind: approval_gate\n    id: first\n    name: First approval\n    prompt: Approve the build\n  - kind: approval_gate\n    id: second\n    name: Second approval\n    prompt: Approve the release\n",
+        "id: two-gates\nname: Two Gates\ndescription: Runs a shell command then waits at two gates\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n  - kind: approval_gate\n    id: first\n    name: First approval\n    prompt: Approve the build\n  - kind: approval_gate\n    id: second\n    name: Second approval\n    prompt: Approve the release\n",
     )
     .unwrap();
 
@@ -2684,7 +2681,7 @@ fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/shell-and-approve.yaml"),
-        "id: shell-and-approve\nname: Shell And Approve\ndescription: Runs a real shell command then waits in Inbox\nnodes:\n  - kind: shell_command\n    id: hello\n    name: Run check\n    command: echo 'hello from real runner'\n  - kind: approval_gate\n    id: gate\n    name: Final approval\n    prompt: Please approve the real run\n",
+        "id: shell-and-approve\nname: Shell And Approve\ndescription: Runs a real shell command then waits in Inbox\nsteps:\n  - kind: shell_command\n    id: hello\n    name: Run check\n    command: echo 'hello from real runner'\n  - kind: approval_gate\n    id: gate\n    name: Final approval\n    prompt: Please approve the real run\n",
     )
     .unwrap();
 
@@ -2753,7 +2750,7 @@ fn a_runs_worktree_goes_after_it_succeeds_and_stays_after_it_fails_by_default() 
         std::fs::write(
             repo_dir.join(format!(".agents/bruk/workflows/{id}.yaml")),
             format!(
-                "id: {id}\nname: {name}\ndescription: Runs one shell step\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: {command}\n"
+                "id: {id}\nname: {name}\ndescription: Runs one shell step\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: {command}\n"
             ),
         )
         .unwrap();
@@ -2871,7 +2868,7 @@ fn a_runs_events_are_saved_in_order_and_rebuild_its_view() {
     ] {
         std::fs::write(
             repo_dir.join(format!(".agents/bruk/workflows/{id}.yaml")),
-            format!("id: {id}\nname: {name}\ndescription: Saves its events\nnodes:\n{steps}"),
+            format!("id: {id}\nname: {name}\ndescription: Saves its events\nsteps:\n{steps}"),
         )
         .unwrap();
     }
@@ -3003,9 +3000,10 @@ fn a_runs_events_are_saved_in_order_and_rebuild_its_view() {
 }
 
 /// A run's view draws its workflow's diagram with the run's path over it (BRUK-168): its steps
-/// left to right, its loop as a block at its latest attempt with a pick of the others and what it
-/// does once out of attempts, and the step after it, which never ran, as not started. Picking an
-/// attempt shows its steps, and the view draws the same after Bruk restarts.
+/// left to right, each with its `on_failure:` under it, its loop as a block at its latest attempt
+/// with a pick of the others and what it does once out of attempts, and the steps the run never
+/// came to as not started. Picking an attempt shows its steps, the view draws the same after Bruk
+/// restarts, and the editor draws the handlers too (BRUK-170).
 #[test]
 fn a_runs_view_draws_its_path_over_the_workflows_diagram_also_after_a_restart() {
     let temp = TempDir::new().unwrap();
@@ -3017,16 +3015,24 @@ fn a_runs_view_draws_its_path_over_the_workflows_diagram_also_after_a_restart() 
         "id: retry
 name: Retry
 description: Tries twice, then reports
-nodes:
-  - { kind: shell_command, id: prep, name: Prepare, command: echo ready }
+steps:
+  - kind: shell_command
+    id: prep
+    name: Prepare
+    command: echo ready
+    on_failure:
+      steps:
+        - { kind: shell_command, id: tidy, name: Tidy, command: echo tidied }
+      then: continue
   - kind: loop
     id: fix
     name: Fix
     max_attempts: 2
-    on_exhausted: go_to_fallback_step
-    fallback: { kind: shell_command, id: report, name: Report, command: echo gave up }
     steps:
       - { kind: shell_command, id: check, name: Check, command: exit 1 }
+    on_failure:
+      steps:
+        - { kind: shell_command, id: report, name: Report, command: echo gave up }
   - { kind: shell_command, id: ship, name: Ship, command: echo shipped }
 ",
     )
@@ -3063,7 +3069,23 @@ nodes:
         );
         assert!(
             screen
-                .matches("id:wf-diagram-handler-fix >> text:Then the run fails.")
+                .matches("id:wf-diagram-handler-fix >> text:Then the failure goes on.")
+                .unwrap()
+        );
+        // Prepare passed, so its on_failure step never ran.
+        assert!(
+            screen
+                .matches("id:wf-diagram-handler-prep >> text:If it fails")
+                .unwrap()
+        );
+        assert!(
+            screen
+                .matches("id:wf-diagram-handler-prep >> id:wf-diagram-step-tidy")
+                .unwrap()
+        );
+        assert!(
+            screen
+                .matches("id:wf-diagram-handler-prep >> text:Then the run goes on.")
                 .unwrap()
         );
         assert!(
@@ -3090,7 +3112,7 @@ nodes:
         app.press("id:wfo-inspector-run").unwrap();
         app.wait_for("id:wfo-run-start").unwrap();
         app.press("id:wfo-run-start").unwrap();
-        app.wait_for("Failed 'Retry': process execution failed: loop 'Fix' exhausted 2 attempts")
+        app.wait_for("Failed 'Retry': loop 'Fix' exhausted 2 attempts")
             .unwrap();
         assert_diagram(&mut app);
 
@@ -3100,6 +3122,31 @@ nodes:
             .unwrap();
         assert!(app.screen().matches("id:wf-step-card-2").unwrap());
         assert!(!app.screen().matches("id:wf-step-card-3").unwrap());
+
+        // The editor draws each handler under its step or loop.
+        app.press("id:wf-header-edit").unwrap();
+        app.wait_for("id:wfe-on-failure-fix").unwrap();
+        let screen = app.screen();
+        assert!(
+            screen
+                .matches("id:wfe-on-failure-fix >> text:Report")
+                .unwrap()
+        );
+        assert!(
+            screen
+                .matches("id:wfe-on-failure-fix >> text:Then the failure goes on.")
+                .unwrap()
+        );
+        assert!(
+            screen
+                .matches("id:wfe-on-failure-prep >> text:Tidy")
+                .unwrap()
+        );
+        assert!(
+            screen
+                .matches("id:wfe-on-failure-prep >> text:Then the run goes on.")
+                .unwrap()
+        );
     }
 
     let runs = factory_core::ProjectDatabase::open(&db_path)

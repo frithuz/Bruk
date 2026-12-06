@@ -7,7 +7,7 @@ name. A step added from there, or written in a workflow's YAML, is a `module_ste
 type as `<module id>/<step type id>` and sets the type's inputs under `with:`:
 
 ```yaml
-nodes:
+steps:
   - kind: module_step
     id: notify
     name: Tell the channel

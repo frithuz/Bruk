@@ -6,8 +6,8 @@
 //!
 //! The steps that count are those a run would stop before its first step for (BRUK-169): every
 //! step on its way through the workflow's graph, taking each step to succeed, each gate to be
-//! approved and each loop to pass at once, so a loop's steps count, but not its fallback step,
-//! which a run goes to only once the loop runs out of attempts. Each counts with its agent and
+//! approved and each loop to pass at once, so a loop's steps count, but not the steps of an
+//! `on_failure:` handler, which a run goes to only once what it handles fails (BRUK-170). Each counts with its agent and
 //! model as the step, its agent definition and the project's settings resolve them. No new run of
 //! such a workflow starts, whichever way it would have: Run on the Workflows page and in the
 //! workflow editor is unavailable, saying why, and a run started any other way is refused

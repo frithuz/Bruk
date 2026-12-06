@@ -322,55 +322,6 @@ impl LoopWaitBetween {
     }
 }
 
-/// Action taken when a loop exhausts its maximum attempts without meeting its exit condition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LoopExhaustedAction {
-    /// Runs the loop's fallback step (to report on the issue, say), then fails the run with the
-    /// loop's reason. The run never goes on from the fallback step.
-    GoToFallbackStep,
-    FailRun,
-    AskApproval,
-    ContinueNext,
-}
-
-impl LoopExhaustedAction {
-    pub const ALL: &'static [Self] = &[
-        Self::GoToFallbackStep,
-        Self::FailRun,
-        Self::AskApproval,
-        Self::ContinueNext,
-    ];
-
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::GoToFallbackStep => "go_to_fallback",
-            Self::FailRun => "fail_run",
-            Self::AskApproval => "ask_approval",
-            Self::ContinueNext => "continue_next",
-        }
-    }
-
-    /// What the editor's "If attempts run out" choice says it does.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::GoToFallbackStep => "Run a step, then stop",
-            Self::FailRun => "Fail workflow run",
-            Self::AskApproval => "Wait for approval gate",
-            Self::ContinueNext => "Continue to next step",
-        }
-    }
-
-    pub fn from_value(value: &str) -> Self {
-        match value {
-            "fail_run" => Self::FailRun,
-            "ask_approval" => Self::AskApproval,
-            "continue_next" => Self::ContinueNext,
-            _ => Self::GoToFallbackStep,
-        }
-    }
-}
-
 /// Line polarity inside a unified diff hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -616,30 +567,6 @@ mod tests {
                 ("30 seconds", 30),
                 ("1 minute", 60),
             ]
-        );
-    }
-
-    /// Running out of attempts with a fallback step runs it and then stops the run, as the
-    /// editor's fallback card says, rather than going on from it (BRUK-146).
-    #[test]
-    fn a_loops_out_of_attempts_choices_say_what_they_do() {
-        let labels: Vec<(&str, &str)> = LoopExhaustedAction::ALL
-            .iter()
-            .map(|action| (action.value(), action.label()))
-            .collect();
-        assert_eq!(
-            labels,
-            [
-                ("go_to_fallback", "Run a step, then stop"),
-                ("fail_run", "Fail workflow run"),
-                ("ask_approval", "Wait for approval gate"),
-                ("continue_next", "Continue to next step"),
-            ]
-        );
-        // Its value in a definition file stays as it was.
-        assert_eq!(
-            serde_json::to_value(LoopExhaustedAction::GoToFallbackStep).unwrap(),
-            serde_json::json!("go_to_fallback_step")
         );
     }
 

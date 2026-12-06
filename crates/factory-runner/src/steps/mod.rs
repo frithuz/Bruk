@@ -1,5 +1,5 @@
-//! The kinds of step a workflow runs: agent, shell, approval gate, issue, pull request and module
-//! steps, one file each. Every kind runs on its own behind one signature ([`Step::run`]): the
+//! The kinds of step a workflow runs: agent, shell, approval gate, issue, pull request, `fail` and
+//! module steps, one file each. Every kind runs on its own behind one signature ([`Step::run`]): the
 //! run's step environment ([`StepEnv`]) and the step's definition in, the step's result
 //! ([`StepResult`]) out. A step knows nothing of where it is in the workflow: the runner
 //! (`lib.rs`), going through the workflow's graph as its scheduler says (`scheduler.rs`), numbers
@@ -24,6 +24,7 @@ use crate::{RunControlHandle, RunnerError, RunnerEvent, WorkflowRunRequest, git:
 
 mod agent;
 mod approval_gate;
+mod fail;
 mod issue;
 mod module_step;
 mod pull_request;
@@ -112,8 +113,10 @@ pub(crate) struct StepInput<'a> {
     pub(crate) index: usize,
     /// Its place in the workflow (BRUK-164), which its events carry beside its number.
     pub(crate) path: NodePath,
-    /// The attempt of the loop it is in. Outside a loop (`None`), a step that fails fails the
-    /// run; inside one, how it went is for the loop's exit conditions to judge.
+    /// The attempt of the loop it is directly in. Outside a loop (`None`), a step that fails ends
+    /// with its error, which goes to the nearest `on_failure:` handler or fails the run; directly
+    /// in one, an agent, shell or module step that fails ends with its non-zero exit code, and its
+    /// handler runs, or the attempt goes on, for the loop's exit conditions to judge.
     pub(crate) attempt: Option<u32>,
     /// How many attempts the loop it is in makes.
     pub(crate) max_attempts: Option<u32>,

@@ -11,7 +11,9 @@ use thiserror::Error;
 /// Where a step is in its workflow: the ids of the blocks it is in, outermost first, then its own,
 /// written with `/` between them (`fix_loop/run_tests`). A composite's steps are under the id of
 /// the composite step that uses it (`review/look`), so a composite used twice gives its steps two
-/// paths, and a loop's fallback step is under the loop's id. A loop's attempts aren't part of it:
+/// paths. An `on_failure:` handler's steps are beside the step or block they handle, in the same
+/// block (BRUK-170): a handler on `fix_loop` gives `report`, not `fix_loop/report`, and one on
+/// `review/look` gives `review/note`. A loop's attempts aren't part of it:
 /// a step has the same path in every attempt, and the events that say which attempt carry it
 /// beside the path. Empty, it is the workflow itself.
 ///

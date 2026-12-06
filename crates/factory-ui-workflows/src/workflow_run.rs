@@ -503,19 +503,37 @@ fn diagram_connector() -> impl IntoElement {
 }
 
 /// A step of the diagram: the card of its run, which selects it, or a card saying it hasn't
-/// started when the run hasn't come to it (in the attempt its loop shows).
+/// started when the run hasn't come to it (in the attempt its loop shows); and under it, what runs
+/// once it fails (BRUK-170).
 fn diagram_step(
     run: &WorkflowRunViewData,
     step: &DiagramStep,
     path: &RunPath,
     selected_idx: usize,
 ) -> AnyElement {
-    match path
+    let card = match path
         .step(&step.path)
         .and_then(|index| Some((index, run.steps.get(index)?)))
     {
         Some((index, detail)) => step_card(detail, index, index == selected_idx).into_element(),
         None => unstarted_step_card(step).into_element(),
+    };
+    match &step.on_failure {
+        Some(handler) => view()
+            .flex_shrink_0()
+            .items_start()
+            .gap(px(8.0))
+            .child(card)
+            .child(failure_handler(
+                run,
+                &step.path,
+                "If it fails",
+                handler,
+                path,
+                selected_idx,
+            ))
+            .into_element(),
+        None => card,
     }
 }
 
@@ -692,7 +710,18 @@ fn diagram_block(
         );
     }
     if let Some(handler) = &block.on_failure {
-        frame = frame.child(failure_handler(run, block, handler, path, selected_idx));
+        let when = match block.kind {
+            BlockKind::Loop { .. } => "If out of attempts",
+            BlockKind::Composite { .. } => "If it fails",
+        };
+        frame = frame.child(view().mx(px(12.0)).mb(px(12.0)).child(failure_handler(
+            run,
+            &block.path,
+            when,
+            handler,
+            path,
+            selected_idx,
+        )));
     }
     frame.into_element()
 }
@@ -753,29 +782,25 @@ fn attempt_picker(loop_path: &NodePath, attempts: &LoopAttempts) -> impl IntoEle
     row
 }
 
-/// What runs once `block` fails (for a loop, once it runs out of attempts), and how the run goes
-/// on from there.
+/// What runs once the step or block at `owner` fails (for a loop, once it runs out of attempts;
+/// `when` says which), and how the run goes on from there: after it, or on with the failure,
+/// to the handler around it or the run's end (BRUK-170).
 fn failure_handler(
     run: &WorkflowRunViewData,
-    block: &DiagramBlock,
+    owner: &NodePath,
+    when: &str,
     handler: &DiagramHandler,
     path: &RunPath,
     selected_idx: usize,
 ) -> impl IntoElement {
-    let when = match block.kind {
-        BlockKind::Loop { .. } => "If out of attempts",
-        BlockKind::Composite { .. } => "If it fails",
-    };
     let then = match (handler.then, handler.steps.is_empty()) {
-        (HandlerThen::Fail, true) => "The run fails.",
-        (HandlerThen::Fail, false) => "Then the run fails.",
+        (HandlerThen::Fail, true) => "The failure goes on.",
+        (HandlerThen::Fail, false) => "Then the failure goes on.",
         (HandlerThen::Continue, true) => "The run goes on.",
         (HandlerThen::Continue, false) => "Then the run goes on.",
     };
     let mut handler_view = view()
-        .test_id(&format!("wf-diagram-handler-{}", block.path))
-        .mx(px(12.0))
-        .mb(px(12.0))
+        .test_id(&format!("wf-diagram-handler-{owner}"))
         .p(px(10.0))
         .gap(px(8.0))
         .rounded(px(10.0))
@@ -789,7 +814,7 @@ fn failure_handler(
                 .gap(px(6.0))
                 .child(icons::alert_circle(palette::editor_unsaved_text()))
                 .child(
-                    text(when)
+                    text(when.to_owned())
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::editor_unsaved_text()),

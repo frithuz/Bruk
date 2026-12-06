@@ -1175,7 +1175,7 @@ fn review_kit() -> DefinitionBundle {
             "id: two-model-review\n\
              name: Two-model review\n\
              description: Two agents review the diff\n\
-             nodes:\n\
+             steps:\n\
              \x20 - kind: agent_task\n\
              \x20   id: security\n\
              \x20   name: Security review\n\

@@ -282,7 +282,7 @@ mod tests {
             &format!("{BRUK_CONFIG_DIR}/{BRUK_WORKFLOWS_SUBDIR}/wf.yaml"),
             "id: wf
 name: Wf
-nodes:
+steps:
   - kind: agent_task
     id: implement
     name: Implement
@@ -313,7 +313,7 @@ nodes:
             &format!("{BRUK_CONFIG_DIR}/{BRUK_COMPOSITES_SUBDIR}/review-pair.yaml"),
             "id: review-pair
 name: Review pair
-nodes:
+steps:
   - kind: agent_task
     id: check
     name: Check

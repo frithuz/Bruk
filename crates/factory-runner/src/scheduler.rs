@@ -5,10 +5,16 @@
 //! it is in. [`advance`] takes a position and how its step ended and gives where the run goes on
 //! ([`Schedule`]): the steps to start, each at its new position, the loop attempts that begin on
 //! the way, or how the run ends. It follows the graph's edges: a step's way on, a loop's check
-//! passing, starting another attempt or running out (to its fallback step, its gate, or on), and
-//! the run's end. Coming out of a composite gives its outputs to the scope around it, and a step or
-//! block directly in a loop gives the attempt what its exit conditions read. A step that fails
-//! fails the run, through the fallback steps it is in, each of which says what its loop did.
+//! passing, starting another attempt or running out, and the run's end. Coming out of a composite
+//! gives its outputs to the scope around it, and a step or block directly in a loop gives the
+//! attempt what its exit conditions read.
+//!
+//! A step that fails, or a loop that runs out of attempts, follows its failure edge (BRUK-170): to
+//! the nearest `on_failure:` handler outwards, which keeps the failure in the run's position while
+//! its steps run; on in the attempt of the loop it is directly in; or to the run's failed end.
+//! Once a handler is done, the run goes on after what it handles (`then: continue`), or the
+//! failure goes on outwards (`then: fail`); a handler step that fails goes on outwards too, and
+//! the run's error names both failures.
 //!
 //! It runs no step and sends nothing, so it is tested on its own (`scheduler/tests.rs`). The
 //! runner (`lib.rs`) keeps a run's positions on the run's thread, starts each step through the step
@@ -19,14 +25,17 @@ use std::collections::BTreeMap;
 use factory_types::{ExitField, ExitOperator, LoopRepeatMode};
 use factory_workflows::{
     definitions::{LoopExitConditionDef, LoopNodeDef},
-    graph::{EdgeKind, EdgeTarget, NodeId, NodeKind, RegionId, RegionKind, RunEnd, WorkflowGraph},
+    graph::{
+        EdgeKind, EdgeTarget, HandlerThen, Handles, NodeId, NodeKind, RegionId, RegionKind, RunEnd,
+        WorkflowGraph,
+    },
     node_path::NodePath,
-    run_hold::{LoopAttempt, LoopStepCapture, RunPosition},
+    run_hold::{HandledFailure, LoopAttempt, LoopStepCapture, RunPosition},
     step_context::TemplateContext,
 };
 
 use crate::RunnerError;
-use crate::steps::StepOutputCapture;
+use crate::steps::{StepOutputCapture, step_outputs};
 
 #[cfg(test)]
 mod tests;
@@ -35,8 +44,9 @@ mod tests;
 /// run doesn't come here: the run stops, or keeps its positions to go on from.
 #[derive(Debug)]
 pub(crate) enum StepEnd {
-    /// It ran to its end (a step directly in a loop that failed included: the loop judges its
-    /// attempt): how it went, and what the steps after it read, as `<step>.<field>`.
+    /// It ran to its end (a step directly in a loop that failed included, with its non-zero exit
+    /// code: its failure goes to its handler, or on in the attempt): how it went, and what the
+    /// steps after it read, as `<step>.<field>`.
     Done {
         capture: StepOutputCapture,
         outputs: BTreeMap<String, String>,
@@ -56,16 +66,9 @@ pub(crate) struct Schedule {
     pub(crate) start: Vec<Start>,
     /// How the run ends, once it does.
     pub(crate) end: Option<Ending>,
-}
-
-impl Schedule {
-    fn ended(attempts: Vec<AttemptStart>, end: Ending) -> Self {
-        Self {
-            attempts,
-            start: Vec::new(),
-            end: Some(end),
-        }
-    }
+    /// What the run says on the way, in the transcript of the last step it started: a failure an
+    /// `on_failure:` handler takes, or that a loop's attempt goes on past.
+    pub(crate) notices: Vec<String>,
 }
 
 /// A step to start, at the run's position there.
@@ -88,26 +91,39 @@ pub(crate) struct AttemptStart {
 #[derive(Debug)]
 pub(crate) enum Ending {
     Succeeded,
-    Failed {
-        error: RunnerError,
-        /// The fallback steps that ran, or that the failure was in, innermost first, each with
-        /// what the transcript of the last step the run started says of it.
-        fallbacks: Vec<FallbackRan>,
-    },
+    Failed(RunnerError),
 }
 
-/// A loop's fallback step that ran, after which the run fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FallbackRan {
-    /// The loop's id.
-    pub(crate) loop_id: String,
-    /// The fallback step's id.
-    pub(crate) step_id: String,
-    /// Why the fallback step failed, when it did.
-    pub(crate) failure: Option<String>,
-    /// What the transcript of the last step the run started says: that the loop ran out of
-    /// attempts and its fallback step ran, how that went, and that the run stops there.
-    pub(crate) notice: String,
+/// A failure on its way through the graph, until an `on_failure:` handler takes it, a loop's
+/// attempt goes on past it, or the run fails with it.
+#[derive(Debug)]
+struct Failure {
+    /// The name of the step or block whose failure it is: the step that failed, then each block
+    /// it fails out of.
+    step: String,
+    /// What went wrong, as the run's error says it.
+    message: String,
+    /// The error as the step gave it, while no handler has had it: the run fails with it as it is.
+    error: Option<RunnerError>,
+    /// Whether the run says so once a loop's attempt goes on past it: not for a step that ran to
+    /// its end with a non-zero exit code, whose own transcript says so.
+    noted: bool,
+}
+
+impl Failure {
+    fn new(step: &str, error: RunnerError) -> Self {
+        Self {
+            step: step.to_owned(),
+            message: process_failure(&error),
+            error: Some(error),
+            noted: true,
+        }
+    }
+
+    /// The error the run fails with.
+    fn into_error(self) -> RunnerError {
+        self.error.unwrap_or(RunnerError::Handled(self.message))
+    }
 }
 
 /// Where a run of `graph` starts, rendering with `template` (its inputs): at its first step, or
@@ -117,6 +133,7 @@ pub(crate) fn start(graph: &WorkflowGraph, template: TemplateContext) -> Schedul
         node: NodePath::new(),
         scopes: vec![template],
         loops: Vec::new(),
+        failures: Vec::new(),
     };
     let mover = Mover::new(graph, position);
     match graph.entry() {
@@ -150,12 +167,18 @@ pub(crate) fn resume(
                 )
             })?;
         let around = graph.regions_around(node);
-        let composites = around
-            .iter()
-            .filter(|&&region| matches!(graph.region(region).kind, RegionKind::Composite { .. }))
-            .count();
+        let count = |kind: fn(&RegionKind) -> bool| {
+            around
+                .iter()
+                .filter(|&&region| kind(&graph.region(region).kind))
+                .count()
+        };
+        let composites = count(|kind| matches!(kind, RegionKind::Composite { .. }));
+        let loops = count(|kind| matches!(kind, RegionKind::Loop { .. }));
+        let handlers = count(|kind| matches!(kind, RegionKind::Handler { .. }));
         if position.scopes.len() != composites + 1
-            || position.loops.len() != around.len() - composites
+            || position.loops.len() != loops
+            || position.failures.len() != handlers
         {
             return Err(format!(
                 "it stopped at '{}', which its workflow now has in other blocks",
@@ -168,6 +191,7 @@ pub(crate) fn resume(
         attempts: Vec::new(),
         start,
         end: None,
+        notices: Vec::new(),
     })
 }
 
@@ -178,19 +202,46 @@ pub(crate) fn advance(graph: &WorkflowGraph, position: RunPosition, end: StepEnd
             "it was at '{}', a step its workflow doesn't have",
             position.node
         ));
-        return Mover::new(graph, position).end(Ending::Failed {
-            error,
-            fallbacks: Vec::new(),
-        });
+        return Mover::new(graph, position).end(Ending::Failed(error));
     };
     let mut mover = Mover::new(graph, position);
+    let graph_node = graph.node(node);
+    let (id, name) = graph_node
+        .step()
+        .map_or(("", ""), |step| (step.id(), step.name()));
     match end {
-        StepEnd::Failed(error) => mover.fail(node, error),
+        StepEnd::Failed(error) => {
+            // The steps after it, its `on_failure:` steps first, read that it failed, and why.
+            let reason = error.to_string();
+            if !id.is_empty() {
+                mover
+                    .position
+                    .scope_mut()
+                    .step_outputs
+                    .extend(step_outputs(id, 1, "", &reason, ""));
+            }
+            // A step directly in a loop that failed is a failed step of its attempt.
+            let capture = LoopStepCapture {
+                exit_code: 1,
+                stderr: reason,
+                ..LoopStepCapture::default()
+            };
+            mover.give_attempt(graph_node.region, id, capture);
+            mover.fail(node, Failure::new(name, error))
+        }
         StepEnd::Done { capture, outputs } => {
             mover.position.scope_mut().step_outputs.extend(outputs);
-            let graph_node = graph.node(node);
-            if let Some(step) = graph_node.step() {
-                mover.give_attempt(graph_node.region, step.id(), loop_capture(capture));
+            let exit_code = capture.exit_code;
+            mover.give_attempt(graph_node.region, id, loop_capture(capture));
+            if exit_code != 0 && graph.attempt_loop(node).is_some() {
+                let error = RunnerError::Process(format!(
+                    "step '{name}' failed with exit code {exit_code}"
+                ));
+                let failure = Failure {
+                    noted: false,
+                    ..Failure::new(name, error)
+                };
+                return mover.fail(node, failure);
             }
             // A step goes on along its one way on: next, or for a gate, approve.
             let way_on = graph
@@ -212,11 +263,16 @@ enum Judged {
     OutOfAttempts,
 }
 
-/// One move of a run's position through the graph, with the loop attempts it begins on the way.
+/// One move of a run's position through the graph, with the loop attempts it begins and what it
+/// says on the way.
 struct Mover<'g> {
     graph: &'g WorkflowGraph,
     position: RunPosition,
     attempts: Vec<AttemptStart>,
+    notices: Vec<String>,
+    /// The failure the move carries, from the step or loop that failed until a handler takes it,
+    /// a loop's attempt goes on past it, or the run fails with it.
+    failure: Option<Failure>,
 }
 
 impl<'g> Mover<'g> {
@@ -225,11 +281,29 @@ impl<'g> Mover<'g> {
             graph,
             position,
             attempts: Vec::new(),
+            notices: Vec::new(),
+            failure: None,
         }
     }
 
     fn end(self, end: Ending) -> Schedule {
-        Schedule::ended(self.attempts, end)
+        Schedule {
+            attempts: self.attempts,
+            start: Vec::new(),
+            end: Some(end),
+            notices: self.notices,
+        }
+    }
+
+    /// Carries `failure`, of the step or loop check `node`, along its failure edge.
+    fn fail(mut self, node: NodeId, failure: Failure) -> Schedule {
+        self.failure = Some(failure);
+        let to = self
+            .graph
+            .edges_from(node)
+            .find(|edge| edge.kind == EdgeKind::Failure)
+            .map_or(EdgeTarget::End(RunEnd::Failed), |edge| edge.to);
+        self.go(Some(node), to)
     }
 
     /// Moves the position from `from` (outside the graph when `None`) along an edge to `to`,
@@ -238,13 +312,11 @@ impl<'g> Mover<'g> {
     fn go(mut self, mut from: Option<NodeId>, mut to: EdgeTarget) -> Schedule {
         let graph = self.graph;
         loop {
-            let target = match to {
-                EdgeTarget::Node(target) => target,
-                EdgeTarget::End(RunEnd::Succeeded) => return self.end(Ending::Succeeded),
-                EdgeTarget::End(RunEnd::Failed) => return self.fallback_done(from),
-            };
             let left = from.map_or_else(Vec::new, |from| graph.regions_around(from));
-            let entered = graph.regions_around(target);
+            let entered = match to {
+                EdgeTarget::Node(target) => graph.regions_around(target),
+                EdgeTarget::End(_) => Vec::new(),
+            };
             let common = left
                 .iter()
                 .zip(&entered)
@@ -253,10 +325,43 @@ impl<'g> Mover<'g> {
             for &region in left[common..].iter().rev() {
                 self.leave(region);
             }
+            let target = match to {
+                EdgeTarget::Node(target) => target,
+                EdgeTarget::End(RunEnd::Succeeded) => return self.end(Ending::Succeeded),
+                EdgeTarget::End(RunEnd::Failed) => {
+                    let error = match self.failure.take() {
+                        Some(failure) => failure.into_error(),
+                        None => RunnerError::Process("the run failed".to_owned()),
+                    };
+                    return self.end(Ending::Failed(error));
+                }
+            };
             for &region in &entered[common..] {
                 self.enter(region);
             }
+            // A failure no handler took is past once the run is at a node again: the attempt of
+            // the loop it was directly in goes on after it, for the loop to judge, or the run goes
+            // on after what failed, as its `on_failure:` with no steps says.
             let node = graph.node(target);
+            if let Some(failure) = self.failure.take().filter(|failure| failure.noted) {
+                let lp = match node.kind {
+                    NodeKind::LoopCheck(region) => Some(region),
+                    _ => graph.attempt_loop(target),
+                };
+                self.notices.push(match lp {
+                    Some(region) => format!(
+                        "'{}' failed, and the attempt goes on: loop '{}' judges it. {}",
+                        failure.step,
+                        loop_def(graph, region).name,
+                        sentence(&failure.message)
+                    ),
+                    None => format!(
+                        "'{}' failed, and the run goes on after it, as its on_failure says. {}",
+                        failure.step,
+                        sentence(&failure.message)
+                    ),
+                });
+            }
             self.position.node = node.path.clone();
             let NodeKind::LoopCheck(region) = node.kind else {
                 return Schedule {
@@ -266,6 +371,7 @@ impl<'g> Mover<'g> {
                         position: self.position,
                     }],
                     end: None,
+                    notices: self.notices,
                 };
             };
             let edge = |kind: EdgeKind| {
@@ -284,19 +390,18 @@ impl<'g> Mover<'g> {
                     // A loop with no steps judges its next attempt at once.
                     edge(EdgeKind::LoopBack).unwrap_or(EdgeTarget::Node(target))
                 }
-                Judged::OutOfAttempts => match edge(EdgeKind::Failure) {
-                    Some(to) => to,
-                    None => {
-                        let error = loop_exhausted(loop_def(graph, region));
-                        return self.fail(target, error);
-                    }
-                },
+                Judged::OutOfAttempts => {
+                    let lp = loop_def(graph, region);
+                    self.failure = Some(Failure::new(&lp.name, loop_exhausted(lp)));
+                    edge(EdgeKind::Failure).unwrap_or(EdgeTarget::End(RunEnd::Failed))
+                }
             };
         }
     }
 
     /// Goes into `region`: a composite's steps render in a scope of their own, with its inputs as
-    /// its step gives them and what the steps before it gave; a loop starts its first attempt.
+    /// its step gives them and what the steps before it gave; a loop starts its first attempt; an
+    /// `on_failure:` handler takes the failure the move carries, for as long as it runs.
     fn enter(&mut self, region: RegionId) {
         let graph = self.graph;
         match &graph.region(region).kind {
@@ -325,16 +430,34 @@ impl<'g> Mover<'g> {
                 });
                 self.position.scope_mut().loop_attempt = Some(1);
             }
+            RegionKind::Handler { handles, .. } => {
+                let step = graph.handled_name(*handles).to_owned();
+                let message = match self.failure.take() {
+                    Some(failure) => failure.message,
+                    None => format!("'{step}' failed"),
+                };
+                self.notices.push(format!(
+                    "'{step}' failed, so its on_failure steps run. {}",
+                    sentence(&message)
+                ));
+                self.position.failures.push(HandledFailure {
+                    step,
+                    error: message,
+                });
+            }
         }
     }
 
     /// Comes out of `region`: a composite gives the scope around it its outputs, under its step's
     /// id, and its first as its `output`; a loop gives what its last step gave. Either is a step of
-    /// the loop it is in, if it's in one.
+    /// the loop it is in, if it's in one, which failed when the move carries a failure out of it,
+    /// whose failure the failure becomes. Coming out of an `on_failure:` handler, the failure it
+    /// handled goes on outwards once it's done with `then: fail`; a failure of one of its steps
+    /// goes on outwards with it, named beside it.
     fn leave(&mut self, region: RegionId) {
         let graph = self.graph;
         let block = graph.region(region);
-        let capture = match &block.kind {
+        let mut capture = match &block.kind {
             RegionKind::Composite { step, composite } => {
                 let inner = self
                     .position
@@ -366,10 +489,42 @@ impl<'g> Mover<'g> {
                 .pop()
                 .map(|attempt| attempt.last)
                 .unwrap_or_default(),
+            RegionKind::Handler { then, .. } => {
+                let handled = self.position.failures.pop();
+                self.failure = match (self.failure.take(), handled) {
+                    (Some(failure), Some(handled)) => Some(Failure {
+                        message: format!(
+                            "{}; then its on_failure step '{}' failed too: {}",
+                            handled.error, failure.step, failure.message
+                        ),
+                        step: handled.step,
+                        error: None,
+                        noted: true,
+                    }),
+                    (None, Some(handled)) if *then == HandlerThen::Fail => Some(Failure {
+                        step: handled.step,
+                        message: handled.error,
+                        error: None,
+                        noted: true,
+                    }),
+                    (failure, _) => failure,
+                };
+                return;
+            }
         };
-        if let Some(id) = block.path.id() {
-            self.give_attempt(block.parent, id, capture);
+        let Some(id) = block.path.id() else {
+            return;
+        };
+        if let Some(failure) = self.failure.as_mut() {
+            if capture.exit_code == 0 {
+                capture.exit_code = 1;
+            }
+            if capture.stderr.is_empty() {
+                capture.stderr.clone_from(&failure.message);
+            }
+            failure.step = graph.handled_name(Handles::Region(region)).to_owned();
         }
+        self.give_attempt(block.parent, id, capture);
     }
 
     /// Keeps what the step or block `id`, which just ended, gave in the attempt of the loop it is
@@ -439,119 +594,16 @@ impl<'g> Mover<'g> {
             Judged::OutOfAttempts
         }
     }
-
-    /// Fails the run at `node` with `error`. In a loop's fallback step, the failure is the
-    /// fallback step's, and the run fails with the loop's reason beside it, saying so in the last
-    /// step's transcript; and so on out, for fallback steps in fallback steps.
-    fn fail(self, node: NodeId, error: RunnerError) -> Schedule {
-        let loops = self.graph.fallback_loops(node);
-        let mut fallbacks = Vec::new();
-        let error = self.fail_through(node, &loops, error, &mut fallbacks);
-        self.end(Ending::Failed { error, fallbacks })
-    }
-
-    /// Ends the run once the fallback step `from` is the last of is done: it fails with its loop's
-    /// reason, as a failure of the fallback steps around that one.
-    fn fallback_done(self, from: Option<NodeId>) -> Schedule {
-        let Some(from) = from else {
-            return self.end(Ending::Failed {
-                error: RunnerError::Process("the run failed".to_owned()),
-                fallbacks: Vec::new(),
-            });
-        };
-        let loops = self.graph.fallback_loops(from);
-        let Some((&ran, outer)) = loops.split_first() else {
-            // Only a loop's fallback step leads to a failed end.
-            return self.end(Ending::Failed {
-                error: RunnerError::Process("the run failed".to_owned()),
-                fallbacks: Vec::new(),
-            });
-        };
-        let lp = loop_def(self.graph, ran);
-        let (step_id, step_name) = fallback_step(self.graph, from, ran);
-        let mut fallbacks = vec![FallbackRan {
-            loop_id: lp.id.clone(),
-            step_id,
-            failure: None,
-            notice: format!("{}. The run stops here, failed.", ran_out(lp, &step_name)),
-        }];
-        let error = self.fail_through(from, outer, loop_exhausted(lp), &mut fallbacks);
-        self.end(Ending::Failed { error, fallbacks })
-    }
-
-    /// `error`, a failure at `node`, as the failure of each loop's fallback step in `loops`
-    /// (innermost first) that it is in, noting each in `fallbacks`.
-    fn fail_through(
-        &self,
-        node: NodeId,
-        loops: &[RegionId],
-        mut error: RunnerError,
-        fallbacks: &mut Vec<FallbackRan>,
-    ) -> RunnerError {
-        for &region in loops {
-            let lp = loop_def(self.graph, region);
-            let max_attempts = lp.max_attempts.max(1);
-            let (step_id, step_name) = fallback_step(self.graph, node, region);
-            let reason = process_failure(&error);
-            fallbacks.push(FallbackRan {
-                loop_id: lp.id.clone(),
-                step_id,
-                failure: Some(reason.clone()),
-                notice: format!(
-                    "{}, and it failed: {reason}. The run stops here, failed.",
-                    ran_out(lp, &step_name)
-                ),
-            });
-            error = RunnerError::Process(format!(
-                "loop '{}' exhausted {max_attempts} attempts; its fallback step '{step_name}' \
-                 failed: {reason}",
-                lp.name
-            ));
-        }
-        error
-    }
 }
 
-/// The loop of `region`, as its step has it, less its steps and fallback step.
+/// The loop of `region`, as its step has it, less its steps and its `on_failure:`.
 fn loop_def(graph: &WorkflowGraph, region: RegionId) -> &LoopNodeDef {
     match &graph.region(region).kind {
         RegionKind::Loop { def, .. } => def,
-        RegionKind::Composite { .. } => unreachable!("a loop's check is in its loop"),
-    }
-}
-
-/// The id and name of the step or block directly in the loop of `region` that `node` is, or is
-/// in: for a node in the loop's fallback step, the fallback step as the workflow has it.
-fn fallback_step(graph: &WorkflowGraph, node: NodeId, region: RegionId) -> (String, String) {
-    let at = graph.node(node);
-    if at.region == Some(region) {
-        return at
-            .step()
-            .map(|step| (step.id().to_owned(), step.name().to_owned()))
-            .unwrap_or_default();
-    }
-    let mut inside = at.region;
-    while let Some(id) = inside {
-        let block = graph.region(id);
-        if block.parent == Some(region) {
-            return match &block.kind {
-                RegionKind::Composite { step, .. } => (step.id.clone(), step.name.clone()),
-                RegionKind::Loop { def, .. } => (def.id.clone(), def.name.clone()),
-            };
+        RegionKind::Composite { .. } | RegionKind::Handler { .. } => {
+            unreachable!("a loop's check is in its loop")
         }
-        inside = block.parent;
     }
-    (String::new(), String::new())
-}
-
-/// `"'Fix' ran out of its 2 attempts, so its fallback step 'Report failure' ran"`.
-fn ran_out(lp: &LoopNodeDef, step_name: &str) -> String {
-    let max_attempts = lp.max_attempts.max(1);
-    format!(
-        "'{}' ran out of its {max_attempts} attempt{}, so its fallback step '{step_name}' ran",
-        lp.name,
-        if max_attempts == 1 { "" } else { "s" },
-    )
 }
 
 /// Why a run fails when its loop `lp` ran out of attempts without passing.
@@ -569,6 +621,16 @@ fn process_failure(err: &RunnerError) -> String {
     match err {
         RunnerError::Process(reason) => reason.clone(),
         other => other.to_string(),
+    }
+}
+
+/// `message` as a sentence of a notice: capitalised, with a full stop.
+fn sentence(message: &str) -> String {
+    let message = message.trim().trim_end_matches('.');
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}.", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
     }
 }
 

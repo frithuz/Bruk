@@ -1,8 +1,9 @@
 //! A workflow's diagram (BRUK-168): its steps and blocks as the run view and the workflow editor
 //! draw them, laid out from its graph. A block holds its steps in rows, stacked inside it: one for
 //! a loop or a composite, and one for each case of a branch and each lane of a parallel block once
-//! those come (BRUK-173, BRUK-175). A loop says how many attempts it has, when one passes, and
-//! what happens once it runs out of them.
+//! those come (BRUK-173, BRUK-175). A loop says how many attempts it has and when one passes. A
+//! step or block with an `on_failure:` (BRUK-170) has its handler under it: the steps that run
+//! once it fails, and how the run goes on from them.
 //!
 //! A run keeps the diagram of its workflow as it was when it started, in its start event and in its
 //! view, so its view draws the same diagram after Bruk restarts, whatever became of the workflow
@@ -12,8 +13,8 @@
 use factory_types::LoopRepeatMode;
 use serde::{Deserialize, Serialize};
 
-use super::{EdgeKind, EdgeTarget, NodeId, RegionId, RegionKind, RunEnd, WorkflowGraph};
-use crate::definitions::{LoopNodeDef, WorkflowNodeDef};
+use super::{Handles, NodeId, RegionId, RegionKind, WorkflowGraph};
+use crate::definitions::{HandlerThen, LoopNodeDef, WorkflowNodeDef};
 use crate::node_path::NodePath;
 use crate::workflows_overview::module_step_actor;
 
@@ -48,11 +49,20 @@ impl DiagramItem {
         }
     }
 
-    /// Whether the step at `path` is this one, or in this block.
+    /// Whether the step at `path` is this one, or in this block. Its `on_failure:` steps aren't:
+    /// they are beside it, in the block it is in.
     pub fn holds(&self, path: &NodePath) -> bool {
         match self {
             Self::Step(step) => step.path == *path,
             Self::Block(block) => path.is_within(&block.path),
+        }
+    }
+
+    /// What runs once it fails, if anything does.
+    pub fn on_failure(&self) -> Option<&DiagramHandler> {
+        match self {
+            Self::Step(step) => step.on_failure.as_ref(),
+            Self::Block(block) => block.on_failure.as_ref(),
         }
     }
 }
@@ -70,10 +80,13 @@ pub struct DiagramStep {
     /// Who or what runs it ([`step_actor_badge`]).
     #[serde(default)]
     pub actor_badge: String,
+    /// What runs once it fails (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<DiagramHandler>,
 }
 
 impl DiagramStep {
-    fn new(path: &NodePath, step: &WorkflowNodeDef) -> Self {
+    fn new(path: &NodePath, step: &WorkflowNodeDef, on_failure: Option<DiagramHandler>) -> Self {
         Self {
             path: path.clone(),
             title: step.name().to_owned(),
@@ -82,6 +95,7 @@ impl DiagramStep {
                 .map(|kind| kind.to_string())
                 .unwrap_or_default(),
             actor_badge: step_actor_badge(step),
+            on_failure,
         }
     }
 }
@@ -95,7 +109,7 @@ pub struct DiagramBlock {
     pub kind: BlockKind,
     /// Its steps, a row for each set of them, drawn stacked: a loop and a composite have one.
     pub rows: Vec<Vec<DiagramItem>>,
-    /// What runs once it fails: for a loop, once it runs out of attempts.
+    /// What runs once it fails: for a loop, once it runs out of attempts (BRUK-170).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<DiagramHandler>,
 }
@@ -116,7 +130,9 @@ pub enum BlockKind {
     Composite { uses: String },
 }
 
-/// The steps that run once a block fails, and how the run goes on from them.
+/// The steps that run once a step or block fails (its `on_failure:`), and how the run goes on
+/// from them: after it, or on with the failure. Directly in a loop, the attempt goes on
+/// (`Continue`), whatever the workflow says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagramHandler {
     /// In the order they run; none when the run only goes on.
@@ -124,21 +140,9 @@ pub struct DiagramHandler {
     pub then: HandlerThen,
 }
 
-/// How a run goes on once a block's failure handler is done.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HandlerThen {
-    /// The run fails: after a loop's fallback step.
-    Fail,
-    /// The run goes on after the block: after a loop's gate once someone approves it, or at once
-    /// for a loop set to continue.
-    Continue,
-}
-
 impl WorkflowGraph {
-    /// Its diagram: its steps and blocks in the order its nodes are, each block with what's in it.
-    /// A loop's check is the block itself, and what comes after the check in the loop (its
-    /// fallback step, or its gate) is what it does once it runs out of attempts.
+    /// Its diagram: its steps and blocks in the order its nodes are, each block with what's in it,
+    /// and each step or block with its `on_failure:` handler. A loop's check is the block itself.
     pub fn diagram(&self) -> WorkflowDiagram {
         let layout = Layout { graph: self };
         WorkflowDiagram {
@@ -159,7 +163,7 @@ pub fn step_actor_badge(step: &WorkflowNodeDef) -> String {
             "Issue source".to_owned()
         }
         WorkflowNodeDef::OpenPullRequest(_) => "GitHub PR".to_owned(),
-        WorkflowNodeDef::Condition(_) => "Condition".to_owned(),
+        WorkflowNodeDef::Fail(_) => "Fail".to_owned(),
         WorkflowNodeDef::ModuleStep(s) => module_step_actor(&s.uses),
         WorkflowNodeDef::Loop(_) => "Loop".to_owned(),
     }
@@ -202,12 +206,15 @@ struct Layout<'g> {
 impl Layout<'_> {
     /// What's directly in `region` (the workflow itself for `None`), in the order of its nodes:
     /// its own nodes, and each block in it where its first node is. A block's nodes come one after
-    /// another, as the compiler adds them.
+    /// another, as the compiler adds them. An `on_failure:` handler isn't one: it is drawn with
+    /// what it handles.
     fn members(&self, region: Option<RegionId>) -> Vec<Member> {
         let mut members: Vec<Member> = Vec::new();
         for (index, node) in self.graph.nodes().iter().enumerate() {
             if let Some(member) = self.member_of(region, NodeId(index), node.region)
                 && members.last() != Some(&member)
+                && !matches!(member, Member::Region(inner)
+                    if matches!(self.graph.region(inner).kind, RegionKind::Handler { .. }))
             {
                 members.push(member);
             }
@@ -244,8 +251,10 @@ impl Layout<'_> {
             .filter_map(|member| match *member {
                 Member::Node(id) => {
                     let node = self.graph.node(id);
-                    node.step()
-                        .map(|step| DiagramItem::Step(DiagramStep::new(&node.path, step)))
+                    let on_failure = self.handler(Handles::Node(id));
+                    node.step().map(|step| {
+                        DiagramItem::Step(DiagramStep::new(&node.path, step, on_failure))
+                    })
                 }
                 Member::Region(region) => Some(DiagramItem::Block(self.block(region))),
             })
@@ -255,13 +264,13 @@ impl Layout<'_> {
     fn block(&self, id: RegionId) -> DiagramBlock {
         let region = self.graph.region(id);
         let members = self.members(Some(id));
+        let on_failure = self.handler(Handles::Region(id));
         match &region.kind {
             RegionKind::Loop { def, check } => {
-                let at = members
-                    .iter()
-                    .position(|member| *member == Member::Node(*check))
-                    .unwrap_or(members.len());
-                let handler = members.get(at + 1..).unwrap_or_default();
+                let steps: Vec<Member> = members
+                    .into_iter()
+                    .filter(|member| *member != Member::Node(*check))
+                    .collect();
                 DiagramBlock {
                     path: region.path.clone(),
                     title: def.name.clone(),
@@ -270,8 +279,8 @@ impl Layout<'_> {
                         max_attempts: def.max_attempts.max(1),
                         passes_when: passes_when(def),
                     },
-                    rows: vec![self.items(&members[..at])],
-                    on_failure: self.out_of_attempts(id, *check, handler),
+                    rows: vec![self.items(&steps)],
+                    on_failure,
                 }
             }
             RegionKind::Composite { step, .. } => DiagramBlock {
@@ -281,46 +290,21 @@ impl Layout<'_> {
                     uses: step.uses.clone(),
                 },
                 rows: vec![self.items(&members)],
-                on_failure: None,
+                on_failure,
             },
+            RegionKind::Handler { .. } => unreachable!("a handler is drawn with what it handles"),
         }
     }
 
-    /// What the loop of `region`, which judges its attempts at `check`, does once it runs out of
-    /// them: run `handler`, what comes after its check in it (its fallback step, after which the
-    /// run fails, or its gate, after which it goes on), or go on after it at once. `None` when
-    /// the run fails at once, or the loop never runs out.
-    fn out_of_attempts(
-        &self,
-        region: RegionId,
-        check: NodeId,
-        handler: &[Member],
-    ) -> Option<DiagramHandler> {
-        if handler.is_empty() {
-            return self
-                .graph
-                .edges_from(check)
-                .any(|edge| edge.kind == EdgeKind::Failure)
-                .then_some(DiagramHandler {
-                    steps: Vec::new(),
-                    then: HandlerThen::Continue,
-                });
-        }
-        let fails = (check.0 + 1..self.graph.nodes().len())
-            .map(NodeId)
-            .filter(|&node| self.graph.is_in(node, region))
-            .any(|node| {
-                self.graph
-                    .edges_from(node)
-                    .any(|edge| edge.to == EdgeTarget::End(RunEnd::Failed))
-            });
+    /// The `on_failure:` handler of the step or block `handles` is, as the diagram draws it.
+    fn handler(&self, handles: Handles) -> Option<DiagramHandler> {
+        let region = self.graph.handler_of(handles)?;
+        let RegionKind::Handler { then, .. } = self.graph.region(region).kind else {
+            return None;
+        };
         Some(DiagramHandler {
-            steps: self.items(handler),
-            then: if fails {
-                HandlerThen::Fail
-            } else {
-                HandlerThen::Continue
-            },
+            steps: self.items(&self.members(Some(region))),
+            then,
         })
     }
 }

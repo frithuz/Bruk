@@ -735,10 +735,10 @@ fn step_kind_label(kind: &factory_module_api::steps::StepKind) -> String {
         StepKind::ApprovalGate => "approval gates".to_owned(),
         StepKind::Composite => "composites".to_owned(),
         StepKind::Loop => "loops".to_owned(),
-        StepKind::Condition => "conditions".to_owned(),
         StepKind::CommentOnIssue => "issue comments".to_owned(),
         StepKind::SetIssueStatus => "issue status changes".to_owned(),
         StepKind::OpenPullRequest => "pull requests".to_owned(),
+        StepKind::Fail => "fail steps".to_owned(),
         other => {
             let uses = other.to_string();
             store::module_step_type(&uses).map_or(uses, |step_type| step_type.descriptor.title)
