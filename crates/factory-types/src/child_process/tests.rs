@@ -4,6 +4,7 @@ use std::{
     os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::Command,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -12,7 +13,7 @@ use super::*;
 
 /// The most anything that should be prompt may take, generous for a loaded CI machine.
 const PROMPTLY: Duration = Duration::from_secs(5);
-const SHORT_GRACE: Duration = Duration::from_millis(200);
+const SHORT_GRACE: Duration = Duration::from_millis(50);
 
 fn sh(script: &str) -> ChildCommand {
     ChildCommand::new("/bin/sh").arg("-c").arg(script)
@@ -36,12 +37,21 @@ fn gone(pid: u32) -> bool {
     true
 }
 
-/// Waits for a shell to write a pid to `path`.
+/// Shell that writes the pid `var` holds to `path` all at once: the line is written next to it
+/// and moved into place.
+fn write_pid(var: &str, path: &Path) -> String {
+    let path = path.display();
+    format!("echo {var} > '{path}.tmp' && mv '{path}.tmp' '{path}'")
+}
+
+/// Waits for a shell to write a pid to `path` with [`write_pid`]: once the line has ended, it's
+/// all there.
 fn read_pid(path: &Path) -> u32 {
     let deadline = Instant::now() + PROMPTLY;
     loop {
         if let Ok(text) = fs::read_to_string(path)
-            && let Ok(pid) = text.trim().parse()
+            && let Some(line) = text.strip_suffix('\n')
+            && let Ok(pid) = line.trim().parse()
         {
             return pid;
         }
@@ -179,18 +189,18 @@ fn removals_match_names_and_prefixes() {
 fn a_timeout_stops_the_whole_group() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("sleep.pid");
-    let started = Instant::now();
-    let err = sh(&format!(
-        "sleep 30 & echo $! > '{}'; wait",
-        pid_file.display()
-    ))
-    .timeout(Duration::from_millis(300))
-    .grace(SHORT_GRACE)
-    .run()
-    .unwrap_err();
+    let armed = CancelToken::new();
+    let command = sh(&format!("sleep 30 & {}; wait", write_pid("$!", &pid_file)))
+        .timeout(Duration::from_millis(20))
+        .grace(SHORT_GRACE)
+        .arm_timeout_on(&armed);
+    let running = thread::spawn(move || command.run());
+    let sleeper = read_pid(&pid_file);
+    // Only now that the whole group is there does its time start running out.
+    armed.cancel();
+    let err = running.join().unwrap().unwrap_err();
     assert!(matches!(err, ChildError::TimedOut { .. }), "{err:?}");
-    assert!(started.elapsed() < PROMPTLY);
-    assert!(gone(read_pid(&pid_file)), "the background sleep survived");
+    assert!(gone(sleeper), "the background sleep survived");
 }
 
 #[test]
@@ -199,35 +209,156 @@ fn cancelling_escalates_to_sigkill_for_a_group_that_ignores_sigterm() {
     let shell_pid = dir.path().join("shell.pid");
     let sleep_pid = dir.path().join("sleep.pid");
     let script = format!(
-        "trap '' TERM; echo $$ > '{}'; sleep 30 & echo $! > '{}'; wait",
-        shell_pid.display(),
-        sleep_pid.display()
+        "trap '' TERM; {}; sleep 30 & {}; wait",
+        write_pid("$$", &shell_pid),
+        write_pid("$!", &sleep_pid)
     );
     let ready = sleep_pid.clone();
-    let started = Instant::now();
     let err = sh(&script)
         .grace(SHORT_GRACE)
         .run_cancellable(&|| fs::read_to_string(&ready).is_ok_and(|pid| pid.ends_with('\n')))
         .unwrap_err();
     assert!(matches!(err, ChildError::Cancelled), "{err:?}");
-    assert!(started.elapsed() < PROMPTLY);
     assert!(gone(read_pid(&shell_pid)), "the shell survived");
     assert!(gone(read_pid(&sleep_pid)), "the background sleep survived");
+}
+
+/// Cancels `cancel` once a pid is in `pid_file`, from a thread of its own, which returns the
+/// pid.
+fn cancel_once_written(cancel: &CancelToken, pid_file: &Path) -> thread::JoinHandle<u32> {
+    let cancel = cancel.clone();
+    let pid_file = pid_file.to_owned();
+    thread::spawn(move || {
+        let pid = read_pid(&pid_file);
+        cancel.cancel();
+        pid
+    })
+}
+
+#[test]
+fn cancelling_the_token_stops_the_running_group_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("sleep.pid");
+    let cancel = CancelToken::new();
+    let canceller = cancel_once_written(&cancel, &pid_file);
+    // Nothing looks at the token but its wake: were it not to come, the run would last as long
+    // as the sleep.
+    let err = sh(&format!("sleep 30 & {}; wait", write_pid("$!", &pid_file)))
+        .grace(SHORT_GRACE)
+        .run_with_cancel(&cancel)
+        .unwrap_err();
+    assert!(matches!(err, ChildError::Cancelled), "{err:?}");
+    assert!(
+        gone(canceller.join().unwrap()),
+        "the background sleep survived"
+    );
+}
+
+#[test]
+fn cancelling_the_token_stops_what_holds_the_pipes_after_the_child_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("sleep.pid");
+    let cancel = CancelToken::new();
+    let canceller = cancel_once_written(&cancel, &pid_file);
+    let err = sh(&format!("sleep 30 & {}", write_pid("$!", &pid_file)))
+        .grace(SHORT_GRACE)
+        .drain_timeout(Duration::from_secs(30))
+        .run_with_cancel(&cancel)
+        .unwrap_err();
+    assert!(matches!(err, ChildError::Cancelled), "{err:?}");
+    assert!(
+        gone(canceller.join().unwrap()),
+        "the background sleep survived"
+    );
+}
+
+#[test]
+fn a_cancelled_token_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let err = sh(&format!("touch '{}'", marker.display()))
+        .run_with_cancel(&cancel)
+        .unwrap_err();
+    assert!(matches!(err, ChildError::Cancelled), "{err:?}");
+    assert!(!marker.exists());
+}
+
+#[test]
+fn cancelling_wakes_a_wait_for_the_child() {
+    let child = ChildCommand::new("/bin/sleep")
+        .arg("30")
+        .grace(SHORT_GRACE)
+        .spawn_piped()
+        .unwrap();
+    let cancel = CancelToken::new();
+    let _wake = {
+        let supervised = Arc::clone(&child.supervised);
+        cancel.on_cancel(move || supervised.wake())
+    };
+    let (waiting, waits) = mpsc::channel();
+    child.supervised.on_wait(move || {
+        let _ = waiting.send(());
+    });
+    let canceller = {
+        let cancel = cancel.clone();
+        thread::spawn(move || {
+            // The wait keeps the state locked until it waits, so this cancel lands while it does.
+            waits.recv_timeout(PROMPTLY).unwrap();
+            cancel.cancel();
+        })
+    };
+    assert!(matches!(
+        child.supervised.wait_event(None, Some(&cancel)),
+        Waited::Pending
+    ));
+    canceller.join().unwrap();
+}
+
+#[test]
+fn cancelling_wakes_a_wait_for_the_pipes_to_close() {
+    let mut holder = Command::new("/bin/sleep")
+        .arg("30")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let collector = Collector::start(holder.stdout.take(), holder.stderr.take());
+    let cancel = CancelToken::new();
+    let _wake = {
+        let collected = Arc::clone(&collector.shared);
+        cancel.on_cancel(move || Collector::wake(&collected))
+    };
+    let (waiting, waits) = mpsc::channel();
+    lock(&collector.shared.0).on_wait = Some(Box::new(move || {
+        let _ = waiting.send(());
+    }));
+    let canceller = {
+        let cancel = cancel.clone();
+        thread::spawn(move || {
+            waits.recv_timeout(PROMPTLY).unwrap();
+            cancel.cancel();
+        })
+    };
+    assert!(!collector.wait_closed(None, Some(&cancel)));
+    canceller.join().unwrap();
+    holder.kill().unwrap();
+    holder.wait().unwrap();
 }
 
 #[test]
 fn run_returns_when_a_background_process_holds_the_pipes() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("sleep.pid");
-    let started = Instant::now();
+    // Long enough for "done" to be read on a busy machine: the pipes are read only this long.
     let output = sh(&format!(
-        "sleep 30 & echo $! > '{}'; echo done",
-        pid_file.display()
+        "sleep 30 & {}; echo done",
+        write_pid("$!", &pid_file)
     ))
     .drain_timeout(Duration::from_millis(200))
     .run()
     .unwrap();
-    assert!(started.elapsed() < PROMPTLY);
     assert!(output.success());
     assert_eq!(output.stdout, b"done\n");
     assert!(output.output_incomplete);
@@ -324,8 +455,13 @@ fn a_terminator_stops_the_child_from_another_thread() {
         .unwrap();
     let terminator = child.terminator();
     assert_eq!(terminator.pid(), child.pid());
+    let (waiting, waits) = mpsc::channel();
+    child.supervised.on_wait(move || {
+        let _ = waiting.send(());
+    });
     let stopper = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(50));
+        // The wait keeps the state locked until it waits, so this lands while `wait` blocks.
+        waits.recv_timeout(PROMPTLY).unwrap();
         terminator.terminate();
     });
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
@@ -336,12 +472,23 @@ fn a_terminator_stops_the_child_from_another_thread() {
 fn a_piped_child_is_stopped_at_its_timeout() {
     let child = ChildCommand::new("/bin/sleep")
         .arg("30")
-        .timeout(Duration::from_millis(100))
+        .timeout(Duration::from_millis(20))
+        .spawn_piped()
+        .unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+    assert!(child.timed_out());
+}
+
+#[test]
+fn a_running_piped_child_has_no_status_yet() {
+    let child = ChildCommand::new("/bin/sleep")
+        .arg("30")
+        .grace(SHORT_GRACE)
         .spawn_piped()
         .unwrap();
     assert!(child.wait_timeout(Duration::ZERO).unwrap().is_none());
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
-    assert!(child.timed_out());
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(!child.timed_out());
 }
 
 #[test]
@@ -425,10 +572,8 @@ echo "logout noise""#,
 fn a_login_shell_that_hangs_times_out() {
     let dir = tempfile::tempdir().unwrap();
     let shell = fake_shell(dir.path(), "exec /bin/sleep 30");
-    let started = Instant::now();
-    let err = query(&shell, Duration::from_millis(200)).unwrap_err();
+    let err = query(&shell, Duration::from_millis(50)).unwrap_err();
     assert!(err.reason.contains("didn't finish"), "{err}");
-    assert!(started.elapsed() < PROMPTLY);
 }
 
 #[test]
@@ -457,17 +602,30 @@ fn a_child_started_in_a_new_session_leads_it() {
 }
 
 /// A leader that dies on `SIGTERM` stays unreaped until the `SIGKILL` that follows is sent, even
-/// once its handle is dropped, so what in its group ignored `SIGTERM` is still killed. The grace
-/// is left at its default so the handle is surely dropped before the `SIGKILL` is due.
+/// once its handle is dropped, so what in its group ignored `SIGTERM` is still killed. The
+/// `SIGKILL` is held back until the handle has been dropped.
 #[test]
 fn the_group_is_still_killed_when_its_leader_died_on_sigterm_and_was_dropped() {
     let mut child = sh(r#"/bin/sh -c 'trap "" TERM; echo $$; exec sleep 30' & wait"#)
+        .grace(Duration::ZERO)
         .spawn_piped()
         .unwrap();
+    let leader = child.pid();
     let stubborn: u32 = first_line(&mut child).parse().unwrap();
+    let supervised = Arc::clone(&child.supervised);
+    supervised.hold_kill();
     child.terminate();
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
     assert!(alive(stubborn), "it ignores SIGTERM");
     drop(child);
+    assert!(
+        alive(leader),
+        "the leader was reaped before the SIGKILL was sent"
+    );
+    supervised.release_kill();
     assert!(gone(stubborn), "the process that ignored SIGTERM survived");
+    assert!(
+        gone(leader),
+        "the leader wasn't reaped once the SIGKILL was sent"
+    );
 }

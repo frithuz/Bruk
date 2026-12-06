@@ -8,7 +8,8 @@
 //!   owner is done with it and any `SIGKILL` that is due has been sent, so a signal never
 //!   reaches a group that has since been given the same id.
 //! - **Deadlines and cancellation.** [`ChildCommand::timeout`] stops the group when it passes;
-//!   [`ChildCommand::run_cancellable`] stops it when the caller cancels.
+//!   [`ChildCommand::run_with_cancel`] stops it the moment the caller's [`CancelToken`] is
+//!   cancelled.
 //! - **Bounded pipe draining.** [`ChildCommand::run`] reads stdout and stderr on their own
 //!   threads, and stops waiting for them [`ChildCommand::drain_timeout`] after the child exits,
 //!   so a background process that holds the pipes open can't hang the caller.
@@ -41,6 +42,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use factory_module_api::CancelToken;
+
 pub use lines::{LossyLines, lossy_lines};
 pub use login_shell::{
     LOGIN_SHELL_TIMEOUT, LoginShellPathError, RESOLVING_ENVIRONMENT_VAR, login_shell_path,
@@ -58,6 +61,7 @@ pub const DEFAULT_GRACE: Duration = Duration::from_secs(2);
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How often [`ChildCommand::run_cancellable`] asks whether it has been cancelled.
+/// [`ChildCommand::run_with_cancel`] doesn't ask: its token wakes it.
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// Sends `SIGTERM` to `pid` and, when it leads a process group, to everything in that group.
@@ -98,6 +102,10 @@ pub struct ChildCommand {
     grace: Duration,
     drain_timeout: Duration,
     new_session: bool,
+    /// Counts [`ChildCommand::timeout`] from when this is cancelled rather than from the start:
+    /// [`ChildCommand::arm_timeout_on`].
+    #[cfg(any(test, feature = "testing"))]
+    timeout_armed_by: Option<CancelToken>,
 }
 
 impl ChildCommand {
@@ -115,6 +123,8 @@ impl ChildCommand {
             grace: DEFAULT_GRACE,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             new_session: false,
+            #[cfg(any(test, feature = "testing"))]
+            timeout_armed_by: None,
         }
     }
 
@@ -230,15 +240,31 @@ impl ChildCommand {
         })
     }
 
+    /// For tests: counts [`ChildCommand::timeout`] from when `armed` is cancelled rather than
+    /// from the start, so a test can let the child get ready before its time starts running out.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn arm_timeout_on(mut self, armed: &CancelToken) -> Self {
+        self.timeout_armed_by = Some(armed.clone());
+        self
+    }
+
     /// Runs the child to completion and collects its output.
     pub fn run(&self) -> Result<ChildOutput, ChildError> {
-        self.run_inner(None)
+        self.run_inner(Cancel::Never)
+    }
+
+    /// Runs the child to completion and collects its output, stopping its process group the
+    /// moment `cancel` is cancelled, whether the child is still running or has exited and its
+    /// output is still being read. Nothing starts if it already is.
+    pub fn run_with_cancel(&self, cancel: &CancelToken) -> Result<ChildOutput, ChildError> {
+        self.run_inner(Cancel::Token(cancel))
     }
 
     /// Runs the child to completion and collects its output, stopping its process group as soon
-    /// as `cancelled` returns `true`, which is checked every few milliseconds.
+    /// as `cancelled` returns `true`, which is checked every few milliseconds. Prefer
+    /// [`ChildCommand::run_with_cancel`], which needs no checking, when there's a token to cancel.
     pub fn run_cancellable(&self, cancelled: &dyn Fn() -> bool) -> Result<ChildOutput, ChildError> {
-        self.run_inner(Some(cancelled))
+        self.run_inner(Cancel::Polled(cancelled))
     }
 
     /// Starts the child with piped stdin, stdout and stderr, for talking to it.
@@ -250,9 +276,8 @@ impl ChildCommand {
         self.start(Stdio::piped())
     }
 
-    fn run_inner(&self, cancelled: Option<&dyn Fn() -> bool>) -> Result<ChildOutput, ChildError> {
-        let is_cancelled = || cancelled.is_some_and(|cancelled| cancelled());
-        if is_cancelled() {
+    fn run_inner(&self, cancel: Cancel<'_>) -> Result<ChildOutput, ChildError> {
+        if cancel.is_cancelled() {
             return Err(ChildError::Cancelled);
         }
         let stdin = if self.stdin_bytes.is_some() {
@@ -267,13 +292,23 @@ impl ChildCommand {
             });
         }
         let collector = Collector::start(child.stdout.take(), child.stderr.take());
-        let poll = cancelled.map(|_| CANCEL_POLL);
+        let poll = cancel.poll();
+        let token = cancel.token();
+        // Cancelling the token wakes whichever of the waits below is under way.
+        let _wake = token.map(|token| {
+            let supervised = Arc::clone(&child.supervised);
+            let collected = Arc::clone(&collector.shared);
+            token.on_cancel(move || {
+                supervised.wake();
+                Collector::wake(&collected);
+            })
+        });
 
         let status = loop {
-            match child.supervised.wait_event(poll) {
+            match child.supervised.wait_event(poll, token) {
                 Waited::Exited(status) => break status,
                 Waited::TimedOut => return Err(self.timed_out_error()),
-                Waited::Pending if is_cancelled() => {
+                Waited::Pending if cancel.is_cancelled() => {
                     child.terminate();
                     return Err(ChildError::Cancelled);
                 }
@@ -295,13 +330,13 @@ impl ChildCommand {
                 (Some(drained_by), Some(step)) => Some(drained_by.min(step)),
                 (drained_by, step) => drained_by.or(step),
             };
-            if collector.wait_closed(until) {
+            if collector.wait_closed(until, token) {
                 break true;
             }
             if drained_by.is_some_and(|drained_by| Instant::now() >= drained_by) {
                 break false;
             }
-            if is_cancelled() {
+            if cancel.is_cancelled() {
                 child.terminate();
                 return Err(ChildError::Cancelled);
             }
@@ -337,14 +372,34 @@ impl ChildCommand {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let supervised = Supervised::start(child, self.grace, self.timeout)
+        let supervised = Supervised::start(child, self.grace, self.timeout_at_start())
             .map_err(|err| self.spawn_error(err))?;
+        #[cfg(any(test, feature = "testing"))]
+        if let (Some(armed), Some(timeout)) = (&self.timeout_armed_by, self.timeout) {
+            let supervised = Arc::downgrade(&supervised);
+            armed
+                .on_cancel(move || {
+                    if let Some(supervised) = supervised.upgrade() {
+                        supervised.arm_timeout(timeout);
+                    }
+                })
+                .keep();
+        }
         Ok(PipedChild {
             stdin,
             stdout,
             stderr,
             supervised,
         })
+    }
+
+    /// The timeout counted from the child's start: none when a test arms it later.
+    fn timeout_at_start(&self) -> Option<Duration> {
+        #[cfg(any(test, feature = "testing"))]
+        if self.timeout_armed_by.is_some() {
+            return None;
+        }
+        self.timeout
     }
 
     fn command(&self) -> Command {
@@ -598,6 +653,38 @@ impl fmt::Debug for ChildTerminator {
     }
 }
 
+/// How a run learns that its caller cancelled.
+#[derive(Clone, Copy)]
+enum Cancel<'a> {
+    Never,
+    /// Asked every [`CANCEL_POLL`].
+    Polled(&'a dyn Fn() -> bool),
+    /// Wakes the run's waits the moment it is cancelled.
+    Token(&'a CancelToken),
+}
+
+impl<'a> Cancel<'a> {
+    fn is_cancelled(self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Polled(cancelled) => cancelled(),
+            Self::Token(token) => token.is_cancelled(),
+        }
+    }
+
+    /// How long a wait may last before it asks again.
+    fn poll(self) -> Option<Duration> {
+        matches!(self, Self::Polled(_)).then_some(CANCEL_POLL)
+    }
+
+    fn token(self) -> Option<&'a CancelToken> {
+        match self {
+            Self::Token(token) => Some(token),
+            Self::Never | Self::Polled(_) => None,
+        }
+    }
+}
+
 /// Reads stdout and stderr to the end on threads of their own.
 struct Collector {
     shared: Arc<(Mutex<Collected>, Condvar)>,
@@ -609,6 +696,10 @@ struct Collected {
     open: usize,
     /// Cleared once the caller has taken the output; later reads are thrown away.
     keep: bool,
+    /// Runs in [`Collector::wait_closed`] just before it waits, with the state locked, so a test
+    /// can cancel exactly while it waits.
+    #[cfg(test)]
+    on_wait: Option<Box<dyn Fn() + Send>>,
 }
 
 #[derive(Clone, Copy)]
@@ -626,6 +717,8 @@ impl Collector {
                     stderr: Vec::new(),
                     open: usize::from(stdout.is_some()) + usize::from(stderr.is_some()),
                     keep: true,
+                    #[cfg(test)]
+                    on_wait: None,
                 }),
                 Condvar::new(),
             )),
@@ -669,32 +762,46 @@ impl Collector {
         });
     }
 
-    /// Waits until both pipes have closed (`true`) or `until` passes (`false`).
-    fn wait_closed(&self, until: Option<Instant>) -> bool {
+    /// Waits until both pipes have closed (`true`), or `until` passes or `cancel` is cancelled
+    /// (`false`). A cancel only ends the wait if it then calls [`Collector::wake`].
+    fn wait_closed(&self, until: Option<Instant>, cancel: Option<&CancelToken>) -> bool {
         let (collected, closed) = &*self.shared;
         let mut state = lock(collected);
         loop {
             if state.open == 0 {
                 return true;
             }
-            state = match until {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return false;
+            }
+            let remaining = match until {
+                None => None,
+                Some(until) => match until.checked_duration_since(Instant::now()) {
+                    Some(remaining) if !remaining.is_zero() => Some(remaining),
+                    _ => return false,
+                },
+            };
+            #[cfg(test)]
+            if let Some(on_wait) = &state.on_wait {
+                on_wait();
+            }
+            state = match remaining {
                 None => closed
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                Some(until) => {
-                    let Some(remaining) = until
-                        .checked_duration_since(Instant::now())
-                        .filter(|remaining| !remaining.is_zero())
-                    else {
-                        return false;
-                    };
-                    closed
-                        .wait_timeout(state, remaining)
-                        .map(|(state, _)| state)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner().0)
-                }
+                Some(remaining) => closed
+                    .wait_timeout(state, remaining)
+                    .map(|(state, _)| state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner().0),
             };
         }
+    }
+
+    /// Wakes [`Collector::wait_closed`] to look at its token again. The state is locked first, so
+    /// a wait that has just looked and is about to start doesn't miss it.
+    fn wake(shared: &(Mutex<Collected>, Condvar)) {
+        drop(lock(&shared.0));
+        shared.1.notify_all();
     }
 
     /// Takes what was read so far; anything read later is thrown away.

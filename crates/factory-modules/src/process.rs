@@ -302,9 +302,7 @@ impl ProcessService for HostProcessService {
             self.module_id,
             spec.program_name()
         );
-        let output = command
-            .run_cancellable(&|| cancel.is_cancelled())
-            .map_err(process_error)?;
+        let output = command.run_with_cancel(cancel).map_err(process_error)?;
         Ok(ProcessOutput::new(
             exit_of(output.status),
             output.stdout_text(),

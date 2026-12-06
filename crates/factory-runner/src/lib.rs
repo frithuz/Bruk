@@ -467,7 +467,9 @@ impl GateSlot {
 struct ControlShared {
     stopped: AtomicBool,
     cancel: CancellationToken,
-    /// Cancelled on Stop: stops an agent module session that is still starting.
+    /// Cancelled on Stop: stops an agent module session that is still starting, and a step's
+    /// process (a shell step's command, or the `git` and `gh` calls that open a pull request)
+    /// the moment Stop is pressed.
     agent_cancel: CancelToken,
     gate: Mutex<GateSlot>,
     gate_cv: Condvar,
@@ -543,9 +545,10 @@ impl RunControlHandle {
         &self.shared.cancel
     }
 
-    /// The token that stops an agent module session while it starts. A running turn is stopped
-    /// by its step, which sees [`Self::is_stopped`].
-    fn agent_cancel(&self) -> &CancelToken {
+    /// The token Stop cancels. It stops an agent module session while it starts, and the process
+    /// a step runs, with everything that process started. A running turn is stopped by its step,
+    /// which sees [`Self::is_stopped`].
+    pub(crate) fn agent_cancel(&self) -> &CancelToken {
         &self.shared.agent_cancel
     }
 

@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use factory_module_api::CancelToken;
+
 use super::sys::{self, Signal};
 
 /// Children that haven't been reaped, by pid.
@@ -63,13 +65,16 @@ pub(super) enum Waited {
     Exited(io::Result<ExitStatus>),
     /// The deadline passed and the child was sent `SIGTERM`.
     TimedOut,
-    /// The wait's own timeout passed first.
+    /// The wait's own timeout passed first, or its token was cancelled.
     Pending,
 }
 
 struct State {
     /// Kept until the child is reaped.
     child: Option<Child>,
+    /// When [`ChildCommand::timeout`](super::ChildCommand::timeout) passes, from when it was
+    /// armed: the child's start unless a test armed it later.
+    deadline: Option<Instant>,
     exit: Option<Exit>,
     reaped: bool,
     term_sent: Option<Instant>,
@@ -78,12 +83,30 @@ struct State {
     /// The owner is done with the child: it can be reaped once it has exited.
     released: bool,
     timer_running: bool,
+    /// Set by a test to keep the `SIGKILL` that is due from being sent until it lets it go:
+    /// [`Supervised::hold_kill`].
+    #[cfg(test)]
+    holding_kill: bool,
+    /// Runs just before anything waits on the child, with the state locked, so a test can act
+    /// exactly while it waits: [`Supervised::on_wait`].
+    #[cfg(test)]
+    on_wait: Option<Box<dyn Fn() + Send>>,
+}
+
+impl State {
+    /// Whether a test is holding back the `SIGKILL` that is due.
+    fn kill_held(&self) -> bool {
+        #[cfg(test)]
+        let held = self.holding_kill;
+        #[cfg(not(test))]
+        let held = false;
+        held
+    }
 }
 
 pub(super) struct Supervised {
     pid: u32,
     grace: Duration,
-    deadline: Option<Instant>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -96,12 +119,13 @@ impl Supervised {
         timeout: Option<Duration>,
     ) -> io::Result<Arc<Self>> {
         let pid = child.id();
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let supervised = Arc::new(Self {
             pid,
             grace,
-            deadline: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
             state: Mutex::new(State {
                 child: Some(child),
+                deadline,
                 exit: None,
                 reaped: false,
                 term_sent: None,
@@ -109,6 +133,10 @@ impl Supervised {
                 timed_out: false,
                 released: false,
                 timer_running: false,
+                #[cfg(test)]
+                holding_kill: false,
+                #[cfg(test)]
+                on_wait: None,
             }),
             changed: Condvar::new(),
         });
@@ -132,7 +160,7 @@ impl Supervised {
             return Err(err);
         }
 
-        if supervised.deadline.is_some() {
+        if deadline.is_some() {
             let mut state = supervised.lock();
             if !supervised.ensure_timer(&mut state) {
                 sys::signal_tree(pid, Signal::Kill);
@@ -173,8 +201,14 @@ impl Supervised {
         self.reap_if_done(&mut state);
     }
 
-    /// Waits up to `timeout` (forever for `None`) for the child to exit or its deadline to pass.
-    pub(super) fn wait_event(&self, timeout: Option<Duration>) -> Waited {
+    /// Waits up to `timeout` (forever for `None`) for the child to exit, its deadline to pass
+    /// or `cancel` to be cancelled. A cancel only ends the wait if it then calls
+    /// [`Supervised::wake`].
+    pub(super) fn wait_event(
+        &self,
+        timeout: Option<Duration>,
+        cancel: Option<&CancelToken>,
+    ) -> Waited {
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut state = self.lock();
         loop {
@@ -183,6 +217,9 @@ impl Supervised {
             }
             if state.timed_out {
                 return Waited::TimedOut;
+            }
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Waited::Pending;
             }
             state = match self.wait_until(state, deadline) {
                 Some(state) => state,
@@ -204,6 +241,53 @@ impl Supervised {
             }
             state = self.wait_until(state, deadline)?;
         }
+    }
+
+    /// Wakes everything waiting on the child to look again, such as at a token that has been
+    /// cancelled. The state is locked first, so a wait that has just looked and is about to start
+    /// doesn't miss it.
+    pub(super) fn wake(&self) {
+        drop(self.lock());
+        self.changed.notify_all();
+    }
+
+    /// Starts counting `timeout` now, for a child whose timeout a test arms once the child is
+    /// ready ([`ChildCommand::arm_timeout_on`](super::ChildCommand::arm_timeout_on)).
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn arm_timeout(self: &Arc<Self>, timeout: Duration) {
+        let mut state = self.lock();
+        if state.reaped || state.exit.is_some() {
+            return;
+        }
+        state.deadline = Instant::now().checked_add(timeout);
+        if state.deadline.is_some() && !self.ensure_timer(&mut state) {
+            self.terminate_locked(&mut state);
+        }
+        self.changed.notify_all();
+    }
+
+    /// Keeps the `SIGKILL` that follows a `SIGTERM` from being sent until
+    /// [`Supervised::release_kill`], so a test can be sure of what happens before it.
+    #[cfg(test)]
+    pub(super) fn hold_kill(&self) {
+        self.lock().holding_kill = true;
+    }
+
+    /// Lets the `SIGKILL` [`Supervised::hold_kill`] held back go, at once if it is overdue.
+    #[cfg(test)]
+    pub(super) fn release_kill(self: &Arc<Self>) {
+        let mut state = self.lock();
+        state.holding_kill = false;
+        // The timer ends while nothing is due, so start it again to send what now is.
+        self.ensure_timer(&mut state);
+        self.changed.notify_all();
+    }
+
+    /// Runs `hook` just before anything waits on the child, with the state locked, so a test can
+    /// act exactly while it waits.
+    #[cfg(test)]
+    pub(super) fn on_wait(&self, hook: impl Fn() + Send + 'static) {
+        self.lock().on_wait = Some(Box::new(hook));
     }
 
     /// Sends `SIGKILL` now unless the child was reaped or already killed, and says whether it
@@ -232,23 +316,29 @@ impl Supervised {
         state: MutexGuard<'a, State>,
         deadline: Option<Instant>,
     ) -> Option<MutexGuard<'a, State>> {
-        let Some(deadline) = deadline else {
-            return Some(
-                self.changed
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            );
+        let remaining = match deadline {
+            None => None,
+            Some(deadline) => Some(
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|remaining| !remaining.is_zero())?,
+            ),
         };
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        if remaining.is_zero() {
-            return None;
+        #[cfg(test)]
+        if let Some(on_wait) = &state.on_wait {
+            on_wait();
         }
-        Some(
-            self.changed
+        Some(match remaining {
+            None => self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Some(remaining) => self
+                .changed
                 .wait_timeout(state, remaining)
                 .map(|(state, _)| state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner().0),
-        )
+        })
     }
 
     fn terminate_locked(self: &Arc<Self>, state: &mut State) {
@@ -311,7 +401,7 @@ impl Supervised {
         loop {
             let now = Instant::now();
             if !state.reaped {
-                if let Some(deadline) = self.deadline
+                if let Some(deadline) = state.deadline
                     && state.exit.is_none()
                     && state.term_sent.is_none()
                     && now >= deadline
@@ -323,6 +413,7 @@ impl Supervised {
                 }
                 if let Some(term_sent) = state.term_sent
                     && !state.kill_sent
+                    && !state.kill_held()
                     && term_sent
                         .checked_add(self.grace)
                         .is_some_and(|kill_at| now >= kill_at)
@@ -351,12 +442,12 @@ impl Supervised {
     }
 
     fn next_due(&self, state: &State) -> Option<Instant> {
-        let deadline = self
+        let deadline = state
             .deadline
             .filter(|_| state.exit.is_none() && state.term_sent.is_none());
         let kill_at = state
             .term_sent
-            .filter(|_| !state.kill_sent)
+            .filter(|_| !state.kill_sent && !state.kill_held())
             .and_then(|term_sent| term_sent.checked_add(self.grace));
         deadline.into_iter().chain(kill_at).min()
     }

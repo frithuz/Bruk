@@ -2,15 +2,9 @@
 //!
 //! Manager definitions live strictly in `AppPreferences` — never in repository files.
 
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use factory_module_api::{CancelRegistration, CancelToken};
 use factory_types::{ChildCommand, ChildError, ChildOutput};
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
@@ -48,16 +42,12 @@ impl ManagerStatus {
     }
 }
 
-/// Cooperative cancellation token. A manager subprocess watches it while it runs and is stopped,
-/// with everything it started, within milliseconds of [`CancellationToken::cancel`].
+/// Cooperative cancellation token. Clones share one state. [`CancellationToken::cancel`] wakes
+/// a manager subprocess's run at once, which stops it with everything it started, and a lookup
+/// waiting on another caller's manager call, which then returns.
 #[derive(Clone, Default)]
 pub struct CancellationToken {
-    inner: Arc<CancellationInner>,
-}
-
-#[derive(Default)]
-struct CancellationInner {
-    cancelled: AtomicBool,
+    inner: CancelToken,
 }
 
 impl std::fmt::Debug for CancellationToken {
@@ -73,12 +63,29 @@ impl CancellationToken {
         Self::default()
     }
 
+    /// Cancels the token and runs every hook [`CancellationToken::on_cancel`] registered, on this
+    /// thread, once, after letting go of the token's own lock. Later calls do nothing.
     pub fn cancel(&self) {
-        self.inner.cancelled.store(true, Ordering::SeqCst);
+        self.inner.cancel();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.inner.cancelled.load(Ordering::SeqCst)
+        self.inner.is_cancelled()
+    }
+
+    /// Runs `callback` the moment the token is cancelled, or right away if it already is, to wake
+    /// whatever waits for the token.
+    ///
+    /// The hook stays registered while the returned [`CancelRegistration`] lives. Hooks run on
+    /// the thread that cancels, so keep them short; one that wakes a wait locks the wait's mutex
+    /// briefly before notifying, so the wait can't miss it between checking the token and
+    /// starting to wait. Don't register a hook while holding a lock the hook takes: on a token
+    /// that is already cancelled it runs before `on_cancel` returns.
+    pub fn on_cancel<F>(&self, callback: F) -> CancelRegistration
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.inner.on_cancel(callback)
     }
 }
 
@@ -729,6 +736,39 @@ pub struct CommandSecretManager {
     config: CommandManagerConfig,
     store: Arc<dyn SecretStore>,
     db_instance_id: String,
+    #[cfg(test)]
+    test_hooks: CommandTestHooks,
+}
+
+/// What tests change about a Command Manager's subprocess.
+#[cfg(test)]
+#[derive(Default)]
+struct CommandTestHooks {
+    /// In place of the configured timeout, which is whole seconds.
+    timeout: Option<Duration>,
+    /// Counts the timeout from when this is cancelled rather than from the start, so a test can
+    /// let the subprocess get ready first.
+    timeout_armed_by: Option<CancelToken>,
+    /// In place of [`factory_types::child_process::DEFAULT_DRAIN_TIMEOUT`].
+    drain_timeout: Option<Duration>,
+}
+
+#[cfg(test)]
+impl CommandTestHooks {
+    fn apply(&self, mut command: ChildCommand, timeout: Duration) -> (ChildCommand, Duration) {
+        if let Some(drain_timeout) = self.drain_timeout {
+            command = command.drain_timeout(drain_timeout);
+        }
+        if let Some(armed) = &self.timeout_armed_by {
+            command = command.arm_timeout_on(armed);
+        }
+        (command, self.timeout.unwrap_or(timeout))
+    }
+}
+
+/// How long a Command Manager's subprocess may run: its configured seconds, at least one.
+fn command_timeout(timeout_secs: u64) -> Duration {
+    Duration::from_secs(timeout_secs.max(1))
 }
 
 impl CommandSecretManager {
@@ -741,6 +781,8 @@ impl CommandSecretManager {
             config,
             store,
             db_instance_id,
+            #[cfg(test)]
+            test_hooks: CommandTestHooks::default(),
         }
     }
 
@@ -799,7 +841,9 @@ impl CommandSecretManager {
                     .map(|(env_name, secret_val)| (env_name, secret_val.expose_secret())),
             );
 
-        let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
+        let timeout = command_timeout(self.config.timeout_secs);
+        #[cfg(test)]
+        let (cmd, timeout) = self.test_hooks.apply(cmd, timeout);
         let out = run_subprocess(
             cmd,
             timeout,
@@ -993,6 +1037,11 @@ struct SubprocessOutput {
     stderr: String,
 }
 
+/// `timeout` in whole seconds, rounded up, so a timeout shorter than a second never reads as 0.
+fn whole_secs(timeout: Duration) -> u64 {
+    timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0)
+}
+
 fn run_subprocess(
     command: ChildCommand,
     timeout: Duration,
@@ -1006,10 +1055,10 @@ fn run_subprocess(
 
     // Its own process group, so a timeout or cancellation also stops whatever the manager
     // started, and reading its output stops shortly after it exits even if one of those still
-    // holds the pipes open.
+    // holds the pipes open. Cancelling the token wakes the run to stop it.
     let output = command
         .timeout(timeout)
-        .run_cancellable(&|| cancel.is_cancelled())
+        .run_with_cancel(&cancel.inner)
         .map_err(|err| match err {
             ChildError::NotFound { .. } => SecretFailure::ManagerNotInstalled {
                 manager: manager_id.to_owned(),
@@ -1017,7 +1066,7 @@ fn run_subprocess(
             },
             ChildError::TimedOut { .. } => SecretFailure::TimedOut {
                 manager: manager_id.to_owned(),
-                timeout_secs: timeout.as_secs(),
+                timeout_secs: whole_secs(timeout),
             },
             ChildError::Cancelled => SecretFailure::Cancelled,
             ChildError::Spawn { source, .. } => SecretFailure::ManagerAuthFailed {
@@ -1316,54 +1365,52 @@ exit 1"#,
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn command_manager_rejects_flag_injection_and_respects_cancellation() {
-        let temp = TempDir::new().unwrap();
-        let slow_script = write_script(temp.path(), "slow-mgr", "sleep 30");
-
-        let cfg = CommandManagerConfig {
-            id: "custom".to_owned(),
-            name: "Custom".to_owned(),
-            program: slow_script.display().to_string(),
-            args: vec!["get".to_owned(), "{ref}".to_owned()],
-            timeout_secs: 30,
-            auth_env: BTreeMap::new(),
-            not_found_pattern: None,
-            enabled: true,
-        };
-        let mgr = CommandSecretManager::new(cfg, Arc::new(MemoryStore::new()), "db1".to_owned());
-
-        // Rejects leading '-' without '--'
-        assert!(mgr.validate_reference("-evil-flag").is_err());
-
-        // Cancellation kills hung subprocess immediately
-        let cancel = CancellationToken::new();
-        let cancel_clone = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
-            cancel_clone.cancel();
-        });
-        let started = Instant::now();
-        let res = mgr.resolve(&["valid-ref"], &cancel);
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(
-            res.get("valid-ref").unwrap().as_ref().unwrap_err(),
-            &SecretFailure::Cancelled
-        );
-    }
-
     /// The most anything that should be prompt may take, generous for a loaded CI machine.
     #[cfg(unix)]
     const PROMPTLY: Duration = Duration::from_secs(5);
 
+    /// Shell that writes `line` to `path` all at once: it is written next to it and moved into
+    /// place.
+    #[cfg(unix)]
+    fn write_whole(line: &str, path: &std::path::Path) -> String {
+        let path = path.display();
+        format!("echo {line} > '{path}.tmp' && mv '{path}.tmp' '{path}'")
+    }
+
+    /// Waits for a script to write a line to `path` with [`write_whole`], and returns it.
+    #[cfg(unix)]
+    fn read_line(path: &std::path::Path) -> String {
+        let deadline = Instant::now() + PROMPTLY;
+        loop {
+            if let Ok(text) = fs::read_to_string(path)
+                && let Some(line) = text.strip_suffix('\n')
+            {
+                return line.to_owned();
+            }
+            assert!(Instant::now() < deadline, "nothing in {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits for a script to write a pid to `path`.
+    #[cfg(unix)]
+    fn read_pid(path: &std::path::Path) -> u32 {
+        let line = read_line(path);
+        line.trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("{line:?} in {} isn't a pid", path.display()))
+    }
+
+    /// Whether process `pid` still exists: it does when `kill(pid, 0)` succeeds, or fails only
+    /// for want of permission to signal it.
     #[cfg(unix)]
     fn alive(pid: u32) -> bool {
-        std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        // SAFETY: signal 0 sends nothing; `kill` only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     /// Whether `pid` is gone within `PROMPTLY`.
@@ -1379,19 +1426,82 @@ exit 1"#,
         true
     }
 
-    /// Waits for a script to write a pid to `path`.
+    /// A process a test left running on purpose, killed when this is dropped, even by a failed
+    /// assertion.
     #[cfg(unix)]
-    fn read_pid(path: &std::path::Path) -> u32 {
-        let deadline = Instant::now() + PROMPTLY;
-        loop {
-            if let Ok(text) = fs::read_to_string(path)
-                && let Ok(pid) = text.trim().parse()
-            {
-                return pid;
+    struct Stray(u32);
+
+    #[cfg(unix)]
+    impl Drop for Stray {
+        fn drop(&mut self) {
+            let pid = libc::pid_t::try_from(self.0).unwrap();
+            // SAFETY: plain syscall; the pid is the test's own stray process.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
             }
-            assert!(Instant::now() < deadline, "no pid in {}", path.display());
-            std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A Command Manager whose program is a script running `body`.
+    #[cfg(unix)]
+    fn manager_running(temp: &TempDir, body: &str) -> CommandSecretManager {
+        let script = write_script(temp.path(), "mgr", body);
+        let cfg = CommandManagerConfig {
+            id: "custom".to_owned(),
+            name: "Custom".to_owned(),
+            program: script.display().to_string(),
+            args: vec!["get".to_owned(), "{ref}".to_owned()],
+            timeout_secs: 30,
+            auth_env: BTreeMap::new(),
+            not_found_pattern: None,
+            enabled: true,
+        };
+        CommandSecretManager::new(cfg, Arc::new(MemoryStore::new()), "db1".to_owned())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_manager_rejects_flag_injection_and_respects_cancellation() {
+        let temp = TempDir::new().unwrap();
+        let ready = temp.path().join("ready");
+        let mgr = manager_running(
+            &temp,
+            &format!("{}\nexec sleep 30", write_whole("ready", &ready)),
+        );
+
+        // Rejects leading '-' without '--'
+        assert!(mgr.validate_reference("-evil-flag").is_err());
+
+        // Cancellation kills the hung subprocess once it is running: nothing else would stop it
+        // before the sleep ends.
+        let cancel = CancellationToken::new();
+        let canceller = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                read_line(&ready);
+                cancel.cancel();
+            })
+        };
+        let res = mgr.resolve(&["valid-ref"], &cancel);
+        canceller.join().unwrap();
+        assert_eq!(
+            res.get("valid-ref").unwrap().as_ref().unwrap_err(),
+            &SecretFailure::Cancelled
+        );
+    }
+
+    #[test]
+    fn a_command_managers_timeout_is_at_least_a_second() {
+        assert_eq!(command_timeout(0), Duration::from_secs(1));
+        assert_eq!(command_timeout(1), Duration::from_secs(1));
+        assert_eq!(command_timeout(30), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_timeout_reads_in_whole_seconds_rounded_up() {
+        assert_eq!(whole_secs(Duration::from_millis(20)), 1);
+        assert_eq!(whole_secs(Duration::from_secs(20)), 20);
+        assert_eq!(whole_secs(Duration::from_millis(1_500)), 2);
     }
 
     /// A Command Manager running `body`, which leaves the pid of a `sleep` it starts in the
@@ -1400,25 +1510,12 @@ exit 1"#,
     fn manager_with_sleeper(
         temp: &TempDir,
         body: &str,
-        timeout_secs: u64,
     ) -> (CommandSecretManager, std::path::PathBuf) {
         let pid_file = temp.path().join("sleeper.pid");
-        let script = write_script(
-            temp.path(),
-            "mgr",
-            &format!("sleep 30 &\necho $! > '{}'\n{body}", pid_file.display()),
+        let mgr = manager_running(
+            temp,
+            &format!("sleep 30 &\n{}\n{body}", write_whole("$!", &pid_file)),
         );
-        let cfg = CommandManagerConfig {
-            id: "custom".to_owned(),
-            name: "Custom".to_owned(),
-            program: script.display().to_string(),
-            args: vec!["get".to_owned(), "{ref}".to_owned()],
-            timeout_secs,
-            auth_env: BTreeMap::new(),
-            not_found_pattern: None,
-            enabled: true,
-        };
-        let mgr = CommandSecretManager::new(cfg, Arc::new(MemoryStore::new()), "db1".to_owned());
         (mgr, pid_file)
     }
 
@@ -1426,17 +1523,18 @@ exit 1"#,
     #[test]
     fn a_lookup_returns_once_the_manager_exits_even_if_something_it_started_holds_its_output() {
         let temp = TempDir::new().unwrap();
-        let (mgr, pid_file) = manager_with_sleeper(&temp, "printf 'tok_value\\n'", 30);
+        let (mut mgr, pid_file) = manager_with_sleeper(&temp, "printf 'tok_value\\n'");
+        // Long enough for the value to be read on a busy machine: the output is read only this
+        // long after the manager exits.
+        mgr.test_hooks.drain_timeout = Some(Duration::from_millis(200));
 
-        let started = Instant::now();
         let res = mgr.resolve(&["valid-ref"], &CancellationToken::new());
-        let elapsed = started.elapsed();
-        let sleeper = read_pid(&pid_file);
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-KILL", &sleeper.to_string()])
-            .status();
+        let sleeper = Stray(read_pid(&pid_file));
 
-        assert!(elapsed < PROMPTLY, "took {elapsed:?}");
+        assert!(
+            alive(sleeper.0),
+            "the lookup waited for what the manager left running to end"
+        );
         assert_eq!(
             res.get("valid-ref")
                 .unwrap()
@@ -1451,7 +1549,7 @@ exit 1"#,
     #[test]
     fn cancelling_a_lookup_stops_everything_the_manager_started() {
         let temp = TempDir::new().unwrap();
-        let (mgr, pid_file) = manager_with_sleeper(&temp, "wait", 30);
+        let (mgr, pid_file) = manager_with_sleeper(&temp, "wait");
         let cancel = CancellationToken::new();
         let canceller = {
             let cancel = cancel.clone();
@@ -1463,11 +1561,9 @@ exit 1"#,
             })
         };
 
-        let started = Instant::now();
         let res = mgr.resolve(&["valid-ref"], &cancel);
         let sleeper = canceller.join().unwrap();
 
-        assert!(started.elapsed() < PROMPTLY);
         assert_eq!(
             res.get("valid-ref").unwrap().as_ref().unwrap_err(),
             &SecretFailure::Cancelled
@@ -1482,13 +1578,24 @@ exit 1"#,
     #[test]
     fn a_lookup_that_times_out_stops_everything_the_manager_started() {
         let temp = TempDir::new().unwrap();
-        let (mgr, pid_file) = manager_with_sleeper(&temp, "wait", 1);
+        let (mut mgr, pid_file) = manager_with_sleeper(&temp, "wait");
+        let armed = CancelToken::new();
+        mgr.test_hooks.timeout = Some(Duration::from_millis(20));
+        mgr.test_hooks.timeout_armed_by = Some(armed.clone());
+        let arming = {
+            let pid_file = pid_file.clone();
+            std::thread::spawn(move || {
+                let sleeper = read_pid(&pid_file);
+                // Only now that everything the manager starts is there does its time start
+                // running out.
+                armed.cancel();
+                sleeper
+            })
+        };
 
-        let started = Instant::now();
         let res = mgr.resolve(&["valid-ref"], &CancellationToken::new());
-        let sleeper = read_pid(&pid_file);
+        let sleeper = arming.join().unwrap();
 
-        assert!(started.elapsed() < PROMPTLY);
         assert_eq!(
             res.get("valid-ref").unwrap().as_ref().unwrap_err(),
             &SecretFailure::TimedOut {

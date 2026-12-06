@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Condvar, Mutex, PoisonError, RwLock,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -247,10 +247,12 @@ impl ChatSecretsCache {
         }
     }
 
-    fn check_freshness(&mut self, current_generation: u64) {
+    /// Forgets every value once the generation has moved on or the cache has been idle for its
+    /// TTL at `now`.
+    fn check_freshness(&mut self, current_generation: u64, now: Instant) {
         let expired = self
             .last_access
-            .is_some_and(|last| last.elapsed() >= self.ttl);
+            .is_some_and(|last| now.saturating_duration_since(last) >= self.ttl);
         if self.generation != current_generation || expired {
             self.clear_and_zeroize();
             self.generation = current_generation;
@@ -260,22 +262,43 @@ impl ChatSecretsCache {
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
-}
 
-impl SecretsCache for ChatSecretsCache {
-    fn get(&mut self, secret_id: &str, current_generation: u64) -> Option<SecretString> {
-        self.check_freshness(current_generation);
+    /// [`SecretsCache::get`] at `now`.
+    fn get_at(
+        &mut self,
+        secret_id: &str,
+        current_generation: u64,
+        now: Instant,
+    ) -> Option<SecretString> {
+        self.check_freshness(current_generation, now);
         let hit = self.values.get(secret_id).cloned();
         if hit.is_some() {
-            self.last_access = Some(Instant::now());
+            self.last_access = Some(now);
         }
         hit
     }
 
-    fn insert(&mut self, secret_id: SecretId, value: SecretString, current_generation: u64) {
-        self.check_freshness(current_generation);
+    /// [`SecretsCache::insert`] at `now`.
+    fn insert_at(
+        &mut self,
+        secret_id: SecretId,
+        value: SecretString,
+        current_generation: u64,
+        now: Instant,
+    ) {
+        self.check_freshness(current_generation, now);
         self.values.insert(secret_id, value);
-        self.last_access = Some(Instant::now());
+        self.last_access = Some(now);
+    }
+}
+
+impl SecretsCache for ChatSecretsCache {
+    fn get(&mut self, secret_id: &str, current_generation: u64) -> Option<SecretString> {
+        self.get_at(secret_id, current_generation, Instant::now())
+    }
+
+    fn insert(&mut self, secret_id: SecretId, value: SecretString, current_generation: u64) {
+        self.insert_at(secret_id, value, current_generation, Instant::now());
     }
 
     fn clear_and_zeroize(&mut self) {
@@ -294,19 +317,48 @@ impl SecretsCache for ChatSecretsCache {
 type CoalescedBatchValues = (Instant, BTreeMap<String, SecretString>);
 
 struct SingleFlightEntry {
-    in_flight: Mutex<bool>,
+    in_flight: Mutex<Flight>,
+    /// Signalled when the leader lets go, and when a waiting caller's token is cancelled.
     cv: Condvar,
     /// Short-lived values shared among callers that arrived while a batch was running.
     recent: Mutex<Option<CoalescedBatchValues>>,
+    /// Signalled whenever a caller starts waiting, for tests that need one to be waiting.
+    #[cfg(test)]
+    waiting: Condvar,
+}
+
+/// Whether a manager call is under way, under [`SingleFlightEntry::in_flight`]'s lock.
+#[derive(Default)]
+struct Flight {
+    /// A caller is invoking the manager.
+    leading: bool,
+    /// How many callers are waiting for it to finish.
+    #[cfg(test)]
+    waiters: usize,
 }
 
 impl SingleFlightEntry {
     fn new() -> Self {
         Self {
-            in_flight: Mutex::new(false),
+            in_flight: Mutex::new(Flight::default()),
             cv: Condvar::new(),
             recent: Mutex::new(None),
+            #[cfg(test)]
+            waiting: Condvar::new(),
         }
+    }
+
+    fn lock_flight(&self) -> MutexGuard<'_, Flight> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wakes the callers waiting for the batch to look at their tokens again. The lock is taken
+    /// first, so a caller that has just looked and is about to wait doesn't miss it.
+    fn wake(&self) {
+        drop(self.lock_flight());
+        self.cv.notify_all();
     }
 }
 
@@ -319,12 +371,7 @@ struct SingleFlightLeader<'a> {
 
 impl Drop for SingleFlightLeader<'_> {
     fn drop(&mut self) {
-        let mut in_flight = self
-            .entry
-            .in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *in_flight = false;
+        self.entry.lock_flight().leading = false;
         self.entry.cv.notify_all();
     }
 }
@@ -346,6 +393,9 @@ pub struct SecretResolver {
     pending_needs_value: Mutex<BTreeSet<SecretId>>,
     /// Every value read, kept until Bruk quits.
     handled: Arc<HandledSecrets>,
+    /// The monotonic clock the coalescing window is read from: `Instant::now` unless a test
+    /// stands in for it.
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl std::fmt::Debug for SecretResolver {
@@ -367,7 +417,15 @@ impl SecretResolver {
             pending_last_used: Mutex::new(BTreeMap::new()),
             pending_needs_value: Mutex::new(BTreeSet::new()),
             handled: HandledSecrets::new(),
+            clock: Arc::new(Instant::now),
         }
+    }
+
+    /// Reads the coalescing window from `clock` rather than `Instant::now`.
+    #[cfg(test)]
+    fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
     }
 
     /// Keeps every value this resolver reads in `handled`, which other resolvers may share: the
@@ -842,28 +900,44 @@ impl SecretResolver {
         };
 
         // Wait if another thread is currently invoking this manager. Only this caller's own
-        // cancellation ends the wait early.
-        let mut guard = entry.in_flight.lock().expect("in_flight lock poisoned");
-        while *guard {
+        // cancellation ends the wait early, and it wakes the wait at once. The hook is registered
+        // before the lock is taken, since on a token that is already cancelled it runs straight
+        // away and takes the lock itself.
+        let wake = {
+            let entry = Arc::clone(&entry);
+            cancel.on_cancel(move || entry.wake())
+        };
+        let mut flight = entry.lock_flight();
+        while flight.leading {
             if cancel.is_cancelled() {
-                let mut out = BTreeMap::new();
-                for r in refs {
-                    out.insert(r.clone(), Err(SecretFailure::Cancelled));
-                }
-                return out;
+                return refs
+                    .iter()
+                    .map(|r| (r.clone(), Err(SecretFailure::Cancelled)))
+                    .collect();
             }
-            let (new_guard, _) = entry
+            #[cfg(test)]
+            {
+                flight.waiters += 1;
+                entry.waiting.notify_all();
+            }
+            flight = entry
                 .cv
-                .wait_timeout(guard, Duration::from_millis(50))
-                .expect("in_flight condvar poisoned");
-            guard = new_guard;
+                .wait(flight)
+                .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            {
+                flight.waiters -= 1;
+            }
         }
+        // Cancelling runs the hook after letting go of the token's lock, so unregistering it, which
+        // takes that lock, can't deadlock with a cancel while this lock is held.
+        drop(wake);
 
         // Reuse what the just-completed leader resolved when it has a value for every ref we need.
         {
             let recent = entry.recent.lock().expect("recent lock poisoned");
             if let Some((at, values)) = recent.as_ref()
-                && at.elapsed() <= SINGLE_FLIGHT_COALESCE_WINDOW
+                && (self.clock)().saturating_duration_since(*at) <= SINGLE_FLIGHT_COALESCE_WINDOW
                 && refs.iter().all(|r| values.contains_key(r))
             {
                 return refs
@@ -874,8 +948,8 @@ impl SecretResolver {
         }
 
         // Become the leader for this manager until `leader` is dropped, even by a panic.
-        *guard = true;
-        drop(guard);
+        flight.leading = true;
+        drop(flight);
         let leader = SingleFlightLeader { entry: &entry };
 
         let ref_slices: Vec<&str> = refs.iter().map(String::as_str).collect();
@@ -889,7 +963,7 @@ impl SecretResolver {
                 .filter_map(|(r, res)| res.as_ref().ok().map(|val| (r.clone(), val.clone())))
                 .collect();
             let mut recent = entry.recent.lock().expect("recent lock poisoned");
-            *recent = Some((Instant::now(), values));
+            *recent = Some(((self.clock)(), values));
         }
 
         // Release leadership and wake waiting threads.
@@ -1321,14 +1395,61 @@ mod tests {
         }
     }
 
+    /// The most anything that should be prompt may take, generous for a loaded CI machine.
+    const PROMPTLY: Duration = Duration::from_secs(5);
+
+    /// A clock that stands still until a test moves it.
+    #[derive(Clone)]
+    struct FakeClock(Arc<Mutex<Instant>>);
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Instant::now())))
+        }
+
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap()
+        }
+
+        fn advance(&self, by: Duration) {
+            *self.0.lock().unwrap() += by;
+        }
+    }
+
+    /// A gate a manager call waits at until the test opens it.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gate {
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+
+        /// Waits for the gate to open, and fails if it doesn't within `PROMPTLY`.
+        fn pass(&self) {
+            let open = self.open.lock().unwrap();
+            let (open, waited) = self
+                .opened
+                .wait_timeout_while(open, PROMPTLY, |open| !*open)
+                .unwrap();
+            drop(open);
+            assert!(!waited.timed_out(), "the gate was never opened");
+        }
+    }
+
     /// A resolver for project 1 with one `LINEAR_TOKEN` secret read from a scripted "1password"
-    /// manager, and that manager's call counter.
+    /// manager, that manager's call counter, and the clock the resolver reads, which stands
+    /// still unless moved.
     fn scripted_manager_resolver(
         script: impl Fn(usize, &CancellationToken) -> Result<SecretString, SecretFailure>
         + Send
         + Sync
         + 'static,
-    ) -> (Arc<SecretResolver>, Arc<AtomicUsize>) {
+    ) -> (Arc<SecretResolver>, Arc<AtomicUsize>, FakeClock) {
         let calls = Arc::new(AtomicUsize::new(0));
         let mgr = Arc::new(ScriptedManager {
             id: "1password".to_owned(),
@@ -1357,9 +1478,16 @@ mod tests {
             }],
             ..Default::default()
         };
-        let resolver = Arc::new(SecretResolver::new(Arc::new(MemoryStore::new()), snap));
+        let clock = FakeClock::new();
+        let resolver = {
+            let clock = clock.clone();
+            Arc::new(
+                SecretResolver::new(Arc::new(MemoryStore::new()), snap)
+                    .with_clock(move || clock.now()),
+            )
+        };
         resolver.register_custom_manager(mgr);
-        (resolver, calls)
+        (resolver, calls, clock)
     }
 
     fn secret_value(value: &str) -> Result<SecretString, SecretFailure> {
@@ -1374,42 +1502,56 @@ mod tests {
             .expose_secret()
     }
 
-    /// Waits until the manager has been called `n` times.
-    fn wait_for_calls(calls: &AtomicUsize, n: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while calls.load(Ordering::SeqCst) < n {
-            assert!(Instant::now() < deadline, "manager wasn't called {n} times");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+    /// Resolves project 1's secrets on a thread of its own, with `cancel`.
+    fn resolve_in_background(
+        resolver: &Arc<SecretResolver>,
+        cancel: &CancellationToken,
+    ) -> std::thread::JoinHandle<ResolvedSecrets> {
+        let resolver = Arc::clone(resolver);
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            resolver.resolve_for_execution(1, &mut NoopSecretsCache, &cancel)
+        })
+    }
+
+    /// Waits until `n` callers wait for the "1password" manager call under way.
+    fn wait_for_waiters(resolver: &SecretResolver, n: usize) {
+        let entry = Arc::clone(&resolver.single_flight.lock().unwrap()["1password"]);
+        let flight = entry.lock_flight();
+        let (flight, waited) = entry
+            .waiting
+            .wait_timeout_while(flight, PROMPTLY, |flight| flight.waiters < n)
+            .unwrap();
+        drop(flight);
+        assert!(!waited.timed_out(), "{n} callers never waited");
     }
 
     #[test]
     fn single_flight_coalesces_concurrent_manager_calls() {
-        let (resolver, calls) = scripted_manager_resolver(|_, _| {
-            std::thread::sleep(Duration::from_millis(80));
-            secret_value("coalesced_secret_val")
+        let entered = Arc::new(Gate::default());
+        let release = Arc::new(Gate::default());
+        let (resolver, calls, _clock) = scripted_manager_resolver({
+            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+            move |_, _| {
+                entered.open();
+                release.pass();
+                secret_value("coalesced_secret_val")
+            }
         });
 
-        let r1 = Arc::clone(&resolver);
-        let r2 = Arc::clone(&resolver);
-        let h1 = std::thread::spawn(move || {
-            let mut c = NoopSecretsCache;
-            r1.resolve_for_execution(1, &mut c, &CancellationToken::new())
-        });
-        std::thread::sleep(Duration::from_millis(15));
-        let h2 = std::thread::spawn(move || {
-            let mut c = NoopSecretsCache;
-            r2.resolve_for_execution(1, &mut c, &CancellationToken::new())
-        });
+        let leader = resolve_in_background(&resolver, &CancellationToken::new());
+        entered.pass();
+        let follower = resolve_in_background(&resolver, &CancellationToken::new());
+        // The follower waits for the leader's call rather than making one of its own.
+        wait_for_waiters(&resolver, 1);
+        release.open();
 
-        let out1 = h1.join().unwrap();
-        let out2 = h2.join().unwrap();
         assert_eq!(
-            out1.values["LINEAR_TOKEN"].value.expose_secret(),
+            resolved_token(&leader.join().unwrap()),
             "coalesced_secret_val"
         );
         assert_eq!(
-            out2.values["LINEAR_TOKEN"].value.expose_secret(),
+            resolved_token(&follower.join().unwrap()),
             "coalesced_secret_val"
         );
         assert_eq!(
@@ -1421,7 +1563,7 @@ mod tests {
 
     #[test]
     fn single_flight_never_reuses_a_failure() {
-        let (resolver, calls) = scripted_manager_resolver(|call, _| {
+        let (resolver, calls, _clock) = scripted_manager_resolver(|call, _| {
             if call == 0 {
                 Err(SecretFailure::ManagerLocked {
                     manager: "1password".to_owned(),
@@ -1440,43 +1582,54 @@ mod tests {
             Some(SecretFailure::ManagerLocked { .. })
         ));
 
-        // Within the coalescing window the lock isn't reused: the manager is asked again, and the
-        // value it then returns is shared.
+        // Within the coalescing window (the clock stands still) the lock isn't reused: the
+        // manager is asked again, and the value it then returns is shared.
         assert_eq!(resolved_token(&resolve()), "unlocked_secret_val");
         assert_eq!(resolved_token(&resolve()), "unlocked_secret_val");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
+    fn single_flight_reuses_values_only_within_the_coalescing_window() {
+        let (resolver, calls, clock) =
+            scripted_manager_resolver(|call, _| secret_value(&format!("call_{call}_secret_val")));
+        let resolve =
+            || resolver.resolve_for_execution(1, &mut NoopSecretsCache, &CancellationToken::new());
+
+        assert_eq!(resolved_token(&resolve()), "call_0_secret_val");
+        clock.advance(SINGLE_FLIGHT_COALESCE_WINDOW);
+        assert_eq!(resolved_token(&resolve()), "call_0_secret_val");
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(resolved_token(&resolve()), "call_1_secret_val");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn single_flight_follower_outlives_a_cancelled_leader() {
-        let (resolver, calls) = scripted_manager_resolver(|call, cancel| {
-            if call == 0 {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !cancel.is_cancelled() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
+        let entered = Arc::new(Gate::default());
+        let (resolver, calls, _clock) = scripted_manager_resolver({
+            let entered = Arc::clone(&entered);
+            move |call, cancel| {
+                if call > 0 {
+                    return secret_value("follower_secret_val");
                 }
+                let (cancelled, cancels) = std::sync::mpsc::channel();
+                let _hook = cancel.on_cancel(move || {
+                    let _ = cancelled.send(());
+                });
+                entered.open();
+                cancels
+                    .recv_timeout(PROMPTLY)
+                    .expect("the leader was never cancelled");
                 Err(SecretFailure::Cancelled)
-            } else {
-                secret_value("follower_secret_val")
             }
         });
 
         let leader_cancel = CancellationToken::new();
-        let leader = {
-            let resolver = Arc::clone(&resolver);
-            let cancel = leader_cancel.clone();
-            std::thread::spawn(move || {
-                resolver.resolve_for_execution(1, &mut NoopSecretsCache, &cancel)
-            })
-        };
-        wait_for_calls(&calls, 1);
-        let follower = {
-            let resolver = Arc::clone(&resolver);
-            std::thread::spawn(move || {
-                resolver.resolve_for_execution(1, &mut NoopSecretsCache, &CancellationToken::new())
-            })
-        };
-        std::thread::sleep(Duration::from_millis(30));
+        let leader = resolve_in_background(&resolver, &leader_cancel);
+        entered.pass();
+        let follower = resolve_in_background(&resolver, &CancellationToken::new());
+        wait_for_waiters(&resolver, 1);
         leader_cancel.cancel();
 
         let leader_out = leader.join().unwrap();
@@ -1490,43 +1643,117 @@ mod tests {
     }
 
     #[test]
-    fn single_flight_releases_waiters_when_the_leader_panics() {
-        let (resolver, calls) = scripted_manager_resolver(|call, _| {
-            if call == 0 {
-                std::thread::sleep(Duration::from_millis(80));
-                panic!("manager panicked");
+    fn cancelling_a_waiting_follower_wakes_it_at_once() {
+        let entered = Arc::new(Gate::default());
+        let release = Arc::new(Gate::default());
+        let (resolver, calls, _clock) = scripted_manager_resolver({
+            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+            move |_, _| {
+                entered.open();
+                release.pass();
+                secret_value("leader_secret_val")
             }
-            secret_value("after_panic_secret_val")
         });
 
-        let leader = {
-            let resolver = Arc::clone(&resolver);
-            std::thread::spawn(move || {
-                resolver.resolve_for_execution(1, &mut NoopSecretsCache, &CancellationToken::new())
-            })
-        };
-        wait_for_calls(&calls, 1);
+        let leader = resolve_in_background(&resolver, &CancellationToken::new());
+        entered.pass();
         let follower_cancel = CancellationToken::new();
+        let follower = resolve_in_background(&resolver, &follower_cancel);
+        wait_for_waiters(&resolver, 1);
+        // Nothing but the cancel's wake can end the follower's wait while the leader is held.
+        follower_cancel.cancel();
+
+        let follower_out = follower.join().unwrap();
+        assert_eq!(
+            follower_out.failures.get("LINEAR_TOKEN"),
+            Some(&SecretFailure::Cancelled)
+        );
+        release.open();
+        assert_eq!(resolved_token(&leader.join().unwrap()), "leader_secret_val");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn single_flight_releases_waiters_when_the_leader_panics() {
+        let entered = Arc::new(Gate::default());
+        let release = Arc::new(Gate::default());
+        let (resolver, calls, _clock) = scripted_manager_resolver({
+            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+            move |call, _| {
+                if call == 0 {
+                    entered.open();
+                    release.pass();
+                    panic!("manager panicked");
+                }
+                secret_value("after_panic_secret_val")
+            }
+        });
+
+        let leader = resolve_in_background(&resolver, &CancellationToken::new());
+        entered.pass();
+        let follower_cancel = CancellationToken::new();
+        let (done, finished) = std::sync::mpsc::channel();
         let follower = {
             let resolver = Arc::clone(&resolver);
             let cancel = follower_cancel.clone();
             std::thread::spawn(move || {
-                resolver.resolve_for_execution(1, &mut NoopSecretsCache, &cancel)
+                let out = resolver.resolve_for_execution(1, &mut NoopSecretsCache, &cancel);
+                let _ = done.send(());
+                out
             })
         };
+        wait_for_waiters(&resolver, 1);
+        release.open();
 
         // A follower left waiting on a leader that never finished would only return once
         // cancelled, without a value.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !follower.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+        if finished.recv_timeout(PROMPTLY).is_err() {
+            follower_cancel.cancel();
         }
-        follower_cancel.cancel();
 
         assert!(leader.join().is_err(), "the leader should have panicked");
         let follower_out = follower.join().unwrap();
         assert_eq!(resolved_token(&follower_out), "after_panic_secret_val");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_chat_cache_with_no_ttl_forgets_a_value_at_once() {
+        let mut cache = ChatSecretsCache::with_ttl(Duration::ZERO);
+        let now = Instant::now();
+        cache.insert_at(
+            "s1".to_owned(),
+            SecretString::from("v1_secret_value".to_owned()),
+            1,
+            now,
+        );
+        assert!(cache.get_at("s1", 1, now).is_none());
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn a_chat_cache_forgets_its_values_once_idle_for_its_ttl() {
+        let ttl = CHAT_SECRETS_IDLE_TTL;
+        let just_short = ttl - Duration::from_millis(1);
+        let mut cache = ChatSecretsCache::with_ttl(ttl);
+        let start = Instant::now();
+        cache.insert_at(
+            "s1".to_owned(),
+            SecretString::from("v1_secret_value".to_owned()),
+            1,
+            start,
+        );
+
+        // Each hit is a use, so the idle time starts again from it.
+        let read = start + just_short;
+        assert_eq!(
+            cache.get_at("s1", 1, read).unwrap().expose_secret(),
+            "v1_secret_value"
+        );
+        let read = read + just_short;
+        assert!(cache.get_at("s1", 1, read).is_some());
+        assert!(cache.get_at("s1", 1, read + ttl).is_none());
+        assert!(cache.is_empty());
     }
 
     #[test]

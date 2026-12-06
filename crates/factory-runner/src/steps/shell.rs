@@ -126,7 +126,7 @@ fn run_shell_step(
         Some(drain_timeout) => command.drain_timeout(drain_timeout),
         None => command,
     };
-    let output = match command.run_cancellable(&|| env.control.is_stopped()) {
+    let output = match command.run_with_cancel(env.control.agent_cancel()) {
         Ok(output) => output,
         Err(ChildError::Cancelled) => return Err(RunnerError::Stopped),
         Err(err) => {

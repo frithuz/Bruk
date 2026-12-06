@@ -177,7 +177,7 @@ fn create_pull_request(
         command = command.env("GH_TOKEN", tok);
     }
     let output = command
-        .run_cancellable(&|| env.control.is_stopped())
+        .run_with_cancel(env.control.agent_cancel())
         .map_err(|err| format!("failed to run gh pr create: {err}"))?;
     if output.success() {
         Ok(output.stdout_text().trim().to_owned())
@@ -192,8 +192,8 @@ fn create_pull_request(
 /// Stopping the run ends whichever `git` call is running.
 fn push_run_branch_for_pr(env: &StepEnv<'_>, title: &str) -> Result<String, String> {
     let dir = env.working_dir;
-    let stopped = || env.control.is_stopped();
-    let git = |args: &[&str]| git_output(git_command(dir, args).run_cancellable(&stopped), args);
+    let stop = env.control.agent_cancel();
+    let git = |args: &[&str]| git_output(git_command(dir, args).run_with_cancel(stop), args);
     let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
     let base = env.request.default_branch.trim();
     if branch == "HEAD" || branch == base {
@@ -217,7 +217,7 @@ fn push_run_branch_for_pr(env: &StepEnv<'_>, title: &str) -> Result<String, Stri
     {
         push = push.env("SSH_AUTH_SOCK", sock);
     }
-    git_output(push.run_cancellable(&stopped), &push_args)?;
+    git_output(push.run_with_cancel(stop), &push_args)?;
     Ok(branch)
 }
 

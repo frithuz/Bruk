@@ -9,25 +9,29 @@ use std::{
     time::Duration,
 };
 
-use factory_types::{ChildCommand, terminate_all_children};
+use factory_types::{ChildCommand, PipedChild, terminate_all_children};
+
+/// Starts `/bin/sh` running `script`, and waits for the `ready` line it prints once it is set
+/// up, so a signal can't reach it before then.
+fn ready_shell(script: &str) -> PipedChild {
+    let mut child = ChildCommand::new("/bin/sh")
+        .args(["-c", script])
+        .spawn_piped()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready, "ready\n", "{script}");
+    child
+}
 
 #[test]
 fn quitting_stops_every_child_and_kills_those_that_ignore_sigterm() {
     assert_eq!(terminate_all_children(Duration::from_millis(10)), 0);
 
-    let polite = ChildCommand::new("/bin/sleep")
-        .arg("30")
-        .spawn_piped()
-        .unwrap();
-    let mut stubborn = ChildCommand::new("/bin/sh")
-        .args(["-c", "trap '' TERM; echo ready; sleep 30"])
-        .spawn_piped()
-        .unwrap();
-    let mut ready = String::new();
-    BufReader::new(stubborn.stdout.as_mut().unwrap())
-        .read_line(&mut ready)
-        .unwrap();
-    assert_eq!(ready, "ready\n");
+    let polite = ready_shell("echo ready; exec sleep 30");
+    let stubborn = ready_shell("trap '' TERM; echo ready; sleep 30");
 
     assert_eq!(terminate_all_children(Duration::from_millis(300)), 1);
     assert_eq!(polite.wait().unwrap().signal(), Some(libc::SIGTERM));
