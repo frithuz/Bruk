@@ -224,6 +224,7 @@ impl fmt::Debug for TurnActivity {
 
 impl TurnActivity {
     /// A turn's activity, read by `clock`.
+    #[cfg(any(test, feature = "testing"))]
     fn on(clock: SharedClock) -> Self {
         Self {
             state: Arc::new(Mutex::new(ActivityClock {
