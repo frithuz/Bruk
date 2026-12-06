@@ -1100,8 +1100,15 @@ async fn changed_within(changes: &ThreadChannelRx<()>, limit: Duration) {
     .await;
 }
 
-/// The install, update or update check running for each agent, to cancel it.
-static INSTALLS: Mutex<BTreeMap<String, CancelToken>> = Mutex::new(BTreeMap::new());
+/// The install, update or update check running for each of this Bruk's agents, to cancel it. Each
+/// Bruk open in the process (tests open several) keeps its own, so Stop reaches only its own.
+#[derive(Clone, Default)]
+struct Installs(Arc<Mutex<BTreeMap<String, CancelToken>>>);
+
+/// This Bruk's installs running ([`Installs`]). Call it on the UI thread.
+fn installs() -> Arc<Mutex<BTreeMap<String, CancelToken>>> {
+    global::<Installs>().with_untracked(|installs| Arc::clone(&installs.0))
+}
 
 /// Installs or updates the agent, or checks for an update, following its progress.
 pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest) {
@@ -1122,7 +1129,8 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
         page.feedback = None;
     });
     let cancel = CancelToken::new();
-    INSTALLS
+    let installs = installs();
+    installs
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(provider.as_str().to_owned(), cancel.clone());
@@ -1147,7 +1155,7 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
         move |result| {
             let provider = &provider;
             let result = host_answer(result);
-            INSTALLS
+            installs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(provider.as_str());
@@ -1199,7 +1207,7 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
 
 /// Stops the agent's install, update or update check.
 pub fn cancel_agent_module_install(provider: &AgentProviderId) {
-    let token = INSTALLS
+    let token = installs()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(provider.as_str())
@@ -1258,46 +1266,80 @@ fn apply_install_change(provider: &AgentProviderId, result: Result<InstallStatus
     });
 }
 
-/// Pages a sign-in asked to have opened, waiting for the UI thread to open them.
-static PAGES_TO_OPEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The pages a Bruk's sign-ins asked to have opened, waiting for its UI thread to open them, and
+/// what wakes each of its sign-ins being followed ([`follow`]) to open them there. Each Bruk open
+/// in the process (tests open several) has its own, so a page opens in the Bruk whose sign-in asked
+/// for it.
+#[derive(Default)]
+struct SignInPages {
+    waiting: Mutex<Vec<String>>,
+    followed: Mutex<Vec<ThreadChannelTx<()>>>,
+}
 
-/// What wakes each sign-in being followed ([`follow`]), which opens the pages waiting on the UI
-/// thread.
-static SIGN_INS_FOLLOWED: Mutex<Vec<ThreadChannelTx<()>>> = Mutex::new(Vec::new());
-
-/// What the module host opens sign-in pages with: Bruk's UI, through the same call as every other
-/// link Bruk opens. The host has already checked the URL and opens each page once. The page waits
-/// for the UI thread, which the sign-ins being followed are woken to open it on at once.
-pub(crate) fn browser_opener() -> Arc<dyn BrowserOpener> {
-    Arc::new(|url: &str| -> Result<(), String> {
-        PAGES_TO_OPEN
+impl SignInPages {
+    /// Keeps `url` for the UI thread to open, and wakes the sign-ins being followed to open it
+    /// there at once.
+    fn ask_to_open(&self, url: &str) {
+        self.waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(url.to_owned());
-        for sign_in in SIGN_INS_FOLLOWED
+        for sign_in in self
+            .followed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
         {
             sign_in.send(());
         }
+    }
+
+    /// Has the pages a sign-in asks to have opened wake the sign-in that `changed` wakes, while it
+    /// is followed: until the receiver of `changed` goes.
+    fn follow(&self, changed: &ThreadChannelTx<()>) {
+        let mut followed = self.followed.lock().unwrap_or_else(PoisonError::into_inner);
+        followed.retain(|sign_in| !sign_in.is_closed());
+        followed.push(changed.clone());
+    }
+
+    /// The pages waiting to be opened, which are no longer waiting.
+    fn take_waiting(&self) -> Vec<String> {
+        std::mem::take(&mut *self.waiting.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+#[derive(Clone, Default)]
+struct SignInPagesSlot(Arc<SignInPages>);
+
+/// This Bruk's sign-in pages ([`SignInPages`]). Call it on the UI thread.
+fn sign_in_pages() -> Arc<SignInPages> {
+    global::<SignInPagesSlot>().with_untracked(|pages| Arc::clone(&pages.0))
+}
+
+/// What this Bruk's module host opens sign-in pages with: Bruk's UI, through the same call as
+/// every other link Bruk opens. The host has already checked the URL and opens each page once. The
+/// page waits for this Bruk's UI thread, which its sign-ins being followed are woken to open it on
+/// at once. Call it on the UI thread; the host calls what it returns from threads of its own.
+pub(crate) fn browser_opener() -> Arc<dyn BrowserOpener> {
+    opening_in(sign_in_pages())
+}
+
+/// The browser opener that keeps the pages to open in `pages` ([`browser_opener`]).
+fn opening_in(pages: Arc<SignInPages>) -> Arc<dyn BrowserOpener> {
+    Arc::new(move |url: &str| -> Result<(), String> {
+        pages.ask_to_open(url);
         Ok(())
     })
 }
 
-/// Has the pages a sign-in asks to have opened wake the sign-in that `changed` wakes, while it is
-/// followed: until the receiver of `changed` goes.
+/// Has the pages this Bruk's sign-ins ask to have opened wake the sign-in that `changed` wakes,
+/// while it is followed ([`SignInPages::follow`]).
 fn open_pages_for(changed: &ThreadChannelTx<()>) {
-    let mut followed = SIGN_INS_FOLLOWED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    followed.retain(|sign_in| !sign_in.is_closed());
-    followed.push(changed.clone());
+    sign_in_pages().follow(changed);
 }
 
 fn open_pages_waiting() {
-    let urls = std::mem::take(&mut *PAGES_TO_OPEN.lock().unwrap_or_else(PoisonError::into_inner));
-    for url in urls {
+    for url in sign_in_pages().take_waiting() {
         // Whether it opened doesn't matter: the page shows the URL to open or copy.
         drop(nsh_core::element::open_url(url));
     }
@@ -1728,24 +1770,25 @@ pub(crate) fn forget_agent_module_pages(provider: Option<&AgentProviderId>) {
     }
 }
 
-/// The modules the host loads instead of Bruk's built-in ones, for headless UI tests.
-static MODULES_OVERRIDE: Mutex<Option<Vec<Arc<dyn Module>>>> = Mutex::new(None);
+/// The modules this Bruk's module host loads instead of Bruk's built-in ones, for headless UI
+/// tests ([`replace_builtin_modules`]). Each Bruk open in the process keeps its own, so tests that
+/// open several side by side each load their own.
+#[derive(Clone, Default)]
+struct ReplacedModules(Option<Vec<Arc<dyn Module>>>);
 
-/// Makes the module host load `modules` instead of Bruk's built-in modules, from the next time
-/// it starts (when the store is initialised). For headless UI tests, which mustn't reach the ACP
-/// Registry.
+/// Makes this Bruk's module host load `modules` instead of Bruk's built-in modules, from the next
+/// time it starts (when the store is initialised). For headless UI tests, which mustn't reach the
+/// ACP Registry. Call it on the UI thread before the store is initialised (a UI set's setup,
+/// `Registry::setup`, runs there before the app's root): other Bruks in the process (tests open
+/// several) keep loading their own modules.
 pub fn replace_builtin_modules(modules: Vec<Arc<dyn Module>>) {
-    *MODULES_OVERRIDE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(modules);
+    global::<ReplacedModules>().set(ReplacedModules(Some(modules)));
 }
 
-/// Whether a test has replaced Bruk's built-in modules ([`replace_builtin_modules`]).
-pub fn builtin_modules_replaced() -> bool {
-    MODULES_OVERRIDE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some()
+/// The modules a test put in place of Bruk's built-in ones in this Bruk, if any. Outside the UI
+/// (a unit test of the state), none.
+fn replaced_modules() -> Option<Vec<Arc<dyn Module>>> {
+    try_global::<ReplacedModules>().and_then(|replaced| replaced.with_untracked(|r| r.0.clone()))
 }
 
 /// The agents Bruk's built-in modules provide, read once.
@@ -1769,11 +1812,7 @@ fn manifest_agents() -> Vec<AgentProviderId> {
     let mut agents = BUILTIN_AGENTS
         .get_or_init(|| agents_provided_by(&factory_modules::builtin_modules()))
         .clone();
-    let replaced = MODULES_OVERRIDE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    for agent in replaced
+    for agent in replaced_modules()
         .as_deref()
         .map(agents_provided_by)
         .unwrap_or_default()
@@ -1936,17 +1975,16 @@ fn remember_names_of(descriptor: &AgentDescriptor) {
     factory_types::remember_agent_names(&descriptor.id, &descriptor.name, &descriptor.short_badge);
 }
 
-/// The modules the host loads: Bruk's built-in ones unless a test replaced them.
+/// The modules this Bruk's host loads: Bruk's built-in ones unless a test replaced them
+/// ([`replace_builtin_modules`]). Call it on the UI thread.
 pub(crate) fn modules_to_load() -> Vec<Arc<dyn Module>> {
-    MODULES_OVERRIDE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-        .unwrap_or_else(factory_modules::builtin_modules)
+    replaced_modules().unwrap_or_else(factory_modules::builtin_modules)
 }
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::element::Runtime;
+
     use super::*;
 
     #[test]
@@ -2071,26 +2109,127 @@ mod tests {
     #[test]
     fn a_page_a_sign_in_asks_to_open_wakes_the_sign_ins_followed() {
         const LOGIN: &str = "https://claude.ai/oauth/authorize?from=wake-test";
+        let pages = Arc::new(SignInPages::default());
         let (followed, changes) = Followed::<()>::new();
-        open_pages_for(&followed.changed);
-        browser_opener().open(LOGIN).unwrap();
+        pages.follow(&followed.changed);
+        opening_in(Arc::clone(&pages)).open(LOGIN).unwrap();
         assert!(woken(&changes));
-        let waiting = std::mem::take(&mut *PAGES_TO_OPEN.lock().unwrap());
-        assert!(waiting.iter().any(|url| url == LOGIN), "{waiting:?}");
+        assert_eq!(pages.take_waiting(), [LOGIN]);
 
         // Followed no longer, it's let go once the next sign-in is followed.
         drop(changes);
         let (next, next_changes) = Followed::<()>::new();
-        open_pages_for(&next.changed);
+        pages.follow(&next.changed);
         assert!(
-            !SIGN_INS_FOLLOWED
+            !pages
+                .followed
                 .lock()
                 .unwrap()
                 .iter()
                 .any(ThreadChannelTx::is_closed)
         );
-        browser_opener().open(LOGIN).unwrap();
+        opening_in(Arc::clone(&pages)).open(LOGIN).unwrap();
         assert!(woken(&next_changes));
-        PAGES_TO_OPEN.lock().unwrap().retain(|url| url != LOGIN);
+        assert_eq!(pages.take_waiting(), [LOGIN]);
+    }
+
+    /// A page one Bruk's sign-in asks to have opened waits for that Bruk's UI thread and wakes its
+    /// sign-ins alone: another Bruk open beside it in the process (tests open several) neither
+    /// opens it nor is woken.
+    #[test]
+    fn a_page_opens_in_the_bruk_whose_sign_in_asked_for_it() {
+        const LOGIN: &str = "https://claude.ai/oauth/authorize?from=two-bruks";
+        let (ours, theirs) = (Runtime::default(), Runtime::default());
+        let (our_sign_in, our_changes) = Followed::<()>::new();
+        let (their_sign_in, their_changes) = Followed::<()>::new();
+        let opener = {
+            let _entered = ours.enter();
+            open_pages_for(&our_sign_in.changed);
+            browser_opener()
+        };
+        {
+            let _entered = theirs.enter();
+            open_pages_for(&their_sign_in.changed);
+        }
+
+        // The module host opens it from a thread of its own.
+        std::thread::spawn(move || opener.open(LOGIN))
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(woken(&our_changes));
+        assert!(!woken(&their_changes));
+        {
+            let _entered = theirs.enter();
+            assert!(sign_in_pages().take_waiting().is_empty());
+        }
+        let _entered = ours.enter();
+        assert_eq!(sign_in_pages().take_waiting(), [LOGIN]);
+    }
+
+    /// Stop reaches the install running in the Bruk it's pressed in, and leaves an install of the
+    /// same agent in another Bruk beside it going.
+    #[test]
+    fn stop_reaches_only_the_install_of_the_bruk_it_is_pressed_in() {
+        let claude = AgentProviderId::from_static("claude");
+        let (ours, theirs) = (Runtime::default(), Runtime::default());
+        let running = CancelToken::new();
+        {
+            let _entered = theirs.enter();
+            installs()
+                .lock()
+                .unwrap()
+                .insert(claude.as_str().to_owned(), running.clone());
+        }
+        {
+            let _entered = ours.enter();
+            cancel_agent_module_install(&claude);
+        }
+        assert!(!running.is_cancelled());
+        let _entered = theirs.enter();
+        cancel_agent_module_install(&claude);
+        assert!(running.is_cancelled());
+    }
+
+    /// Each Bruk open in the process loads the modules a test put in place of Bruk's built-in ones
+    /// in it, and offers their agents, while another Bruk beside it loads Bruk's own.
+    #[test]
+    fn each_bruk_loads_the_modules_put_in_its_place() {
+        struct Acme;
+
+        impl Module for Acme {
+            fn manifest(&self) -> factory_module_api::ModuleManifest {
+                factory_module_api::ModuleManifest::new(
+                    factory_module_api::ModuleId::from_static("acme.agent"),
+                    "Acme",
+                    "1.0.0",
+                )
+                .with_agent_provider(AgentProviderId::from_static("acme"))
+            }
+        }
+
+        let ids = |modules: Vec<Arc<dyn Module>>| -> Vec<String> {
+            modules
+                .iter()
+                .map(|module| module.manifest().id.as_str().to_owned())
+                .collect()
+        };
+        let acme = AgentProviderId::from_static("acme");
+        let (replaced, builtin) = (Runtime::default(), Runtime::default());
+        {
+            let _entered = replaced.enter();
+            replace_builtin_modules(vec![Arc::new(Acme)]);
+        }
+        {
+            let _entered = builtin.enter();
+            assert_eq!(
+                ids(modules_to_load()),
+                ids(factory_modules::builtin_modules())
+            );
+            assert!(!offered_agents().contains(&acme));
+        }
+        let _entered = replaced.enter();
+        assert_eq!(ids(modules_to_load()), ["acme.agent"]);
+        assert!(offered_agents().contains(&acme));
     }
 }

@@ -44,9 +44,9 @@ mod tests;
 
 pub use agent_pages::{
     AgentModulePage, InstallActivity, SignInActivity, agent_module_page, agent_turned_off,
-    builtin_modules_replaced, cancel_agent_module_install, cancel_agent_module_sign_in,
-    check_agent_module_status, ensure_agent_module_page, install_agent_module,
-    is_openable_sign_in_url, load_agent_module_page, offered_agents, open_agent_module_sign_in_url,
+    cancel_agent_module_install, cancel_agent_module_sign_in, check_agent_module_status,
+    ensure_agent_module_page, install_agent_module, is_openable_sign_in_url,
+    load_agent_module_page, offered_agents, open_agent_module_sign_in_url,
     pin_agent_module_version, refresh_agent_module_status, replace_builtin_modules,
     rollback_agent_module_version, run_agent_module_action, set_agent_module_setting,
     sign_in_agent_module, sign_out_agent_module, try_agent_again,

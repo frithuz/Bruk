@@ -1,7 +1,7 @@
 //! Headless Native Shell UI tests for the agents in Settings › Providers, fonts, MCP, secrets,
 //! and the Inbox item about the agents' move to their modules.
 //!
-//! No agent module loads in these tests (see `common::without_builtin_modules`); flows that run
+//! No agent module loads in these tests (see `common::load_test_modules`); flows that run
 //! an agent live in `agent_modules_flows.rs`.
 
 mod common;

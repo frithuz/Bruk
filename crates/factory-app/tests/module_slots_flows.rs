@@ -4,13 +4,13 @@
 //! Workflow Editor, for the kinds of step they name. Each carries its module's badge, and a view
 //! that fails shows its error in its own card while the rest of the window carries on.
 //!
-//! The module host is process-wide, so the tests here run one at a time, each holding `SERIAL`,
-//! with a fake Run Insights module beside Bruk's offline built-in modules.
+//! Each app a test starts loads a fake Run Insights module of its own beside Bruk's offline
+//! built-in modules, so the tests here run side by side.
 
 mod common;
 
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -28,13 +28,6 @@ use tempfile::TempDir;
 #[allow(unused_imports)]
 use common::*;
 
-/// One test at a time: the module host and the modules it loads are the process's.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 #[derive(Default)]
 struct State {
     /// The Agent cost panel fails while this is set.
@@ -42,17 +35,21 @@ struct State {
     recounts: u32,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// What one test's Run Insights module does and has done, shared by the test and the module.
+#[derive(Clone, Default)]
+struct Insights(Arc<Mutex<State>>);
 
-fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
-    f(lock(&STATE).get_or_insert_with(State::default))
+impl Insights {
+    fn state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 fn view(id: &'static str) -> ViewId {
     ViewId::from_static(id)
 }
 
-struct Views;
+struct Views(Insights);
 
 impl ViewProvider for Views {
     fn render_view(
@@ -81,7 +78,7 @@ impl ViewProvider for Views {
                     .with_node(Text::new(format!("{entries} output entries read")))
             }
             "cost" => {
-                if state(|s| s.cost_failing) {
+                if self.0.state(|s| s.cost_failing) {
                     return Err(ModuleError::other("the billing API is down"));
                 }
                 let kind = step
@@ -92,7 +89,7 @@ impl ViewProvider for Views {
                     .with_node(Text::new(format!("A step of kind {kind}")))
                     .with_node(Text::new(format!(
                         "Recounted {} times",
-                        state(|s| s.recounts)
+                        self.0.state(|s| s.recounts)
                     )))
                     .with_node(Button::new("recount", "Recount"))
             }
@@ -105,7 +102,7 @@ impl ViewProvider for Views {
         _ctx: &ModuleContext,
         action: ViewAction,
     ) -> Result<ViewActionOutcome, ModuleError> {
-        state(|s| s.recounts += 1);
+        self.0.state(|s| s.recounts += 1);
         let step = action
             .context
             .step
@@ -115,7 +112,7 @@ impl ViewProvider for Views {
     }
 }
 
-struct RunInsights;
+struct RunInsights(Insights);
 
 impl Module for RunInsights {
     fn manifest(&self) -> ModuleManifest {
@@ -142,17 +139,17 @@ impl Module for RunInsights {
     }
 
     fn view_provider(&self) -> Option<Arc<dyn ViewProvider>> {
-        Some(Arc::new(Views))
+        Some(Arc::new(Views(self.0.clone())))
     }
 }
 
-fn with_run_insights() -> MutexGuard<'static, ()> {
-    let serial = lock(&SERIAL);
+/// Puts a Run Insights module beside Bruk's offline built-in modules in the apps this test starts
+/// while it holds the first of what this returns, and gives what the module does.
+fn with_run_insights() -> (ModulesInPlace, Insights) {
+    let insights = Insights::default();
     let mut modules = factory_store::offline_builtin_modules();
-    modules.push(Arc::new(RunInsights));
-    factory_store::replace_builtin_modules(modules);
-    *lock(&STATE) = Some(State::default());
-    serial
+    modules.push(Arc::new(RunInsights(insights.clone())));
+    (use_modules(modules), insights)
 }
 
 const SECTION: &str = "id:module-sidebar-acme-insights-deploys";
@@ -168,7 +165,7 @@ fn open_release_prep_run(app: &mut nsh_testing::Headless) {
 
 #[test]
 fn a_sidebar_section_shows_its_view_for_the_selected_project_and_folds_away() {
-    let _serial = with_run_insights();
+    let (_modules, _insights) = with_run_insights();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     open_release_prep_run(&mut app);
@@ -197,7 +194,7 @@ fn a_sidebar_section_shows_its_view_for_the_selected_project_and_folds_away() {
 
 #[test]
 fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_step() {
-    let _serial = with_run_insights();
+    let (_modules, _insights) = with_run_insights();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     open_release_prep_run(&mut app);
@@ -241,7 +238,7 @@ fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_ste
 
 #[test]
 fn turning_a_modules_tab_off_leaves_the_run_view_on_output() {
-    let _serial = with_run_insights();
+    let (_modules, _insights) = with_run_insights();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     let wait = Duration::from_secs(10);
@@ -271,7 +268,7 @@ fn turning_a_modules_tab_off_leaves_the_run_view_on_output() {
 
 #[test]
 fn inspector_panels_show_for_the_kinds_of_step_they_name_in_the_run_and_the_editor() {
-    let _serial = with_run_insights();
+    let (_modules, _insights) = with_run_insights();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     open_release_prep_run(&mut app);
@@ -315,8 +312,8 @@ fn inspector_panels_show_for_the_kinds_of_step_they_name_in_the_run_and_the_edit
 
 #[test]
 fn a_panel_that_fails_shows_its_error_in_its_card_and_the_inspector_carries_on() {
-    let _serial = with_run_insights();
-    state(|s| s.cost_failing = true);
+    let (_modules, insights) = with_run_insights();
+    insights.state(|s| s.cost_failing = true);
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     open_release_prep_run(&mut app);
@@ -330,7 +327,7 @@ fn a_panel_that_fails_shows_its_error_in_its_card_and_the_inspector_carries_on()
     assert!(app.screen().shows("Cost $0.84"));
     assert!(app.screen().shows("Deploys for api-gateway"));
 
-    state(|s| s.cost_failing = false);
+    insights.state(|s| s.cost_failing = false);
     app.press(&format!("{COST_CARD}-retry")).unwrap();
     app.wait_for("Cost of Fix until tests pass").unwrap();
     assert!(!app.screen().matches(&format!("{COST_CARD}-error")).unwrap());
@@ -338,7 +335,7 @@ fn a_panel_that_fails_shows_its_error_in_its_card_and_the_inspector_carries_on()
 
 #[test]
 fn preferences_say_where_a_module_shows_its_views() {
-    let _serial = with_run_insights();
+    let (_modules, _insights) = with_run_insights();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     let wait = Duration::from_secs(10);

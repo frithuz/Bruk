@@ -63,6 +63,10 @@ pub(crate) fn start_module_host() {
     let window = crate::workspace_read::window();
     // What modules post comes to this window's Inbox and to macOS notifications.
     let notifications = crate::inbox::modules::start_module_notifications();
+    // The modules this Bruk loads (a test's, in place of the built-in ones), and the sign-in pages
+    // they ask to have opened open in this window.
+    let modules = crate::agent_pages::modules_to_load();
+    let browser_opener = crate::agent_pages::browser_opener();
     let spawned = std::thread::Builder::new()
         .name("bruk-module-host".to_owned())
         .spawn(move || {
@@ -115,11 +119,8 @@ pub(crate) fn start_module_host() {
                     log::warn!(target: "bruk::modules", "host.no_mcp_relay error={err}");
                 }
             }
-            let host = Arc::new(factory_modules::ModuleHost::start(
-                config,
-                crate::agent_pages::modules_to_load(),
-            ));
-            host.set_browser_opener(Some(crate::agent_pages::browser_opener()));
+            let host = Arc::new(factory_modules::ModuleHost::start(config, modules));
+            host.set_browser_opener(Some(browser_opener));
             // Modules' views, and what modules with `workspace_read` read of the window.
             host.set_view_refresh_sink(Some(view_refreshes));
             host.set_workspace(Some(window));

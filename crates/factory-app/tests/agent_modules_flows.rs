@@ -1,11 +1,10 @@
 //! Headless Native Shell UI tests for flows that run an agent: each agent's page in
 //! Settings › Providers, drawn from its agent module, and chats.
 //!
-//! Every agent runs through its agent module, by way of the module host. The host is
-//! process-wide (each app start launches a new one and shuts the last one down), so the tests here
-//! run one at a time, each holding `SERIAL` for its whole run, with a fake Claude module in place
-//! of the real one (which would reach the ACP Registry). Tests in the other binaries run with no
-//! agent modules at all.
+//! Every agent runs through its agent module, by way of the module host. Each app a test starts
+//! has a host of its own, which loads the test's fake Claude module in place of the real one (which
+//! would reach the ACP Registry), so the tests here run side by side. Tests in the other binaries
+//! run with no agent modules at all.
 
 mod common;
 
@@ -63,9 +62,6 @@ const WAIT: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_millis(10);
 /// The secret the fake keeps an API key it signs in with as.
 const KEPT_KEY: &str = "api-key";
-
-/// One test at a time: the module host and the modules it loads are the process's.
-static SERIAL: Mutex<()> = Mutex::new(());
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1047,22 +1043,20 @@ fn used(input: u64, output: u64) -> UsageReport {
 
 // ---- Helpers -------------------------------------------------------------------------------
 
-/// Puts `fake` in place of Bruk's modules, for one test at a time: hold the guard until the
-/// test ends, since any app started meanwhile would replace the module host under it.
-fn with_fake(fake: &Fake) -> MutexGuard<'static, ()> {
+/// Puts `fake` in place of Bruk's modules in the apps this test starts while it holds what this
+/// returns: hold it until the test ends.
+fn with_fake(fake: &Fake) -> ModulesInPlace {
     with_fakes(&[fake])
 }
 
 /// Puts a module for each of `fakes` in place of Bruk's modules, as `with_fake` does.
-fn with_fakes(fakes: &[&Fake]) -> MutexGuard<'static, ()> {
-    let serial = lock(&SERIAL);
-    factory_store::replace_builtin_modules(
+fn with_fakes(fakes: &[&Fake]) -> ModulesInPlace {
+    use_modules(
         fakes
             .iter()
             .map(|fake| Arc::new(FakeModule((*fake).clone())) as Arc<dyn Module>)
             .collect(),
-    );
-    serial
+    )
 }
 
 /// Adds `agents` to what the app at `db_path` has saved, as if the user had added them in
@@ -1235,7 +1229,7 @@ fn assert_no_cli_wording(app: &Headless) {
 #[test]
 fn a_module_backed_agent_gets_its_page_from_its_module() {
     let fake = Fake::installed("1.2.0");
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
 
@@ -1340,7 +1334,7 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
 fn a_saved_value_the_agent_no_longer_offers_doesnt_stop_the_page_saving() {
     const HINT: &str = "`extra_high` isn\u{2019}t offered now; sessions use `xhigh`";
     let fake = Fake::installed("1.2.0");
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
     app.wait_for_within("A fake Claude for UI tests.", WAIT)
@@ -1381,7 +1375,7 @@ fn a_saved_value_the_agent_no_longer_offers_doesnt_stop_the_page_saving() {
 #[test]
 fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
     let fake = Fake::installed("1.2.0");
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
     app.wait_for_within("Not signed in", WAIT).unwrap();
@@ -1462,7 +1456,7 @@ fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
 fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_be_signed_out() {
     let fake = Fake::ready();
     fake.state().shared_machine_wide = true;
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
     app.wait_for_within("Ready", WAIT).unwrap();
@@ -1511,7 +1505,7 @@ fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_
 #[test]
 fn installing_through_a_module_asks_first_and_shows_progress() {
     let fake = Fake::default();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
 
@@ -1596,7 +1590,7 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
 #[test]
 fn checking_again_says_what_the_module_found_and_saves_it() {
     let fake = Fake::installed("1.2.0");
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let mut app = open_module_page(db_path.clone());
@@ -1634,7 +1628,7 @@ fn checking_again_says_what_the_module_found_and_saves_it() {
 #[test]
 fn an_older_status_answer_doesnt_replace_a_newer_one() {
     let fake = Fake::installed("1.2.0");
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
     app.wait_for_within("Not signed in", WAIT).unwrap();
@@ -1668,7 +1662,7 @@ fn an_older_status_answer_doesnt_replace_a_newer_one() {
 fn a_page_opened_during_the_launch_check_doesnt_check_the_agent_again() {
     let fake = Fake::ready();
     fake.state().hold_next_status = true;
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let mut app = start_with_claude(temp.path().join("factory.db"));
     wait_until(&mut app, "checking Claude at launch", || {
@@ -1693,7 +1687,7 @@ fn a_page_opened_during_the_launch_check_doesnt_check_the_agent_again() {
 #[test]
 fn an_agent_is_checked_through_its_module_at_launch() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
 
@@ -1725,7 +1719,7 @@ fn an_agent_is_checked_through_its_module_at_launch() {
 #[test]
 fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
     let fake = Fake::default();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let mut app = open_module_page(db_path.clone());
@@ -1815,7 +1809,7 @@ fn add_claude_again(app: &mut Headless) {
 #[test]
 fn removing_an_agent_deletes_the_key_its_module_keeps_so_added_again_it_isnt_signed_in() {
     let fake = Fake::installed("1.2.0");
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
     sign_in_with_key(&mut app, &fake);
@@ -1842,7 +1836,7 @@ fn removing_an_agent_deletes_the_key_its_module_keeps_so_added_again_it_isnt_sig
 #[test]
 fn resetting_preferences_deletes_the_key_an_agents_module_keeps() {
     let fake = Fake::installed("1.2.0");
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
     sign_in_with_key(&mut app, &fake);
@@ -1867,7 +1861,7 @@ fn resetting_preferences_deletes_the_key_an_agents_module_keeps() {
 #[test]
 fn resetting_preferences_while_an_agents_module_is_off_deletes_its_key_once_its_on() {
     let fake = Fake::installed("1.2.0");
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let pending = || {
@@ -1916,7 +1910,7 @@ fn resetting_preferences_while_an_agents_module_is_off_deletes_its_key_once_its_
 fn the_models_an_agents_module_lists_are_offered_for_a_new_chat() {
     let fake = Fake::ready();
     fake.state().models = vec![SelectChoice::new("fake-model-9", "Fake Model 9")];
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("models-repo");
@@ -1938,7 +1932,7 @@ fn the_models_an_agents_module_lists_are_offered_for_a_new_chat() {
 fn a_chat_whose_session_didnt_open_tries_again() {
     let fake = Fake::ready();
     fake.state().open_timeouts = 1;
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("open-timeout-chat");
@@ -1994,7 +1988,7 @@ fn a_step_whose_servers_fail_starts_without_the_one_chosen() {
         }
         default_turn(turn)
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("failed-servers-step");
@@ -2039,7 +2033,7 @@ fn a_step_whose_servers_fail_starts_without_the_one_chosen() {
 fn a_step_whose_session_didnt_open_tries_again() {
     let fake = Fake::ready();
     fake.state().open_timeouts = 1;
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("open-timeout-step");
@@ -2070,7 +2064,7 @@ fn a_step_whose_session_didnt_open_tries_again() {
 #[test]
 fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("mcp-module-chat");
@@ -2155,7 +2149,7 @@ fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
 #[test]
 fn an_issue_source_that_cant_be_read_isnt_read_again_and_again() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let repo_dir = temp.path().join("no-source");
     std::fs::create_dir_all(&repo_dir).unwrap();
@@ -2181,7 +2175,7 @@ fn an_issue_source_that_cant_be_read_isnt_read_again_and_again() {
 #[test]
 fn a_chat_asks_before_reaching_a_host_the_project_doesnt_trust() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("network-chat");
@@ -2274,7 +2268,7 @@ fn a_server_the_agent_fails_to_start_in_a_chat_shows_on_the_mcp_view() {
         turn.usage(used(1, 1));
         done()
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("mcp-chat");
@@ -2348,7 +2342,7 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
         );
         done()
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("chat-repo");
@@ -2554,7 +2548,7 @@ fn a_chat_the_claude_cli_started_starts_a_new_conversation() {
         turn.usage(used(10, 2));
         done()
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("cli-chat");
@@ -2617,7 +2611,7 @@ fn chat_attachments_drop_paste_and_send_images_to_the_agent() {
         turn.reply("I see a red square.");
         done()
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("attach-repo");
@@ -2729,7 +2723,7 @@ fn worktree_chats_work_on_their_own_branch_and_leave_the_checkout_alone() {
         turn.usage(used(10, 2));
         done()
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("wt-repo");
@@ -2818,7 +2812,7 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
         *lock(&seen) = Some(wrote);
         done()
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("wt-delete");
@@ -2888,7 +2882,7 @@ fn chat_list_prunes_merged_chat_worktrees_and_archives_their_chats() {
         turn.usage(used(10, 2));
         done()
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("prune-repo");
@@ -3063,7 +3057,7 @@ fn pruning_leaves_a_chat_worktree_on_another_branch_alone_and_says_why() {
         turn.usage(used(10, 2));
         done()
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("prune-repo");
@@ -3156,7 +3150,7 @@ fn chat_changes_drawer_inspects_diffs_applies_commits_and_opens_pr() {
         }
         done()
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("changes-repo");
@@ -3281,7 +3275,7 @@ fn antigravity_chats_stream_live_context_and_token_use() {
         }
         done()
     });
-    let _serial = with_fakes(&[&claude, &antigravity]);
+    let _modules = with_fakes(&[&claude, &antigravity]);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("agy-chat-repo");
@@ -3458,16 +3452,14 @@ impl ModuleSettingsHandler for WebhookSettings {
 }
 
 /// Puts `modules` in place of Bruk's modules, as `with_fakes` does.
-fn with_modules(modules: Vec<Arc<dyn Module>>) -> MutexGuard<'static, ()> {
-    let serial = lock(&SERIAL);
-    factory_store::replace_builtin_modules(modules);
-    serial
+fn with_modules(modules: Vec<Arc<dyn Module>>) -> ModulesInPlace {
+    use_modules(modules)
 }
 
 #[test]
 fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings_panes() {
     let fake = Fake::ready();
-    let _serial = with_modules(vec![
+    let _modules = with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
         Arc::new(WebhookModule),
     ]);
@@ -3604,7 +3596,7 @@ fn project_settings_accounts(screen: &nsh_testing::Screen) -> usize {
 #[test]
 fn project_settings_leaves_out_an_agent_whose_module_is_turned_off() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let repo_dir = temp.path().join("off-agent");
     std::fs::create_dir_all(&repo_dir).unwrap();
@@ -3692,7 +3684,7 @@ fn switch_agent_module(app: &mut Headless, id: &str, name: &str, on: bool) {
 fn a_new_chat_offers_only_the_agents_whose_module_is_on() {
     let claude = Fake::ready();
     let codex = Fake::ready_as("codex", "Codex");
-    let _serial = with_fakes(&[&claude, &codex]);
+    let _modules = with_fakes(&[&claude, &codex]);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("off-chat");
@@ -3869,7 +3861,7 @@ fn sign_claude_out(app: &mut Headless, db_path: &Path) {
 fn a_chat_freezes_while_its_agents_module_is_off_and_goes_on_once_its_back_on() {
     let claude = Fake::ready();
     let codex = Fake::ready_as("codex", "Codex");
-    let _serial = with_fakes(&[&claude, &codex]);
+    let _modules = with_fakes(&[&claude, &codex]);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("frozen-module");
@@ -3922,7 +3914,7 @@ fn a_chat_freezes_while_its_agents_module_is_off_and_goes_on_once_its_back_on() 
 #[test]
 fn a_chat_freezes_while_its_agent_is_removed_and_goes_on_once_its_added_again() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("frozen-removed");
@@ -3974,7 +3966,7 @@ fn a_chat_freezes_once_its_agent_stops_listing_its_model_and_goes_on_once_its_li
     };
     let fake = Fake::ready();
     fake.state().models = both();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("frozen-model");
@@ -4023,7 +4015,7 @@ fn a_chat_freezes_once_its_agent_stops_listing_its_model_and_goes_on_once_its_li
 #[test]
 fn a_chat_needs_sign_in_while_its_agent_is_signed_out_and_goes_on_once_its_signed_in() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("needs-sign-in");
@@ -4129,7 +4121,7 @@ fn a_chat_needs_sign_in_while_its_agent_is_signed_out_and_goes_on_once_its_signe
 #[test]
 fn a_chat_turn_that_finds_its_agent_signed_out_freezes_it_and_holds_back_its_workflows_at_once() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("found-signed-out");
@@ -4308,7 +4300,7 @@ fn saved_run(db_path: &Path, number: u32) -> factory_storage::PersistedWorkflowR
 #[test]
 fn a_workflow_whose_agents_module_is_off_starts_no_run_until_its_back_on() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("held-start");
@@ -4372,7 +4364,7 @@ fn a_workflow_whose_agents_module_is_off_starts_no_run_until_its_back_on() {
 #[test]
 fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_back_on() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("held-midway");
@@ -4444,7 +4436,7 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
 #[test]
 fn restart_fresh_starts_a_new_run_and_stops_the_frozen_one() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("held-fresh");
@@ -4497,7 +4489,7 @@ fn a_run_stops_before_a_step_whose_model_its_agent_stops_listing() {
     };
     let fake = Fake::ready();
     fake.state().models = both();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("held-model");
@@ -4541,7 +4533,7 @@ fn a_run_stops_before_a_step_whose_model_its_agent_stops_listing() {
 #[test]
 fn a_run_needs_sign_in_before_a_step_whose_agent_is_signed_out_and_goes_on_once_signed_in() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("held-sign-in");
@@ -4607,7 +4599,7 @@ fn a_run_needs_sign_in_before_a_step_whose_agent_is_signed_out_and_goes_on_once_
 #[test]
 fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_signed_in() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("held-at-sign-in");
@@ -4734,7 +4726,7 @@ fn open_held_run_from_inbox(app: &mut Headless, number: u32) {
 #[test]
 fn a_sign_out_the_check_overturns_holds_only_the_run_whose_step_found_it() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("overturned");
@@ -4786,7 +4778,7 @@ fn a_sign_out_the_check_overturns_holds_only_the_run_whose_step_found_it() {
 #[test]
 fn a_sign_out_the_check_confirms_holds_other_runs_before_their_next_step_until_signed_in() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("confirmed");
@@ -4859,7 +4851,7 @@ const CLOUD_FIX: &str = "Claude reaches Amazon Bedrock with your AWS credentials
 fn a_cloud_sign_out_the_check_cant_verify_holds_the_run_until_retry_step() {
     let fake = Fake::ready();
     fake.state().cloud_sign_in = true;
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("cloud-refused");
@@ -4920,7 +4912,7 @@ fn a_cloud_sign_out_the_check_cant_verify_holds_the_run_until_retry_step() {
 fn a_cloud_sign_out_the_check_cant_verify_freezes_the_chat_until_try_again() {
     let fake = Fake::ready();
     fake.state().cloud_sign_in = true;
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("cloud-chat");
@@ -4963,7 +4955,7 @@ fn a_cloud_sign_out_the_check_cant_verify_freezes_the_chat_until_try_again() {
 #[test]
 fn stop_run_ends_a_held_run() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("held-stop");
@@ -4995,7 +4987,7 @@ fn stop_run_ends_a_held_run() {
 #[test]
 fn a_held_runs_view_rebuilds_from_its_history_while_held_and_once_stopped() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("held-history");
@@ -5100,7 +5092,7 @@ impl IssueSourceProvider for FakeIssueSource {
 }
 
 /// Puts `fake`'s module and the fake issue source in place of Bruk's modules.
-fn with_fake_and_issues(fake: &Fake) -> MutexGuard<'static, ()> {
+fn with_fake_and_issues(fake: &Fake) -> ModulesInPlace {
     with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
         Arc::new(FakeIssuesModule),
@@ -5182,7 +5174,7 @@ fn wait_started_by_itself(app: &mut Headless, db_path: &Path, fake: &Fake) {
 #[test]
 fn an_issue_for_a_workflow_whose_module_is_off_waits_in_intake_and_starts_once_its_back_on() {
     let fake = Fake::ready();
-    let _serial = with_fake_and_issues(&fake);
+    let _modules = with_fake_and_issues(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("intake-module");
@@ -5228,7 +5220,7 @@ fn an_issue_for_a_workflow_whose_model_its_agent_stops_listing_waits_until_its_l
     };
     let fake = Fake::ready();
     fake.state().models = both();
-    let _serial = with_fake_and_issues(&fake);
+    let _modules = with_fake_and_issues(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("intake-model");
@@ -5267,7 +5259,7 @@ fn an_issue_for_a_workflow_whose_model_its_agent_stops_listing_waits_until_its_l
 #[test]
 fn an_issue_for_a_workflow_whose_agent_is_signed_out_waits_until_its_signed_in() {
     let fake = Fake::ready();
-    let _serial = with_fake_and_issues(&fake);
+    let _modules = with_fake_and_issues(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("intake-sign-in");
@@ -5339,7 +5331,7 @@ fn a_model_picked_for_an_agent_whose_module_is_turned_off_goes_back_to_default()
     let claude = Fake::ready();
     claude.state().models = vec![SelectChoice::new("fake-model-9", "Fake Model 9")];
     let codex = Fake::ready_as("codex", "Codex");
-    let _serial = with_fakes(&[&claude, &codex]);
+    let _modules = with_fakes(&[&claude, &codex]);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("model-off");
@@ -5441,7 +5433,7 @@ impl Module for ReviewKitModule {
 #[test]
 fn a_modules_definitions_join_the_project_with_its_badge_until_it_is_turned_off() {
     let fake = Fake::ready();
-    let _serial = with_modules(vec![
+    let _modules = with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
         Arc::new(ReviewKitModule),
     ]);
@@ -5573,7 +5565,7 @@ impl Module for ChatModule {
 #[test]
 fn a_modules_step_types_join_the_palette_and_their_steps_are_set_up_on_their_form() {
     let fake = Fake::ready();
-    let _serial = with_modules(vec![
+    let _modules = with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
         Arc::new(ChatModule),
     ]);
@@ -5791,7 +5783,7 @@ fn lead_and_helper(turn: &Turn<'_>) -> PromptOutcome {
 fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
     let fake = Fake::ready();
     fake.script(lead_and_helper);
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("lead-repo");
@@ -5992,7 +5984,7 @@ fn set_subagents_at_once(db_path: &Path, limit: u32) {
 fn a_chats_subagents_show_in_the_chat_and_stay_with_it() {
     let fake = Fake::ready();
     fake.script(lead_and_helper);
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("lead-chat");
@@ -6107,7 +6099,7 @@ fn a_chats_subagents_show_in_the_chat_and_stay_with_it() {
 fn validating_a_workflow_warns_about_subagents_that_run_otherwise_than_written() {
     let fake = Fake::ready();
     fake.state().models = vec![SelectChoice::new("fake-model-9", "Fake Model 9")];
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("lead-repo");
@@ -6173,7 +6165,7 @@ fn a_running_step_agrees_with_validate_about_its_subagents_models() {
             done()
         }
     });
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("lead-repo");
@@ -6232,6 +6224,9 @@ fn a_running_step_agrees_with_validate_about_its_subagents_models() {
     assert_ne!(helper.model.as_deref(), Some("fake-model-1"));
     assert_eq!(helper.model, lead.model);
     assert_eq!(checker.model.as_deref(), Some("fake-model-9"));
+    // Helper's card opens once the run's page shows the run ended: a card opened while the run
+    // was ending folded again as it ended.
+    app.wait_for_within("Succeeded · 1 of 1", WAIT).unwrap();
     app.press("role:button[Subagent Helper (helper-1)]")
         .unwrap();
     app.wait_for_within(
@@ -6269,7 +6264,7 @@ fn needs_node(body: &str) -> Notification {
 #[test]
 fn what_a_module_posts_waits_in_inbox_setup_until_it_is_cleared_dismissed_or_turned_off() {
     let fake = Fake::ready();
-    let _serial = with_fake(&fake);
+    let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let mut app = start_with_claude(temp.path().join("factory.db"));
     let module = module_context(&fake);
@@ -6394,7 +6389,7 @@ fn openrouters_item_about_a_missing_key_shows_in_the_inbox_until_a_key_is_picked
     let fake = Fake::ready();
     let mut modules: Vec<Arc<dyn Module>> = vec![Arc::new(FakeModule(fake.clone()))];
     modules.extend(factory_modules::offline_builtin_modules());
-    let _serial = with_modules(modules);
+    let _modules = with_modules(modules);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     // A key to pick, as Settings › Secrets keeps it, shared with no project, so that runs

@@ -23,9 +23,9 @@ pub(crate) struct RunnerRegistry {
     /// the sandbox), by prompt id, with the id of the run each belongs to. Answered through the
     /// module host.
     pub(crate) live_permissions: BTreeMap<String, String>,
-    /// The work queue item (project name, issue number) each run started from the queue is for,
-    /// by run id. Kept here rather than in the app state so a state rebuild doesn't lose it.
-    pub(crate) queue_items: BTreeMap<String, (String, u32)>,
+    /// The work queue item each run started from the queue is for, by run id. Kept here rather
+    /// than in the app state so a state rebuild doesn't lose it.
+    pub(crate) queue_items: BTreeMap<String, QueueItem>,
     pub(crate) run_seq: u64,
     /// The next run number to hand out per project, by the project's root path (one process
     /// can open more than one database, whose project ids overlap). A run's row is only written
@@ -70,15 +70,24 @@ pub(crate) struct ActiveRunRecord {
     pub(crate) tokens: u64,
 }
 
+/// Whether `a` and `b` are one Bruk's database: one process can hold more than one Bruk (tests
+/// do), each with its own.
+fn same_database(
+    a: Option<&Arc<Mutex<ProjectDatabase>>>,
+    b: Option<&Arc<Mutex<ProjectDatabase>>>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl ActiveRunRecord {
     /// Whether the run was started in the Bruk whose database is `db`: one process can hold
     /// more than one Bruk (tests do), and only a Bruk's own runs are its to stop or wait for.
     pub(crate) fn started_in(&self, db: Option<&Arc<Mutex<ProjectDatabase>>>) -> bool {
-        match (self.db.as_ref(), db) {
-            (Some(run_db), Some(db)) => Arc::ptr_eq(run_db, db),
-            (None, None) => true,
-            _ => false,
-        }
+        same_database(self.db.as_ref(), db)
     }
 
     /// The record of run `run_id` when Bruk quits `duration_ms` into it, from what its `view`
@@ -155,6 +164,50 @@ impl RunnerRegistry {
             .iter()
             .find(|(_, gate)| gate.run_id == run_id && gate.kind == GateKind::Review)
             .map(|(gate_id, _)| gate_id.clone())
+    }
+}
+
+/// The work queue item a run started from the queue is for: issue `issue` of the project
+/// `project_name`, in the Bruk whose database is `db`. One process can hold more than one Bruk
+/// (tests do), whose projects can share a name, and only a Bruk's own items are its to move on.
+#[derive(Clone)]
+pub(crate) struct QueueItem {
+    db: Option<Arc<Mutex<ProjectDatabase>>>,
+    pub(crate) project_name: String,
+    pub(crate) issue: u32,
+}
+
+impl QueueItem {
+    pub(crate) fn new(
+        db: Option<&Arc<Mutex<ProjectDatabase>>>,
+        project_name: &str,
+        issue: u32,
+    ) -> Self {
+        Self {
+            db: db.cloned(),
+            project_name: project_name.to_owned(),
+            issue,
+        }
+    }
+
+    /// Whether the item is in the project `project_name` of the Bruk whose database is `db`.
+    pub(crate) fn in_project(
+        &self,
+        db: Option<&Arc<Mutex<ProjectDatabase>>>,
+        project_name: &str,
+    ) -> bool {
+        same_database(self.db.as_ref(), db) && self.project_name == project_name
+    }
+
+    /// Whether the item is issue `issue` of the project `project_name` in the Bruk whose database
+    /// is `db`.
+    pub(crate) fn is(
+        &self,
+        db: Option<&Arc<Mutex<ProjectDatabase>>>,
+        project_name: &str,
+        issue: u32,
+    ) -> bool {
+        self.in_project(db, project_name) && self.issue == issue
     }
 }
 

@@ -17,7 +17,7 @@ use crate::inbox::inbox;
 use crate::inbox::setup::close_notifications;
 use crate::project_settings::project_settings;
 use crate::runs::held_back::{QueueWait, queue_wait_untracked, waiting_queue_workflows};
-use crate::runs::registry::runner_registry;
+use crate::runs::registry::{QueueItem, runner_registry};
 use crate::runs::spawn::{RunInputs, spawn_real_workflow_run};
 use crate::shell::{ActiveView, set_status_message, shell};
 use crate::state::{Core, PathLookup, core};
@@ -274,11 +274,13 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
     if let Ok((run_id, _)) = &result
         && let Ok(mut reg) = runner_registry().lock()
     {
-        reg.queue_items.retain(|_, (queue_project, issue)| {
-            !(queue_project == project_name && *issue == issue_number)
-        });
+        let db = core().with_untracked(|core| core.db.clone());
         reg.queue_items
-            .insert(run_id.clone(), (project_name.to_owned(), issue_number));
+            .retain(|_, item| !item.is(db.as_ref(), project_name, issue_number));
+        reg.queue_items.insert(
+            run_id.clone(),
+            QueueItem::new(db.as_ref(), project_name, issue_number),
+        );
     }
     batch(|| {
         core().with_untracked(|core| {
@@ -587,13 +589,12 @@ pub fn stop_work_queue_issue(issue_number: u32) {
     };
     // The item is back in Ready for agents, so the run is no longer its run: its end leaves the
     // item alone.
+    let db = core().with_untracked(|core| core.db.clone());
     let control = runner_registry().lock().ok().and_then(|mut reg| {
         let run_id = reg
             .queue_items
             .iter()
-            .find(|(_, (queue_project, issue))| {
-                *queue_project == project_name && *issue == issue_number
-            })
+            .find(|(_, item)| item.is(db.as_ref(), &project_name, issue_number))
             .map(|(run_id, _)| run_id.clone())?;
         reg.queue_items.remove(&run_id);
         reg.active_runs.get(&run_id).map(|run| run.control.clone())

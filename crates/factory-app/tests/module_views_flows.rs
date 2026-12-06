@@ -4,8 +4,8 @@
 //! drawn again from a thread of its own, what the view reads of the window, and a view that fails
 //! showing its error in its card while the rest of the window carries on.
 //!
-//! The module host is process-wide, so the tests here run one at a time, each holding `SERIAL`,
-//! with a fake Coverage Watch module beside Bruk's offline built-in modules.
+//! Each app a test starts loads a fake Coverage Watch module of its own beside Bruk's offline
+//! built-in modules, so the tests here run side by side.
 
 mod common;
 
@@ -32,9 +32,6 @@ use tempfile::TempDir;
 #[allow(unused_imports)]
 use common::*;
 
-/// One test at a time: the module host and the modules it loads are the process's.
-static SERIAL: Mutex<()> = Mutex::new(());
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -52,10 +49,14 @@ struct State {
     actions: Vec<String>,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// What one test's Coverage Watch module does and has done, shared by the test and the module.
+#[derive(Clone, Default)]
+struct Watch(Arc<Mutex<State>>);
 
-fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
-    f(lock(&STATE).get_or_insert_with(State::default))
+impl Watch {
+    fn state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        f(&mut lock(&self.0))
+    }
 }
 
 fn coverage() -> ViewId {
@@ -68,10 +69,11 @@ fn deploys() -> ViewId {
 
 struct Views {
     ctx: Arc<Mutex<Option<ModuleContext>>>,
+    watch: Watch,
 }
 
 impl Views {
-    fn coverage(ctx: &ModuleContext) -> Result<ViewDocument, ModuleError> {
+    fn coverage(&self, ctx: &ModuleContext) -> Result<ViewDocument, ModuleError> {
         let workspace = ctx.workspace();
         let mut document = ViewDocument::new()
             .with_node(Text::new("Coverage of this run").with_style(TextStyle::Heading));
@@ -118,8 +120,9 @@ impl Views {
                 document = document.with_node(Text::new(format!("Selected step: {}", step.title)));
             }
         }
-        let (watching, threshold, synced, polled) =
-            state(|s| (s.watching, s.threshold.clone(), s.synced, s.polled));
+        let (watching, threshold, synced, polled) = self
+            .watch
+            .state(|s| (s.watching, s.threshold.clone(), s.synced, s.polled));
         Ok(document
             .with_node(ProgressBar::new("Uploading coverage", 3, 4).with_detail("3 of 4 reports"))
             .with_node(
@@ -168,12 +171,12 @@ impl ViewProvider for Views {
         request: &ViewRequest,
     ) -> Result<ViewDocument, ModuleError> {
         if request.view == deploys() {
-            if !state(|s| s.deploys_fixed) {
+            if !self.watch.state(|s| s.deploys_fixed) {
                 return Err(ModuleError::other("the deploy service is down"));
             }
             return Ok(ViewDocument::new().with_node(Text::new("All environments deployed")));
         }
-        Self::coverage(ctx)
+        self.coverage(ctx)
     }
 
     fn on_view_action(
@@ -181,32 +184,31 @@ impl ViewProvider for Views {
         ctx: &ModuleContext,
         action: ViewAction,
     ) -> Result<ViewActionOutcome, ModuleError> {
-        state(|s| s.actions.push(action.action_id.clone()));
+        self.watch
+            .state(|s| s.actions.push(action.action_id.clone()));
         match (action.action_id.as_str(), action.value) {
             ("watch", ViewActionValue::Toggle { on }) => {
-                state(|s| s.watching = on);
+                self.watch.state(|s| s.watching = on);
                 Ok(ViewActionOutcome::refresh())
             }
             ("threshold", ViewActionValue::Select { value }) => {
-                state(|s| s.threshold = value);
+                self.watch.state(|s| s.threshold = value);
                 Ok(ViewActionOutcome::refresh().with_message("Coverage threshold saved."))
             }
             ("sync", ViewActionValue::Press) => {
-                state(|s| s.synced += 1);
-                Ok(
-                    ViewActionOutcome::render(Self::coverage(ctx)?)
-                        .with_message("Coverage synced."),
-                )
+                self.watch.state(|s| s.synced += 1);
+                Ok(ViewActionOutcome::render(self.coverage(ctx)?).with_message("Coverage synced."))
             }
             ("poll", ViewActionValue::Press) => {
                 let ctx = lock(&self.ctx).clone().expect("initialised");
-                let release = state(|s| s.poll_release.take());
+                let release = self.watch.state(|s| s.poll_release.take());
+                let watch = self.watch.clone();
                 std::thread::spawn(move || {
                     // Until the test lets it go, or gives up and drops the sender.
                     if let Some(release) = release {
                         let _ = release.recv();
                     }
-                    state(|s| s.polled = true);
+                    watch.state(|s| s.polled = true);
                     ctx.ui_refresh().refresh_view(&coverage()).unwrap();
                 });
                 Ok(ViewActionOutcome::refresh().with_message("Polling\u{2026}"))
@@ -218,6 +220,7 @@ impl ViewProvider for Views {
 
 struct CoverageWatch {
     ctx: Arc<Mutex<Option<ModuleContext>>>,
+    watch: Watch,
 }
 
 impl Module for CoverageWatch {
@@ -251,22 +254,24 @@ impl Module for CoverageWatch {
     fn view_provider(&self) -> Option<Arc<dyn ViewProvider>> {
         Some(Arc::new(Views {
             ctx: Arc::clone(&self.ctx),
+            watch: self.watch.clone(),
         }))
     }
 }
 
-fn with_coverage_watch() -> MutexGuard<'static, ()> {
-    let serial = lock(&SERIAL);
+/// Puts a Coverage Watch module beside Bruk's offline built-in modules in the apps this test
+/// starts while it holds the first of what this returns, and gives what the module does.
+fn with_coverage_watch() -> (ModulesInPlace, Watch) {
+    let watch = Watch(Arc::new(Mutex::new(State {
+        threshold: "80".into(),
+        ..State::default()
+    })));
     let mut modules = factory_store::offline_builtin_modules();
     modules.push(Arc::new(CoverageWatch {
         ctx: Arc::default(),
+        watch: watch.clone(),
     }));
-    factory_store::replace_builtin_modules(modules);
-    *lock(&STATE) = Some(State {
-        threshold: "80".into(),
-        ..State::default()
-    });
-    serial
+    (use_modules(modules), watch)
 }
 
 const CARD: &str = "id:module-view-acme-coverage-coverage";
@@ -279,7 +284,7 @@ fn open_coverage(app: &mut nsh_testing::Headless) {
 
 #[test]
 fn a_status_bar_item_opens_its_view_drawn_with_bruks_controls() {
-    let _serial = with_coverage_watch();
+    let (_modules, _watch) = with_coverage_watch();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     app.wait_for("Coverage 87%").unwrap();
@@ -327,7 +332,7 @@ fn a_status_bar_item_opens_its_view_drawn_with_bruks_controls() {
 
 #[test]
 fn a_views_controls_call_its_module_and_show_what_it_draws_next() {
-    let _serial = with_coverage_watch();
+    let (_modules, watch) = with_coverage_watch();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     app.wait_for("Coverage 87%").unwrap();
@@ -353,14 +358,17 @@ fn a_views_controls_call_its_module_and_show_what_it_draws_next() {
     app.choose_menu_item("90%").unwrap();
     app.wait_for("90%").unwrap();
 
-    assert_eq!(state(|s| s.actions.clone()), ["sync", "watch", "threshold"]);
-    assert!(state(|s| s.watching));
-    assert_eq!(state(|s| s.threshold.clone()), "90");
+    assert_eq!(
+        watch.state(|s| s.actions.clone()),
+        ["sync", "watch", "threshold"]
+    );
+    assert!(watch.state(|s| s.watching));
+    assert_eq!(watch.state(|s| s.threshold.clone()), "90");
 }
 
 #[test]
 fn a_module_draws_its_view_again_from_a_thread_of_its_own() {
-    let _serial = with_coverage_watch();
+    let (_modules, watch) = with_coverage_watch();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     app.wait_for("Coverage 87%").unwrap();
@@ -369,20 +377,20 @@ fn a_module_draws_its_view_again_from_a_thread_of_its_own() {
 
     // The module finishes its poll later, on its own thread, and asks for the view again.
     let (release_poll, poll_released) = std::sync::mpsc::channel();
-    state(|s| s.poll_release = Some(poll_released));
+    watch.state(|s| s.poll_release = Some(poll_released));
     app.press(&format!("{CARD}-action-poll")).unwrap();
     app.wait_for("Polling\u{2026}").unwrap();
     assert!(app.screen().shows("No poll yet"));
-    assert!(!state(|s| s.polled));
+    assert!(!watch.state(|s| s.polled));
     release_poll.send(()).unwrap();
     app.wait_for_within("Poll finished", Duration::from_secs(10))
         .unwrap();
-    assert!(state(|s| s.polled));
+    assert!(watch.state(|s| s.polled));
 }
 
 #[test]
 fn a_view_that_fails_shows_its_error_in_its_card_and_nothing_else_breaks() {
-    let _serial = with_coverage_watch();
+    let (_modules, watch) = with_coverage_watch();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     app.wait_for("Coverage 87%").unwrap();
@@ -402,7 +410,7 @@ fn a_view_that_fails_shows_its_error_in_its_card_and_nothing_else_breaks() {
     assert!(app.screen().shows("Issues resolved"));
 
     // Fixed, Try Again draws it.
-    state(|s| s.deploys_fixed = true);
+    watch.state(|s| s.deploys_fixed = true);
     app.press("id:module-view-acme-coverage-deploys-retry")
         .unwrap();
     app.wait_for("All environments deployed").unwrap();
@@ -415,7 +423,7 @@ fn a_view_that_fails_shows_its_error_in_its_card_and_nothing_else_breaks() {
 
 #[test]
 fn preferences_list_a_modules_views_and_what_it_reads() {
-    let _serial = with_coverage_watch();
+    let (_modules, _watch) = with_coverage_watch();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     app.wait_for("Coverage 87%").unwrap();

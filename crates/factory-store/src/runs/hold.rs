@@ -69,7 +69,7 @@ use crate::inbox::{Inbox, inbox};
 use crate::project_settings::project_settings;
 use crate::runs::cleanup::{RunCheckout, run_worktree_goes};
 use crate::runs::history;
-use crate::runs::registry::runner_registry;
+use crate::runs::registry::{QueueItem, runner_registry};
 use crate::runs::spawn::{
     RunInputs, clean_up_finished_run_worktree, held_run_start, resume_run, spawn_real_workflow_run,
 };
@@ -1029,9 +1029,12 @@ pub fn restart_held_run_fresh(run_id: &str) {
                 .is_some_and(|item| item.run_number == Some(saved.run_number))
         });
         if moved {
+            let db = core().with_untracked(|core| core.db.clone());
             if let Ok(mut reg) = runner_registry().lock() {
-                reg.queue_items
-                    .insert(new_run_id, (saved.project_name.clone(), issue));
+                reg.queue_items.insert(
+                    new_run_id,
+                    QueueItem::new(db.as_ref(), &saved.project_name, issue),
+                );
             }
             core().with_untracked(|core| {
                 crate::work_queue::queues().update(|queues| {
@@ -1208,11 +1211,14 @@ pub fn watch_run_access() {
         // What a run's agents can reach is read from the preferences (the agents added, their last
         // checks, the models they listed) and the module host's word on their modules.
         core().with(|core| {
+            // Only this Bruk's runs: one process can hold more than one Bruk (tests do), and
+            // another's runs go by its own settings.
             let runs: Vec<(factory_runner::RunAccess, Vec<StepAgent>)> = runner_registry()
                 .lock()
                 .map(|reg| {
                     reg.active_runs
                         .values()
+                        .filter(|run| run.record.started_in(core.db.as_ref()))
                         .map(|run| (run.access.clone(), run.agents.clone()))
                         .collect()
                 })

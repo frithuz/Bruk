@@ -3,8 +3,8 @@
 //! and toolbar menus at the trailing end of the header, status bar items in the footer, and each
 //! shown where its `when` holds.
 //!
-//! The module host is process-wide, so the tests here run one at a time, each holding `SERIAL`,
-//! with a fake Deploy Watch module beside Bruk's offline built-in modules.
+//! Each app a test starts loads a fake Deploy Watch module of its own beside Bruk's offline
+//! built-in modules, so the tests here run side by side.
 
 mod common;
 
@@ -25,25 +25,25 @@ use tempfile::TempDir;
 #[allow(unused_imports)]
 use common::*;
 
-/// One test at a time: the module host and the modules it loads are the process's.
-static SERIAL: Mutex<()> = Mutex::new(());
+/// Every command one test's Deploy Watch module ran, in order, shared by the test and the module.
+#[derive(Clone, Default)]
+struct Ran(Arc<Mutex<Vec<CommandRequest>>>);
 
-/// Every command the fake module ran, in order.
-static RAN: Mutex<Vec<CommandRequest>> = Mutex::new(Vec::new());
+impl Ran {
+    fn lock(&self) -> MutexGuard<'_, Vec<CommandRequest>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn ran() -> Vec<CommandRequest> {
-    lock(&RAN).clone()
+    fn all(&self) -> Vec<CommandRequest> {
+        self.lock().clone()
+    }
 }
 
 fn id(command: &'static str) -> CommandId {
     CommandId::from_static(command)
 }
 
-struct Deploys;
+struct Deploys(Ran);
 
 impl CommandHandler for Deploys {
     fn run_command(
@@ -52,7 +52,7 @@ impl CommandHandler for Deploys {
         request: CommandRequest,
         _cancel: &CancelToken,
     ) -> Result<CommandOutcome, ModuleError> {
-        lock(&RAN).push(request.clone());
+        self.0.lock().push(request.clone());
         let source = format!("{:?}", request.source);
         match request.command.as_str() {
             "sync" => {
@@ -69,7 +69,7 @@ impl CommandHandler for Deploys {
     }
 }
 
-struct DeployWatch;
+struct DeployWatch(Ran);
 
 impl Module for DeployWatch {
     fn manifest(&self) -> ModuleManifest {
@@ -133,22 +133,22 @@ impl Module for DeployWatch {
     }
 
     fn command_handler(&self) -> Option<Arc<dyn CommandHandler>> {
-        Some(Arc::new(Deploys))
+        Some(Arc::new(Deploys(self.0.clone())))
     }
 }
 
-fn with_deploy_watch() -> MutexGuard<'static, ()> {
-    let serial = lock(&SERIAL);
+/// Puts a Deploy Watch module beside Bruk's offline built-in modules in the apps this test starts
+/// while it holds the first of what this returns, and gives the commands the module runs.
+fn with_deploy_watch() -> (ModulesInPlace, Ran) {
+    let ran = Ran::default();
     let mut modules = factory_store::offline_builtin_modules();
-    modules.push(Arc::new(DeployWatch));
-    factory_store::replace_builtin_modules(modules);
-    lock(&RAN).clear();
-    serial
+    modules.push(Arc::new(DeployWatch(ran.clone())));
+    (use_modules(modules), ran)
 }
 
 #[test]
 fn module_commands_run_from_the_palette_shortcuts_toolbar_and_status_bar() {
-    let _serial = with_deploy_watch();
+    let (_modules, ran) = with_deploy_watch();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
 
@@ -183,7 +183,7 @@ fn module_commands_run_from_the_palette_shortcuts_toolbar_and_status_bar() {
     assert!(!app.screen().shows("Open Run Report"));
     // ⌘K stayed Bruk's: the module's command that asked for it is listed without it.
     assert!(app.screen().shows("Steal the Palette Key"));
-    assert!(ran().iter().all(|request| request.command != "steal"));
+    assert!(ran.all().iter().all(|request| request.command != "steal"));
 
     app.type_text("id:command-palette-input", "refresh")
         .unwrap();
@@ -221,7 +221,7 @@ fn module_commands_run_from_the_palette_shortcuts_toolbar_and_status_bar() {
         .unwrap();
 
     // Every command learned what the window showed when it was chosen.
-    let sources: Vec<CommandSource> = ran().iter().map(|request| request.source).collect();
+    let sources: Vec<CommandSource> = ran.all().iter().map(|request| request.source).collect();
     assert_eq!(
         sources,
         [
@@ -234,16 +234,16 @@ fn module_commands_run_from_the_palette_shortcuts_toolbar_and_status_bar() {
         ]
     );
     assert!(
-        ran()
+        ran.all()
             .iter()
             .all(|request| request.context.view == View::Dashboard)
     );
-    assert!(ran().iter().all(|request| request.context.has_projects));
+    assert!(ran.all().iter().all(|request| request.context.has_projects));
 }
 
 #[test]
 fn module_chrome_follows_what_the_window_shows() {
-    let _serial = with_deploy_watch();
+    let (_modules, ran) = with_deploy_watch();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     app.wait_for("Deploys OK").unwrap();
@@ -273,7 +273,7 @@ fn module_chrome_follows_what_the_window_shows() {
     app.press("id:palette-module-acme-deploy-acme-deploy-report")
         .unwrap();
     app.wait_for("Opened the run report.").unwrap();
-    let report = ran().pop().unwrap();
+    let report = ran.all().pop().unwrap();
     assert_eq!(report.command, "report");
     assert_eq!(report.context.view, View::WorkflowRun);
     assert_eq!(report.context.run_state, Some(RunState::Running));
@@ -310,7 +310,7 @@ fn module_chrome_follows_what_the_window_shows() {
 
 #[test]
 fn preferences_list_what_a_module_adds_and_turning_it_off_takes_it_away() {
-    let _serial = with_deploy_watch();
+    let (_modules, ran) = with_deploy_watch();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     app.wait_for("Deploys OK").unwrap();
@@ -350,5 +350,5 @@ fn preferences_list_what_a_module_adds_and_turning_it_off_takes_it_away() {
     app.wait_for("Go to Dashboard").unwrap();
     assert!(!app.screen().shows("Sync Deploy Status"));
     assert!(!app.screen().shows("From modules"));
-    assert!(ran().is_empty(), "{:?}", ran());
+    assert!(ran.all().is_empty(), "{:?}", ran.all());
 }

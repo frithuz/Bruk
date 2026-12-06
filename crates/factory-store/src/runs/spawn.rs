@@ -35,7 +35,7 @@ use crate::runs::held_back::WorkflowHold;
 use crate::runs::history;
 use crate::runs::hold::{HeldRun, hold_run};
 use crate::runs::registry::{
-    ActiveRun, ActiveRunRecord, GateKind, PendingGate, ReviewGate, reserve_run_number,
+    ActiveRun, ActiveRunRecord, GateKind, PendingGate, QueueItem, ReviewGate, reserve_run_number,
     runner_registry,
 };
 use crate::runs::view::{RunStartGate, StartGateReason, run_views};
@@ -716,8 +716,10 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                 .is_some_and(|item| item.run_number == Some(saved.run_number))
         });
         if queued && let Ok(mut reg) = runner_registry().lock() {
-            reg.queue_items
-                .insert(saved.id.clone(), (saved.project_name.clone(), issue));
+            reg.queue_items.insert(
+                saved.id.clone(),
+                QueueItem::new(launch.db.as_ref(), &saved.project_name, issue),
+            );
         }
     }
     log::info!(
@@ -1210,10 +1212,9 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     &resume_problem,
                                 );
                             } else if !runner_registry().lock().is_ok_and(|reg| {
-                                reg.queue_items.iter().any(|(other, (queue_project, item))| {
+                                reg.queue_items.iter().any(|(other, item)| {
                                     *other != run_id
-                                        && *queue_project == proj_name
-                                        && *item == issue_no
+                                        && item.is(s.core.db.as_ref(), &proj_name, issue_no)
                                 })
                             }) {
                                 // A run of the issue started since this one was stopped has the
@@ -1224,7 +1225,8 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         let queue_item = runner_registry()
                             .lock()
                             .ok()
-                            .and_then(|mut reg| reg.queue_items.remove(&run_id));
+                            .and_then(|mut reg| reg.queue_items.remove(&run_id))
+                            .map(|item| (item.project_name, item.issue));
                         // A held run's item stays in progress (`hold_run` says it's held).
                         if held.is_none()
                             && let Some((queue_project, item_no)) = queue_item

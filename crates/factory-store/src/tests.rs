@@ -53,7 +53,7 @@ use crate::jobs::{
 use crate::mcp::McpServerError;
 use crate::quit::QUIT_GRACE;
 use crate::runs::registry::{
-    ActiveRun, ActiveRunRecord, GateKind, PendingGate, ReviewGate, RunnerRegistry,
+    ActiveRun, ActiveRunRecord, GateKind, PendingGate, QueueItem, ReviewGate, RunnerRegistry,
     reserve_run_number, runner_registry,
 };
 use crate::runs::spawn::{
@@ -3286,6 +3286,135 @@ fn demo_mode_waits_for_this_bruks_runs_and_chat_replies() {
 
     runner_registry().lock().unwrap().active_runs.remove(theirs);
     chat_registry().lock().unwrap().active.remove(elsewhere);
+}
+
+/// A work queue item is a Bruk's own: one process can hold more than one Bruk (tests do), whose
+/// projects can share a name. Another Bruk's run of its own project's issue #7 doesn't keep this
+/// Bruk's #7 in progress when it opens, nor count as the run of this Bruk's item.
+#[test]
+fn a_work_queue_item_is_only_its_own_bruks() {
+    use factory_github::WorkQueueItem;
+
+    let temp = TempDir::new().unwrap();
+    let ours = Arc::new(Mutex::new(ProjectDatabase::open_in_memory().unwrap()));
+    let theirs = Arc::new(Mutex::new(ProjectDatabase::open_in_memory().unwrap()));
+    let item = QueueItem::new(Some(&ours), "web", 7);
+    assert!(item.is(Some(&ours), "web", 7));
+    assert!(item.in_project(Some(&ours), "web"));
+    assert!(!item.is(Some(&theirs), "web", 7));
+    assert!(!item.in_project(Some(&theirs), "web"));
+    assert!(!item.is(None, "web", 7));
+    assert!(!item.is(Some(&ours), "web", 8));
+    assert!(!item.is(Some(&ours), "api", 7));
+
+    // This Bruk quit during its run of #7; another Bruk's run of its own web's #7 still goes.
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.items.push(WorkQueueItem {
+        issue_number: 7,
+        title: "Fix the login page".to_owned(),
+        description: String::new(),
+        label: "bug".to_owned(),
+        workflow_name: "Fix issue".to_owned(),
+        matched_rule: String::new(),
+        stage: WorkQueueStage::InProgress,
+        run_number: Some(3),
+        status_text: "Run #3 started".to_owned(),
+        agent_provider: None,
+        issue_url: String::new(),
+    });
+    db.save_project_work_queue(project.id, &queue).unwrap();
+    let theirs_run = "run-queue-item-theirs";
+    runner_registry().lock().unwrap().queue_items.insert(
+        theirs_run.to_owned(),
+        QueueItem::new(Some(&theirs), "web", 7),
+    );
+    let s = state_for(&db_path);
+    runner_registry()
+        .lock()
+        .unwrap()
+        .queue_items
+        .remove(theirs_run);
+    let requeued = s.queues.work_queues["web"].item(7).unwrap();
+    assert_eq!(requeued.stage, WorkQueueStage::ReadyForAgents);
+    assert_eq!(requeued.run_number, None);
+}
+
+/// A Bruk tells only its own runs which agents and models can't run a step (BRUK-105): one
+/// process can hold more than one Bruk (tests do), and each run goes by the settings of the Bruk
+/// that started it.
+#[test]
+fn a_bruk_tells_only_its_own_runs_which_agents_cant_run_a_step() {
+    use factory_workflows::StepAgent;
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let project = ProjectDatabase::open(&db_path)
+        .unwrap()
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let claude = AgentProviderId::from_static("claude");
+    let plan = StepAgent {
+        provider: claude.clone(),
+        model: None,
+    };
+    let loaded = state_for(&db_path);
+    let run_in = |db: Option<Arc<Mutex<ProjectDatabase>>>| ActiveRun {
+        control: RunControlHandle::new(),
+        record: ActiveRunRecord {
+            db,
+            project_id: project.id,
+            project_name: project.name.clone(),
+            workflow_id: "fix".to_owned(),
+            workflow_name: "Fix".to_owned(),
+            run_number: 1,
+            issue_number: None,
+            default_provider: "Claude".to_owned(),
+            started_at: 1,
+            started: std::time::Instant::now(),
+            earlier_ms: 0,
+            tokens: 0,
+        },
+        access: factory_runner::RunAccess::new(),
+        agents: vec![plan.clone()],
+    };
+    let ours = run_in(loaded.core.db.clone());
+    let other_db = ProjectDatabase::open(temp.path().join("other.db")).unwrap();
+    let theirs = run_in(Some(Arc::new(Mutex::new(other_db))));
+    let (ours_id, theirs_id) = ("run-access-ours", "run-access-theirs");
+    {
+        let mut reg = runner_registry().lock().unwrap();
+        reg.active_runs.insert(ours_id.to_owned(), ours.clone());
+        reg.active_runs.insert(theirs_id.to_owned(), theirs.clone());
+    }
+    update_app_state(|s| s.set(loaded));
+    let (owner, ()) = create_root(crate::watch_run_access);
+
+    // Claude isn't added in this Bruk: its run is told so, and the other Bruk's isn't.
+    let hold = ours
+        .access
+        .hold_for(&plan)
+        .expect("Claude can't run a step here");
+    assert!(theirs.access.hold_for(&plan).is_none());
+
+    // The other Bruk's run, held by its own Bruk, stays held once this one adds Claude.
+    theirs.access.set(BTreeMap::from([(plan.clone(), hold)]));
+    update_app_state(|s| {
+        s.core.preferences.add_agent_account(&claude);
+    });
+    assert!(ours.access.hold_for(&plan).is_none());
+    assert!(theirs.access.hold_for(&plan).is_some());
+
+    owner.dispose();
+    let mut reg = runner_registry().lock().unwrap();
+    reg.active_runs.remove(ours_id);
+    reg.active_runs.remove(theirs_id);
 }
 
 #[test]

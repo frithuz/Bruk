@@ -3,15 +3,11 @@
 //! (`factory_store::replace_builtin_modules`), each with the fake ACP agent standing in for the
 //! agent it installs (`factory_modules::testing`), and chats through them.
 //!
-//! The module host is the process's, so the tests here run one at a time, each holding `SERIAL`.
+//! Each app a test starts loads the modules the test gives it, so the tests here run side by side.
 
 mod common;
 
-use std::{
-    path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use factory_modules::testing::{BuiltinAgent, FakeTurnEnd, ModuleUnderTest};
 use factory_storage::ProjectDatabase;
@@ -24,13 +20,6 @@ use tempfile::TempDir;
 use common::*;
 
 const WAIT: Duration = Duration::from_secs(10);
-
-/// One test at a time: the module host and the modules it loads are the process's.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Adds `agent` to what the app at `db_path` has saved, as if the user had added it in
 /// Settings › Providers: a new Bruk folder lists no agents.
@@ -65,7 +54,6 @@ fn open_chats_for(app: &mut Headless, name: &str, repo_dir: &Path) {
 /// reports show in the chat.
 #[test]
 fn each_agent_answers_a_chat_through_its_own_module() {
-    let _serial = lock(&SERIAL);
     for agent in BuiltinAgent::ALL {
         let module = ModuleUnderTest::new(
             agent,
@@ -80,7 +68,7 @@ fn each_agent_answers_a_chat_through_its_own_module() {
                 )
             }),
         );
-        factory_store::replace_builtin_modules(vec![module.module()]);
+        let _modules = use_modules(vec![module.module()]);
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("factory.db");
         let repo_dir = temp.path().join("modules-repo");

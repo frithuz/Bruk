@@ -561,8 +561,8 @@ impl AppState {
                         .map(|reg| {
                             reg.queue_items
                                 .values()
-                                .filter(|(queue_project, _)| *queue_project == project.name)
-                                .map(|(_, issue)| *issue)
+                                .filter(|item| item.in_project(db.as_ref(), &project.name))
+                                .map(|item| item.issue)
                                 .collect()
                         })
                         .unwrap_or_default();

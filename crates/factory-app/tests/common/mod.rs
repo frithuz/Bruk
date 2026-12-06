@@ -7,22 +7,53 @@ use std::{
     sync::{Arc, Mutex, Once, PoisonError},
 };
 
+use factory_module_api::Module;
 use nsh_core::{
     ApproxTextEngine,
+    element::Registry,
     platform::Os,
     prelude::{Size, px},
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
-/// Keeps Bruk's real agent modules out of the app: their status checks reach the ACP Registry
-/// over the network. Every app a test starts gets only the built-in modules that reach nothing
-/// until asked to (GitHub Issues, which runs `gh` from the test's own PATH) unless the test put
-/// its own modules in place first (`agent_modules_flows.rs` does, with a fake).
-pub fn without_builtin_modules() {
-    if !factory_store::builtin_modules_replaced() {
-        factory_store::replace_builtin_modules(factory_store::offline_builtin_modules());
+thread_local! {
+    /// The modules the apps this test starts load in place of Bruk's built-in ones, while it holds
+    /// the [`ModulesInPlace`] that put them there.
+    static MODULES: RefCell<Option<Vec<Arc<dyn Module>>>> = const { RefCell::new(None) };
+}
+
+/// Modules a test put in place of Bruk's built-in ones ([`use_modules`]), in every app it starts
+/// while it holds this. Each test runs on a thread of its own, so tests running side by side give
+/// their apps modules of their own.
+#[must_use = "the modules are in place only while this is held"]
+pub struct ModulesInPlace(());
+
+impl Drop for ModulesInPlace {
+    fn drop(&mut self) {
+        MODULES.with(|in_place| in_place.borrow_mut().take());
     }
+}
+
+/// Puts `modules` in place of Bruk's built-in modules in every app this test starts while it holds
+/// what this returns.
+pub fn use_modules(modules: Vec<Arc<dyn Module>>) -> ModulesInPlace {
+    MODULES.with(|in_place| *in_place.borrow_mut() = Some(modules));
+    ModulesInPlace(())
+}
+
+/// Has the app `config` starts load the modules this test put in place ([`use_modules`]), or else
+/// only the built-in modules that reach nothing until asked to (GitHub Issues, which runs `gh` from
+/// the test's own PATH): Bruk's real agent modules stay out, since their status checks reach the
+/// ACP Registry over the network. The app's engine puts them in place in its own Bruk before the
+/// app starts (a UI set's setup), so the apps other tests start meanwhile keep theirs.
+fn load_test_modules(config: &mut EngineConfig) {
+    let modules = MODULES
+        .with(|in_place| in_place.borrow().clone())
+        .unwrap_or_else(factory_store::offline_builtin_modules);
+    let mut modules_in_place = Registry::new();
+    modules_in_place.setup(move || factory_store::replace_builtin_modules(modules.clone()));
+    config.ui_sets.push(modules_in_place);
 }
 
 /// Looks for the relay's flag once, as the app's native module does first thing in the `main`
@@ -57,11 +88,11 @@ pub fn start_with_db_watching_panics(db_path: PathBuf) -> (Headless, EnginePanic
 }
 
 fn db_config(db_path: PathBuf, path_env: OsString) -> EngineConfig {
-    without_builtin_modules();
     look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
         db_path, path_env,
     ));
+    load_test_modules(&mut config);
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
@@ -230,13 +261,13 @@ pub fn enable_demo_mode_in_db(db_path: &std::path::Path) {
 /// Starts the app in Demo Mode on `db_path`, with an empty `PATH` so nothing it looks up
 /// (`gh`, agent CLIs) comes from this machine.
 pub fn start_with_demo_db(db_path: PathBuf) -> Headless {
-    without_builtin_modules();
     look_for_relay_flag();
     enable_demo_mode_in_db(&db_path);
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
         db_path,
         OsString::new(),
     ));
+    load_test_modules(&mut config);
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
@@ -247,9 +278,9 @@ pub fn start_with_demo_db(db_path: PathBuf) -> Headless {
 
 /// Starts the app with its menu bar popover open, on `db_path`.
 pub fn start_menubar_popover(db_path: PathBuf) -> Headless {
-    without_builtin_modules();
     look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_menubar_popover(db_path));
+    load_test_modules(&mut config);
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
@@ -281,12 +312,12 @@ pub fn isolated_home_environment(temp: &std::path::Path) -> factory_core::HomeEn
 }
 
 pub fn start_with_home_environment(environment: factory_core::HomeEnvironment) -> Headless {
-    without_builtin_modules();
     look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_home_environment(
         environment,
         OsString::new(),
     ));
+    load_test_modules(&mut config);
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
