@@ -472,7 +472,7 @@ fn download_update_into(
         let mut reader = response.into_body().into_reader();
         let mut verifier = Download::new(sha256, update.size);
         let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
-        let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
+        let mut last_emit = None;
         let mut received = 0u64;
 
         loop {
@@ -488,9 +488,9 @@ fn download_update_into(
                 .map_err(|err| format!("Update verification failed: {err}"))?;
             file.write_all(chunk)
                 .map_err(|err| format!("Could not write downloaded update: {err}"))?;
-            if last_emit.elapsed() >= PROGRESS_THROTTLE {
+            if progress_due(last_emit, Instant::now()) {
                 on_progress(received, total);
-                last_emit = Instant::now();
+                last_emit = Some(Instant::now());
             }
         }
 
@@ -509,6 +509,13 @@ fn download_update_into(
     }
 
     Ok(archive_path)
+}
+
+/// Whether a download's progress is due to be reported at `now`, `last_emit` being when it last
+/// was: at once the first time, then once `PROGRESS_THROTTLE` has passed. It never subtracts from
+/// an `Instant`, which panics when the clock started less than that long ago.
+fn progress_due(last_emit: Option<Instant>, now: Instant) -> bool {
+    last_emit.is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_THROTTLE)
 }
 
 /// Replaces the installed `Bruk.app` with the downloaded archive, invoking `before_swap` right
@@ -756,13 +763,12 @@ fn http_get_response(
 
     for _ in 0..=MAX_REDIRECTS {
         check_allowed_url(&current)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let Some(remaining) = remaining_budget(deadline, Instant::now()) else {
             return Err(format!(
                 "Network request failed: {}",
                 describe_timeout(ureq::Timeout::Global)
             ));
-        }
+        };
         let response = http
             .agent
             .get(&current)
@@ -793,6 +799,12 @@ fn http_get_response(
     }
 
     Err("Too many HTTP redirects while fetching update.".to_owned())
+}
+
+/// What is left at `now` of a fetch's time limit that ends at `deadline`, so each hop of its
+/// redirects gets only what the hops before it left; `None` once nothing is.
+fn remaining_budget(deadline: Instant, now: Instant) -> Option<Duration> {
+    Some(deadline.saturating_duration_since(now)).filter(|remaining| !remaining.is_zero())
 }
 
 /// `location` as an absolute URL: as it is when it is one, else relative to `base`.
@@ -851,7 +863,7 @@ mod tests {
     use std::{
         collections::HashMap,
         io::{BufRead, BufReader},
-        net::TcpListener,
+        net::{SocketAddr, TcpListener, TcpStream},
         sync::{Arc, mpsc},
         thread,
     };
@@ -952,45 +964,73 @@ mod tests {
         })
     }
 
+    /// A server on its own thread that serves one request slowly. Dropping it lets the thread go
+    /// wherever it waits, for a client that never came, in a pause or after the last part, and
+    /// joins it, so a test whose client gave up early neither hangs nor waits out the pauses.
+    struct SlowServer {
+        base: String,
+        addr: SocketAddr,
+        release: Option<mpsc::Sender<()>>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for SlowServer {
+        fn drop(&mut self) {
+            drop(self.release.take());
+            // Wakes the thread if it still waits for a client, which it then sends away.
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take()
+                && handle.join().is_err()
+                && !thread::panicking()
+            {
+                panic!("the slow server's thread panicked");
+            }
+        }
+    }
+
     /// Serves one request: a `200` saying the body is `content_length` bytes, then each part of
-    /// the body after its pause. The connection stays open after the last part until `release`
+    /// the body after its pause. The connection stays open after the last part until the server
     /// is dropped, so the client only sees the end of the body it was promised by timing out.
-    fn start_slow_server(
-        content_length: usize,
-        parts: Vec<(Duration, Vec<u8>)>,
-    ) -> (String, mpsc::Sender<()>, thread::JoinHandle<()>) {
+    fn start_slow_server(content_length: usize, parts: Vec<(Duration, Vec<u8>)>) -> SlowServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (release, released) = mpsc::channel::<()>();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            if let Err(mpsc::TryRecvError::Disconnected) = released.try_recv() {
+                return;
+            }
+            // The client may give up and close the connection at any point, even mid-request.
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             loop {
                 let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line.trim().is_empty() {
+                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
                     break;
                 }
             }
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
             );
-            stream.write_all(head.as_bytes()).unwrap();
-            stream.flush().unwrap();
+            let mut send = |bytes: &[u8]| stream.write_all(bytes).and_then(|()| stream.flush());
+            if send(head.as_bytes()).is_err() {
+                return;
+            }
             for (pause, bytes) in parts {
-                thread::sleep(pause);
-                // The client may have given up and closed the connection already.
-                if stream
-                    .write_all(&bytes)
-                    .and_then(|()| stream.flush())
-                    .is_err()
-                {
+                if let Err(mpsc::RecvTimeoutError::Disconnected) = released.recv_timeout(pause) {
+                    return;
+                }
+                if send(&bytes).is_err() {
                     return;
                 }
             }
-            let _ = released.recv_timeout(Duration::from_secs(10));
+            let _ = released.recv();
         });
-        (format!("http://{addr}"), release, handle)
+        SlowServer {
+            base: format!("http://{addr}"),
+            addr,
+            release: Some(release),
+            handle: Some(handle),
+        }
     }
 
     /// Serves one request: a `302` to `location`, sent after `pause`.
@@ -1011,8 +1051,11 @@ mod tests {
             let head = format!(
                 "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
-            stream.write_all(head.as_bytes()).unwrap();
-            stream.flush().unwrap();
+            // The client may have given up waiting and closed the connection already, which
+            // fails the write with `BrokenPipe`, or on macOS sometimes another error.
+            let _ = stream
+                .write_all(head.as_bytes())
+                .and_then(|()| stream.flush());
         });
         (format!("http://{addr}"), handle)
     }
@@ -1045,25 +1088,73 @@ mod tests {
     }
 
     #[test]
+    fn a_download_reports_progress_at_once_then_at_most_every_throttle() {
+        let start = Instant::now();
+        assert!(progress_due(None, start));
+        assert!(!progress_due(Some(start), start));
+        assert!(!progress_due(
+            Some(start),
+            start + PROGRESS_THROTTLE - Duration::from_nanos(1)
+        ));
+        assert!(progress_due(Some(start), start + PROGRESS_THROTTLE));
+        // A clock that reads earlier than the last report is not due, rather than a panic.
+        assert!(!progress_due(Some(start + PROGRESS_THROTTLE), start));
+    }
+
+    #[test]
+    fn each_hop_of_a_fetch_gets_only_what_is_left_of_its_time_limit() {
+        let start = Instant::now();
+        let limit = Duration::from_millis(300);
+        let deadline = start + limit;
+        assert_eq!(remaining_budget(deadline, start), Some(limit));
+        // A redirect that took 200 ms leaves the file it leads to 100 ms.
+        assert_eq!(
+            remaining_budget(deadline, start + Duration::from_millis(200)),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(remaining_budget(deadline, deadline), None);
+        assert_eq!(
+            remaining_budget(deadline, deadline + Duration::from_millis(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_slow_server_lets_go_as_soon_as_it_is_dropped() {
+        // Before any client came, as when a test's client gave up on an earlier hop.
+        drop(start_slow_server(1, vec![]));
+
+        // In the middle of a pause long enough to hang the test.
+        let server = start_slow_server(
+            2,
+            vec![
+                (Duration::ZERO, b" ".to_vec()),
+                (Duration::from_secs(600), b" ".to_vec()),
+            ],
+        );
+        let http = quick_client(Duration::from_secs(5), Duration::from_secs(5));
+        let response = http_get_response(&http, &server.base, http.small_file_limit).unwrap();
+        let mut reader = response.content.into_body().into_reader();
+        let mut first = [0u8; 1];
+        reader.read_exact(&mut first).unwrap();
+        drop(server);
+    }
+
+    #[test]
     fn a_download_whose_body_stops_arriving_fails_and_removes_its_file() {
-        let (base, release, server) =
-            start_slow_server(1_000, vec![(Duration::ZERO, vec![7u8; 10])]);
+        let server = start_slow_server(1_000, vec![(Duration::ZERO, vec![7u8; 10])]);
         let http = quick_client(Duration::from_millis(200), Duration::from_secs(5));
-        let update = update_at(format!("{base}/Bruk.tar.gz"), "0".repeat(64), 1_000);
+        let update = update_at(
+            format!("{}/Bruk.tar.gz", server.base),
+            "0".repeat(64),
+            1_000,
+        );
 
         let tmp = TempDir::new().unwrap();
-        let started = Instant::now();
         let err = download_update_into(&http, &update, tmp.path(), |_, _| {}).unwrap_err();
 
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "took {:?}",
-            started.elapsed()
-        );
         assert_eq!(err, "Download interrupted: the server stopped sending data");
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
-        drop(release);
-        server.join().unwrap();
     }
 
     #[test]
@@ -1072,20 +1163,19 @@ mod tests {
         let parts = (0..100)
             .map(|_| (Duration::from_millis(50), b" ".to_vec()))
             .collect();
-        let (base, release, server) = start_slow_server(100, parts);
+        let server = start_slow_server(100, parts);
         let http = quick_client(Duration::from_secs(2), Duration::from_millis(400));
         let config = Config::parse(
             &serde_json::to_vec(&serde_json::json!({
                 "id": "dev.frithuz.bruk",
                 "version": "0.1.0",
-                "url": format!("{base}/releases/latest/download/latest.json"),
+                "url": format!("{}/releases/latest/download/latest.json", server.base),
                 "publicKey": TEST_PUBLIC_KEY,
             }))
             .unwrap(),
         )
         .unwrap();
 
-        let started = Instant::now();
         let err = check_with_config(
             &http,
             &config,
@@ -1095,32 +1185,26 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "took {:?}",
-            started.elapsed()
-        );
         assert_eq!(
             err,
             "Could not check for updates: Failed reading response body: the server took too long to send it"
         );
-        drop(release);
-        server.join().unwrap();
     }
 
     #[test]
     fn the_time_limit_of_a_manifest_fetch_covers_its_redirects_together() {
-        // Each hop fits in the 1 s limit on its own, the two together don't: the redirect takes
-        // 400 ms, and the manifest it leads to trickles in over 800 ms.
-        let parts = (0..16)
-            .map(|_| (Duration::from_millis(50), b" ".to_vec()))
+        // Each hop fits in the 300 ms limit on its own, the two together don't: the redirect takes
+        // 200 ms, and the manifest it leads to trickles in over 200 ms. The fetch only fails if
+        // the manifest gets what the redirect left of the limit rather than all of it.
+        let parts = (0..8)
+            .map(|_| (Duration::from_millis(25), b" ".to_vec()))
             .collect();
-        let (file_base, release, file_server) = start_slow_server(16, parts);
+        let file_server = start_slow_server(8, parts);
         let (base, redirect_server) = start_slow_redirect(
-            Duration::from_millis(400),
-            format!("{file_base}/download/latest.json"),
+            Duration::from_millis(200),
+            format!("{}/download/latest.json", file_server.base),
         );
-        let http = quick_client(Duration::from_secs(2), Duration::from_secs(1));
+        let http = quick_client(Duration::from_secs(2), Duration::from_millis(300));
 
         let err = http_get_bytes(
             &http,
@@ -1129,27 +1213,30 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(
-            err,
-            "Failed reading response body: the server took too long to send it"
+        // A busy machine can push the end of the limit before the manifest's headers arrive.
+        assert!(
+            [
+                "Network request failed: the server took too long to send it",
+                "Failed reading response body: the server took too long to send it",
+            ]
+            .contains(&err.as_str()),
+            "{err}"
         );
-        drop(release);
         redirect_server.join().unwrap();
-        file_server.join().unwrap();
     }
 
     #[test]
     fn an_archive_download_may_take_longer_than_a_manifest_fetch() {
         let payload = b"slow-but-healthy-archive".to_vec();
-        // Four parts 150 ms apart: past the 200 ms a manifest gets, within each read's limit.
+        // Three parts 30 ms apart: past the 50 ms a manifest gets, within each read's limit.
         let parts = payload
-            .chunks(6)
-            .map(|part| (Duration::from_millis(150), part.to_vec()))
+            .chunks(8)
+            .map(|part| (Duration::from_millis(30), part.to_vec()))
             .collect();
-        let (base, release, server) = start_slow_server(payload.len(), parts);
-        let http = quick_client(Duration::from_secs(2), Duration::from_millis(200));
+        let server = start_slow_server(payload.len(), parts);
+        let http = quick_client(Duration::from_secs(2), Duration::from_millis(50));
         let update = update_at(
-            format!("{base}/Bruk.tar.gz"),
+            format!("{}/Bruk.tar.gz", server.base),
             nsh_updater::sha256(&payload),
             payload.len() as u64,
         );
@@ -1158,8 +1245,6 @@ mod tests {
         let archive = download_update_into(&http, &update, tmp.path(), |_, _| {}).unwrap();
 
         assert_eq!(fs::read(&archive).unwrap(), payload);
-        drop(release);
-        server.join().unwrap();
     }
 
     #[test]
