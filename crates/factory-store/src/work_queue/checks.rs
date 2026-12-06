@@ -18,7 +18,7 @@ use factory_github::NextIssueCheck;
 use factory_modules::HostState;
 use nsh_core::prelude::*;
 
-use crate::host::module_host_slot;
+use crate::host::{module_host_ready, module_host_slot};
 use crate::issue_sources::issue_source_unavailable;
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::state::{Core, core};
@@ -28,8 +28,6 @@ use crate::work_queue::{Queues, queues};
 /// How often Bruk looks for projects due a check, which also moves on how long the Work Queue says
 /// there is until one.
 const CHECK_TICK: Duration = Duration::from_secs(15);
-/// How often Bruk looks again while its modules start, so the checks at launch come once they have.
-const HOST_START_POLL: Duration = Duration::from_millis(250);
 
 /// When each project's syncs last ended, and the time as of Bruk's last look.
 #[derive(Clone, Default)]
@@ -164,15 +162,22 @@ pub(crate) fn selected_project_next_check() -> NextIssueCheck {
     })
 }
 
-/// Starts the projects' checks for new issues that are due, and says how long until it should
-/// look again.
-fn check_due_projects() -> Duration {
+/// When Bruk looks for projects due a check again.
+enum NextLook {
+    /// After this long.
+    After(Duration),
+    /// As soon as its modules have started (or can't), so the checks at launch come once they
+    /// have.
+    OnceModulesStart,
+}
+
+/// Starts the projects' checks for new issues that are due, and says when to look again.
+fn check_due_projects() -> NextLook {
     match module_host_slot().state() {
         HostState::Ready(_) => {}
-        // The checks at launch come once modules have started.
-        HostState::Starting => return HOST_START_POLL,
+        HostState::Starting => return NextLook::OnceModulesStart,
         // No source can sync without modules.
-        HostState::NotRunning | HostState::Failed(_) => return CHECK_TICK,
+        HostState::NotRunning | HostState::Failed(_) => return NextLook::After(CHECK_TICK),
     }
     let now = nsh_core::time::now();
     let due = core().with_untracked(|core| {
@@ -188,7 +193,7 @@ fn check_due_projects() -> Duration {
         log::info!(target: "bruk::work_queue", "work_queue.check.due project={project:?}");
         sync_project_issues(&project, SyncKind::Check);
     }
-    CHECK_TICK
+    NextLook::After(CHECK_TICK)
 }
 
 /// Checks each project's issue source for new issues when it's due, from launch on. Call it once,
@@ -197,8 +202,11 @@ pub fn watch_issue_checks() {
     Owner::detached().run(|| {
         spawn(async move {
             loop {
-                let wait = check_due_projects();
-                timer(wait).await;
+                match check_due_projects() {
+                    NextLook::After(wait) => timer(wait).await,
+                    // Started or not, the next look finds where the modules stand.
+                    NextLook::OnceModulesStart => drop(module_host_ready().await),
+                }
             }
         });
     });

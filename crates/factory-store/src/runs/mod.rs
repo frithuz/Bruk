@@ -15,6 +15,14 @@ use crate::runs::registry::runner_registry;
 use crate::secrets::secrets;
 use crate::state::core;
 
+/// Waits until every event of a run's history saved so far has reached the database. Runs'
+/// histories are written on a thread of their own; Bruk waits for them as it quits, and tests
+/// wait for them before reading a history back. Never call it holding a database's lock: the
+/// writer needs it.
+pub fn flush_run_history() {
+    history::flush();
+}
+
 /// Deletes the run folders in the Bruk folder's `runs/` older than Settings › Advanced › Log
 /// retention, on a background thread at startup. A folder whose worktree has to stay (see
 /// [`sweep_run_folders`]) stays with it, and so does a run that is still going. A run whose

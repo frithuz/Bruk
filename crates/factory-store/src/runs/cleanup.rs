@@ -868,11 +868,15 @@ mod tests {
             sweep_run_folders(&sweep, |run_id| run_id == "run-live")
         };
 
+        // The sweeps' times count from when the folders were made, as the file system has it,
+        // rather than from the clock now: `runs/` changed last when `notes.txt` went in.
+        let made = fs::metadata(&runs).unwrap().modified().unwrap();
+
         // Nothing is old enough yet.
-        assert_eq!(sweep_at(SystemTime::now()), RunFolderSweepReport::default());
+        assert_eq!(sweep_at(made), RunFolderSweepReport::default());
         assert!(runs.join("run-plain").is_dir());
 
-        let mut report = sweep_at(SystemTime::now() + Duration::from_secs(31 * 24 * 60 * 60));
+        let mut report = sweep_at(made + Duration::from_secs(31 * 24 * 60 * 60));
         report.removed.sort();
         report.kept.sort();
         assert_eq!(

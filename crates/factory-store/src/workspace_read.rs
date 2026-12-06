@@ -8,7 +8,8 @@
 //! the snapshots modules get happens on their thread, when they ask.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    rc::Rc,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -157,16 +158,15 @@ fn selection_key() -> SelectionKey {
     }
 }
 
-thread_local! {
-    static RECAPTURE_PENDING: Cell<bool> = const { Cell::new(false) };
-}
-
 /// Keeps the copy of the window modules read up to date as the window changes, and draws the modules' views that show
 /// again when the selected project, page, run, step or the run's progress changes. Call it once
 /// per window, from inside it.
 pub fn watch_window_for_module_views() {
     capture_window();
-    let last = std::rc::Rc::new(std::cell::RefCell::new(None::<SelectionKey>));
+    let last = Rc::new(RefCell::new(None::<SelectionKey>));
+    // Whether this window's copy is due to be taken again already. Each window keeps its own, so
+    // windows on the same engine thread (tests open several) don't put off each other's.
+    let recapture_pending = Rc::new(Cell::new(false));
     effect(move || {
         let key = selection_key();
         // Every change to a run's view, so the copy follows the run as it goes.
@@ -178,12 +178,13 @@ pub fn watch_window_for_module_views() {
             crate::module_views::redraw_shown_module_views();
             return;
         }
-        if RECAPTURE_PENDING.with(|pending| pending.replace(true)) {
+        if recapture_pending.replace(true) {
             return;
         }
+        let pending = Rc::clone(&recapture_pending);
         Owner::detached().run(|| {
-            set_timeout(RECAPTURE_DELAY, || {
-                RECAPTURE_PENDING.with(|pending| pending.set(false));
+            set_timeout(RECAPTURE_DELAY, move || {
+                pending.set(false);
                 capture_window();
             })
         });

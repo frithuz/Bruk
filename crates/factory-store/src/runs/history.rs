@@ -162,3 +162,53 @@ pub(crate) fn flush() {
             .unwrap_or_else(PoisonError::into_inner);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use factory_types::AgentProviderId;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn servers_ready(provider: &'static str) -> RunnerEvent {
+        RunnerEvent::McpServersReady {
+            provider: AgentProviderId::from_static(provider),
+            servers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn flushing_run_history_waits_for_every_event_saved_so_far() {
+        let temp = TempDir::new().unwrap();
+        let db = ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let project = db.register_project("api", &repo, "main", "").unwrap();
+        let db = Arc::new(Mutex::new(db));
+
+        save(
+            &db,
+            "run-1",
+            project.id,
+            vec![servers_ready("claude"), servers_ready("codex")],
+        );
+        save(&db, "run-1", project.id, vec![servers_ready("antigravity")]);
+        crate::flush_run_history();
+
+        let saved = db.lock().unwrap().list_run_events("run-1").unwrap();
+        let events: Vec<RunnerEvent> = saved
+            .iter()
+            .map(|saved| RunnerEvent::from_history_json(&saved.event_json).unwrap())
+            .collect();
+        assert_eq!(
+            events,
+            [
+                servers_ready("claude"),
+                servers_ready("codex"),
+                servers_ready("antigravity")
+            ]
+        );
+        let seqs: Vec<u64> = saved.iter().map(|saved| saved.seq).collect();
+        assert_eq!(seqs, [1, 2, 3]);
+    }
+}

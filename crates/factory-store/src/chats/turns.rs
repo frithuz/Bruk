@@ -25,7 +25,7 @@ use crate::chats::{
 use crate::dashboard::dashboard;
 use crate::inbox::inbox;
 use crate::inbox::setup::{McpProblemContext, close_notifications, post_mcp_notifications};
-use crate::jobs::spawn_blocking_task;
+use crate::jobs::forward_to_ui;
 use crate::mcp::McpServerError;
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::secrets::{Secrets, secrets};
@@ -556,25 +556,13 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
         reg.active.insert(chat_id.clone(), control.clone());
     }
 
-    // Pump turn events onto the store without blocking rendering; a burst of streamed text
-    // lands as one update.
-    let rx_shared = Arc::new(Mutex::new(rx));
+    // Pump turn events onto the store without blocking rendering: one thread waits on the turn's
+    // events (`forward_to_ui`), and each burst of them, streamed text included, lands as one
+    // update.
+    let events = forward_to_ui(rx);
     Owner::detached().run(|| {
         spawn(async move {
-            loop {
-                let rx_clone = rx_shared.clone();
-                let batch = spawn_blocking_task(move || {
-                    let guard = rx_clone.lock().ok()?;
-                    let first = guard.recv().ok()?;
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                    let mut batch = vec![first];
-                    batch.extend(guard.try_iter());
-                    Some(batch)
-                })
-                .await;
-                let Ok(Some(batch)) = batch else {
-                    break;
-                };
+            while let Some(batch) = events.next_batch().await {
                 let finished = batch
                     .iter()
                     .any(|event| matches!(event, ChatEvent::TurnFinished { .. }));

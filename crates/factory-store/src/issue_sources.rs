@@ -8,7 +8,7 @@
 //! the same settings form as a module's pane, and saved through the host, which checks it against
 //! the schema and the source. Every call that reaches a module runs on a worker thread.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use factory_config::ProjectSettings;
 use factory_module_api::{
@@ -16,20 +16,17 @@ use factory_module_api::{
     settings::{FieldProblem, SettingsMap, SettingsSchema},
 };
 pub use factory_modules::IssueSourceInfo;
-use factory_modules::{HOST_START_LIMIT, HostError, HostState, ModuleHost};
+use factory_modules::{HOST_START_LIMIT, HostError, HostState, HostWaitError, ModuleHost};
 use factory_types::{GITHUB_ISSUE_SOURCE, IssueSourceAuthMode, IssueSourceKind};
 use nsh_core::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    host::{SettingsSaves, module_host_slot},
+    host::{SettingsSaves, module_host_slot, when_module_host_ready},
     jobs::run_in_background,
     project_settings::project_settings,
     state::{Core, core},
 };
-
-/// How often the page looks again for the module host while it starts.
-const HOST_START_POLL: Duration = Duration::from_millis(250);
 
 /// The settings page of the active project's issue source.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -46,7 +43,8 @@ pub struct IssueSourcePage {
     /// Waiting for the module host, or for the source's schema.
     pub loading: bool,
     pub error: Option<String>,
-    host_waited: Duration,
+    /// The page waits for the module host to start, to read itself once it has.
+    waiting_for_host: bool,
 }
 
 impl IssueSourcePage {
@@ -301,20 +299,30 @@ pub fn load_issue_source_page() {
     let host = match module_host_slot().state() {
         HostState::Ready(host) => host,
         HostState::Starting => {
-            let waited = page_untracked().host_waited;
+            // Whichever project's page started the wait, the one shown reads itself once it ends.
+            let waiting = page_untracked().waiting_for_host;
             update_page(|page| {
                 fresh(page);
-                page.loading = waited < HOST_START_LIMIT;
-                page.host_waited = waited + HOST_START_POLL;
-                if !page.loading {
-                    page.error = Some(format!(
-                        "Bruk's modules didn't start within {}s.",
-                        HOST_START_LIMIT.as_secs()
-                    ));
-                }
+                page.loading = true;
+                page.waiting_for_host = true;
             });
-            if waited < HOST_START_LIMIT {
-                Owner::detached().run(|| set_timeout(HOST_START_POLL, load_issue_source_page));
+            // One wait at a time, for up to [`HOST_START_LIMIT`]: the page reads itself as soon
+            // as the host is up.
+            if !waiting {
+                when_module_host_ready(|started| match started {
+                    Err(HostWaitError::TimedOut(limit)) => update_page(|page| {
+                        page.waiting_for_host = false;
+                        page.loading = false;
+                        page.error = Some(format!(
+                            "Bruk's modules didn't start within {}s.",
+                            limit.as_secs()
+                        ));
+                    }),
+                    _ => {
+                        update_page(|page| page.waiting_for_host = false);
+                        load_issue_source_page();
+                    }
+                });
             }
             return;
         }
@@ -333,7 +341,6 @@ pub fn load_issue_source_page() {
         fresh(page);
         page.loading = true;
         page.error = None;
-        page.host_waited = Duration::ZERO;
     });
     let id = source.clone();
     let project_id = issue_project.id;

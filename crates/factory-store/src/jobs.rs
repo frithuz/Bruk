@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use nsh_core::prelude::*;
@@ -78,16 +78,78 @@ pub(crate) fn spawn_blocking_task<T: Send + 'static>(
 /// Runs `work` on a worker thread and `done` with its answer on the UI thread, or with
 /// [`WorkerPanicked`] if the work panicked, so whatever the caller set while it waited (a busy
 /// flag, a save in progress) is always cleared. The job belongs to no view: it finishes even if
-/// the view that started it has gone.
+/// the view that started it has gone. It counts as running for [`wait_for_background_jobs`]
+/// until `done` has returned.
 pub(crate) fn run_in_background<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     done: impl FnOnce(Result<T, WorkerPanicked>) + 'static,
 ) {
+    let job = BackgroundJob::start();
     Owner::detached().run(|| {
         spawn(async move {
+            let _job = job;
             done(spawn_blocking_task(work).await);
         });
     });
+}
+
+/// How many background jobs ([`run_in_background`]) are running in the process, for
+/// [`wait_for_background_jobs`].
+struct BackgroundJobs {
+    running: Mutex<usize>,
+    /// Signalled when the last job running ends.
+    idle: Condvar,
+}
+
+static BACKGROUND_JOBS: BackgroundJobs = BackgroundJobs {
+    running: Mutex::new(0),
+    idle: Condvar::new(),
+};
+
+fn running_jobs() -> MutexGuard<'static, usize> {
+    BACKGROUND_JOBS
+        .running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A background job running, from [`BackgroundJob::start`] until it's dropped: once its answer
+/// has been applied on the UI thread, or with its task, when the app that ran it has gone.
+#[must_use = "the job counts as running until this is dropped"]
+pub(crate) struct BackgroundJob(());
+
+impl BackgroundJob {
+    pub(crate) fn start() -> Self {
+        *running_jobs() += 1;
+        Self(())
+    }
+}
+
+impl Drop for BackgroundJob {
+    fn drop(&mut self) {
+        let mut running = running_jobs();
+        *running = running.saturating_sub(1);
+        if *running == 0 {
+            BACKGROUND_JOBS.idle.notify_all();
+        }
+    }
+}
+
+/// Waits until no background job is running: every piece of work started on a worker thread with
+/// its answer to apply on the UI thread (an agent's status check, a settings page read or saved,
+/// secrets deleted, a wait for Bruk's agents to start) has finished and had its answer applied,
+/// and so have the jobs those answers started. Runs, chat turns, and installs and sign-ins being
+/// followed aren't such jobs. Every Bruk open in the process counts, so tests that open several
+/// side by side wait for them all. For tests, to settle what a change started before looking at
+/// what it did. Call it off the UI thread, where the answers are applied.
+pub fn wait_for_background_jobs() {
+    let mut running = running_jobs();
+    while *running > 0 {
+        running = BACKGROUND_JOBS
+            .idle
+            .wait(running)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 /// The usual background job on a piece of state, run with [`run_in_background`]: `start` marks
@@ -154,6 +216,12 @@ impl<T> ThreadChannelTx<T> {
             waker.wake();
         }
         true
+    }
+
+    /// Whether nothing takes what's sent any more: the channel was closed or its receiver has
+    /// gone.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.lock().expect("channel lock poisoned").closed
     }
 
     pub(crate) fn close(&self) {

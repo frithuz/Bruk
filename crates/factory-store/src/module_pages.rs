@@ -11,27 +11,23 @@
 //! Every call that reaches a module runs on a worker thread and its answer is applied on the UI
 //! thread. Reading the list doesn't reach a module, so it is read where it is shown.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 
 use factory_module_api::settings::{
     FieldProblem, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema,
 };
 pub use factory_modules::ModuleInfo;
-use factory_modules::{HOST_START_LIMIT, HostError, HostState, HostWaitError, ModuleHost};
+use factory_modules::{HostError, HostState, HostWaitError, ModuleHost};
 use factory_secrets::{InternalPurpose, SecretKind};
 use factory_types::ProviderLabel;
 use nsh_core::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    host::{SettingsSaves, module_host_slot},
+    host::{SettingsSaves, module_host_slot, when_module_host_ready},
     jobs::{WorkerPanicked, run_in_background},
     secrets::secrets,
 };
-
-/// How often the page looks again for the module host while it starts, for up to
-/// [`HOST_START_LIMIT`].
-const HOST_START_POLL: Duration = Duration::from_millis(250);
 
 /// What Settings › Modules shows.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -48,7 +44,8 @@ pub struct ModulesPage {
     pub selected: Option<String>,
     /// Each module's settings pane, and what turning it on or off is doing, by module id.
     pub panes: BTreeMap<String, ModulePane>,
-    host_waited: Duration,
+    /// The page waits for the module host to start, to read the list once it has.
+    waiting_for_host: bool,
 }
 
 impl ModulesPage {
@@ -156,21 +153,27 @@ pub fn load_modules_page() {
     let host = match host() {
         Ok(host) => host,
         Err((true, reason)) => {
-            let waited = page_untracked().host_waited;
-            if waited >= HOST_START_LIMIT {
-                update_page(|page| {
-                    page.loading = false;
-                    page.unavailable = Some(HostWaitError::TimedOut(HOST_START_LIMIT).to_string());
-                    page.host_waited = Duration::ZERO;
-                });
-                return;
-            }
+            let waiting = page_untracked().waiting_for_host;
             update_page(|page| {
                 page.loading = true;
                 page.unavailable = Some(reason);
-                page.host_waited = waited + HOST_START_POLL;
+                page.waiting_for_host = true;
             });
-            Owner::detached().run(|| set_timeout(HOST_START_POLL, load_modules_page));
+            // One wait at a time, for up to [`factory_modules::HOST_START_LIMIT`]: the list is
+            // read as soon as the host is up.
+            if !waiting {
+                when_module_host_ready(|started| match started {
+                    Err(err @ HostWaitError::TimedOut(_)) => update_page(|page| {
+                        page.waiting_for_host = false;
+                        page.loading = false;
+                        page.unavailable = Some(err.to_string());
+                    }),
+                    _ => {
+                        update_page(|page| page.waiting_for_host = false);
+                        load_modules_page();
+                    }
+                });
+            }
             return;
         }
         Err((false, reason)) => {
@@ -195,7 +198,6 @@ pub fn load_modules_page() {
     update_page(|page| {
         page.loading = false;
         page.unavailable = None;
-        page.host_waited = Duration::ZERO;
         page.modules = modules;
         page.failures = failures;
         // A module that went away (another Bruk folder's host) takes its pane with it.

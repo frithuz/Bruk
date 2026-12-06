@@ -47,7 +47,9 @@ use crate::chats::{CHAT_PRUNING, ChatMcpOffer, chat_registry, remove_deleted_cha
 use crate::demo::demo_mode_switch_waits;
 use crate::inbox::permissions::{PermissionContext, permission_attention_request};
 use crate::inbox::setup::AGENTS_MOVED_ID;
-use crate::jobs::{WorkerPanicked, flatten_worker_result, forward_to_ui, spawn_blocking_task};
+use crate::jobs::{
+    BackgroundJob, WorkerPanicked, flatten_worker_result, forward_to_ui, spawn_blocking_task,
+};
 use crate::mcp::McpServerError;
 use crate::quit::QUIT_GRACE;
 use crate::runs::registry::{
@@ -3623,6 +3625,32 @@ fn a_worker_that_panics_still_answers_so_what_waits_on_it_can_finish() {
         panic!("a bug in the work")
     }));
     assert_eq!(answer, Err(WorkerPanicked));
+}
+
+/// Tests can wait for the background jobs running to settle: at once when none is, and until the
+/// last one running has ended, however many there are.
+#[test]
+fn waiting_for_background_jobs_lasts_until_the_last_one_running_ends() {
+    crate::wait_for_background_jobs();
+    let first = BackgroundJob::start();
+    let second = BackgroundJob::start();
+    let (settled, has_settled) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        crate::wait_for_background_jobs();
+        settled.send(()).unwrap();
+    });
+    let pause = std::time::Duration::from_millis(100);
+    assert!(has_settled.recv_timeout(pause).is_err(), "two jobs run");
+    drop(first);
+    assert!(
+        has_settled.recv_timeout(pause).is_err(),
+        "one job still runs"
+    );
+    drop(second);
+    has_settled
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the wait ends with the last job");
+    waiter.join().unwrap();
 }
 
 #[test]

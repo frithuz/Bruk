@@ -21,13 +21,17 @@
 //! kept with it. A value saved on the page that its field no longer offers stays saved, and the
 //! page says what sessions use instead (BRUK-158).
 //! Installs and sign-ins are followed while they run:
-//! their progress, the page to sign in at and the device code are read every quarter second.
+//! their progress, the page to sign in at and the device code show as the module reports them,
+//! and a sign-in's time left every second.
 //! Pages are kept in a signal of their own, so following an install doesn't draw the rest of the
 //! app again.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::pin,
     sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
+    task::Poll,
     time::Duration,
 };
 
@@ -51,19 +55,18 @@ use nsh_core::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    host::{SettingsSaves, module_host_slot},
-    jobs::{WorkerPanicked, catch_worker_panic, run_in_background},
+    host::{SettingsSaves, module_host_slot, when_module_host_ready},
+    jobs::{
+        ThreadChannelRx, ThreadChannelTx, WorkerPanicked, catch_worker_panic, run_in_background,
+        thread_channel,
+    },
     preferences::preferences_window,
     secrets::secrets,
     state::{Core, core},
 };
 
-/// How often a running install or sign-in is read again.
-const FOLLOW_EVERY: Duration = Duration::from_millis(250);
-
-/// How often a page, or an agent's check at launch, looks again for the module host while it
-/// starts. It waits up to [`HOST_START_LIMIT`], as runs and chats do.
-const HOST_START_POLL: Duration = Duration::from_millis(250);
+/// How often a running sign-in's page is drawn again while it reports nothing, for its time left.
+const COUNTDOWN_EVERY: Duration = Duration::from_secs(1);
 
 /// A module-backed agent's settings page.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -89,7 +92,8 @@ pub struct AgentModulePage {
     pub feedback: Option<String>,
     /// A check the user asked for hasn't answered yet, so the answer that lands says what it found.
     explicit_check: bool,
-    host_waited: Duration,
+    /// The page waits for the module host to start, to read itself once it has.
+    waiting_for_host: bool,
 }
 
 impl AgentModulePage {
@@ -251,25 +255,29 @@ pub fn load_agent_module_page(provider: &AgentProviderId) {
     let host = match host_for(provider) {
         Ok(host) => host,
         Err(Unavailable::Starting(reason)) => {
-            let waited = page_untracked(provider).host_waited;
-            if waited >= HOST_START_LIMIT {
-                // Try Again waits the whole time again.
-                update_page(provider, |page| {
-                    page.loading = false;
-                    page.unavailable = Some(HostWaitError::TimedOut(HOST_START_LIMIT).to_string());
-                    page.host_waited = Duration::ZERO;
-                });
-                return;
-            }
+            let waiting = page_untracked(provider).waiting_for_host;
             update_page(provider, |page| {
                 page.loading = true;
                 page.unavailable = Some(reason);
-                page.host_waited = waited + HOST_START_POLL;
+                page.waiting_for_host = true;
             });
-            let provider = provider.clone();
-            Owner::detached().run(|| {
-                set_timeout(HOST_START_POLL, move || load_agent_module_page(&provider));
-            });
+            // One wait at a time: asked to read itself again meanwhile (Check Again), the page
+            // still reads itself once the host is up, and waits the whole [`HOST_START_LIMIT`].
+            if !waiting {
+                let provider = provider.clone();
+                when_module_host_ready(move |started| match started {
+                    // Try Again waits the whole time again.
+                    Err(err @ HostWaitError::TimedOut(_)) => update_page(&provider, |page| {
+                        page.waiting_for_host = false;
+                        page.loading = false;
+                        page.unavailable = Some(err.to_string());
+                    }),
+                    _ => {
+                        update_page(&provider, |page| page.waiting_for_host = false);
+                        load_agent_module_page(&provider);
+                    }
+                });
+            }
             return;
         }
         Err(Unavailable::Missing(reason)) => {
@@ -283,7 +291,6 @@ pub fn load_agent_module_page(provider: &AgentProviderId) {
     update_page(provider, |page| {
         page.loading = true;
         page.unavailable = None;
-        page.host_waited = Duration::ZERO;
     });
     let id = provider.clone();
     let provider = provider.clone();
@@ -516,33 +523,27 @@ pub fn check_agent_module_status(provider: &AgentProviderId) {
     check_status(provider, true);
 }
 
-/// Checks an agent at launch through its module, once the module host has
-/// started.
+/// Checks an agent at launch through its module, as soon as the module host has started. It
+/// waits up to [`HOST_START_LIMIT`], as runs and chats do.
 pub(crate) fn check_agent_module_on_launch(provider: &AgentProviderId) {
-    check_when_host_starts(provider, Duration::ZERO);
-}
-
-fn check_when_host_starts(provider: &AgentProviderId, waited: Duration) {
-    match host_for(provider) {
-        Err(Unavailable::Starting(_)) if waited < HOST_START_LIMIT => {
-            let provider = provider.clone();
-            Owner::detached().run(|| {
-                set_timeout(HOST_START_POLL, move || {
-                    check_when_host_starts(&provider, waited + HOST_START_POLL)
-                });
-            });
-        }
+    if !matches!(host_for(provider), Err(Unavailable::Starting(_))) {
+        refresh_agent_module_status(provider);
+        return;
+    }
+    let provider = provider.clone();
+    when_module_host_ready(move |started| match started {
         // The agent's row says why it wasn't checked.
-        Err(Unavailable::Starting(_)) => record_check(
-            provider,
+        Err(err @ HostWaitError::TimedOut(_)) => record_check(
+            &provider,
             AgentModuleCheck::CheckFailed {
-                message: HostWaitError::TimedOut(HOST_START_LIMIT).to_string(),
+                message: err.to_string(),
             },
             Offered::default(),
             false,
         ),
-        _ => refresh_agent_module_status(provider),
-    }
+        // Checked now, or waiting again for the host of a Bruk folder opened meanwhile.
+        _ => check_agent_module_on_launch(&provider),
+    });
 }
 
 fn check_status(provider: &AgentProviderId, explicit: bool) {
@@ -974,14 +975,25 @@ pub fn run_agent_module_action(provider: &AgentProviderId, action_id: &str) {
 struct Followed<T> {
     progress: Mutex<Option<ProgressReport>>,
     result: Mutex<Option<Result<T, WorkerPanicked>>>,
+    /// Wakes [`follow`] on the UI thread to show what changed.
+    changed: ThreadChannelTx<()>,
 }
 
 impl<T> Followed<T> {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    /// What a call reports, and what [`follow`] waits on to show it.
+    fn new() -> (Arc<Self>, ThreadChannelRx<()>) {
+        let (changed, changes) = thread_channel();
+        let followed = Arc::new(Self {
             progress: Mutex::new(None),
             result: Mutex::new(None),
-        })
+            changed,
+        });
+        (followed, changes)
+    }
+
+    /// Wakes [`follow`] on the UI thread to show what changed.
+    fn wake(&self) {
+        self.changed.send(());
     }
 
     fn take_result(&self) -> Option<Result<T, WorkerPanicked>> {
@@ -1008,14 +1020,18 @@ impl<T: Send> ProgressSink for FollowedProgress<T> {
             .progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(report);
+        self.0.wake();
     }
 }
 
-/// Runs `work` on a worker thread, calls `tick` on the UI thread every [`FOLLOW_EVERY`] while
-/// it runs, and `done` with its answer, or with [`WorkerPanicked`] if the work panicked, so the
-/// install or sign-in the page shows ends either way.
+/// Runs `work` on a worker thread, calls `tick` on the UI thread each time it reports something
+/// ([`Followed::wake`]) while it runs, and, with `countdown`, every [`COUNTDOWN_EVERY`] too, for
+/// the time left that the page shows. Then `done` with its answer, or with [`WorkerPanicked`] if
+/// the work panicked, so the install or sign-in the page shows ends either way.
 fn follow<T: Send + 'static>(
     followed: Arc<Followed<T>>,
+    changes: ThreadChannelRx<()>,
+    countdown: bool,
     work: impl FnOnce() -> T + Send + 'static,
     tick: impl Fn(&Followed<T>) + 'static,
     done: impl FnOnce(Result<T, WorkerPanicked>) + 'static,
@@ -1026,6 +1042,7 @@ fn follow<T: Send + 'static>(
         .spawn(move || {
             let result = catch_worker_panic(work);
             *worker.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+            worker.wake();
         });
     if let Err(err) = spawned {
         log::warn!(target: "bruk::modules", "agent_page.worker_failed error={err}");
@@ -1034,7 +1051,11 @@ fn follow<T: Send + 'static>(
     Owner::detached().run(|| {
         spawn(async move {
             loop {
-                timer(FOLLOW_EVERY).await;
+                if countdown {
+                    changed_within(&changes, COUNTDOWN_EVERY).await;
+                } else {
+                    changes.next_batch().await;
+                }
                 tick(&followed);
                 if let Some(result) = followed.take_result() {
                     done(result);
@@ -1043,6 +1064,21 @@ fn follow<T: Send + 'static>(
             }
         });
     });
+}
+
+/// Waits for something sent on `changes`, or for `limit` on the engine's clock, whichever comes
+/// first.
+async fn changed_within(changes: &ThreadChannelRx<()>, limit: Duration) {
+    let mut changed = pin!(changes.next_batch());
+    let mut passed = pin!(timer(limit));
+    std::future::poll_fn(|cx| {
+        if changed.as_mut().poll(cx).is_ready() || passed.as_mut().poll(cx).is_ready() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// The install, update or update check running for each agent, to cancel it.
@@ -1071,13 +1107,15 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(provider.as_str().to_owned(), cancel.clone());
-    let followed = Followed::new();
+    let (followed, changes) = Followed::new();
     let sink = FollowedProgress(followed.clone());
     let id = provider.clone();
     let ticking = provider.clone();
     let provider = provider.clone();
     follow(
         followed,
+        changes,
+        false,
         move || host.install_or_update(id.as_str(), request, &sink, &cancel),
         move |followed| {
             let progress = followed.progress();
@@ -1204,16 +1242,38 @@ fn apply_install_change(provider: &AgentProviderId, result: Result<InstallStatus
 /// Pages a sign-in asked to have opened, waiting for the UI thread to open them.
 static PAGES_TO_OPEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// What wakes each sign-in being followed ([`follow`]), which opens the pages waiting on the UI
+/// thread.
+static SIGN_INS_FOLLOWED: Mutex<Vec<ThreadChannelTx<()>>> = Mutex::new(Vec::new());
+
 /// What the module host opens sign-in pages with: Bruk's UI, through the same call as every other
-/// link Bruk opens. The host has already checked the URL and opens each page once.
+/// link Bruk opens. The host has already checked the URL and opens each page once. The page waits
+/// for the UI thread, which the sign-ins being followed are woken to open it on at once.
 pub(crate) fn browser_opener() -> Arc<dyn BrowserOpener> {
     Arc::new(|url: &str| -> Result<(), String> {
         PAGES_TO_OPEN
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(url.to_owned());
+        for sign_in in SIGN_INS_FOLLOWED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            sign_in.send(());
+        }
         Ok(())
     })
+}
+
+/// Has the pages a sign-in asks to have opened wake the sign-in that `changed` wakes, while it is
+/// followed: until the receiver of `changed` goes.
+fn open_pages_for(changed: &ThreadChannelTx<()>) {
+    let mut followed = SIGN_INS_FOLLOWED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    followed.retain(|sign_in| !sign_in.is_closed());
+    followed.push(changed.clone());
 }
 
 fn open_pages_waiting() {
@@ -1306,17 +1366,22 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
         page.feedback = None;
     });
     let watcher = host.clone();
-    let followed = Followed::new();
+    let (followed, changes) = Followed::new();
+    // Each page the sign-in asks to have opened, and each thing it shows, wakes it.
+    open_pages_for(&followed.changed);
+    let events = followed.clone();
     let id = provider.clone();
     let ticking = provider.clone();
     let provider = provider.clone();
     follow(
         followed,
+        changes,
+        true,
         move || {
             host.sign_in(
                 id.as_str(),
                 request,
-                &|_: AuthEvent| {},
+                &|_: AuthEvent| events.wake(),
                 &CancelToken::new(),
             )
         },
@@ -1958,5 +2023,55 @@ mod tests {
         assert_eq!(err.to_string(), "Bruk hit an unexpected error");
         assert!(!err.is_cancelled());
         assert!(!is_timeout(&err));
+    }
+
+    /// Whether something was sent on `changes` since it was last read, without waiting.
+    fn woken(changes: &ThreadChannelRx<()>) -> bool {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        matches!(
+            pin!(changes.next_batch()).poll(&mut cx),
+            Poll::Ready(Some(_))
+        )
+    }
+
+    /// An install's follow is woken by each report of its progress, to show it then, rather than
+    /// reading it again every so often.
+    #[test]
+    fn each_report_of_an_installs_progress_wakes_its_follow() {
+        let (followed, changes) = Followed::<()>::new();
+        assert!(!woken(&changes));
+        let report = ProgressReport::bytes("Downloading Claude 1.2.0", 10, Some(100));
+        FollowedProgress(Arc::clone(&followed)).report(report.clone());
+        assert!(woken(&changes));
+        assert_eq!(followed.progress(), Some(report));
+        assert!(!woken(&changes), "a report wakes it once");
+    }
+
+    /// A page a sign-in asks to have opened wakes the sign-ins being followed at once, so it opens
+    /// on the UI thread right away, and a sign-in no longer followed is let go.
+    #[test]
+    fn a_page_a_sign_in_asks_to_open_wakes_the_sign_ins_followed() {
+        const LOGIN: &str = "https://claude.ai/oauth/authorize?from=wake-test";
+        let (followed, changes) = Followed::<()>::new();
+        open_pages_for(&followed.changed);
+        browser_opener().open(LOGIN).unwrap();
+        assert!(woken(&changes));
+        let waiting = std::mem::take(&mut *PAGES_TO_OPEN.lock().unwrap());
+        assert!(waiting.iter().any(|url| url == LOGIN), "{waiting:?}");
+
+        // Followed no longer, it's let go once the next sign-in is followed.
+        drop(changes);
+        let (next, next_changes) = Followed::<()>::new();
+        open_pages_for(&next.changed);
+        assert!(
+            !SIGN_INS_FOLLOWED
+                .lock()
+                .unwrap()
+                .iter()
+                .any(ThreadChannelTx::is_closed)
+        );
+        browser_opener().open(LOGIN).unwrap();
+        assert!(woken(&next_changes));
+        PAGES_TO_OPEN.lock().unwrap().retain(|url| url != LOGIN);
     }
 }

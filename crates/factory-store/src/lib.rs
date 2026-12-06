@@ -138,6 +138,7 @@ pub use issue_sources::{
     issue_source_qualifiers, issue_source_unavailable, issue_sources, load_issue_source_page,
     set_issue_source_setting,
 };
+pub use jobs::wait_for_background_jobs;
 pub use machines::{
     add_machine, disconnect_machine, machines, machines_add_drawer_open, machines_changes_expanded,
     machines_fleet, machines_settings_open, machines_update_cores_open, open_machine_in_terminal,
@@ -227,6 +228,7 @@ pub use run_form::{
     set_run_form_issue_search, set_run_form_value, start_run_from_form, workflow_switched_off,
     workflow_switched_off_message,
 };
+pub use runs::flush_run_history;
 pub use runs::held_back::{
     BranchHold, QueueWait, WorkflowHold, active_workflow_editor_branch_holds,
     active_workflow_editor_hold, project_auto_starts_work, watch_held_back_work,

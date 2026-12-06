@@ -4,16 +4,17 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
 };
 
 use factory_module_api::settings::SettingsMap;
-use factory_modules::{HostState, ModuleHostSlot};
+use factory_modules::{HOST_START_LIMIT, HostState, HostWaitError, ModuleHost, ModuleHostSlot};
 use factory_types::AgentProviderId;
 use factory_workflows::{BrukCatalog, ModuleDefinitions};
 use nsh_core::prelude::*;
 
+use crate::jobs::{WorkerPanicked, run_in_background, spawn_blocking_task};
 use crate::secrets::secrets;
 use crate::state::core;
 
@@ -209,6 +210,33 @@ pub fn module_host() -> Option<Arc<factory_modules::ModuleHost>> {
     module_host_slot().current()
 }
 
+/// Runs `then` on the UI thread once the module host has started, with the host, or once it
+/// can't give one, with why: it didn't start, nothing is starting one, or it was still starting
+/// after [`HOST_START_LIMIT`], as long as runs and chats wait for it. A worker thread waits for the
+/// host ([`ModuleHostSlot::wait`]), so `then` runs as soon as it is up. Call it on the UI thread.
+pub(crate) fn when_module_host_ready(
+    then: impl FnOnce(Result<Arc<ModuleHost>, HostWaitError>) + 'static,
+) {
+    let slot = module_host_slot();
+    run_in_background(
+        move || slot.wait(HOST_START_LIMIT, &|| false),
+        move |started| then(started.unwrap_or_else(wait_panicked)),
+    );
+}
+
+/// [`when_module_host_ready`] for a task on the UI thread to await.
+pub(crate) async fn module_host_ready() -> Result<Arc<ModuleHost>, HostWaitError> {
+    let slot = module_host_slot();
+    spawn_blocking_task(move || slot.wait(HOST_START_LIMIT, &|| false))
+        .await
+        .unwrap_or_else(wait_panicked)
+}
+
+/// What a wait for the host whose worker panicked gives.
+fn wait_panicked(panicked: WorkerPanicked) -> Result<Arc<ModuleHost>, HostWaitError> {
+    Err(HostWaitError::Failed(panicked.to_string()))
+}
+
 /// Checks each added agent through its module on a background thread once the module host has
 /// started, without blocking GUI startup.
 pub(crate) fn check_agents_async() {
@@ -227,21 +255,52 @@ pub(crate) fn check_agents_async() {
     }
 }
 
+/// How long [`SettingsSaves::wait_for`] waits for values queued to be taken to be saved, in case
+/// the save meant to take them ended without doing so.
+const QUEUED_SAVE_LIMIT: Duration = Duration::from_secs(5);
+
 /// Settings saved through the module host on worker threads: one at a time, so they land in the
 /// order they were made, and only the newest values of each `K` waiting, so saves that overtake
 /// each other still leave the newest values stored. Each Bruk keeps its own, as it keeps its own
 /// host: the values one Bruk waits to save are never another's to save through its host.
 pub(crate) struct SettingsSaves<K> {
-    pending: Mutex<BTreeMap<K, SettingsMap>>,
-    saving: Mutex<()>,
+    state: Mutex<SaveState<K>>,
+    /// Signalled when a save has been written.
+    changed: Condvar,
+}
+
+struct SaveState<K> {
+    /// The newest values waiting to be saved, by key.
+    pending: BTreeMap<K, SettingsMap>,
+    /// A save taken off `pending` is being written.
+    writing: bool,
 }
 
 impl<K> Default for SettingsSaves<K> {
     fn default() -> Self {
         Self {
-            pending: Mutex::new(BTreeMap::new()),
-            saving: Mutex::new(()),
+            state: Mutex::new(SaveState {
+                pending: BTreeMap::new(),
+                writing: false,
+            }),
+            changed: Condvar::new(),
         }
+    }
+}
+
+/// Marks the save being written as done once it ends, however it ends (a panic in it included).
+struct Written<'a, K>(&'a SettingsSaves<K>);
+
+impl<K> Drop for Written<'_, K> {
+    fn drop(&mut self) {
+        self.0.lock().writing = false;
+        self.0.changed.notify_all();
+    }
+}
+
+impl<K> SettingsSaves<K> {
+    fn lock(&self) -> MutexGuard<'_, SaveState<K>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -249,10 +308,7 @@ impl<K: Ord> SettingsSaves<K> {
     /// Keeps `values` as the newest to save for `key`, in place of any still waiting. Then
     /// [`save_newest`](Self::save_newest) on a worker thread saves them.
     pub(crate) fn queue(&self, key: K, values: SettingsMap) {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, values);
+        self.lock().pending.insert(key, values);
     }
 
     /// Saves the newest values waiting for `key` with `save`, once the saves before it have
@@ -262,30 +318,169 @@ impl<K: Ord> SettingsSaves<K> {
         key: &K,
         save: impl FnOnce(&SettingsMap) -> Result<(), E>,
     ) -> Result<(), E> {
-        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-        let newest = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
-        newest.map_or(Ok(()), |values| save(&values))
+        let newest = {
+            let mut state = self.lock();
+            while state.writing {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            let newest = state.pending.remove(key);
+            state.writing = newest.is_some();
+            newest
+        };
+        let Some(values) = newest else {
+            return Ok(());
+        };
+        let _written = Written(self);
+        save(&values)
     }
 
     /// Waits for the saves of `key` that are queued or being written, so work started right after
-    /// a change uses it. Gives up after a few seconds. On a worker thread.
+    /// a change uses it. Gives up on values nothing has taken to save after a few seconds. On a
+    /// worker thread.
     pub(crate) fn wait_for(&self, key: &K) {
-        for _ in 0..100 {
-            let pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains_key(key);
-            if !pending {
-                break;
+        self.wait_for_within(key, QUEUED_SAVE_LIMIT);
+    }
+
+    /// [`wait_for`](Self::wait_for), giving up on values nothing has taken to save after
+    /// `limit`. A save being written is waited for in full.
+    fn wait_for_within(&self, key: &K, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        let mut state = self.lock();
+        loop {
+            if state.writing {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            } else if state.pending.contains_key(key) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return;
+                }
+                state = self
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            } else {
+                return;
             }
-            std::thread::sleep(Duration::from_millis(50));
         }
-        // A save taken off the queue is written while this is held.
-        drop(self.saving.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn values(effort: &str) -> SettingsMap {
+        SettingsMap::from([("effort".to_owned(), json!(effort))])
+    }
+
+    #[test]
+    fn only_the_newest_values_waiting_for_a_key_are_saved() {
+        let saves = SettingsSaves::<String>::default();
+        saves.queue("claude".to_owned(), values("low"));
+        saves.queue("claude".to_owned(), values("high"));
+        let mut saved = Vec::new();
+        let save = |values: &SettingsMap| -> Result<(), ()> {
+            saved.push(values.clone());
+            Ok(())
+        };
+        saves.save_newest(&"claude".to_owned(), save).unwrap();
+        // The save queued for the first values finds the newest taken already.
+        saves
+            .save_newest(&"claude".to_owned(), |_| -> Result<(), ()> {
+                panic!("nothing is left to save")
+            })
+            .unwrap();
+        assert_eq!(saved, [values("high")]);
+    }
+
+    #[test]
+    fn waiting_for_a_key_with_nothing_queued_returns_at_once() {
+        let saves = SettingsSaves::<String>::default();
+        let began = Instant::now();
+        saves.wait_for(&"claude".to_owned());
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn waiting_for_a_key_lasts_until_its_queued_values_are_written() {
+        let saves = Arc::new(SettingsSaves::<String>::default());
+        saves.queue("claude".to_owned(), values("high"));
+        let (release, released) = mpsc::channel::<()>();
+        let (written, was_written) = mpsc::channel();
+        let saver = thread::spawn({
+            let saves = Arc::clone(&saves);
+            move || {
+                released.recv().unwrap();
+                saves
+                    .save_newest(&"claude".to_owned(), |values| -> Result<(), ()> {
+                        // Still being written, so the wait goes on.
+                        thread::sleep(Duration::from_millis(100));
+                        written.send(values.clone()).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        });
+        let waiter = thread::spawn({
+            let saves = Arc::clone(&saves);
+            move || saves.wait_for(&"claude".to_owned())
+        });
+        thread::sleep(Duration::from_millis(100));
+        assert!(!waiter.is_finished(), "the values haven't been taken");
+        release.send(()).unwrap();
+        waiter.join().unwrap();
+        assert_eq!(was_written.try_recv(), Ok(values("high")));
+        saver.join().unwrap();
+    }
+
+    #[test]
+    fn waiting_gives_up_on_values_nothing_takes_to_save() {
+        let saves = SettingsSaves::<String>::default();
+        saves.queue("claude".to_owned(), values("high"));
+        let began = Instant::now();
+        saves.wait_for_within(&"claude".to_owned(), Duration::from_millis(150));
+        assert!(began.elapsed() >= Duration::from_millis(150));
+        // Another key's queued values aren't waited for.
+        let began = Instant::now();
+        saves.wait_for_within(&"codex".to_owned(), Duration::from_secs(30));
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_save_that_panics_still_lets_the_next_one_and_the_waits_go_on() {
+        let saves = Arc::new(SettingsSaves::<String>::default());
+        saves.queue("claude".to_owned(), values("high"));
+        let panicked = thread::spawn({
+            let saves = Arc::clone(&saves);
+            move || {
+                saves
+                    .save_newest(&"claude".to_owned(), |_| -> Result<(), ()> {
+                        panic!("a bug in the save")
+                    })
+                    .unwrap();
+            }
+        })
+        .join();
+        assert!(panicked.is_err());
+        let began = Instant::now();
+        saves.wait_for(&"claude".to_owned());
+        saves.queue("claude".to_owned(), values("low"));
+        assert_eq!(
+            saves.save_newest(&"claude".to_owned(), |_| -> Result<(), ()> { Ok(()) }),
+            Ok(())
+        );
+        assert!(began.elapsed() < Duration::from_secs(1));
     }
 }
