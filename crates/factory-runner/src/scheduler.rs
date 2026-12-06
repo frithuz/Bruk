@@ -5,9 +5,11 @@
 //! it is in. [`advance`] takes a position and how its step ended and gives where the run goes on
 //! ([`Schedule`]): the steps to start, each at its new position, the loop attempts that begin on
 //! the way, or how the run ends. It follows the graph's edges: a step's way on, a loop's check
-//! passing, starting another attempt or running out, and the run's end. Coming out of a composite
-//! gives its outputs to the scope around it, and a step or block directly in a loop gives the
-//! attempt what its exit conditions read.
+//! passing, starting another attempt or running out, a branch's check taking the first of its
+//! cases whose conditions hold, or its `else:` (BRUK-173), and the run's end. Coming out of a
+//! composite gives its outputs to the scope around it, and a step or block directly in a loop, or
+//! in a branch directly in one, gives the attempt what its exit conditions read. The steps of the
+//! cases a branch doesn't take are skipped: the schedule says which, for the run view.
 //!
 //! A step that fails, or a loop that runs out of attempts, follows its failure edge (BRUK-170): to
 //! the nearest `on_failure:` handler outwards, which keeps the failure in the run's position while
@@ -22,12 +24,12 @@
 
 use std::collections::BTreeMap;
 
-use factory_types::{ExitField, ExitOperator, LoopRepeatMode};
+use factory_types::{ExitOperator, LoopRepeatMode};
 use factory_workflows::{
-    definitions::{LoopExitConditionDef, LoopNodeDef},
+    definitions::{ConditionDef, ELSE_CASE, LoopNodeDef},
     graph::{
-        EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT, HandlerThen, Handles, NodeId, NodeKind, RegionId,
-        RegionKind, RunEnd, WorkflowGraph,
+        BRANCH_CASE_OUTPUT, EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT, HandlerThen, Handles, NodeId,
+        NodeKind, RegionId, RegionKind, RunEnd, STATUS_OUTPUT, WorkflowGraph,
     },
     node_path::NodePath,
     run_hold::{HandledFailure, LoopAttempt, LoopStepCapture, RunPosition},
@@ -69,6 +71,17 @@ pub(crate) struct Schedule {
     /// What the run says on the way, in the transcript of the last step it started: a failure an
     /// `on_failure:` handler takes, or that a loop's attempt goes on past.
     pub(crate) notices: Vec<String>,
+    /// The steps the run skips on the way, in order (BRUK-173): those of the cases of the branches
+    /// it comes to that they don't take. Each is a step of the run view of its own.
+    pub(crate) skipped: Vec<Skip>,
+}
+
+/// A step a run skips: it is in a case of a branch that took another case, or none (BRUK-173).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Skip {
+    pub(crate) node: NodeId,
+    /// The branch's region.
+    pub(crate) branch: RegionId,
 }
 
 /// A step to start, at the run's position there.
@@ -192,6 +205,7 @@ pub(crate) fn resume(
         start,
         end: None,
         notices: Vec::new(),
+        skipped: Vec::new(),
     })
 }
 
@@ -230,15 +244,17 @@ pub(crate) fn advance(graph: &WorkflowGraph, position: RunPosition, end: StepEnd
             mover.fail(node, Failure::new(name, error))
         }
         StepEnd::Done { capture, outputs } => {
-            // What a person picked at a gate (BRUK-171) is for its loop's exit conditions too.
+            // What a person picked at a gate (BRUK-171) is for its loop's exit conditions too, as
+            // is everything else the step gives, a module step's own outputs included (BRUK-173).
             let choice = outputs.get(&format!("{id}.{GATE_CHOICE_OUTPUT}")).cloned();
-            mover.position.scope_mut().step_outputs.extend(outputs);
             let exit_code = capture.exit_code;
             let capture = LoopStepCapture {
                 choice,
                 ..loop_capture(capture)
             };
             mover.give_attempt(graph_node.region, id, capture);
+            mover.give_attempt_outputs(graph_node.region, &outputs);
+            mover.position.scope_mut().step_outputs.extend(outputs);
             if exit_code != 0 && graph.attempt_loop(node).is_some() {
                 let error = RunnerError::Process(format!(
                     "step '{name}' failed with exit code {exit_code}"
@@ -276,6 +292,7 @@ struct Mover<'g> {
     position: RunPosition,
     attempts: Vec<AttemptStart>,
     notices: Vec<String>,
+    skipped: Vec<Skip>,
     /// The failure the move carries, from the step or loop that failed until a handler takes it,
     /// a loop's attempt goes on past it, or the run fails with it.
     failure: Option<Failure>,
@@ -288,6 +305,7 @@ impl<'g> Mover<'g> {
             position,
             attempts: Vec::new(),
             notices: Vec::new(),
+            skipped: Vec::new(),
             failure: None,
         }
     }
@@ -298,6 +316,7 @@ impl<'g> Mover<'g> {
             start: Vec::new(),
             end: Some(end),
             notices: self.notices,
+            skipped: self.skipped,
         }
     }
 
@@ -313,8 +332,8 @@ impl<'g> Mover<'g> {
     }
 
     /// Moves the position from `from` (outside the graph when `None`) along an edge to `to`,
-    /// leaving and entering blocks on the way, and on from each loop check it comes to, until it
-    /// is at a step to start or at the run's end.
+    /// leaving and entering blocks on the way, and on from each loop or branch check it comes to,
+    /// until it is at a step to start or at the run's end.
     fn go(mut self, mut from: Option<NodeId>, mut to: EdgeTarget) -> Schedule {
         let graph = self.graph;
         loop {
@@ -369,22 +388,36 @@ impl<'g> Mover<'g> {
                 });
             }
             self.position.node = node.path.clone();
-            let NodeKind::LoopCheck(region) = node.kind else {
-                return Schedule {
-                    attempts: self.attempts,
-                    start: vec![Start {
-                        node: target,
-                        position: self.position,
-                    }],
-                    end: None,
-                    notices: self.notices,
-                };
-            };
             let edge = |kind: EdgeKind| {
                 graph
                     .edges_from(target)
                     .find(|edge| edge.kind == kind)
                     .map(|edge| edge.to)
+            };
+            let region = match node.kind {
+                NodeKind::LoopCheck(region) => region,
+                NodeKind::BranchCheck(branch) => {
+                    let taken = self.take_case(branch);
+                    let skipped = graph.skipped_steps(branch, taken);
+                    self.skipped
+                        .extend(skipped.into_iter().map(|node| Skip { node, branch }));
+                    from = Some(target);
+                    to = edge(taken.map_or(EdgeKind::Else, EdgeKind::Case))
+                        .unwrap_or(EdgeTarget::End(RunEnd::Succeeded));
+                    continue;
+                }
+                NodeKind::Step(_) => {
+                    return Schedule {
+                        attempts: self.attempts,
+                        start: vec![Start {
+                            node: target,
+                            position: self.position,
+                        }],
+                        end: None,
+                        notices: self.notices,
+                        skipped: self.skipped,
+                    };
+                }
             };
             from = Some(target);
             to = match self.judge(region) {
@@ -451,7 +484,39 @@ impl<'g> Mover<'g> {
                     error: message,
                 });
             }
+            // A branch's steps render in the scope around it, and its check picks its case.
+            RegionKind::Branch { .. } | RegionKind::Case { .. } => {}
         }
+    }
+
+    /// Takes the case of the branch of `region` whose conditions hold first, reading what the
+    /// steps before it gave, or its `else:` (`None`), and gives what it took as
+    /// `<branch>.case`: the case's id, `else`, or empty when it has no `else:` (BRUK-173).
+    fn take_case(&mut self, region: RegionId) -> Option<usize> {
+        let graph = self.graph;
+        let block = graph.region(region);
+        let RegionKind::Branch { def, .. } = &block.kind else {
+            return None;
+        };
+        let outputs = &self.position.scope().step_outputs;
+        let taken = def
+            .cases
+            .iter()
+            .position(|case| case.when.holds(|cond| condition_holds(cond, outputs)));
+        let case = match taken {
+            Some(index) => def.case_id(index),
+            None if def.else_steps.is_some() => ELSE_CASE.to_owned(),
+            None => String::new(),
+        };
+        let key = format!("{}.{BRANCH_CASE_OUTPUT}", def.id);
+        // The loop the branch is in judges by it too.
+        if graph.attempt_loop_around(block.parent).is_some()
+            && let Some(attempt) = self.position.loops.last_mut()
+        {
+            attempt.outputs.insert(key.clone(), case.clone());
+        }
+        self.position.scope_mut().step_outputs.insert(key, case);
+        taken
     }
 
     /// Comes out of `region`: a composite gives the scope around it its outputs, under its step's
@@ -495,6 +560,16 @@ impl<'g> Mover<'g> {
                 .pop()
                 .map(|attempt| attempt.last)
                 .unwrap_or_default(),
+            // A failure in a case fails the branch: its `on_failure:` takes it, the attempt of the
+            // loop it is in goes on past it, saying so, or it goes on outwards.
+            RegionKind::Branch { def, .. } => {
+                if let Some(failure) = self.failure.as_mut() {
+                    failure.step.clone_from(&def.name);
+                    failure.noted = true;
+                }
+                return;
+            }
+            RegionKind::Case { .. } => return,
             RegionKind::Handler { then, .. } => {
                 let handled = self.position.failures.pop();
                 self.failure = match (self.failure.take(), handled) {
@@ -534,12 +609,11 @@ impl<'g> Mover<'g> {
     }
 
     /// Keeps what the step or block `id`, which just ended, gave in the attempt of the loop it is
-    /// directly in (`region`), if it is in one: what the loop's exit conditions read (a gate's
-    /// `choice` among them), and what passes the attempt when it has none.
+    /// directly in, or in a branch directly in (`region` is the region it is directly in), if it
+    /// is in one: what the loop's exit conditions read (a gate's `choice` among them), and what
+    /// passes the attempt when it has none.
     fn give_attempt(&mut self, region: Option<RegionId>, id: &str, capture: LoopStepCapture) {
-        let graph = self.graph;
-        let in_loop = region
-            .is_some_and(|region| matches!(graph.region(region).kind, RegionKind::Loop { .. }));
+        let in_loop = self.graph.attempt_loop_around(region).is_some();
         let Some(attempt) = self.position.loops.last_mut().filter(|_| in_loop) else {
             return;
         };
@@ -553,7 +627,7 @@ impl<'g> Mover<'g> {
             (format!("{id}.stdout"), capture.stdout.clone()),
             (format!("{id}.stderr"), capture.stderr.clone()),
             (format!("{id}.output"), capture.output.clone()),
-            (format!("{id}.status"), status.to_owned()),
+            (format!("{id}.{STATUS_OUTPUT}"), status.to_owned()),
         ]);
         if let Some(choice) = &capture.choice {
             attempt
@@ -561,6 +635,24 @@ impl<'g> Mover<'g> {
                 .insert(format!("{id}.{GATE_CHOICE_OUTPUT}"), choice.clone());
         }
         attempt.last = capture;
+    }
+
+    /// Keeps the rest of what a step directly in a loop's attempt (as [`Self::give_attempt`] says)
+    /// gave, `outputs`, for its exit conditions: a module step's own outputs, say (BRUK-173).
+    fn give_attempt_outputs(
+        &mut self,
+        region: Option<RegionId>,
+        outputs: &BTreeMap<String, String>,
+    ) {
+        let in_loop = self.graph.attempt_loop_around(region).is_some();
+        if let Some(attempt) = self.position.loops.last_mut().filter(|_| in_loop) {
+            for (key, value) in outputs {
+                attempt
+                    .outputs
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
     }
 
     /// Judges the attempt the loop of `region` is at, once its last step is done: by its exit
@@ -579,7 +671,7 @@ impl<'g> Mover<'g> {
                 } else {
                     lp.exit_conditions
                         .iter()
-                        .all(|cond| exit_condition_holds(cond, &attempt.outputs))
+                        .all(|cond| condition_holds(cond, &attempt.outputs))
                 }
             }
         };
@@ -611,9 +703,7 @@ impl<'g> Mover<'g> {
 fn loop_def(graph: &WorkflowGraph, region: RegionId) -> &LoopNodeDef {
     match &graph.region(region).kind {
         RegionKind::Loop { def, .. } => def,
-        RegionKind::Composite { .. } | RegionKind::Handler { .. } => {
-            unreachable!("a loop's check is in its loop")
-        }
+        _ => unreachable!("a loop's check is in its loop"),
     }
 }
 
@@ -661,19 +751,19 @@ fn loop_capture(capture: StepOutputCapture) -> LoopStepCapture {
     }
 }
 
-/// Whether the exit condition `cond` holds for what an attempt's steps gave (`outputs`).
-fn exit_condition_holds(cond: &LoopExitConditionDef, outputs: &BTreeMap<String, String>) -> bool {
-    let field = match cond.field {
-        ExitField::ExitCode => "exit_code",
-        ExitField::Stdout => "stdout",
-        ExitField::Stderr => "stderr",
-        ExitField::Status => "status",
-        ExitField::Choice => GATE_CHOICE_OUTPUT,
+/// Whether the condition `cond`, a loop's exit condition or a branch's (BRUK-173), holds for what
+/// the steps gave (`outputs`, as `<step>.<field>`): an attempt's steps, or those before a branch.
+/// A step's `status` is `ok`, or `failed` once it failed, by its exit code where it isn't kept.
+fn condition_holds(cond: &ConditionDef, outputs: &BTreeMap<String, String>) -> bool {
+    let step = cond.step.trim();
+    let field = cond.field.value();
+    let read = |field: &str| outputs.get(&format!("{step}.{field}")).map(String::as_str);
+    let status = || read("exit_code").map(|code| if code.trim() == "0" { "ok" } else { "failed" });
+    let actual = match read(field) {
+        Some(actual) => actual,
+        None if field == STATUS_OUTPUT => status().unwrap_or(""),
+        None => "",
     };
-    let actual = outputs
-        .get(&format!("{}.{field}", cond.step))
-        .map(String::as_str)
-        .unwrap_or("");
     let expected = cond.expected.trim();
     match cond.operator {
         ExitOperator::Equals => actual.trim() == expected,

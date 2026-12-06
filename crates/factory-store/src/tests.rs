@@ -1591,6 +1591,79 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
     assert_eq!(model_gone.action(), None);
 }
 
+/// A step only a branch's case runs doesn't hold its workflow back (BRUK-173): a run is held for
+/// it only once it takes the case. Its workflow warns instead, naming the step and what can't be
+/// reached, for the Workflows page, the editor and the issue's inspector.
+#[test]
+fn a_branch_only_step_whose_agent_cant_run_warns_without_holding_the_workflow_back() {
+    use factory_config::ProjectSettings;
+
+    use crate::runs::held_back::{BranchHold, project_workflow_branch_holds};
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("web");
+    let workflows_dir = root.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows_dir).unwrap();
+    std::fs::write(
+        workflows_dir.join("docs.yaml"),
+        "id: docs
+name: Docs
+steps:
+  - { kind: shell_command, id: build, name: Build, command: make }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - id: changed
+        when:
+          - { step: build, field: stdout, operator: contains, expected: api }
+        steps:
+          - { kind: agent_task, id: docs, name: Write docs, provider: codex }
+  - { kind: shell_command, id: after, name: After, command: echo }
+",
+    )
+    .unwrap();
+    let catalog = BrukCatalog::load_for_project(&root);
+    let docs = catalog.resolve_workflow("docs").cloned().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut s = state_for(&db_path);
+    let codex = AgentProviderId::from_static("codex");
+    let settings = ProjectSettings::empty("web", &root.display().to_string(), "main");
+
+    assert_eq!(s.core.workflow_hold(Some(&settings), &catalog, &docs), None);
+    let holds = s
+        .core
+        .workflow_branch_holds(Some(&settings), &catalog, &docs);
+    assert_eq!(
+        holds,
+        [BranchHold {
+            step: "Write docs".to_owned(),
+            lock: ChatLock::Frozen(FrozenChat::NotAdded(codex.clone())),
+        }]
+    );
+    assert_eq!(
+        BranchHold::messages(&holds),
+        "Runs that take 'Write docs' will be held there while Codex isn't added in Settings \u{203a} Providers."
+    );
+    s.workflows
+        .catalogs
+        .insert("web".to_owned(), catalog.clone());
+    s.settings
+        .project_settings
+        .insert("web".to_owned(), settings.clone());
+    assert_eq!(
+        project_workflow_branch_holds(&s.core, &s.settings, &s.workflows, "web", "Docs"),
+        holds
+    );
+
+    s.core.preferences.add_agent_account(&codex);
+    assert_eq!(
+        s.core
+            .workflow_branch_holds(Some(&settings), &catalog, &docs),
+        []
+    );
+}
+
 /// A session or turn that finds an agent signed out (BRUK-117) counts at once for its chats, its
 /// held-back workflows and new runs, but not for runs already going until the agent's check
 /// confirms it (BRUK-125): a check that finds it signed in after all leaves those runs going, and

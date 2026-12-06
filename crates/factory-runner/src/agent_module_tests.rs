@@ -36,8 +36,8 @@ use factory_types::{
 use factory_workflows::{
     definitions::{
         AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, CompositeStepDef,
-        DefinitionOrigin, FailureHandlerDef, LoopExitConditionDef, LoopNodeDef,
-        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
+        ConditionDef, DefinitionOrigin, FailureHandlerDef, LoopNodeDef, ShellCommandStepDef,
+        WorkflowDef, WorkflowNodeDef,
     },
     step_context::TemplateContext,
     workflow_run::{
@@ -2080,7 +2080,7 @@ fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
                 wait_between: LoopWaitBetween::None,
                 pass_previous_outputs: true,
                 discard_file_changes: false,
-                exit_conditions: vec![LoopExitConditionDef {
+                exit_conditions: vec![ConditionDef {
                     step: "check".to_owned(),
                     field: ExitField::ExitCode,
                     operator: ExitOperator::Equals,

@@ -173,56 +173,89 @@ impl LoopRepeatMode {
     }
 }
 
-/// Output field inspected by a loop exit condition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The output of a step a condition reads: a loop's exit conditions and a branch's cases read
+/// them alike (BRUK-173). Any output the step gives: its exit code, stdout, stderr, `output` and
+/// `status`, a gate's `choice`, or one of a module step type's own outputs, by name.
+///
+/// Written as the output's name (`exit_code`, `output`, `summary`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExitField {
     ExitCode,
     Stdout,
     Stderr,
+    /// What the step gives as its `output`: an agent's reply, a command's output, a gate's note
+    /// (BRUK-173).
+    Output,
+    /// `ok`, or `failed` once the step failed.
     Status,
     /// What a person picked at an approval gate (BRUK-171): `approve`, `request_changes`, or
     /// the id of one of the gate's own [`GateChoice`]s. Other steps give none.
     Choice,
+    /// Another output the step gives, by its name: one a module step's type declares (BRUK-173).
+    Named(String),
 }
 
 impl ExitField {
+    /// The outputs every step Bruk runs itself gives, as the editor offers them.
     pub const ALL: &'static [Self] = &[
         Self::ExitCode,
         Self::Stdout,
         Self::Stderr,
+        Self::Output,
         Self::Status,
         Self::Choice,
     ];
 
-    pub fn value(self) -> &'static str {
+    /// Its name, as a workflow writes it and `{{ steps.<id>.<name> }}` reads it.
+    pub fn value(&self) -> &str {
         match self {
             Self::ExitCode => "exit_code",
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
+            Self::Output => "output",
             Self::Status => "status",
             Self::Choice => "choice",
+            Self::Named(name) => name,
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &str {
         match self {
             Self::ExitCode => "exit code",
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-            Self::Status => "status",
-            Self::Choice => "choice",
+            other => other.value(),
         }
     }
 
+    /// The output named `value`: one every step gives, or another by its name. Empty, it is the
+    /// exit code.
     pub fn from_value(value: &str) -> Self {
-        match value {
+        match value.trim() {
+            "" | "exit_code" => Self::ExitCode,
             "stdout" => Self::Stdout,
             "stderr" => Self::Stderr,
+            "output" => Self::Output,
             "status" => Self::Status,
             "choice" => Self::Choice,
-            _ => Self::ExitCode,
+            other => Self::Named(other.to_owned()),
         }
+    }
+}
+
+impl Serialize for ExitField {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.value())
+    }
+}
+
+impl<'de> Deserialize<'de> for ExitField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        if name.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "a condition's `field` names one of the step's outputs",
+            ));
+        }
+        Ok(Self::from_value(&name))
     }
 }
 
@@ -590,6 +623,28 @@ mod tests {
                 ("1 minute", 60),
             ]
         );
+    }
+
+    /// A condition reads any output a step gives (BRUK-173): Bruk's own by their names, and any
+    /// other, such as a module step type's, by its own.
+    #[test]
+    fn a_conditions_field_is_any_output_by_its_name() {
+        for field in ExitField::ALL {
+            let saved = serde_json::to_string(field).unwrap();
+            assert_eq!(saved, format!("\"{}\"", field.value()));
+            assert_eq!(&serde_json::from_str::<ExitField>(&saved).unwrap(), field);
+        }
+        assert_eq!(
+            serde_json::from_str::<ExitField>("\"output\"").unwrap(),
+            ExitField::Output
+        );
+        let named: ExitField = serde_json::from_str("\"summary\"").unwrap();
+        assert_eq!(named, ExitField::Named("summary".to_owned()));
+        assert_eq!(named.value(), "summary");
+        assert_eq!(serde_json::to_string(&named).unwrap(), "\"summary\"");
+        assert!(serde_json::from_str::<ExitField>("\" \"").is_err());
+        assert_eq!(ExitField::from_value(""), ExitField::ExitCode);
+        assert_eq!(ExitField::ExitCode.label(), "exit code");
     }
 
     fn paths(files: &[DiffFileChange]) -> Vec<&str> {

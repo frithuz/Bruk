@@ -969,3 +969,227 @@ steps:
         "it stopped at 'explain', which its workflow now has in other blocks"
     );
 }
+
+/// The workflow the branch tests run: a branch on what `size` gave, with two cases and an
+/// `else:` (BRUK-173).
+fn branching() -> WorkflowGraph {
+    compile(
+        "id: wf
+name: Wf
+steps:
+  - { kind: shell_command, id: size, name: Size, command: wc }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - id: big
+        when:
+          - { step: size, field: stdout, operator: contains, expected: big }
+        steps:
+          - { kind: shell_command, id: split, name: Split, command: split }
+          - { kind: shell_command, id: merge, name: Merge, command: merge }
+      - when:
+          any:
+            - { step: size, field: stdout, operator: contains, expected: small }
+            - { step: size, field: status, operator: equals, expected: failed }
+        steps:
+          - { kind: shell_command, id: tidy, name: Tidy, command: tidy }
+    else:
+      - { kind: shell_command, id: note, name: Note, command: note }
+  - { kind: shell_command, id: after, name: After, command: echo after }
+",
+        &[],
+    )
+}
+
+/// The steps `schedule` skips on the way, by path, each with its branch's.
+fn skipped(graph: &WorkflowGraph, schedule: &Schedule) -> Vec<(String, String)> {
+    schedule
+        .skipped
+        .iter()
+        .map(|skip| {
+            (
+                graph.node(skip.node).path.to_string(),
+                graph.region(skip.branch).path.to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The paths of the steps `schedule` skips on the way.
+fn skipped_steps(graph: &WorkflowGraph, schedule: &Schedule) -> Vec<String> {
+    skipped(graph, schedule)
+        .into_iter()
+        .map(|(step, _)| step)
+        .collect()
+}
+
+/// A branch runs the first of its cases that holds, though a later one holds too, skipping the
+/// steps of the others, and gives the case's id as `steps.<branch>.case` (BRUK-173).
+#[test]
+fn a_branch_runs_the_first_case_that_holds_and_skips_the_others() {
+    let graph = branching();
+    let run = done(&graph, start(&graph, inputs(&[])), 0, "big and small");
+    assert_eq!(step(&run), "route/split");
+    assert_eq!(
+        skipped(&graph, &run),
+        [
+            ("route/tidy".to_owned(), "route".to_owned()),
+            ("route/note".to_owned(), "route".to_owned()),
+        ]
+    );
+    assert_eq!(at(&run).1.scope().step_outputs["route.case"], "big");
+    let (ran, end) = run_on(&graph, run);
+    assert_eq!(ran, ["route/split", "route/merge", "after"]);
+    assert_eq!(end, Ok(()));
+}
+
+/// A case without an id is `case-<n>`; one of its conditions holding is enough with `any:`, and a
+/// step's `status` is read from its exit code.
+#[test]
+fn a_case_with_any_takes_one_condition_holding_and_is_named_by_its_place() {
+    let graph = branching();
+    let run = done(&graph, start(&graph, inputs(&[])), 1, "huge");
+    assert_eq!(step(&run), "route/tidy");
+    assert_eq!(at(&run).1.scope().step_outputs["route.case"], "case-2");
+    assert_eq!(
+        skipped_steps(&graph, &run),
+        ["route/split", "route/merge", "route/note"]
+    );
+    let (ran, end) = run_on(&graph, run);
+    assert_eq!(ran, ["route/tidy", "after"]);
+    assert_eq!(end, Ok(()));
+}
+
+/// When no case holds, the branch runs its `else:`, and gives `else`.
+#[test]
+fn a_branch_runs_its_else_when_no_case_holds() {
+    let graph = branching();
+    let run = done(&graph, start(&graph, inputs(&[])), 0, "medium");
+    assert_eq!(step(&run), "route/note");
+    assert_eq!(at(&run).1.scope().step_outputs["route.case"], "else");
+    assert_eq!(
+        skipped_steps(&graph, &run),
+        ["route/split", "route/merge", "route/tidy"]
+    );
+    let (ran, end) = run_on(&graph, run);
+    assert_eq!(ran, ["route/note", "after"]);
+    assert_eq!(end, Ok(()));
+}
+
+/// With no case holding and no `else:`, the run goes on after the branch, which gives nothing,
+/// and every step in it is skipped; a case with no steps goes on after it at once.
+#[test]
+fn with_no_case_holding_and_no_else_the_run_goes_on_after_the_branch() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - { kind: shell_command, id: size, name: Size, command: wc }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - id: big
+        when:
+          - { step: size, field: stdout, operator: contains, expected: big }
+        steps:
+          - { kind: shell_command, id: split, name: Split, command: split }
+      - id: empty
+        when:
+          - { step: size, field: stdout, operator: equals, expected: '' }
+  - { kind: shell_command, id: after, name: After, command: echo after }
+",
+        &[],
+    );
+    let run = done(&graph, start(&graph, inputs(&[])), 0, "small");
+    assert_eq!(step(&run), "after");
+    assert_eq!(at(&run).1.scope().step_outputs["route.case"], "");
+    assert_eq!(skipped_steps(&graph, &run), ["route/split"]);
+
+    let run = done(&graph, start(&graph, inputs(&[])), 0, "");
+    assert_eq!(step(&run), "after");
+    assert_eq!(at(&run).1.scope().step_outputs["route.case"], "empty");
+}
+
+/// A failure in a case fails the branch: directly in a loop, the attempt goes on after it, naming
+/// the branch, and the loop's exit conditions read what the case's steps gave and the case it
+/// took (BRUK-173).
+#[test]
+fn in_a_loop_a_branchs_steps_and_case_are_the_attempts() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    max_attempts: 3
+    exit_conditions:
+      - { step: route, field: case, operator: equals, expected: passed }
+    steps:
+      - { kind: shell_command, id: test, name: Test, command: make test }
+      - kind: branch
+        id: route
+        name: Route
+        cases:
+          - id: failed
+            when:
+              - { step: test, field: status, operator: equals, expected: failed }
+            steps:
+              - { kind: shell_command, id: patch, name: Patch, command: patch }
+              - { kind: shell_command, id: retest, name: Retest, command: make test }
+          - id: passed
+      - { kind: shell_command, id: note, name: Note, command: note }
+  - { kind: shell_command, id: after, name: After, command: echo after }
+",
+        &[],
+    );
+    let run = start(&graph, inputs(&[]));
+    let run = done(&graph, run, 1, "1 failed");
+    assert_eq!(step(&run), "fix/route/patch");
+    assert_eq!(at(&run).1.loops[0].outputs["route.case"], "failed");
+    // The patch fails: the branch fails, and the attempt goes on after it.
+    let run = failed(&graph, run, "no patch");
+    assert_eq!(step(&run), "fix/note");
+    assert_eq!(run.notices.len(), 1, "{:?}", run.notices);
+    assert!(
+        run.notices[0]
+            .starts_with("'Route' failed, and the attempt goes on: loop 'Fix' judges it."),
+        "{}",
+        run.notices[0]
+    );
+    let run = done(&graph, run, 0, "noted");
+    assert_eq!(attempts(&graph, &run), ["fix#2"]);
+    assert_eq!(at(&run).1.scope().loop_previous["route.case"], "failed");
+
+    // The tests pass: the empty case, which passes the attempt.
+    let run = done(&graph, run, 0, "all passed");
+    assert_eq!(step(&run), "fix/note");
+    assert_eq!(
+        skipped(&graph, &run),
+        [
+            ("fix/route/patch".to_owned(), "fix/route".to_owned()),
+            ("fix/route/retest".to_owned(), "fix/route".to_owned()),
+        ]
+    );
+    let run = done(&graph, run, 0, "noted");
+    assert_eq!(step(&run), "after");
+    assert!(run.attempts.is_empty());
+}
+
+/// A module step's own outputs are among what a branch's conditions read.
+#[test]
+fn a_branchs_conditions_read_a_steps_own_outputs() {
+    let mut outputs = step_outputs("size", 0, "", "", "");
+    outputs.insert("size.verdict".to_owned(), "big".to_owned());
+    let mut cond = ConditionDef {
+        step: "size".to_owned(),
+        field: factory_types::ExitField::Named("verdict".to_owned()),
+        operator: ExitOperator::Equals,
+        expected: "big".to_owned(),
+    };
+    assert!(condition_holds(&cond, &outputs));
+    cond.expected = "small".to_owned();
+    assert!(!condition_holds(&cond, &outputs));
+}

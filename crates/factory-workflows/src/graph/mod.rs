@@ -16,9 +16,10 @@
 //! uses it ([`WorkflowGraph::walk_from`]). A step's or block's `on_failure:` handler (BRUK-170) is
 //! a region of its own, beside what it handles, and a failure edge leads from each step to where
 //! its failure goes: the first step of the nearest handler outwards, on in the attempt of the loop
-//! it is directly in, or the run's failed end. Branches and parallel lanes bring the edges and
-//! regions they need (case, else, fork, join, merge conflict and choice edges, branch and parallel
-//! regions).
+//! it is directly in, or the run's failed end. A branch (BRUK-173) is a region with a region for
+//! each of its cases: its check comes first, with a case edge to each case's first step and an else
+//! edge to its `else:`, or to what comes after it. Parallel lanes bring the edges and regions they
+//! need (fork, join, merge conflict and choice edges, parallel regions).
 
 mod checks;
 mod compile;
@@ -29,16 +30,20 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::definitions::{CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowNodeDef};
+use crate::definitions::{
+    BranchNodeDef, CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowNodeDef,
+};
 use crate::node_path::NodePath;
 
 pub use crate::definitions::HandlerThen;
 pub use checks::GraphProblem;
 pub use diagram::{
-    BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, WorkflowDiagram,
-    step_actor_badge,
+    BlockKind, DiagramBlock, DiagramCase, DiagramHandler, DiagramItem, DiagramStep,
+    WorkflowDiagram, case_when_text, step_actor_badge,
 };
-pub use outputs::{GATE_CHOICE_OUTPUT, STEP_OUTPUTS, StepOutputProblem};
+pub use outputs::{
+    BRANCH_CASE_OUTPUT, GATE_CHOICE_OUTPUT, STATUS_OUTPUT, STEP_OUTPUTS, StepOutputProblem,
+};
 
 /// A node's place in its graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -62,14 +67,16 @@ impl RegionId {
     }
 }
 
-/// One node of a workflow's graph: a step, or the point where a loop judges an attempt.
+/// One node of a workflow's graph: a step, the point where a loop judges an attempt, or the point
+/// where a branch picks its case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphNode {
-    /// Where it is in the workflow. A loop's check is at the loop's own path.
+    /// Where it is in the workflow. A loop's check is at the loop's own path, and a branch's at the
+    /// branch's.
     pub path: NodePath,
     pub kind: NodeKind,
-    /// The innermost loop, composite or `on_failure:` handler it is in; `None` at the workflow's
-    /// top level.
+    /// The innermost loop, composite, `on_failure:` handler, branch or case it is in; `None` at
+    /// the workflow's top level.
     pub region: Option<RegionId>,
     /// The composite whose template scope it renders in, what its `inputs.` and `steps.` read;
     /// `None` for the workflow's own.
@@ -81,7 +88,7 @@ impl GraphNode {
     pub fn step(&self) -> Option<&WorkflowNodeDef> {
         match &self.kind {
             NodeKind::Step(step) => Some(step),
-            NodeKind::LoopCheck(_) => None,
+            NodeKind::LoopCheck(_) | NodeKind::BranchCheck(_) => None,
         }
     }
 }
@@ -95,6 +102,10 @@ pub enum NodeKind {
     /// Where the loop of this region judges an attempt, once its last step is done: by its exit
     /// conditions, or its last step's exit code. Its edges say where the run goes from there.
     LoopCheck(RegionId),
+    /// Where the branch of this region picks the case it takes (BRUK-173), before any of its
+    /// steps: the first whose conditions hold, or else its `else:`. Its `Case` and `Else` edges
+    /// say where each leads.
+    BranchCheck(RegionId),
 }
 
 /// A way a run goes on from a node.
@@ -140,6 +151,12 @@ pub enum EdgeKind {
     /// From an approval gate to what comes after it, once someone approves it or picks one of its
     /// own choices (BRUK-171). Request Changes fails the gate, as a failure does.
     Approve,
+    /// From a branch's check to the first step of its case of this place (from 0), once the
+    /// branch takes it (BRUK-173); to what comes after the branch, for a case with no steps.
+    Case(usize),
+    /// From a branch's check to the first step of its `else:`, once none of its cases holds; to
+    /// what comes after the branch, with no `else:` or none with steps.
+    Else,
 }
 
 impl EdgeKind {
@@ -148,7 +165,8 @@ impl EdgeKind {
     pub fn is_straight_through(self) -> bool {
         match self {
             Self::Next | Self::LoopExit | Self::Approve => true,
-            Self::Failure | Self::LoopBack => false,
+            // Which case a branch takes isn't known before it does.
+            Self::Failure | Self::LoopBack | Self::Case(_) | Self::Else => false,
         }
     }
 }
@@ -183,6 +201,15 @@ pub enum RegionKind {
     /// the same template scope. How the run goes on once they're done is `then`: directly in a
     /// loop, where `then:` has no effect, the attempt goes on (`Continue`).
     Handler { then: HandlerThen, handles: Handles },
+    /// A branch (BRUK-173): its cases' conditions, as its step says, with the steps of its cases
+    /// and its `else:` and its `on_failure:` taken out (they are the nodes of its case regions
+    /// and of its handler's; its `else:` stays `Some` when it has one), and the node where it
+    /// picks its case. Its case regions are in it; its check is directly in it.
+    Branch { def: BranchNodeDef, check: NodeId },
+    /// One of the cases of the branch it is in, its parent, at the branch's path: the case of this
+    /// place (from 0), or its `else:` for `None`. Its steps are skipped when the branch takes
+    /// another.
+    Case { case: Option<usize> },
 }
 
 /// What an `on_failure:` handler is on.
@@ -190,7 +217,7 @@ pub enum RegionKind {
 pub enum Handles {
     /// A step.
     Node(NodeId),
-    /// A loop or composite.
+    /// A loop, composite or branch.
     Region(RegionId),
 }
 
@@ -269,7 +296,8 @@ impl WorkflowGraph {
 
     /// The nodes a run that goes straight through visits ([`EdgeKind::is_straight_through`]),
     /// in the order the workflow lists them: each step on the way, each loop's steps once, and no
-    /// `on_failure:` handler.
+    /// `on_failure:` handler. A branch's check is on the way, but not its cases' steps, as which
+    /// case it takes isn't known before it does: what comes after the branch is.
     pub fn walk(&self) -> Vec<NodeId> {
         self.entry
             .map(|entry| self.walk_from(entry))
@@ -280,12 +308,18 @@ impl WorkflowGraph {
     /// included, in the order the workflow lists them: the steps it will definitely reach, taking
     /// each step to succeed, each gate to be approved and each loop to pass at once. From inside a
     /// loop, that is the rest of the attempt and what comes after the loop; from inside an
-    /// `on_failure:` handler, the rest of it and where the run goes once it's done.
+    /// `on_failure:` handler, the rest of it and where the run goes once it's done. A branch's
+    /// cases' steps count only from inside the case (BRUK-173): from before the branch, what comes
+    /// after it does, whichever case it takes.
     pub fn walk_from(&self, from: NodeId) -> Vec<NodeId> {
         let mut seen = BTreeSet::new();
         let mut ahead = vec![from];
         while let Some(node) = ahead.pop() {
             if !seen.insert(node) {
+                continue;
+            }
+            if let NodeKind::BranchCheck(branch) = self.node(node).kind {
+                ahead.extend(self.ways_out_of_branch(branch));
                 continue;
             }
             for edge in self.edges_from(node) {
@@ -295,6 +329,71 @@ impl WorkflowGraph {
             }
         }
         seen.into_iter().collect()
+    }
+
+    /// The nodes after the branch of `branch` a run going straight through comes to once the
+    /// branch is done, whichever case it takes, or none.
+    fn ways_out_of_branch(&self, branch: RegionId) -> Vec<NodeId> {
+        let RegionKind::Branch { check, .. } = self.region(branch).kind else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut ahead = vec![check];
+        while let Some(node) = ahead.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            for edge in self.edges_from(node) {
+                let follows = edge.kind.is_straight_through()
+                    || matches!(edge.kind, EdgeKind::Case(_) | EdgeKind::Else);
+                if let (true, EdgeTarget::Node(next)) = (follows, edge.to) {
+                    if self.is_in(next, branch) {
+                        ahead.push(next);
+                    } else {
+                        out.push(next);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The steps a run skips once the branch of `branch` takes its case of place `taken` (from
+    /// 0), or its `else:` (or nothing, without one) for `None` (BRUK-173): those of its other
+    /// cases, in the order the workflow lists them, but for the steps of their `on_failure:`
+    /// handlers, which would run only once something failed.
+    pub fn skipped_steps(&self, branch: RegionId, taken: Option<usize>) -> Vec<NodeId> {
+        (0..self.nodes.len())
+            .map(NodeId)
+            .filter(|&node| self.node(node).step().is_some())
+            .filter(|&node| {
+                let around = self.regions_around(node);
+                let Some(at) = around.iter().position(|&region| region == branch) else {
+                    return false;
+                };
+                let inside = &around[at + 1..];
+                let not_taken = inside.first().is_some_and(|&case| {
+                    matches!(self.region(case).kind, RegionKind::Case { case } if case != taken)
+                });
+                not_taken
+                    && !inside.iter().any(|&region| {
+                        matches!(self.region(region).kind, RegionKind::Handler { .. })
+                    })
+            })
+            .collect()
+    }
+
+    /// The region of the case of place `case` (from 0) of the branch of `branch`, or of its
+    /// `else:` for `None`; `None` when it has no such case.
+    pub fn case_region(&self, branch: RegionId, case: Option<usize>) -> Option<RegionId> {
+        self.regions
+            .iter()
+            .position(|region| {
+                region.parent == Some(branch)
+                    && matches!(region.kind, RegionKind::Case { case: of } if of == case)
+            })
+            .map(RegionId)
     }
 
     /// The regions `node` is in, outermost first.
@@ -309,17 +408,32 @@ impl WorkflowGraph {
         around
     }
 
-    /// The loop whose attempts `node` is one of the steps of, directly: `None` outside a loop,
-    /// for a step of a composite, loop or `on_failure:` handler inside one, and for a loop's
-    /// check, which comes once an attempt is over.
+    /// The loop whose attempts `node` is one of the steps of, directly, or through the branches
+    /// it is in (BRUK-173): `None` outside a loop, for a step of a composite, loop or
+    /// `on_failure:` handler inside one, and for a loop's check, which comes once an attempt is
+    /// over.
     pub fn attempt_loop(&self, node: NodeId) -> Option<RegionId> {
         let region = self.node(node).region?;
         match &self.region(region).kind {
-            RegionKind::Loop { check, .. } if node != *check => Some(region),
-            RegionKind::Loop { .. } | RegionKind::Composite { .. } | RegionKind::Handler { .. } => {
-                None
+            RegionKind::Loop { check, .. } if node == *check => None,
+            _ => self.attempt_loop_around(Some(region)),
+        }
+    }
+
+    /// The loop whose attempts the steps and blocks directly in `region` are steps of: `region`
+    /// itself when it's a loop, or the loop the branches and cases it is are directly in
+    /// (BRUK-173); `None` otherwise.
+    pub fn attempt_loop_around(&self, region: Option<RegionId>) -> Option<RegionId> {
+        let mut at = region;
+        while let Some(id) = at {
+            let region = self.region(id);
+            match region.kind {
+                RegionKind::Loop { .. } => return Some(id),
+                RegionKind::Branch { .. } | RegionKind::Case { .. } => at = region.parent,
+                RegionKind::Composite { .. } | RegionKind::Handler { .. } => return None,
             }
         }
+        None
     }
 
     /// The `on_failure:` handler of the step or block `handles` is, if it has one.
@@ -337,7 +451,8 @@ impl WorkflowGraph {
             Handles::Region(region) => match &self.region(region).kind {
                 RegionKind::Loop { def, .. } => &def.name,
                 RegionKind::Composite { step, .. } => &step.name,
-                RegionKind::Handler { .. } => "",
+                RegionKind::Branch { def, .. } => &def.name,
+                RegionKind::Handler { .. } | RegionKind::Case { .. } => "",
             },
         }
     }

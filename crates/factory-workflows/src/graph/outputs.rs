@@ -4,17 +4,22 @@
 //! step of its template scope has the id, when that step doesn't give `<name>`, or when that step
 //! doesn't always run before it: it comes later, or later in the loop both are in, or only once a
 //! step or block fails. It may get nothing, too, from a step that failed under an `on_failure:`
-//! that goes on with `then: continue` (BRUK-170). Validate warns about each.
+//! that goes on with `then: continue` (BRUK-170), or from a step in a branch's case, which the run
+//! skips when the branch takes another case (BRUK-173). A branch's conditions read step outputs
+//! the same way. Validate warns about each.
 
 use std::collections::BTreeMap;
 
+use factory_types::ExitField;
 use thiserror::Error;
 
 use super::{
-    EdgeTarget, HandlerThen, Handles, NodeId, NodeKind, RegionId, RegionKind, WorkflowGraph,
+    EdgeKind, EdgeTarget, HandlerThen, Handles, NodeId, NodeKind, RegionId, RegionKind,
+    WorkflowGraph,
 };
 use crate::definitions::{
-    BrukCatalog, CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowNodeDef, node_templates,
+    BranchNodeDef, BrukCatalog, CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowNodeDef,
+    node_templates,
 };
 use crate::step_context::{TemplateRef, template_expressions};
 
@@ -27,6 +32,14 @@ pub const STEP_OUTPUTS: [&str; 4] = ["output", "stdout", "stderr", "exit_code"];
 /// What a person picked at an approval gate (BRUK-171), which it gives beside [`STEP_OUTPUTS`]:
 /// `steps.<id>.choice` is `approve`, `request_changes` or the id of one of its own choices.
 pub const GATE_CHOICE_OUTPUT: &str = "choice";
+
+/// What a branch gives the steps after it (BRUK-173): `steps.<branch>.case` is the id of the case
+/// it took, `else`, or empty when it ran none.
+pub const BRANCH_CASE_OUTPUT: &str = "case";
+
+/// What a condition (a loop's exit condition or a branch's) can read of a step that gives
+/// `exit_code`, besides what it gives: `ok`, or `failed` once the step failed.
+pub const STATUS_OUTPUT: &str = "status";
 
 /// Something in a workflow or a composite that reads a step's output and would get nothing, or may
 /// get nothing, or an agent step's `outputs`, which nothing fills (BRUK-147). Validate warns about
@@ -95,6 +108,22 @@ pub enum StepOutputProblem {
         /// The name of the step it names.
         step: String,
     },
+    /// A `{{ steps.<id>.<name> }}` whose step is in a case of a branch the reader isn't in
+    /// (BRUK-173): when the branch takes another case, the run skips the step, which gives nothing.
+    #[error(
+        "{reader} reads '{{{{ {expression} }}}}' where it may be missing: step '{step}' is skipped when branch '{branch}' takes another case"
+    )]
+    MayBeSkipped {
+        /// What reads it: `step '<name>'`, a branch's conditions, or a composite's
+        /// `output '<name>'`.
+        reader: String,
+        /// The expression, as written.
+        expression: String,
+        /// The name of the step it names.
+        step: String,
+        /// The name of the branch that may skip it.
+        branch: String,
+    },
     /// A loop's exit condition on a step that isn't one of the loop's own: it checks only what
     /// those gave in the attempt.
     #[error(
@@ -125,6 +154,9 @@ pub(super) enum Reader {
     Step(NodeId),
     /// A loop's exit conditions, which read what its own steps (`own`, by id) gave in the attempt.
     ExitConditions { region: RegionId, own: Vec<String> },
+    /// A branch's cases' conditions (BRUK-173), which read what the steps before it gave, at its
+    /// check.
+    Conditions { region: RegionId },
     /// A composite step's `with`, rendered as the run goes into its composite, at its first node
     /// `at` (`None` for a composite with no steps).
     CompositeWith {
@@ -138,7 +170,7 @@ pub(super) enum Reader {
 /// A step or block of a graph's own template scope, which `steps.<id>` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Giver {
-    /// A step, or a loop's check, for the loop.
+    /// A step, or a loop's or branch's check, for the loop or branch.
     Node(NodeId),
     /// A composite step's composite, which gives its outputs once the run comes out of it.
     Region(RegionId),
@@ -148,6 +180,7 @@ pub(super) enum Giver {
 pub(super) enum GiverDef<'g> {
     Step(&'g WorkflowNodeDef),
     Loop(&'g LoopNodeDef),
+    Branch(&'g BranchNodeDef),
     Composite {
         step: &'g CompositeStepDef,
         composite: &'g CompositeDef,
@@ -159,6 +192,7 @@ impl GiverDef<'_> {
         match self {
             Self::Step(step) => step.name(),
             Self::Loop(lp) => &lp.name,
+            Self::Branch(branch) => &branch.name,
             Self::Composite { step, .. } => &step.name,
         }
     }
@@ -166,9 +200,9 @@ impl GiverDef<'_> {
     /// What it gives the steps after it, as the runner records it, by name; `None` when Validate
     /// can't tell, so any name counts. [`STEP_OUTPUTS`], but for an approval gate, which gives
     /// its `choice` too; a composite, which gives its `outputs` (the first in alphabetical order
-    /// also as `output`), when `catalog` has it for a composite step that stayed a step; a loop
-    /// and *Set issue status*, which give nothing; and a module step, whose step type only its
-    /// module knows.
+    /// also as `output`), when `catalog` has it for a composite step that stayed a step; a branch,
+    /// which gives [`BRANCH_CASE_OUTPUT`]; a loop and *Set issue status*, which give nothing; and
+    /// a module step, whose step type only its module knows.
     pub(super) fn gives(&self, catalog: Option<&BrukCatalog>) -> Option<Vec<String>> {
         let step_outputs = || STEP_OUTPUTS.iter().map(|name| (*name).to_owned());
         match self {
@@ -187,9 +221,11 @@ impl GiverDef<'_> {
                 Some(composite_gives(catalog?.resolve_composite(&step.uses)?))
             }
             Self::Composite { composite, .. } => Some(composite_gives(composite)),
+            Self::Branch(_) => Some(vec![BRANCH_CASE_OUTPUT.to_owned()]),
             Self::Loop(_)
             | Self::Step(
                 WorkflowNodeDef::Loop(_)
+                | WorkflowNodeDef::Branch(_)
                 | WorkflowNodeDef::SetIssueStatus(_)
                 | WorkflowNodeDef::Fail(_),
             ) => Some(Vec::new()),
@@ -301,9 +337,29 @@ impl WorkflowGraph {
                     }
                 }
                 Reader::ExitConditions { region, own } => {
-                    let RegionKind::Loop { def, .. } = &self.region(*region).kind else {
+                    let RegionKind::Loop { def, check: at } = &self.region(*region).kind else {
                         continue;
                     };
+                    // An output a condition names that isn't one every step gives must be one
+                    // its step gives, as a module step's own are (BRUK-173).
+                    let reader = format!("loop '{}'", def.name);
+                    for condition in &def.exit_conditions {
+                        let ExitField::Named(name) = &condition.field else {
+                            continue;
+                        };
+                        if own.contains(&condition.step) {
+                            let template =
+                                format!("{{{{ steps.{}.{name} }}}}", condition.step.trim());
+                            self.check_references(
+                                &reader,
+                                &template,
+                                Some(ReadAt::Node(*at)),
+                                gives,
+                                check,
+                                &mut found,
+                            );
+                        }
+                    }
                     if check.references_only {
                         continue;
                     }
@@ -317,6 +373,40 @@ impl WorkflowGraph {
                                 },
                             );
                         }
+                    }
+                }
+                Reader::Conditions { region } => {
+                    let RegionKind::Branch {
+                        def,
+                        check: branch_check,
+                    } = &self.region(*region).kind
+                    else {
+                        continue;
+                    };
+                    // A condition reads `status` of a step that gives `exit_code` too.
+                    let with_status = |giver: &GiverDef<'_>| {
+                        gives(giver).map(|mut names| {
+                            if names.iter().any(|name| name == "exit_code") {
+                                names.push(STATUS_OUTPUT.to_owned());
+                            }
+                            names
+                        })
+                    };
+                    let reader = format!("branch '{}'", def.name);
+                    for condition in def.cases.iter().flat_map(|case| case.when.conditions()) {
+                        let template = format!(
+                            "{{{{ steps.{}.{} }}}}",
+                            condition.step.trim(),
+                            condition.field.value()
+                        );
+                        self.check_references(
+                            &reader,
+                            &template,
+                            Some(ReadAt::Node(*branch_check)),
+                            &with_status,
+                            check,
+                            &mut found,
+                        );
                     }
                 }
                 Reader::CompositeWith { region, at } => {
@@ -392,10 +482,18 @@ impl WorkflowGraph {
                         _ if !check.references_only
                             && at.is_some_and(|at| !self.runs_before(*giver, at)) =>
                         {
-                            StepOutputProblem::NotYetRun {
-                                reader: reader.to_owned(),
-                                expression: expression.to_owned(),
-                                step: def.name().to_owned(),
+                            match at.and_then(|at| self.skipped_before(*giver, at)) {
+                                Some(branch) => StepOutputProblem::MayBeSkipped {
+                                    reader: reader.to_owned(),
+                                    expression: expression.to_owned(),
+                                    step: def.name().to_owned(),
+                                    branch: self.handled_name(Handles::Region(branch)).to_owned(),
+                                },
+                                None => StepOutputProblem::NotYetRun {
+                                    reader: reader.to_owned(),
+                                    expression: expression.to_owned(),
+                                    step: def.name().to_owned(),
+                                },
                             }
                         }
                         _ if !check.references_only
@@ -421,9 +519,11 @@ impl WorkflowGraph {
                 NodeKind::Step(step) => GiverDef::Step(step),
                 NodeKind::LoopCheck(region) => match &self.region(*region).kind {
                     RegionKind::Loop { def, .. } => GiverDef::Loop(def),
-                    RegionKind::Composite { .. } | RegionKind::Handler { .. } => {
-                        unreachable!("a loop's check is in its loop")
-                    }
+                    _ => unreachable!("a loop's check is in its loop"),
+                },
+                NodeKind::BranchCheck(region) => match &self.region(*region).kind {
+                    RegionKind::Branch { def, .. } => GiverDef::Branch(def),
+                    _ => unreachable!("a branch's check is in its branch"),
                 },
             },
             Giver::Region(region) => match &self.region(region).kind {
@@ -431,7 +531,10 @@ impl WorkflowGraph {
                     GiverDef::Composite { step, composite }
                 }
                 RegionKind::Loop { .. } => unreachable!("a loop gives as its check"),
-                RegionKind::Handler { .. } => unreachable!("a handler gives nothing itself"),
+                RegionKind::Branch { .. } => unreachable!("a branch gives as its check"),
+                RegionKind::Handler { .. } | RegionKind::Case { .. } => {
+                    unreachable!("a handler or a case gives nothing itself")
+                }
             },
         }
     }
@@ -443,7 +546,9 @@ impl WorkflowGraph {
         let handles = match giver {
             Giver::Node(node) => match self.node(node).kind {
                 NodeKind::Step(_) => Handles::Node(node),
-                NodeKind::LoopCheck(region) => Handles::Region(region),
+                NodeKind::LoopCheck(region) | NodeKind::BranchCheck(region) => {
+                    Handles::Region(region)
+                }
             },
             Giver::Region(region) => Handles::Region(region),
         };
@@ -451,9 +556,7 @@ impl WorkflowGraph {
             return false;
         };
         let region = self.region(handler);
-        let in_attempt = region
-            .parent
-            .is_some_and(|parent| matches!(self.region(parent).kind, RegionKind::Loop { .. }));
+        let in_attempt = self.attempt_loop_around(region.parent).is_some();
         if in_attempt
             || !matches!(
                 region.kind,
@@ -474,6 +577,44 @@ impl WorkflowGraph {
             ReadAt::Node(node) => !self.is_in(node, handler) && reached.contains(&node),
             ReadAt::End => succeeds,
         }
+    }
+
+    /// The branch that may skip `giver` before a run reads at `at` (BRUK-173), the innermost if
+    /// several may: one with `giver` in a case `at` isn't in, whose check always runs before `at`,
+    /// and from where `giver` is a run can go on to `at`, so it would read what `giver` gave had
+    /// the branch taken its case.
+    fn skipped_before(&self, giver: Giver, at: ReadAt) -> Option<RegionId> {
+        let (mut around, starts) = match giver {
+            Giver::Node(node) => (self.node(node).region, vec![node]),
+            Giver::Region(region) => (
+                self.region(region).parent,
+                (0..self.nodes.len())
+                    .map(NodeId)
+                    .filter(|&node| self.is_in(node, region))
+                    .collect(),
+            ),
+        };
+        let (reached, succeeds) =
+            self.reach_from(starts, |_, edge| edge.kind == EdgeKind::LoopBack);
+        let goes_on = match at {
+            ReadAt::Node(node) => reached.contains(&node),
+            ReadAt::End => succeeds,
+        };
+        if !goes_on {
+            return None;
+        }
+        while let Some(id) = around {
+            let region = self.region(id);
+            if let (RegionKind::Case { .. }, Some(branch)) = (&region.kind, region.parent)
+                && let RegionKind::Branch { check, .. } = self.region(branch).kind
+                && !matches!(at, ReadAt::Node(node) if self.is_in(node, id))
+                && self.runs_before(Giver::Node(check), at)
+            {
+                return Some(branch);
+            }
+            around = region.parent;
+        }
+        None
     }
 
     /// Whether `giver` has always given its outputs by the time a run reads at `at`: every way a

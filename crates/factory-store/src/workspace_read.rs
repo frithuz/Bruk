@@ -216,6 +216,7 @@ fn step_state(status: RunStepStatus) -> StepState {
         RunStepStatus::Stopped => StepState::Stopped,
         RunStepStatus::TimedOut => StepState::TimedOut,
         RunStepStatus::NeedsSignIn => StepState::NeedsSignIn,
+        RunStepStatus::Skipped => StepState::Skipped,
     }
 }
 
@@ -606,6 +607,30 @@ mod tests {
         assert_eq!(
             window.selected_project().unwrap().unwrap().name,
             "api-gateway"
+        );
+    }
+
+    /// A step a branch skipped (BRUK-173) shows to modules as skipped.
+    #[test]
+    fn a_step_a_branch_skipped_shows_as_skipped() {
+        let mut run = run();
+        run.steps.push(RunStepDetail {
+            number: 3,
+            title: "Write docs".into(),
+            status: RunStepStatus::Skipped,
+            ..RunStepDetail::default()
+        });
+        let window = WindowSnapshot::default();
+        window.set(Shown {
+            project: None,
+            run: Some(Arc::new(run)),
+            selected_step: Some(2),
+        });
+        let snapshot = window.active_run().unwrap().unwrap();
+        assert_eq!(snapshot.steps[2].state, StepState::Skipped);
+        assert_eq!(
+            window.selected_step().unwrap().unwrap().state,
+            StepState::Skipped
         );
     }
 

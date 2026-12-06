@@ -112,6 +112,9 @@ pub enum RunStepStatus {
     /// Its session or turn found its agent signed out, so its run waits at it for a sign-in
     /// (BRUK-117).
     NeedsSignIn,
+    /// It never runs: it is in a case of a branch its run took another case of, or none
+    /// (BRUK-173).
+    Skipped,
 }
 
 impl RunStepStatus {
@@ -126,6 +129,7 @@ impl RunStepStatus {
             Self::Stopped => "Stopped",
             Self::TimedOut => "Timed out",
             Self::NeedsSignIn => "Needs sign-in",
+            Self::Skipped => "Skipped",
         }
     }
 }
@@ -300,6 +304,9 @@ pub struct RunStepDetail {
     /// Changes (BRUK-171); empty for any other step, and for a gate that offers those two.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gate_choices: Vec<GateChoice>,
+    /// For a step the run skipped (BRUK-173): where the branch is that took another case.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_by: Option<NodePath>,
 }
 
 impl RunStepDetail {
@@ -627,6 +634,7 @@ impl WorkflowRunViewData {
                     "Claude will turn the commit summary into user-facing release notes for v2.8.0.".to_owned(),
                 )),
                 gate_choices: Vec::new(),
+                skipped_by: None,
             },
             RunStepDetail {
                 number: 2,
@@ -689,6 +697,7 @@ impl WorkflowRunViewData {
                     "Codex will bump the package version and loop until the test suite passes cleanly.".to_owned(),
                 )),
                 gate_choices: Vec::new(),
+                skipped_by: None,
             },
             RunStepDetail {
                 number: 3,
@@ -819,6 +828,7 @@ impl WorkflowRunViewData {
                     "You'll get a notification to review the diff and test report before the pull request opens.".to_owned(),
                 )),
                 gate_choices: Vec::new(),
+                skipped_by: None,
             },
             RunStepDetail {
                 number: 4,
@@ -871,6 +881,7 @@ impl WorkflowRunViewData {
                     "After you approve, Claude will push release/2.8 and open the release pull request.".to_owned(),
                 )),
                 gate_choices: Vec::new(),
+                skipped_by: None,
             },
             RunStepDetail {
                 number: 5,
@@ -920,6 +931,7 @@ impl WorkflowRunViewData {
                 }],
                 next_callout: None,
                 gate_choices: Vec::new(),
+                skipped_by: None,
             },
         ];
 

@@ -10,10 +10,10 @@ use factory_types::{
 };
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_workflows::{
-    BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, HandlerThen, LoopAttempts,
-    LoopRepeatMode, NodePath, RunDetailTab, RunExecutionState, RunPath, RunStepDetail,
-    RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone,
-    WorkflowRunViewData, workflow_run::StepSubagentRun,
+    BlockKind, DiagramBlock, DiagramCase, DiagramHandler, DiagramItem, DiagramStep, HandlerThen,
+    LoopAttempts, LoopRepeatMode, NodePath, RunDetailTab, RunExecutionState, RunPath,
+    RunStepDetail, RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
+    ToolStatusTone, WorkflowRunViewData, workflow_run::StepSubagentRun,
 };
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
@@ -620,6 +620,10 @@ fn diagram_block(
             icons::composite_grid(palette::text_muted()).into_element(),
             format!("Composite · {uses}"),
         ),
+        BlockKind::Branch { .. } => (
+            icons::git_branch(palette::text_muted()).into_element(),
+            "Branch · first case that holds".to_owned(),
+        ),
     };
     let mut header = view()
         .flex_row()
@@ -661,8 +665,26 @@ fn diagram_block(
     }
 
     let mut rows = view().gap(px(10.0)).px(px(12.0)).pb(px(12.0));
-    for row in &block.rows {
-        rows = rows.child(diagram_row(run, row, path, selected_idx));
+    match &block.kind {
+        // A branch's cases, each saying when it's taken (BRUK-173); the steps of those the run
+        // didn't take show as skipped.
+        BlockKind::Branch { cases } => {
+            for (case, row) in cases.iter().zip(&block.rows) {
+                rows = rows.child(branch_case_row(
+                    run,
+                    &block.path,
+                    case,
+                    row,
+                    path,
+                    selected_idx,
+                ));
+            }
+        }
+        BlockKind::Loop { .. } | BlockKind::Composite { .. } => {
+            for row in &block.rows {
+                rows = rows.child(diagram_row(run, row, path, selected_idx));
+            }
+        }
     }
 
     let mut frame = view()
@@ -712,7 +734,7 @@ fn diagram_block(
     if let Some(handler) = &block.on_failure {
         let when = match block.kind {
             BlockKind::Loop { .. } => "If out of attempts",
-            BlockKind::Composite { .. } => "If it fails",
+            BlockKind::Composite { .. } | BlockKind::Branch { .. } => "If it fails",
         };
         frame = frame.child(view().mx(px(12.0)).mb(px(12.0)).child(failure_handler(
             run,
@@ -724,6 +746,46 @@ fn diagram_block(
         )));
     }
     frame.into_element()
+}
+
+/// One of a branch's cases (BRUK-173): its id and when the branch takes it, over its steps.
+fn branch_case_row(
+    run: &WorkflowRunViewData,
+    branch: &NodePath,
+    case: &DiagramCase,
+    row: &[DiagramItem],
+    path: &RunPath,
+    selected_idx: usize,
+) -> impl IntoElement {
+    let label = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(case.id.clone())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_secondary()),
+        )
+        .child(
+            text(format!("when {}", case.when))
+                .app_class("font-mono")
+                .text_size(px(11.0))
+                .text_color(palette::text_muted()),
+        );
+    let steps: AnyElement = if row.is_empty() {
+        text("Nothing runs; the run goes on after the branch.")
+            .text_size(px(11.0))
+            .text_color(palette::text_muted())
+            .into_element()
+    } else {
+        diagram_row(run, row, path, selected_idx)
+    };
+    view()
+        .test_id(&format!("wf-diagram-case-{branch}-{}", case.id))
+        .gap(px(6.0))
+        .child(label)
+        .child(steps)
 }
 
 /// The attempts a loop has started, one button each, the one its block shows marked: picking one
@@ -863,6 +925,11 @@ fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoEle
         RunStepStatus::TimedOut | RunStepStatus::NeedsSignIn => (
             palette::pill_warning_text(),
             icons::alert_circle(palette::pill_warning_text()).into_element(),
+        ),
+        // A step in a case of a branch the run didn't take (BRUK-173).
+        RunStepStatus::Skipped => (
+            palette::text_muted(),
+            icons::close_x(palette::text_muted()).into_element(),
         ),
     };
 

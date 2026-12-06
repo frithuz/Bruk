@@ -73,6 +73,8 @@ pub enum StepState {
     /// Its agent turned out to be signed out, so its run waits for a sign-in to run it again.
     /// Since API 0.3.
     NeedsSignIn,
+    /// It never runs: it is in a case of a branch that its run didn't take. Since API 0.3.
+    Skipped,
 }
 
 /// One of a step's inputs, and where its value comes from (`"issue.body"`,

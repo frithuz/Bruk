@@ -187,6 +187,19 @@ pub enum WorkflowStepGroup {
         condition_label: String,
         steps: Vec<WorkflowStepPreview>,
     },
+    /// A branch (BRUK-173): its cases, then its `else:`, each with its steps.
+    Branch {
+        title: String,
+        cases: Vec<WorkflowCasePreview>,
+    },
+}
+
+/// One of a branch's cases as the Workflows page lists it: what `{{ steps.<branch>.case }}` gives
+/// once the branch takes it (`else` for its `else:`), and its steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowCasePreview {
+    pub label: String,
+    pub steps: Vec<WorkflowStepPreview>,
 }
 
 /// One recent run card displayed at the bottom of the workflow inspector.
@@ -1548,6 +1561,41 @@ fn workflow_entry_from_def(wf: &WorkflowDef, catalog: &BrukCatalog) -> WorkflowO
                     steps: inner,
                 });
             }
+            WorkflowNodeDef::Branch(branch) => {
+                let mut preview = |steps: &[WorkflowNodeDef]| -> Vec<WorkflowStepPreview> {
+                    steps
+                        .iter()
+                        .map(|child| {
+                            let step = WorkflowStepPreview {
+                                number: step_num,
+                                name: child.name().to_owned(),
+                                actor: actor_label_for_node(child, catalog),
+                            };
+                            step_num += 1;
+                            step
+                        })
+                        .collect()
+                };
+                let mut cases: Vec<WorkflowCasePreview> = branch
+                    .cases
+                    .iter()
+                    .enumerate()
+                    .map(|(index, case)| WorkflowCasePreview {
+                        label: branch.case_id(index),
+                        steps: preview(&case.steps),
+                    })
+                    .collect();
+                if let Some(steps) = &branch.else_steps {
+                    cases.push(WorkflowCasePreview {
+                        label: crate::definitions::ELSE_CASE.to_owned(),
+                        steps: preview(steps),
+                    });
+                }
+                step_groups.push(WorkflowStepGroup::Branch {
+                    title: branch.name.clone(),
+                    cases,
+                });
+            }
             other => {
                 step_groups.push(WorkflowStepGroup::Single(WorkflowStepPreview {
                     number: step_num,
@@ -1616,6 +1664,7 @@ fn actor_label_for_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> String
         WorkflowNodeDef::ApprovalGate(_) => "You".to_owned(),
         WorkflowNodeDef::Composite(step) => format!("Composite · {}", step.uses),
         WorkflowNodeDef::Loop(_) => "Loop".to_owned(),
+        WorkflowNodeDef::Branch(_) => "Branch".to_owned(),
         WorkflowNodeDef::CommentOnIssue(_) | WorkflowNodeDef::SetIssueStatus(_) => {
             "Issue source".to_owned()
         }
@@ -1633,6 +1682,63 @@ pub fn module_step_actor(uses: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A branch lists on the Workflows page as a group of its own, its steps under each case and
+    /// its `else:`, numbered on from the steps before (BRUK-173).
+    #[test]
+    fn a_branch_lists_its_cases_steps_under_each_case() {
+        let workflow = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf
+name: Wf
+steps:
+  - { kind: shell_command, id: size, name: Size, command: wc }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - id: big
+        steps:
+          - { kind: shell_command, id: split, name: Split, command: split }
+      - steps: []
+    else:
+      - { kind: approval_gate, id: ask, name: Ask }
+  - { kind: shell_command, id: after, name: After, command: echo }
+",
+            crate::definitions::DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .unwrap();
+        let entry = workflow_entry_from_def(&workflow, &BrukCatalog::builtin_only());
+        let WorkflowStepGroup::Branch { title, cases } = &entry.step_groups[1] else {
+            panic!("a branch group: {:?}", entry.step_groups);
+        };
+        assert_eq!(title, "Route");
+        let listed: Vec<(&str, Vec<(u32, &str)>)> = cases
+            .iter()
+            .map(|case| {
+                (
+                    case.label.as_str(),
+                    case.steps
+                        .iter()
+                        .map(|step| (step.number, step.name.as_str()))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("big", vec![(2, "Split")]),
+                ("case-2", vec![]),
+                ("else", vec![(3, "Ask")]),
+            ]
+        );
+        let WorkflowStepGroup::Single(after) = &entry.step_groups[2] else {
+            panic!("a step: {:?}", entry.step_groups);
+        };
+        assert_eq!(after.number, 4);
+    }
 
     #[test]
     fn sample_api_gateway_matches_reference_mockup() {

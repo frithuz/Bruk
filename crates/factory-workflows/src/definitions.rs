@@ -153,6 +153,9 @@ pub enum CatalogError {
     /// An approval gate's `choices:` can't be offered (BRUK-171): see [`invalid_gate_choices`].
     #[error("approval gate '{step}' {reason}")]
     InvalidGateChoice { step: String, reason: String },
+    /// A branch's case ids can't be told apart (BRUK-173): see [`invalid_branch_cases`].
+    #[error("branch '{step}' {reason}")]
+    InvalidBranchCase { step: String, reason: String },
 }
 
 /// Which layer supplied a definition.
@@ -796,14 +799,151 @@ pub struct UndeclaredInput {
     pub expression: String,
 }
 
-/// Exit condition evaluated after each loop iteration.
+/// A condition on what a step gave: a loop's exit conditions, judged after each attempt, and a
+/// branch's cases (BRUK-173) are written alike. `field` is any output the step gives
+/// ([`ExitField`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LoopExitConditionDef {
+pub struct ConditionDef {
     pub step: String,
     pub field: ExitField,
     pub operator: ExitOperator,
     pub expected: String,
+}
+
+/// When a branch's case holds (BRUK-173): written as a list, when every one of its conditions
+/// does (and always, with none); written `{ any: [ … ] }`, when one of them does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaseWhen {
+    All(Vec<ConditionDef>),
+    Any(Vec<ConditionDef>),
+}
+
+impl Default for CaseWhen {
+    fn default() -> Self {
+        Self::All(Vec::new())
+    }
+}
+
+impl CaseWhen {
+    /// Its conditions, in order.
+    pub fn conditions(&self) -> &[ConditionDef] {
+        match self {
+            Self::All(conditions) | Self::Any(conditions) => conditions,
+        }
+    }
+
+    /// Whether one condition holding is enough.
+    pub fn is_any(&self) -> bool {
+        matches!(self, Self::Any(_))
+    }
+
+    /// Whether it holds, with `holds` saying whether each condition does.
+    pub fn holds(&self, holds: impl Fn(&ConditionDef) -> bool) -> bool {
+        match self {
+            Self::All(conditions) => conditions.iter().all(holds),
+            Self::Any(conditions) => conditions.iter().any(holds),
+        }
+    }
+}
+
+impl Serialize for CaseWhen {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::All(conditions) => conditions.serialize(serializer),
+            Self::Any(conditions) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("any", conditions)?;
+                map.end()
+            }
+        }
+    }
+}
+
+/// The key `{ any: [ … ] }` has, so a misspelt one fails to load.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnyConditionsFile {
+    any: Vec<ConditionDef>,
+}
+
+impl<'de> Deserialize<'de> for CaseWhen {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WhenVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for WhenVisitor {
+            type Value = CaseWhen;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a list of conditions, or `{ any: [ … ] }`")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                Vec::<ConditionDef>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(CaseWhen::All)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                AnyConditionsFile::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|file| CaseWhen::Any(file.any))
+            }
+        }
+
+        deserializer.deserialize_any(WhenVisitor)
+    }
+}
+
+/// What `{{ steps.<branch>.case }}` is once its branch ran its `else:` (BRUK-173).
+pub const ELSE_CASE: &str = "else";
+
+/// One of a branch's cases (BRUK-173): when it holds, and the steps it runs then.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchCaseDef {
+    /// What `{{ steps.<branch>.case }}` gives once the branch takes it; with none, `case-<n>`,
+    /// its place among the branch's cases from 1 ([`BranchNodeDef::case_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub when: CaseWhen,
+    #[serde(default)]
+    pub steps: Vec<WorkflowNodeDef>,
+}
+
+/// A branch (BRUK-173): it runs the steps of the first of its `cases` that holds, or, when none
+/// does, its `else:`, and with neither nothing, and the run goes on after it. The steps of the
+/// cases it doesn't take are skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchNodeDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub cases: Vec<BranchCaseDef>,
+    /// The steps it runs when none of its cases holds; `None` without `else:`.
+    #[serde(default, rename = "else", skip_serializing_if = "Option::is_none")]
+    pub else_steps: Option<Vec<WorkflowNodeDef>>,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
+}
+
+impl BranchNodeDef {
+    /// What `{{ steps.<branch>.case }}` gives once it takes its case `index` (from 0): the case's
+    /// id, or `case-<n>` for one without, `n` from 1.
+    pub fn case_id(&self, index: usize) -> String {
+        match self.cases.get(index).and_then(|case| case.id.as_deref()) {
+            Some(id) => id.to_owned(),
+            None => format!("case-{}", index + 1),
+        }
+    }
 }
 
 /// How a run goes on once an `on_failure:` handler's steps are done (BRUK-170).
@@ -995,7 +1135,7 @@ pub struct LoopNodeDef {
     #[serde(default)]
     pub discard_file_changes: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exit_conditions: Vec<LoopExitConditionDef>,
+    pub exit_conditions: Vec<ConditionDef>,
     #[serde(default)]
     pub steps: Vec<WorkflowNodeDef>,
     /// What runs once it fails, out of attempts, and how the run goes on after that (BRUK-170).
@@ -1115,6 +1255,8 @@ pub enum WorkflowNodeDef {
     Fail(FailStepDef),
     /// A step of a type a module contributes (`step.type`).
     ModuleStep(ModuleStepDef),
+    /// Runs the steps of the first of its cases that holds (BRUK-173).
+    Branch(BranchNodeDef),
 }
 
 impl WorkflowNodeDef {
@@ -1130,6 +1272,7 @@ impl WorkflowNodeDef {
             Self::OpenPullRequest(s) => &s.id,
             Self::Fail(s) => &s.id,
             Self::ModuleStep(s) => &s.id,
+            Self::Branch(b) => &b.id,
         }
     }
 
@@ -1145,6 +1288,7 @@ impl WorkflowNodeDef {
             Self::OpenPullRequest(s) => &s.name,
             Self::Fail(s) => &s.name,
             Self::ModuleStep(s) => &s.name,
+            Self::Branch(b) => &b.name,
         }
     }
 
@@ -1162,6 +1306,7 @@ impl WorkflowNodeDef {
             Self::SetIssueStatus(_) => StepKind::SetIssueStatus,
             Self::OpenPullRequest(_) => StepKind::OpenPullRequest,
             Self::Fail(_) => StepKind::Fail,
+            Self::Branch(_) => StepKind::Branch,
             Self::ModuleStep(step) => {
                 let (module, step_type) = step.step_type()?;
                 StepKind::module(module, step_type)
@@ -1187,6 +1332,7 @@ impl WorkflowNodeDef {
             Self::OpenPullRequest(s) => &mut s.on_failure,
             Self::Fail(s) => &mut s.on_failure,
             Self::ModuleStep(s) => &mut s.on_failure,
+            Self::Branch(b) => &mut b.on_failure,
         }
     }
 
@@ -1202,16 +1348,31 @@ impl WorkflowNodeDef {
             Self::OpenPullRequest(s) => &s.on_failure,
             Self::Fail(s) => &s.on_failure,
             Self::ModuleStep(s) => &s.on_failure,
+            Self::Branch(b) => &b.on_failure,
         }
     }
 
-    /// The lists of steps it holds itself, in the order they come: a loop's steps, then its
-    /// `on_failure:` steps. A composite step's steps are its composite's, which the catalog has.
-    pub fn step_lists(&self) -> Vec<&[WorkflowNodeDef]> {
-        let mut lists = Vec::new();
-        if let Self::Loop(lp) = self {
-            lists.push(lp.steps.as_slice());
+    /// The lists of steps inside it, as a block: a loop's steps, or each of a branch's cases' and
+    /// its `else:` (BRUK-173). None for a step, and not its `on_failure:` steps, which are beside
+    /// it.
+    pub fn inner_step_lists(&self) -> Vec<&[WorkflowNodeDef]> {
+        match self {
+            Self::Loop(lp) => vec![lp.steps.as_slice()],
+            Self::Branch(branch) => branch
+                .cases
+                .iter()
+                .map(|case| case.steps.as_slice())
+                .chain(branch.else_steps.as_deref())
+                .collect(),
+            _ => Vec::new(),
         }
+    }
+
+    /// The lists of steps it holds itself, in the order they come: a loop's steps, or each of a
+    /// branch's cases' and its `else:` (BRUK-173), then its `on_failure:` steps. A composite
+    /// step's steps are its composite's, which the catalog has.
+    pub fn step_lists(&self) -> Vec<&[WorkflowNodeDef]> {
+        let mut lists = self.inner_step_lists();
         if let Some(handler) = self.on_failure() {
             lists.push(handler.steps.as_slice());
         }
@@ -1300,6 +1461,7 @@ impl CompositeDef {
         check_shell_steps(&parsed.nodes)?;
         check_module_steps(&parsed.nodes)?;
         check_gate_choices(&parsed.nodes)?;
+        check_branch_cases(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
         }
@@ -1408,6 +1570,7 @@ impl WorkflowDef {
         check_workflow_shell_steps(&parsed)?;
         check_module_steps(&parsed.nodes)?;
         check_gate_choices(&parsed.nodes)?;
+        check_branch_cases(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
         }
@@ -1467,12 +1630,19 @@ impl WorkflowDef {
         found
     }
 
-    /// Counts executable leaf steps (expanding loop steps, counting composites as 1 top-level step).
+    /// Counts executable leaf steps (expanding loop steps and each of a branch's cases' steps,
+    /// counting composites as 1 top-level step).
     pub fn step_count(&self) -> usize {
         self.nodes
             .iter()
             .map(|node| match node {
                 WorkflowNodeDef::Loop(lp) => lp.steps.len().max(1),
+                WorkflowNodeDef::Branch(_) => node
+                    .inner_step_lists()
+                    .iter()
+                    .map(|steps| steps.len())
+                    .sum::<usize>()
+                    .max(1),
                 _ => 1,
             })
             .sum()
@@ -3015,8 +3185,10 @@ impl BrukCatalog {
                     );
                     visited.remove(&canonical);
                 }
-                WorkflowNodeDef::Loop(lp) => {
-                    self.push_used_definition_problems(&lp.steps, within, visited, problems);
+                WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) => {
+                    for list in node.inner_step_lists() {
+                        self.push_used_definition_problems(list, within, visited, problems);
+                    }
                 }
                 WorkflowNodeDef::ShellCommand(_)
                 | WorkflowNodeDef::ApprovalGate(_)
@@ -3338,6 +3510,18 @@ impl BrukCatalog {
                     }
                     self.validate_nodes(subject, &lp.steps, visited_composites, diagnostics);
                 }
+                WorkflowNodeDef::Branch(branch) => {
+                    if branch.cases.is_empty() {
+                        diagnostics.push(CatalogDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            subject: format!("{subject}::{}", branch.id),
+                            message: "Branch must have at least one case.".to_owned(),
+                        });
+                    }
+                    for list in node.inner_step_lists() {
+                        self.validate_nodes(subject, list, visited_composites, diagnostics);
+                    }
+                }
                 // Which modules are on is the host's to know; `uses` was checked when the file
                 // loaded, and the runner says which module a missing step type needs.
                 WorkflowNodeDef::ApprovalGate(_)
@@ -3367,6 +3551,7 @@ impl BrukCatalog {
         check_workflow_shell_steps(workflow)?;
         check_module_steps(&workflow.nodes)?;
         check_gate_choices(&workflow.nodes)?;
+        check_branch_cases(&workflow.nodes)?;
         let dir = project_workflows_dir(project_root.as_ref());
         fs::create_dir_all(&dir).map_err(|source| CatalogError::WriteFile {
             path: dir.clone(),
@@ -3569,6 +3754,56 @@ fn check_gate_choices(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
     }
 }
 
+/// What's wrong with the cases of the branches in `nodes`, inside loops, branches and
+/// `on_failure:` handlers too (BRUK-173), as `(step id, why)`, in order: a case whose id isn't an
+/// identifier by [`validate_identifier`]'s rule, a case with the id `else`, which is its
+/// `else:`'s, and an id two of one branch's cases share, counting a case without one as
+/// `case-<n>`.
+pub fn invalid_branch_cases(nodes: &[WorkflowNodeDef]) -> Vec<(&str, String)> {
+    fn walk<'a>(nodes: &'a [WorkflowNodeDef], invalid: &mut Vec<(&'a str, String)>) {
+        for node in nodes {
+            if let WorkflowNodeDef::Branch(branch) = node {
+                let mut seen = BTreeSet::new();
+                for (index, case) in branch.cases.iter().enumerate() {
+                    let id = branch.case_id(index);
+                    let reason = if case.id.is_some() && validate_identifier(&id).is_err() {
+                        format!(
+                            "has a case whose id '{id}' isn't lowercase letters, digits, '-' or '_'"
+                        )
+                    } else if id == ELSE_CASE {
+                        format!(
+                            "has a case with the id '{ELSE_CASE}', which is its `else:`'s: give it another"
+                        )
+                    } else if !seen.insert(id.clone()) {
+                        format!("has more than one case with the id '{id}'")
+                    } else {
+                        continue;
+                    };
+                    invalid.push((&branch.id, reason));
+                }
+            }
+            for list in node.step_lists() {
+                walk(list, invalid);
+            }
+        }
+    }
+    let mut invalid = Vec::new();
+    walk(nodes, &mut invalid);
+    invalid
+}
+
+/// Refuses a workflow or composite with a branch whose case ids can't be told apart (see
+/// [`invalid_branch_cases`]).
+fn check_branch_cases(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
+    match invalid_branch_cases(nodes).into_iter().next() {
+        Some((step, reason)) => Err(CatalogError::InvalidBranchCase {
+            step: step.to_owned(),
+            reason,
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Refuses a composite whose shell steps, read on their own, can't run safely: a command that
 /// takes untrusted text, or an `env:` name the shell can't read.
 fn check_shell_steps(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
@@ -3649,7 +3884,8 @@ fn undeclared_in_nodes(
 
 /// The text `node` renders itself, `{{ }}` expressions and all: an agent step's prompt and its
 /// `inputs`, a shell step's command and `env`, what a composite step passes in `with:`, and so
-/// on. A loop renders none: its steps do, as an `on_failure:` handler's steps do theirs.
+/// on. A loop or a branch renders none: its steps do, as an `on_failure:` handler's steps do
+/// theirs. A condition's `expected` is compared as it is written.
 pub(crate) fn node_templates(node: &WorkflowNodeDef) -> Vec<&str> {
     fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
         match value {
@@ -3688,7 +3924,9 @@ pub(crate) fn node_templates(node: &WorkflowNodeDef) -> Vec<&str> {
                 .values()
                 .for_each(|value| strings(value, &mut texts));
         }
-        WorkflowNodeDef::Loop(_) | WorkflowNodeDef::SetIssueStatus(_) => {}
+        WorkflowNodeDef::Loop(_)
+        | WorkflowNodeDef::Branch(_)
+        | WorkflowNodeDef::SetIssueStatus(_) => {}
     }
     texts
 }
@@ -5544,6 +5782,131 @@ mod tests {
             WorkflowDef::parse_yaml("wf", unlabelled, DefinitionOrigin::BuiltIn, "wf.yaml"),
             Err(CatalogError::YamlParse { .. })
         ));
+    }
+
+    /// A branch's cases load with their ids, conditions (all of them, or `any:`) and steps, and
+    /// its `else:` (BRUK-173), and survive saving; a case's condition may read any output a step
+    /// gives by its name. Case ids that can't be told apart from each other or from `else` keep
+    /// the workflow from loading, inside a loop too.
+    #[test]
+    fn a_branchs_cases_load_and_ones_that_cant_be_told_apart_do_not() {
+        let raw = "id: wf
+name: Wf
+steps:
+  - { kind: module_step, id: check, name: Check, uses: acme.ci/check }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - id: green
+        when:
+          - { step: check, field: verdict, operator: equals, expected: pass }
+          - { step: check, field: status, operator: equals, expected: ok }
+        steps:
+          - { kind: shell_command, id: ship, name: Ship, command: make ship }
+      - when:
+          any:
+            - { step: check, field: exit_code, operator: equals, expected: '2' }
+    else:
+      - { kind: shell_command, id: note, name: Note, command: echo note }
+";
+        let workflow =
+            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        let WorkflowNodeDef::Branch(branch) = &workflow.nodes[1] else {
+            panic!("expected a branch, got {:?}", workflow.nodes[1]);
+        };
+        assert_eq!(branch.cases.len(), 2);
+        assert_eq!(branch.case_id(0), "green");
+        assert_eq!(branch.case_id(1), "case-2");
+        assert!(!branch.cases[0].when.is_any());
+        assert_eq!(
+            branch.cases[0].when.conditions()[0].field,
+            ExitField::Named("verdict".to_owned())
+        );
+        assert_eq!(
+            branch.cases[0].when.conditions()[1].field,
+            ExitField::Status
+        );
+        assert!(branch.cases[1].when.is_any());
+        assert_eq!(
+            branch.cases[1].when.conditions()[0].field,
+            ExitField::ExitCode
+        );
+        assert_eq!(branch.else_steps.as_ref().map(Vec::len), Some(1));
+        // The check, and the steps of the branch's cases and its `else:`.
+        assert_eq!(workflow.step_count(), 3);
+        let yaml = workflow.to_yaml().unwrap();
+        assert_eq!(yaml.matches("any:").count(), 1, "{yaml}");
+        assert_eq!(yaml.matches("else:").count(), 1, "{yaml}");
+        let reparsed =
+            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        assert_eq!(reparsed, workflow);
+
+        for (cases, reason) in [
+            (
+                "[{ id: Green }]",
+                "has a case whose id 'Green' isn't lowercase letters, digits, '-' or '_'",
+            ),
+            (
+                "[{ id: else }]",
+                "has a case with the id 'else', which is its `else:`'s: give it another",
+            ),
+            (
+                "[{ id: case-2 }, {}]",
+                "has more than one case with the id 'case-2'",
+            ),
+        ] {
+            let raw = format!(
+                "id: wf\nname: Wf\nsteps:\n  - kind: loop\n    id: round\n    name: Round\n    steps:\n      - kind: branch\n        id: route\n        name: Route\n        cases: {cases}\n"
+            );
+            let refused = WorkflowDef::parse_yaml("wf", &raw, DefinitionOrigin::BuiltIn, "wf.yaml");
+            assert!(
+                matches!(
+                    &refused,
+                    Err(CatalogError::InvalidBranchCase { step, reason: why })
+                        if step == "route" && why == reason
+                ),
+                "{cases}: {refused:?}"
+            );
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!("branch 'route' {reason}")
+            );
+        }
+        // `any:` is the only key a case's `when:` may have, and a case has no others than its own.
+        for raw in [
+            "id: wf\nname: Wf\nsteps:\n  - kind: branch\n    id: route\n    name: Route\n    cases:\n      - when: { all: [] }\n",
+            "id: wf\nname: Wf\nsteps:\n  - kind: branch\n    id: route\n    name: Route\n    cases:\n      - { if: [] }\n",
+        ] {
+            assert!(
+                matches!(
+                    WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml"),
+                    Err(CatalogError::YamlParse { .. })
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    /// A branch needs a case to load as a step a catalog can run.
+    #[test]
+    fn a_branch_without_cases_is_an_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workflows = dir.path().join(BRUK_CONFIG_DIR).join(BRUK_WORKFLOWS_SUBDIR);
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("wf.yaml"),
+            "id: wf\nname: Wf\nsteps:\n  - { kind: branch, id: route, name: Route }\n",
+        )
+        .unwrap();
+        let catalog = BrukCatalog::load_for_project(dir.path());
+        let diagnostics = catalog.validate();
+        let messages: Vec<&str> = diagnostics
+            .iter()
+            .filter(|d| d.subject.ends_with("::route"))
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(messages, ["Branch must have at least one case."]);
     }
 
     #[test]

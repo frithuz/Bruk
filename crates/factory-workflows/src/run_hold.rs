@@ -5,9 +5,11 @@
 //! definitely reach uses an agent or model that can't be reached (BRUK-169): every step on its
 //! way from where it is, taking each step to succeed, each gate to be approved and each loop to
 //! pass at once. A loop's steps count once the run reaches the loop, as its first attempt always
-//! runs, and an `on_failure:` handler's steps only once it starts. [`definite_agent_steps`] lists them,
-//! with the agent and model each runs with, and [`agent_steps`] every agent step a run could
-//! reach. A run held that way keeps a [`HeldRunRecord`]: the workflow it ran, the steps still
+//! runs, a branch's case's steps once the run takes the case (BRUK-173), and an `on_failure:`
+//! handler's steps only once it starts. [`definite_agent_steps`] lists them, with the agent and
+//! model each runs with, [`agent_steps`] every agent step a run could reach, and
+//! [`case_agent_steps`] those only a branch's case runs, which a run is held at only once it takes
+//! the case. A run held that way keeps a [`HeldRunRecord`]: the workflow it ran, the steps still
 //! ahead, and, once it had started, the [`RunResume`] it goes on from, with its positions in its
 //! workflow's graph ([`RunPosition`]).
 //!
@@ -28,7 +30,7 @@ use factory_types::{AgentProviderId, AgentSettingsChange};
 use serde::{Deserialize, Serialize};
 
 use crate::definitions::{AgentTaskStepDef, BrukCatalog, WorkflowDef, WorkflowNodeDef};
-use crate::graph::{NodeId, WorkflowGraph};
+use crate::graph::{NodeId, RegionKind, WorkflowGraph};
 use crate::node_path::NodePath;
 use crate::step_context::{TemplateContext, step_provider_and_model};
 use crate::workflow_run::RunStepStatus;
@@ -122,6 +124,36 @@ pub fn definite_agent_steps_from_start(
         .unwrap_or_default()
 }
 
+/// The agent steps of `graph`'s workflow that only a branch's case runs (BRUK-173), in the order
+/// the workflow lists them, but for those of `on_failure:` handlers: a run is held for one only
+/// once it takes its case, so they don't hold the workflow back, but runs that take the case are
+/// held there while one can't run.
+pub fn case_agent_steps(
+    graph: &WorkflowGraph,
+    defaults: StepAgentDefaults<'_>,
+) -> Vec<AgentStepRef> {
+    graph
+        .nodes()
+        .iter()
+        .filter(|node| {
+            let (mut in_case, mut at) = (false, node.region);
+            while let Some(region) = at {
+                match graph.region(region).kind {
+                    RegionKind::Case { .. } => in_case = true,
+                    RegionKind::Handler { .. } => return false,
+                    _ => {}
+                }
+                at = graph.region(region).parent;
+            }
+            in_case
+        })
+        .filter_map(|node| match node.step()? {
+            WorkflowNodeDef::AgentTask(step) => defaults.agent_step(step),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The agent steps `nodes` could run, in the order they come ([`visit_agent_steps`]).
 pub fn agent_steps(
     nodes: &[WorkflowNodeDef],
@@ -135,8 +167,8 @@ pub fn agent_steps(
 }
 
 /// Calls `visit` with each agent step `nodes` could run, in the order they come: the steps of the
-/// composites they use, as `catalog` has them, of their loops, and of each `on_failure:` handler,
-/// after what it handles. A composite that uses itself isn't looked into again.
+/// composites they use, as `catalog` has them, of their loops, of each case of their branches,
+/// and of each `on_failure:` handler, after what it handles. A composite that uses itself isn't looked into again.
 pub fn visit_agent_steps(
     nodes: &[WorkflowNodeDef],
     catalog: &BrukCatalog,
@@ -164,7 +196,11 @@ fn visit_node(
 ) {
     match node {
         WorkflowNodeDef::AgentTask(step) => visit(step),
-        WorkflowNodeDef::Loop(lp) => visit_nodes(&lp.steps, catalog, composite_stack, visit),
+        WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) => {
+            for list in node.inner_step_lists() {
+                visit_nodes(list, catalog, composite_stack, visit);
+            }
+        }
         WorkflowNodeDef::Composite(step) => {
             if let Some(comp) = catalog.resolve_composite(&step.uses) {
                 let id = comp.canonical_id();
@@ -554,6 +590,71 @@ steps:
         assert_eq!(
             ids(definite_agent_steps(&graph, at("review/look"), defaults)),
             ["look"]
+        );
+    }
+
+    /// A case's agent steps hold a run only once it takes the case (BRUK-173): from the start
+    /// they aren't steps it will definitely reach, but the steps after the branch are, and inside
+    /// the case its own are. They are the steps runs that take a case may be held at.
+    #[test]
+    fn a_cases_agent_steps_count_only_once_a_run_takes_it() {
+        let (catalog, workflow) = catalog_with(
+            "id: wf
+name: Wf
+steps:
+  - { kind: shell_command, id: size, name: Size, command: wc }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - id: big
+        when:
+          - { step: size, field: stdout, operator: contains, expected: big }
+        steps:
+          - kind: agent_task
+            id: docs
+            name: Write docs
+            provider: antigravity
+            on_failure:
+              steps:
+                - { kind: agent_task, id: rescue, name: Rescue }
+              then: continue
+          - { kind: shell_command, id: merge, name: Merge, command: merge }
+    else:
+      - { kind: agent_task, id: note, name: Note }
+  - { kind: agent_task, id: review, name: Review }
+",
+            &[],
+        );
+        let claude = AgentProviderId::from_static("claude");
+        let defaults = StepAgentDefaults {
+            catalog: &catalog,
+            default_provider: &claude,
+            model_override: None,
+        };
+        let graph = WorkflowGraph::compile(&workflow, &catalog);
+        assert_eq!(graph.problems(), []);
+        let ids = |steps: Vec<AgentStepRef>| -> Vec<String> {
+            steps.into_iter().map(|step| step.step_id).collect()
+        };
+        let at = |path: &str| graph.node_at(&path.parse().unwrap()).unwrap();
+
+        assert_eq!(
+            ids(definite_agent_steps_from_start(&graph, defaults)),
+            ["review"]
+        );
+        let cases = case_agent_steps(&graph, defaults);
+        assert_eq!(ids(cases.clone()), ["docs", "note"]);
+        assert_eq!(cases[0].title, "Write docs");
+        assert_eq!(cases[0].agent.provider.as_str(), "antigravity");
+        // Once a run is in the case, its steps are ahead of it.
+        assert_eq!(
+            ids(definite_agent_steps(&graph, at("route/docs"), defaults)),
+            ["docs", "review"]
+        );
+        assert_eq!(
+            ids(definite_agent_steps(&graph, at("route/note"), defaults)),
+            ["note", "review"]
         );
     }
 

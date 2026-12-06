@@ -10,8 +10,8 @@ use super::{
     NodeKind, Region, RegionId, RegionKind, RunEnd, WorkflowGraph,
 };
 use crate::definitions::{
-    BrukCatalog, CompositeDef, CompositeStepDef, FailureHandlerDef, LoopNodeDef, WorkflowDef,
-    WorkflowNodeDef, validate_identifier,
+    BranchNodeDef, BrukCatalog, CompositeDef, CompositeStepDef, FailureHandlerDef, LoopNodeDef,
+    WorkflowDef, WorkflowNodeDef, validate_identifier,
 };
 use crate::node_path::NodePath;
 
@@ -61,7 +61,7 @@ struct Compiler<'c> {
     graph: WorkflowGraph,
     /// The block the steps being compiled are in.
     path: NodePath,
-    /// The innermost loop, composite or `on_failure:` handler they are in.
+    /// The innermost loop, composite, `on_failure:` handler, branch or case they are in.
     region: Option<RegionId>,
     /// The innermost composite they are in, whose template scope they render in.
     scope: Option<RegionId>,
@@ -162,6 +162,7 @@ impl<'c> Compiler<'c> {
     fn node(&mut self, node: &WorkflowNodeDef, in_attempt: bool) -> Fragment {
         let (fragment, handles) = match node {
             WorkflowNodeDef::Loop(lp) => self.loop_block(lp),
+            WorkflowNodeDef::Branch(branch) => self.branch_block(branch),
             WorkflowNodeDef::Composite(step) => self.composite(step, node),
             _ => self.step(node),
         };
@@ -282,10 +283,11 @@ impl<'c> Compiler<'c> {
             },
         );
         if self.scope.is_none() {
-            self.graph.readers.push(Reader::ExitConditions {
-                region,
-                own: lp.steps.iter().map(|step| step.id().to_owned()).collect(),
-            });
+            let mut own = Vec::new();
+            attempt_step_ids(&lp.steps, &mut own);
+            self.graph
+                .readers
+                .push(Reader::ExitConditions { region, own });
         }
 
         let outer = self.region;
@@ -316,6 +318,78 @@ impl<'c> Compiler<'c> {
             } else {
                 Vec::new()
             },
+        };
+        (fragment, Handles::Region(region))
+    }
+
+    /// A branch (BRUK-173): its check, which picks a case, then each case's steps, in a region of
+    /// their own, which its case edge leads to, and its `else:`'s, which its else edge does. A
+    /// case with no steps, or no `else:`, leads on after the branch at once. A failure in a case
+    /// fails the branch, as one in a composite fails it: directly in a loop, the attempt goes on
+    /// after the branch.
+    fn branch_block(&mut self, branch: &BranchNodeDef) -> (Fragment, Handles) {
+        self.check_id(&branch.id);
+        let mut shape = branch.clone();
+        for case in &mut shape.cases {
+            case.steps.clear();
+        }
+        if let Some(steps) = shape.else_steps.as_mut() {
+            steps.clear();
+        }
+        shape.on_failure = None;
+        let region = self.add_region(
+            self.path.child(&branch.id),
+            RegionKind::Branch {
+                def: shape,
+                // Set once the check is there, before the cases' steps.
+                check: NodeId(usize::MAX),
+            },
+        );
+
+        let outer = self.region;
+        self.region = Some(region);
+        self.path.push(&branch.id);
+        let check = self.add_node(self.path.clone(), NodeKind::BranchCheck(region));
+        if let RegionKind::Branch { check: at, .. } = &mut self.graph.regions[region.0].kind {
+            *at = check;
+        }
+        self.add_giver(&branch.id, Giver::Node(check));
+        if self.scope.is_none() {
+            self.graph.readers.push(Reader::Conditions { region });
+        }
+
+        let mut exits = Vec::new();
+        let mut failures = Vec::new();
+        let cases = branch
+            .cases
+            .iter()
+            .enumerate()
+            .map(|(index, case)| (Some(index), Some(case.steps.as_slice())))
+            .chain([(None, branch.else_steps.as_deref())]);
+        for (case, steps) in cases {
+            let kind = case.map_or(EdgeKind::Else, EdgeKind::Case);
+            let Some(steps) = steps else {
+                exits.push((check, kind));
+                continue;
+            };
+            let case_region = self.add_region(self.path.clone(), RegionKind::Case { case });
+            self.region = Some(case_region);
+            let body = self.list(steps, false);
+            self.region = Some(region);
+            match body.first {
+                Some(first) => self.edge(check, EdgeTarget::Node(first), kind),
+                None => exits.push((check, kind)),
+            }
+            exits.extend(body.exits);
+            failures.extend(body.failures);
+        }
+        self.path.pop();
+        self.region = outer;
+
+        let fragment = Fragment {
+            first: Some(check),
+            exits,
+            failures,
         };
         (fragment, Handles::Region(region))
     }
@@ -474,6 +548,20 @@ impl<'c> Compiler<'c> {
     fn connect(&mut self, exits: Vec<(NodeId, EdgeKind)>, to: EdgeTarget) {
         for (from, kind) in exits {
             self.edge(from, to, kind);
+        }
+    }
+}
+
+/// Adds to `ids` the ids of the steps and blocks of a loop's attempt among `nodes`, its own:
+/// each of `nodes`, and the steps of the branches among them, which are steps of the attempt too
+/// (BRUK-173).
+fn attempt_step_ids(nodes: &[WorkflowNodeDef], ids: &mut Vec<String>) {
+    for node in nodes {
+        ids.push(node.id().to_owned());
+        if let WorkflowNodeDef::Branch(_) = node {
+            for list in node.inner_step_lists() {
+                attempt_step_ids(list, ids);
+            }
         }
     }
 }

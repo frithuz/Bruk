@@ -1,7 +1,8 @@
 //! A workflow's diagram (BRUK-168): its steps and blocks as the run view and the workflow editor
 //! draw them, laid out from its graph. A block holds its steps in rows, stacked inside it: one for
-//! a loop or a composite, and one for each case of a branch and each lane of a parallel block once
-//! those come (BRUK-173, BRUK-175). A loop says how many attempts it has and when one passes. A
+//! a loop or a composite, one for each case of a branch and its `else:` (BRUK-173), each saying
+//! when it's taken, and one for each lane of a parallel block once those come (BRUK-175). A loop
+//! says how many attempts it has and when one passes. A
 //! step or block with an `on_failure:` (BRUK-170) has its handler under it: the steps that run
 //! once it fails, and how the run goes on from them.
 //!
@@ -14,7 +15,9 @@ use factory_types::LoopRepeatMode;
 use serde::{Deserialize, Serialize};
 
 use super::{Handles, NodeId, RegionId, RegionKind, WorkflowGraph};
-use crate::definitions::{HandlerThen, LoopNodeDef, WorkflowNodeDef};
+use crate::definitions::{
+    BranchNodeDef, CaseWhen, ConditionDef, ELSE_CASE, HandlerThen, LoopNodeDef, WorkflowNodeDef,
+};
 use crate::node_path::NodePath;
 use crate::workflows_overview::module_step_actor;
 
@@ -107,7 +110,8 @@ pub struct DiagramBlock {
     pub path: NodePath,
     pub title: String,
     pub kind: BlockKind,
-    /// Its steps, a row for each set of them, drawn stacked: a loop and a composite have one.
+    /// Its steps, a row for each set of them, drawn stacked: a loop and a composite have one, and a
+    /// branch one for each of its cases, as [`BlockKind::Branch`] lists them.
     pub rows: Vec<Vec<DiagramItem>>,
     /// What runs once it fails: for a loop, once it runs out of attempts (BRUK-170).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,6 +132,21 @@ pub enum BlockKind {
     },
     /// A composite step's composite, by the name its step uses.
     Composite { uses: String },
+    /// A branch (BRUK-173), which runs the steps of the first of its cases that holds: its cases
+    /// in order, its `else:` last when it has one, each with the row of the block's `rows` at its
+    /// place.
+    Branch { cases: Vec<DiagramCase> },
+}
+
+/// One of a branch's cases, as its block says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagramCase {
+    /// What `{{ steps.<branch>.case }}` gives once the branch takes it: its id, `case-<n>` for
+    /// one without, or `else`.
+    pub id: String,
+    /// When the branch takes it, as the diagram says it (`steps.review.choice = approve`):
+    /// `always` for a case with no conditions, `otherwise` for the `else:`.
+    pub when: String,
 }
 
 /// The steps that run once a step or block fails (its `on_failure:`), and how the run goes on
@@ -166,6 +185,7 @@ pub fn step_actor_badge(step: &WorkflowNodeDef) -> String {
         WorkflowNodeDef::Fail(_) => "Fail".to_owned(),
         WorkflowNodeDef::ModuleStep(s) => module_step_actor(&s.uses),
         WorkflowNodeDef::Loop(_) => "Loop".to_owned(),
+        WorkflowNodeDef::Branch(_) => "Branch".to_owned(),
     }
 }
 
@@ -174,21 +194,38 @@ fn passes_when(lp: &LoopNodeDef) -> Option<String> {
     match lp.repeat {
         LoopRepeatMode::FixedCount => None,
         _ if lp.exit_conditions.is_empty() => Some("its last step succeeds".to_owned()),
-        _ => Some(
-            lp.exit_conditions
-                .iter()
-                .map(|condition| {
-                    format!(
-                        "steps.{}.{} {} {}",
-                        condition.step,
-                        condition.field.value(),
-                        condition.operator.symbol(),
-                        condition.expected
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" && "),
-        ),
+        _ => Some(conditions_text(&lp.exit_conditions, " && ")),
+    }
+}
+
+/// `conditions` as a block says them, joined with `joiner`: `steps.test.exit_code = 0`.
+fn conditions_text(conditions: &[ConditionDef], joiner: &str) -> String {
+    conditions
+        .iter()
+        .map(|condition| {
+            format!(
+                "steps.{}.{} {} {}",
+                condition.step,
+                condition.field.value(),
+                condition.operator.symbol(),
+                condition.expected
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(joiner)
+}
+
+/// When `branch` takes its case of place `index` (from 0), as its block says it: all its
+/// conditions joined with `&&`, or with `||` when one is enough; `always` with none.
+pub fn case_when_text(branch: &BranchNodeDef, index: usize) -> String {
+    let Some(case) = branch.cases.get(index) else {
+        return String::new();
+    };
+    match &case.when {
+        CaseWhen::All(conditions) if conditions.is_empty() => "always".to_owned(),
+        CaseWhen::All(conditions) => conditions_text(conditions, " && "),
+        CaseWhen::Any(conditions) if conditions.is_empty() => "never".to_owned(),
+        CaseWhen::Any(conditions) => conditions_text(conditions, " || "),
     }
 }
 
@@ -292,7 +329,37 @@ impl Layout<'_> {
                 rows: vec![self.items(&members)],
                 on_failure,
             },
+            RegionKind::Branch { def, .. } => {
+                let mut cases = Vec::new();
+                let mut rows = Vec::new();
+                let all = (0..def.cases.len())
+                    .map(Some)
+                    .chain(def.else_steps.is_some().then_some(None));
+                for case in all {
+                    cases.push(DiagramCase {
+                        id: case.map_or_else(|| ELSE_CASE.to_owned(), |index| def.case_id(index)),
+                        when: case.map_or_else(
+                            || "otherwise".to_owned(),
+                            |index| case_when_text(def, index),
+                        ),
+                    });
+                    let steps = self
+                        .graph
+                        .case_region(id, case)
+                        .map(|region| self.items(&self.members(Some(region))))
+                        .unwrap_or_default();
+                    rows.push(steps);
+                }
+                DiagramBlock {
+                    path: region.path.clone(),
+                    title: def.name.clone(),
+                    kind: BlockKind::Branch { cases },
+                    rows,
+                    on_failure,
+                }
+            }
             RegionKind::Handler { .. } => unreachable!("a handler is drawn with what it handles"),
+            RegionKind::Case { .. } => unreachable!("a case is drawn as a row of its branch"),
         }
     }
 

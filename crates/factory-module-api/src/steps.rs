@@ -93,7 +93,7 @@ pub fn split_step_type_uses(uses: &str) -> Option<(ModuleId, StepTypeId)> {
 ///
 /// It is written as text ([`StepKind::parse`]): `"agent_task"`, `"shell_command"`,
 /// `"approval_gate"`, `"composite"`, `"loop"`, `"comment_on_issue"`, `"set_issue_status"`,
-/// `"open_pull_request"`, `"fail"`, or `"<module id>/<step type id>"`
+/// `"open_pull_request"`, `"fail"`, `"branch"`, or `"<module id>/<step type id>"`
 /// (`"acme.chat/post"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -116,6 +116,8 @@ pub enum StepKind {
     OpenPullRequest,
     /// Fails on purpose, with its message.
     Fail,
+    /// Runs the steps of the first of its cases that holds, or of its `else:`.
+    Branch,
     /// A step of a type a module contributes (`step.type`).
     Module {
         module: ModuleId,
@@ -125,7 +127,7 @@ pub enum StepKind {
 
 impl StepKind {
     /// The kinds of step Bruk runs itself, in the order its docs list them.
-    pub const BUILTIN: [StepKind; 9] = [
+    pub const BUILTIN: [StepKind; 10] = [
         StepKind::AgentTask,
         StepKind::ShellCommand,
         StepKind::ApprovalGate,
@@ -135,6 +137,7 @@ impl StepKind {
         StepKind::SetIssueStatus,
         StepKind::OpenPullRequest,
         StepKind::Fail,
+        StepKind::Branch,
     ];
 
     /// The step type `step_type` of module `module`.
@@ -186,6 +189,7 @@ impl StepKind {
             Self::SetIssueStatus => "set_issue_status",
             Self::OpenPullRequest => "open_pull_request",
             Self::Fail => "fail",
+            Self::Branch => "branch",
             Self::Module { .. } => return None,
         })
     }

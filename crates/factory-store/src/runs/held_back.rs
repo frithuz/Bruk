@@ -16,16 +16,20 @@
 //! [`watch_held_back_work`] starts them once everything the workflow needs is reachable again.
 //! It all follows what it's read from (the agents added, the modules that are on, each agent's
 //! last check and the models it listed), so access lost and back while Bruk is open shows at once.
+//!
+//! A step only a branch's case runs doesn't hold the workflow back (BRUK-173): a run is held for
+//! it only once it takes the case. The Workflows page, the workflow editor and the issue's
+//! inspector warn about it instead ([`BranchHold`]).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueStage};
-use factory_types::{ProjectId, default_provider};
+use factory_types::{AgentProviderId, ProjectId, default_provider};
 use factory_workflows::{
     BrukCatalog, RunExecutionState, StepAgentDefaults, WorkflowDef, WorkflowGraph,
-    definite_agent_steps_from_start,
+    case_agent_steps, definite_agent_steps_from_start,
 };
 use nsh_core::prelude::*;
 
@@ -122,6 +126,35 @@ impl WorkflowHold {
     }
 }
 
+/// A step of a workflow that only a branch's case runs whose agent or model can't run it now
+/// (BRUK-173): the workflow isn't held back for it, but runs that take its case are held there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchHold {
+    /// The step's name.
+    pub step: String,
+    pub lock: ChatLock,
+}
+
+impl BranchHold {
+    /// `"Runs that take 'Write docs' will be held there while Antigravity isn't signed in."`
+    pub fn message(&self) -> String {
+        format!(
+            "Runs that take '{}' will be held there while {}.",
+            self.step,
+            self.lock.cause()
+        )
+    }
+
+    /// What `holds` say, one after another.
+    pub fn messages(holds: &[Self]) -> String {
+        holds
+            .iter()
+            .map(Self::message)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 /// Why an issue waiting in Ready for agents doesn't start: its workflow is switched off, an issue
 /// can't run its workflow, or its workflow is held back (BRUK-106).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +196,22 @@ impl QueueWait {
     }
 }
 
+/// The agent and model a step without its own runs with: the project's `settings`' (its default
+/// agent and model override), as they are now.
+fn step_agent_defaults<'a>(
+    catalog: &'a BrukCatalog,
+    settings: Option<&'a ProjectSettings>,
+    provider: &'a AgentProviderId,
+) -> StepAgentDefaults<'a> {
+    StepAgentDefaults {
+        catalog,
+        default_provider: provider,
+        model_override: settings
+            .map(|s| s.model_override.trim())
+            .filter(|model| !model.is_empty()),
+    }
+}
+
 impl Core {
     /// Why new runs of `workflow` from `catalog` are held back, if they are, with the project's
     /// `settings` (its default agent and model override) as they are now.
@@ -173,13 +222,7 @@ impl Core {
         workflow: &WorkflowDef,
     ) -> Option<WorkflowHold> {
         let provider = settings.map_or_else(default_provider, |s| s.default_provider.clone());
-        let defaults = StepAgentDefaults {
-            catalog,
-            default_provider: &provider,
-            model_override: settings
-                .map(|s| s.model_override.trim())
-                .filter(|model| !model.is_empty()),
-        };
+        let defaults = step_agent_defaults(catalog, settings, &provider);
         let graph = WorkflowGraph::compile(workflow, catalog);
         let steps = definite_agent_steps_from_start(&graph, defaults);
         let (step, lock) = self.first_locked_step(&steps)?;
@@ -189,6 +232,112 @@ impl Core {
             lock,
         })
     }
+
+    /// The steps of `workflow` from `catalog` that only a branch's case runs whose agent or model
+    /// can't run them now, in the order the workflow lists them (BRUK-173), with the project's
+    /// `settings` as they are now.
+    pub(crate) fn workflow_branch_holds(
+        &self,
+        settings: Option<&ProjectSettings>,
+        catalog: &BrukCatalog,
+        workflow: &WorkflowDef,
+    ) -> Vec<BranchHold> {
+        let provider = settings.map_or_else(default_provider, |s| s.default_provider.clone());
+        let defaults = step_agent_defaults(catalog, settings, &provider);
+        let graph = WorkflowGraph::compile(workflow, catalog);
+        case_agent_steps(&graph, defaults)
+            .into_iter()
+            .filter_map(|step| {
+                let lock = self.chat_lock(&step.agent.provider, step.agent.model.as_deref())?;
+                Some(BranchHold {
+                    step: step.title,
+                    lock,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The steps of the workflow `workflow` (its id or its name) of project `project_name` that only a
+/// branch's case runs and that can't run now (BRUK-173). None while the project's workflows
+/// aren't loaded, or it has no such workflow, and in demo mode, which starts no real runs.
+pub(crate) fn project_workflow_branch_holds(
+    core: &Core,
+    settings: &ProjectSettingsState,
+    workflows: &Workflows,
+    project_name: &str,
+    workflow: &str,
+) -> Vec<BranchHold> {
+    if core.demo_mode {
+        return Vec::new();
+    }
+    let Some(catalog) = workflows.catalogs.get(project_name) else {
+        return Vec::new();
+    };
+    let Some(workflow) = catalog.resolve_workflow_by_id_or_name(workflow) else {
+        return Vec::new();
+    };
+    core.workflow_branch_holds(
+        settings.project_settings.get(project_name),
+        catalog,
+        workflow,
+    )
+}
+
+/// The steps of the selected project's workflow `workflow_id` that only a branch's case runs and
+/// that can't run now (BRUK-173): for the Workflows page.
+pub fn workflow_branch_holds(workflow_id: &str) -> Vec<BranchHold> {
+    core().with(|core| {
+        project_settings().with(|settings| {
+            workflows().with(|workflows| {
+                let project = core.selected_project_name();
+                project_workflow_branch_holds(core, settings, workflows, &project, workflow_id)
+            })
+        })
+    })
+}
+
+/// The steps of the workflow the workflow editor has open that only a branch's case runs and that
+/// can't run now (BRUK-173), as saved.
+pub fn active_workflow_editor_branch_holds() -> Vec<BranchHold> {
+    let (project, workflow_id) =
+        workflow_editors().with(|editors| editors.active_workflow_editor_key.clone());
+    core().with(|core| {
+        project_settings().with(|settings| {
+            workflows().with(|workflows| {
+                project_workflow_branch_holds(core, settings, workflows, &project, &workflow_id)
+            })
+        })
+    })
+}
+
+/// The steps of the workflow the selected project's work queue item `issue_number` waits in
+/// Ready for agents for that only a branch's case runs and that can't run now (BRUK-173).
+pub fn work_queue_item_branch_holds(issue_number: u32) -> Vec<BranchHold> {
+    core().with(|core| {
+        project_settings().with(|settings| {
+            workflows().with(|workflows| {
+                queues().with(|queues| {
+                    let project = core.selected_project_name();
+                    let Some(item) = queues
+                        .work_queues
+                        .get(&project)
+                        .and_then(|queue| queue.item(issue_number))
+                        .filter(|item| item.stage == WorkQueueStage::ReadyForAgents)
+                    else {
+                        return Vec::new();
+                    };
+                    project_workflow_branch_holds(
+                        core,
+                        settings,
+                        workflows,
+                        &project,
+                        &item.workflow_name,
+                    )
+                })
+            })
+        })
+    })
 }
 
 /// Why new runs of the workflow `workflow` (its id or its name) of project `project_name` are

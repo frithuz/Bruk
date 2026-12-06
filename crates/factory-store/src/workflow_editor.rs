@@ -557,6 +557,78 @@ pub fn update_workflow_editor_exit_condition(
     });
 }
 
+/// Changes the open editor's workflow with `change`.
+fn change_workflow_editor(change: impl FnOnce(&mut WorkflowEditorDocument)) {
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| change(editors.ensure_workflow_editor_mut(core)))
+    });
+}
+
+/// Adds a step of `kind` to the case of place `case` (from 0) of the branch `branch_id`, or to
+/// its `else:` for `None` (BRUK-173).
+pub fn add_workflow_editor_branch_step(branch_id: &str, case: Option<usize>, kind: StepTypeKind) {
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                workflow_editors().update(|editors| {
+                    let doc = editors.ensure_workflow_editor_mut(core);
+                    if doc.add_branch_step(branch_id, case, kind).is_some() {
+                        editors.workflow_editor_inspector_visible = true;
+                        editors.workflow_editor_validation = None;
+                        shell.status_message =
+                            Some(format!("Added '{}' step to the branch", kind.title()));
+                    }
+                })
+            })
+        })
+    });
+}
+
+pub fn set_workflow_editor_branch_name(branch_id: &str, name: &str) {
+    change_workflow_editor(|doc| doc.set_branch_name(branch_id, name));
+}
+
+pub fn add_workflow_editor_branch_case(branch_id: &str) {
+    change_workflow_editor(|doc| doc.add_branch_case(branch_id));
+}
+
+pub fn remove_workflow_editor_branch_case(branch_id: &str, index: usize) {
+    change_workflow_editor(|doc| doc.remove_branch_case(branch_id, index));
+}
+
+pub fn set_workflow_editor_branch_case_id(branch_id: &str, index: usize, id: &str) {
+    change_workflow_editor(|doc| doc.set_branch_case_id(branch_id, index, id));
+}
+
+pub fn set_workflow_editor_branch_case_any(branch_id: &str, index: usize, any: bool) {
+    change_workflow_editor(|doc| doc.set_branch_case_any(branch_id, index, any));
+}
+
+pub fn toggle_workflow_editor_branch_else(branch_id: &str) {
+    change_workflow_editor(|doc| doc.toggle_branch_else(branch_id));
+}
+
+pub fn add_workflow_editor_branch_condition(branch_id: &str, index: usize) {
+    change_workflow_editor(|doc| doc.add_branch_condition(branch_id, index));
+}
+
+pub fn remove_workflow_editor_branch_condition(branch_id: &str, condition_id: &str) {
+    change_workflow_editor(|doc| doc.remove_branch_condition(branch_id, condition_id));
+}
+
+pub fn update_workflow_editor_branch_condition(
+    branch_id: &str,
+    condition_id: &str,
+    step_id: Option<String>,
+    field: Option<ExitField>,
+    operator: Option<ExitOperator>,
+    expected: Option<String>,
+) {
+    change_workflow_editor(|doc| {
+        doc.update_branch_condition(branch_id, condition_id, step_id, field, operator, expected);
+    });
+}
+
 pub fn update_workflow_editor_step_name(step_id: &str, name: &str) {
     let step_id = step_id.to_owned();
     let name = name.to_owned();

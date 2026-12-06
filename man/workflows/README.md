@@ -41,7 +41,8 @@ is a box around its steps that says how many attempts it has ("Up to 5 attempts"
 5" once it starts) and when an attempt passes (**Exit when**). It shows its latest attempt, or the
 attempt of the step you selected; the numbered buttons beside it pick another attempt, selecting
 the selected step's run in it, or else its first step. A composite step is a box around its steps
-too. A step or box with an `on_failure:` (see
+too. A branch is a box with a row for each of its cases, each saying when the branch takes it, and
+one for its `else:` (see [Branches](#branches)). A step or box with an `on_failure:` (see
 [When a step fails](../projects/definitions.md#when-a-step-fails)) has it under it: its steps, as
 the run went through them, and whether the run then goes on or the failure goes on ("If out of
 attempts" for a loop, "If it fails" otherwise). The diagram scrolls sideways when it's long, and a
@@ -50,7 +51,28 @@ in the order they started.
 
 The workflow editor lays out its steps from the same diagram, top to bottom, each step's and loop's
 `on_failure:` under it, as the workflow file has it (it is edited in the file). Its palette's
-**Fail** step fails on purpose, with a message.
+**Fail** step fails on purpose, with a message, and its **Branch** adds a branch on what the step
+before it gave.
+
+## Branches
+
+A branch runs the steps of the first of its cases whose conditions hold, or its `else:` when none
+does, and the run goes on after it; with neither, it goes on at once (see
+[Branches](../projects/definitions.md#branches)). Its conditions read what the steps before it
+gave, as a loop's exit conditions do: a step's `status`, a gate's `choice`, a module step's own
+outputs and so on. The steps that read which case it took read `{{ steps.<id>.case }}`: the case's
+id, `else`, or nothing.
+
+The steps of the cases a run doesn't take are **Skipped**: the run view lists each one, numbered
+where the branch decided, and its diagram shows them so in their rows; a module reading the run sees
+them as skipped too. Inside a loop, each attempt shows the steps its branch skipped in that attempt.
+
+In the workflow editor, a branch is a box with its cases side by side, each with its steps and
+**+ Add step**. Selecting the box opens its inspector: its name, and for each case its id, whether
+all of its conditions must hold or any one, and its conditions, each a step before the branch, what
+of it to read, how to compare and with what; **+ Add case** adds one, and **Run other steps when no
+case holds** gives it an `else:`. A branch inside a loop or another branch shows as one step, and is
+edited in the workflow file.
 
 ## When a step fails
 
@@ -58,7 +80,9 @@ A failed step fails the run, unless an `on_failure:` takes the failure: the step
 a composite or loop around it. Its steps run, and then the run goes on after what failed
 (`then: continue`) or the failure goes on outwards (`then: fail`), to the next `on_failure:` or
 the run's end. Inside a loop, a failed step doesn't stop the attempt, and the loop's exit conditions
-judge it; a loop that runs out of attempts fails. See
+judge it; a loop that runs out of attempts fails. A step that fails in a branch's case fails the
+branch, and directly in a loop the attempt goes on after it; to cut an attempt short, put its later
+steps in a branch on the failed step's `status`. See
 [When a step fails](../projects/definitions.md#when-a-step-fails).
 
 ## Sending work back from a review

@@ -59,13 +59,13 @@ pub use dashboard::{
 pub use definitions::{
     AgentDef, AgentTaskStepDef, AgentToolsPolicy, ApprovalGateStepDef, BRUK_AGENTS_SUBDIR,
     BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BRUK_MANIFEST_FILE, BRUK_SKILLS_SUBDIR,
-    BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BrukCatalog, BrukManifest, CatalogDiagnostic,
-    CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef, DefinitionOrigin,
-    DefinitionRef, DiagnosticSeverity, FailStepDef, FailureHandlerDef, InputParamDef,
-    LoadedModuleInfo, LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleDefinitions,
-    ModuleSource, OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
-    ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
-    sync_project_workflows_from_catalog, validate_identifier,
+    BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BranchCaseDef, BranchNodeDef, BrukCatalog,
+    BrukManifest, CaseWhen, CatalogDiagnostic, CatalogError, CommentOnIssueStepDef, CompositeDef,
+    CompositeStepDef, ConditionDef, DefinitionOrigin, DefinitionRef, DiagnosticSeverity,
+    FailStepDef, FailureHandlerDef, InputParamDef, LoadedModuleInfo, LoopNodeDef, ModuleDecl,
+    ModuleDefinitions, ModuleSource, OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent,
+    SetIssueStatusStepDef, ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowInputSpec,
+    WorkflowNodeDef, sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use github::{
@@ -131,9 +131,9 @@ pub use work_queue::{
     WorkQueueError, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
 };
 pub use workflow_editor::{
-    EditorLoopBlock, EditorNode, EditorRevision, EditorSelection, EditorStep, ExitField,
-    ExitOperator, LoopExitCondition, LoopRepeatMode, LoopWaitBetween, PaletteCategory,
-    StepTypeKind, ValidationReport, WorkflowEditorDocument,
+    EditorBranchBlock, EditorBranchCase, EditorLoopBlock, EditorNode, EditorRevision,
+    EditorSelection, EditorStep, ExitField, ExitOperator, LoopExitCondition, LoopRepeatMode,
+    LoopWaitBetween, PaletteCategory, StepTypeKind, ValidationReport, WorkflowEditorDocument,
 };
 pub use workflow_run::{
     AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, RunDetailTab, RunExecutionState,
@@ -142,7 +142,7 @@ pub use workflow_run::{
     ToolStatusTone, WorkflowRunError, WorkflowRunViewData,
 };
 pub use workflows_overview::{
-    ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, WorkflowNowTone,
+    ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, WorkflowCasePreview, WorkflowNowTone,
     WorkflowOverviewEntry, WorkflowRecentRun, WorkflowStepGroup, WorkflowStepPreview,
     WorkflowTemplateKind, WorkflowsFilter, WorkflowsOverviewError, WorkflowsSort,
 };

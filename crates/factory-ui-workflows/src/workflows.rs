@@ -1298,6 +1298,29 @@ fn inspector_header(
                     .into_element()
             },
         ))
+        // A step only a branch's case runs that can't run now doesn't hold the workflow back,
+        // but runs that take its case are held there (BRUK-173).
+        .child(branch_holds_banner(
+            "wfo-branch-held-banner",
+            &store::workflow_branch_holds(&workflow.id),
+        ))
+}
+
+/// A banner warning that runs taking a branch's case will be held at its steps in `holds`, which
+/// can't run now (BRUK-173), or nothing when there are none. Its test ids are `test_id` and
+/// `<test_id>-message`.
+pub(crate) fn branch_holds_banner(test_id: &str, holds: &[store::BranchHold]) -> AnyElement {
+    if holds.is_empty() {
+        return view().into_element();
+    }
+    view()
+        .mt(px(10.0))
+        .child(notice_banner(
+            test_id,
+            "Held if taken",
+            store::BranchHold::messages(holds),
+        ))
+        .into_element()
 }
 
 fn inspector_edit_card(
@@ -1540,6 +1563,48 @@ fn inspector_steps_section(workflow: &WorkflowOverviewEntry) -> impl IntoElement
                     loop_block = loop_block.child(step_row(child_step, true));
                 }
                 list = list.child(loop_block);
+            }
+            // A branch (BRUK-173): each case's label over its steps.
+            WorkflowStepGroup::Branch { title, cases } => {
+                let mut branch_block = view().gap(px(4.0)).child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.5))
+                        .bg(palette::card_selected_bg())
+                        .child(icons::git_branch(palette::text_muted()))
+                        .child(
+                            text(title.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary()),
+                        )
+                        .child(
+                            text("Branch")
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::text_muted()),
+                        ),
+                );
+                for case in cases {
+                    branch_block = branch_block.child(
+                        text(case.label.clone())
+                            .pl(px(16.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_muted()),
+                    );
+                    for child_step in &case.steps {
+                        branch_block = branch_block.child(step_row(child_step, true));
+                    }
+                }
+                list = list.child(branch_block);
             }
         }
     }

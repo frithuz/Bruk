@@ -60,7 +60,11 @@ fn nodes_require_agent(
 ) -> bool {
     nodes.iter().any(|node| match node {
         WorkflowNodeDef::AgentTask(_) => true,
-        WorkflowNodeDef::Loop(lp) => nodes_require_agent(&lp.steps, catalog, composite_stack),
+        // A branch may run any of its cases (BRUK-173).
+        WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) => node
+            .inner_step_lists()
+            .into_iter()
+            .any(|steps| nodes_require_agent(steps, catalog, composite_stack)),
         WorkflowNodeDef::Composite(c) => catalog.resolve_composite(&c.uses).is_some_and(|comp| {
             let id = comp.canonical_id();
             if composite_stack.contains(&id) {

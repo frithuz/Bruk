@@ -155,6 +155,8 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loops_and_composite() {
                     RegionKind::Loop { .. } => "loop",
                     RegionKind::Composite { .. } => "composite",
                     RegionKind::Handler { .. } => "handler",
+                    RegionKind::Branch { .. } => "branch",
+                    RegionKind::Case { .. } => "case",
                 },
             )
         })
@@ -1117,6 +1119,16 @@ fn draw(items: &[DiagramItem]) -> Vec<String> {
                             rows.join(" | ")
                         )
                     }
+                    BlockKind::Branch { cases } => format!(
+                        "[branch {}: {}",
+                        block.path,
+                        cases
+                            .iter()
+                            .zip(&rows)
+                            .map(|(case, row)| format!("{} when {}: {row}", case.id, case.when))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    ),
                 };
                 if let Some(handler) = &block.on_failure {
                     drawn.push_str(&format!(
@@ -1394,4 +1406,204 @@ fn a_diagram_reads_back_as_it_was_saved() {
     );
     assert!(!diagram.is_empty());
     assert!(WorkflowDiagram::default().is_empty());
+}
+
+/// The workflow the branch tests compile (BRUK-173): a branch on what `size` gave, with a case
+/// of two steps, a case of none and an `else:`, and what comes after it.
+const BRANCHING: &str = "id: wf
+name: Wf
+steps:
+  - { kind: shell_command, id: size, name: Size, command: wc }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - id: big
+        when:
+          - { step: size, field: stdout, operator: contains, expected: big }
+          - { step: size, field: status, operator: equals, expected: ok }
+        steps:
+          - { kind: agent_task, id: split, name: Split }
+          - { kind: shell_command, id: merge, name: Merge, command: merge }
+      - when:
+          any:
+            - { step: size, field: exit_code, operator: equals, expected: '2' }
+    else:
+      - { kind: agent_task, id: note, name: Note }
+  - { kind: approval_gate, id: ship, name: Ship }
+";
+
+/// A branch compiles into its check, which leads to each case's first step, or past the branch
+/// for a case with none, and its `else:`. A run plans the steps after it, but no case's, and the
+/// steps of the cases it doesn't take are skipped.
+#[test]
+fn a_branch_compiles_into_its_check_leading_to_each_case() {
+    let graph = compile(BRANCHING, &[]);
+    assert_eq!(graph.problems(), []);
+    assert_eq!(
+        edges(&graph),
+        [
+            "size -Next-> route",
+            "size -Failure-> end:failed",
+            "route -Case(0)-> route/split",
+            "route -Else-> route/note",
+            "route -Case(1)-> ship",
+            "route/split -Next-> route/merge",
+            "route/split -Failure-> end:failed",
+            "route/merge -Next-> ship",
+            "route/merge -Failure-> end:failed",
+            "route/note -Next-> ship",
+            "route/note -Failure-> end:failed",
+            "ship -Approve-> end:ok",
+            "ship -Failure-> end:failed",
+        ]
+    );
+    assert_eq!(planned(&graph), ["size", "ship"]);
+    let at = |path: &str| graph.node_at(&path.parse().unwrap()).unwrap();
+    let from = |path: &str| paths(&graph, graph.walk_from(at(path)));
+    assert_eq!(from("size"), ["size", "route", "ship"]);
+    assert_eq!(from("route/split"), ["route/split", "route/merge", "ship"]);
+    assert_eq!(from("route/note"), ["route/note", "ship"]);
+
+    let NodeKind::BranchCheck(branch) = graph.node(at("route")).kind else {
+        panic!("a branch's check");
+    };
+    assert_eq!(graph.region(branch).path.to_string(), "route");
+    assert_eq!(
+        paths(&graph, graph.skipped_steps(branch, Some(0))),
+        ["route/note"]
+    );
+    assert_eq!(
+        paths(&graph, graph.skipped_steps(branch, Some(1))),
+        ["route/split", "route/merge", "route/note"]
+    );
+    assert_eq!(
+        paths(&graph, graph.skipped_steps(branch, None)),
+        ["route/split", "route/merge"]
+    );
+    // Not in a loop, a case's steps are no attempt's.
+    assert_eq!(graph.attempt_loop(at("route/split")), None);
+}
+
+/// Directly in a loop, a branch's steps are the attempt's, as the loop's own are, and its exit
+/// conditions may read them.
+#[test]
+fn a_branchs_steps_directly_in_a_loop_are_its_attempts() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    exit_conditions:
+      - { step: retest, field: status, operator: equals, expected: ok }
+    steps:
+      - { kind: shell_command, id: test, name: Test, command: make test }
+      - kind: branch
+        id: route
+        name: Route
+        cases:
+          - when:
+              - { step: test, field: status, operator: equals, expected: failed }
+            steps:
+              - { kind: shell_command, id: retest, name: Retest, command: make test }
+",
+        &[],
+    );
+    assert_eq!(graph.problems(), []);
+    let at = |path: &str| graph.node_at(&path.parse().unwrap()).unwrap();
+    let fix = graph.node(at("fix/test")).region;
+    assert_eq!(graph.attempt_loop(at("fix/route/retest")), fix);
+    assert_eq!(
+        graph.attempt_loop_around(graph.node(at("fix/route/retest")).region),
+        fix
+    );
+}
+
+/// Reading a step of a case after its branch is a warning: the run may have taken another case.
+/// A step of the case itself reads it as usual, and the branch gives which case it took. A
+/// branch's conditions read the steps before it as `{{ steps.<step>.<field> }}` does, a step's
+/// status among them.
+#[test]
+fn reading_a_step_a_branch_may_have_skipped_is_a_warning() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - { kind: shell_command, id: size, name: Size, command: wc }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - id: big
+        when:
+          - { step: size, field: status, operator: equals, expected: ok }
+          - { step: size, field: choice, operator: equals, expected: big }
+          - { step: later, field: stdout, operator: equals, expected: x }
+        steps:
+          - { kind: shell_command, id: split, name: Split, command: split }
+          - { kind: comment_on_issue, id: tell, name: Tell, body: \"{{ steps.split.stdout }}\" }
+  - kind: comment_on_issue
+    id: after
+    name: After
+    body: \"{{ steps.route.case }} {{ steps.split.stdout }}\"
+  - { kind: shell_command, id: later, name: Later, command: 'true' }
+",
+        &[],
+    );
+    assert_eq!(
+        messages(&graph),
+        [
+            // A condition may read a step's status, as a loop's exit condition may.
+            "branch 'Route' reads '{{ steps.size.choice }}', which step 'Size' doesn't give: it gives output, stdout, stderr, exit_code and status",
+            "branch 'Route' reads '{{ steps.later.stdout }}' where it may be missing: step 'Later' doesn't always run before it",
+            "step 'After' reads '{{ steps.split.stdout }}' where it may be missing: step 'Split' is skipped when branch 'Route' takes another case",
+        ]
+    );
+    assert_eq!(graph.refusal(), None);
+}
+
+/// A loop's exit condition may read any output its step gives by its name (BRUK-173), and
+/// Validate warns about one its step doesn't give, as for a misspelt field.
+#[test]
+fn a_loops_exit_condition_on_an_output_its_step_doesnt_give_is_a_warning() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: poll
+    name: Poll
+    exit_conditions:
+      - { step: check, field: stdot, operator: contains, expected: ready }
+      - { step: post, field: message_id, operator: not_equals, expected: '' }
+    steps:
+      - { kind: shell_command, id: check, name: Check, command: curl }
+      - { kind: module_step, id: post, name: Post, uses: acme.chat/post }
+",
+        &[],
+    );
+    assert_eq!(
+        messages(&graph),
+        [
+            "loop 'Poll' reads '{{ steps.check.stdot }}', which step 'Check' doesn't give: it gives output, stdout, stderr and exit_code"
+        ]
+    );
+    assert_eq!(graph.refusal(), None);
+}
+
+/// A branch draws as a block with a row for each case, saying when the branch takes it, and one
+/// for its `else:`.
+#[test]
+fn a_branch_draws_its_cases_as_rows() {
+    let graph = compile(BRANCHING, &[]);
+    assert_eq!(
+        draw(&graph.diagram().items),
+        [
+            "size",
+            "[branch route: big when steps.size.stdout ~ big && steps.size.status = ok: route/split, route/merge | case-2 when steps.size.exit_code = 2:  | else when otherwise: route/note]",
+            "ship",
+        ]
+    );
 }

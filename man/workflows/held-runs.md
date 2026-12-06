@@ -14,7 +14,9 @@ step it will definitely reach uses an agent or model that can't be reached: ever
 from where it is to its end, taking each step to succeed, each gate to be approved and each loop to
 pass at its first attempt, with each step's agent and model as the step, its agent definition and
 the project's settings resolve them. A loop's steps count once the run gets to the loop, since its
-first attempt always runs, and so do a composite's steps. An `on_failure:` step (see
+first attempt always runs, and so do a composite's steps. A branch's case's steps count only once
+the run takes that case (see [Branches](../projects/definitions.md#branches)): before the branch
+decides, only the steps after it are ahead of the run. An `on_failure:` step (see
 [When a step fails](../projects/definitions.md#when-a-step-fails)) counts only once what it handles
 has failed and the run goes to it: a run whose `on_failure:` step's agent can't be reached starts
 and goes on as usual, and stops before that step only if it gets there, keeping the failure it
@@ -210,6 +212,13 @@ by itself (**Start matching work automatically** in Project Settings › Issues 
 start on their own once everything the workflow needs is reachable again, as many as the project
 runs at once, without waiting for its next check; otherwise they wait for Start Now as before. All of it follows access being lost and coming back
 while Bruk is open.
+
+A step that only a branch's case runs doesn't hold its workflow back, since a run is held for it
+only once it takes that case. While its agent or model can't be reached, the Workflows page's
+inspector, the workflow editor and the inspector of an issue waiting for the workflow in Ready for
+agents warn instead, as **Held if taken**, naming the step and what can't be reached ("Runs that
+take 'Write docs' will be held there while Antigravity isn't signed in."). Run… stays available,
+and a run that takes the case is held before the step, as above.
 
 A workflow switched off in Project Settings › Workflows is passed over the same way, whatever its
 agents: the Workflows page marks it **Off**, Run… and Start Now are unavailable, saying it's

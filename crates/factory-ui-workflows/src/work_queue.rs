@@ -1099,7 +1099,21 @@ fn inspector_content(
                             .into_element(),
                     );
                 }
-                None => {}
+                // Its run is held only if it takes a branch's case whose step can't run now
+                // (BRUK-173).
+                None => {
+                    let branch_holds = store::work_queue_item_branch_holds(issue_number);
+                    if !branch_holds.is_empty() {
+                        held_banner = Some(
+                            notice_banner(
+                                "wq-inspector-branch-held-banner",
+                                "Held if taken",
+                                store::BranchHold::messages(&branch_holds),
+                            )
+                            .into_element(),
+                        );
+                    }
+                }
             }
             if let Some((pos, total)) = queue.queue_position(issue_number) {
                 meta = meta.child(metadata_row(

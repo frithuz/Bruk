@@ -139,7 +139,11 @@ impl<'a> Walk<'a> {
                         });
                     }
                 }
-                WorkflowNodeDef::Loop(lp) => self.nodes(&lp.steps, untrusted),
+                WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) => {
+                    for list in node.inner_step_lists() {
+                        self.nodes(list, untrusted);
+                    }
+                }
                 WorkflowNodeDef::Composite(step) => 'composite: {
                     // A composite that isn't in the catalog fails the run when it's reached.
                     let Some(composite) = self

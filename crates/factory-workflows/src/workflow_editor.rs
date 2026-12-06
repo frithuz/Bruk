@@ -11,17 +11,18 @@ use factory_types::{AgentProviderId, ProviderLabel};
 
 use crate::{
     definitions::{
-        AgentDef, AgentModels, AgentTaskStepDef, ApprovalGateStepDef, BrukCatalog, CatalogError,
-        CommentOnIssueStepDef, CompositeDef, CompositeStepDef, DefinitionOrigin,
-        DiagnosticSeverity, FailStepDef, LoopExitConditionDef, LoopNodeDef, ModuleStepDef,
-        OpenPullRequestStepDef, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef,
-        SubagentProblem, TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
-        invalid_module_steps, invalid_step_ids,
+        AgentDef, AgentModels, AgentTaskStepDef, ApprovalGateStepDef, BranchCaseDef, BranchNodeDef,
+        BrukCatalog, CaseWhen, CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef,
+        ConditionDef, DefinitionOrigin, DiagnosticSeverity, ELSE_CASE, FailStepDef, LoopNodeDef,
+        ModuleStepDef, OpenPullRequestStepDef, ResolvedAgent, SetIssueStatusStepDef,
+        ShellCommandStepDef, SubagentProblem, TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec,
+        WorkflowNodeDef, invalid_branch_cases, invalid_module_steps, invalid_step_ids,
     },
     graph::{BlockKind, DiagramHandler, DiagramItem, GraphProblem, WorkflowDiagram, WorkflowGraph},
     shell_safety::{ShellStepProblem, workflow_shell_step_problems},
     workflows_overview::{
-        WorkflowOverviewEntry, WorkflowStepGroup, WorkflowStepPreview, module_step_actor,
+        WorkflowCasePreview, WorkflowOverviewEntry, WorkflowStepGroup, WorkflowStepPreview,
+        module_step_actor,
     },
 };
 
@@ -66,6 +67,9 @@ pub enum StepTypeKind {
     CodexTask,
     AntigravityTask,
     Loop,
+    /// A branch (BRUK-173), which runs the steps of the first of its cases that holds. Added from
+    /// the palette, it's a branch block; a branch inside a block shows as a step of this kind.
+    Branch,
     /// A `fail` step (BRUK-170), which fails on purpose with its message.
     Fail,
     ApprovalGate,
@@ -87,6 +91,7 @@ impl StepTypeKind {
         Self::CodexTask,
         Self::AntigravityTask,
         Self::Loop,
+        Self::Branch,
         Self::Fail,
         Self::ApprovalGate,
         Self::ShellCommand,
@@ -99,7 +104,7 @@ impl StepTypeKind {
     pub fn category(self) -> PaletteCategory {
         match self {
             Self::ClaudeTask | Self::CodexTask | Self::AntigravityTask => PaletteCategory::Agents,
-            Self::Loop | Self::Fail | Self::ApprovalGate | Self::ShellCommand => {
+            Self::Loop | Self::Branch | Self::Fail | Self::ApprovalGate | Self::ShellCommand => {
                 PaletteCategory::Control
             }
             Self::CompositeFixUntilTestsPass | Self::CompositeReviewAndOpenPr => {
@@ -116,6 +121,7 @@ impl StepTypeKind {
             Self::CodexTask => "Codex task",
             Self::AntigravityTask => "Antigravity task",
             Self::Loop => "Loop",
+            Self::Branch => "Branch",
             Self::Fail => "Fail",
             Self::ApprovalGate => "Approval gate",
             Self::ShellCommand => "Shell command",
@@ -133,6 +139,7 @@ impl StepTypeKind {
             Self::CodexTask => "Codex in the project",
             Self::AntigravityTask => "Antigravity in the project",
             Self::Loop => "Repeat steps until a check passes",
+            Self::Branch => "Run one set of steps or another",
             Self::Fail => "Fails with a message",
             Self::ApprovalGate => "Waits for a person",
             Self::ShellCommand => "Allow-listed commands only",
@@ -151,6 +158,7 @@ impl StepTypeKind {
             Self::CodexTask => Some("Cx"),
             Self::AntigravityTask => Some("Ag"),
             Self::Loop => None,
+            Self::Branch => Some("Br"),
             Self::Fail => Some("Fl"),
             Self::ApprovalGate => Some("Ap"),
             Self::ShellCommand => Some("Sh"),
@@ -174,6 +182,7 @@ impl StepTypeKind {
             Self::CodexTask => "Codex",
             Self::AntigravityTask => "Antigravity",
             Self::Loop => "Loop",
+            Self::Branch => "Branch",
             Self::Fail => "Fail",
             Self::ApprovalGate => "You",
             Self::ShellCommand => "Shell · npm test",
@@ -191,6 +200,7 @@ impl StepTypeKind {
             Self::CodexTask => "wfe-palette-codex-task",
             Self::AntigravityTask => "wfe-palette-antigravity-task",
             Self::Loop => "wfe-palette-loop",
+            Self::Branch => "wfe-palette-branch",
             Self::Fail => "wfe-palette-fail",
             Self::ApprovalGate => "wfe-palette-approval-gate",
             Self::ShellCommand => "wfe-palette-shell-command",
@@ -258,6 +268,7 @@ impl EditorStep {
         match self.kind {
             // Saved as a placeholder command; it is a loop all the same.
             StepTypeKind::Loop => Some(factory_module_api::steps::StepKind::Loop),
+            StepTypeKind::Branch => Some(factory_module_api::steps::StepKind::Branch),
             _ => editor_step_to_workflow_node(self).step_kind(),
         }
     }
@@ -395,12 +406,112 @@ impl EditorLoopBlock {
     }
 }
 
+/// One of a branch block's cases (BRUK-173): when the branch takes it, and the steps it runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorBranchCase {
+    /// What `{{ steps.<branch>.case }}` gives once the branch takes it; empty for `case-<n>`.
+    #[serde(default)]
+    pub id: String,
+    /// Whether one of its conditions holding is enough (`{ any: [ … ] }`), rather than all.
+    #[serde(default)]
+    pub any: bool,
+    /// Its conditions, each with an id of its own among the branch's.
+    #[serde(default)]
+    pub conditions: Vec<LoopExitCondition>,
+    #[serde(default)]
+    pub steps: Vec<EditorStep>,
+}
+
+/// Visual branch block (BRUK-173): its cases side by side, then its `else:`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorBranchBlock {
+    pub id: String,
+    pub name: String,
+    pub cases: Vec<EditorBranchCase>,
+    /// The steps it runs when none of its cases holds; `None` without an `else:`.
+    #[serde(default)]
+    pub else_steps: Option<Vec<EditorStep>>,
+}
+
+impl EditorBranchBlock {
+    /// What `{{ steps.<branch>.case }}` gives once it takes its case of place `index` (from 0):
+    /// the case's id, or `case-<n>` for one without.
+    pub fn case_label(&self, index: usize) -> String {
+        match self.cases.get(index).map(|case| case.id.trim()) {
+            Some(id) if !id.is_empty() => id.to_owned(),
+            _ => format!("case-{}", index + 1),
+        }
+    }
+
+    /// When it takes its case of place `index`, as its card says it
+    /// (`steps.review.choice = approve`): its conditions joined with `&&`, or with `||` when one
+    /// is enough; `always` with none.
+    pub fn case_when(&self, index: usize) -> String {
+        let Some(case) = self.cases.get(index) else {
+            return String::new();
+        };
+        if case.conditions.is_empty() {
+            return if case.any { "never" } else { "always" }.to_owned();
+        }
+        case.conditions
+            .iter()
+            .map(|cond| {
+                format!(
+                    "steps.{}.{} {} {}",
+                    cond.step_id,
+                    cond.field.value(),
+                    cond.operator.symbol(),
+                    cond.expected
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(if case.any { " || " } else { " && " })
+    }
+
+    /// Its steps, its cases' in order, then its `else:`'s.
+    pub fn steps(&self) -> impl Iterator<Item = &EditorStep> {
+        self.cases
+            .iter()
+            .flat_map(|case| case.steps.iter())
+            .chain(self.else_steps.iter().flatten())
+    }
+
+    /// Its lists of steps, to change: its cases', then its `else:`'s.
+    fn step_lists_mut(&mut self) -> impl Iterator<Item = &mut Vec<EditorStep>> {
+        self.cases
+            .iter_mut()
+            .map(|case| &mut case.steps)
+            .chain(self.else_steps.as_mut())
+    }
+
+    /// The condition with `id`, among those of all its cases.
+    fn condition_mut(&mut self, id: &str) -> Option<&mut LoopExitCondition> {
+        self.cases
+            .iter_mut()
+            .flat_map(|case| case.conditions.iter_mut())
+            .find(|cond| cond.id == id)
+    }
+}
+
 /// Top-level node in the visual workflow spine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EditorNode {
     Step(EditorStep),
     Loop(EditorLoopBlock),
+    /// A branch block (BRUK-173).
+    Branch(EditorBranchBlock),
+}
+
+impl EditorNode {
+    /// The steps it is or holds, in the order they come.
+    pub fn steps(&self) -> Vec<&EditorStep> {
+        match self {
+            Self::Step(step) => vec![step],
+            Self::Loop(block) => block.steps.iter().collect(),
+            Self::Branch(block) => block.steps().collect(),
+        }
+    }
 }
 
 /// One item of the editor's spine, top to bottom, laid out from the workflow's diagram
@@ -419,13 +530,24 @@ pub enum SpineItem<'d> {
         /// What runs once it runs out of attempts.
         on_failure: Option<DiagramHandler>,
     },
+    /// A branch block (BRUK-173), its cases side by side.
+    Branch {
+        block: &'d EditorBranchBlock,
+        /// Each case's steps, then its `else:`'s when it has one, in the order its block draws
+        /// them, each with its `on_failure:` handler.
+        cases: Vec<Vec<(&'d EditorStep, Option<DiagramHandler>)>>,
+        /// What runs once it fails.
+        on_failure: Option<DiagramHandler>,
+    },
 }
 
 impl SpineItem<'_> {
     /// Its `on_failure:` handler, if it has one.
     pub fn on_failure(&self) -> Option<&DiagramHandler> {
         match self {
-            Self::Step { on_failure, .. } | Self::Loop { on_failure, .. } => on_failure.as_ref(),
+            Self::Step { on_failure, .. }
+            | Self::Loop { on_failure, .. }
+            | Self::Branch { on_failure, .. } => on_failure.as_ref(),
         }
     }
 }
@@ -438,6 +560,8 @@ pub enum EditorSelection {
     Inputs,
     Step(String),
     Loop(String),
+    /// A branch block, by its id (BRUK-173).
+    Branch(String),
 }
 
 /// Recorded revision entry shown in the Version History drawer.
@@ -783,6 +907,44 @@ impl WorkflowEditorDocument {
                         steps: inner_steps,
                     }));
                 }
+                WorkflowStepGroup::Branch { title, cases } => {
+                    let branch_id = format!("branch-{counter}");
+                    counter += 1;
+                    let mut editor_steps = |steps: &[WorkflowStepPreview]| -> Vec<EditorStep> {
+                        steps
+                            .iter()
+                            .map(|child| {
+                                let mut step = palette_step(
+                                    format!("step-{counter}"),
+                                    infer_step_kind(&child.actor, &child.name),
+                                );
+                                counter += 1;
+                                step.name = child.name.clone();
+                                step.actor_badge = child.actor.clone();
+                                step
+                            })
+                            .collect()
+                    };
+                    let mut block = EditorBranchBlock {
+                        id: branch_id,
+                        name: title.clone(),
+                        cases: Vec::new(),
+                        else_steps: None,
+                    };
+                    for case in cases {
+                        let steps = editor_steps(&case.steps);
+                        if case.label == ELSE_CASE {
+                            block.else_steps = Some(steps);
+                        } else {
+                            block.cases.push(EditorBranchCase {
+                                id: case.label.clone(),
+                                steps,
+                                ..EditorBranchCase::default()
+                            });
+                        }
+                    }
+                    nodes.push(EditorNode::Branch(block));
+                }
             }
         }
 
@@ -854,24 +1016,26 @@ impl WorkflowEditorDocument {
     /// with its id (the second with an id another has too as the second, and so on). A loop
     /// inside a loop, which the editor shows as a step, is that step.
     pub fn spine(&self) -> Vec<SpineItem<'_>> {
-        let steps: Vec<&EditorStep> = self
-            .nodes
-            .iter()
-            .flat_map(|node| match node {
-                EditorNode::Step(step) => std::slice::from_ref(step).iter(),
-                EditorNode::Loop(block) => block.steps.iter(),
-            })
-            .collect();
+        let steps: Vec<&EditorStep> = self.nodes.iter().flat_map(EditorNode::steps).collect();
         let loops: Vec<&EditorLoopBlock> = self
             .nodes
             .iter()
             .filter_map(|node| match node {
                 EditorNode::Loop(block) => Some(block),
-                EditorNode::Step(_) => None,
+                _ => None,
+            })
+            .collect();
+        let branches: Vec<&EditorBranchBlock> = self
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                EditorNode::Branch(block) => Some(block),
+                _ => None,
             })
             .collect();
         let mut seen_steps: BTreeMap<String, usize> = BTreeMap::new();
         let mut seen_loops: BTreeMap<String, usize> = BTreeMap::new();
+        let mut seen_branches: BTreeMap<String, usize> = BTreeMap::new();
         let nth = |seen: &mut BTreeMap<String, usize>, id: &str| {
             let count = seen.entry(id.to_owned()).or_default();
             *count += 1;
@@ -906,6 +1070,31 @@ impl WorkflowEditorDocument {
                     continue;
                 }
             }
+            if let DiagramItem::Block(diagram_block) = item
+                && let BlockKind::Branch { .. } = diagram_block.kind
+            {
+                let id = item.path().id().unwrap_or_default();
+                let n = nth(&mut seen_branches, id);
+                if let Some(block) = branches.iter().copied().filter(|b| b.id == id).nth(n) {
+                    spine.push(SpineItem::Branch {
+                        block,
+                        cases: diagram_block
+                            .rows
+                            .iter()
+                            .map(|row| {
+                                row.iter()
+                                    .filter_map(|item| {
+                                        step_for(item)
+                                            .map(|step| (step, item.on_failure().cloned()))
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                        on_failure: diagram_block.on_failure.clone(),
+                    });
+                    continue;
+                }
+            }
             if let Some(step) = step_for(item) {
                 spine.push(SpineItem::Step {
                     step,
@@ -916,28 +1105,14 @@ impl WorkflowEditorDocument {
         spine
     }
 
-    /// Returns the step number (1-indexed) for a given step ID across top-level and loop steps.
+    /// Returns the step number (1-indexed) for a given step ID across top-level, loop and branch
+    /// steps.
     pub fn step_number(&self, step_id: &str) -> Option<u32> {
-        let mut num = 1u32;
-        for node in &self.nodes {
-            match node {
-                EditorNode::Step(step) => {
-                    if step.id == step_id {
-                        return Some(num);
-                    }
-                    num += 1;
-                }
-                EditorNode::Loop(block) => {
-                    for step in &block.steps {
-                        if step.id == step_id {
-                            return Some(num);
-                        }
-                        num += 1;
-                    }
-                }
-            }
-        }
-        None
+        self.nodes
+            .iter()
+            .flat_map(EditorNode::steps)
+            .position(|step| step.id == step_id)
+            .and_then(|at| u32::try_from(at + 1).ok())
     }
 
     /// Returns the `(first_step_number, last_step_number)` wrapped by a loop block.
@@ -947,6 +1122,9 @@ impl WorkflowEditorDocument {
             match node {
                 EditorNode::Step(_) => {
                     num += 1;
+                }
+                EditorNode::Branch(block) => {
+                    num += block.steps().count() as u32;
                 }
                 EditorNode::Loop(block) => {
                     let count = block.steps.len() as u32;
@@ -980,24 +1158,17 @@ impl WorkflowEditorDocument {
     pub fn highlighted_palette_kind(&self) -> Option<StepTypeKind> {
         match &self.selected {
             EditorSelection::Loop(_) => Some(StepTypeKind::Loop),
+            EditorSelection::Branch(_) => Some(StepTypeKind::Branch),
             EditorSelection::Step(step_id) => self.find_step(step_id).map(|s| s.kind),
             EditorSelection::Inputs => None,
         }
     }
 
     pub fn find_step(&self, step_id: &str) -> Option<&EditorStep> {
-        for node in &self.nodes {
-            match node {
-                EditorNode::Step(step) if step.id == step_id => return Some(step),
-                EditorNode::Loop(block) => {
-                    if let Some(step) = block.steps.iter().find(|s| s.id == step_id) {
-                        return Some(step);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+        self.nodes
+            .iter()
+            .flat_map(EditorNode::steps)
+            .find(|step| step.id == step_id)
     }
 
     pub fn find_step_mut(&mut self, step_id: &str) -> Option<&mut EditorStep> {
@@ -1009,10 +1180,42 @@ impl WorkflowEditorDocument {
                         return Some(step);
                     }
                 }
-                _ => {}
+                EditorNode::Branch(block) => {
+                    if let Some(step) = block
+                        .step_lists_mut()
+                        .flat_map(|steps| steps.iter_mut())
+                        .find(|s| s.id == step_id)
+                    {
+                        return Some(step);
+                    }
+                }
+                EditorNode::Step(_) => {}
             }
         }
         None
+    }
+
+    /// The steps before the branch `branch_id`, which its cases' conditions read (BRUK-173).
+    pub fn steps_before_branch(&self, branch_id: &str) -> Vec<&EditorStep> {
+        self.nodes
+            .iter()
+            .take_while(|node| !matches!(node, EditorNode::Branch(block) if block.id == branch_id))
+            .flat_map(EditorNode::steps)
+            .collect()
+    }
+
+    pub fn find_branch(&self, branch_id: &str) -> Option<&EditorBranchBlock> {
+        self.nodes.iter().find_map(|node| match node {
+            EditorNode::Branch(block) if block.id == branch_id => Some(block),
+            _ => None,
+        })
+    }
+
+    pub fn find_branch_mut(&mut self, branch_id: &str) -> Option<&mut EditorBranchBlock> {
+        self.nodes.iter_mut().find_map(|node| match node {
+            EditorNode::Branch(block) if block.id == branch_id => Some(block),
+            _ => None,
+        })
     }
 
     pub fn find_loop(&self, loop_id: &str) -> Option<&EditorLoopBlock> {
@@ -1030,13 +1233,7 @@ impl WorkflowEditorDocument {
     }
 
     pub fn total_step_count(&self) -> usize {
-        self.nodes
-            .iter()
-            .map(|node| match node {
-                EditorNode::Step(_) => 1,
-                EditorNode::Loop(block) => block.steps.len(),
-            })
-            .sum()
+        self.nodes.iter().map(|node| node.steps().len()).sum()
     }
 
     pub fn loop_count(&self) -> usize {
@@ -1104,23 +1301,252 @@ impl WorkflowEditorDocument {
             return loop_id;
         }
 
+        if kind == StepTypeKind::Branch {
+            let branch_id = format!("branch-{id_num}");
+            // It starts on what the step before it gave: a case for when it passed, and an
+            // `else:` for when it didn't.
+            let previous = self
+                .nodes
+                .iter()
+                .flat_map(EditorNode::steps)
+                .last()
+                .map(|step| step.id.clone())
+                .unwrap_or_default();
+            let mut passed = palette_step(format!("step-{id_num}-a"), StepTypeKind::ClaudeTask);
+            passed.name = "When it passed".to_owned();
+            let mut otherwise = palette_step(format!("step-{id_num}-b"), StepTypeKind::ClaudeTask);
+            otherwise.name = "When it didn't".to_owned();
+            self.nodes.push(EditorNode::Branch(EditorBranchBlock {
+                id: branch_id.clone(),
+                name: "Branch on a result".to_owned(),
+                cases: vec![EditorBranchCase {
+                    id: "passed".to_owned(),
+                    any: false,
+                    conditions: vec![LoopExitCondition {
+                        id: format!("cond-{id_num}"),
+                        step_id: previous,
+                        field: ExitField::Status,
+                        operator: ExitOperator::Equals,
+                        expected: "ok".to_owned(),
+                    }],
+                    steps: vec![passed],
+                }],
+                else_steps: Some(vec![otherwise]),
+            }));
+            self.selected = EditorSelection::Branch(branch_id.clone());
+            self.has_unsaved_changes = true;
+            return branch_id;
+        }
+
         let step_id = format!("step-{id_num}");
-        self.nodes.push(EditorNode::Step(EditorStep {
-            id: step_id.clone(),
-            name: kind.title().to_owned(),
-            kind,
-            actor_badge: kind.default_actor_badge().to_owned(),
-            subtitle: None,
-            detail: kind.subtitle().to_owned(),
-            agent_ref: None,
-            composite_ref: None,
-            skills: Vec::new(),
-            mcp: Vec::new(),
-            module_step: None,
-        }));
+        self.nodes
+            .push(EditorNode::Step(palette_step(step_id.clone(), kind)));
         self.selected = EditorSelection::Step(step_id.clone());
         self.has_unsaved_changes = true;
         step_id
+    }
+
+    /// Adds a step of `kind` at the end of the case of place `case` (from 0) of the branch
+    /// `branch_id`, or of its `else:` for `None` (made when it has none), and selects it.
+    pub fn add_branch_step(
+        &mut self,
+        branch_id: &str,
+        case: Option<usize>,
+        kind: StepTypeKind,
+    ) -> Option<String> {
+        if matches!(kind, StepTypeKind::Loop | StepTypeKind::Branch) {
+            return None;
+        }
+        let id_num = self.next_id_counter;
+        let block = self.find_branch_mut(branch_id)?;
+        let steps = match case {
+            Some(index) => &mut block.cases.get_mut(index)?.steps,
+            None => block.else_steps.get_or_insert_with(Vec::new),
+        };
+        let step_id = format!("step-{id_num}");
+        steps.push(palette_step(step_id.clone(), kind));
+        self.next_id_counter += 1;
+        self.selected = EditorSelection::Step(step_id.clone());
+        self.has_unsaved_changes = true;
+        Some(step_id)
+    }
+
+    pub fn set_branch_name(&mut self, branch_id: &str, name: &str) {
+        if let Some(block) = self.find_branch_mut(branch_id)
+            && block.name != name
+        {
+            block.name = name.to_owned();
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Adds a case after the branch's others, before its `else:`, with a condition on the step
+    /// its first case's first condition reads, and no steps.
+    pub fn add_branch_case(&mut self, branch_id: &str) {
+        let id_num = self.next_id_counter;
+        let Some(block) = self.find_branch_mut(branch_id) else {
+            return;
+        };
+        let step_id = block
+            .cases
+            .iter()
+            .flat_map(|case| case.conditions.first())
+            .map(|cond| cond.step_id.clone())
+            .next()
+            .unwrap_or_default();
+        block.cases.push(EditorBranchCase {
+            id: String::new(),
+            any: false,
+            conditions: vec![LoopExitCondition {
+                id: format!("cond-{id_num}"),
+                step_id,
+                field: ExitField::Status,
+                operator: ExitOperator::Equals,
+                expected: "ok".to_owned(),
+            }],
+            steps: Vec::new(),
+        });
+        self.next_id_counter += 1;
+        self.has_unsaved_changes = true;
+    }
+
+    /// Removes the branch's case of place `index` (from 0), steps and all; a branch keeps at
+    /// least one.
+    pub fn remove_branch_case(&mut self, branch_id: &str, index: usize) {
+        if let Some(block) = self.find_branch_mut(branch_id)
+            && block.cases.len() > 1
+            && index < block.cases.len()
+        {
+            block.cases.remove(index);
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Sets the id of the branch's case of place `index`, which `{{ steps.<branch>.case }}` gives
+    /// once it's taken: empty for `case-<n>`.
+    pub fn set_branch_case_id(&mut self, branch_id: &str, index: usize, id: &str) {
+        let id = id.trim();
+        if let Some(case) = self
+            .find_branch_mut(branch_id)
+            .and_then(|block| block.cases.get_mut(index))
+            && case.id != id
+        {
+            case.id = id.to_owned();
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Sets whether one of the conditions of the branch's case of place `index` holding is
+    /// enough, rather than all.
+    pub fn set_branch_case_any(&mut self, branch_id: &str, index: usize, any: bool) {
+        if let Some(case) = self
+            .find_branch_mut(branch_id)
+            .and_then(|block| block.cases.get_mut(index))
+            && case.any != any
+        {
+            case.any = any;
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Adds a condition to the branch's case of place `index`, on the step its last condition
+    /// reads.
+    pub fn add_branch_condition(&mut self, branch_id: &str, index: usize) {
+        let id_num = self.next_id_counter;
+        let Some(case) = self
+            .find_branch_mut(branch_id)
+            .and_then(|block| block.cases.get_mut(index))
+        else {
+            return;
+        };
+        let step_id = case
+            .conditions
+            .last()
+            .map(|cond| cond.step_id.clone())
+            .unwrap_or_default();
+        case.conditions.push(LoopExitCondition {
+            id: format!("cond-{id_num}"),
+            step_id,
+            field: ExitField::Status,
+            operator: ExitOperator::Equals,
+            expected: "ok".to_owned(),
+        });
+        self.next_id_counter += 1;
+        self.has_unsaved_changes = true;
+    }
+
+    /// Removes the condition `condition_id` from whichever of the branch's cases has it. A case
+    /// with none always holds.
+    pub fn remove_branch_condition(&mut self, branch_id: &str, condition_id: &str) {
+        let Some(block) = self.find_branch_mut(branch_id) else {
+            return;
+        };
+        let mut removed = false;
+        for case in &mut block.cases {
+            let before = case.conditions.len();
+            case.conditions.retain(|cond| cond.id != condition_id);
+            removed |= case.conditions.len() != before;
+        }
+        if removed {
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Changes what's given of the branch's condition `condition_id`.
+    pub fn update_branch_condition(
+        &mut self,
+        branch_id: &str,
+        condition_id: &str,
+        step_id: Option<String>,
+        field: Option<ExitField>,
+        operator: Option<ExitOperator>,
+        expected: Option<String>,
+    ) {
+        let Some(cond) = self
+            .find_branch_mut(branch_id)
+            .and_then(|block| block.condition_mut(condition_id))
+        else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(sid) = step_id
+            && cond.step_id != sid
+        {
+            cond.step_id = sid;
+            changed = true;
+        }
+        if let Some(f) = field
+            && cond.field != f
+        {
+            cond.field = f;
+            changed = true;
+        }
+        if let Some(op) = operator
+            && cond.operator != op
+        {
+            cond.operator = op;
+            changed = true;
+        }
+        if let Some(exp) = expected
+            && cond.expected != exp
+        {
+            cond.expected = exp;
+            changed = true;
+        }
+        if changed {
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Gives the branch an `else:`, with no steps, or takes it away, steps and all.
+    pub fn toggle_branch_else(&mut self, branch_id: &str) {
+        if let Some(block) = self.find_branch_mut(branch_id) {
+            block.else_steps = match block.else_steps.take() {
+                Some(_) => None,
+                None => Some(Vec::new()),
+            };
+            self.has_unsaved_changes = true;
+        }
     }
 
     pub fn remove_step(&mut self, step_id: &str) -> bool {
@@ -1155,6 +1581,15 @@ impl WorkflowEditorDocument {
                 }
                 true
             }
+            // A case may be left with no steps: the branch goes on after it at once.
+            EditorNode::Branch(block) => {
+                for steps in block.step_lists_mut() {
+                    let before = steps.len();
+                    steps.retain(|s| s.id != step_id);
+                    removed |= steps.len() != before;
+                }
+                true
+            }
         });
         if removed {
             self.has_unsaved_changes = true;
@@ -1164,6 +1599,7 @@ impl WorkflowEditorDocument {
                 .map(|node| match node {
                     EditorNode::Step(s) => EditorSelection::Step(s.id.clone()),
                     EditorNode::Loop(l) => EditorSelection::Loop(l.id.clone()),
+                    EditorNode::Branch(b) => EditorSelection::Branch(b.id.clone()),
                 })
                 .unwrap_or(EditorSelection::Inputs);
         }
@@ -1348,6 +1784,14 @@ impl WorkflowEditorDocument {
                         issues.push("Every step must have a name.".to_owned());
                     }
                 }
+                EditorNode::Branch(block) => {
+                    if block.name.trim().is_empty() {
+                        issues.push("Every branch block must have a name.".to_owned());
+                    }
+                    if block.cases.is_empty() {
+                        issues.push(format!("Branch '{}' has no cases.", block.name));
+                    }
+                }
                 EditorNode::Loop(block) => {
                     if block.name.trim().is_empty() {
                         issues.push("Every loop block must have a name.".to_owned());
@@ -1387,6 +1831,11 @@ impl WorkflowEditorDocument {
             workflow_shell_step_problems(&workflow, None)
                 .iter()
                 .map(shell_step_issue),
+        );
+        issues.extend(
+            invalid_branch_cases(&workflow.nodes)
+                .into_iter()
+                .map(|(id, reason)| as_sentence(&format!("branch '{id}' {reason}"))),
         );
         issues.extend(invalid_module_steps(&workflow.nodes).into_iter().map(|(id, uses)| {
             format!(
@@ -1492,6 +1941,41 @@ impl WorkflowEditorDocument {
                         steps: child_previews,
                     });
                 }
+                EditorNode::Branch(block) => {
+                    let mut preview = |steps: &[EditorStep]| {
+                        steps
+                            .iter()
+                            .map(|step| {
+                                let step = WorkflowStepPreview {
+                                    number: num,
+                                    name: step.name.clone(),
+                                    actor: step.actor_badge.clone(),
+                                };
+                                num += 1;
+                                step
+                            })
+                            .collect()
+                    };
+                    let mut cases: Vec<WorkflowCasePreview> = block
+                        .cases
+                        .iter()
+                        .enumerate()
+                        .map(|(index, case)| WorkflowCasePreview {
+                            label: block.case_label(index),
+                            steps: preview(&case.steps),
+                        })
+                        .collect();
+                    if let Some(steps) = &block.else_steps {
+                        cases.push(WorkflowCasePreview {
+                            label: ELSE_CASE.to_owned(),
+                            steps: preview(steps),
+                        });
+                    }
+                    groups.push(WorkflowStepGroup::Branch {
+                        title: block.name.clone(),
+                        cases,
+                    });
+                }
             }
         }
         groups
@@ -1526,13 +2010,7 @@ impl WorkflowEditorDocument {
                         .exit_conditions
                         .iter()
                         .enumerate()
-                        .map(|(idx, cond)| LoopExitCondition {
-                            id: format!("cond-{}", idx + 1),
-                            step_id: cond.step.clone(),
-                            field: cond.field,
-                            operator: cond.operator,
-                            expected: cond.expected.clone(),
-                        })
+                        .map(|(idx, cond)| editor_condition(format!("cond-{}", idx + 1), cond))
                         .collect();
                     if default_selection.is_none() {
                         default_selection = Some(EditorSelection::Loop(lp.id.clone()));
@@ -1547,6 +2025,42 @@ impl WorkflowEditorDocument {
                         pass_previous_outputs: lp.pass_previous_outputs,
                         discard_file_changes: lp.discard_file_changes,
                         steps,
+                    }));
+                }
+                WorkflowNodeDef::Branch(branch) => {
+                    let steps = |steps: &[WorkflowNodeDef]| -> Vec<EditorStep> {
+                        steps
+                            .iter()
+                            .map(|child| editor_step_from_node(child, catalog))
+                            .collect()
+                    };
+                    let mut condition = 0;
+                    let cases = branch
+                        .cases
+                        .iter()
+                        .map(|case| EditorBranchCase {
+                            id: case.id.clone().unwrap_or_default(),
+                            any: case.when.is_any(),
+                            conditions: case
+                                .when
+                                .conditions()
+                                .iter()
+                                .map(|cond| {
+                                    condition += 1;
+                                    editor_condition(format!("cond-{condition}"), cond)
+                                })
+                                .collect(),
+                            steps: steps(&case.steps),
+                        })
+                        .collect();
+                    if default_selection.is_none() {
+                        default_selection = Some(EditorSelection::Branch(branch.id.clone()));
+                    }
+                    nodes.push(EditorNode::Branch(EditorBranchBlock {
+                        id: branch.id.clone(),
+                        name: branch.name.clone(),
+                        cases,
+                        else_steps: branch.else_steps.as_deref().map(steps),
                     }));
                 }
                 other => {
@@ -1750,11 +2264,7 @@ impl WorkflowEditorDocument {
     pub fn module_step_issues(&self, step_types: &[ModuleStepType]) -> Vec<String> {
         let mut issues = Vec::new();
         for node in &self.nodes {
-            let steps: &[EditorStep] = match node {
-                EditorNode::Step(s) => std::slice::from_ref(s),
-                EditorNode::Loop(lp) => &lp.steps,
-            };
-            for step in steps {
+            for step in node.steps() {
                 let Some(module) = step.module_step.as_ref() else {
                     continue;
                 };
@@ -1858,11 +2368,7 @@ impl WorkflowEditorDocument {
         let workflow = self.to_workflow_def();
         let mut warnings = Vec::new();
         for node in &self.nodes {
-            let steps: &[EditorStep] = match node {
-                EditorNode::Step(s) => std::slice::from_ref(s),
-                EditorNode::Loop(lp) => &lp.steps,
-            };
-            for step in steps {
+            for step in node.steps() {
                 if let Some(agent_ref) = step.agent_ref.as_deref() {
                     match catalog.resolve_agent(agent_ref) {
                         Ok(agent) => {
@@ -2237,6 +2743,41 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             mcp: Vec::new(),
             module_step: None,
         },
+        // A branch inside a block shows as a step, kept as it is when saved.
+        WorkflowNodeDef::Branch(branch) => EditorStep {
+            id: branch.id.clone(),
+            name: branch.name.clone(),
+            kind: StepTypeKind::Branch,
+            actor_badge: "Branch".to_owned(),
+            subtitle: None,
+            detail: String::new(),
+            agent_ref: None,
+            composite_ref: None,
+            skills: Vec::new(),
+            mcp: Vec::new(),
+            module_step: None,
+        },
+    }
+}
+
+/// `cond`, a loop's exit condition or a branch's, as the editor edits it, with the editor's `id`.
+fn editor_condition(id: String, cond: &ConditionDef) -> LoopExitCondition {
+    LoopExitCondition {
+        id,
+        step_id: cond.step.clone(),
+        field: cond.field.clone(),
+        operator: cond.operator,
+        expected: cond.expected.clone(),
+    }
+}
+
+/// `cond` as the workflow it saves to writes it.
+fn condition_def(cond: &LoopExitCondition) -> ConditionDef {
+    ConditionDef {
+        step: cond.step_id.clone(),
+        field: cond.field.clone(),
+        operator: cond.operator,
+        expected: cond.expected.clone(),
     }
 }
 
@@ -2244,28 +2785,28 @@ fn editor_node_id(node: &EditorNode) -> &str {
     match node {
         EditorNode::Step(step) => &step.id,
         EditorNode::Loop(lp) => &lp.id,
+        EditorNode::Branch(branch) => &branch.id,
     }
 }
 
-/// The node with `id` in `nodes`, looking inside loops too.
+/// The node with `id` in `nodes`, looking inside loops and branches too.
 fn find_workflow_node<'a>(nodes: &'a [WorkflowNodeDef], id: &str) -> Option<&'a WorkflowNodeDef> {
     nodes.iter().find_map(|node| {
         if node.id() == id {
             return Some(node);
         }
-        match node {
-            WorkflowNodeDef::Loop(lp) => find_workflow_node(&lp.steps, id),
-            _ => None,
-        }
+        node.inner_step_lists()
+            .into_iter()
+            .find_map(|list| find_workflow_node(list, id))
     })
 }
 
-/// The editor step with `id` in `nodes`, looking inside loops too.
+/// The editor step with `id` in `nodes`, looking inside loops and branches too.
 fn find_editor_step<'a>(nodes: &'a [EditorNode], id: &str) -> Option<&'a EditorStep> {
-    nodes.iter().find_map(|node| match node {
-        EditorNode::Step(step) => (step.id == id).then_some(step),
-        EditorNode::Loop(lp) => lp.steps.iter().find(|step| step.id == id),
-    })
+    nodes
+        .iter()
+        .flat_map(EditorNode::steps)
+        .find(|step| step.id == id)
 }
 
 fn rename_workflow_node(node: &mut WorkflowNodeDef, name: &str) {
@@ -2280,6 +2821,7 @@ fn rename_workflow_node(node: &mut WorkflowNodeDef, name: &str) {
         WorkflowNodeDef::OpenPullRequest(s) => &mut s.name,
         WorkflowNodeDef::Fail(s) => &mut s.name,
         WorkflowNodeDef::ModuleStep(s) => &mut s.name,
+        WorkflowNodeDef::Branch(s) => &mut s.name,
     };
     *slot = name.to_owned();
 }
@@ -2308,8 +2850,25 @@ fn merge_editor_node(node: &EditorNode, loaded: &LoadedWorkflow) -> WorkflowNode
                 .collect();
             WorkflowNodeDef::Loop(merged)
         }
+        (EditorNode::Branch(branch), Some(WorkflowNodeDef::Branch(source_branch))) => {
+            let WorkflowNodeDef::Branch(mut merged) = editor_node_to_workflow_node(node) else {
+                unreachable!("an editor branch converts to a branch");
+            };
+            merged.on_failure.clone_from(&source_branch.on_failure);
+            let merge = |steps: &[EditorStep]| -> Vec<WorkflowNodeDef> {
+                steps
+                    .iter()
+                    .map(|step| merge_editor_step(step, loaded))
+                    .collect()
+            };
+            for (case, edited) in merged.cases.iter_mut().zip(&branch.cases) {
+                case.steps = merge(&edited.steps);
+            }
+            merged.else_steps = branch.else_steps.as_deref().map(merge);
+            WorkflowNodeDef::Branch(merged)
+        }
         (EditorNode::Step(step), _) => merge_editor_step(step, loaded),
-        (EditorNode::Loop(_), _) => editor_node_to_workflow_node(node),
+        (EditorNode::Loop(_) | EditorNode::Branch(_), _) => editor_node_to_workflow_node(node),
     }
 }
 
@@ -2321,11 +2880,12 @@ fn merge_editor_step(step: &EditorStep, loaded: &LoadedWorkflow) -> WorkflowNode
     if original == Some(step) {
         return source.clone();
     }
-    // The editor shows a loop inside a loop as a single step; keep it, under its new name.
-    if step.kind == StepTypeKind::Loop
-        && let WorkflowNodeDef::Loop(source_loop) = source
+    // The editor shows a loop or a branch inside a block as a single step; keep it, under its
+    // new name.
+    if (step.kind == StepTypeKind::Loop && matches!(source, WorkflowNodeDef::Loop(_)))
+        || (step.kind == StepTypeKind::Branch && matches!(source, WorkflowNodeDef::Branch(_)))
     {
-        let mut kept = WorkflowNodeDef::Loop(source_loop.clone());
+        let mut kept = source.clone();
         rename_workflow_node(&mut kept, &step.name);
         return kept;
     }
@@ -2376,19 +2936,38 @@ fn editor_node_to_workflow_node(node: &EditorNode) -> WorkflowNodeDef {
             wait_between: lp.wait_between,
             pass_previous_outputs: lp.pass_previous_outputs,
             discard_file_changes: lp.discard_file_changes,
-            exit_conditions: lp
-                .exit_conditions
-                .iter()
-                .map(|c| LoopExitConditionDef {
-                    step: c.step_id.clone(),
-                    field: c.field,
-                    operator: c.operator,
-                    expected: c.expected.clone(),
-                })
-                .collect(),
+            exit_conditions: lp.exit_conditions.iter().map(condition_def).collect(),
             steps: lp.steps.iter().map(editor_step_to_workflow_node).collect(),
             on_failure: None,
         }),
+        EditorNode::Branch(branch) => {
+            let steps = |steps: &[EditorStep]| -> Vec<WorkflowNodeDef> {
+                steps.iter().map(editor_step_to_workflow_node).collect()
+            };
+            WorkflowNodeDef::Branch(BranchNodeDef {
+                id: branch.id.clone(),
+                name: branch.name.clone(),
+                cases: branch
+                    .cases
+                    .iter()
+                    .map(|case| {
+                        let conditions = case.conditions.iter().map(condition_def).collect();
+                        let id = case.id.trim();
+                        BranchCaseDef {
+                            id: (!id.is_empty()).then(|| id.to_owned()),
+                            when: if case.any {
+                                CaseWhen::Any(conditions)
+                            } else {
+                                CaseWhen::All(conditions)
+                            },
+                            steps: steps(&case.steps),
+                        }
+                    })
+                    .collect(),
+                else_steps: branch.else_steps.as_deref().map(steps),
+                on_failure: None,
+            })
+        }
     }
 }
 
@@ -2529,6 +3108,32 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             env: BTreeMap::new(),
             on_failure: None,
         }),
+        // A branch shown as a step keeps what it was when saved; one that wasn't is a branch with
+        // one case and no steps, which does nothing.
+        StepTypeKind::Branch => WorkflowNodeDef::Branch(BranchNodeDef {
+            id: step.id.clone(),
+            name: step.name.clone(),
+            cases: vec![BranchCaseDef::default()],
+            else_steps: None,
+            on_failure: None,
+        }),
+    }
+}
+
+/// A new step of `kind` with `id`, as the palette adds it.
+fn palette_step(id: String, kind: StepTypeKind) -> EditorStep {
+    EditorStep {
+        id,
+        name: kind.title().to_owned(),
+        kind,
+        actor_badge: kind.default_actor_badge().to_owned(),
+        subtitle: None,
+        detail: kind.subtitle().to_owned(),
+        agent_ref: None,
+        composite_ref: None,
+        skills: Vec::new(),
+        mcp: Vec::new(),
+        module_step: None,
     }
 }
 
@@ -2726,6 +3331,221 @@ mod tests {
         };
         assert_eq!(gate.prompt, "The lanes conflict. What now?");
         assert_eq!(gate.choices, choices);
+    }
+
+    const BRANCHING: &str = "id: wf
+name: Wf
+steps:
+  - { kind: module_step, id: check, name: Check, uses: acme.ci/check }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - id: green
+        when:
+          - { step: check, field: verdict, operator: equals, expected: pass }
+        steps:
+          - kind: shell_command
+            id: ship
+            name: Ship
+            command: make ship
+            env: { MODE: ci }
+            on_failure:
+              steps:
+                - { kind: shell_command, id: tidy, name: Tidy, command: make clean }
+      - when:
+          any:
+            - { step: check, field: status, operator: equals, expected: failed }
+            - { step: check, field: exit_code, operator: equals, expected: '2' }
+        steps:
+          - { kind: agent_task, id: fix, name: Fix, prompt: Fix it., provider: codex }
+    else:
+      - { kind: approval_gate, id: ask, name: Ask, prompt: What now? }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: report, name: Report, body: It broke. }
+      then: continue
+  - { kind: shell_command, id: after, name: After, command: echo after }
+";
+
+    /// A branch opens in the editor with its cases, their conditions and steps, and its `else:`
+    /// (BRUK-173), and saves back as it was, what the editor doesn't edit included.
+    #[test]
+    fn a_branch_opens_and_saves_back_unchanged() {
+        let catalog = BrukCatalog::builtin_only();
+        let original =
+            WorkflowDef::parse_yaml("wf", BRANCHING, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        let block = doc
+            .find_branch("route")
+            .expect("the branch opens as a block");
+        assert_eq!(block.cases.len(), 2);
+        assert_eq!(block.case_label(0), "green");
+        assert_eq!(block.case_label(1), "case-2");
+        assert_eq!(block.case_when(0), "steps.check.verdict = pass");
+        assert_eq!(
+            block.case_when(1),
+            "steps.check.status = failed || steps.check.exit_code = 2"
+        );
+        assert_eq!(
+            block
+                .steps()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ship", "fix", "ask"]
+        );
+        assert_eq!(doc.step_number("ask"), Some(4));
+        assert_eq!(doc.step_number("after"), Some(5));
+        assert_eq!(
+            doc.steps_before_branch("route")
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            ["check"]
+        );
+        assert_eq!(doc.to_workflow_def(), original);
+        let drawn: Vec<String> = doc
+            .spine()
+            .iter()
+            .map(|item| match item {
+                SpineItem::Branch { block, cases, .. } => format!(
+                    "{}: {}",
+                    block.id,
+                    cases
+                        .iter()
+                        .map(|steps| {
+                            steps
+                                .iter()
+                                .map(|(step, _)| step.id.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                ),
+                SpineItem::Step { step, .. } => step.id.clone(),
+                SpineItem::Loop { block, .. } => block.id.clone(),
+            })
+            .collect();
+        assert_eq!(drawn, ["check", "route: ship | fix | ask", "after"]);
+    }
+
+    /// A branch added from the palette starts on what the step before it gave; its cases, their
+    /// conditions and steps, and its `else:` are edited in its inspector and saved (BRUK-173).
+    #[test]
+    fn a_branch_is_added_edited_and_saved() {
+        let catalog = BrukCatalog::builtin_only();
+        let original = shell_workflow(vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+            id: "build".to_owned(),
+            name: "Build".to_owned(),
+            command: "make".to_owned(),
+            env: BTreeMap::new(),
+            on_failure: None,
+        })]);
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        doc.mark_saved();
+
+        let branch = doc.add_from_palette(StepTypeKind::Branch);
+        assert_eq!(doc.selected, EditorSelection::Branch(branch.clone()));
+        assert!(doc.has_unsaved_changes);
+        let block = doc.find_branch(&branch).unwrap();
+        assert_eq!(block.name, "Branch on a result");
+        assert_eq!(block.case_label(0), "passed");
+        assert_eq!(block.case_when(0), "steps.build.status = ok");
+        assert_eq!(block.else_steps.as_ref().map(Vec::len), Some(1));
+        assert!(doc.validate().is_valid, "{:?}", doc.validate());
+
+        doc.set_branch_name(&branch, "Route");
+        doc.add_branch_case(&branch);
+        doc.set_branch_case_id(&branch, 1, " flaky ");
+        doc.set_branch_case_any(&branch, 1, true);
+        doc.add_branch_condition(&branch, 1);
+        let conditions: Vec<String> = doc.find_branch(&branch).unwrap().cases[1]
+            .conditions
+            .iter()
+            .map(|cond| cond.id.clone())
+            .collect();
+        assert_eq!(conditions.len(), 2);
+        doc.update_branch_condition(
+            &branch,
+            &conditions[0],
+            None,
+            Some(ExitField::Stdout),
+            Some(ExitOperator::Contains),
+            Some("flaky".to_owned()),
+        );
+        doc.update_branch_condition(
+            &branch,
+            &conditions[1],
+            None,
+            Some(ExitField::Named("verdict".to_owned())),
+            None,
+            Some("retry".to_owned()),
+        );
+        let retry = doc
+            .add_branch_step(&branch, Some(1), StepTypeKind::ShellCommand)
+            .unwrap();
+        assert_eq!(doc.selected, EditorSelection::Step(retry.clone()));
+        // A block isn't a step of a case in the editor.
+        assert_eq!(
+            doc.add_branch_step(&branch, Some(1), StepTypeKind::Loop),
+            None
+        );
+        assert_eq!(
+            doc.find_branch(&branch).unwrap().case_when(1),
+            "steps.build.stdout ~ flaky || steps.build.verdict = retry"
+        );
+
+        let WorkflowNodeDef::Branch(saved) = &doc.to_workflow_def().nodes[1] else {
+            panic!("the branch saves as a branch");
+        };
+        assert_eq!(saved.name, "Route");
+        assert_eq!(saved.case_id(0), "passed");
+        assert_eq!(saved.case_id(1), "flaky");
+        assert_eq!(
+            saved.cases[1].when,
+            CaseWhen::Any(vec![
+                ConditionDef {
+                    step: "build".to_owned(),
+                    field: ExitField::Stdout,
+                    operator: ExitOperator::Contains,
+                    expected: "flaky".to_owned(),
+                },
+                ConditionDef {
+                    step: "build".to_owned(),
+                    field: ExitField::Named("verdict".to_owned()),
+                    operator: ExitOperator::Equals,
+                    expected: "retry".to_owned(),
+                },
+            ])
+        );
+        assert_eq!(
+            saved.cases[1]
+                .steps
+                .iter()
+                .map(WorkflowNodeDef::id)
+                .collect::<Vec<_>>(),
+            [retry.as_str()]
+        );
+        assert!(saved.else_steps.is_some());
+
+        // Taking away a condition, the `else:` and a case.
+        doc.remove_branch_condition(&branch, &conditions[1]);
+        doc.toggle_branch_else(&branch);
+        doc.remove_branch_case(&branch, 0);
+        let block = doc.find_branch(&branch).unwrap();
+        assert_eq!(block.cases.len(), 1);
+        assert_eq!(block.case_label(0), "flaky");
+        assert_eq!(block.case_when(0), "steps.build.stdout ~ flaky");
+        assert_eq!(block.else_steps, None);
+        // A branch keeps one case.
+        doc.remove_branch_case(&branch, 0);
+        assert_eq!(doc.find_branch(&branch).unwrap().cases.len(), 1);
+        let WorkflowNodeDef::Branch(saved) = &doc.to_workflow_def().nodes[1] else {
+            panic!("the branch saves as a branch");
+        };
+        assert_eq!(saved.cases.len(), 1);
+        assert_eq!(saved.else_steps, None);
     }
 
     #[test]
@@ -3631,6 +4451,21 @@ mod tests {
                             .collect::<Vec<_>>()
                             .join(", "),
                     ),
+                    SpineItem::Branch { block, cases, .. } => format!(
+                        "{} [{}]{handler}",
+                        block.name,
+                        cases
+                            .iter()
+                            .map(|steps| {
+                                steps
+                                    .iter()
+                                    .map(|(step, _)| step.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                    ),
                 }
             })
             .collect();
@@ -3665,6 +4500,7 @@ mod tests {
             let steps = match node {
                 EditorNode::Step(step) => std::slice::from_mut(step),
                 EditorNode::Loop(block) => block.steps.as_mut_slice(),
+                EditorNode::Branch(_) => &mut [],
             };
             for step in steps {
                 step.id = ["", "has space", "a/b"][renamed % 3].to_owned();
@@ -3678,6 +4514,7 @@ mod tests {
             .map(|item| match item {
                 SpineItem::Step { .. } => 1,
                 SpineItem::Loop { steps, .. } => 1 + steps.len(),
+                SpineItem::Branch { cases, .. } => 1 + cases.iter().map(Vec::len).sum::<usize>(),
             })
             .sum::<usize>();
         let listed = doc
@@ -3685,7 +4522,7 @@ mod tests {
             .iter()
             .map(|node| match node {
                 EditorNode::Step(_) => 1,
-                EditorNode::Loop(block) => 1 + block.steps.len(),
+                EditorNode::Loop(_) | EditorNode::Branch(_) => 1 + node.steps().len(),
             })
             .sum::<usize>();
         assert_eq!(shown, listed);

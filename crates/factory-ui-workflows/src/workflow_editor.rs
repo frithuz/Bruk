@@ -7,8 +7,8 @@ use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 use factory_ui_common::settings_form::{SettingsForm, SettingsFormState};
 use factory_workflows::graph::{BlockKind, DiagramHandler, DiagramItem, HandlerThen};
 use factory_workflows::{
-    EditorLoopBlock, EditorSelection, EditorStep, LoopExitCondition, ModuleStepType,
-    PaletteCategory, SpineItem, StepTypeKind, WorkflowEditorDocument,
+    EditorBranchBlock, EditorLoopBlock, EditorSelection, EditorStep, LoopExitCondition,
+    ModuleStepType, PaletteCategory, SpineItem, StepTypeKind, WorkflowEditorDocument,
 };
 use nsh_base::{ButtonElement, SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
@@ -811,6 +811,16 @@ fn center_workflow_canvas() -> impl IntoElement {
                         .child(held_back_banner("wfe", hold, None)),
                 );
             }
+            // Runs that take a branch's case are held at a step of it that can't run now
+            // (BRUK-173); the workflow isn't held back for it.
+            let branch_holds = store::active_workflow_editor_branch_holds();
+            if !branch_holds.is_empty() {
+                inner = inner.child(view().mb(px(14.0)).child(notice_banner(
+                    "wfe-branch-held-banner",
+                    "Held if taken",
+                    store::BranchHold::messages(&branch_holds),
+                )));
+            }
 
             if run_open {
                 inner = inner.child(view().mb(px(14.0)).child(run_form_card(
@@ -1043,8 +1053,8 @@ fn inputs_header_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
 }
 
 /// The workflow's steps top to bottom, laid out from its diagram as the run view draws a run's
-/// (BRUK-168): each loop with its steps inside, and each step or loop with its `on_failure:`
-/// handler under it (BRUK-170).
+/// (BRUK-168): each loop with its steps inside, each branch with its cases side by side
+/// (BRUK-173), and each step or block with its `on_failure:` handler under it (BRUK-170).
 fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
     let mut spine = view().w_full().gap(px(0.0));
     for item in &doc.spine() {
@@ -1070,6 +1080,19 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
                 spine = spine
                     .child(vertical_connector(18.0))
                     .child(loop_container_card(doc, block, steps, is_loop_selected));
+                if let Some(handler) = on_failure {
+                    spine = spine.child(on_failure_card(&block.id, handler));
+                }
+            }
+            SpineItem::Branch {
+                block,
+                cases,
+                on_failure,
+            } => {
+                let is_selected = doc.selected == EditorSelection::Branch(block.id.clone());
+                spine = spine
+                    .child(vertical_connector(18.0))
+                    .child(branch_container_card(doc, block, cases, is_selected));
                 if let Some(handler) = on_failure {
                     spine = spine.child(on_failure_card(&block.id, handler));
                 }
@@ -1105,6 +1128,7 @@ fn on_failure_card(owner: &str, handler: &DiagramHandler) -> impl IntoElement {
                 match block.kind {
                     BlockKind::Loop { .. } => "Loop".to_owned(),
                     BlockKind::Composite { .. } => "Composite".to_owned(),
+                    BlockKind::Branch { .. } => "Branch".to_owned(),
                 },
             ),
         };
@@ -1429,6 +1453,127 @@ fn loop_container_card(
         )
 }
 
+/// A branch on the canvas (BRUK-173): its name over its cases side by side, each saying when the
+/// branch takes it over its steps, and its `else:` last; selecting it edits its cases.
+fn branch_container_card(
+    doc: &WorkflowEditorDocument,
+    block: &EditorBranchBlock,
+    cases: &[Vec<(&EditorStep, Option<DiagramHandler>)>],
+    is_selected: bool,
+) -> impl IntoElement {
+    let branch_id = block.id.clone();
+    let mut columns = view().w_full().flex_row().items_start().gap(px(8.0));
+    for (idx, steps) in cases.iter().enumerate() {
+        let case = (idx < block.cases.len()).then_some(idx);
+        let (label, when) = match case {
+            Some(index) => (block.case_label(index), block.case_when(index)),
+            None => ("else".to_owned(), "otherwise".to_owned()),
+        };
+        let mut column = view()
+            .test_id(&format!("wfe-branch-case-{}-{label}", block.id))
+            .flex_1()
+            .min_w(px(0.0))
+            .gap(px(6.0))
+            .p(px(8.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(palette::divider_color())
+            .bg(palette::card_inset_bg())
+            .child(
+                text(label)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_secondary()),
+            )
+            .child(
+                text(format!("when {when}"))
+                    .app_class("font-mono")
+                    .text_size(px(11.0))
+                    .text_color(palette::text_muted()),
+            );
+        for (child_step, on_failure) in steps {
+            let number = doc.step_number(&child_step.id).unwrap_or(1);
+            let child_selected = doc.selected == EditorSelection::Step(child_step.id.clone());
+            column = column.child(step_card(child_step, number, child_selected));
+            if let Some(handler) = on_failure {
+                column = column.child(on_failure_card(&child_step.id, handler));
+            }
+        }
+        let add_to = branch_id.clone();
+        column = column.child(
+            button()
+                .test_id(&format!("wfe-branch-add-step-{}-{idx}", block.id))
+                .accessibility_label("Add step to this case")
+                .on_press(move || {
+                    store::add_workflow_editor_branch_step(&add_to, case, StepTypeKind::ClaudeTask);
+                })
+                .py(px(2.0))
+                .hover(|s| s.opacity(0.8))
+                .active(|s| s.opacity(0.65))
+                .child(
+                    text("+ Add step")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::link_blue()),
+                ),
+        );
+        columns = columns.child(column);
+    }
+
+    let outer = view()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(palette::card_bg())
+        .overflow_hidden();
+    let outer = if is_selected {
+        outer
+            .border_2()
+            .border_color(palette::card_selected_border())
+    } else {
+        outer.border_1().border_color(palette::border_color())
+    };
+    outer
+        .child(
+            button()
+                .test_id(&format!("wfe-node-{}", block.id))
+                .accessibility_label(format!("Branch: {}", block.name))
+                .on_press(move || {
+                    store::select_workflow_editor_node(EditorSelection::Branch(branch_id.clone()));
+                })
+                .w_full()
+                .px(px(14.0))
+                .py(px(11.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .hover(|s| s.opacity(0.95))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icons::git_branch(palette::text_muted()))
+                        .child(
+                            text(block.name.clone())
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary()),
+                        ),
+                )
+                .child(
+                    text("First case that holds")
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_muted()),
+                ),
+        )
+        .child(view().w_full().px(px(12.0)).pb(px(12.0)).child(columns))
+}
+
 fn add_step_canvas_button() -> impl IntoElement {
     button()
         .test_id("wfe-canvas-add-step")
@@ -1470,6 +1615,9 @@ fn right_inspector_pane() -> impl IntoElement {
                 .flex_1()
                 .child(dynamic(move || match selection.get() {
                     EditorSelection::Loop(loop_id) => loop_inspector(&loop_id).into_element(),
+                    EditorSelection::Branch(branch_id) => {
+                        branch_inspector(&branch_id).into_element()
+                    }
                     EditorSelection::Step(step_id) => step_inspector(&step_id).into_element(),
                     EditorSelection::Inputs => inputs_inspector().into_element(),
                 })),
@@ -1654,19 +1802,10 @@ fn loop_repeat_section(loop_id: String) -> impl IntoElement {
 }
 
 fn loop_exit_when_section(loop_id: String, loop_id_add: String) -> impl IntoElement {
-    let id_count = loop_id.clone();
+    let host = CondHost::Loop(loop_id);
+    let host_ids = host.clone();
     // Re-render condition row list only when condition count or IDs change, preserving input focus.
-    let condition_ids = computed(move || {
-        store::active_workflow_editor()
-            .find_loop(&id_count)
-            .map(|l| {
-                l.exit_conditions
-                    .iter()
-                    .map(|c| c.id.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    });
+    let condition_ids = computed(move || host_ids.condition_ids(None));
 
     view()
         .gap(px(8.0))
@@ -1676,7 +1815,12 @@ fn loop_exit_when_section(loop_id: String, loop_id_add: String) -> impl IntoElem
             let total = ids.len();
             let mut rows = view().gap(px(7.0));
             for (idx, cond_id) in ids.into_iter().enumerate() {
-                rows = rows.child(exit_condition_row(loop_id.clone(), cond_id, idx, total > 1));
+                rows = rows.child(exit_condition_row(
+                    host.clone(),
+                    cond_id,
+                    idx.to_string(),
+                    total > 1,
+                ));
             }
             rows
         }))
@@ -1697,21 +1841,150 @@ fn loop_exit_when_section(loop_id: String, loop_id_add: String) -> impl IntoElem
         )
 }
 
+/// Whose conditions a condition row edits: a loop's exit conditions, or those of a branch's
+/// cases (BRUK-173), which read the steps before the branch.
+#[derive(Clone)]
+enum CondHost {
+    Loop(String),
+    Branch(String),
+}
+
+impl CondHost {
+    /// The ids of its conditions: for a branch, those of its case of place `case`.
+    fn condition_ids(&self, case: Option<usize>) -> Vec<String> {
+        let doc = store::active_workflow_editor();
+        let conditions = match self {
+            Self::Loop(id) => doc.find_loop(id).map(|l| l.exit_conditions.clone()),
+            Self::Branch(id) => doc
+                .find_branch(id)
+                .and_then(|b| b.cases.get(case.unwrap_or(0)))
+                .map(|case| case.conditions.clone()),
+        };
+        conditions
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
+    }
+
+    fn find(&self, cond_id: &str) -> Option<LoopExitCondition> {
+        let doc = store::active_workflow_editor();
+        match self {
+            Self::Loop(id) => doc
+                .find_loop(id)
+                .and_then(|l| l.exit_conditions.iter().find(|c| c.id == cond_id).cloned()),
+            Self::Branch(id) => doc.find_branch(id).and_then(|b| {
+                b.cases
+                    .iter()
+                    .flat_map(|case| &case.conditions)
+                    .find(|c| c.id == cond_id)
+                    .cloned()
+            }),
+        }
+    }
+
+    /// The steps its conditions read, each `(id, "<number> · <name>")`: a loop's own, or those
+    /// before a branch.
+    fn steps(&self) -> Vec<(String, String)> {
+        let doc = store::active_workflow_editor();
+        let steps: Vec<&EditorStep> = match self {
+            Self::Loop(id) => doc
+                .find_loop(id)
+                .map(|l| l.steps.iter().collect())
+                .unwrap_or_default(),
+            Self::Branch(id) => doc.steps_before_branch(id),
+        };
+        steps
+            .into_iter()
+            .map(|step| {
+                let num = doc.step_number(&step.id).unwrap_or(1);
+                (step.id.clone(), format!("{num} · {}", step.name))
+            })
+            .collect()
+    }
+
+    /// What a condition may read of the step `step_id`: what every step gives, and a module
+    /// step's own outputs (BRUK-173).
+    fn fields(step_id: &str) -> Vec<ExitField> {
+        let mut fields = ExitField::ALL.to_vec();
+        let doc = store::active_workflow_editor();
+        if let Some(step_type) = doc
+            .find_step(step_id)
+            .and_then(|step| step.module_step.as_ref())
+            .and_then(|module| store::module_step_type(&module.uses))
+        {
+            fields.extend(
+                step_type
+                    .descriptor
+                    .outputs
+                    .iter()
+                    .map(|port| ExitField::from_value(&port.id))
+                    .filter(|field| matches!(field, ExitField::Named(_))),
+            );
+        }
+        fields
+    }
+
+    fn update(
+        &self,
+        cond_id: &str,
+        step_id: Option<String>,
+        field: Option<ExitField>,
+        operator: Option<ExitOperator>,
+        expected: Option<String>,
+    ) {
+        match self {
+            Self::Loop(id) => store::update_workflow_editor_exit_condition(
+                id, cond_id, step_id, field, operator, expected,
+            ),
+            Self::Branch(id) => store::update_workflow_editor_branch_condition(
+                id, cond_id, step_id, field, operator, expected,
+            ),
+        }
+    }
+
+    fn remove(&self, cond_id: &str) {
+        match self {
+            Self::Loop(id) => store::remove_workflow_editor_exit_condition(id, cond_id),
+            Self::Branch(id) => store::remove_workflow_editor_branch_condition(id, cond_id),
+        }
+    }
+
+    /// What a screen reader calls its condition's `part`.
+    fn label(&self, part: &str) -> String {
+        match self {
+            Self::Loop(_) => format!("Exit condition {part}"),
+            Self::Branch(_) => format!("Case condition {part}"),
+        }
+    }
+
+    /// The start of its rows' test ids.
+    fn test_prefix(&self) -> &'static str {
+        match self {
+            Self::Loop(_) => "wfe-exit",
+            Self::Branch(_) => "wfe-case-cond",
+        }
+    }
+}
+
+/// One condition: the step it reads, what of it, how it compares and with what. `key` tells
+/// its row's test ids apart.
 fn exit_condition_row(
-    loop_id: String,
+    host: CondHost,
     cond_id: String,
-    index: usize,
+    key: String,
     can_remove: bool,
 ) -> impl IntoElement {
-    let step_select = exit_step_select(loop_id.clone(), cond_id.clone(), index);
-    let field_select = exit_field_select(loop_id.clone(), cond_id.clone(), index);
-    let op_select = exit_operator_select(loop_id.clone(), cond_id.clone(), index);
+    let step_select = exit_step_select(host.clone(), cond_id.clone(), &key);
+    let field_select = exit_field_select(host.clone(), cond_id.clone(), &key);
+    let op_select = exit_operator_select(host.clone(), cond_id.clone(), &key);
 
-    let id_val = loop_id.clone();
+    let host_val = host.clone();
     let cid_val = cond_id.clone();
-    let id_chg = loop_id.clone();
+    let host_chg = host.clone();
     let cid_chg = cond_id.clone();
-    let val_test_id = format!("wfe-exit-val-{index}");
+    let prefix = host.test_prefix();
+    let val_test_id = format!("{prefix}-val-{key}");
 
     let mut row = view()
         .w_full()
@@ -1725,19 +1998,13 @@ fn exit_condition_row(
             input()
                 .test_id(&val_test_id)
                 .value(move || {
-                    find_condition(&id_val, &cid_val)
+                    host_val
+                        .find(&cid_val)
                         .map(|c| c.expected)
                         .unwrap_or_default()
                 })
                 .on_change(move |next: &str| {
-                    store::update_workflow_editor_exit_condition(
-                        &id_chg,
-                        &cid_chg,
-                        None,
-                        None,
-                        None,
-                        Some(next.to_owned()),
-                    );
+                    host_chg.update(&cid_chg, None, None, None, Some(next.to_owned()));
                 })
                 .w(px(38.0))
                 .h(px(30.0))
@@ -1752,14 +2019,12 @@ fn exit_condition_row(
         );
 
     if can_remove {
-        let id_rm = loop_id;
-        let cid_rm = cond_id;
-        let rm_test_id = format!("wfe-exit-remove-{index}");
+        let rm_test_id = format!("{prefix}-remove-{key}");
         row = row.child(
             button()
                 .test_id(&rm_test_id)
                 .accessibility_label("Remove condition")
-                .on_press(move || store::remove_workflow_editor_exit_condition(&id_rm, &cid_rm))
+                .on_press(move || host.remove(&cond_id))
                 .w(px(22.0))
                 .h(px(22.0))
                 .rounded(px(5.0))
@@ -1773,21 +2038,13 @@ fn exit_condition_row(
     row
 }
 
-fn find_condition(loop_id: &str, cond_id: &str) -> Option<LoopExitCondition> {
-    store::active_workflow_editor()
-        .find_loop(loop_id)
-        .and_then(|l| l.exit_conditions.iter().find(|c| c.id == cond_id).cloned())
-}
-
-fn exit_step_select(loop_id: String, cond_id: String, index: usize) -> impl IntoElement {
-    let id_label = loop_id.clone();
+fn exit_step_select(host: CondHost, cond_id: String, key: &str) -> impl IntoElement {
+    let host_label = host.clone();
     let cid_label = cond_id.clone();
-    let id_items = loop_id.clone();
-    let id_val = loop_id.clone();
+    let host_items = host.clone();
+    let host_val = host.clone();
     let cid_val = cond_id.clone();
-    let id_chg = loop_id;
-    let cid_chg = cond_id;
-    let test_id = format!("wfe-exit-step-{index}");
+    let test_id = format!("{}-step-{key}", host.test_prefix());
 
     let trigger = view()
         .h(px(30.0))
@@ -1803,22 +2060,15 @@ fn exit_step_select(loop_id: String, cond_id: String, index: usize) -> impl Into
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(
             text(move || {
-                let doc = store::active_workflow_editor();
-                let Some(block) = doc.find_loop(&id_label) else {
-                    return "Step".to_owned();
-                };
-                let step_id = block
-                    .exit_conditions
-                    .iter()
-                    .find(|c| c.id == cid_label)
-                    .map(|c| c.step_id.as_str())
-                    .unwrap_or("");
-                if let Some(step) = block.steps.iter().find(|s| s.id == step_id) {
-                    let num = doc.step_number(&step.id).unwrap_or(1);
-                    format!("{num} · {}", step.name)
-                } else {
-                    "Step".to_owned()
-                }
+                let step_id = host_label
+                    .find(&cid_label)
+                    .map(|c| c.step_id)
+                    .unwrap_or_default();
+                host_label
+                    .steps()
+                    .into_iter()
+                    .find(|(id, _)| *id == step_id)
+                    .map_or_else(|| "Step".to_owned(), |(_, label)| label)
             })
             .text_size(px(11.5))
             .text_color(palette::text_primary()),
@@ -1827,39 +2077,26 @@ fn exit_step_select(loop_id: String, cond_id: String, index: usize) -> impl Into
 
     select()
         .test_id(&test_id)
-        .accessibility_label("Exit condition step")
+        .accessibility_label(host.label("step"))
         .flex_1()
         .min_w(px(0.0))
         .items(move || {
-            let doc = store::active_workflow_editor();
-            let Some(block) = doc.find_loop(&id_items) else {
-                return Vec::new();
-            };
-            block
-                .steps
-                .iter()
-                .map(|step| {
-                    let num = doc.step_number(&step.id).unwrap_or(1);
-                    SelectItem::new(step.id.clone(), format!("{num} · {}", step.name))
-                })
-                .collect()
+            host_items
+                .steps()
+                .into_iter()
+                .map(|(id, label)| SelectItem::new(id, label))
+                .collect::<Vec<_>>()
         })
         .value(move || {
-            let sid = find_condition(&id_val, &cid_val)
+            let sid = host_val
+                .find(&cid_val)
                 .map(|c| c.step_id)
                 .unwrap_or_default();
             SelectValue::from(sid)
         })
         .on_change(move |value: &Option<SharedString>| {
             if let Some(val) = value.as_deref() {
-                store::update_workflow_editor_exit_condition(
-                    &id_chg,
-                    &cid_chg,
-                    Some(val.to_owned()),
-                    None,
-                    None,
-                    None,
-                );
+                host.update(&cond_id, Some(val.to_owned()), None, None, None);
             }
         })
         .cover(false)
@@ -1871,14 +2108,14 @@ fn exit_step_select(loop_id: String, cond_id: String, index: usize) -> impl Into
         .trigger(trigger)
 }
 
-fn exit_field_select(loop_id: String, cond_id: String, index: usize) -> impl IntoElement {
-    let id_label = loop_id.clone();
+fn exit_field_select(host: CondHost, cond_id: String, key: &str) -> impl IntoElement {
+    let host_label = host.clone();
     let cid_label = cond_id.clone();
-    let id_val = loop_id.clone();
+    let host_items = host.clone();
+    let cid_items = cond_id.clone();
+    let host_val = host.clone();
     let cid_val = cond_id.clone();
-    let id_chg = loop_id;
-    let cid_chg = cond_id;
-    let test_id = format!("wfe-exit-field-{index}");
+    let test_id = format!("{}-field-{key}", host.test_prefix());
 
     let trigger = view()
         .h(px(30.0))
@@ -1894,9 +2131,9 @@ fn exit_field_select(loop_id: String, cond_id: String, index: usize) -> impl Int
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(
             text(move || {
-                find_condition(&id_label, &cid_label)
-                    .map(|c| c.field.label())
-                    .unwrap_or("exit code")
+                host_label
+                    .find(&cid_label)
+                    .map_or_else(|| "exit code".to_owned(), |c| c.field.label().to_owned())
             })
             .text_size(px(11.5))
             .text_color(palette::text_primary()),
@@ -1905,29 +2142,26 @@ fn exit_field_select(loop_id: String, cond_id: String, index: usize) -> impl Int
 
     select()
         .test_id(&test_id)
-        .accessibility_label("Exit condition field")
-        .items(|| {
-            ExitField::ALL
+        .accessibility_label(host.label("field"))
+        .items(move || {
+            let step_id = host_items
+                .find(&cid_items)
+                .map(|c| c.step_id)
+                .unwrap_or_default();
+            CondHost::fields(&step_id)
                 .iter()
-                .map(|field| SelectItem::new(field.value(), field.label()))
+                .map(|field| SelectItem::new(field.value().to_owned(), field.label().to_owned()))
                 .collect::<Vec<_>>()
         })
         .value(move || {
-            let val = find_condition(&id_val, &cid_val)
-                .map(|c| c.field.value())
-                .unwrap_or("exit_code");
+            let val = host_val
+                .find(&cid_val)
+                .map_or_else(|| "exit_code".to_owned(), |c| c.field.value().to_owned());
             SelectValue::from(val)
         })
         .on_change(move |value: &Option<SharedString>| {
             if let Some(val) = value.as_deref() {
-                store::update_workflow_editor_exit_condition(
-                    &id_chg,
-                    &cid_chg,
-                    None,
-                    Some(ExitField::from_value(val)),
-                    None,
-                    None,
-                );
+                host.update(&cond_id, None, Some(ExitField::from_value(val)), None, None);
             }
         })
         .cover(false)
@@ -1939,14 +2173,12 @@ fn exit_field_select(loop_id: String, cond_id: String, index: usize) -> impl Int
         .trigger(trigger)
 }
 
-fn exit_operator_select(loop_id: String, cond_id: String, index: usize) -> impl IntoElement {
-    let id_label = loop_id.clone();
+fn exit_operator_select(host: CondHost, cond_id: String, key: &str) -> impl IntoElement {
+    let host_label = host.clone();
     let cid_label = cond_id.clone();
-    let id_val = loop_id.clone();
+    let host_val = host.clone();
     let cid_val = cond_id.clone();
-    let id_chg = loop_id;
-    let cid_chg = cond_id;
-    let test_id = format!("wfe-exit-op-{index}");
+    let test_id = format!("{}-op-{key}", host.test_prefix());
 
     let trigger = view()
         .h(px(30.0))
@@ -1962,7 +2194,8 @@ fn exit_operator_select(loop_id: String, cond_id: String, index: usize) -> impl 
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(
             text(move || {
-                find_condition(&id_label, &cid_label)
+                host_label
+                    .find(&cid_label)
                     .map(|c| c.operator.symbol())
                     .unwrap_or("=")
             })
@@ -1973,7 +2206,7 @@ fn exit_operator_select(loop_id: String, cond_id: String, index: usize) -> impl 
 
     select()
         .test_id(&test_id)
-        .accessibility_label("Exit condition operator")
+        .accessibility_label(host.label("operator"))
         .items(|| {
             ExitOperator::ALL
                 .iter()
@@ -1981,21 +2214,15 @@ fn exit_operator_select(loop_id: String, cond_id: String, index: usize) -> impl 
                 .collect::<Vec<_>>()
         })
         .value(move || {
-            let val = find_condition(&id_val, &cid_val)
+            let val = host_val
+                .find(&cid_val)
                 .map(|c| c.operator.value())
                 .unwrap_or("eq");
             SelectValue::from(val)
         })
         .on_change(move |value: &Option<SharedString>| {
             if let Some(val) = value.as_deref() {
-                store::update_workflow_editor_exit_condition(
-                    &id_chg,
-                    &cid_chg,
-                    None,
-                    None,
-                    Some(ExitOperator::from_value(val)),
-                    None,
-                );
+                host.update(&cond_id, None, None, Some(ExitOperator::from_value(val)), None);
             }
         })
         .cover(false)
@@ -2132,6 +2359,266 @@ fn loop_between_attempts_section(
                         .flex_1()
                         .text_size(px(12.0))
                         .text_color(palette::text_primary()),
+                ),
+        )
+}
+
+// --- Branch Inspector (BRUK-173) --------------------------------------------------------
+
+/// A branch's name, its cases in order, each with its id, whether all its conditions or one of
+/// them must hold, and its conditions on the steps before it, and whether it has an `else:`.
+fn branch_inspector(branch_id: &str) -> impl IntoElement {
+    let id_name_val = branch_id.to_owned();
+    let id_name_chg = branch_id.to_owned();
+    let id_count = branch_id.to_owned();
+    let id_cases = branch_id.to_owned();
+    let id_add = branch_id.to_owned();
+    let id_else_check = branch_id.to_owned();
+    let id_else = branch_id.to_owned();
+    // Draw the cases again only when how many there are changes, keeping inputs' focus.
+    let case_count = computed(move || {
+        store::active_workflow_editor()
+            .find_branch(&id_count)
+            .map_or(0, |b| b.cases.len())
+    });
+
+    view()
+        .w_full()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .px(px(16.0))
+                .py(px(12.0))
+                .border_b_1()
+                .border_color(palette::border_color())
+                .child(icons::git_branch(palette::text_muted()))
+                .child(
+                    text("Branch · runs the first case that holds")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_secondary()),
+                ),
+        )
+        .child(
+            view()
+                .p(px(16.0))
+                .gap(px(16.0))
+                .child(
+                    view()
+                        .gap(px(6.0))
+                        .child(inspector_field_label("Name"))
+                        .child(
+                            input()
+                                .test_id("wfe-branch-name")
+                                .value(move || {
+                                    store::active_workflow_editor()
+                                        .find_branch(&id_name_val)
+                                        .map(|b| b.name.clone())
+                                        .unwrap_or_default()
+                                })
+                                .on_change(move |next: &str| {
+                                    store::set_workflow_editor_branch_name(&id_name_chg, next);
+                                })
+                                .h(px(32.0))
+                                .px(px(10.0))
+                                .rounded(px(7.0))
+                                .border_1()
+                                .border_color(palette::border_color())
+                                .bg(palette::control_bg())
+                                .text_size(px(12.5))
+                                .text_color(palette::text_primary()),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let total = case_count.get();
+                    let mut cases = view().gap(px(14.0));
+                    for index in 0..total {
+                        cases =
+                            cases.child(branch_case_section(id_cases.clone(), index, total > 1));
+                    }
+                    cases
+                }))
+                .child(
+                    button()
+                        .test_id("wfe-branch-add-case")
+                        .accessibility_label("Add case")
+                        .on_press(move || store::add_workflow_editor_branch_case(&id_add))
+                        .py(px(2.0))
+                        .hover(|s| s.opacity(0.8))
+                        .active(|s| s.opacity(0.65))
+                        .child(
+                            text("+ Add case")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::link_blue()),
+                        ),
+                )
+                .child(
+                    button()
+                        .test_id("wfe-branch-else")
+                        .accessibility_label("Run other steps when no case holds")
+                        .on_press(move || store::toggle_workflow_editor_branch_else(&id_else))
+                        .w_full()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.0))
+                        .active(|s| s.opacity(0.85))
+                        .child(view().pt(px(1.5)).child(dynamic(move || {
+                            let checked = store::active_workflow_editor()
+                                .find_branch(&id_else_check)
+                                .is_some_and(|b| b.else_steps.is_some());
+                            checkbox_box(checked)
+                        })))
+                        .child(
+                            view()
+                                .flex_1()
+                                .gap(px(2.0))
+                                .child(
+                                    text("Run other steps when no case holds (else)")
+                                        .text_size(px(12.0))
+                                        .text_color(palette::text_primary()),
+                                )
+                                .child(
+                                    text("Without, the run goes on after the branch.")
+                                        .text_size(px(11.5))
+                                        .text_color(palette::text_muted()),
+                                ),
+                        ),
+                ),
+        )
+}
+
+/// The branch's case of place `index` (from 0) in its inspector.
+fn branch_case_section(branch_id: String, index: usize, can_remove: bool) -> impl IntoElement {
+    let host = CondHost::Branch(branch_id.clone());
+    let host_ids = host.clone();
+    let condition_ids = computed(move || host_ids.condition_ids(Some(index)));
+    let id_val = branch_id.clone();
+    let id_chg = branch_id.clone();
+    let id_add = branch_id.clone();
+    let number = index + 1;
+
+    let mut header = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(format!("Case {number}"))
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            input()
+                .test_id(&format!("wfe-branch-case-id-{index}"))
+                .placeholder(format!("case-{number}"))
+                .value(move || {
+                    store::active_workflow_editor()
+                        .find_branch(&id_val)
+                        .and_then(|b| b.cases.get(index))
+                        .map(|case| case.id.clone())
+                        .unwrap_or_default()
+                })
+                .on_change(move |next: &str| {
+                    store::set_workflow_editor_branch_case_id(&id_chg, index, next);
+                })
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(6.5))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .app_class("font-mono")
+                .text_size(px(12.0))
+                .text_color(palette::text_primary()),
+        );
+    if can_remove {
+        let id_rm = branch_id.clone();
+        header = header.child(
+            button()
+                .test_id(&format!("wfe-branch-remove-case-{index}"))
+                .accessibility_label(format!("Remove case {number}"))
+                .on_press(move || store::remove_workflow_editor_branch_case(&id_rm, index))
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(px(5.0))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .child(icons::close_x(palette::text_muted())),
+        );
+    }
+
+    let mut holds = view().flex_row().items_center().gap(px(12.0));
+    for (any, title) in [(false, "All of these hold"), (true, "Any of these holds")] {
+        let id_check = branch_id.clone();
+        let id_press = branch_id.clone();
+        holds = holds.child(
+            button()
+                .test_id(&format!(
+                    "wfe-branch-case-{}-{index}",
+                    if any { "any" } else { "all" }
+                ))
+                .accessibility_label(title)
+                .on_press(move || store::set_workflow_editor_branch_case_any(&id_press, index, any))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .active(|s| s.opacity(0.8))
+                .child(dynamic(move || {
+                    let selected = store::active_workflow_editor()
+                        .find_branch(&id_check)
+                        .and_then(|b| b.cases.get(index))
+                        .is_some_and(|case| case.any == any);
+                    radio_dot(selected)
+                }))
+                .child(
+                    text(title)
+                        .text_size(px(12.0))
+                        .text_color(palette::text_primary()),
+                ),
+        );
+    }
+
+    view()
+        .test_id(&format!("wfe-branch-case-{index}"))
+        .gap(px(8.0))
+        .p(px(10.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::divider_color())
+        .child(header)
+        .child(holds)
+        .child(dynamic(move || {
+            let mut rows = view().gap(px(7.0));
+            for (idx, cond_id) in condition_ids.get().into_iter().enumerate() {
+                rows = rows.child(exit_condition_row(
+                    host.clone(),
+                    cond_id,
+                    format!("{index}-{idx}"),
+                    true,
+                ));
+            }
+            rows
+        }))
+        .child(
+            button()
+                .test_id(&format!("wfe-branch-add-condition-{index}"))
+                .accessibility_label(format!("Add condition to case {number}"))
+                .on_press(move || store::add_workflow_editor_branch_condition(&id_add, index))
+                .py(px(2.0))
+                .hover(|s| s.opacity(0.8))
+                .active(|s| s.opacity(0.65))
+                .child(
+                    text("+ Add condition")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::link_blue()),
                 ),
         )
 }

@@ -65,7 +65,7 @@ mod steps;
 
 pub use git::collect_git_diffs;
 use git::{RunDiffBase, run_git};
-use scheduler::{AttemptStart, Ending, Schedule, Start, StepEnd};
+use scheduler::{AttemptStart, Ending, Schedule, Skip, Start, StepEnd};
 use steps::{RunUsageTotals, Step, StepEnv, StepInput, StepOutput, StepResult};
 
 pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, PromptSettled};
@@ -723,6 +723,19 @@ pub enum RunnerEvent {
         provider: AgentProviderId,
         after_secs: Option<u64>,
     },
+    /// A step the run skips (BRUK-173): it is in a case of a branch that took another case, or
+    /// none. It takes the run view's next number, as a step that runs does.
+    StepSkipped {
+        step_index: usize,
+        node_path: NodePath,
+        step_id: String,
+        title: String,
+        actor_badge: String,
+        #[serde(default)]
+        step_kind: String,
+        /// Where the branch is that took another case.
+        branch: NodePath,
+    },
     /// A step that waited for the user carries on.
     StepResumed {
         step_index: usize,
@@ -876,6 +889,7 @@ impl RunnerEvent {
     pub fn node_path(&self) -> Option<&NodePath> {
         match self {
             Self::StepStarted { node_path, .. }
+            | Self::StepSkipped { node_path, .. }
             | Self::TranscriptAppended { node_path, .. }
             | Self::McpProblem { node_path, .. }
             | Self::McpServerFailed { node_path, .. }
@@ -1485,6 +1499,7 @@ impl GraphRun<'_> {
                 start,
                 end,
                 notices,
+                skipped,
             } = schedule;
             self.positions = start.iter().map(|start| start.position.clone()).collect();
             for notice in notices {
@@ -1492,6 +1507,9 @@ impl GraphRun<'_> {
             }
             for attempt in attempts {
                 self.begin_attempt(attempt)?;
+            }
+            for skip in skipped {
+                self.skip_step(skip);
             }
             match end {
                 Some(Ending::Succeeded) => return Ok(()),
@@ -1534,6 +1552,9 @@ impl GraphRun<'_> {
             WorkflowNodeDef::Loop(_) => {
                 unreachable!("a loop is a region of its graph, never a step")
             }
+            WorkflowNodeDef::Branch(_) => {
+                unreachable!("a branch is a region of its graph, never a step")
+            }
             _ => {}
         }
         self.hold_before_step(node, step)?;
@@ -1570,7 +1591,9 @@ impl GraphRun<'_> {
             WorkflowNodeDef::ModuleStep(step) => {
                 self.start_step(node, step, ctx, attempt, max_attempts)
             }
-            WorkflowNodeDef::Composite(_) | WorkflowNodeDef::Loop(_) => {
+            WorkflowNodeDef::Composite(_)
+            | WorkflowNodeDef::Loop(_)
+            | WorkflowNodeDef::Branch(_) => {
                 unreachable!("handled above")
             }
         }
@@ -1724,6 +1747,29 @@ impl GraphRun<'_> {
         }
     }
 
+    /// Says the step `skip` names is skipped, as the branch it is in took another case
+    /// (BRUK-173): it takes the run view's next number, as a step that runs does.
+    fn skip_step(&mut self, skip: Skip) {
+        let node = self.graph.node(skip.node);
+        let Some(step) = node.step() else {
+            return;
+        };
+        let step_index = self.next_step_index;
+        self.next_step_index += 1;
+        let _ = self.env.tx.send(RunnerEvent::StepSkipped {
+            step_index,
+            node_path: node.path.clone(),
+            step_id: step.id().to_owned(),
+            title: step.name().to_owned(),
+            actor_badge: step_actor_badge(step),
+            step_kind: step
+                .step_kind()
+                .map(|kind| kind.to_string())
+                .unwrap_or_default(),
+            branch: self.graph.region(skip.branch).path.clone(),
+        });
+    }
+
     /// Says `message` in the transcript of the last step the run started, if it started one.
     fn notice_in_last_step(&self, message: String) {
         if let Some((step_index, node_path)) = &self.last_step {
@@ -1830,7 +1876,10 @@ impl GraphRun<'_> {
 fn loop_max_attempts(graph: &WorkflowGraph, region: RegionId) -> u32 {
     match &graph.region(region).kind {
         RegionKind::Loop { def, .. } => def.max_attempts.max(1),
-        RegionKind::Composite { .. } | RegionKind::Handler { .. } => 1,
+        RegionKind::Composite { .. }
+        | RegionKind::Handler { .. }
+        | RegionKind::Branch { .. }
+        | RegionKind::Case { .. } => 1,
     }
 }
 
@@ -2057,14 +2106,16 @@ fn walk_workflow_secret_nodes(
                     }
                 }
             }
-            WorkflowNodeDef::Loop(lp) => {
-                walk_workflow_secret_nodes(
-                    &lp.steps,
-                    catalog,
-                    github_auth_mode,
-                    visited_composites,
-                    req,
-                );
+            WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) => {
+                for list in node.inner_step_lists() {
+                    walk_workflow_secret_nodes(
+                        list,
+                        catalog,
+                        github_auth_mode,
+                        visited_composites,
+                        req,
+                    );
+                }
             }
             WorkflowNodeDef::ApprovalGate(_) | WorkflowNodeDef::Fail(_) => {}
         }
@@ -2227,6 +2278,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     transcript: Vec::new(),
                     next_callout: None,
                     gate_choices: Vec::new(),
+                    skipped_by: None,
                 })
                 .collect();
         }
@@ -2267,6 +2319,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     transcript: Vec::new(),
                     next_callout: None,
                     gate_choices: Vec::new(),
+                    skipped_by: None,
                 });
             }
             let step = &mut view.steps[*step_index];
@@ -2289,6 +2342,41 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             view.active_step_index = *step_index;
             view.active_provider_name = agent_info.provider.clone();
             let _ = view.change_status(RunStatusEvent::StepStarted);
+        }
+        RunnerEvent::StepSkipped {
+            step_index,
+            node_path,
+            step_id,
+            title,
+            actor_badge,
+            step_kind,
+            branch,
+        } => {
+            while view.steps.len() <= *step_index {
+                let number = view.steps.len() + 1;
+                view.steps.push(RunStepDetail {
+                    number,
+                    ..RunStepDetail::default()
+                });
+            }
+            // A step the run planned at its number is where a later step will start.
+            let step = &mut view.steps[*step_index];
+            *step = RunStepDetail {
+                number: step.number,
+                step_id: step_id.clone(),
+                node_path: node_path.clone(),
+                step_kind: step_kind.clone(),
+                title: title.clone(),
+                status: RunStepStatus::Skipped,
+                actor_badge: actor_badge.clone(),
+                agent: StepAgentInfo {
+                    agent_name: actor_badge.clone(),
+                    ..step.agent.clone()
+                },
+                git: step.git.clone(),
+                skipped_by: Some(branch.clone()),
+                ..RunStepDetail::default()
+            };
         }
         RunnerEvent::TranscriptAppended {
             step_index, entry, ..
@@ -3478,7 +3566,7 @@ mod tests {
     #[test]
     fn a_loop_goes_round_until_its_gate_is_answered_with_the_choice_it_waits_for() {
         use factory_types::{ExitField, ExitOperator, GateChoice};
-        use factory_workflows::definitions::LoopExitConditionDef;
+        use factory_workflows::definitions::ConditionDef;
 
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
@@ -3504,7 +3592,7 @@ mod tests {
                     wait_between: LoopWaitBetween::None,
                     pass_previous_outputs: true,
                     discard_file_changes: false,
-                    exit_conditions: vec![LoopExitConditionDef {
+                    exit_conditions: vec![ConditionDef {
                         step: "decide".to_owned(),
                         field: ExitField::Choice,
                         operator: ExitOperator::Equals,
@@ -3693,6 +3781,128 @@ mod tests {
             _ => None,
         });
         assert_eq!(after.as_deref(), Some("approve/Looks good"));
+    }
+
+    /// A branch runs the first of its cases that holds (BRUK-173): the steps of the others are
+    /// skipped, each a step of the run view of its own, numbered where the run decided, and the
+    /// step after the branch reads which case it took.
+    #[test]
+    fn a_branch_runs_one_case_and_the_run_view_shows_the_others_skipped() {
+        use factory_types::{ExitField, ExitOperator};
+        use factory_workflows::definitions::{
+            BranchCaseDef, BranchNodeDef, CaseWhen, ConditionDef,
+        };
+
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let size_is = |expected: &str| {
+            CaseWhen::All(vec![ConditionDef {
+                step: "size".to_owned(),
+                field: ExitField::Stdout,
+                operator: ExitOperator::Contains,
+                expected: expected.to_owned(),
+            }])
+        };
+        let nodes = vec![
+            shell_step("size", "echo big"),
+            WorkflowNodeDef::Branch(BranchNodeDef {
+                id: "route".to_owned(),
+                name: "Route".to_owned(),
+                cases: vec![
+                    BranchCaseDef {
+                        id: Some("small".to_owned()),
+                        when: size_is("small"),
+                        steps: vec![shell_step("shrink", "echo shrink")],
+                    },
+                    BranchCaseDef {
+                        id: Some("big".to_owned()),
+                        when: size_is("big"),
+                        steps: vec![shell_step("split", "echo split")],
+                    },
+                ],
+                else_steps: Some(vec![shell_step("note", "echo note")]),
+                on_failure: None,
+            }),
+            WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                id: "after".to_owned(),
+                name: "after".to_owned(),
+                command: "echo took \"$CASE\"".to_owned(),
+                env: BTreeMap::from([("CASE".to_owned(), "{{ steps.route.case }}".to_owned())]),
+                on_failure: None,
+            }),
+        ];
+        let mut view = WorkflowRunViewData::empty("repo", "Fix");
+        let events = run_with(
+            tool_only_request(&repo, nodes, temp.path().join("rt")),
+            |_, event| apply_runner_event_to_view_data(&mut view, event),
+        );
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        let skipped: Vec<(usize, String, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::StepSkipped {
+                    step_index,
+                    step_id,
+                    branch,
+                    ..
+                } => Some((*step_index, step_id.clone(), branch.to_string())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                (1, "shrink".to_owned(), "route".to_owned()),
+                (2, "note".to_owned(), "route".to_owned()),
+            ]
+        );
+        let shown: Vec<(&str, RunStepStatus)> = view
+            .steps
+            .iter()
+            .map(|step| (step.step_id.as_str(), step.status))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("size", RunStepStatus::Done),
+                ("shrink", RunStepStatus::Skipped),
+                ("note", RunStepStatus::Skipped),
+                ("split", RunStepStatus::Done),
+                ("after", RunStepStatus::Done),
+            ]
+        );
+        assert_eq!(
+            view.steps[1].skipped_by.as_ref().map(ToString::to_string),
+            Some("route".to_owned())
+        );
+        // The run's saved history shows the same once Bruk restarts.
+        let saved: Vec<RunnerEvent> = events
+            .iter()
+            .map(|e| RunnerEvent::from_history_json(&e.to_history_json().unwrap()).unwrap())
+            .collect();
+        let rebuilt = run_view_from_history("repo", "Fix", 1, &saved);
+        assert_eq!(
+            rebuilt
+                .steps
+                .iter()
+                .map(|step| (step.step_id.as_str(), step.status))
+                .collect::<Vec<_>>(),
+            shown
+        );
+        assert_eq!(rebuilt.steps[2].skipped_by, view.steps[2].skipped_by);
+        assert_eq!(view.steps[1].node_path.to_string(), "route/shrink");
+        let after = events.iter().rev().find_map(|e| match e {
+            RunnerEvent::StepFinished { output_preview, .. } => Some(output_preview.clone()),
+            _ => None,
+        });
+        assert_eq!(after.as_deref().map(str::trim), Some("took big"));
     }
 
     fn run_status(events: &[RunnerEvent]) -> Option<RunExecutionState> {

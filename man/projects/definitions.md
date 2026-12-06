@@ -157,7 +157,8 @@ bring in `{{ inputs.<name> }}` and what an earlier step gave:
 `{{ steps.<id>.output }}`, and `.stdout`, `.stderr` and `.exit_code`. A `composite` step gives
 its composite's `outputs` instead (see [Composites](#composites)), a `module_step` also the
 outputs its type declares, an `approval_gate` also `choice` (see [Approval gates](#approval-gates)),
-and a `loop` or `set_issue_status` step gives nothing. An expression
+a `branch` only `case` (see [Branches](#branches)), and a `loop` or `set_issue_status` step gives
+nothing. An expression
 that names nothing becomes empty, and Validate warns about a `steps.<id>.<name>` that names no
 step the workflow runs itself (one inside a composite doesn't count) or an output that step
 doesn't give, such as a misspelt `steps.plan.ouput`. It also warns about one whose step doesn't
@@ -165,7 +166,8 @@ always run before the step that reads it, which may get nothing: a later step, a
 loop both are in (the previous attempt's is `{{ loop.previous.<id>.<name> }}`), or an
 `on_failure:` step, which runs only once what it handles fails. And it warns about one read after a
 step or block whose `on_failure:` goes on with `then: continue`, which may have failed and given
-nothing (its own `on_failure:` steps read it without a warning). It checks a module step's outputs
+nothing (its own `on_failure:` steps read it without a warning), and about one read after a branch
+from a step of one of its cases, which a run that takes another case skips. It checks a module step's outputs
 once the modules that are on have said what their step types give, and in a composite only the
 expressions that name one of its own steps, since a composite's steps can also read those of the
 workflow that runs it.
@@ -177,6 +179,7 @@ workflow that runs it.
 | `approval_gate` | `prompt`, `choices` | Waits for a person, in the Inbox and the run view (see [Approval gates](#approval-gates)). |
 | `composite` | `uses`, `with` | Runs a composite, with `with` as its inputs. |
 | `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes` | Runs `steps` again (see below). |
+| `branch` | `cases`, `else` | Runs the steps of the first case whose conditions hold, or `else`'s (see [Branches](#branches)). |
 | `comment_on_issue` | `body` | Comments on the run's issue. |
 | `set_issue_status` | `add_labels`, `remove_labels`, `status` | Changes the run's issue's labels, and its state in the tracker's own words (GitHub: `open`, `closed` or `not_planned`). |
 | `open_pull_request` | `title`, `body`, `draft` | Opens a pull request from the run's branch, titled with the workflow's name and run number when `title` is empty; `draft` goes over Project Settings' **Open pull requests as drafts by default**. Its output is the pull request's address. |
@@ -187,11 +190,14 @@ A loop `repeat`s `until_check_passes` (unless set), `fixed_count` or `for_each_i
 `max_attempts` times (3 unless set). A `fixed_count` loop runs every attempt; the others end once
 each of their `exit_conditions` holds, or, with none, once an attempt's last step exits 0. Each
 condition compares a `step`'s `field` (`exit_code`, `stdout`, `stderr`, `status`, which is `ok` or
-`failed`, or `choice`, what was picked at an `approval_gate`) with `expected`, by an `operator` (`equals`, `not_equals`, `contains` or `less_than`,
-which compares numbers). A condition reads only the loop's own steps, and Validate warns about one
-on any other step. A step that fails inside a loop doesn't stop the attempt: the attempt goes on
-with the next step, and the conditions judge it; a failure inside a composite in the loop ends that
-composite, which counts as a failed step of the attempt. The loop's steps can read the attempt's number, `{{ loop.attempt }}`,
+`failed`, `choice`, what was picked at an `approval_gate`, or any other output the step gives, such
+as one a module step's type declares, or a branch's `case`) with `expected`, by an `operator`
+(`equals`, `not_equals`, `contains` or `less_than`, which compares numbers). A condition reads only
+the loop's own steps, those of a branch directly in it included, and Validate warns about one on any
+other step, or on an output its step doesn't give. A step that fails inside a loop doesn't stop the attempt: the attempt goes on with the
+next step, and the conditions judge it; a failure inside a block in the loop (a composite or a
+branch) ends that block as failed, and the attempt goes on the same way. To cut an attempt short,
+put the later steps in a branch on the failed step's `status`. The loop's steps can read the attempt's number, `{{ loop.attempt }}`,
 and the previous attempt's outputs, `{{ loop.previous.<id>.output }}`, which an agent step also gets
 in its prompt, unless `pass_previous_outputs` is `false`. `discard_file_changes: true` undoes an
 attempt's changes to tracked files before the next one starts, in a run's own worktree only; in the
@@ -231,9 +237,57 @@ fails there, so with the gate last another attempt starts, which reads the note 
 `{{ loop.previous.<id>.output }}` (see
 [Sending work back from a review](../workflows/README.md#sending-work-back-from-a-review)).
 
+### Branches
+
+A `branch` runs the steps of the first of its `cases` whose conditions hold, and then the run goes
+on after it:
+
+```yaml
+  - kind: branch
+    id: route
+    name: Route the result
+    cases:
+      - id: green
+        when:
+          - { step: run_tests, field: status, operator: equals, expected: ok }
+        steps:
+          - { kind: open_pull_request, id: open_pr, name: Open pull request }
+      - id: rework
+        when:
+          any:
+            - { step: run_tests, field: stderr, operator: contains, expected: timeout }
+            - { step: review, field: choice, operator: equals, expected: request_changes }
+        steps:
+          - { kind: agent_task, id: rework, name: Rework, agent: implementer, prompt: Try again }
+    else:
+      - { kind: comment_on_issue, id: report, name: Report, body: The tests failed. }
+```
+
+A case's `when:` is a list of conditions that all hold for it to be taken (with none, it always
+is), or `{ any: [ … ] }`, where one holding is enough. Its conditions are a loop's exit conditions
+(see [Steps](#steps)), and read what the steps before the branch gave: a step's `status` (`ok`, or
+`failed` once it failed), a gate's `choice`, a module step's own outputs and so on. When no case
+holds, the branch runs its `else:` steps, and without an `else:` nothing: the run goes on after
+it. The steps of the cases it doesn't take are skipped, and the run view shows them as **Skipped**
+(see [Branches](../workflows/README.md#branches)).
+
+A case's `id` (lowercase letters, digits, `-` and `_`) is what the branch gives as
+`{{ steps.<branch>.case }}` once it takes it, `case-<n>` for a case without one (`n` its place,
+from 1); having run its `else:`, the branch gives `else`, and having run neither, nothing. A branch
+with two cases of the same id, or one called `else`, doesn't load, and Validate reports one with no
+cases. Validate warns about a step after the branch that reads a step of one of its cases, as a run
+that takes another case skips it, and about a condition that reads an output its step doesn't give
+or a step that doesn't always run before the branch.
+
+A step that fails in a case fails the branch: its `on_failure:` takes the failure (see below), or
+the failure goes on outwards. Directly in a loop, the branch's steps are the attempt's: the loop's
+`exit_conditions` read them and the branch's `case`, and a failure in a case ends the branch while
+the attempt goes on. A run is held for an agent that only a case's steps use once it takes that
+case, not before (see [Held-back workflows](../workflows/held-runs.md#held-back-workflows)).
+
 ### When a step fails
 
-Any step or block (a `composite` or `loop` step) can say what runs once it fails, in one form:
+Any step or block (a `composite`, `loop` or `branch` step) can say what runs once it fails, in one form:
 
 ```yaml
   - kind: loop

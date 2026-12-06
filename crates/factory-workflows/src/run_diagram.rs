@@ -1,6 +1,7 @@
 //! A run's path over its workflow's diagram (BRUK-168): the step of the run each step of the
 //! diagram shows, and the attempts each loop has started, worked out from the run's steps as its
-//! events left them. A run's view is rebuilt from the same events after Bruk restarts, so its
+//! events left them. A step the run skipped, in a case of a branch it didn't take (BRUK-173),
+//! shows as skipped. A run's view is rebuilt from the same events after Bruk restarts, so its
 //! path is too.
 
 use std::collections::BTreeMap;
@@ -97,9 +98,13 @@ impl Placer<'_> {
     }
 
     fn block(&mut self, block: &DiagramBlock, body: &[usize]) {
-        let started = body
-            .iter()
-            .any(|&index| self.steps[index].status != RunStepStatus::Queued);
+        // A loop in a case the run didn't take never starts: its steps show as skipped.
+        let started = body.iter().any(|&index| {
+            !matches!(
+                self.steps[index].status,
+                RunStepStatus::Queued | RunStepStatus::Skipped
+            )
+        });
         let attempts = match block.kind {
             BlockKind::Loop { .. } if started => {
                 let row = block.rows.first().map_or(&[][..], Vec::as_slice);
@@ -145,15 +150,22 @@ impl Placer<'_> {
 /// The runs `body` of the steps of a loop whose steps are `row`, split into its attempts, oldest
 /// first: an attempt ends where one of its steps comes again, or one comes that is before the
 /// one that ran last. The steps of a loop inside it can come again in one attempt; the steps of a
-/// composite inside it count as where they are in it, and a step's or block's `on_failure:`
-/// steps as right after it.
+/// composite or a branch's case inside it count as where they are in it, and a step's or block's
+/// `on_failure:` steps as right after it. A step a branch skipped counts as where the branch is,
+/// which skips them all before its case's steps run (BRUK-173).
 fn split_attempts(row: &[DiagramItem], body: &[usize], steps: &[RunStepDetail]) -> Vec<Vec<usize>> {
     let mut attempts: Vec<Vec<usize>> = Vec::new();
     let mut last: Option<Vec<usize>> = None;
     for &index in body {
-        let Some((place, repeats)) = place_in(row, &steps[index].node_path) else {
+        let step = &steps[index];
+        let (at, skipped) = match (&step.skipped_by, step.status) {
+            (Some(branch), RunStepStatus::Skipped) => (branch, true),
+            _ => (&step.node_path, false),
+        };
+        let Some((place, repeats)) = place_in(row, at) else {
             continue;
         };
+        let repeats = repeats || skipped;
         let again = match &last {
             None => true,
             Some(last) => place < *last || (place == *last && !repeats),
@@ -169,15 +181,17 @@ fn split_attempts(row: &[DiagramItem], body: &[usize], steps: &[RunStepDetail]) 
     attempts
 }
 
-/// Where the step at `path` is among `items`: its place at each level down to it, and whether it
-/// can come again there, being in a loop inside them. `None` when it isn't among them.
+/// Where the step (or the branch) at `path` is among `items`: its place at each level down to it,
+/// and whether it can come again there, being in a loop inside them. `None` when it isn't among
+/// them.
 fn place_in(items: &[DiagramItem], path: &NodePath) -> Option<(Vec<usize>, bool)> {
     items.iter().enumerate().find_map(|(at, item)| {
         let own = match item {
             DiagramItem::Step(step) => (step.path == *path).then(|| (vec![at], false)),
+            DiagramItem::Block(block) if block.path == *path => Some((vec![at], false)),
             DiagramItem::Block(block) if path.is_within(&block.path) => match block.kind {
                 BlockKind::Loop { .. } => Some((vec![at], true)),
-                BlockKind::Composite { .. } => {
+                BlockKind::Composite { .. } | BlockKind::Branch { .. } => {
                     block.rows.iter().enumerate().find_map(|(row, items)| {
                         let (inner, repeats) = place_in(items, path)?;
                         let mut place = vec![at, row];
@@ -209,7 +223,7 @@ mod tests {
     use crate::graph::WorkflowGraph;
     use crate::workflow_run::RunStepDetail;
 
-    use RunStepStatus::{Done, Failed, Queued, Running};
+    use RunStepStatus::{Done, Failed, Queued, Running, Skipped};
 
     /// A run's view of the workflow `yaml`, compiled with Bruk's built-in composites, with
     /// `steps` as the run's steps: each by its path and how it went, in the order they started.
@@ -530,5 +544,80 @@ steps:
         let mut run = run_of(LOOP, &[("first", Done)]);
         run.diagram = Default::default();
         assert_eq!(run.path_over_diagram(0), RunPath::default());
+    }
+
+    const BRANCH_IN_LOOP: &str = "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    steps:
+      - { kind: shell_command, id: test, name: Test, command: make test }
+      - kind: branch
+        id: route
+        name: Route
+        cases:
+          - id: failed
+            when:
+              - { step: test, field: status, operator: equals, expected: failed }
+            steps:
+              - { kind: agent_task, id: patch, name: Patch }
+        else:
+          - { kind: shell_command, id: note, name: Note, command: echo }
+  - { kind: shell_command, id: last, name: Last, command: \"true\" }
+";
+
+    /// A step a branch skipped (BRUK-173) shows as skipped where it is on the diagram, and counts
+    /// as where its branch is when a loop's attempts are told apart: the attempt it was skipped in
+    /// is the one it shows in.
+    #[test]
+    fn a_skipped_step_shows_in_the_attempt_its_branch_skipped_it_in() {
+        let mut run = run_of(
+            BRANCH_IN_LOOP,
+            &[
+                ("fix/test", Failed),
+                ("fix/route/note", Skipped),
+                ("fix/route/patch", Done),
+                ("fix/test", Done),
+                ("fix/route/patch", Skipped),
+                ("fix/route/note", Done),
+                ("last", Running),
+            ],
+        );
+        for step in &mut run.steps {
+            if step.status == Skipped {
+                step.skipped_by = Some(path("fix/route"));
+            }
+        }
+        let latest = run.path_over_diagram(6);
+        assert_eq!(
+            latest.attempts(&path("fix")),
+            Some(&LoopAttempts {
+                picks: vec![0, 3],
+                shown: 1,
+            })
+        );
+        assert_eq!(
+            shows(
+                &latest,
+                &["fix/test", "fix/route/patch", "fix/route/note", "last"]
+            ),
+            [
+                ("fix/test", Some(3)),
+                ("fix/route/patch", Some(4)),
+                ("fix/route/note", Some(5)),
+                ("last", Some(6)),
+            ]
+        );
+        let first = run.path_over_diagram(1);
+        assert_eq!(
+            shows(&first, &["fix/test", "fix/route/patch", "fix/route/note"]),
+            [
+                ("fix/test", Some(0)),
+                ("fix/route/patch", Some(2)),
+                ("fix/route/note", Some(1)),
+            ]
+        );
     }
 }

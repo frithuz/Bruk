@@ -228,8 +228,9 @@ pub use run_form::{
     workflow_switched_off_message,
 };
 pub use runs::held_back::{
-    QueueWait, WorkflowHold, active_workflow_editor_hold, project_auto_starts_work,
-    watch_held_back_work, work_queue_item_wait, workflow_hold,
+    BranchHold, QueueWait, WorkflowHold, active_workflow_editor_branch_holds,
+    active_workflow_editor_hold, project_auto_starts_work, watch_held_back_work,
+    work_queue_item_branch_holds, work_queue_item_wait, workflow_branch_holds, workflow_hold,
 };
 pub use runs::hold::{
     HeldRunBanner, active_held_run_banner, held_runs_for_project, held_runs_for_workflow,
@@ -296,18 +297,22 @@ pub use work_queue::{
     work_queue_view_mode,
 };
 pub use workflow_editor::{
-    active_workflow_editor, active_workflow_editor_workflow_id, add_workflow_editor_catalog_agent,
-    add_workflow_editor_catalog_composite, add_workflow_editor_exit_condition,
-    add_workflow_editor_module_step, add_workflow_editor_step, close_workflow_editor,
-    close_workflow_editor_run_form, dismiss_workflow_editor_validation,
+    active_workflow_editor, active_workflow_editor_workflow_id, add_workflow_editor_branch_case,
+    add_workflow_editor_branch_condition, add_workflow_editor_branch_step,
+    add_workflow_editor_catalog_agent, add_workflow_editor_catalog_composite,
+    add_workflow_editor_exit_condition, add_workflow_editor_module_step, add_workflow_editor_step,
+    close_workflow_editor, close_workflow_editor_run_form, dismiss_workflow_editor_validation,
     open_workflow_editor_for_selected_overview, open_workflow_editor_from_overview,
-    open_workflow_editor_run_form, open_workflows_from_editor,
-    remove_workflow_editor_exit_condition, remove_workflow_editor_step, save_workflow_editor,
-    select_workflow_editor_node, set_workflow_editor_loop_max_attempts,
+    open_workflow_editor_run_form, open_workflows_from_editor, remove_workflow_editor_branch_case,
+    remove_workflow_editor_branch_condition, remove_workflow_editor_exit_condition,
+    remove_workflow_editor_step, save_workflow_editor, select_workflow_editor_node,
+    set_workflow_editor_branch_case_any, set_workflow_editor_branch_case_id,
+    set_workflow_editor_branch_name, set_workflow_editor_loop_max_attempts,
     set_workflow_editor_loop_name, set_workflow_editor_loop_repeat, set_workflow_editor_loop_wait,
     set_workflow_editor_module_step_input, set_workflow_editor_palette_search,
-    toggle_workflow_editor_history, toggle_workflow_editor_inspector,
-    toggle_workflow_editor_loop_discard_changes, toggle_workflow_editor_loop_pass_previous,
+    toggle_workflow_editor_branch_else, toggle_workflow_editor_history,
+    toggle_workflow_editor_inspector, toggle_workflow_editor_loop_discard_changes,
+    toggle_workflow_editor_loop_pass_previous, update_workflow_editor_branch_condition,
     update_workflow_editor_exit_condition, update_workflow_editor_step_agent,
     update_workflow_editor_step_detail, update_workflow_editor_step_name,
     update_workflow_editor_step_skills, validate_workflow_editor, workflow_editor_history_open,
