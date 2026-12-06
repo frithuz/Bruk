@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
+    sync::{Arc, Mutex, Weak, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -43,23 +43,23 @@ const OLD_EXCLUDE_HEADER: &str = "# Files Bruk's agent modules write into worktr
 /// How the comment above each file Bruk hides from git starts ([`exclude_comment`]).
 const EXCLUDE_COMMENT: &str = "# Added by Bruk: ";
 
-/// The folder of the system's temporary one that throwaway copies go in, each process's in a
-/// folder of its own ([`CopiesDir`]).
+/// The folder of the system's temporary one that throwaway copies go in, each host's in a folder
+/// of its own ([`CopiesDir`]).
 pub(crate) const COPIES_DIR: &str = "bruk-copies";
 
 /// The folder of the system's temporary one that throwaway copies went in before each process had
 /// a folder of its own (BRUK-122). What's left there is swept at launch.
 const OLD_COPIES_DIR: &str = "bruk-subagent-copies";
 
-/// In a process's folder of copies: locked while the process runs, so that a sweep leaves the
-/// folder alone.
+/// In a host's folder of copies: locked while the host runs, so that a sweep leaves the folder
+/// alone.
 pub(crate) const LOCK_FILE: &str = ".lock";
 
-/// Beside each copy in a process's folder, named after the copy with this extension: the git
+/// Beside each copy in a host's folder, named after the copy with this extension: the git
 /// folders that record the worktrees in it, one a line.
 const RECORD_EXTENSION: &str = "worktrees";
 
-/// How old a process's folder of copies has to be before a sweep takes it for left over, so that
+/// How old a host's folder of copies has to be before a sweep takes it for left over, so that
 /// one being made right now, before its lock is held, is left alone.
 pub(crate) const SWEEP_MIN_AGE: Duration = Duration::from_secs(10);
 
@@ -1110,20 +1110,21 @@ fn revert_named(path: &Path, before: &Kept) -> Result<(), String> {
     }
 }
 
-/// Where throwaway copies go ([`ThrowawayCopy`]): a folder in the system's temporary one, with a
-/// folder of each Bruk process's own in it, locked while the process runs (BRUK-150). The copies
-/// a process didn't get to remove, as it crashed or quit before they were gone, are swept at the
-/// next launch with the entries git keeps for their worktrees ([`sweep_left_over_copies`]), and a
-/// sweep never takes the folder of a Bruk that is still running.
+/// Where throwaway copies go ([`ThrowawayCopy`]): a folder in the system's temporary one
+/// ([`CopiesDir::system_dir`]), with a folder of each host's own in it, locked while the host
+/// runs (BRUK-150). The copies a host didn't get to remove, as Bruk crashed or quit before they
+/// were gone, are swept at the next launch with the entries git keeps for their worktrees
+/// ([`sweep_left_over_copies`]), and a sweep never takes the folder of a host that is still
+/// running, in this Bruk or another. Each host has its own, which tests point elsewhere.
 #[derive(Debug)]
 pub(crate) struct CopiesDir {
     dir: PathBuf,
-    /// This process's folder in it, made with its first copy.
+    /// This host's folder in it, made with its first copy.
     own: Mutex<Option<Arc<OwnFolder>>>,
 }
 
-/// A process's folder of copies, locked for as long as it's held: by its [`CopiesDir`], and by
-/// each copy in it.
+/// A host's folder of copies, locked for as long as it's held: by its [`CopiesDir`], and by each
+/// copy in it.
 #[derive(Debug)]
 struct OwnFolder {
     path: PathBuf,
@@ -1139,12 +1140,11 @@ impl CopiesDir {
     }
 
     /// `bruk-copies` in the system's temporary folder, where Bruk's copies go.
-    pub(crate) fn system() -> &'static Self {
-        static SYSTEM: OnceLock<CopiesDir> = OnceLock::new();
-        SYSTEM.get_or_init(|| Self::new(std::env::temp_dir().join(COPIES_DIR)))
+    pub(crate) fn system_dir() -> PathBuf {
+        std::env::temp_dir().join(COPIES_DIR)
     }
 
-    /// This process's folder, made and locked the first time it's needed.
+    /// This host's folder, made and locked the first time it's needed.
     fn own(&self) -> Result<Arc<OwnFolder>, String> {
         let mut own = crate::lock(&self.own);
         if let Some(folder) = own.as_ref() {
@@ -1170,7 +1170,7 @@ impl CopiesDir {
         Ok(folder)
     }
 
-    /// Makes a throwaway copy of `working_dir` in this process's folder, named after `name` (a
+    /// Makes a throwaway copy of `working_dir` in this host's folder, named after `name` (a
     /// subagent's id), or else after the repository's top folder. Fails outside a git repository,
     /// and in one with no commit yet.
     pub(crate) fn copy(
@@ -1248,17 +1248,17 @@ impl CopiesDir {
         })
     }
 
-    /// Removes what the Bruk processes that have ended left here: each process's folder whose
-    /// lock nobody holds, once it's older than [`SWEEP_MIN_AGE`], with the copies in it and the
+    /// Removes what the hosts that have ended left here: each host's folder whose lock nobody
+    /// holds, once it's older than [`SWEEP_MIN_AGE`] at `now`, with the copies in it and the
     /// entries git keeps for their worktrees. Returns how many copies it removed.
-    pub(crate) fn sweep(&self) -> usize {
+    pub(crate) fn sweep(&self, now: SystemTime) -> usize {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return 0;
         };
         let mut removed = 0;
         for entry in entries.flatten() {
             let folder = entry.path();
-            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !left_over(&folder) {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !left_over(&folder, now) {
                 continue;
             }
             removed += sweep_copies_in(&folder);
@@ -1268,11 +1268,11 @@ impl CopiesDir {
     }
 }
 
-/// Removes the throwaway copies that Bruk processes that have ended left behind (BRUK-150), and
-/// those of versions of Bruk that kept them all in one folder (BRUK-122), with the entries git
+/// Removes the throwaway copies in `copies` that hosts that have ended left behind (BRUK-150),
+/// and those of versions of Bruk that kept them all in one folder (BRUK-122), with the entries git
 /// keeps for their worktrees. For launch. Returns how many it removed.
-pub(crate) fn sweep_left_over_copies() -> usize {
-    let mut removed = CopiesDir::system().sweep();
+pub(crate) fn sweep_left_over_copies(copies: &CopiesDir) -> usize {
+    let mut removed = copies.sweep(SystemTime::now());
     let old = std::env::temp_dir().join(OLD_COPIES_DIR);
     if old.is_dir() {
         removed += sweep_copies_in(&old);
@@ -1281,27 +1281,28 @@ pub(crate) fn sweep_left_over_copies() -> usize {
     removed
 }
 
-/// Whether `folder`, a process's folder of copies, was left by a process that has ended: nobody
-/// holds its lock, and it isn't one being made right now.
-fn left_over(folder: &Path) -> bool {
+/// Whether `folder`, a host's folder of copies, was left by a host that has ended: nobody holds
+/// its lock, and it isn't one being made right now, as of `now`.
+fn left_over(folder: &Path, now: SystemTime) -> bool {
     let old_enough = |path: &Path| {
         fs::metadata(path)
             .and_then(|meta| meta.modified())
             .ok()
-            .and_then(|modified| modified.elapsed().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= SWEEP_MIN_AGE)
     };
     let lock = folder.join(LOCK_FILE);
     match fs::File::open(&lock) {
-        // Its process holds it until it ends. Let go of again as `file` is dropped.
+        // Its host holds it until it ends, even one in this process, as each lock is its own.
+        // Let go of again as `file` is dropped.
         Ok(file) => file.try_lock().is_ok() && old_enough(&lock),
-        // Never locked: its process ended before it made a copy.
+        // Never locked: its host ended before it made a copy.
         Err(err) if err.kind() == io::ErrorKind::NotFound => old_enough(folder),
         Err(_) => false,
     }
 }
 
-/// Removes the copies in `folder` (a process's folder of them, or the old shared one) and the
+/// Removes the copies in `folder` (a host's folder of them, or the old shared one) and the
 /// entries git keeps for their worktrees: those each copy's record names, and the copy's own, as
 /// its `.git` file names it. An entry only goes when it records a worktree in the copy. Returns
 /// how many copies it removed.
@@ -1480,11 +1481,11 @@ fn checked_out_commit(dir: &Path) -> Option<String> {
 struct CopyFolders {
     /// The copy's top folder, as git made it.
     root: PathBuf,
-    /// Beside it in its process's folder: the git folders recording its worktrees, one a line, so
+    /// Beside it in its host's folder: the git folders recording its worktrees, one a line, so
     /// that a sweep can remove them should Bruk not get to.
     record: PathBuf,
     state: Mutex<CopyState>,
-    /// Keeps its process's folder locked while it's there.
+    /// Keeps its host's folder locked while it's there.
     _own: Arc<OwnFolder>,
 }
 
@@ -1606,16 +1607,6 @@ pub(crate) struct ThrowawayCopy {
     shown: PathMap,
     /// Paths in the working directory as they read in the copy.
     copied: PathMap,
-}
-
-/// Makes a throwaway copy of `working_dir` where Bruk's copies go ([`CopiesDir::system`]), named
-/// after `name` (a subagent's id), or else after the repository's top folder. Fails outside a git
-/// repository, and in one with no commit yet.
-pub(crate) fn throwaway_copy(
-    working_dir: &Path,
-    name: Option<&str>,
-) -> Result<ThrowawayCopy, String> {
-    CopiesDir::system().copy(working_dir, name)
 }
 
 /// `working_dir`'s repository's top folder as `working_dir` names it: `working_dir` less the
@@ -2420,6 +2411,13 @@ mod tests {
             .count()
     }
 
+    /// A folder for a test's throwaway copies, as a host has, out of the way of other tests'.
+    fn copies() -> (tempfile::TempDir, CopiesDir) {
+        let place = tempfile::tempdir().unwrap();
+        let copies = CopiesDir::new(place.path());
+        (place, copies)
+    }
+
     #[test]
     fn a_throwaway_copy_has_the_uncommitted_work_but_not_ignored_files_and_goes_when_dropped() {
         let dir = repo();
@@ -2442,7 +2440,8 @@ mod tests {
         std::os::unix::fs::symlink("tracked.txt", path.join("link")).unwrap();
         let status = git(path, &["status", "--porcelain"]).unwrap();
 
-        let copy = throwaway_copy(&path.join("pkg"), Some("helper-1")).unwrap();
+        let (_place, copies) = copies();
+        let copy = copies.copy(&path.join("pkg"), Some("helper-1")).unwrap();
         let root = copy.working_dir().parent().unwrap().to_path_buf();
         assert_eq!(copy.working_dir().file_name().unwrap(), "pkg");
         assert!(
@@ -2532,7 +2531,8 @@ mod tests {
         fs::write(sub.join("lib.rs"), "changed\n").unwrap();
         fs::write(sub.join("new.rs"), "new\n").unwrap();
 
-        let copy = throwaway_copy(path, None).unwrap();
+        let (_place, copies) = copies();
+        let copy = copies.copy(path, None).unwrap();
         let root = copy.working_dir().to_path_buf();
         // Named after the repository's folder, in characters safe anywhere.
         let repo_name: String = path
@@ -2576,14 +2576,14 @@ mod tests {
         assert_eq!(worktrees(&sub), 1);
     }
 
-    /// A process's folder of copies as one that has ended left it: its lock held by nobody, and old
-    /// enough, with a copy whose worktree is in its record. Returns the copy.
-    fn left_over_folder(copies: &Path, repo: &Path, name: &str) -> PathBuf {
+    /// A host's folder of copies as one that has ended left it: its lock held by nobody, and old
+    /// enough at `now`, with a copy whose worktree is in its record. Returns the copy.
+    fn left_over_folder(copies: &Path, repo: &Path, name: &str, now: SystemTime) -> PathBuf {
         let folder = copies.join(name);
         fs::create_dir_all(&folder).unwrap();
         fs::File::create(folder.join(LOCK_FILE))
             .unwrap()
-            .set_modified(SystemTime::now() - SWEEP_MIN_AGE * 2)
+            .set_modified(now - SWEEP_MIN_AGE * 2)
             .unwrap();
         let copy = folder.join("repo-12345678");
         let head = git_line(repo, &["rev-parse", "HEAD"]).unwrap();
@@ -2601,31 +2601,43 @@ mod tests {
     fn a_sweep_removes_what_processes_that_have_ended_left_and_nothing_else() {
         let dir = repo();
         let path = dir.path();
-        let place = tempfile::tempdir().unwrap();
-        let copies = CopiesDir::new(place.path());
-        // This process's copy: its folder is locked, however old.
+        let (place, copies) = copies();
+        // The sweep's time, which nothing made from here on is older than.
+        let now = SystemTime::now();
+        // This host's copy: its folder is locked, however old.
         let live = copies.copy(path, Some("live")).unwrap();
         fs::File::options()
             .write(true)
             .open(live.folders._own.path.join(LOCK_FILE))
             .unwrap()
-            .set_modified(SystemTime::now() - SWEEP_MIN_AGE * 2)
+            .set_modified(now - SWEEP_MIN_AGE * 2)
             .unwrap();
-        // What a process that has ended left.
-        let left = left_over_folder(place.path(), path, "999-ended");
-        // A process's folder being made right now, before its lock is held.
+        // Another host's in the same place and process, still running: locked too.
+        let other = CopiesDir::new(place.path());
+        let other_live = other.copy(path, Some("other")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(other_live.folders._own.path.join(LOCK_FILE))
+            .unwrap()
+            .set_modified(now - SWEEP_MIN_AGE * 2)
+            .unwrap();
+        // What a host that has ended left.
+        let left = left_over_folder(place.path(), path, "999-ended", now);
+        // A host's folder being made right now, before its lock is held.
         let fresh = place.path().join("998-starting");
         fs::create_dir(&fresh).unwrap();
         fs::File::create(fresh.join(LOCK_FILE)).unwrap();
-        assert_eq!(worktrees(path), 3);
+        assert_eq!(worktrees(path), 4);
 
-        assert_eq!(copies.sweep(), 1);
+        assert_eq!(copies.sweep(now), 1);
         assert!(!left.exists());
         assert!(!place.path().join("999-ended").exists());
         assert!(live.working_dir().exists());
+        assert!(other_live.working_dir().exists());
         assert!(fresh.exists());
-        assert_eq!(worktrees(path), 2);
+        assert_eq!(worktrees(path), 3);
         drop(live);
+        drop(other_live);
         assert_eq!(worktrees(path), 1);
     }
 
@@ -2660,9 +2672,10 @@ mod tests {
     #[test]
     fn copies_still_there_as_the_host_shuts_down_are_removed_within_the_wait() {
         let dir = repo();
+        let (_place, copies) = copies();
         let live = LiveCopies::default();
-        let first = throwaway_copy(dir.path(), Some("one")).unwrap();
-        let second = throwaway_copy(dir.path(), Some("two")).unwrap();
+        let first = copies.copy(dir.path(), Some("one")).unwrap();
+        let second = copies.copy(dir.path(), Some("two")).unwrap();
         live.add(&first);
         live.add(&second);
         assert_eq!(worktrees(dir.path()), 3);
@@ -2681,7 +2694,8 @@ mod tests {
     fn paths_in_a_copy_read_as_the_working_directorys_and_the_tasks_as_the_copys() {
         let dir = repo();
         let path = dir.path();
-        let copy = throwaway_copy(path, Some("helper-1")).unwrap();
+        let (_place, copies) = copies();
+        let copy = copies.copy(path, Some("helper-1")).unwrap();
         let copied = copy.working_dir().display().to_string();
         let original = path.display().to_string();
         assert_eq!(
@@ -2749,9 +2763,14 @@ mod tests {
     fn a_repository_without_a_commit_has_no_throwaway_copy() {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "--quiet"]);
-        let err = throwaway_copy(dir.path(), Some("helper-1")).unwrap_err();
+        let (_place, copies) = copies();
+        let err = copies.copy(dir.path(), Some("helper-1")).unwrap_err();
         assert!(err.contains("no commit yet"), "{err}");
-        assert!(throwaway_copy(tempfile::tempdir().unwrap().path(), Some("helper-1")).is_err());
+        assert!(
+            copies
+                .copy(tempfile::tempdir().unwrap().path(), Some("helper-1"))
+                .is_err()
+        );
     }
 
     #[test]

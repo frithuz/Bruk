@@ -299,20 +299,16 @@ fn refused(client: &mut Client) -> bool {
     !client.pings()
 }
 
-/// A connection with `token` that answers a ping, once the server has let go of the last one.
-fn connect_once_free(socket: &Path, token: &str) -> Client {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut client = Client::connect(socket, token);
-        if client.pings() {
-            return client;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the socket never let a connection in"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+/// A connection with the endpoint's token that answers a ping, once the server has let go of the
+/// connections before it.
+fn connect_once_free(endpoint: &super::BrukMcpEndpoint) -> Client {
+    assert!(
+        endpoint.wait_until_disconnected(Duration::from_secs(10)),
+        "the server never let go of the last connection"
+    );
+    let mut client = Client::connect(endpoint.socket(), endpoint.token());
+    assert!(client.pings(), "the socket didn't let the connection in");
+    client
 }
 
 #[test]
@@ -330,7 +326,7 @@ fn only_one_connection_with_the_token_is_served_at_a_time() {
 
     // Once it has closed, the relay can connect again.
     drop(relay);
-    let mut again = connect_once_free(endpoint.socket(), endpoint.token());
+    let mut again = connect_once_free(&endpoint);
     assert_eq!(again.request(2, "ping", json!({}))["id"], 2);
     assert!(refused(&mut Client::connect(
         endpoint.socket(),
@@ -366,7 +362,7 @@ fn connections_waiting_for_the_token_are_capped() {
 
     // Once they've gone, the relay gets in.
     drop(waiting);
-    let mut relay = connect_once_free(endpoint.socket(), endpoint.token());
+    let mut relay = connect_once_free(&endpoint);
     assert_eq!(relay.request(2, "ping", json!({}))["id"], 2);
 }
 

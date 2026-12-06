@@ -30,10 +30,13 @@ use factory_module_api::{
 };
 use factory_secrets::{HandledSecrets, MemoryStore, SecretRedactor, SecretStore};
 
+#[cfg(any(test, feature = "testing"))]
+use crate::FakeClock;
 use crate::{
     HostError,
     approval::PermissionBroker,
     bruk_mcp::{BrukMcpHost, McpRelay},
+    clock::SharedClock,
     environment::{HostEnvironmentService, SessionEnvRegistry},
     gate::{Gate, Gated},
     http::{HostHttpService, HttpTransport, UreqTransport},
@@ -49,7 +52,7 @@ use crate::{
     steps::{LoadedStepType, collect_step_types},
     storage::HostStorageService,
     views::{HostUiRefreshService, HostWorkspaceService, ViewCenter},
-    workspace::{self, AgentFiles, LiveCopies},
+    workspace::{self, AgentFiles, CopiesDir, LiveCopies},
 };
 
 /// How long shutting down waits for the throwaway copies of read-only sessions to be removed
@@ -71,6 +74,10 @@ pub struct ModuleHostConfig {
     secret_namespace: String,
     transport: Option<Arc<dyn HttpTransport>>,
     sign_in_stop_grace: Duration,
+    /// What sign-ins read their timeouts by.
+    clock: SharedClock,
+    /// Where the host's throwaway copies go ([`CopiesDir`]).
+    copies_dir: PathBuf,
     picked_secrets: Option<Arc<dyn PickedSecrets>>,
     tool_path: Option<Arc<[PathBuf]>>,
     mcp_relay: Option<McpRelay>,
@@ -91,6 +98,8 @@ impl ModuleHostConfig {
             secret_namespace: "memory".to_owned(),
             transport: None,
             sign_in_stop_grace: sign_in::STOP_GRACE,
+            clock: SharedClock::default(),
+            copies_dir: CopiesDir::system_dir(),
             picked_secrets: None,
             tool_path: None,
             mcp_relay: None,
@@ -189,6 +198,25 @@ impl ModuleHostConfig {
     #[must_use]
     pub(crate) fn with_sign_in_stop_grace(mut self, grace: Duration) -> Self {
         self.sign_in_stop_grace = grace;
+        self
+    }
+
+    /// Reads sign-ins' timeouts, and the grace after them, by `clock` rather than the system's
+    /// clock, for tests: a sign-in times out once the clock has been moved on past its timeout.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_clock(mut self, clock: FakeClock) -> Self {
+        self.clock = clock.into();
+        self
+    }
+
+    /// Where the host's throwaway copies go, and the place it sweeps of those that hosts that
+    /// have ended left, rather than `bruk-copies` in the system's temporary folder: for tests,
+    /// whose hosts would otherwise share it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_copies_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.copies_dir = dir.into();
         self
     }
 }
@@ -455,6 +483,8 @@ pub struct ModuleHost {
     /// The files agents write in the folders their open sessions work in, deleted once no
     /// session writes them there (BRUK-139).
     pub(crate) agent_files: Arc<AgentFiles>,
+    /// Where the host's throwaway copies go, in a folder of its own.
+    pub(crate) copies_dir: CopiesDir,
     /// The throwaway copies of read-only sessions that haven't gone yet, removed as the host shuts
     /// down at the latest (BRUK-150).
     pub(crate) copies: LiveCopies,
@@ -483,9 +513,11 @@ impl ModuleHost {
     /// lists commands, and a view provider exactly when it lists views. A module people turned
     /// off is checked as far as its manifest and kept, but not initialised until it is turned on.
     pub fn start(config: ModuleHostConfig, modules: Vec<Arc<dyn Module>>) -> Self {
-        // What a Bruk that has ended left of read-only sessions' throwaway copies goes first, so
-        // that modules starting find the folders gone (BRUK-150). Another Bruk's are left alone.
-        let swept = workspace::sweep_left_over_copies();
+        // What a host that has ended left of read-only sessions' throwaway copies goes first, so
+        // that modules starting find the folders gone (BRUK-150). A running host's are left
+        // alone, another Bruk's or this one's.
+        let copies_dir = CopiesDir::new(config.copies_dir);
+        let swept = workspace::sweep_left_over_copies(&copies_dir);
         if swept > 0 {
             log::info!(target: "bruk::modules", "host.copies_swept count={swept}");
         }
@@ -527,9 +559,10 @@ impl ModuleHost {
             step_types: RwLock::default(),
             toggling: Mutex::default(),
             status: Arc::default(),
-            sign_ins: SignIns::new(config.sign_in_stop_grace),
+            sign_ins: SignIns::new(config.sign_in_stop_grace, config.clock),
             sessions: Mutex::new(Vec::new()),
             agent_files: Arc::default(),
+            copies_dir,
             copies: LiveCopies::default(),
             shut_down: AtomicBool::new(false),
             quit: CancelToken::new(),

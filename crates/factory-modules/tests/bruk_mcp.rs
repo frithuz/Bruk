@@ -8,8 +8,8 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
+    time::Duration,
 };
 
 use factory_acp::{
@@ -53,6 +53,9 @@ const AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
 const CLAUDE: ClaudeSandbox = ClaudeSandbox::new(true);
 
 const INSTRUCTIONS: &str = "Call echo to hear yourself.";
+
+/// How long a test waits for what it's sure comes before it fails.
+const SURE: Duration = Duration::from_secs(10);
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -769,7 +772,7 @@ fn the_session_token_is_required_and_a_wrong_one_is_refused() {
 
     // The right one does, once the agent's own relay has let go of the socket.
     end_relay(&f.bruk_server(&session));
-    let answer = initialize_once_free(socket, token);
+    let answer = initialize_once_free(&session, socket, token);
     assert_eq!(answer["result"]["serverInfo"]["name"], "bruk");
     drop(session);
 }
@@ -782,20 +785,17 @@ fn end_relay(relay: &FakeMcpServer) {
     assert!(relay.wait_for_exit(Duration::from_secs(10)));
 }
 
-/// `initialize`'s answer through a relay started with `token`, once the socket lets one in: a
-/// connection that closed a moment ago may not have been let go of yet.
-fn initialize_once_free(socket: &str, token: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut relay = start_relay(socket, Some(token));
-        let answer = initialize_through(&mut relay);
-        assert!(relay.wait().unwrap().success());
-        if let Some(answer) = answer {
-            return answer;
-        }
-        assert!(Instant::now() < deadline, "the socket never let a relay in");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+/// `initialize`'s answer through a relay started with `token`, once `session`'s socket has let
+/// go of the connections before it: one that closed a moment ago may not have been yet.
+fn initialize_once_free(session: &HostSession, socket: &str, token: &str) -> Value {
+    assert!(
+        session.wait_until_bruk_mcp_disconnected(SURE),
+        "the socket never let go of the last relay"
+    );
+    let mut relay = start_relay(socket, Some(token));
+    let answer = initialize_through(&mut relay);
+    assert!(relay.wait().unwrap().success());
+    answer.expect("the socket didn't let the relay in")
 }
 
 #[test]
@@ -824,7 +824,7 @@ fn while_the_agents_relay_is_connected_another_with_the_token_is_refused() {
 
         // Once the agent's relay has gone, a relay started again gets in.
         end_relay(&f.bruk_server(&session));
-        let answer = initialize_once_free(socket, token);
+        let answer = initialize_once_free(&session, socket, token);
         assert_eq!(answer["result"]["serverInfo"]["name"], "bruk", "{agent:?}");
     }
 }
@@ -852,45 +852,50 @@ fn the_token_never_shows_in_what_the_session_reports() {
 
 #[test]
 fn a_cancelled_call_cancels_its_handler() {
-    let log: Log = Arc::default();
-    let seen = Arc::clone(&log);
+    // What the tools' handler saw, as it saw it.
+    let (saw, seen) = mpsc::channel::<String>();
+    let seen = Mutex::new(seen);
+    // The session, for the turn to wait on.
+    let opened: Arc<OnceLock<Weak<HostSession>>> = Arc::default();
+    let session_of_turn = Arc::clone(&opened);
     let f = fixture_with(Agent::Claude, true, |fake| {
         fake.on_prompt(move |turn| {
+            let heard = |what: &str| lock(&seen).recv_timeout(SURE).is_ok_and(|saw| saw == what);
             let server = turn.mcp_server("bruk").unwrap();
             let call = server.start_call("wait", json!({}));
-            let started = wait_until(Duration::from_secs(10), || {
-                lock(&seen).iter().any(|entry| entry == "wait")
-            });
+            let started = heard("wait");
             server.cancel(&call);
-            let cancelled = wait_until(Duration::from_secs(10), || {
-                lock(&seen).iter().any(|entry| entry == "wait cancelled")
-            });
+            let cancelled = heard("wait cancelled");
+            // Once the call has ended, a ping's answer comes after anything it sent.
+            let session = session_of_turn.get().and_then(Weak::upgrade).unwrap();
+            let ended = session.wait_until_bruk_mcp_calls_done(SURE);
+            assert_eq!(server.request("ping", json!({}))["result"], json!({}));
             // Nothing answers a cancelled call.
-            let answered = call.wait(Duration::from_millis(300)).is_some();
+            let answered = call.wait(Duration::ZERO).is_some();
             turn.message(&format!(
-                "started={started} cancelled={cancelled} answered={answered}"
+                "started={started} cancelled={cancelled} ended={ended} answered={answered}"
             ));
             FakeTurnEnd::end_turn()
         })
     });
     let mut request = f.request(SandboxMode::WorkspaceWrite);
-    request.bruk_tools = Some(bruk_tools(&log));
+    let saw = Mutex::new(saw);
+    let handler = move |call: &BrukToolCall, cancel: &CancelToken| {
+        let _ = lock(&saw).send(call.tool.clone());
+        if cancel.wait_timeout(Duration::from_secs(30)) {
+            let _ = lock(&saw).send("wait cancelled".to_owned());
+        }
+        Ok("done waiting".to_owned())
+    };
+    request.bruk_tools =
+        Some(BrukTools::new(Arc::new(handler)).with_tool(BrukTool::new("wait", "Waits.")));
     let (session, _) = f.open(request);
+    let session = Arc::new(session);
+    opened.set(Arc::downgrade(&session)).unwrap();
     assert_eq!(
         f.turn(&session).message_text,
-        "started=true cancelled=true answered=false"
+        "started=true cancelled=true ended=true answered=false"
     );
-}
-
-fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if done() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    done()
 }
 
 #[test]

@@ -233,8 +233,9 @@ impl ModuleHostSlot {
         }
     }
 
-    /// The host once it is up, waiting at most `limit` while it starts. `stopped` is asked every
-    /// tenth of a second while it waits, and ends the wait when it says the work was stopped.
+    /// The host once it is up, waiting at most `limit` while it starts. `stopped` is asked before
+    /// the wait and every tenth of a second during it, and ends the wait when it says the work was
+    /// stopped.
     pub fn wait(
         &self,
         limit: Duration,
@@ -242,27 +243,28 @@ impl ModuleHostSlot {
     ) -> Result<Arc<ModuleHost>, HostWaitError> {
         let deadline = Instant::now() + limit;
         loop {
-            {
-                let state = lock(&self.inner.state);
-                if let Some(answer) = settled(&state.host) {
-                    return answer;
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(HostWaitError::TimedOut(limit));
-                }
-                let (state, _) = self
-                    .inner
-                    .changed
-                    .wait_timeout(state, left.min(STOP_POLL))
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(answer) = settled(&state.host) {
-                    return answer;
-                }
+            if let Some(answer) = settled(&lock(&self.inner.state).host) {
+                return answer;
             }
+            // Asked with the state unlocked, and before each wait: work stopped already doesn't
+            // wait at all.
             if stopped() {
                 return Err(HostWaitError::Stopped);
             }
+            let state = lock(&self.inner.state);
+            if let Some(answer) = settled(&state.host) {
+                return answer;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(HostWaitError::TimedOut(limit));
+            }
+            drop(
+                self.inner
+                    .changed
+                    .wait_timeout(state, left.min(STOP_POLL))
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
         }
     }
 }
@@ -287,10 +289,32 @@ impl fmt::Debug for ModuleHostSlot {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::atomic::Ordering, thread};
+    use std::{
+        sync::{atomic::Ordering, mpsc},
+        thread,
+    };
 
     use super::*;
     use crate::ModuleHostConfig;
+
+    /// Waits for the host on a thread of its own, sending on the channel it returns once it's
+    /// about to wait (when it first asks whether the work was stopped).
+    fn wait_on_a_thread(
+        slot: &ModuleHostSlot,
+    ) -> (
+        thread::JoinHandle<Result<Arc<ModuleHost>, HostWaitError>>,
+        mpsc::Receiver<()>,
+    ) {
+        let (asked, waiting) = mpsc::channel();
+        let slot = slot.clone();
+        let thread = thread::spawn(move || {
+            slot.wait(Duration::from_secs(30), &|| {
+                let _ = asked.send(());
+                false
+            })
+        });
+        (thread, waiting)
+    }
 
     fn host(dir: &tempfile::TempDir) -> Arc<ModuleHost> {
         Arc::new(ModuleHost::start(
@@ -318,11 +342,8 @@ mod tests {
         assert!(matches!(slot.state(), HostState::Starting));
         assert!(slot.current().is_none());
 
-        let waiting = thread::spawn({
-            let slot = slot.clone();
-            move || slot.wait(Duration::from_secs(30), &never)
-        });
-        thread::sleep(Duration::from_millis(150));
+        let (waiting, asked) = wait_on_a_thread(&slot);
+        asked.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
             !waiting.is_finished(),
             "the wait should last until the host is up"
@@ -343,10 +364,9 @@ mod tests {
         );
 
         let start = slot.begin_start();
-        let began = Instant::now();
-        let err = no_host(slot.wait(Duration::from_millis(200), &never));
-        assert!(began.elapsed() >= Duration::from_millis(200));
-        assert_eq!(err, HostWaitError::TimedOut(Duration::from_millis(200)));
+        // A limit that has passed at once, which still reads as a second.
+        let err = no_host(slot.wait(Duration::ZERO, &never));
+        assert_eq!(err, HostWaitError::TimedOut(Duration::ZERO));
         assert_eq!(
             err.to_string(),
             "Bruk's agents were still starting after 1 second. Quit and reopen Bruk to try again."
@@ -392,8 +412,8 @@ mod tests {
         // Sessions already open on the old host still reach it, but new work doesn't get it.
         assert!(Arc::ptr_eq(&slot.current().unwrap(), &old));
         assert_eq!(
-            no_host(slot.wait(Duration::from_millis(150), &never)),
-            HostWaitError::TimedOut(Duration::from_millis(150))
+            no_host(slot.wait(Duration::ZERO, &never)),
+            HostWaitError::TimedOut(Duration::ZERO)
         );
         assert!(!old.shut_down.load(Ordering::SeqCst));
 
@@ -433,11 +453,8 @@ mod tests {
         let old = host(&dir);
         let slot = ModuleHostSlot::running(Arc::clone(&old));
         let start = slot.begin_start();
-        let waiting = thread::spawn({
-            let slot = slot.clone();
-            move || slot.wait(Duration::from_secs(30), &never)
-        });
-        thread::sleep(Duration::from_millis(100));
+        let (waiting, asked) = wait_on_a_thread(&slot);
+        asked.recv_timeout(Duration::from_secs(10)).unwrap();
         slot.shutdown();
         assert_eq!(no_host(waiting.join().unwrap()), HostWaitError::NotRunning);
         assert!(old.shut_down.load(Ordering::SeqCst));

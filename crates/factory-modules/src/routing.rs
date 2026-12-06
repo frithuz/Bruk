@@ -376,7 +376,7 @@ pub fn sandbox_mode(mode: ProjectSandboxMode) -> SandboxMode {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, thread, time::Instant};
+    use std::{cell::Cell, sync::mpsc, thread};
 
     use super::*;
 
@@ -499,8 +499,10 @@ mod tests {
         assert!(modules.can_run(&agent("claude")));
         assert!(!modules.can_run(&agent("codex")));
 
+        // The host comes up once the work waits for it.
+        let (waiting_tx, waiting) = mpsc::channel();
         let up = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(150));
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
             slot.started(
                 start,
                 Arc::new(ModuleHost::start(
@@ -510,7 +512,14 @@ mod tests {
             );
         });
         let waited = Cell::new(false);
-        let got = modules.wait_for_host(&agent("claude"), || waited.set(true), &never);
+        let got = modules.wait_for_host(
+            &agent("claude"),
+            || {
+                waited.set(true);
+                waiting_tx.send(()).unwrap();
+            },
+            &never,
+        );
         up.join().unwrap();
         assert!(waited.get());
         // The host that came up has no module for Claude.
@@ -524,15 +533,13 @@ mod tests {
     fn a_wait_past_the_start_limit_fails_naming_the_agent() {
         let slot = ModuleHostSlot::new();
         let _start = slot.begin_start();
-        let modules =
-            AgentModules::new(slot, [agent("claude")]).with_start_limit(Duration::from_millis(100));
-        let began = Instant::now();
+        // A limit that has passed at once, which still reads as a second.
+        let modules = AgentModules::new(slot, [agent("claude")]).with_start_limit(Duration::ZERO);
         let NoHost::Unavailable(reason) =
             no_host(modules.wait_for_host(&agent("claude"), || {}, &never))
         else {
             panic!("the host never starts, and nothing stopped the wait");
         };
-        assert!(began.elapsed() >= Duration::from_millis(100));
         assert_eq!(
             reason,
             "Claude can't start: Bruk's agents were still starting after 1 second. Quit and reopen Bruk to try again."

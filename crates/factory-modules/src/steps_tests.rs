@@ -55,6 +55,8 @@ struct Post {
     seen: Arc<Mutex<Seen>>,
     stray_field: bool,
     hold: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    /// Told when a step waiting for its cancel starts waiting.
+    waiting: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl Post {
@@ -65,6 +67,7 @@ impl Post {
             seen: Arc::default(),
             stray_field: false,
             hold: Mutex::new(None),
+            waiting: Mutex::new(None),
         }
     }
 
@@ -149,10 +152,13 @@ impl WorkflowStepHandler for Post {
                 Ok(StepExecOutcome::succeeded("Held"))
             }
             Behaviour::WaitForCancel => {
-                while !cancel.is_cancelled() {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                if let Some(waiting) = lock(&self.waiting).take() {
+                    waiting.send(()).unwrap();
                 }
-                Err(ModuleError::Cancelled)
+                if cancel.wait_timeout(std::time::Duration::from_secs(10)) {
+                    return Err(ModuleError::Cancelled);
+                }
+                Ok(StepExecOutcome::succeeded("Never cancelled"))
             }
             Behaviour::Paid { model, cost } => {
                 let mut usage = UsageReport::default()
@@ -575,11 +581,16 @@ fn stopping_the_run_cancels_the_step() {
     let chat = Arc::new(ChatModule::new("acme.chat"));
     let (_home, host) = host(Arc::new(MemorySettings::new()), vec![chat.clone()]);
     chat.post().behave(Behaviour::WaitForCancel);
+    let (waiting_tx, waiting) = mpsc::channel();
+    *lock(&chat.post().waiting) = Some(waiting_tx);
     let cancel = CancelToken::new();
+    // Stopped once the step waits.
     let stopper = {
         let cancel = cancel.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
             cancel.cancel();
         })
     };

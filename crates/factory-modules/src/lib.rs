@@ -70,6 +70,7 @@ mod app_secrets_tests;
 mod approval;
 pub mod bruk_mcp;
 mod builtin;
+mod clock;
 mod commands;
 #[cfg(test)]
 mod commands_tests;
@@ -125,6 +126,8 @@ pub use bruk_mcp::{
     relay_main,
 };
 pub use builtin::{builtin_agent_descriptors, builtin_modules, offline_builtin_modules};
+#[cfg(any(test, feature = "testing"))]
+pub use clock::FakeClock;
 pub use commands::ModuleChrome;
 pub use effort::{EFFORT_OPTION, EffortFit, effort_choices, fit_effort, unoffered_value_hints};
 pub use environment::SessionEnvironment;

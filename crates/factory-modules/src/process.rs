@@ -192,6 +192,9 @@ pub(crate) struct HostProcessService {
     tracker: Arc<ProcessTracker>,
     /// What [`ProcessService::login_shell_path`] answers instead of asking the login shell.
     tool_path: Option<Arc<[PathBuf]>>,
+    /// What a second of a spec's timeout lasts, for tests that don't wait seconds for one.
+    #[cfg(test)]
+    timeout_unit: Option<Duration>,
 }
 
 impl HostProcessService {
@@ -205,7 +208,26 @@ impl HostProcessService {
             sessions,
             tracker,
             tool_path: None,
+            #[cfg(test)]
+            timeout_unit: None,
         }
+    }
+
+    /// Makes each second of a spec's timeout last `unit`.
+    #[cfg(test)]
+    fn with_timeout_unit(mut self, unit: Duration) -> Self {
+        self.timeout_unit = Some(unit);
+        self
+    }
+
+    /// How long a spec's timeout of `secs` lasts: that many seconds, but in tests that may be
+    /// shorter.
+    fn timeout(&self, secs: u64) -> Duration {
+        #[cfg(test)]
+        if let Some(unit) = self.timeout_unit {
+            return unit.saturating_mul(u32::try_from(secs).unwrap_or(u32::MAX));
+        }
+        Duration::from_secs(secs)
     }
 
     pub(crate) fn with_tool_path(mut self, tool_path: Option<Arc<[PathBuf]>>) -> Self {
@@ -262,7 +284,7 @@ impl HostProcessService {
             command = command.current_dir(dir);
         }
         if let Some(secs) = spec.timeout_secs {
-            command = command.timeout(Duration::from_secs(secs));
+            command = command.timeout(self.timeout(secs));
         }
         if let Some(bytes) = &spec.stdin_bytes {
             command = command.stdin_bytes(bytes.clone());
@@ -605,11 +627,13 @@ mod tests {
         #[test]
         fn timeouts_stop_the_process() {
             let (service, _) = service("bruk.test");
+            // A second of the timeout lasts 10 ms, so the error counts none whole.
+            let service = service.with_timeout_unit(Duration::from_millis(10));
             let mut spec = ProcessSpec::new("/bin/sleep").with_timeout_secs(1);
             spec.args = vec!["30".into()];
             assert!(matches!(
                 service.run(spec, &CancelToken::new()),
-                Err(ProcessError::TimedOut { after_secs: 1, .. })
+                Err(ProcessError::TimedOut { after_secs: 0, .. })
             ));
         }
     }

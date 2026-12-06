@@ -173,6 +173,9 @@ pub(crate) struct PermissionBroker {
     next: AtomicU64,
     waiting: Mutex<HashMap<String, Waiting>>,
     changed: Condvar,
+    /// How many waits are waiting, for tests to answer once one is.
+    #[cfg(test)]
+    blocked: AtomicU64,
 }
 
 impl PermissionBroker {
@@ -183,6 +186,8 @@ impl PermissionBroker {
             next: AtomicU64::new(0),
             waiting: Mutex::new(HashMap::new()),
             changed: Condvar::new(),
+            #[cfg(test)]
+            blocked: AtomicU64::new(0),
         })
     }
 
@@ -248,11 +253,18 @@ impl PermissionBroker {
             if now >= deadline {
                 break PromptSettled::TimedOut;
             }
+            #[cfg(test)]
+            {
+                self.blocked.fetch_add(1, Ordering::SeqCst);
+                self.changed.notify_all();
+            }
             waiting = self
                 .changed
                 .wait_timeout(waiting, deadline - now)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
+            #[cfg(test)]
+            self.blocked.fetch_sub(1, Ordering::SeqCst);
         };
         waiting.remove(id);
         settled
@@ -261,6 +273,17 @@ impl PermissionBroker {
     #[cfg(test)]
     pub(crate) fn waiting_count(&self) -> usize {
         lock(&self.waiting).len()
+    }
+
+    /// Waits up to `limit` until a wait is waiting for its answer, and says whether one is.
+    #[cfg(test)]
+    pub(crate) fn wait_for_a_waiter(&self, limit: Duration) -> bool {
+        let waiting = lock(&self.waiting);
+        let _waiting = self
+            .changed
+            .wait_timeout_while(waiting, limit, |_| self.blocked.load(Ordering::SeqCst) == 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.blocked.load(Ordering::SeqCst) > 0
     }
 }
 
@@ -293,7 +316,8 @@ mod tests {
             let first = first.clone();
             thread::spawn(move || broker.wait(&first, Duration::from_secs(5)))
         };
-        thread::sleep(Duration::from_millis(30));
+        // Answered once its wait waits.
+        assert!(broker.wait_for_a_waiter(Duration::from_secs(5)));
         assert!(broker.answer(&first, PermissionAnswer::AllowOnce));
         assert_eq!(waiter.join().unwrap(), PromptSettled::Allowed);
         assert_eq!(broker.waiting_count(), 0);
@@ -303,12 +327,7 @@ mod tests {
     fn a_question_nobody_answers_times_out_and_later_answers_are_stale() {
         let broker = PermissionBroker::new();
         let id = broker.open(7);
-        let started = Instant::now();
-        assert_eq!(
-            broker.wait(&id, Duration::from_millis(80)),
-            PromptSettled::TimedOut
-        );
-        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert_eq!(broker.wait(&id, Duration::ZERO), PromptSettled::TimedOut);
         assert!(!broker.answer(&id, PermissionAnswer::AllowOnce));
         assert_eq!(broker.waiting_count(), 0);
     }

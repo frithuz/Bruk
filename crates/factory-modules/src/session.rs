@@ -32,6 +32,8 @@ use factory_module_api::{
 };
 use factory_secrets::SecretRedactor;
 
+#[cfg(any(test, feature = "testing"))]
+use crate::FakeClock;
 use crate::{
     HostError, ModuleHost, SessionEnvironment,
     approval::{
@@ -39,6 +41,7 @@ use crate::{
         wait_label,
     },
     bruk_mcp::{BrukMcpEndpoint, BrukToolHandler, BrukTools},
+    clock::{Clock, SharedClock, Waker},
     effort,
     environment::SessionEnvLease,
     host::{LoadedAgent, guard},
@@ -63,8 +66,13 @@ static NEXT_SESSION_KEY: AtomicU64 = AtomicU64::new(1);
 pub const MAX_REFUSAL_RECOVERIES: u32 = 3;
 
 /// How long a turn the host cancelled for going quiet has to end before the host stops its
-/// agent's processes (BRUK-116).
+/// agent's processes (BRUK-116), unless tests set it
+/// ([`SessionRequest::with_quiet_stop_grace`]).
 pub(crate) const QUIET_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// The longest a quiet timeout's watch waits before it looks at the turn again, whatever the
+/// timeout: it also looks each time the turn could go quiet as things stand.
+const QUIET_POLL_MAX: Duration = Duration::from_secs(1);
 
 /// Receives a session's events, already redacted, in the order the agent sent them. Closures
 /// `Fn(AgentEvent)` are sinks too.
@@ -132,9 +140,13 @@ pub struct SessionRequest {
     /// don't hold the clock. [`HostSession::went_quiet`] says when a turn ended that way. `None`
     /// lets a turn go quiet for as long as it likes.
     pub quiet_timeout: Option<Duration>,
-    /// When the turn last heard from its agent. Shared by clones of the request, so what the
-    /// subagents opened from them do counts toward the parent's quiet timeout.
+    /// When the turn last heard from its agent, on the clock the quiet timeout reads. Shared by
+    /// clones of the request, so what the subagents opened from them do counts toward the parent's
+    /// quiet timeout.
     pub(crate) activity: TurnActivity,
+    /// How long a turn cancelled for going quiet has to end before the host stops its agent's
+    /// processes: [`QUIET_STOP_GRACE`] unless tests set it.
+    pub(crate) quiet_stop_grace: Duration,
     /// How a workspace-write session answers network requests and sandbox escapes: the
     /// project's policy. The default refuses them all without asking.
     pub network_policy: SandboxNetworkPolicy,
@@ -157,10 +169,13 @@ pub struct SessionRequest {
 }
 
 /// When a turn last heard from its agent, whether a question of its waits for a person, and which
-/// of its tool calls are running: the clock the host's quiet timeout reads (BRUK-116). Clones
-/// share it.
+/// of its tool calls are running: what the host's quiet timeout reads (BRUK-116), on the clock it
+/// reads them by. Clones share both.
 #[derive(Clone)]
-pub(crate) struct TurnActivity(Arc<Mutex<ActivityClock>>);
+pub(crate) struct TurnActivity {
+    state: Arc<Mutex<ActivityClock>>,
+    clock: SharedClock,
+}
 
 struct ActivityClock {
     last: Instant,
@@ -175,11 +190,7 @@ struct ActivityClock {
 
 impl Default for TurnActivity {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(ActivityClock {
-            last: Instant::now(),
-            waiting: 0,
-            running: BTreeMap::new(),
-        })))
+        Self::on(SharedClock::default())
     }
 }
 
@@ -190,58 +201,75 @@ impl fmt::Debug for TurnActivity {
 }
 
 impl TurnActivity {
+    /// A turn's activity, read by `clock`.
+    fn on(clock: SharedClock) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ActivityClock {
+                last: clock.now(),
+                waiting: 0,
+                running: BTreeMap::new(),
+            })),
+            clock,
+        }
+    }
+
     /// The agent did something: the clock starts again.
     fn touch(&self) {
-        lock(&self.0).last = Instant::now();
+        let now = self.clock.now();
+        lock(&self.state).last = now;
     }
 
     /// A question waits for a person until the guard is dropped, and the clock stands still until
     /// then. It starts again from the answer.
     fn wait_for_person(&self) -> PersonWait<'_> {
-        lock(&self.0).waiting += 1;
+        lock(&self.state).waiting += 1;
         PersonWait(self)
     }
 
     /// Tool call `id` of session `session` started running: the clock stands still until it
     /// finishes, or has run for twice the quiet timeout (BRUK-128).
     fn call_started(&self, session: u64, id: &str) {
-        lock(&self.0)
+        let now = self.clock.now();
+        lock(&self.state)
             .running
             .entry((session, id.to_owned()))
-            .or_insert_with(Instant::now);
+            .or_insert(now);
     }
 
     /// Tool call `id` of session `session` completed or failed.
     fn call_finished(&self, session: u64, id: &str) {
-        lock(&self.0).running.remove(&(session, id.to_owned()));
+        lock(&self.state).running.remove(&(session, id.to_owned()));
     }
 
     /// Forgets the calls of session `session` that never said they finished: its turn ended, or
     /// a new one starts, and they run no more.
     fn forget_calls(&self, session: u64) {
-        lock(&self.0)
+        lock(&self.state)
             .running
             .retain(|(call_session, _), _| *call_session != session);
     }
 
     /// How many tool calls are running, for the log.
     fn running_calls(&self) -> usize {
-        lock(&self.0).running.len()
+        lock(&self.state).running.len()
     }
 
-    /// How long the agent has sent nothing, or `None` while the clock stands still: while a
-    /// question waits for a person, or while one of the turn's tool calls has run for less than
-    /// twice `limit` (BRUK-128). Once every call still running has run that long, the turn goes
-    /// quiet as any other does.
-    fn quiet_for(&self, limit: Duration) -> Option<Duration> {
-        let clock = lock(&self.0);
+    /// When the turn goes quiet as things stand: `limit` after the agent last sent something, and
+    /// not before each of the turn's tool calls still running has run for twice `limit`
+    /// (BRUK-128), after which the turn goes quiet as any other does. `None` while a question
+    /// waits for a person, when the clock stands still, or when that is too far off to say.
+    fn quiet_at(&self, limit: Duration) -> Option<Instant> {
+        let clock = lock(&self.state);
+        if clock.waiting > 0 {
+            return None;
+        }
         let longest = limit.saturating_mul(2);
-        let held = clock.waiting > 0
-            || clock
-                .running
-                .values()
-                .any(|started| started.elapsed() < longest);
-        (!held).then(|| clock.last.elapsed())
+        clock
+            .running
+            .values()
+            .try_fold(clock.last.checked_add(limit)?, |at, started| {
+                Some(at.max(started.checked_add(longest)?))
+            })
     }
 }
 
@@ -250,9 +278,10 @@ struct PersonWait<'a>(&'a TurnActivity);
 
 impl Drop for PersonWait<'_> {
     fn drop(&mut self) {
-        let mut clock = lock(&(self.0).0);
+        let now = self.0.clock.now();
+        let mut clock = lock(&self.0.state);
         clock.waiting = clock.waiting.saturating_sub(1);
-        clock.last = Instant::now();
+        clock.last = now;
     }
 }
 
@@ -292,6 +321,7 @@ impl SessionRequest {
             replay_history: false,
             quiet_timeout: None,
             activity: TurnActivity::default(),
+            quiet_stop_grace: QUIET_STOP_GRACE,
             network_policy: SandboxNetworkPolicy::default(),
             permission_prompter: None,
             permission_timeout: SandboxNetworkPolicy::default().prompt_timeout(),
@@ -410,6 +440,26 @@ impl SessionRequest {
     #[must_use]
     pub fn with_quiet_timeout(mut self, timeout: Duration) -> Self {
         self.quiet_timeout = Some(timeout);
+        self
+    }
+
+    /// Reads the quiet timeout, and the grace after it, by `clock` rather than the system's clock,
+    /// for tests: a turn goes quiet once the clock has been moved on past its timeout. The clones of
+    /// the request made from now on share it, as they share what their sessions do. Call it before
+    /// cloning the request for a subagent.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_clock(mut self, clock: FakeClock) -> Self {
+        self.activity = TurnActivity::on(clock.into());
+        self
+    }
+
+    /// How long a turn the host cancelled for going quiet has to end before the host stops its
+    /// agent's processes, rather than [`QUIET_STOP_GRACE`], for tests.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_quiet_stop_grace(mut self, grace: Duration) -> Self {
+        self.quiet_stop_grace = grace;
         self
     }
 
@@ -1034,13 +1084,19 @@ pub(crate) struct SessionInner {
     sandbox_mode: SandboxMode,
     baseline: Option<WorkspaceSnapshot>,
     stop_requested: AtomicBool,
-    in_turn: AtomicBool,
+    /// Which turn runs, if one does, for the forced stops after Stop and after a quiet timeout.
+    turn: Arc<TurnState>,
+    /// The threads waiting out Stop's grace period, for tests to wait for them to end.
+    #[cfg(test)]
+    stops: Mutex<Vec<thread::JoinHandle<()>>>,
     closed: AtomicBool,
     leases: Mutex<Option<(SessionEnvLease, RedactorLease)>>,
     /// Bruk's own MCP server's socket, closed with the session.
     bruk_mcp: Option<BrukMcpEndpoint>,
     /// [`SessionRequest::quiet_timeout`].
     quiet_timeout: Option<Duration>,
+    /// [`SessionRequest::quiet_stop_grace`].
+    quiet_stop_grace: Duration,
     /// The quiet timeout the host cancelled the running or last turn after, if it did.
     went_quiet: Mutex<Option<Duration>>,
     /// In the user's own checkout or a folder without git: the session counted among those that
@@ -1120,6 +1176,8 @@ impl SessionInner {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        // The forced stops waiting on the turn have nothing left to stop: closing stops it all.
+        self.turn.close();
         // A question still waiting has nobody to answer to now.
         self.callbacks.close_questions();
         if let Err(err) = guard("closing a session", || self.session.close())
@@ -1179,11 +1237,85 @@ impl Drop for SessionInner {
     }
 }
 
-struct TurnGuard<'a>(&'a AtomicBool);
+/// Which of a session's turns runs, if one does, and whether the session has closed: what the
+/// forced stops after Stop and after a quiet timeout wait on, so that each ends as soon as its turn
+/// does, and never stops a turn after the one it was for.
+#[derive(Default)]
+struct TurnState {
+    state: Mutex<Turn>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Turn {
+    /// Counts the session's turns: the running or last one's.
+    number: u64,
+    running: bool,
+    closed: bool,
+}
+
+impl Turn {
+    /// Whether turn `number` runs, in a session still open.
+    fn runs(&self, number: u64) -> bool {
+        !self.closed && self.running && self.number == number
+    }
+}
+
+impl TurnState {
+    /// A turn starts: returns its number.
+    fn begin(&self) -> u64 {
+        let mut turn = lock(&self.state);
+        turn.number += 1;
+        turn.running = true;
+        turn.number
+    }
+
+    fn end(&self) {
+        lock(&self.state).running = false;
+        self.changed.notify_all();
+    }
+
+    fn close(&self) {
+        lock(&self.state).closed = true;
+        self.changed.notify_all();
+    }
+
+    /// The turn a Stop asked for now is for: the one that runs, or else the next to start, as
+    /// Stop can come just before its turn does.
+    fn stopping(&self) -> u64 {
+        let turn = lock(&self.state);
+        if turn.running {
+            turn.number
+        } else {
+            turn.number + 1
+        }
+    }
+
+    /// Waits up to `grace` for turn `number` to end, a later one to start or the session to close,
+    /// and says whether turn `number` still runs. A turn not started yet is waited for.
+    fn still_runs_after(&self, number: u64, grace: Duration) -> bool {
+        let turn = lock(&self.state);
+        let (turn, _) = self
+            .changed
+            .wait_timeout_while(turn, grace, |turn| {
+                !turn.closed && (turn.number < number || turn.runs(number))
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        turn.runs(number)
+    }
+
+    /// Whether turn `number` runs, in a session still open.
+    fn runs(&self, number: u64) -> bool {
+        lock(&self.state).runs(number)
+    }
+}
+
+/// Ends the turn however `prompt` returns.
+struct TurnGuard<'a>(&'a TurnState);
 
 impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.end();
     }
 }
 
@@ -1202,56 +1334,128 @@ impl Drop for TurnCalls<'_> {
 /// waits for a person, a tool call runs (for up to twice the timeout, BRUK-128), the agent's calls
 /// of Bruk's own tools (BRUK-123), usage reports nor the agent's messages while its subagents run
 /// (BRUK-152), it cancels the turn, and stops the agent's processes if the turn is still running
-/// [`QUIET_STOP_GRACE`] later, as Stop does. Dropping it ends the watch.
-struct QuietWatch(Arc<(Mutex<bool>, Condvar)>);
+/// the session's quiet stop grace ([`QUIET_STOP_GRACE`]) later, as Stop does. It reads the time by
+/// the clock the turn's activity is read by. Dropping it ends the watch, waking it at once.
+struct QuietWatch(Arc<WatchEnd>);
+
+/// Whether a [`QuietWatch`] has ended, and what wakes its thread: the watch ending, or the clock
+/// moving on when it's one that moves only when told to.
+#[derive(Default)]
+struct WatchEnd {
+    ended: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl WatchEnd {
+    /// Waits until `clock` reads `deadline` (forever without one) or the watch ends, and says
+    /// whether it ended.
+    fn wait_until(&self, clock: &dyn Clock, deadline: Option<Instant>) -> bool {
+        let mut ended = lock(&self.ended);
+        loop {
+            if *ended {
+                return true;
+            }
+            let wait = match deadline {
+                Some(deadline) if clock.now() >= deadline => return false,
+                Some(deadline) => clock.real_wait(deadline),
+                None => None,
+            };
+            ended = match wait {
+                Some(wait) => {
+                    self.wake
+                        .wait_timeout(ended, wait)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .wake
+                    .wait(ended)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+
+    /// Wakes the watch's thread to look at the clock again. Locked, so it can't come between the
+    /// thread's look and its waiting.
+    fn wake(&self) {
+        let _ended = lock(&self.ended);
+        self.wake.notify_all();
+    }
+
+    fn end(&self) {
+        *lock(&self.ended) = true;
+        self.wake.notify_all();
+    }
+
+    fn has_ended(&self) -> bool {
+        *lock(&self.ended)
+    }
+}
 
 impl QuietWatch {
-    fn start(inner: &Arc<SessionInner>, limit: Duration) -> Self {
-        let ended = Arc::new((Mutex::new(false), Condvar::new()));
+    /// Watches turn `turn` of `inner`'s session, cancelling it once it has gone quiet for `limit`.
+    fn start(inner: &Arc<SessionInner>, limit: Duration, turn: u64) -> Self {
+        let end = Arc::new(WatchEnd::default());
+        let clock = inner.callbacks.activity.clock.clone();
+        // A clock that moves only when told to wakes the watch each time it does.
+        let advanced: Arc<Waker> = {
+            let end = Arc::downgrade(&end);
+            Arc::new(move || {
+                if let Some(end) = end.upgrade() {
+                    end.wake();
+                }
+            })
+        };
+        clock.on_advance(Arc::downgrade(&advanced));
         let weak = Arc::downgrade(inner);
-        let watching = Arc::clone(&ended);
-        // Often enough that a turn ends close to its limit, however short.
-        let poll = (limit / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
+        let grace = inner.quiet_stop_grace;
+        let watching = Arc::clone(&end);
+        // The longest it waits between looks, however far off the turn's quiet time is, in case
+        // something it can't see changed. A turn goes quiet no later than that after its time.
+        let poll = (limit / 4).clamp(Duration::from_millis(10), QUIET_POLL_MAX);
         let spawned = thread::Builder::new()
             .name("bruk-agent-quiet".to_owned())
             .spawn(move || {
-                // Waits up to `wait`, and says whether the watch ended meanwhile.
-                let ended_within = |wait: Duration| {
-                    let (flag, cv) = &*watching;
-                    let ended = lock(flag);
-                    let (ended, _) = cv
-                        .wait_timeout_while(ended, wait, |ended| !*ended)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    *ended
-                };
-                loop {
-                    if ended_within(poll) {
-                        return;
-                    }
+                let _advanced = advanced;
+                // When it cancelled the turn, plus the grace: counted from then, so a clock moved
+                // on as soon as the cancel lands has the grace pass.
+                let stop_at = loop {
                     let Some(inner) = weak.upgrade() else {
                         return;
                     };
-                    if inner
-                        .callbacks
-                        .activity
-                        .quiet_for(limit)
-                        .is_some_and(|quiet| quiet >= limit)
-                    {
+                    let now = clock.now();
+                    let quiet_at = inner.callbacks.activity.quiet_at(limit);
+                    if quiet_at.is_some_and(|at| now >= at) {
+                        // A watch that got here late, its turn over and the activity another
+                        // turn's, leaves that turn alone.
+                        if watching.has_ended() || !inner.turn.runs(turn) {
+                            return;
+                        }
+                        let stop_at = now.checked_add(grace);
                         inner.end_quiet_turn(limit);
-                        break;
+                        break stop_at;
                     }
-                }
-                if ended_within(QUIET_STOP_GRACE) {
+                    drop(inner);
+                    let next = now.checked_add(poll);
+                    let until = match (quiet_at, next) {
+                        (Some(at), Some(next)) => Some(at.min(next)),
+                        (at, next) => at.or(next),
+                    };
+                    if watching.wait_until(&*clock, until) {
+                        return;
+                    }
+                };
+                if watching.wait_until(&*clock, stop_at) {
                     return;
                 }
                 if let Some(inner) = weak.upgrade()
-                    && inner.in_turn.load(Ordering::SeqCst)
+                    && inner.turn.runs(turn)
                 {
                     log::warn!(
                         target: "bruk::modules",
                         "{} session.force_stop after_ms={} reason=went_quiet",
                         inner.callbacks.label,
-                        QUIET_STOP_GRACE.as_millis()
+                        grace.as_millis()
                     );
                     inner.processes.terminate_session(&inner.token);
                 }
@@ -1263,15 +1467,13 @@ impl QuietWatch {
                 inner.callbacks.label
             );
         }
-        Self(ended)
+        Self(end)
     }
 }
 
 impl Drop for QuietWatch {
     fn drop(&mut self) {
-        let (flag, cv) = &*self.0;
-        *lock(flag) = true;
-        cv.notify_all();
+        self.0.end();
     }
 }
 
@@ -1321,15 +1523,15 @@ impl HostSession {
             return Err(HostError::SessionClosed.into());
         }
         inner.stop_requested.store(false, Ordering::SeqCst);
-        inner.in_turn.store(true, Ordering::SeqCst);
-        let _turn = TurnGuard(&inner.in_turn);
+        let turn = inner.turn.begin();
+        let _turn = TurnGuard(&inner.turn);
         let _calls = TurnCalls(&inner.callbacks);
         // The quiet timeout counts from the prompt, across the follow-ups after a refusal.
         *lock(&inner.went_quiet) = None;
         inner.callbacks.activity.touch();
         let _quiet_watch = inner
             .quiet_timeout
-            .map(|limit| QuietWatch::start(&self.inner, limit));
+            .map(|limit| QuietWatch::start(&self.inner, limit, turn));
         let refusal_cancels_turn = inner.agent.descriptor.capabilities.refusal_cancels_turn;
 
         let mut request = inner.asked(request);
@@ -1461,8 +1663,11 @@ impl HostSession {
         self.inner.cancel()
     }
 
-    /// Stop, and if the turn is still running after `grace`, stops the agent's processes.
+    /// Stop, and if the turn is still running after `grace`, stops the agent's processes. The wait
+    /// ends as soon as the turn does or the session closes, and a turn started after it isn't
+    /// stopped.
     pub fn stop(&self, grace: Duration) {
+        let turn = self.inner.turn.stopping();
         if let Err(err) = self.cancel() {
             log::warn!(
                 target: "bruk::modules",
@@ -1471,13 +1676,14 @@ impl HostSession {
             );
         }
         let weak = Arc::downgrade(&self.inner);
+        let state = Arc::clone(&self.inner.turn);
         let spawned = thread::Builder::new()
             .name("bruk-agent-stop".to_owned())
             .spawn(move || {
-                thread::sleep(grace);
-                if let Some(inner) = weak.upgrade()
-                    && inner.in_turn.load(Ordering::SeqCst)
-                {
+                if !state.still_runs_after(turn, grace) {
+                    return;
+                }
+                if let Some(inner) = weak.upgrade() {
                     log::warn!(
                         target: "bruk::modules",
                         "{} session.force_stop after_ms={}",
@@ -1487,8 +1693,19 @@ impl HostSession {
                     inner.processes.terminate_session(&inner.token);
                 }
             });
+        #[cfg(test)]
+        let spawned = spawned.map(|thread| lock(&self.inner.stops).push(thread));
         if spawned.is_err() {
             self.inner.processes.terminate_session(&self.inner.token);
+        }
+    }
+
+    /// Waits for the threads waiting out Stop's grace period to end.
+    #[cfg(test)]
+    pub(crate) fn join_stops(&self) {
+        let stops = std::mem::take(&mut *lock(&self.inner.stops));
+        for stop in stops {
+            stop.join().unwrap();
         }
     }
 
@@ -1518,6 +1735,27 @@ impl HostSession {
     /// The socket of the session's own MCP server, when it was given tools of Bruk's.
     pub fn bruk_mcp_socket(&self) -> Option<&std::path::Path> {
         self.inner.bruk_mcp.as_ref().map(BrukMcpEndpoint::socket)
+    }
+
+    /// Waits up to `timeout` until no relay is connected to the session's own MCP server, nor any
+    /// connection waiting to send its token, and says whether that's so (`true` for a session
+    /// without one). A relay that has gone is let go of a moment later, so a test that starts
+    /// another waits for it first.
+    pub fn wait_until_bruk_mcp_disconnected(&self, timeout: Duration) -> bool {
+        self.inner
+            .bruk_mcp
+            .as_ref()
+            .is_none_or(|endpoint| endpoint.wait_until_disconnected(timeout))
+    }
+
+    /// Waits up to `timeout` until no call of Bruk's own tools runs in the session, each one
+    /// answered or, once cancelled, left unanswered, and says whether that's so (`true` for a
+    /// session without them). For tests that check what a call answered.
+    pub fn wait_until_bruk_mcp_calls_done(&self, timeout: Duration) -> bool {
+        self.inner
+            .bruk_mcp
+            .as_ref()
+            .is_none_or(|endpoint| endpoint.wait_until_calls_done(timeout))
     }
 }
 
@@ -1642,11 +1880,10 @@ impl ModuleHost {
             && !capabilities.enforces_read_only
             && (request.subagent_id.is_some() || !request.is_isolated_worktree)
         {
-            let copy = workspace::throwaway_copy(
-                &request.working_dir,
-                request.subagent_id.as_deref(),
-            )
-            .map_err(|err| {
+            let copy = self
+                .copies_dir
+                .copy(&request.working_dir, request.subagent_id.as_deref())
+                .map_err(|err| {
                 HostError::Workspace(format!(
                     "{} doesn't keep a read-only {} from changing files, so it works in a throwaway copy of the working directory, which Bruk couldn't make: {err}",
                     descriptor.name,
@@ -1910,11 +2147,14 @@ impl ModuleHost {
             sandbox_mode: request.sandbox_mode,
             baseline,
             stop_requested: AtomicBool::new(false),
-            in_turn: AtomicBool::new(false),
+            turn: Arc::default(),
+            #[cfg(test)]
+            stops: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             leases: Mutex::new(Some((env_lease, redactor_lease))),
             bruk_mcp,
             quiet_timeout: request.quiet_timeout,
+            quiet_stop_grace: request.quiet_stop_grace,
             went_quiet: Mutex::new(None),
             agent_files: Mutex::new(agent_files),
             copied: copy.as_ref().map(|copy| copy.copied().clone()),
@@ -2023,5 +2263,73 @@ impl ModuleHost {
             fit(&mut start.reasoning_effort);
         }
         warnings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the quiet timeout reads of a turn's activity (BRUK-116, BRUK-128): it goes quiet a
+    /// timeout after the agent last did something, never while a question waits for a person, and
+    /// not before each tool call still running has run for twice the timeout.
+    #[test]
+    fn a_turn_goes_quiet_a_timeout_after_its_last_activity_held_by_questions_and_running_calls() {
+        let clock = FakeClock::new();
+        let activity = TurnActivity::on(clock.clone().into());
+        let limit = Duration::from_secs(10);
+        let secs = Duration::from_secs;
+        let start = clock.now();
+        assert_eq!(activity.quiet_at(limit), Some(start + limit));
+        clock.advance(secs(4));
+        activity.touch();
+        assert_eq!(activity.quiet_at(limit), Some(start + secs(14)));
+
+        // A question waiting for a person holds it, and it starts again from the answer.
+        let waiting = activity.wait_for_person();
+        assert_eq!(activity.quiet_at(limit), None);
+        clock.advance(secs(60));
+        drop(waiting);
+        assert_eq!(activity.quiet_at(limit), Some(start + secs(74)));
+
+        // A running call holds it until it has run for twice the timeout.
+        activity.call_started(1, "test");
+        assert_eq!(activity.quiet_at(limit), Some(start + secs(84)));
+        clock.advance(secs(30));
+        assert_eq!(activity.quiet_at(limit), Some(start + secs(84)));
+        // Once it has finished, or its turn has ended, it holds nothing.
+        activity.call_finished(1, "test");
+        assert_eq!(activity.quiet_at(limit), Some(start + secs(74)));
+        activity.call_started(1, "build");
+        clock.advance(secs(1));
+        activity.call_started(2, "other");
+        assert_eq!(activity.running_calls(), 2);
+        assert_eq!(activity.quiet_at(limit), Some(start + secs(115)));
+        activity.forget_calls(2);
+        assert_eq!(activity.quiet_at(limit), Some(start + secs(114)));
+        activity.forget_calls(1);
+        assert_eq!(activity.quiet_at(limit), Some(start + secs(74)));
+        assert_eq!(activity.running_calls(), 0);
+    }
+
+    /// What Stop's forced stop waits on: a turn's end, a later turn's start or the session's
+    /// close, whichever comes first, and never a turn after the one it was for.
+    #[test]
+    fn a_forced_stop_waits_only_for_its_own_turn() {
+        let state = TurnState::default();
+        // A stop that comes before its turn starts is for that turn.
+        assert_eq!(state.stopping(), 1);
+        let first = state.begin();
+        assert_eq!((first, state.stopping()), (1, 1));
+        assert!(state.still_runs_after(first, Duration::ZERO));
+        state.end();
+        assert!(!state.still_runs_after(first, Duration::from_secs(600)));
+        // A later turn isn't the stop's.
+        let second = state.begin();
+        assert!(!state.still_runs_after(first, Duration::from_secs(600)));
+        assert!(state.runs(second));
+        state.close();
+        assert!(!state.still_runs_after(second, Duration::from_secs(600)));
+        assert!(!state.runs(second));
     }
 }

@@ -32,7 +32,14 @@ use factory_module_api::{
     agent::{AgentError, AuthEvent, AuthEventSink, AuthStatus, SignInRequest},
 };
 
-use crate::{HostError, host::LoadedAgent, host::guard, lock, log::ActiveRedactors};
+use crate::{
+    HostError,
+    clock::{SharedClock, Waker},
+    host::LoadedAgent,
+    host::guard,
+    lock,
+    log::ActiveRedactors,
+};
 
 /// How long a module gets to stop after Cancel or the timeout before the host stops waiting.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -121,15 +128,19 @@ pub(crate) struct SignIns {
     generations: AtomicU64,
     opener: RwLock<Option<Arc<dyn BrowserOpener>>>,
     stop_grace: Duration,
+    /// What the timeouts and the grace after them are read by: the system's clock, unless tests
+    /// gave the host another.
+    clock: SharedClock,
 }
 
 impl SignIns {
-    pub(crate) fn new(stop_grace: Duration) -> Self {
+    pub(crate) fn new(stop_grace: Duration, clock: SharedClock) -> Self {
         Self {
             active: Mutex::default(),
             generations: AtomicU64::new(1),
             opener: RwLock::new(None),
             stop_grace,
+            clock,
         }
     }
 
@@ -191,7 +202,7 @@ impl SignIns {
         }
         let generation = self.generations.fetch_add(1, Ordering::Relaxed);
         let token = CancelToken::new();
-        let started = Instant::now();
+        let started = self.clock.now();
         active.insert(
             provider.clone(),
             Active {
@@ -305,6 +316,14 @@ pub(crate) fn run(
             let _ = tx.send(Message::Wake);
         })
     };
+    // A clock that moves only when told to wakes the wait each time it does.
+    let advanced: Arc<Waker> = {
+        let tx = Mutex::new(tx.clone());
+        Arc::new(move || {
+            let _ = lock(&tx).send(Message::Wake);
+        })
+    };
+    sign_ins.clock.on_advance(Arc::downgrade(&advanced));
     let _caller = {
         let token = token.clone();
         cancel.on_cancel(move || token.cancel())
@@ -335,7 +354,8 @@ pub(crate) fn run(
             })?;
     }
 
-    let deadline = Instant::now().checked_add(timeout);
+    let clock = &sign_ins.clock;
+    let deadline = clock.now().checked_add(timeout);
     let mut opened = BTreeSet::new();
     let mut timed_out = false;
     let mut give_up_at: Option<Instant> = None;
@@ -352,7 +372,7 @@ pub(crate) fn run(
         }
     };
     loop {
-        let now = Instant::now();
+        let now = clock.now();
         if give_up_at.is_none() {
             if !token.is_cancelled() && deadline.is_some_and(|deadline| now >= deadline) {
                 timed_out = true;
@@ -376,10 +396,16 @@ pub(crate) fn run(
             );
             return Err(stopped(timed_out, timeout_secs));
         }
-        let wait = next.map_or(Duration::from_secs(3600), |next| {
-            next.saturating_duration_since(now)
-        });
-        match rx.recv_timeout(wait) {
+        let wait = match next {
+            Some(next) => clock.real_wait(next),
+            None => Some(Duration::from_secs(3600)),
+        };
+        let message = match wait {
+            Some(wait) => rx.recv_timeout(wait),
+            // Until something comes, the clock moving on among it.
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match message {
             Ok(Message::Event(event)) => show(event),
             Ok(Message::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Ok(Message::Done(result)) => {

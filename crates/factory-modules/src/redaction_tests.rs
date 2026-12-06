@@ -3,8 +3,8 @@
 //! updates between them.
 
 use std::{
-    thread,
-    time::{Duration, Instant},
+    sync::{Arc, Condvar, Mutex, PoisonError},
+    time::Duration,
 };
 
 use factory_acp::testing::{FakeTurn, FakeTurnEnd};
@@ -15,12 +15,46 @@ use factory_module_api::{
 use serde_json::json;
 
 use crate::{
-    SessionEnvironment, SessionRequest, lock,
+    SessionEnvironment, SessionEventSink, SessionRequest, lock,
     sandbox_tests::{Agent, Fixture, fixture, fixture_with},
 };
 
 const SECRET: &str = "lin_api_SECRET0123456789";
 const REDACTED: &str = "[secret:LINEAR_API_KEY]";
+
+/// What a session passed on, which a test can wait on.
+#[derive(Default)]
+struct Recorded {
+    events: Mutex<Vec<AgentEvent>>,
+    added: Condvar,
+}
+
+impl Recorded {
+    fn sink(self: &Arc<Self>) -> Arc<dyn SessionEventSink> {
+        let recorded = Arc::clone(self);
+        Arc::new(move |event: AgentEvent| {
+            lock(&recorded.events).push(event);
+            recorded.added.notify_all();
+        })
+    }
+
+    /// Waits up to `limit` for an event from the `from`th on that `matches`, and says whether one
+    /// came.
+    fn wait_for(
+        &self,
+        from: usize,
+        limit: Duration,
+        matches: impl Fn(&AgentEvent) -> bool,
+    ) -> bool {
+        let found = |events: &Vec<AgentEvent>| events.iter().skip(from).any(&matches);
+        let events = lock(&self.events);
+        let (events, _) = self
+            .added
+            .wait_timeout_while(events, limit, |events| !found(events))
+            .unwrap_or_else(PoisonError::into_inner);
+        found(&events)
+    }
+}
 
 /// A workspace-write session whose environment holds `SECRET`.
 fn request(f: &Fixture) -> SessionRequest {
@@ -157,12 +191,14 @@ fn text_sent_after_a_turns_answer_is_closed_off_before_the_next_turn() {
         turn.message(reply);
         FakeTurnEnd::end_turn()
     });
-    let (session, events) = f.open(request(&f));
+    let recorded = Arc::new(Recorded::default());
+    let session = f.open_with(request(&f), recorded.sink());
+    let events = &recorded.events;
     let first = session
         .prompt(PromptRequest::text("First?"), &CancelToken::new())
         .unwrap();
     assert_eq!(first.message_text, "First.");
-    let after_first = lock(&events).len();
+    let after_first = lock(events).len();
 
     // The text is held back while a secret could still run on, so wait for the plan update that
     // follows it to know it has arrived.
@@ -181,20 +217,18 @@ fn text_sent_after_a_turns_answer_is_closed_off_before_the_next_turn() {
             "entries": [{ "content": "Wait", "priority": "low", "status": "pending" }],
         }),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !lock(&events)[after_first..]
-        .iter()
-        .any(|event| matches!(event, AgentEvent::PlanUpdated { .. }))
-    {
-        assert!(Instant::now() < deadline, "the late updates never arrived");
-        thread::sleep(Duration::from_millis(5));
-    }
+    assert!(
+        recorded.wait_for(after_first, Duration::from_secs(10), |event| {
+            matches!(event, AgentEvent::PlanUpdated { .. })
+        }),
+        "the late updates never arrived"
+    );
 
     let second = session
         .prompt(PromptRequest::text("Second?"), &CancelToken::new())
         .unwrap();
     assert_eq!(second.message_text, "Second.");
-    let since = lock(&events)[after_first..].to_vec();
+    let since = lock(events)[after_first..].to_vec();
     assert_eq!(
         shown(&since, false),
         format!("Also, your key is {REDACTED}Second."),

@@ -92,9 +92,6 @@ pub const MAX_SUBAGENT_WAIT: Duration = Duration::from_secs(MAX_BRUK_TOOL_CALL_S
 /// Claude names a server's tools `mcp__bruk__<tool>`, in at most 64 characters.
 const MAX_TOOL_NAME: usize = 64 - "mcp__bruk__".len();
 
-/// How often a wait looks at whether its call was cancelled.
-const POLL: Duration = Duration::from_millis(50);
-
 /// The most of a child's task or report a notice quotes, in characters.
 const MAX_EXCERPT: usize = 160;
 
@@ -492,6 +489,9 @@ struct State {
     signed_out: Option<ChildSignedOut>,
     /// The last count given to each subagent's children.
     counts: BTreeMap<String, u32>,
+    /// How many waits are waiting, for tests to act once one is.
+    #[cfg(test)]
+    waiting: usize,
 }
 
 impl State {
@@ -516,6 +516,9 @@ struct Inner {
     launcher: Arc<dyn SubagentLauncher>,
     state: Mutex<State>,
     changed: Condvar,
+    /// The children's threads, for tests to wait for them to end.
+    #[cfg(test)]
+    threads: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 /// The subagents of one parent session, and the children it started. Clones share them.
@@ -559,8 +562,50 @@ impl Subagents {
                 launcher,
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
+                #[cfg(test)]
+                threads: Mutex::new(Vec::new()),
             }),
         }
+    }
+
+    /// Waits for every child's thread to end, those started from the queue meanwhile among them:
+    /// once a child given up on has ended after all, say.
+    #[cfg(test)]
+    pub(crate) fn join_children(&self) {
+        loop {
+            let threads = std::mem::take(&mut *lock(&self.inner.threads));
+            if threads.is_empty() {
+                return;
+            }
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    /// Waits up to `limit` until `count` children have ended, and says whether they have.
+    #[cfg(test)]
+    pub(crate) fn wait_for_finished(&self, count: usize, limit: Duration) -> bool {
+        let done = |state: &State| state.children.iter().filter(|c| c.is_done()).count();
+        let state = lock(&self.inner.state);
+        let (state, _) = self
+            .inner
+            .changed
+            .wait_timeout_while(state, limit, |state| done(state) < count)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        done(&state) >= count
+    }
+
+    /// Waits up to `limit` until a call of the wait tool is waiting, and says whether one is.
+    #[cfg(test)]
+    pub(crate) fn wait_for_a_waiting_call(&self, limit: Duration) -> bool {
+        let state = lock(&self.inner.state);
+        let (state, _) = self
+            .inner
+            .changed
+            .wait_timeout_while(state, limit, |state| state.waiting == 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.waiting > 0
     }
 
     /// Waits end after `wait` rather than [`MAX_SUBAGENT_WAIT`] (which stays the most). For
@@ -707,7 +752,7 @@ struct Handler(Arc<Inner>);
 impl BrukToolHandler for Handler {
     fn call(&self, call: &BrukToolCall, cancel: &CancelToken) -> Result<String, String> {
         if call.tool == WAIT_TOOL {
-            return Ok(self.0.wait(&call.arguments, cancel));
+            return Ok(Inner::wait(&self.0, &call.arguments, cancel));
         }
         let Some((_, subagent)) = self.0.subagents.iter().find(|(name, _)| *name == call.tool)
         else {
@@ -804,6 +849,8 @@ impl Inner {
                 let child = child.clone();
                 move || inner.run_child(&child)
             });
+        #[cfg(test)]
+        let spawned = spawned.map(|thread| lock(&this.threads).push(thread));
         if let Err(err) = spawned {
             let report = ChildReport::new(
                 ChildOutcome::Failed,
@@ -996,12 +1043,13 @@ impl Inner {
     ) -> std::sync::MutexGuard<'a, State> {
         let deadline = Instant::now() + limit;
         while state.running() > 0 {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 break;
-            };
+            }
             state = self
                 .changed
-                .wait_timeout(state, left.min(POLL))
+                .wait_timeout(state, left)
                 .map_or_else(|poisoned| poisoned.into_inner().0, |(state, _)| state);
         }
         state
@@ -1062,10 +1110,21 @@ impl Inner {
 
     /// The wait tool: returns once a child among `ids` whose report the parent's agent hasn't
     /// had finishes, every one of them has, the wait limit passes, or the call is cancelled.
-    fn wait(&self, arguments: &Value, cancel: &CancelToken) -> String {
+    fn wait(this: &Arc<Self>, arguments: &Value, cancel: &CancelToken) -> String {
         let asked = wanted_ids(arguments);
-        let deadline = Instant::now() + self.wait;
-        let mut state = lock(&self.state);
+        let deadline = Instant::now() + this.wait;
+        // The call being cancelled wakes the wait. Registered before the state is locked here: a
+        // token cancelled already runs the hook at once, and the hook locks it.
+        let _cancelled = cancel.on_cancel({
+            let inner = Arc::clone(this);
+            move || {
+                // Locked, so the wake can't come between the wait's look at the token and its
+                // waiting.
+                drop(lock(&inner.state));
+                inner.changed.notify_all();
+            }
+        });
+        let mut state = lock(&this.state);
         // None named: every child whose report is still to come.
         let ids: Vec<String> = if asked.is_empty() {
             state
@@ -1093,13 +1152,23 @@ impl Inner {
             if fresh || all_done || cancel.is_cancelled() || state.signed_out.is_some() {
                 break;
             }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 break;
-            };
-            state = self
+            }
+            #[cfg(test)]
+            {
+                state.waiting += 1;
+                this.changed.notify_all();
+            }
+            state = this
                 .changed
-                .wait_timeout(state, left.min(POLL))
+                .wait_timeout(state, left)
                 .map_or_else(|poisoned| poisoned.into_inner().0, |(state, _)| state);
+            #[cfg(test)]
+            {
+                state.waiting -= 1;
+            }
         }
         // Nobody hears the answer: the reports wait for the next call.
         if cancel.is_cancelled() {
@@ -1114,7 +1183,7 @@ impl Inner {
         let (fresh, all_done) = ready(&state);
         let (text, waited) = answer(&mut state, &ids, !fresh && all_done);
         drop(state);
-        self.launcher.on_wait(&waited);
+        this.launcher.on_wait(&waited);
         text
     }
 }

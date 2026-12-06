@@ -288,15 +288,22 @@ impl Fixture {
     ) -> (HostSession, Arc<Mutex<Vec<AgentEvent>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink_events = Arc::clone(&events);
-        let session = self
-            .host
-            .open_session(
-                request,
-                Arc::new(move |event: AgentEvent| lock(&sink_events).push(event)),
-                &CancelToken::new(),
-            )
-            .unwrap();
+        let session = self.open_with(
+            request,
+            Arc::new(move |event: AgentEvent| lock(&sink_events).push(event)),
+        );
         (session, events)
+    }
+
+    /// Opens a session whose events go to `sink`.
+    pub(crate) fn open_with(
+        &self,
+        request: SessionRequest,
+        sink: Arc<dyn crate::SessionEventSink>,
+    ) -> HostSession {
+        self.host
+            .open_session(request, sink, &CancelToken::new())
+            .unwrap()
     }
 
     fn turn(&self, mode: SandboxMode, prompt: &str) -> TurnOutcome {
@@ -885,13 +892,19 @@ fn antigravity_edits_ask_in_workspace_write_and_its_commands_are_sandbox_escapes
 struct Questions {
     shown: Mutex<Vec<PermissionPrompt>>,
     settled: Mutex<Vec<(String, PromptSettled)>>,
-    tx: Mutex<mpsc::Sender<PermissionPrompt>>,
+    tx: Mutex<mpsc::Sender<Asked>>,
+}
+
+/// What a turn that asks puts on the test's channel: each question, then how the turn ended.
+enum Asked {
+    Question(PermissionPrompt),
+    Done(TurnOutcome),
 }
 
 impl PermissionPrompter for Questions {
     fn show(&self, prompt: &PermissionPrompt) {
         lock(&self.shown).push(prompt.clone());
-        let _ = lock(&self.tx).send(prompt.clone());
+        let _ = lock(&self.tx).send(Asked::Question(prompt.clone()));
     }
 
     fn settled(&self, prompt_id: &str, how: PromptSettled) {
@@ -935,6 +948,7 @@ impl Fixture {
         mut answer: impl FnMut(&ModuleHost, &HostSession, &PermissionPrompt) -> Option<PermissionAnswer>,
     ) -> (TurnOutcome, Arc<Questions>, Vec<AgentEvent>) {
         let (tx, rx) = mpsc::channel();
+        let done = tx.clone();
         let questions = Arc::new(Questions {
             shown: Mutex::new(Vec::new()),
             settled: Mutex::new(Vec::new()),
@@ -944,14 +958,18 @@ impl Fixture {
             request.with_permission_prompter(Arc::clone(&questions) as Arc<dyn PermissionPrompter>);
         let (session, events) = self.open(request);
         let outcome = thread::scope(|scope| {
-            let turn = scope.spawn(|| {
-                session
+            scope.spawn(|| {
+                let outcome = session
                     .prompt(PromptRequest::text(prompt), &CancelToken::new())
-                    .unwrap()
+                    .unwrap();
+                let _ = done.send(Asked::Done(outcome));
             });
             loop {
-                match rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok(question) => {
+                let asked = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the turn never ended");
+                match asked {
+                    Asked::Question(question) => {
                         if let Some(answer) = answer(&self.host, &session, &question) {
                             assert!(
                                 self.host.answer_permission(&question.id, answer),
@@ -959,11 +977,9 @@ impl Fixture {
                             );
                         }
                     }
-                    Err(_) if turn.is_finished() => break,
-                    Err(_) => {}
+                    Asked::Done(outcome) => break outcome,
                 }
             }
-            turn.join().unwrap()
         });
         let events = lock(&events).clone();
         (outcome, questions, events)
@@ -1152,17 +1168,17 @@ fn a_question_nobody_answers_is_denied_when_its_wait_runs_out() {
             SandboxRequestAnswer::Deny,
             &[],
         ))
-        .with_permission_timeout(Duration::from_millis(150));
+        .with_permission_timeout(Duration::from_millis(10));
     let (outcome, questions, _) = f.turn_asking(request, "fetch", |_, _, _| None);
     assert_eq!(answers(&outcome), ["api.example.com=reject"]);
     assert_eq!(questions.settled(), [PromptSettled::TimedOut]);
     let [question] = &questions.shown()[..] else {
         panic!("{:?}", questions.shown());
     };
-    assert_eq!(question.timeout, Duration::from_millis(150));
+    assert_eq!(question.timeout, Duration::from_millis(10));
     assert_eq!(
         outcome.refusals[0].reason,
-        "nobody allowed network access to api.example.com within 150 ms, so Bruk denied it"
+        "nobody allowed network access to api.example.com within 10 ms, so Bruk denied it"
     );
     // The Inbox item answered after the deadline changes nothing.
     assert!(

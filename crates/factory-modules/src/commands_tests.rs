@@ -34,6 +34,8 @@ struct Deploys {
     behaviour: Mutex<Behaviour>,
     seen: Mutex<Vec<CommandRequest>>,
     hold: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    /// Told when a command waiting for its cancel starts waiting.
+    waiting: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl Deploys {
@@ -42,6 +44,7 @@ impl Deploys {
             behaviour: Mutex::new(Behaviour::Answer),
             seen: Mutex::default(),
             hold: Mutex::new(None),
+            waiting: Mutex::new(None),
         }
     }
 
@@ -72,10 +75,13 @@ impl CommandHandler for Deploys {
                 Ok(CommandOutcome::done())
             }
             Behaviour::WaitForCancel => {
-                while !cancel.is_cancelled() {
-                    std::thread::sleep(Duration::from_millis(5));
+                if let Some(waiting) = lock(&self.waiting).take() {
+                    waiting.send(()).unwrap();
                 }
-                Err(ModuleError::Cancelled)
+                if cancel.wait_timeout(Duration::from_secs(10)) {
+                    return Err(ModuleError::Cancelled);
+                }
+                Ok(CommandOutcome::done())
             }
         }
     }
@@ -365,6 +371,8 @@ fn shutting_down_cancels_the_commands_still_running() {
     let (_home, host) = host(vec![deploys]);
     let host = Arc::new(host);
     handler.behave(Behaviour::WaitForCancel);
+    let (waiting_tx, waiting) = mpsc::channel();
+    *lock(&handler.waiting) = Some(waiting_tx);
 
     let running = {
         let host = Arc::clone(&host);
@@ -376,9 +384,7 @@ fn shutting_down_cancels_the_commands_still_running() {
             )
         })
     };
-    while lock(&handler.seen).is_empty() {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
     host.shutdown();
     let result = running.join().unwrap();
     assert!(

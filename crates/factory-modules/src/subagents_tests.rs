@@ -5,10 +5,10 @@
 
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use factory_module_api::{
@@ -31,6 +31,9 @@ use crate::{
     subagents::{WAIT_TOOL, excerpt, quiet_cause, signed_out_cause},
 };
 
+/// How long a test waits for what it's sure comes before it fails.
+const SURE: Duration = Duration::from_secs(10);
+
 /// What the fake agent's sessions were asked, and what lets a waiting turn end.
 #[derive(Default)]
 struct Seen {
@@ -46,6 +49,36 @@ struct Seen {
     reported: AtomicBool,
     /// A `stuck` turn has ended.
     unstuck: AtomicBool,
+    /// A `hold` turn is running.
+    holding: AtomicBool,
+    /// Woken, with it locked, by each change above, and by a turn's cancel.
+    changes: Mutex<()>,
+    changed: Condvar,
+}
+
+impl Seen {
+    /// Wakes whatever waits for a change.
+    fn wake(&self) {
+        let _changes = lock(&self.changes);
+        self.changed.notify_all();
+    }
+
+    /// Raises `flag`, one of its own, and wakes whatever waits for it.
+    fn set(&self, flag: &AtomicBool) {
+        flag.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Waits up to `limit` until `done` says so, looking again at each change, and says whether it
+    /// did.
+    fn wait_until(&self, limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let changes = lock(&self.changes);
+        let (_changes, _) = self
+            .changed
+            .wait_timeout_while(changes, limit, |_| !done())
+            .unwrap_or_else(PoisonError::into_inner);
+        done()
+    }
 }
 
 struct Agent(Arc<Seen>);
@@ -74,6 +107,7 @@ impl AgentProvider for Agent {
         _cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         lock(&self.0.starts).push(request);
+        self.0.wake();
         if self.0.signed_out_opens.load(Ordering::SeqCst) {
             return Err(AgentError::AuthRequired {
                 message: "Not logged in".into(),
@@ -120,14 +154,19 @@ impl AgentSession for Session {
         usage.input_tokens = 100;
         usage.output_tokens = 10;
         usage.cost_micros = Some(10_000);
+        let released = || self.seen.release.load(Ordering::SeqCst);
         match task.as_str() {
             "hold" => {
-                let deadline = Instant::now() + Duration::from_secs(20);
-                while !self.seen.release.load(Ordering::SeqCst) && Instant::now() < deadline {
-                    if cancel.is_cancelled() || self.cancelled.is_cancelled() {
-                        return Ok(PromptOutcome::new(StopReason::Cancelled).with_usage(usage));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
+                let _woken = {
+                    let seen = Arc::clone(&self.seen);
+                    cancel.on_cancel(move || seen.wake())
+                };
+                let cancelled = || cancel.is_cancelled() || self.cancelled.is_cancelled();
+                self.seen.set(&self.seen.holding);
+                self.seen
+                    .wait_until(Duration::from_secs(20), || released() || cancelled());
+                if !released() && cancelled() {
+                    return Ok(PromptOutcome::new(StopReason::Cancelled).with_usage(usage));
                 }
                 Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
             }
@@ -135,20 +174,16 @@ impl AgentSession for Session {
                 if task == "stuck" {
                     self.callbacks.on_event(AgentEvent::Usage(usage.clone()));
                 }
-                self.seen.reported.store(true, Ordering::SeqCst);
-                let deadline = Instant::now() + Duration::from_secs(20);
-                while !self.seen.release.load(Ordering::SeqCst) && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                self.seen.unstuck.store(true, Ordering::SeqCst);
+                self.seen.set(&self.seen.reported);
+                self.seen.wait_until(Duration::from_secs(20), released);
+                self.seen.set(&self.seen.unstuck);
                 Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
             }
             "fail" => Err(AgentError::other("the model went away")),
             "sign out later" => {
-                let deadline = Instant::now() + Duration::from_secs(20);
-                while !self.seen.sign_out.load(Ordering::SeqCst) && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                self.seen.wait_until(Duration::from_secs(20), || {
+                    self.seen.sign_out.load(Ordering::SeqCst)
+                });
                 Err(AgentError::AuthRequired {
                     message: "Authentication required".into(),
                 })
@@ -161,11 +196,13 @@ impl AgentSession for Session {
     fn cancel(&self) -> Result<(), AgentError> {
         *lock(&self.seen.cancels) += 1;
         self.cancelled.cancel();
+        self.seen.wake();
         Ok(())
     }
 
     fn close(&self) -> Result<(), AgentError> {
         *lock(&self.seen.closes) += 1;
+        self.seen.wake();
         Ok(())
     }
 }
@@ -326,17 +363,6 @@ impl Fixture {
     }
 }
 
-fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        if done() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    done()
-}
-
 #[test]
 fn each_subagent_gets_a_start_tool_described_by_it_and_all_share_the_wait_tool() {
     let f = fixture(4, Duration::from_secs(5));
@@ -421,20 +447,21 @@ fn a_start_returns_the_childs_id_at_once_and_a_wait_returns_its_report() {
 
 #[test]
 fn a_wait_returns_when_another_child_finishes_or_at_its_limit_with_the_ids_still_running() {
-    let f = fixture(4, Duration::from_millis(300));
+    // Waits that don't wait at all: each returns what has come by then.
+    let f = fixture(4, Duration::ZERO);
     let held = f.start("delegate_to_reviewer", "hold");
     let quick = f.start("delegate_to_test_writer", "quick");
+    assert!(f.subagents.wait_for_finished(1, SURE));
     let answer = f.wait(&[&held, &quick]);
     assert!(answer.contains("Report from `test-writer-1`"), "{answer}");
     assert!(answer.contains("Still running: `reviewer-1`"), "{answer}");
     assert!(answer.contains("Call wait_for_subagents again"), "{answer}");
     // Nothing more comes within the wait's limit.
-    let started = Instant::now();
     let answer = f.wait(&[&held]);
-    assert!(started.elapsed() >= Duration::from_millis(250));
     assert!(!answer.contains("Report from"), "{answer}");
     assert!(answer.contains("Still running: `reviewer-1`"), "{answer}");
-    f.seen.release.store(true, Ordering::SeqCst);
+    f.seen.set(&f.seen.release);
+    assert!(f.subagents.wait_for_finished(2, SURE));
     assert!(
         f.wait(&[&held])
             .contains("Report from `reviewer-1` (Reviewer, finished)")
@@ -462,7 +489,7 @@ fn a_wait_returns_when_another_child_finishes_or_at_its_limit_with_the_ids_still
 
 #[test]
 fn starts_beyond_the_limit_are_queued_and_listed_as_still_running() {
-    let f = fixture(1, Duration::from_millis(200));
+    let f = fixture(1, Duration::ZERO);
     assert!(!f.tools.handler.work_running(), "nothing started yet");
     let first = f.start("delegate_to_reviewer", "hold");
     let answer = f
@@ -477,6 +504,7 @@ fn starts_beyond_the_limit_are_queued_and_listed_as_still_running() {
         answer.contains("Still running: `reviewer-1`, `reviewer-2` (`reviewer-2` queued"),
         "{answer}"
     );
+    assert!(f.seen.wait_until(SURE, || !lock(&f.seen.starts).is_empty()));
     assert_eq!(lock(&f.seen.starts).len(), 1, "only one runs at once");
     // Only the one that runs counts as running, for naming those that went quiet (BRUK-123).
     let running: Vec<String> = f
@@ -488,12 +516,8 @@ fn starts_beyond_the_limit_are_queued_and_listed_as_still_running() {
     assert_eq!(running, ["Reviewer (reviewer-1)"]);
     // While children haven't ended, only the parent's own tool calls are work (BRUK-152).
     assert!(f.tools.handler.work_running());
-    f.seen.release.store(true, Ordering::SeqCst);
-    assert!(wait_until(Duration::from_secs(10), || f
-        .subagents
-        .finished()
-        .len()
-        == 2));
+    f.seen.set(&f.seen.release);
+    assert!(f.subagents.wait_for_finished(2, SURE));
     assert!(f.subagents.running().is_empty());
     assert!(!f.tools.handler.work_running());
     // The first starts on a thread of its own, so it may say so after the second is queued.
@@ -531,23 +555,22 @@ fn a_cancelled_wait_doesnt_stop_the_children_and_their_reports_wait_for_the_next
     let f = fixture(4, Duration::from_secs(10));
     let id = f.start("delegate_to_reviewer", "hold");
     let cancel = CancelToken::new();
-    let cancelling = {
-        let cancel = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
+    // Cancelled once it waits, well within its limit.
+    let cancelling = std::thread::scope(|scope| {
+        let cancelling = scope.spawn(|| {
+            assert!(f.subagents.wait_for_a_waiting_call(SURE));
             cancel.cancel();
-        })
-    };
-    let started = Instant::now();
-    assert_eq!(
-        f.call_with(WAIT_TOOL, json!({ "ids": [&id] }), &cancel)
-            .unwrap(),
-        ""
-    );
-    assert!(started.elapsed() < Duration::from_secs(5));
-    cancelling.join().unwrap();
+        });
+        assert_eq!(
+            f.call_with(WAIT_TOOL, json!({ "ids": [&id] }), &cancel)
+                .unwrap(),
+            ""
+        );
+        cancelling.join()
+    });
+    cancelling.unwrap();
     assert_eq!(*lock(&f.seen.cancels), 0, "the child kept working");
-    f.seen.release.store(true, Ordering::SeqCst);
+    f.seen.set(&f.seen.release);
     assert!(
         f.wait(&[&id])
             .contains("Report from `reviewer-1` (Reviewer, finished)")
@@ -602,22 +625,18 @@ fn a_child_that_finds_its_agent_signed_out_ends_its_parents_work_without_a_repor
     let held = f.start("delegate_to_reviewer", "hold");
     let signing_out = f.start("delegate_to_test_writer", "sign out later");
     let queued = f.start("delegate_to_reviewer", "quick");
-    assert!(wait_until(Duration::from_secs(10), || lock(&f.seen.starts)
-        .len()
-        == 2));
+    assert!(f.seen.wait_until(SURE, || lock(&f.seen.starts).len() == 2));
     assert_eq!(f.subagents.signed_out(), None);
-    let seen = Arc::clone(&f.seen);
-    let signing = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        seen.sign_out.store(true, Ordering::SeqCst);
+    // The agent is found signed out once the wait waits, well within its limit.
+    let (answer, signing) = std::thread::scope(|scope| {
+        let signing = scope.spawn(|| {
+            assert!(f.subagents.wait_for_a_waiting_call(SURE));
+            f.seen.set(&f.seen.sign_out);
+        });
+        let answer = f.wait(&[&held, &signing_out, &queued]);
+        (answer, signing.join())
     });
-    let started = Instant::now();
-    let answer = f.wait(&[&held, &signing_out, &queued]);
-    signing.join().unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "it didn't wait out its limit"
-    );
+    signing.unwrap();
     assert!(
         answer.starts_with(
             "Bruk is ending this turn: subagent Test writer (test-writer-1) found the agent signed out"
@@ -640,11 +659,7 @@ fn a_child_that_finds_its_agent_signed_out_ends_its_parents_work_without_a_repor
         .unwrap_err();
     assert_eq!(refused, answer);
     // The queued child never starts, even once the one that found it has ended.
-    assert!(wait_until(Duration::from_secs(10), || f
-        .subagents
-        .finished()
-        .len()
-        == 1));
+    assert!(f.subagents.wait_for_finished(1, SURE));
     assert_eq!(lock(&f.seen.starts).len(), 2);
     let running: Vec<String> = f
         .subagents
@@ -654,7 +669,7 @@ fn a_child_that_finds_its_agent_signed_out_ends_its_parents_work_without_a_repor
         .collect();
     assert_eq!(running, ["Reviewer (reviewer-1)"]);
     // The parent's side stops the rest.
-    f.subagents.close(Duration::from_millis(500));
+    f.subagents.close(SURE);
     assert_eq!(lock(&f.seen.starts).len(), 2);
     let changes = f.changes();
     assert!(
@@ -692,11 +707,7 @@ fn a_child_whose_session_wont_open_for_a_sign_in_ends_its_parents_work_too() {
             message: "Not logged in".to_owned(),
         })
     );
-    assert!(wait_until(Duration::from_secs(10), || f
-        .subagents
-        .finished()
-        .len()
-        == 1));
+    assert!(f.subagents.wait_for_finished(1, SURE));
     let finished = f.subagents.finished();
     assert_eq!(finished[0].1.outcome, ChildOutcome::Failed);
     assert_eq!(finished[0].1.text, "Reviewer couldn't start: Not logged in");
@@ -729,9 +740,11 @@ fn stop_ends_running_and_queued_children_and_nothing_more_starts() {
     let f = fixture(1, Duration::from_secs(10));
     let running = f.start("delegate_to_reviewer", "hold");
     let queued = f.start("delegate_to_test_writer", "hold");
-    assert!(wait_until(Duration::from_secs(10), || lock(&f.seen.starts)
-        .len()
-        == 1));
+    // Stop finds its turn running.
+    assert!(
+        f.seen
+            .wait_until(SURE, || f.seen.holding.load(Ordering::SeqCst))
+    );
     f.subagents.stop(Duration::from_secs(5));
     // The queued one reports at once, the running one once its turn has stopped.
     let mut answer = f.wait(&[&running, &queued]);
@@ -772,10 +785,12 @@ fn stop_ends_running_and_queued_children_and_nothing_more_starts() {
 fn closing_after_the_parents_turn_stops_the_children_nobody_waited_for() {
     let f = fixture(4, Duration::from_secs(10));
     f.start("delegate_to_reviewer", "hold");
-    assert!(wait_until(Duration::from_secs(10), || lock(&f.seen.starts)
-        .len()
-        == 1));
-    f.subagents.close(Duration::from_millis(500));
+    assert!(
+        f.seen
+            .wait_until(SURE, || f.seen.holding.load(Ordering::SeqCst))
+    );
+    // Its turn ends on the cancel, well within the grace.
+    f.subagents.close(SURE);
     let finished = f.subagents.finished();
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].1.outcome, ChildOutcome::Stopped);
@@ -786,18 +801,13 @@ fn closing_after_the_parents_turn_stops_the_children_nobody_waited_for() {
 fn a_child_that_doesnt_end_once_its_session_is_closed_is_stopped_and_what_it_used_counts() {
     let f = fixture(4, Duration::from_secs(10));
     let id = f.start("delegate_to_reviewer", "stuck");
-    assert!(wait_until(Duration::from_secs(10), || f
-        .seen
-        .reported
-        .load(Ordering::SeqCst)));
-    let began = Instant::now();
-    // Twice the grace for it to end, the grace again once its session is closed, then given up.
-    f.subagents.close(Duration::from_millis(200));
     assert!(
-        began.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        began.elapsed()
+        f.seen
+            .wait_until(SURE, || f.seen.reported.load(Ordering::SeqCst))
     );
+    // Twice the grace for it to end, the grace again once its session is closed, then given up:
+    // at once, without a grace.
+    f.subagents.close(Duration::ZERO);
     assert!(*lock(&f.seen.closes) >= 1, "its session was closed");
     assert!(!f.seen.unstuck.load(Ordering::SeqCst));
     assert!(f.subagents.running().is_empty());
@@ -825,12 +835,9 @@ fn a_child_that_doesnt_end_once_its_session_is_closed_is_stopped_and_what_it_use
     assert_eq!(f.changes(), said);
 
     // Its turn ending after all changes nothing: it stays stopped, said once and counted once.
-    f.seen.release.store(true, Ordering::SeqCst);
-    assert!(wait_until(Duration::from_secs(10), || f
-        .seen
-        .unstuck
-        .load(Ordering::SeqCst)));
-    std::thread::sleep(Duration::from_millis(200));
+    f.seen.set(&f.seen.release);
+    f.subagents.join_children();
+    assert!(f.seen.unstuck.load(Ordering::SeqCst));
     assert_eq!(f.changes(), said);
     assert_eq!(f.subagents.finished(), finished);
 }
@@ -841,11 +848,11 @@ fn a_child_that_doesnt_end_once_its_session_is_closed_is_stopped_and_what_it_use
 fn a_child_given_up_on_before_it_reported_its_tokens_says_so() {
     let f = fixture(4, Duration::from_secs(10));
     f.start("delegate_to_reviewer", "stuck quietly");
-    assert!(wait_until(Duration::from_secs(10), || f
-        .seen
-        .reported
-        .load(Ordering::SeqCst)));
-    f.subagents.close(Duration::from_millis(200));
+    assert!(
+        f.seen
+            .wait_until(SURE, || f.seen.reported.load(Ordering::SeqCst))
+    );
+    f.subagents.close(Duration::ZERO);
     let finished = f.subagents.finished();
     let [(_, report)] = finished.as_slice() else {
         panic!("{finished:?}");
@@ -854,11 +861,9 @@ fn a_child_given_up_on_before_it_reported_its_tokens_says_so() {
     assert_eq!(report.usage, None);
     assert!(report.tokens_unreported);
 
-    f.seen.release.store(true, Ordering::SeqCst);
-    assert!(wait_until(Duration::from_secs(10), || f
-        .seen
-        .unstuck
-        .load(Ordering::SeqCst)));
+    f.seen.set(&f.seen.release);
+    f.subagents.join_children();
+    assert!(f.seen.unstuck.load(Ordering::SeqCst));
 }
 
 /// The parent's session options: a model option offering `big-model` (Big) and `fast-model`

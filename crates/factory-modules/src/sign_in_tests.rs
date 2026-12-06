@@ -3,9 +3,12 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use factory_acp::{
@@ -29,7 +32,10 @@ use factory_module_api::{
 };
 use serde_json::json;
 
-use crate::{HostError, ModuleHost, ModuleHostConfig, lock};
+use crate::{FakeClock, HostError, ModuleHost, ModuleHostConfig, lock, tests::Latch};
+
+/// How long a test waits for what it's sure comes before it fails.
+const SURE: Duration = Duration::from_secs(10);
 
 const GOOGLE_URL: &str = "https://accounts.google.com/o/oauth2/auth?client_id=agy&state=1";
 const CLAUDE_URL: &str = "https://claude.ai/oauth/authorize?code=true";
@@ -265,6 +271,8 @@ struct Fixture {
     fake: FakeAcpAgent,
     /// The pages the host opened in the "browser".
     opened: Arc<Mutex<Vec<String>>>,
+    /// What the host's sign-ins read their timeouts by.
+    clock: FakeClock,
 }
 
 impl Fixture {
@@ -282,9 +290,18 @@ impl Fixture {
 }
 
 fn start(id: &'static str, provider: Arc<dyn AgentProvider>, grace: Duration) -> ModuleHost {
+    start_configured(id, provider, |config| config.with_sign_in_stop_grace(grace))
+}
+
+/// [`start`], with the host's configuration set by `configure`.
+fn start_configured(
+    id: &'static str,
+    provider: Arc<dyn AgentProvider>,
+    configure: impl FnOnce(ModuleHostConfig) -> ModuleHostConfig,
+) -> ModuleHost {
     let home = tempfile::tempdir().unwrap();
     let host = ModuleHost::start(
-        ModuleHostConfig::new(home.path().join("modules")).with_sign_in_stop_grace(grace),
+        configure(ModuleHostConfig::new(home.path().join("modules"))),
         vec![Arc::new(OneAgent { id, provider })],
     );
     assert!(host.failures().is_empty(), "{:?}", host.failures());
@@ -310,32 +327,36 @@ fn fixture(agent: Agent, behave: impl FnOnce(FakeAcpAgent) -> FakeAcpAgent) -> F
         codex_home: home.path().join("codex-home"),
         user_auth_file: home.path().join("user/.codex/auth.json"),
     });
-    let host = start(agent.id(), provider, Duration::from_secs(5));
+    let clock = FakeClock::new();
+    let host = start_configured(agent.id(), provider, |config| {
+        config
+            .with_sign_in_stop_grace(Duration::from_secs(5))
+            .with_clock(clock.clone())
+    });
     let opened = with_opener(&host);
     Fixture {
         home,
         host,
         fake,
         opened,
+        clock,
     }
 }
 
-/// Waits for the agent's sign-in to show something that `ready` likes.
-fn wait_for_progress(
+/// The agent's sign-in as it stands once it has passed on to `events` an event that `shown`
+/// likes: a sign-in keeps what it shows before passing it on.
+fn progress_once_shown(
     host: &ModuleHost,
     provider: &str,
-    ready: impl Fn(&crate::SignInProgress) -> bool,
+    events: &RecordingAuthEvents,
+    shown: impl Fn(&AuthEvent) -> bool,
 ) -> crate::SignInProgress {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(progress) = host.sign_in_progress(provider)
-            && ready(&progress)
-        {
-            return progress;
-        }
-        assert!(Instant::now() < deadline, "the sign-in never got there");
-        thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        events.wait_for_event(shown, SURE).is_some(),
+        "the sign-in never got there"
+    );
+    host.sign_in_progress(provider)
+        .expect("the sign-in has ended")
 }
 
 #[test]
@@ -410,16 +431,19 @@ fn cancel_stops_codexs_browser_login_and_frees_the_agent_for_another_sign_in() {
         fake.with_auth(codex::BROWSER_LOGIN, AuthBehavior::UntilCancelled)
     });
     let host = &fixture.host;
+    let events = RecordingAuthEvents::new();
     let result = thread::scope(|scope| {
         let signing_in = scope.spawn(|| {
             host.sign_in(
                 "codex",
                 SignInRequest::new(codex::BROWSER_LOGIN),
-                &RecordingAuthEvents::new(),
+                &events,
                 &CancelToken::new(),
             )
         });
-        let progress = wait_for_progress(host, "codex", |progress| progress.message().is_some());
+        let progress = progress_once_shown(host, "codex", &events, |event| {
+            matches!(event, AuthEvent::Status { .. })
+        });
         assert_eq!(progress.method_id, codex::BROWSER_LOGIN);
         assert!(!progress.stopping);
         assert!(progress.time_left() > Duration::from_secs(60));
@@ -500,20 +524,31 @@ fn an_abandoned_sign_in_times_out_and_is_cancelled() {
             AuthBehavior::prints_url_and_waits(GOOGLE_URL),
         )
     });
-    let started = Instant::now();
-    let result = fixture.host.sign_in(
-        "antigravity",
-        SignInRequest::new(antigravity::GOOGLE_LOGIN).with_timeout_secs(1),
-        &RecordingAuthEvents::new(),
-        &CancelToken::new(),
-    );
+    let events = RecordingAuthEvents::new();
+    let result = thread::scope(|scope| {
+        let signing_in = scope.spawn(|| {
+            fixture.host.sign_in(
+                "antigravity",
+                SignInRequest::new(antigravity::GOOGLE_LOGIN).with_timeout_secs(1),
+                &events,
+                &CancelToken::new(),
+            )
+        });
+        // Once its page is shown, nothing more comes for the timeout.
+        assert!(
+            events
+                .wait_for_event(|event| matches!(event, AuthEvent::OpenUrl { .. }), SURE)
+                .is_some()
+        );
+        fixture.clock.advance(Duration::from_secs(1));
+        signing_in.join().unwrap()
+    });
     assert_eq!(
         result.unwrap_err(),
         HostError::Agent(AgentError::Timeout {
             after_secs: Some(1)
         })
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
     assert!(
         fixture
             .fake
@@ -531,16 +566,20 @@ fn quitting_stops_a_sign_in() {
         )
     });
     let host = &fixture.host;
+    let events = RecordingAuthEvents::new();
     let result = thread::scope(|scope| {
         let signing_in = scope.spawn(|| {
             host.sign_in(
                 "claude",
                 SignInRequest::new(claude::SUBSCRIPTION_LOGIN),
-                &RecordingAuthEvents::new(),
+                &events,
                 &CancelToken::new(),
             )
         });
-        wait_for_progress(host, "claude", |progress| progress.url().is_some());
+        let progress = progress_once_shown(host, "claude", &events, |event| {
+            matches!(event, AuthEvent::OpenUrl { .. })
+        });
+        assert!(progress.url().is_some());
         host.shutdown();
         signing_in.join().unwrap()
     });
@@ -612,66 +651,83 @@ fn signing_out_of_a_linked_codex_login_only_unlinks_it() {
 
 #[test]
 fn a_module_that_ignores_cancel_is_left_behind() {
-    let stopped = Arc::new(Mutex::new(None::<Instant>));
-    let record = Arc::clone(&stopped);
-    let script: Arc<Script> = Arc::new(move |_request, events, _cancel| {
-        events.emit(AuthEvent::Status {
-            message: "Waiting forever".into(),
-        });
-        thread::sleep(Duration::from_secs(3));
-        *lock(&record) = Some(Instant::now());
-        Ok(AuthStatus::signed_in())
-    });
+    // Deaf to Cancel, it goes on until the test ends.
+    let release = Arc::new(Latch::default());
+    let ended = Arc::new(AtomicU32::new(0));
+    let script: Arc<Script> = {
+        let release = Arc::clone(&release);
+        let ended = Arc::clone(&ended);
+        Arc::new(move |_request, events, _cancel| {
+            events.emit(AuthEvent::Status {
+                message: "Waiting forever".into(),
+            });
+            release.wait_timeout(SURE);
+            ended.fetch_add(1, Ordering::SeqCst);
+            Ok(AuthStatus::signed_in())
+        })
+    };
     let host = start(
         "scripted",
-        Arc::new(Scripted(script)),
+        Arc::new(Scripted(Arc::clone(&script))),
         Duration::from_millis(200),
     );
     let host = &host;
-    let started = Instant::now();
+    let events = RecordingAuthEvents::new();
     let result = thread::scope(|scope| {
         let signing_in = scope.spawn(|| {
             host.sign_in(
                 "scripted",
                 SignInRequest::new("browser"),
-                &RecordingAuthEvents::new(),
+                &events,
                 &CancelToken::new(),
             )
         });
-        let progress = wait_for_progress(host, "scripted", |progress| progress.message().is_some());
+        let progress = progress_once_shown(host, "scripted", &events, |event| {
+            matches!(event, AuthEvent::Status { .. })
+        });
         assert_eq!(progress.message(), Some("Waiting forever"));
         host.cancel_sign_in("scripted");
         assert!(host.sign_in_progress("scripted").unwrap().stopping);
         signing_in.join().unwrap()
     });
     assert_eq!(result.unwrap_err(), HostError::Agent(AgentError::Cancelled));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
-    assert!(lock(&stopped).is_none(), "the module is still going");
+    assert_eq!(ended.load(Ordering::SeqCst), 0, "the module is still going");
     assert!(!host.is_signing_in("scripted"));
 
-    // The timeout leaves it behind the same way.
-    let started = Instant::now();
-    let result = host.sign_in(
-        "scripted",
-        SignInRequest::new("browser").with_timeout_secs(1),
-        &RecordingAuthEvents::new(),
-        &CancelToken::new(),
-    );
+    // The timeout leaves it behind the same way: here once the clock has passed it, with no grace
+    // after it.
+    let clock = FakeClock::new();
+    let host = start_configured("scripted", Arc::new(Scripted(script)), |config| {
+        config
+            .with_sign_in_stop_grace(Duration::ZERO)
+            .with_clock(clock.clone())
+    });
+    let events = RecordingAuthEvents::new();
+    let result = thread::scope(|scope| {
+        let signing_in = scope.spawn(|| {
+            host.sign_in(
+                "scripted",
+                SignInRequest::new("browser").with_timeout_secs(1),
+                &events,
+                &CancelToken::new(),
+            )
+        });
+        assert!(
+            events
+                .wait_for_event(|event| matches!(event, AuthEvent::Status { .. }), SURE)
+                .is_some()
+        );
+        clock.advance(Duration::from_secs(1));
+        signing_in.join().unwrap()
+    });
     assert_eq!(
         result.unwrap_err(),
         HostError::Agent(AgentError::Timeout {
             after_secs: Some(1)
         })
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    assert_eq!(ended.load(Ordering::SeqCst), 0, "the module is still going");
+    release.open();
 }
 
 #[test]

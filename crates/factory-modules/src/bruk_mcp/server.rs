@@ -13,11 +13,11 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use factory_module_api::{
@@ -91,8 +91,11 @@ impl BrukMcpHost {
             closed: AtomicBool::new(false),
             calls: CancelToken::new(),
             connections: Mutex::new(HashMap::new()),
+            disconnected: Condvar::new(),
             next_connection: AtomicU64::new(1),
             unauthenticated: AtomicUsize::new(0),
+            active_calls: Mutex::new(0),
+            calls_done: Condvar::new(),
         });
         let accepting = Arc::clone(&shared);
         thread::Builder::new()
@@ -247,6 +250,7 @@ impl BrukMcpEndpoint {
         shared.calls.cancel();
         let connections: Vec<UnixStream> =
             lock(&shared.connections).drain().map(|(_, c)| c).collect();
+        shared.disconnected.notify_all();
         for connection in &connections {
             let _ = connection.shutdown(Shutdown::Both);
         }
@@ -259,6 +263,53 @@ impl BrukMcpEndpoint {
             shared.label,
             connections.len()
         );
+    }
+}
+
+impl BrukMcpEndpoint {
+    /// Waits up to `timeout` until no relay is connected, nor any connection waiting for the
+    /// token, and says whether that's so: a relay that has gone is let go of a moment later, on the
+    /// thread that served it. For tests that connect again.
+    pub(crate) fn wait_until_disconnected(&self, timeout: Duration) -> bool {
+        let shared = &self.shared;
+        let deadline = Instant::now() + timeout;
+        let mut connections = lock(&shared.connections);
+        loop {
+            if connections.is_empty() && shared.unauthenticated.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            connections = shared
+                .disconnected
+                .wait_timeout(connections, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Waits up to `timeout` until no call of the tools runs, its answer sent or left unsent once
+    /// cancelled, and says whether that's so. For tests that check what a call answered.
+    pub(crate) fn wait_until_calls_done(&self, timeout: Duration) -> bool {
+        let shared = &self.shared;
+        let deadline = Instant::now() + timeout;
+        let mut active = lock(&shared.active_calls);
+        loop {
+            if *active == 0 {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            active = shared
+                .calls_done
+                .wait_timeout(active, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 }
 
@@ -279,9 +330,36 @@ struct Endpoint {
     calls: CancelToken,
     /// The connection that sent the token, to end when the socket closes: one at a time.
     connections: Mutex<HashMap<u64, UnixStream>>,
+    /// Woken, with `connections` locked, as a connection goes, served or waiting for the token.
+    disconnected: Condvar,
     next_connection: AtomicU64,
     /// How many connections are waiting for the token ([`MAX_UNAUTHENTICATED`] at most).
     unauthenticated: AtomicUsize,
+    /// How many calls of the tools run, from when they're read until they're answered (or not,
+    /// once cancelled).
+    active_calls: Mutex<usize>,
+    /// Woken as the last call running ends.
+    calls_done: Condvar,
+}
+
+/// A call of the tools that runs, counted in [`Endpoint::active_calls`] until it's dropped.
+struct ActiveCall(Arc<Endpoint>);
+
+impl ActiveCall {
+    fn new(endpoint: &Arc<Endpoint>) -> Self {
+        *lock(&endpoint.active_calls) += 1;
+        Self(Arc::clone(endpoint))
+    }
+}
+
+impl Drop for ActiveCall {
+    fn drop(&mut self) {
+        let mut active = lock(&self.0.active_calls);
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.0.calls_done.notify_all();
+        }
+    }
 }
 
 /// A connection waiting for the token, counted in [`Endpoint::unauthenticated`] until it's
@@ -304,6 +382,9 @@ impl Unauthenticated {
 impl Drop for Unauthenticated {
     fn drop(&mut self) {
         self.0.unauthenticated.fetch_sub(1, Ordering::SeqCst);
+        // Locked, so a wait can't miss it between its look and its waiting.
+        let _connections = lock(&self.0.connections);
+        self.0.disconnected.notify_all();
     }
 }
 
@@ -411,6 +492,7 @@ fn serve(stream: UnixStream, endpoint: &Arc<Endpoint>, waiting: Unauthenticated)
         call.cancel();
     }
     lock(&endpoint.connections).remove(&id);
+    endpoint.disconnected.notify_all();
     log::debug!(target: "bruk::modules", "{} bruk_mcp.disconnected id={id}", endpoint.label);
 }
 
@@ -528,11 +610,14 @@ impl Connection {
         let cancel = CancelToken::new();
         let key = id.to_string();
         lock(&self.calls).insert(key.clone(), cancel.clone());
+        // Counted until the call has answered, or seen that it was cancelled.
+        let active = ActiveCall::new(endpoint);
         let connection = Arc::clone(self);
         let endpoint = Arc::clone(endpoint);
         let answer_to = id.clone();
         let id = id.clone();
         let run = move || {
+            let _active = active;
             let closing = endpoint.calls.on_cancel({
                 let cancel = cancel.clone();
                 move || cancel.cancel()

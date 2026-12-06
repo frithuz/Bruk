@@ -3,12 +3,12 @@
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use factory_config::mcp::{McpServerDef, McpTransport, ResolvedMcpServer, ResolvedMcpSet};
@@ -34,8 +34,8 @@ use factory_types::{McpOrigin, ProjectMcpFile};
 use serde_json::json;
 
 use crate::{
-    BrukTool, BrukToolCall, BrukTools, HostError, HostSession, MAX_REFUSAL_RECOVERIES, McpRelay,
-    MemorySettings, ModuleHost, ModuleHostConfig, ModuleHostSlot, SessionEnvironment,
+    BrukTool, BrukToolCall, BrukTools, FakeClock, HostError, HostSession, MAX_REFUSAL_RECOVERIES,
+    McpRelay, MemorySettings, ModuleHost, ModuleHostConfig, ModuleHostSlot, SessionEnvironment,
     SessionRequest, SettingsBackend, TurnError, lock, session::QUIET_STOP_GRACE, workspace,
 };
 
@@ -45,9 +45,40 @@ const SECRET: &str = "lin_api_SECRET0123456789";
 struct Turn<'a> {
     callbacks: &'a dyn AgentSessionCallbacks,
     cancel: &'a CancelToken,
+    /// How many times the agent's sessions were asked to cancel, which a turn can wait on.
+    cancels: &'a Cancels,
     /// 1 for the session's first prompt.
     number: u32,
     working_dir: &'a Path,
+}
+
+/// How many times an agent's sessions were asked to cancel their turn.
+#[derive(Default)]
+struct Cancels {
+    count: Mutex<u32>,
+    changed: Condvar,
+}
+
+impl Cancels {
+    fn load(&self) -> u32 {
+        *lock(&self.count)
+    }
+
+    fn add(&self) {
+        *lock(&self.count) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits up to `limit` for there to have been more than `before`, and says whether there were.
+    fn wait_past(&self, before: u32, limit: Duration) -> bool {
+        let count = lock(&self.count);
+        *self
+            .changed
+            .wait_timeout_while(count, limit, |count| *count <= before)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            > before
+    }
 }
 
 type Script = dyn Fn(&Turn<'_>) -> Result<PromptOutcome, AgentError> + Send + Sync;
@@ -61,10 +92,19 @@ struct FakeAgent {
     starts: Mutex<Vec<SessionStartRequest>>,
     prompts: Arc<Mutex<Vec<PromptRequest>>>,
     /// The processes started when sessions opened, which a script can watch too.
-    children: Arc<Mutex<Vec<Box<dyn PipedProcess>>>>,
+    children: Arc<Mutex<Vec<Arc<dyn PipedProcess>>>>,
     status_calls: AtomicU32,
+    /// Holds the first status check until the test lets it go.
+    first_status: Mutex<Option<StatusGate>>,
     /// How many times a session's turn was cancelled.
-    cancels: Arc<AtomicU32>,
+    cancels: Arc<Cancels>,
+}
+
+/// Holds a status check ([`FakeAgent::first_status`]): says when it has started, and returns
+/// once let go of.
+struct StatusGate {
+    started: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
 }
 
 impl FakeAgent {
@@ -90,6 +130,7 @@ impl FakeAgent {
             prompts: Arc::default(),
             children: Arc::default(),
             status_calls: AtomicU32::new(0),
+            first_status: Mutex::new(None),
             cancels: Arc::default(),
         }
     }
@@ -106,8 +147,14 @@ impl AgentProvider for FakeAgent {
 
     fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
         let call = self.status_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        if call == 1 {
-            thread::sleep(Duration::from_millis(300));
+        let gate = if call == 1 {
+            lock(&self.first_status).take()
+        } else {
+            None
+        };
+        if let Some(gate) = gate {
+            gate.started.send(()).unwrap();
+            let _ = gate.release.recv();
         }
         Ok(AgentStatus::new(
             InstallStatus::installed(format!("1.{call}")),
@@ -127,7 +174,7 @@ impl AgentProvider for FakeAgent {
             spec.args = vec!["30".into()];
             spec.env_mode = ProcessEnvMode::Session(request.env_token.clone());
             let child = ctx.process().spawn_piped(spec, cancel)?;
-            lock(&self.children).push(child);
+            lock(&self.children).push(Arc::from(child));
         }
         let working_dir = request.working_dir.clone();
         lock(&self.starts).push(request);
@@ -150,7 +197,7 @@ struct FakeSession {
     number: AtomicU32,
     working_dir: PathBuf,
     closed: AtomicBool,
-    cancels: Arc<AtomicU32>,
+    cancels: Arc<Cancels>,
 }
 
 impl AgentSession for FakeSession {
@@ -168,13 +215,14 @@ impl AgentSession for FakeSession {
         (self.script)(&Turn {
             callbacks: self.callbacks.as_ref(),
             cancel,
+            cancels: &self.cancels,
             number,
             working_dir: &self.working_dir,
         })
     }
 
     fn cancel(&self) -> Result<(), AgentError> {
-        self.cancels.fetch_add(1, Ordering::SeqCst);
+        self.cancels.add();
         Ok(())
     }
 
@@ -243,6 +291,39 @@ fn end_turn(_: &Turn<'_>) -> Result<PromptOutcome, AgentError> {
     Ok(PromptOutcome::new(StopReason::EndTurn))
 }
 
+/// Opened once, and waited on until it is by as many threads as like.
+#[derive(Default)]
+pub(crate) struct Latch {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Latch {
+    pub(crate) fn open(&self) {
+        *lock(&self.open) = true;
+        self.opened.notify_all();
+    }
+
+    pub(crate) fn wait(&self) {
+        let open = lock(&self.open);
+        drop(
+            self.opened
+                .wait_while(open, |open| !*open)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    /// Waits up to `limit` for it to open, and says whether it has.
+    pub(crate) fn wait_timeout(&self, limit: Duration) -> bool {
+        let open = lock(&self.open);
+        *self
+            .opened
+            .wait_timeout_while(open, limit, |open| !*open)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
+}
+
 struct Fixture {
     home: tempfile::TempDir,
     host: ModuleHost,
@@ -263,8 +344,12 @@ fn host_configured(
     let module = FakeModule::new("bruk.fake", agent);
     let agent = Arc::clone(&module.agents[0]);
     let shutdowns = Arc::clone(&module.shutdowns);
+    // Throwaway copies go in the test's own place, which no other test's host sweeps.
     let host = ModuleHost::start(
-        configure(ModuleHostConfig::new(home.path().join("modules"))),
+        configure(
+            ModuleHostConfig::new(home.path().join("modules"))
+                .with_copies_dir(home.path().join("copies")),
+        ),
         vec![Arc::new(module)],
     );
     assert!(host.failures().is_empty(), "{:?}", host.failures());
@@ -2394,11 +2479,10 @@ fn copies_a_bruk_that_has_ended_left_go_as_the_host_starts() {
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
     init_repo(&repo);
-    // A process's folder as one that has ended leaves it: a copy, and a lock held by nobody, old
-    // enough. The lock goes in last, as hosts that other tests start sweep the same place.
-    let folder = std::env::temp_dir()
-        .join(workspace::COPIES_DIR)
-        .join(format!("1-{}", uuid::Uuid::new_v4().simple()));
+    // A host's folder as one that has ended leaves it: a copy, and a lock held by nobody, old
+    // enough. In a place of the test's own, which the host is given.
+    let copies = dir.path().join("copies");
+    let folder = copies.join(format!("1-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&folder).unwrap();
     let copy = folder.join("repo-12345678");
     git(
@@ -2417,11 +2501,10 @@ fn copies_a_bruk_that_has_ended_left_go_as_the_host_starts() {
         .set_modified(std::time::SystemTime::now() - workspace::SWEEP_MIN_AGE * 2)
         .unwrap();
 
-    let _f = host_with(FakeAgent::new(
-        "fake",
-        AgentCapabilities::new(),
-        Arc::new(end_turn),
-    ));
+    let _f = host_configured(
+        FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn)),
+        |config| config.with_copies_dir(&copies),
+    );
     assert!(!folder.exists(), "{}", folder.display());
     assert_eq!(worktrees(&repo), 1);
 }
@@ -2431,13 +2514,13 @@ fn copies_a_bruk_that_has_ended_left_go_as_the_host_starts() {
 /// the session still open (BRUK-150).
 #[test]
 fn a_copy_goes_when_bruk_gives_up_on_its_session_and_as_the_host_shuts_down() {
-    let release = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Latch::default());
     let held = Arc::clone(&release);
+    let (started_tx, started) = mpsc::channel();
     let script: Arc<Script> = Arc::new(move |_turn: &Turn<'_>| {
         // A turn that won't end, whatever it's told, until the test lets it.
-        while !held.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(10));
-        }
+        started_tx.send(()).unwrap();
+        held.wait();
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
     let f = host_with(FakeAgent::new("fake", AgentCapabilities::new(), script));
@@ -2461,15 +2544,13 @@ fn a_copy_goes_when_bruk_gives_up_on_its_session_and_as_the_host_shuts_down() {
             let _ = stuck.prompt(PromptRequest::text("go"), &CancelToken::new());
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while lock(&f.agent.prompts).is_empty() {
-        assert!(Instant::now() < deadline, "the turn never started");
-        thread::sleep(Duration::from_millis(10));
-    }
+    started
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the turn never started");
     assert!(first.exists());
     stuck.close();
     assert!(!first.exists(), "{}", first.display());
-    release.store(true, Ordering::SeqCst);
+    release.open();
     turn.join().unwrap();
 
     // One still open as the host shuts down.
@@ -2635,14 +2716,10 @@ fn sessions_pass_the_environment_by_token_and_closing_stops_their_processes() {
 
     session.close();
     let child = lock(&f.agent.children).pop().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while child.try_wait().unwrap().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "closing the session left its process running"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        ends_within(&child, Duration::from_secs(10)),
+        "closing the session left its process running"
+    );
     assert!(
         f.host
             .shared
@@ -2704,7 +2781,7 @@ fn quitting_cancels_every_open_session_and_leaves_closing_them_to_shutdown() {
 
     // Each session still open is asked to stop its turn, once, and stays open.
     assert_eq!(slot.cancel_all_sessions(), 2);
-    assert_eq!(agent.cancels.load(Ordering::SeqCst), 2);
+    assert_eq!(agent.cancels.load(), 2);
     assert!(!first.is_closed() && !second.is_closed());
 
     slot.shutdown();
@@ -2721,17 +2798,28 @@ fn quitting_stops_the_processes_of_an_agent_that_cant_cancel() {
     let (session, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
 
     assert_eq!(f.host.cancel_all_sessions(), 1);
-    assert_eq!(f.agent.cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(f.agent.cancels.load(), 0);
     let child = lock(&f.agent.children).pop().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while child.try_wait().unwrap().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "quitting left the agent's process running"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        ends_within(&child, Duration::from_secs(10)),
+        "quitting left the agent's process running"
+    );
     assert!(!session.is_closed());
+}
+
+/// Whether `child` ends within `limit`. One that doesn't is stopped, so a failing test doesn't
+/// leave it running.
+fn ends_within(child: &Arc<dyn PipedProcess>, limit: Duration) -> bool {
+    let (tx, rx) = mpsc::channel();
+    let waiting = Arc::clone(child);
+    thread::spawn(move || {
+        let _ = tx.send(waiting.wait());
+    });
+    let ended = rx.recv_timeout(limit).is_ok();
+    if !ended {
+        let _ = child.terminate();
+    }
+    ended
 }
 
 #[test]
@@ -2741,13 +2829,20 @@ fn status_answers_superseded_by_newer_requests_are_dropped() {
         AgentCapabilities::new(),
         Arc::new(end_turn),
     ));
+    // The first check is held until the newer one has answered.
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    *lock(&f.agent.first_status) = Some(StatusGate {
+        started: started_tx,
+        release: release_rx,
+    });
     let (tx, rx) = mpsc::channel();
     let first = tx.clone();
     let slow = f
         .host
         .refresh_status("fake", move |status| first.send(status).unwrap())
         .unwrap();
-    thread::sleep(Duration::from_millis(50));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
     let fast = f
         .host
         .refresh_status("fake", move |status| tx.send(status).unwrap())
@@ -2755,54 +2850,69 @@ fn status_answers_superseded_by_newer_requests_are_dropped() {
     assert!(fast > slow);
     let answer = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     assert_eq!(answer.install.usable_version(), Some("1.2"));
+    release.send(()).unwrap();
+    // Once the older check has ended, its callback is dropped without being called, and with it
+    // the last sender.
     assert!(
-        rx.recv_timeout(Duration::from_millis(600)).is_err(),
+        matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ),
         "the older answer arrived too"
     );
 }
+
+/// How long a fake turn waits for what its test is sure comes, such as the host's cancel, before it
+/// gives up, so that a test that fails ends.
+const SURE: Duration = Duration::from_secs(10);
 
 /// A turn whose agent sends nothing for the session's quiet timeout is cancelled by the host
 /// (BRUK-116), and the session says so until its next turn. A session opened from a clone of the
 /// request shares its clock, so what it does keeps the first session's turn going.
 #[test]
 fn a_turn_that_goes_quiet_is_cancelled_unless_a_session_sharing_its_clock_is_busy() {
-    let cancels = Arc::new(AtomicU32::new(0));
-    let seen = Arc::clone(&cancels);
+    let limit = Duration::from_millis(200);
+    let clock = FakeClock::new();
+    let time = clock.clone();
+    let (started_tx, started) = mpsc::channel();
     let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
-        // The other session is busy for four times the quiet timeout.
+        // The other session is busy for four times the quiet timeout, never quiet for more than
+        // half of it.
         if turn.working_dir.ends_with("child") {
             for _ in 0..8 {
                 turn.callbacks.on_event(AgentEvent::thought("Still at it."));
-                thread::sleep(Duration::from_millis(100));
+                time.advance(limit / 2);
             }
             return Ok(PromptOutcome::new(StopReason::EndTurn));
         }
+        let before = turn.cancels.load();
         turn.callbacks.on_event(AgentEvent::message("Working."));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let before = seen.load(Ordering::SeqCst);
-        while seen.load(Ordering::SeqCst) == before && Instant::now() < deadline {
-            if turn.cancel.is_cancelled() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
+        if turn.number == 1 {
+            // Then nothing, for the quiet timeout.
+            time.advance(limit);
+        } else {
+            // The other session's turn starts.
+            started_tx.send(()).unwrap();
         }
+        turn.cancels.wait_past(before, SURE);
         Ok(PromptOutcome::new(StopReason::Cancelled))
     });
-    let mut agent = FakeAgent::new("fake", AgentCapabilities::new().with_cancel(true), script);
-    agent.cancels = Arc::clone(&cancels);
-    let f = host_with(agent);
-    let limit = Duration::from_millis(200);
-    let request = request(&f, SandboxMode::WorkspaceWrite).with_quiet_timeout(limit);
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new().with_cancel(true),
+        script,
+    ));
+    let request = request(&f, SandboxMode::WorkspaceWrite)
+        .with_quiet_timeout(limit)
+        .with_clock(clock.clone());
     let (session, _) = open(&f, request.clone());
 
-    let started = Instant::now();
     let outcome = session
         .prompt(PromptRequest::text("go"), &CancelToken::new())
         .unwrap();
     assert_eq!(outcome.stop_reason, StopReason::Cancelled);
     assert_eq!(session.went_quiet(), Some(limit));
-    assert_eq!(cancels.load(Ordering::SeqCst), 1);
-    assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+    assert_eq!(f.agent.cancels.load(), 1);
 
     // Another session opened from a clone of the request, as a subagent's is, keeps the clock
     // going while it sends events; once it stops, the first session's turn goes quiet.
@@ -2811,24 +2921,26 @@ fn a_turn_that_goes_quiet_is_cancelled_unless_a_session_sharing_its_clock_is_bus
     child.working_dir = f.home.path().join("child");
     std::fs::create_dir_all(&child.working_dir).unwrap();
     let (child, _) = open(&f, child);
+    let agent = Arc::clone(&f.agent);
     let busy = thread::spawn(move || {
+        started.recv_timeout(SURE).unwrap();
         child
             .prompt(PromptRequest::text("dig"), &CancelToken::new())
             .unwrap();
         assert_eq!(child.went_quiet(), None);
+        assert_eq!(
+            agent.cancels.load(),
+            1,
+            "the busy session didn't keep it going"
+        );
+        clock.advance(limit);
     });
-    let started = Instant::now();
     session
         .prompt(PromptRequest::text("go"), &CancelToken::new())
         .unwrap();
     busy.join().unwrap();
     assert_eq!(session.went_quiet(), Some(limit));
-    assert_eq!(cancels.load(Ordering::SeqCst), 2);
-    assert!(
-        started.elapsed() >= Duration::from_millis(800),
-        "{:?}",
-        started.elapsed()
-    );
+    assert_eq!(f.agent.cancels.load(), 2);
 }
 
 /// What an agent shows and asks of its calls of Bruk's own tools doesn't keep its turn from going
@@ -2837,11 +2949,13 @@ fn a_turn_that_goes_quiet_is_cancelled_unless_a_session_sharing_its_clock_is_bus
 /// agent names them. A turn calling other tools as often keeps going.
 #[test]
 fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
-    let cancels = Arc::new(AtomicU32::new(0));
-    let seen = Arc::clone(&cancels);
+    let limit = Duration::from_millis(300);
+    let clock = FakeClock::new();
+    let time = clock.clone();
     let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
-        // The first turn only waits, for up to 10 s; the second reads for 800 ms.
-        let (titles, until): (&[&str], Duration) = if turn.number == 1 {
+        // A call each quarter of the quiet timeout: the first turn only waits, until the timeout
+        // has passed; the second reads, for four times as long.
+        let (titles, calls): (&[&str], usize) = if turn.number == 1 {
             (
                 &[
                     "bruk: wait_for_subagents",
@@ -2849,21 +2963,15 @@ fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
                     "bruk_wait_for_subagents",
                     "mcp__bruk__delegate_to_helper",
                 ],
-                Duration::from_secs(10),
+                4,
             )
         } else {
-            (&["Read README.md"], Duration::from_millis(800))
+            (&["Read README.md"], 16)
         };
-        let deadline = Instant::now() + until;
-        let before = seen.load(Ordering::SeqCst);
-        let mut calls = 0;
-        while Instant::now() < deadline
-            && seen.load(Ordering::SeqCst) == before
-            && !turn.cancel.is_cancelled()
-        {
-            let id = format!("call-{}-{calls}", turn.number);
-            let title = titles[calls % titles.len()];
-            calls += 1;
+        let before = turn.cancels.load();
+        for call in 0..calls {
+            let id = format!("call-{}-{call}", turn.number);
+            let title = titles[call % titles.len()];
             turn.callbacks
                 .on_event(AgentEvent::ToolCallStarted(ToolCall::new(
                     &id,
@@ -2886,14 +2994,17 @@ fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
             turn.callbacks.on_event(AgentEvent::ToolCallUpdated(
                 ToolCallUpdate::new(&id).with_status(ToolCallStatus::InProgress),
             ));
-            thread::sleep(Duration::from_millis(50));
             turn.callbacks.on_event(AgentEvent::ToolCallUpdated(
                 ToolCallUpdate::new(&id)
                     .with_status(ToolCallStatus::Completed)
                     .with_output_text("Still running: `helper-1`."),
             ));
+            time.advance(limit / 4);
         }
-        if seen.load(Ordering::SeqCst) == before && !turn.cancel.is_cancelled() {
+        if turn.number == 1 {
+            turn.cancels.wait_past(before, SURE);
+        }
+        if turn.cancels.load() == before {
             return Ok(PromptOutcome::new(StopReason::EndTurn));
         }
         Ok(PromptOutcome::new(StopReason::Cancelled))
@@ -2905,6 +3016,7 @@ fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
             .with_mcp_stdio(true),
         script,
     );
+    let cancels = Arc::new(Cancels::default());
     agent.cancels = Arc::clone(&cancels);
     let home = tempfile::tempdir().unwrap();
     let module = FakeModule::new("bruk.fake", agent);
@@ -2918,29 +3030,26 @@ fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
     let tools = BrukTools::new(Arc::new(handler))
         .with_tool(BrukTool::new("wait_for_subagents", "Waits."))
         .with_tool(BrukTool::new("delegate_to_helper", "Starts Helper."));
-    let limit = Duration::from_millis(300);
     let request = SessionRequest::new(
         AgentProviderId::from_static("fake"),
         home.path(),
         SandboxMode::WorkspaceWrite,
     )
     .with_bruk_tools(tools)
-    .with_quiet_timeout(limit);
+    .with_quiet_timeout(limit)
+    .with_clock(clock);
     let (_events, sink) = collecting();
     let session = host
         .open_session(request, sink, &CancelToken::new())
         .unwrap();
     assert!(session.bruk_mcp_socket().is_some());
 
-    let started = Instant::now();
     let outcome = session
         .prompt(PromptRequest::text("wait"), &CancelToken::new())
         .unwrap();
     assert_eq!(outcome.stop_reason, StopReason::Cancelled);
     assert_eq!(session.went_quiet(), Some(limit));
-    assert_eq!(cancels.load(Ordering::SeqCst), 1);
-    let took = started.elapsed();
-    assert!(took >= limit && took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(cancels.load(), 1);
 
     // Its other tool calls are work.
     let outcome = session
@@ -2948,7 +3057,7 @@ fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
         .unwrap();
     assert_eq!(outcome.stop_reason, StopReason::EndTurn);
     assert_eq!(session.went_quiet(), None);
-    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(cancels.load(), 1);
 }
 
 /// Usage reports aren't work (BRUK-152): agents send one with every model response, so a turn
@@ -2956,8 +3065,10 @@ fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
 /// timeout passes, and so does one whose subagent, sharing its clock, sends only usage reports.
 #[test]
 fn usage_reports_dont_keep_a_quiet_turn_going() {
-    let cancels = Arc::new(AtomicU32::new(0));
-    let seen = Arc::clone(&cancels);
+    let limit = Duration::from_millis(300);
+    let clock = FakeClock::new();
+    let time = clock.clone();
+    let (started_tx, started) = mpsc::channel();
     let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
         let report = || {
             turn.callbacks.on_event(AgentEvent::Usage(
@@ -2967,44 +3078,45 @@ fn usage_reports_dont_keep_a_quiet_turn_going() {
                     .with_cost_micros(50_000),
             ));
         };
-        // The other session reports usage for a second and a half, and nothing else.
+        // The other session reports usage, and nothing else, a sixth of the quiet timeout apart,
+        // until the timeout has passed.
         if turn.working_dir.ends_with("child") {
-            for _ in 0..30 {
+            for _ in 0..6 {
                 report();
-                thread::sleep(Duration::from_millis(50));
+                time.advance(limit / 6);
             }
             return Ok(PromptOutcome::new(StopReason::EndTurn));
         }
-        // The first turn reports usage until the host cancels it; the second says nothing.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let before = seen.load(Ordering::SeqCst);
-        while seen.load(Ordering::SeqCst) == before
-            && !turn.cancel.is_cancelled()
-            && Instant::now() < deadline
-        {
-            if turn.number == 1 {
+        let before = turn.cancels.load();
+        if turn.number == 1 {
+            // The first turn reports usage a third of the timeout apart, until it has passed.
+            for _ in 0..3 {
                 report();
+                time.advance(limit / 3);
             }
-            thread::sleep(Duration::from_millis(50));
+        } else {
+            // The second says nothing, while the other session's turn runs.
+            started_tx.send(()).unwrap();
         }
+        turn.cancels.wait_past(before, SURE);
         Ok(PromptOutcome::new(StopReason::Cancelled))
     });
-    let mut agent = FakeAgent::new("fake", AgentCapabilities::new().with_cancel(true), script);
-    agent.cancels = Arc::clone(&cancels);
-    let f = host_with(agent);
-    let limit = Duration::from_millis(300);
-    let request = request(&f, SandboxMode::WorkspaceWrite).with_quiet_timeout(limit);
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new().with_cancel(true),
+        script,
+    ));
+    let request = request(&f, SandboxMode::WorkspaceWrite)
+        .with_quiet_timeout(limit)
+        .with_clock(clock);
     let (session, events) = open(&f, request.clone());
 
-    let started = Instant::now();
     let outcome = session
         .prompt(PromptRequest::text("go"), &CancelToken::new())
         .unwrap();
-    let took = started.elapsed();
     assert_eq!(outcome.stop_reason, StopReason::Cancelled);
     assert_eq!(session.went_quiet(), Some(limit));
-    assert_eq!(cancels.load(Ordering::SeqCst), 1);
-    assert!(took >= limit && took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(f.agent.cancels.load(), 1);
     // They still reach the sink.
     assert!(
         lock(&events)
@@ -3020,22 +3132,17 @@ fn usage_reports_dont_keep_a_quiet_turn_going() {
     std::fs::create_dir_all(&child.working_dir).unwrap();
     let (child, _) = open(&f, child);
     let reporting = thread::spawn(move || {
+        started.recv_timeout(SURE).unwrap();
         child
             .prompt(PromptRequest::text("dig"), &CancelToken::new())
             .unwrap();
     });
-    let started = Instant::now();
     session
         .prompt(PromptRequest::text("go"), &CancelToken::new())
         .unwrap();
-    let took = started.elapsed();
     reporting.join().unwrap();
     assert_eq!(session.went_quiet(), Some(limit));
-    assert_eq!(cancels.load(Ordering::SeqCst), 2);
-    assert!(
-        took >= limit && took < Duration::from_millis(1_200),
-        "{took:?}"
-    );
+    assert_eq!(f.agent.cancels.load(), 2);
 }
 
 /// Answers a wait with "still running", and says whether the subagents it stands for are running.
@@ -3058,25 +3165,17 @@ impl crate::BrukToolHandler for Waiting {
 /// between waits once its subagents have ended.
 #[test]
 fn while_subagents_run_only_the_agents_tool_calls_keep_its_turn_going() {
-    let cancels = Arc::new(AtomicU32::new(0));
-    let seen = Arc::clone(&cancels);
+    let limit = Duration::from_millis(300);
+    let clock = FakeClock::new();
+    let time = clock.clone();
     let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
         let send = |event: AgentEvent| turn.callbacks.on_event(event);
-        // The first turn waits for up to 10 s; the others for 800 ms.
-        let until = if turn.number == 1 {
-            Duration::from_secs(10)
-        } else {
-            Duration::from_millis(800)
-        };
-        let deadline = Instant::now() + until;
-        let before = seen.load(Ordering::SeqCst);
-        let mut waits = 0;
-        while Instant::now() < deadline
-            && seen.load(Ordering::SeqCst) == before
-            && !turn.cancel.is_cancelled()
-        {
-            waits += 1;
-            let id = format!("wait-{}-{waits}", turn.number);
+        // A wait each quarter of the quiet timeout: the first turn waits until the timeout has
+        // passed, the others for four times as long.
+        let waits: u64 = if turn.number == 1 { 4 } else { 16 };
+        let before = turn.cancels.load();
+        for wait in 1..=waits {
+            let id = format!("wait-{}-{wait}", turn.number);
             send(AgentEvent::ToolCallStarted(ToolCall::new(
                 &id,
                 "bruk: wait_for_subagents",
@@ -3086,7 +3185,6 @@ fn while_subagents_run_only_the_agents_tool_calls_keep_its_turn_going() {
             send(AgentEvent::Usage(
                 UsageReport::new(UsageScope::SessionTotal).with_context_used_tokens(1_000),
             ));
-            thread::sleep(Duration::from_millis(50));
             send(AgentEvent::ToolCallUpdated(
                 ToolCallUpdate::new(&id)
                     .with_status(ToolCallStatus::Completed)
@@ -3094,7 +3192,7 @@ fn while_subagents_run_only_the_agents_tool_calls_keep_its_turn_going() {
             ));
             // Claude reports usage as each model response starts and ends, Codex after each.
             send(AgentEvent::Usage(
-                UsageReport::new(UsageScope::SessionTotal).with_cost_micros(1_000 * waits),
+                UsageReport::new(UsageScope::SessionTotal).with_cost_micros(1_000 * wait),
             ));
             send(AgentEvent::thought("It may be stuck."));
             send(AgentEvent::ThoughtBoundary);
@@ -3104,7 +3202,7 @@ fn while_subagents_run_only_the_agents_tool_calls_keep_its_turn_going() {
             send(AgentEvent::message("Still waiting on helper-1\u{2026}"));
             send(AgentEvent::MessageBoundary);
             if turn.number == 2 {
-                let read = format!("read-{waits}");
+                let read = format!("read-{wait}");
                 send(AgentEvent::ToolCallStarted(ToolCall::new(
                     &read,
                     "Read README.md",
@@ -3114,57 +3212,54 @@ fn while_subagents_run_only_the_agents_tool_calls_keep_its_turn_going() {
                     ToolCallUpdate::new(&read).with_status(ToolCallStatus::Completed),
                 ));
             }
-            thread::sleep(Duration::from_millis(50));
+            time.advance(limit / 4);
         }
-        if seen.load(Ordering::SeqCst) == before && !turn.cancel.is_cancelled() {
+        if turn.number == 1 {
+            turn.cancels.wait_past(before, SURE);
+        }
+        if turn.cancels.load() == before {
             return Ok(PromptOutcome::new(StopReason::EndTurn));
         }
         Ok(PromptOutcome::new(StopReason::Cancelled))
     });
-    let mut agent = FakeAgent::new(
+    let agent = FakeAgent::new(
         "fake",
         AgentCapabilities::new()
             .with_cancel(true)
             .with_mcp_stdio(true),
         script,
     );
-    agent.cancels = Arc::clone(&cancels);
     let f = host_configured(agent, |config| {
         config.with_mcp_relay(McpRelay::new("/bin/relay", ["--relay"]))
     });
     let running = Arc::new(AtomicBool::new(true));
     let tools = BrukTools::new(Arc::new(Waiting(Arc::clone(&running))))
         .with_tool(BrukTool::new("wait_for_subagents", "Waits."));
-    let limit = Duration::from_millis(300);
     let (session, _) = open(
         &f,
         request(&f, SandboxMode::WorkspaceWrite)
             .with_bruk_tools(tools)
-            .with_quiet_timeout(limit),
+            .with_quiet_timeout(limit)
+            .with_clock(clock),
     );
     assert!(session.bruk_mcp_socket().is_some());
     let prompt = |text: &str| {
-        let started = Instant::now();
         let outcome = session
             .prompt(PromptRequest::text(text), &CancelToken::new())
             .unwrap();
-        (outcome.stop_reason, session.went_quiet(), started.elapsed())
+        (outcome.stop_reason, session.went_quiet())
     };
 
-    let (stop, quiet, took) = prompt("wait");
-    assert_eq!((stop, quiet), (StopReason::Cancelled, Some(limit)));
-    assert!(took >= limit && took < Duration::from_secs(5), "{took:?}");
-    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(prompt("wait"), (StopReason::Cancelled, Some(limit)));
+    assert_eq!(f.agent.cancels.load(), 1);
 
     // Its other tool calls are work.
-    let (stop, quiet, _) = prompt("wait and read");
-    assert_eq!((stop, quiet), (StopReason::EndTurn, None));
+    assert_eq!(prompt("wait and read"), (StopReason::EndTurn, None));
 
     // Once its subagents have ended, what it writes is work again.
     running.store(false, Ordering::SeqCst);
-    let (stop, quiet, _) = prompt("wait for nothing");
-    assert_eq!((stop, quiet), (StopReason::EndTurn, None));
-    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(prompt("wait for nothing"), (StopReason::EndTurn, None));
+    assert_eq!(f.agent.cancels.load(), 1);
 }
 
 /// A tool call that is running holds the quiet timeout's clock, since Codex and Antigravity send
@@ -3175,28 +3270,24 @@ fn while_subagents_run_only_the_agents_tool_calls_keep_its_turn_going() {
 #[test]
 fn a_running_tool_call_holds_the_quiet_timeout_for_up_to_twice_as_long() {
     let limit = Duration::from_millis(500);
-    let cancels = Arc::new(AtomicU32::new(0));
-    let seen = Arc::clone(&cancels);
+    let clock = FakeClock::new();
+    let time = clock.clone();
     let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
         let run = |id: &str, title: &str| {
             turn.callbacks.on_event(AgentEvent::ToolCallStarted(
                 ToolCall::new(id, title, ToolKind::Execute).with_status(ToolCallStatus::InProgress),
             ));
         };
-        // Until the host cancels the turn, for up to 10 s.
+        let before = turn.cancels.load();
         let until_cancelled = || {
-            let before = seen.load(Ordering::SeqCst);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while seen.load(Ordering::SeqCst) == before && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
+            turn.cancels.wait_past(before, SURE);
             Ok(PromptOutcome::new(StopReason::Cancelled))
         };
         match turn.number {
             // A test run that takes one and a half times the timeout, without a word until it ends.
             1 => {
                 run("test", "cargo test");
-                thread::sleep(limit * 3 / 2);
+                time.advance(limit * 3 / 2);
                 turn.callbacks.on_event(AgentEvent::ToolCallUpdated(
                     ToolCallUpdate::new("test")
                         .with_status(ToolCallStatus::Completed)
@@ -3211,7 +3302,7 @@ fn a_running_tool_call_holds_the_quiet_timeout_for_up_to_twice_as_long() {
                 run("build", "cargo build");
                 Ok(PromptOutcome::new(StopReason::EndTurn))
             }
-            // A wait, through Bruk's own tool, for a subagent that never answers.
+            // A wait, through Bruk's own tool, for a subagent that never answers, for the timeout.
             3 => {
                 turn.callbacks
                     .on_event(AgentEvent::ToolCallStarted(ToolCall::new(
@@ -3219,23 +3310,25 @@ fn a_running_tool_call_holds_the_quiet_timeout_for_up_to_twice_as_long() {
                         "bruk: wait_for_subagents",
                         ToolKind::Other,
                     )));
+                time.advance(limit);
                 until_cancelled()
             }
-            // A test run that hangs.
+            // A test run that hangs, for twice the timeout.
             _ => {
                 run("hung", "cargo test");
+                time.advance(limit);
+                time.advance(limit);
                 until_cancelled()
             }
         }
     });
-    let mut agent = FakeAgent::new(
+    let agent = FakeAgent::new(
         "fake",
         AgentCapabilities::new()
             .with_cancel(true)
             .with_mcp_stdio(true),
         script,
     );
-    agent.cancels = Arc::clone(&cancels);
     let f = host_configured(agent, |config| {
         config.with_mcp_relay(McpRelay::new("/bin/relay", ["--relay"]))
     });
@@ -3246,59 +3339,53 @@ fn a_running_tool_call_holds_the_quiet_timeout_for_up_to_twice_as_long() {
         &f,
         request(&f, SandboxMode::WorkspaceWrite)
             .with_bruk_tools(tools)
-            .with_quiet_timeout(limit),
+            .with_quiet_timeout(limit)
+            .with_clock(clock),
     );
     assert!(session.bruk_mcp_socket().is_some());
     let prompt = |text: &str| {
-        let started = Instant::now();
         let outcome = session
             .prompt(PromptRequest::text(text), &CancelToken::new())
             .unwrap();
-        (outcome.stop_reason, session.went_quiet(), started.elapsed())
+        (outcome.stop_reason, session.went_quiet())
     };
 
-    let (stop, quiet, _) = prompt("test");
-    assert_eq!((stop, quiet), (StopReason::EndTurn, None));
-    assert_eq!(cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(prompt("test"), (StopReason::EndTurn, None));
+    assert_eq!(f.agent.cancels.load(), 0);
 
     // Neither the call the last turn left nor a wait through Bruk's tool holds the clock.
     assert_eq!(prompt("build").0, StopReason::EndTurn);
-    let (stop, quiet, took) = prompt("wait");
-    assert_eq!((stop, quiet), (StopReason::Cancelled, Some(limit)));
-    assert!(took >= limit && took < limit * 2, "{took:?}");
+    assert_eq!(prompt("wait"), (StopReason::Cancelled, Some(limit)));
 
     // A hung command holds it for twice the timeout, then the turn goes quiet as any other does.
-    let (stop, quiet, took) = prompt("hang");
-    assert_eq!((stop, quiet), (StopReason::Cancelled, Some(limit)));
-    assert!(
-        took >= limit * 2 && took < Duration::from_secs(5),
-        "{took:?}"
-    );
-    assert_eq!(cancels.load(Ordering::SeqCst), 2);
+    assert_eq!(prompt("hang"), (StopReason::Cancelled, Some(limit)));
+    assert_eq!(f.agent.cancels.load(), 2);
 }
 
 /// A turn that goes quiet and whose agent ignores being cancelled, as one that doesn't honour
 /// `session/cancel` would, has its agent's processes stopped once Stop's grace period has passed
-/// (BRUK-116), and not before: that ends it.
+/// (BRUK-116): that ends it.
 #[test]
 fn a_quiet_turn_whose_agent_ignores_the_cancel_has_its_processes_stopped() {
-    let children: Arc<Mutex<Vec<Box<dyn PipedProcess>>>> = Arc::default();
+    let limit = Duration::from_millis(200);
+    let clock = FakeClock::new();
+    let time = clock.clone();
+    let children: Arc<Mutex<Vec<Arc<dyn PipedProcess>>>> = Arc::default();
     let watched = Arc::clone(&children);
     let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        let before = turn.cancels.load();
         turn.callbacks.on_event(AgentEvent::message("Working."));
-        // Deaf to the cancel, it goes on until its process is stopped.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline {
-            let gone = lock(&watched)
-                .iter()
-                .all(|child| matches!(child.try_wait(), Ok(Some(_))));
-            if gone {
-                return Err(AgentError::ProcessFailed {
-                    message: "The agent exited.".to_owned(),
-                    exit_code: None,
-                });
-            }
-            thread::sleep(Duration::from_millis(20));
+        time.advance(limit);
+        // Deaf to the cancel, it goes on until its process is stopped, once the grace period
+        // after the cancel has passed.
+        turn.cancels.wait_past(before, SURE);
+        time.advance(QUIET_STOP_GRACE);
+        let child = Arc::clone(&lock(&watched)[0]);
+        if ends_within(&child, SURE) {
+            return Err(AgentError::ProcessFailed {
+                message: "The agent exited.".to_owned(),
+                exit_code: None,
+            });
         }
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
@@ -3306,18 +3393,17 @@ fn a_quiet_turn_whose_agent_ignores_the_cancel_has_its_processes_stopped() {
     agent.spawn_on_open = true;
     agent.children = children;
     let f = host_with(agent);
-    let limit = Duration::from_millis(200);
     let (session, _) = open(
         &f,
-        request(&f, SandboxMode::WorkspaceWrite).with_quiet_timeout(limit),
+        request(&f, SandboxMode::WorkspaceWrite)
+            .with_quiet_timeout(limit)
+            .with_clock(clock),
     );
     assert_eq!(lock(&f.agent.children).len(), 1);
 
-    let started = Instant::now();
     let Err(err) = session.prompt(PromptRequest::text("go"), &CancelToken::new()) else {
         panic!("the turn ended by itself");
     };
-    let took = started.elapsed();
     assert!(
         matches!(
             err.error,
@@ -3328,16 +3414,117 @@ fn a_quiet_turn_whose_agent_ignores_the_cancel_has_its_processes_stopped() {
     );
     assert_eq!(session.went_quiet(), Some(limit));
     assert_eq!(
-        f.agent.cancels.load(Ordering::SeqCst),
+        f.agent.cancels.load(),
         1,
         "the host asked the agent to stop first"
     );
-    assert!(
-        took >= limit + QUIET_STOP_GRACE && took < limit + QUIET_STOP_GRACE * 2,
-        "{took:?}"
-    );
     let child = lock(&f.agent.children).pop().unwrap();
     assert!(child.try_wait().unwrap().is_some());
+}
+
+/// Stop's grace period ends with the turn it was for: a turn that ends on Stop leaves nothing
+/// waiting to stop its agent's processes, so the next turn, started within the grace period,
+/// keeps them.
+#[test]
+fn a_stop_ends_with_its_turn_and_never_stops_a_later_one() {
+    let (started_tx, started) = mpsc::channel();
+    let release = Arc::new(Latch::default());
+    let held = Arc::clone(&release);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        let before = turn.cancels.load();
+        started_tx.send(turn.number).unwrap();
+        if turn.number == 1 {
+            // Ends as soon as it's cancelled.
+            turn.cancels.wait_past(before, SURE);
+            return Ok(PromptOutcome::new(StopReason::Cancelled));
+        }
+        held.wait_timeout(SURE);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new().with_cancel(true), script);
+    agent.spawn_on_open = true;
+    let f = host_with(agent);
+    let (session, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    let session = Arc::new(session);
+    let child = Arc::clone(&lock(&f.agent.children)[0]);
+    let prompt = |text: &'static str| {
+        let session = Arc::clone(&session);
+        thread::spawn(move || {
+            session
+                .prompt(PromptRequest::text(text), &CancelToken::new())
+                .unwrap()
+                .stop_reason
+        })
+    };
+
+    let first = prompt("go");
+    assert_eq!(started.recv_timeout(SURE).unwrap(), 1);
+    // A grace period far longer than the test.
+    session.stop(Duration::from_secs(600));
+    assert_eq!(first.join().unwrap(), StopReason::Cancelled);
+    let second = prompt("again");
+    assert_eq!(started.recv_timeout(SURE).unwrap(), 2);
+    // The stop's wait has ended with the first turn, stopping nothing.
+    let (joined_tx, joined) = mpsc::channel();
+    {
+        let session = Arc::clone(&session);
+        thread::spawn(move || {
+            session.join_stops();
+            joined_tx.send(()).unwrap();
+        });
+    }
+    assert!(joined.recv_timeout(SURE).is_ok(), "the stop still waits");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the stop stopped the next turn's processes"
+    );
+    release.open();
+    assert_eq!(second.join().unwrap(), StopReason::EndTurn);
+}
+
+/// A turn still running once Stop's grace period has passed, its agent deaf to the cancel, has its
+/// agent's processes stopped, which ends it.
+#[test]
+fn a_turn_that_ignores_stop_has_its_processes_stopped_after_the_grace_period() {
+    let children: Arc<Mutex<Vec<Arc<dyn PipedProcess>>>> = Arc::default();
+    let watched = Arc::clone(&children);
+    let (started_tx, started) = mpsc::channel();
+    let script: Arc<Script> = Arc::new(move |_turn: &Turn<'_>| {
+        started_tx.send(()).unwrap();
+        let child = Arc::clone(&lock(&watched)[0]);
+        if ends_within(&child, SURE) {
+            return Err(AgentError::ProcessFailed {
+                message: "The agent exited.".to_owned(),
+                exit_code: None,
+            });
+        }
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new().with_cancel(true), script);
+    agent.spawn_on_open = true;
+    agent.children = children;
+    let f = host_with(agent);
+    let (session, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    let session = Arc::new(session);
+    let turn = {
+        let session = Arc::clone(&session);
+        thread::spawn(move || session.prompt(PromptRequest::text("go"), &CancelToken::new()))
+    };
+    started.recv_timeout(SURE).unwrap();
+
+    session.stop(Duration::ZERO);
+    let Err(err) = turn.join().unwrap() else {
+        panic!("the turn ended by itself");
+    };
+    assert!(
+        matches!(
+            err.error,
+            HostError::Agent(AgentError::ProcessFailed { .. })
+        ),
+        "{:?}",
+        err.error
+    );
+    assert_eq!(f.agent.cancels.load(), 1, "Stop asked the agent first");
 }
 
 /// A session given Bruk's tools that can't have them opens without them, saying subagents aren't
