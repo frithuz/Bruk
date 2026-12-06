@@ -46,6 +46,9 @@ pub struct AntigravityAgent {
     installer: BinaryAgentInstaller,
     /// Whether a turn has proved the login since launch or the last sign-in ([`login`]).
     proof: LoginProof,
+    /// How long the end of a session's turn waits for the server's error line, when a test says.
+    #[cfg(test)]
+    error_line_grace: Option<Duration>,
 }
 
 impl AntigravityAgent {
@@ -64,7 +67,17 @@ impl AntigravityAgent {
             registry,
             installer,
             proof: LoginProof::default(),
+            #[cfg(test)]
+            error_line_grace: None,
         }
+    }
+
+    /// Sessions' turns wait `grace` for the server's error line at their end
+    /// ([`AntigravityAdapter::with_error_line_grace`]).
+    #[cfg(test)]
+    pub(crate) fn with_error_line_grace(mut self, grace: Duration) -> Self {
+        self.error_line_grace = Some(grace);
+        self
     }
 
     pub fn registry(&self) -> &Arc<RegistryClient> {
@@ -419,7 +432,13 @@ impl AgentProvider for AntigravityAgent {
             .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()));
         let failures = TurnFailures::default();
         let prompts = SignInPrompts::default();
-        let adapter = Arc::new(AntigravityAdapter::new(failures.clone(), prompts.clone()));
+        let adapter = AntigravityAdapter::new(failures.clone(), prompts.clone());
+        #[cfg(test)]
+        let adapter = match self.error_line_grace {
+            Some(grace) => adapter.with_error_line_grace(grace),
+            None => adapter,
+        };
+        let adapter = Arc::new(adapter);
         let login = Login::new(ctx, &home, &self.proof);
         let connection = AcpConnection::spawn(
             ctx,

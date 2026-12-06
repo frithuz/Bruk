@@ -162,15 +162,6 @@ fn config_sets(agent: &FakeAcpAgent) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// Waits until `check` holds.
-fn eventually(what: &str, check: impl Fn() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !check() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
 fn turn_in_background(
     session: &Arc<AcpSession>,
     prompt: &str,
@@ -430,7 +421,10 @@ fn stop_cancels_the_turn_with_session_cancel() {
     // With the turn's token.
     let cancel = CancelToken::new();
     let turn = turn_in_background(&session, "work", &cancel);
-    eventually("the reply", || callbacks.message_text() == "Working");
+    assert!(
+        callbacks.wait_until(|| callbacks.message_text() == "Working", WAIT),
+        "the reply"
+    );
     cancel.cancel();
     let outcome = turn.join().unwrap().unwrap();
     assert_eq!(outcome.stop_reason, StopReason::Cancelled);
@@ -442,7 +436,10 @@ fn stop_cancels_the_turn_with_session_cancel() {
     // With the session's cancel, from another thread.
     callbacks.clear();
     let turn = turn_in_background(&session, "work", &CancelToken::new());
-    eventually("the reply", || callbacks.message_text() == "Working");
+    assert!(
+        callbacks.wait_until(|| callbacks.message_text() == "Working", WAIT),
+        "the reply"
+    );
     session.cancel().unwrap();
     assert_eq!(
         turn.join().unwrap().unwrap().stop_reason,
@@ -490,7 +487,7 @@ fn turns_that_run_too_long_are_cancelled_and_time_out() {
         .open_session(
             &request(SandboxMode::ReadOnly),
             callbacks.clone(),
-            SessionOptions::new().with_turn_timeout(Duration::from_millis(100)),
+            SessionOptions::new().with_turn_timeout(Duration::from_millis(10)),
             &CancelToken::new(),
         )
         .unwrap();
@@ -580,9 +577,10 @@ fn a_cost_reported_after_the_answer_is_reported_on_its_own() {
 
     // The agent's own work after the turn, such as a background command finishing.
     agent.add_cost(session.session_id(), 0.25, 20, 100);
-    eventually("the cost after the turn", || {
-        !after_turn_usage(&callbacks).is_empty()
-    });
+    assert!(
+        callbacks.wait_until(|| !after_turn_usage(&callbacks).is_empty(), WAIT),
+        "the cost after the turn"
+    );
     let [after] = &after_turn_usage(&callbacks)[..] else {
         panic!("{:?}", callbacks.events());
     };
@@ -738,12 +736,12 @@ fn stop_answers_a_pending_permission_request_as_cancelled() {
     }));
     let session = open(&connection, &request(SandboxMode::FullAccess), &callbacks);
     let turn = turn_in_background(&session, "clean", &CancelToken::new());
-    eventually("the permission request", || {
-        callbacks
-            .events()
-            .iter()
-            .any(|event| matches!(event, AgentEvent::ToolCallStarted(call) if call.id == "t1"))
-    });
+    callbacks
+        .wait_for_event(
+            |event| matches!(event, AgentEvent::ToolCallStarted(call) if call.id == "t1"),
+            WAIT,
+        )
+        .expect("the permission request");
     session.cancel().unwrap();
     let outcome = turn.join().unwrap().unwrap();
     assert_eq!(outcome.stop_reason, StopReason::Cancelled);
@@ -764,7 +762,10 @@ fn steering_adds_a_note_to_the_running_turn() {
     let session = open(&connection, &request(SandboxMode::ReadOnly), &callbacks);
 
     let turn = turn_in_background(&session, "count", &CancelToken::new());
-    eventually("the reply", || callbacks.message_text() == "Counting");
+    assert!(
+        callbacks.wait_until(|| callbacks.message_text() == "Counting", WAIT),
+        "the reply"
+    );
     session.steer("Stop counting now.").unwrap();
     turn.join().unwrap().unwrap();
     assert_eq!(
@@ -1145,7 +1146,7 @@ fn an_open_that_times_out_is_a_plain_timeout_whatever_its_servers_are_doing() {
         })
     );
     assert!(started.elapsed() < WAIT);
-    eventually("the agent is stopped", || connection.has_ended());
+    assert!(connection.wait_for_end(WAIT), "the agent is stopped");
     // What the agent reported meanwhile, for a session it never named, still comes through.
     assert!(callbacks.events().iter().any(|event| matches!(
         event,
@@ -1233,8 +1234,8 @@ fn a_failure_notice_naming_several_servers_reports_each() {
 #[test]
 fn an_agent_that_dies_mid_turn_reports_how_and_what_it_printed() {
     let agent = FakeAcpAgent::new().on_prompt(|turn| {
+        // The error waits for the line, which is read apart from the protocol.
         turn.stderr("fatal: out of memory");
-        thread::sleep(Duration::from_millis(50));
         turn.exit(3);
         FakeTurnEnd::end_turn()
     });
@@ -1253,7 +1254,7 @@ fn an_agent_that_dies_mid_turn_reports_how_and_what_it_printed() {
         }
         other => panic!("{other:?}"),
     }
-    eventually("the connection to end", || connection.has_ended());
+    assert!(connection.wait_for_end(WAIT), "the connection to end");
 }
 
 #[test]
@@ -1551,9 +1552,10 @@ fn adapters_can_place_the_system_prompt_and_filter_stderr() {
         new["_meta"]["antigravity"]["systemPrompt"]["append"],
         "Use the repo's style."
     );
-    eventually("the stderr line to be logged", || {
-        agent.log().contains("stderr: listening on stdio")
-    });
+    assert!(
+        agent.wait_for_log("stderr: listening on stdio", WAIT),
+        "the stderr line to be logged"
+    );
     assert!(!agent.log().contains("SyntaxWarning"));
     assert!(
         connection

@@ -26,12 +26,15 @@ use support::{
     binary_agent,
     npm::{
         ADAPTER, BRUKS_NODE, CODEX, CODEX_ID, FakePnpm, PnpmBehaviour, fake_pnpm_install, host,
-        now, serve_codex, serve_node, serve_pnpm, toolchain, user_node, user_pnpm,
+        serve_codex, serve_node, serve_pnpm, toolchain, user_node, user_pnpm,
     },
     registry, serve_registry,
 };
 
 const ESTIMATE: u64 = 160 * 1024 * 1024;
+/// When a release too new to install came out (2025-11-29 10:40 UTC). Nothing compares it with
+/// the clock, so it's a fixed time.
+const PUBLISHED: u64 = 1_764_412_800;
 const ENTRY: &str = "node_modules/@agentclientprotocol/codex-acp/dist/index.js";
 
 fn installer(toolchain: Arc<Toolchain>) -> NpmAgentInstaller {
@@ -358,11 +361,10 @@ fn a_release_too_new_to_install_says_when_it_will_be_available() {
     let ctx = host.context();
     serve_codex(&host, "2.12.1");
     users_tools(&host, dir.path(), "22.11.0");
-    let published = now() - 3600;
     fake_pnpm_install(
         &host,
         PnpmBehaviour::TooNew {
-            published_unix: published,
+            published_unix: PUBLISHED,
         },
     );
     let installer = installer(toolchain());
@@ -372,7 +374,7 @@ fn a_release_too_new_to_install_says_when_it_will_be_available() {
         err.to_string().contains("came out less than a day ago"),
         "{err}"
     );
-    assert_eq!(installer.retry_after_unix(), Some(published + 86_400));
+    assert_eq!(installer.retry_after_unix(), Some(PUBLISHED + 86_400));
 
     let status = installer.status(&ctx);
     let (message, retryable, usable) = error(&status);
@@ -402,7 +404,7 @@ fn keeps_running_the_installed_version_while_an_update_is_too_new() {
 
     serve_codex(&host, "2.13.0");
     fake.set(PnpmBehaviour::TooNew {
-        published_unix: now() - 60,
+        published_unix: PUBLISHED,
     });
     let err = installer
         .install_or_update(

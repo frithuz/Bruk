@@ -188,7 +188,7 @@ fn the_check_offers_the_models_and_efforts_a_session_offers() {
 /// for the check's session to open too (BRUK-160).
 #[test]
 fn the_check_lets_go_of_codexs_home_before_it_opens_its_session() {
-    use std::time::{Duration, Instant};
+    use std::{sync::mpsc, time::Duration};
 
     let f = Fixture::with(FakeAcpAgent::with_held_opens);
     f.fake.set_signed_in(true);
@@ -197,12 +197,14 @@ fn the_check_lets_go_of_codexs_home_before_it_opens_its_session() {
         let check = scope.spawn(|| f.agent.status(&f.ctx));
         assert!(f.fake.wait_for("session/new", 1, Duration::from_secs(10)));
         // While the check's session is opening, the home is free.
-        let opened = scope.spawn(|| LockedHome::open(&f.ctx, &cancel).map(drop));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !opened.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        let free = opened.is_finished();
+        let (done, finished) = mpsc::channel();
+        let (ctx, cancel_open) = (&f.ctx, &cancel);
+        let opened = scope.spawn(move || {
+            let opened = LockedHome::open(ctx, cancel_open).map(drop);
+            let _ = done.send(());
+            opened
+        });
+        let free = finished.recv_timeout(Duration::from_secs(10)).is_ok();
         cancel.cancel();
         f.fake.release_opens();
         assert!(free, "the check kept Codex's home while its session opened");

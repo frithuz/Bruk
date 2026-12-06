@@ -6,8 +6,9 @@
 //! installed on a machine: who is signed in, and the sessions it has kept, so a session can be
 //! loaded or resumed "in a new process".
 //!
-//! It answers `initialize`, `authenticate` (at once, until cancelled with `$/cancel_request`, or
-//! through a URL elicitation), `auth/status`, `logout`, `session/new`, `session/load` (which
+//! It answers `initialize`, `authenticate` (at once, until cancelled with `$/cancel_request`,
+//! through a URL elicitation, or after printing its URL, once the test lets it with
+//! [`FakeAcpAgent::release_auth`]), `auth/status`, `logout`, `session/new`, `session/load` (which
 //! replays the conversation), `session/resume`, `session/set_config_option`,
 //! `session/set_mode`, `session/prompt`, `session/cancel`, `_session/steering` and
 //! `session/close`, and pushes `auth/status_update`s. Each turn runs a closure the test chooses,

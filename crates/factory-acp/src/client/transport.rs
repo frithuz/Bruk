@@ -8,8 +8,9 @@
 use std::{
     collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex, PoisonError},
     thread,
+    time::Duration,
 };
 
 use agent_client_protocol::Lines;
@@ -40,30 +41,58 @@ pub(crate) enum StrayLine<'a> {
     Stdout(&'a str),
 }
 
-/// The last lines the agent printed on stderr.
+/// The last lines the agent printed on stderr, and whether it has closed it.
 #[derive(Debug, Default)]
 pub(crate) struct StderrTail {
-    lines: Mutex<VecDeque<String>>,
+    state: Mutex<TailState>,
+    /// Signalled when stderr closes.
+    closed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct TailState {
+    lines: VecDeque<String>,
+    /// Stderr has reached its end, or there was none to read: no more lines come.
+    eof: bool,
 }
 
 impl StderrTail {
     fn push(&self, line: &str) {
-        let mut lines = lock(&self.lines);
+        let lines = &mut lock(&self.state).lines;
         if lines.len() == STDERR_TAIL_LINES {
             lines.pop_front();
         }
         lines.push_back(line.to_owned());
     }
 
+    /// No more lines come.
+    fn close(&self) {
+        lock(&self.state).eof = true;
+        self.closed.notify_all();
+    }
+
+    /// Waits up to `timeout` for stderr to close, so that everything the agent printed before it
+    /// exited is in, and says whether it did. A process the agent started can keep stderr open
+    /// after the agent exits, so callers wait only briefly.
+    pub(crate) fn wait_for_eof(&self, timeout: Duration) -> bool {
+        let state = lock(&self.state);
+        let (state, _) = self
+            .closed
+            .wait_timeout_while(state, timeout, |state| !state.eof)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.eof
+    }
+
     pub(crate) fn lines(&self) -> Vec<String> {
-        lock(&self.lines).iter().cloned().collect()
+        lock(&self.state).lines.iter().cloned().collect()
     }
 
     /// The last few lines, joined, for an error message.
     pub(crate) fn summary(&self, max_lines: usize) -> Option<String> {
-        let lines = lock(&self.lines);
-        let start = lines.len().saturating_sub(max_lines);
-        let text = lines
+        let state = lock(&self.state);
+        let start = state.lines.len().saturating_sub(max_lines);
+        let text = state
+            .lines
             .iter()
             .skip(start)
             .map(String::as_str)
@@ -102,11 +131,15 @@ pub(crate) fn start(
         })?;
     }
     let tail = Arc::new(StderrTail::default());
-    if let Some(stderr) = stderr {
-        let tail = tail.clone();
-        spawn(format!("bruk-acp-{label}-stderr"), move || {
-            read_stderr(stderr, &tail, &**hook);
-        })?;
+    match stderr {
+        Some(stderr) => {
+            let tail = tail.clone();
+            spawn(format!("bruk-acp-{label}-stderr"), move || {
+                read_stderr(stderr, &tail, &**hook);
+            })?;
+        }
+        // Nothing will be printed there to wait for.
+        None => tail.close(),
     }
 
     let outgoing = outgoing_tx.sink_map_err(closed as fn(SendError) -> io::Error);
@@ -192,10 +225,13 @@ fn read_stderr(
         tail.push(&line);
         hook(StrayLine::Stderr(&line));
     }
+    tail.close();
 }
 
 #[cfg(test)]
 mod tests {
+    use factory_module_api::services::{ProcessError, ProcessExit};
+
     use super::*;
 
     #[test]
@@ -219,6 +255,65 @@ mod tests {
             )
         );
         assert_eq!(StderrTail::default().summary(3), None);
+    }
+
+    #[test]
+    fn stderr_is_closed_once_read_to_its_end() {
+        let tail = StderrTail::default();
+        assert!(!tail.wait_for_eof(Duration::from_millis(1)));
+        read_stderr(
+            Box::new(io::Cursor::new(b"one\n\ntwo\n".to_vec())),
+            &tail,
+            &|_| {},
+        );
+        assert!(tail.wait_for_eof(Duration::ZERO));
+        assert_eq!(tail.lines(), ["one", "two"]);
+    }
+
+    /// A process whose stderr was taken already.
+    struct NoStderr {
+        stdin: Mutex<Option<Box<dyn Write + Send>>>,
+        stdout: Mutex<Option<Box<dyn Read + Send>>>,
+    }
+
+    impl PipedProcess for NoStderr {
+        fn pid(&self) -> u32 {
+            1
+        }
+
+        fn take_stdin(&self) -> Option<Box<dyn Write + Send>> {
+            lock(&self.stdin).take()
+        }
+
+        fn take_stdout(&self) -> Option<Box<dyn Read + Send>> {
+            lock(&self.stdout).take()
+        }
+
+        fn take_stderr(&self) -> Option<Box<dyn Read + Send>> {
+            None
+        }
+
+        fn wait(&self) -> Result<ProcessExit, ProcessError> {
+            Ok(ProcessExit::exited(0))
+        }
+
+        fn try_wait(&self) -> Result<Option<ProcessExit>, ProcessError> {
+            Ok(None)
+        }
+
+        fn terminate(&self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn without_stderr_there_is_nothing_to_wait_for() {
+        let process = NoStderr {
+            stdin: Mutex::new(Some(Box::new(io::sink()))),
+            stdout: Mutex::new(Some(Box::new(io::empty()))),
+        };
+        let (_transport, tail) = start(&process, "test", Box::new(|_| {})).unwrap();
+        assert!(tail.wait_for_eof(Duration::ZERO));
     }
 
     #[test]

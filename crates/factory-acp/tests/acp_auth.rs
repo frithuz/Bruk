@@ -20,6 +20,8 @@ use factory_module_api::{
 };
 use serde_json::{Map, json};
 
+const WAIT: Duration = Duration::from_secs(10);
+
 fn connect(agent: &FakeAcpAgent) -> Arc<AcpConnection> {
     connect_with(agent, Arc::new(StandardAdapter))
 }
@@ -65,7 +67,7 @@ fn pushed_statuses_are_merged_with_the_legacy_account_details() {
     // Both pushes have landed once the legacy one is in.
     let status = if status.plan.is_none() {
         connection
-            .wait_for_auth_push(1, Duration::from_secs(5))
+            .wait_for_auth_push(1, Duration::from_secs(5), &CancelToken::new())
             .unwrap()
     } else {
         status
@@ -115,7 +117,7 @@ fn silent_agents_have_no_status() {
     let connection = connect(&agent);
     assert_eq!(
         connection
-            .auth_status(Duration::from_millis(50), &CancelToken::new())
+            .auth_status(Duration::from_millis(1), &CancelToken::new())
             .unwrap(),
         None
     );
@@ -148,7 +150,7 @@ fn authenticate_signs_in_with_the_methods_meta() {
     assert_eq!(sent["methodId"], "api-key");
     assert_eq!(sent["_meta"]["api-key"]["apiKey"], "sk-test");
     let status = connection
-        .wait_for_auth_push(pushes, Duration::from_secs(5))
+        .wait_for_auth_push(pushes, Duration::from_secs(5), &CancelToken::new())
         .unwrap();
     assert!(status.is_signed_in());
     open(&connection).unwrap();
@@ -183,7 +185,7 @@ fn a_login_that_takes_too_long_is_cancelled_and_times_out() {
         "chat-gpt",
         None,
         &RecordingAuthEvents::new(),
-        Some(Duration::from_millis(100)),
+        Some(Duration::from_millis(10)),
         &CancelToken::new(),
     );
     assert!(
@@ -237,7 +239,7 @@ fn logout_signs_out() {
     connection.logout(&CancelToken::new()).unwrap();
     assert!(!agent.is_signed_in());
     let status = connection
-        .wait_for_auth_push(pushes, Duration::from_secs(5))
+        .wait_for_auth_push(pushes, Duration::from_secs(5), &CancelToken::new())
         .unwrap();
     assert_eq!(status.state, AcpAuthState::Unauthenticated);
 }
@@ -356,19 +358,36 @@ fn antigravity_like(behavior: AuthBehavior) -> FakeAcpAgent {
         .with_auth(antigravity::GOOGLE_LOGIN, behavior)
 }
 
+/// Runs `sign_in`, letting the agent's [`AuthBehavior::prints_url`] sign-in finish once its URL
+/// has reached `events`: the agent prints it on stderr, which is read apart from its answer.
+fn once_the_url_is_shown<T>(
+    agent: &FakeAcpAgent,
+    events: &RecordingAuthEvents,
+    sign_in: impl FnOnce() -> T,
+) -> T {
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            events.wait_for_event(|event| matches!(event, AuthEvent::OpenUrl { .. }), WAIT);
+            agent.release_auth();
+        });
+        sign_in()
+    })
+}
+
 #[test]
 fn a_url_printed_while_signing_in_is_shown_once_for_the_host_to_open() {
     let agent = antigravity_like(AuthBehavior::prints_url(GOOGLE_URL));
     let connection = connect(&agent);
     let events = RecordingAuthEvents::new();
-    let status = connection
-        .sign_in(
+    let status = once_the_url_is_shown(&agent, &events, || {
+        connection.sign_in(
             antigravity::GOOGLE_LOGIN,
-            SignInOptions::new(Some(Duration::from_secs(10))),
+            SignInOptions::new(Some(WAIT)),
             &events,
             &CancelToken::new(),
         )
-        .unwrap();
+    })
+    .unwrap();
     assert!(status.is_signed_in());
     // Printed twice, shown once.
     assert_eq!(events.events(), [AuthEvent::open_url(GOOGLE_URL)]);
@@ -390,10 +409,7 @@ fn an_abandoned_browser_login_is_cancelled_with_cancel_request() {
     let canceller = {
         let (cancel, events) = (cancel.clone(), events.clone());
         thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while events.events().is_empty() && std::time::Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
+            events.wait_for_event(|_| true, WAIT);
             cancel.cancel();
         })
     };
@@ -412,7 +428,7 @@ fn an_abandoned_browser_login_is_cancelled_with_cancel_request() {
     // The connection can sign in again straight away.
     let again = connection.sign_in(
         antigravity::GOOGLE_LOGIN,
-        SignInOptions::new(Some(Duration::from_millis(200))),
+        SignInOptions::new(Some(Duration::from_millis(10))),
         &RecordingAuthEvents::new(),
         &CancelToken::new(),
     );
@@ -432,8 +448,8 @@ fn codex_shows_its_browser_logins_url_as_already_opened() {
         );
     let connection = connect_with(&agent, Arc::new(CodexLike));
     let events = RecordingAuthEvents::new();
-    connection
-        .sign_in(
+    once_the_url_is_shown(&agent, &events, || {
+        connection.sign_in(
             codex::BROWSER_LOGIN,
             codex::sign_in_options(&factory_module_api::agent::SignInRequest::new(
                 codex::BROWSER_LOGIN,
@@ -442,7 +458,8 @@ fn codex_shows_its_browser_logins_url_as_already_opened() {
             &events,
             &CancelToken::new(),
         )
-        .unwrap();
+    })
+    .unwrap();
     assert_eq!(
         events.events(),
         [AuthEvent::already_opened_url(
@@ -532,11 +549,11 @@ fn a_sign_in_no_push_follows_reads_as_signed_in_rather_than_the_stale_push() {
     assert_eq!(before.state, AcpAuthState::Unauthenticated);
 
     let pushes = connection.auth_pushes();
-    // The sign-in waits out what's left of its timeout for a push that never comes.
+    // The sign-in waits out its status wait for a push that never comes.
     let status = connection
         .sign_in(
             claude::SUBSCRIPTION_LOGIN,
-            claude::sign_in_options(Some(Duration::from_secs(3))),
+            claude::sign_in_options(Some(WAIT)).with_status_wait(Duration::from_millis(1)),
             &RecordingAuthEvents::new(),
             &CancelToken::new(),
         )
@@ -563,7 +580,7 @@ fn a_terminal_login_left_waiting_is_stopped_by_the_timeout_and_by_cancel() {
     let started = std::time::Instant::now();
     let result = connection.sign_in(
         claude::SUBSCRIPTION_LOGIN,
-        claude::sign_in_options(Some(Duration::from_millis(200))),
+        claude::sign_in_options(Some(Duration::from_millis(10))),
         &RecordingAuthEvents::new(),
         &CancelToken::new(),
     );
@@ -578,10 +595,7 @@ fn a_terminal_login_left_waiting_is_stopped_by_the_timeout_and_by_cancel() {
     let canceller = {
         let (cancel, events) = (cancel.clone(), events.clone());
         thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while events.events().is_empty() && std::time::Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
+            events.wait_for_event(|_| true, WAIT);
             cancel.cancel();
         })
     };
@@ -594,6 +608,38 @@ fn a_terminal_login_left_waiting_is_stopped_by_the_timeout_and_by_cancel() {
     canceller.join().unwrap();
     assert_eq!(result.unwrap_err(), AgentError::Cancelled);
     assert!(!agent.is_signed_in());
+}
+
+/// Cancelling once the method has worked stops the wait for the status the agent pushes next at
+/// once, rather than after the status wait (an hour here).
+#[test]
+fn cancelling_while_the_status_is_read_again_stops_the_sign_in_at_once() {
+    let agent = claude_like().with_terminal_login(TerminalLogin::new(
+        ["--cli", "auth", "login", "--claudeai"],
+        "https://claude.ai/oauth/authorize?code=true",
+    ));
+    let connection = connect(&agent);
+    assert!(!connection.agent_info().auth_status);
+    let cancel = CancelToken::new();
+    let events = RecordingAuthEvents::new();
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            // The login's last line, printed once it has signed the agent in.
+            events.wait_for_event(
+                |event| matches!(event, AuthEvent::Status { message } if message == "Login successful."),
+                WAIT,
+            );
+            cancel.cancel();
+        });
+        connection.sign_in(
+            claude::SUBSCRIPTION_LOGIN,
+            claude::sign_in_options(None).with_status_wait(Duration::from_secs(3600)),
+            &events,
+            &cancel,
+        )
+    });
+    assert_eq!(result.unwrap_err(), AgentError::Cancelled);
+    assert!(agent.is_signed_in());
 }
 
 #[test]

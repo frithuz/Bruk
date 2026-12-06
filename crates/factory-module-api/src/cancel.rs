@@ -34,6 +34,10 @@ struct Inner {
 struct State {
     next_id: u64,
     callbacks: Vec<(u64, Callback)>,
+    /// Runs in [`CancelToken::wait_timeout`] just before it waits, with the state locked, so a
+    /// test can cancel exactly while it waits.
+    #[cfg(test)]
+    on_wait: Option<Box<dyn Fn() + Send>>,
 }
 
 impl Inner {
@@ -109,6 +113,10 @@ impl CancelToken {
                 },
                 None => Duration::from_secs(3600),
             };
+            #[cfg(test)]
+            if let Some(on_wait) = &state.on_wait {
+                on_wait();
+            }
             state = match self.inner.wake.wait_timeout(state, remaining) {
                 Ok((state, _)) => state,
                 Err(poisoned) => poisoned.into_inner().0,
@@ -168,7 +176,10 @@ impl fmt::Debug for CancelRegistration {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
         thread,
     };
 
@@ -234,16 +245,21 @@ mod tests {
     #[test]
     fn wait_timeout_wakes_on_cancel_and_times_out_otherwise() {
         let token = CancelToken::new();
-        assert!(!token.wait_timeout(Duration::from_millis(10)));
+        // Long enough to wait on the condition variable, which a zero timeout returns before.
+        assert!(!token.wait_timeout(Duration::from_millis(1)));
 
+        let (waiting, waits) = mpsc::channel();
+        token.inner.lock().on_wait = Some(Box::new(move || {
+            let _ = waiting.send(());
+        }));
         let remote = token.clone();
         let canceller = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
+            // The waiter keeps the state locked until it waits, so this cancel lands while it
+            // does.
+            waits.recv().unwrap();
             remote.cancel();
         });
-        let started = Instant::now();
-        assert!(token.wait_timeout(Duration::from_secs(30)));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(token.wait_timeout(Duration::from_secs(3600)));
         canceller.join().unwrap();
     }
 }

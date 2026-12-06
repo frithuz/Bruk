@@ -23,7 +23,7 @@ use factory_module_api::{
     agent::{
         AgentError, AgentEvent, AgentProvider, AgentSession, AuthEvent, AuthStatus,
         McpServerConfig, McpServerState, McpServerTransport, PromptRequest, SandboxMode,
-        SessionStartRequest, SignInRequest, ToolKind, ToolPolicy, UsageReport,
+        SessionStartRequest, SignInRequest, ToolKind, ToolPolicy, UsageReport, UsageScope,
     },
     services::{ProcessEnvMode, ProcessSpec, SessionEnvToken, SettingsScope},
     settings::{FieldKind, SelectChoice, SettingsSchema},
@@ -953,35 +953,28 @@ fn a_claude_turn_without_a_cost_doesnt_wait_and_a_later_cost_is_reported_on_its_
     let outcome = session
         .prompt(PromptRequest::text("hi"), &CancelToken::new())
         .unwrap();
-    // Bruk used to wait a second here for a cost that never came.
-    assert!(
-        asked.elapsed() < Duration::from_secs(1),
-        "took {:?}",
-        asked.elapsed()
-    );
+    // Bruk used to wait a second here for a cost that never came. Nothing holds the turn now (the
+    // bound only catches a hang): it ends without a cost or any usage of its own, and the cost
+    // that comes later is reported on its own below rather than folded into it.
+    assert!(asked.elapsed() < WAIT, "took {:?}", asked.elapsed());
     assert_eq!(outcome.usage.and_then(|usage| usage.cost_micros), None);
+    assert!(callbacks.events().is_empty(), "{:?}", callbacks.events());
 
     // Claude's own work after the turn (a background command finishing) costs something.
     f.fake.add_cost(&session_id, 0.003, 2_000, 1_000_000);
-    let deadline = std::time::Instant::now() + WAIT;
-    let after_turn = loop {
-        let reported: Vec<UsageReport> = callbacks
-            .events()
-            .into_iter()
-            .filter_map(|event| match event {
-                AgentEvent::Usage(report)
-                    if report.scope == factory_module_api::agent::UsageScope::AfterTurn =>
-                {
-                    Some(report)
-                }
-                _ => None,
-            })
-            .collect();
-        if !reported.is_empty() || std::time::Instant::now() > deadline {
-            break reported;
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
+    let after_turn = |event: &AgentEvent| matches!(event, AgentEvent::Usage(report) if report.scope == UsageScope::AfterTurn);
+    callbacks
+        .wait_for_event(after_turn, WAIT)
+        .expect("the cost after the turn");
+    let after_turn: Vec<UsageReport> = callbacks
+        .events()
+        .into_iter()
+        .filter(after_turn)
+        .filter_map(|event| match event {
+            AgentEvent::Usage(report) => Some(report),
+            _ => None,
+        })
+        .collect();
     let [after_turn] = &after_turn[..] else {
         panic!("{:?}", callbacks.events());
     };

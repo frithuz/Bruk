@@ -45,24 +45,28 @@ pub enum AuthBehavior {
     /// (Codex's device code). A decline ends `authenticate` with "Sign-in did not complete".
     Elicitation { url: String, message: String },
     /// Prints `Please visit <url> to sign in.` (on stderr unless `on_stdout`), as Antigravity's
-    /// Google login does, then signs in after `signs_in_after`, or waits for `$/cancel_request`
-    /// when it's `None` (nobody finished in the browser).
+    /// Google login does. Then, when `signs_in`, it signs in once the test lets it with
+    /// [`FakeAcpAgent::release_auth`] (at once if it has already): stderr is read apart from the
+    /// answer, so the test can wait for the URL to come through first. Otherwise it waits for
+    /// `$/cancel_request` (nobody finished in the browser). A `$/cancel_request` before it signs
+    /// in is answered `-32800`.
     PrintsUrl {
         url: String,
         on_stdout: bool,
-        signs_in_after: Option<Duration>,
+        signs_in: bool,
     },
     /// Fails at once with this JSON-RPC error.
     Fails { code: i32, message: String },
 }
 
 impl AuthBehavior {
-    /// [`AuthBehavior::PrintsUrl`] on stderr, signing in shortly after.
+    /// [`AuthBehavior::PrintsUrl`] on stderr, signing in once [`FakeAcpAgent::release_auth`]
+    /// lets it.
     pub fn prints_url(url: impl Into<String>) -> Self {
         Self::PrintsUrl {
             url: url.into(),
             on_stdout: false,
-            signs_in_after: Some(Duration::from_millis(50)),
+            signs_in: true,
         }
     }
 
@@ -71,7 +75,7 @@ impl AuthBehavior {
         Self::PrintsUrl {
             url: url.into(),
             on_stdout: false,
-            signs_in_after: None,
+            signs_in: false,
         }
     }
 }
@@ -241,6 +245,8 @@ struct World {
     mcp_started: Vec<FakeMcpServer>,
     /// `session/new` waits for [`FakeAcpAgent::release_opens`] before it's answered.
     opens_held: bool,
+    /// [`FakeAcpAgent::release_auth`] lets [`AuthBehavior::PrintsUrl`] sign in.
+    auth_released: bool,
 }
 
 struct Inner {
@@ -501,6 +507,14 @@ impl FakeAcpAgent {
         self.inner.changed.notify_all();
     }
 
+    /// Lets the sign-ins that [`AuthBehavior::prints_url`] holds sign in, and later ones without
+    /// waiting. Call it once the URL has come through, which then can't arrive after the sign-in
+    /// has ended.
+    pub fn release_auth(&self) {
+        lock(&self.inner.world).auth_released = true;
+        self.inner.changed.notify_all();
+    }
+
     /// Starts the stdio MCP servers a session is opened with, as a real agent does: each entry of
     /// ACP `mcpServers` with a `command`, and each of `mcp_servers` in a `CODEX_CONFIG` the
     /// process was started with, as real processes, initialized and asked for their tools before
@@ -622,6 +636,12 @@ impl FakeAcpAgent {
     /// What the client logged through [`FakeAcpAgent::context`].
     pub fn log(&self) -> &MemoryLogService {
         &self.inner.log
+    }
+
+    /// Waits up to `timeout` for the client to log a line that contains `text`
+    /// ([`MemoryLogService::wait_for`]), and says whether it did.
+    pub fn wait_for_log(&self, text: &str, timeout: Duration) -> bool {
+        self.inner.log.wait_for(text, timeout)
     }
 
     /// Every process spec the client spawned or ran, in order.
@@ -792,13 +812,10 @@ impl FakeAcpAgent {
             thread::spawn(move || {
                 out.text(&format!("Opening {} in your browser.", login.url));
                 if login.waits {
-                    let deadline = Instant::now() + PATIENCE;
-                    while exit.get().is_none() && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                    // Until it's stopped.
+                    exit.wait_timeout(PATIENCE);
                     return;
                 }
-                thread::sleep(Duration::from_millis(20));
                 if login.exit_code == 0 {
                     agent.set_signed_in(true);
                     out.text("Login successful.");
@@ -905,6 +922,16 @@ impl Exit {
 
     fn get(&self) -> Option<ProcessExit> {
         *lock(&self.status)
+    }
+
+    /// Waits up to `timeout` for the process to exit, and says how it did.
+    fn wait_timeout(&self, timeout: Duration) -> Option<ProcessExit> {
+        let status = lock(&self.status);
+        let (status, _) = self
+            .cond
+            .wait_timeout_while(status, timeout, |status| status.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        *status
     }
 }
 
@@ -1034,6 +1061,14 @@ struct Proc {
     mcp: Mutex<Vec<FakeMcpServer>>,
 }
 
+/// Whether the client has cancelled request `id` with `$/cancel_request`.
+fn was_cancelled(world: &World, id: &Value) -> bool {
+    world
+        .cancelled_requests
+        .iter()
+        .any(|cancel| cancel["requestId"] == *id)
+}
+
 fn text_of(blocks: &[Value]) -> String {
     blocks
         .iter()
@@ -1102,27 +1137,15 @@ impl Proc {
         rx.recv_timeout(PATIENCE).unwrap_or(Value::Null)
     }
 
-    /// Waits up to `wait` for the client to cancel request `id`, and says whether it did.
-    fn wait_for_cancel_request(&self, id: &Value, wait: Duration) -> bool {
+    /// Waits up to `wait` for `ready` to hold of the agent's state, and says whether it did.
+    fn wait_until(&self, wait: Duration, ready: impl Fn(&World) -> bool) -> bool {
         let inner = &self.agent.inner;
-        let deadline = Instant::now() + wait;
-        let mut world = lock(&inner.world);
-        loop {
-            if world
-                .cancelled_requests
-                .iter()
-                .any(|cancel| cancel["requestId"] == *id)
-            {
-                return true;
-            }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            world = inner
-                .changed
-                .wait_timeout(world, left)
-                .map_or_else(|poisoned| poisoned.into_inner().0, |(world, _)| world);
-        }
+        let world = lock(&inner.world);
+        let (world, _) = inner
+            .changed
+            .wait_timeout_while(world, wait, |world| !ready(world))
+            .unwrap_or_else(PoisonError::into_inner);
+        ready(&world)
     }
 
     /// What `auth/status` answers now.
@@ -1308,7 +1331,7 @@ impl Proc {
             AuthBehavior::PrintsUrl {
                 url,
                 on_stdout,
-                signs_in_after,
+                signs_in,
             } => {
                 let line = format!("Please visit {url} to sign in.");
                 if on_stdout {
@@ -1320,16 +1343,18 @@ impl Proc {
                 process
                     .err
                     .text(&format!("Waiting for the browser at {url}"));
-                if let Some(after) = signs_in_after
-                    && !process.wait_for_cancel_request(&id, after)
-                {
+                let cancelled = |world: &World| was_cancelled(world, &id);
+                let released = |world: &World| signs_in && world.auth_released;
+                process.wait_until(PATIENCE, |world| cancelled(world) || released(world));
+                let world = process.world();
+                let (cancelled, released) = (cancelled(&world), released(&world));
+                drop(world);
+                if cancelled {
+                    process.fail(&id, -32800, "Request cancelled");
+                } else if released {
                     process.agent.set_signed_in(true);
                     process.respond(&id, json!({}));
                     process.push_status();
-                    return;
-                }
-                if signs_in_after.is_some() || process.wait_for_cancel_request(&id, PATIENCE) {
-                    process.fail(&id, -32800, "Request cancelled");
                 } else {
                     process.fail(&id, -32603, "The browser never came back");
                 }
@@ -1856,6 +1881,12 @@ impl FakeTurn {
     /// A line on the agent's stderr.
     pub fn stderr(&self, line: &str) {
         self.process.err.text(line);
+    }
+
+    /// What the client logged ([`FakeAcpAgent::log`]), to wait for it to have read a line the
+    /// turn printed on stderr ([`MemoryLogService::wait_until`]).
+    pub fn log(&self) -> &MemoryLogService {
+        self.process.agent.log()
     }
 
     /// The agent process dies with `code`, mid-turn.

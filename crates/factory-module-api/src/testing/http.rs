@@ -5,9 +5,10 @@ use std::{
     fs,
     path::{Component, PathBuf},
     sync::Mutex,
+    time::Duration,
 };
 
-use super::lock;
+use super::{Changes, lock};
 use crate::{
     CancelToken, ProgressReport, ProgressSink,
     services::{
@@ -85,10 +86,12 @@ struct State {
 ///
 /// Downloads behave like the host's: size limits and checksums are checked before anything is
 /// written, the file is written to a `.part` file and renamed into place, and progress is
-/// reported in bytes.
+/// reported in bytes. A test waits for requests made from another thread with
+/// [`FakeHttpService::wait_for_requests`].
 #[derive(Default)]
 pub struct FakeHttpService {
     state: Mutex<State>,
+    changes: Changes,
 }
 
 impl FakeHttpService {
@@ -135,6 +138,18 @@ impl FakeHttpService {
     /// Every [`HttpService::download_file`] so far, in order.
     pub fn downloads(&self) -> Vec<DownloadRequest> {
         lock(&self.state).downloads.clone()
+    }
+
+    /// Waits up to `timeout` until `count` [`HttpService::get`]s and [`HttpService::send`]s have
+    /// been made, counting those made already, and says whether they were.
+    pub fn wait_for_requests(&self, count: usize, timeout: Duration) -> bool {
+        self.changes
+            .wait_until(timeout, || lock(&self.state).requests.len() >= count)
+    }
+
+    fn record(&self, request: &HttpRequest) {
+        lock(&self.state).requests.push(request.clone());
+        self.changes.note();
     }
 
     fn fixture(&self, url: &str) -> Result<HttpFixture, HttpError> {
@@ -193,7 +208,7 @@ fn io_error(err: std::io::Error) -> HttpError {
 impl HttpService for FakeHttpService {
     fn get(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
         if request.method != HttpMethod::Get {
-            lock(&self.state).requests.push(request.clone());
+            self.record(&request);
             return Err(HttpError::Denied {
                 reason: format!(
                     "a {} request has to go through HttpService::send",
@@ -205,7 +220,7 @@ impl HttpService for FakeHttpService {
     }
 
     fn send(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
-        lock(&self.state).requests.push(request.clone());
+        self.record(&request);
         if cancel.is_cancelled() {
             return Err(HttpError::Cancelled);
         }
@@ -293,5 +308,34 @@ impl HttpService for FakeHttpService {
         fs::write(&part, &fixture.body).map_err(io_error)?;
         fs::rename(&part, &request.destination).map_err(io_error)?;
         Ok(DownloadOutcome::new(request.destination, size))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, thread};
+
+    use super::*;
+
+    #[test]
+    fn waits_for_requests_end_once_they_are_made() {
+        let http = Arc::new(FakeHttpService::new());
+        assert!(http.wait_for_requests(0, Duration::ZERO));
+        assert!(!http.wait_for_requests(1, Duration::from_millis(1)));
+
+        let client = {
+            let http = http.clone();
+            thread::spawn(move || {
+                for _ in 0..2 {
+                    let _ = http.get(
+                        HttpRequest::get("https://example.com/a"),
+                        &CancelToken::new(),
+                    );
+                }
+            })
+        };
+        assert!(http.wait_for_requests(2, Duration::from_secs(30)));
+        client.join().unwrap();
+        assert_eq!(http.requests().len(), 2);
     }
 }

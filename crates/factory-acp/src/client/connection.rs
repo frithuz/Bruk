@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -41,6 +41,10 @@ const LIVENESS_POLL: Duration = Duration::from_millis(250);
 
 /// How long to wait for the dispatch thread to hand back the connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the error for an agent that exited waits for the rest of what it printed on stderr: a
+/// process it started can keep stderr open after it exits.
+const STDERR_EOF_WAIT: Duration = Duration::from_millis(250);
 
 /// How many updates for a session that isn't open yet are kept, and for how many sessions.
 const EARLY_UPDATES_PER_SESSION: usize = 512;
@@ -140,6 +144,8 @@ pub(crate) enum Wake {
     Answer(Result<Value, agent_client_protocol::Error>),
     /// The caller's [`CancelToken`] fired.
     Cancelled,
+    /// The sign-in waiting for the answer has something new to show ([`SignInBridge::send`]).
+    SignInEvent,
 }
 
 /// A request sent to the agent, waiting for its answer.
@@ -160,8 +166,13 @@ impl Pending<'_> {
         }
     }
 
+    /// Something that wakes [`Pending::wait`] for a sign-in's event, for a [`SignInBridge`].
+    pub(crate) fn sign_in_waker(&self) -> mpsc::Sender<Wake> {
+        self.tx.clone()
+    }
+
     /// Waits for the answer, up to `timeout` (`None` waits as long as the connection lives).
-    /// `None` when the time ran out first.
+    /// `None` when the time ran out first, or a sign-in's event woke it ([`Wake::SignInEvent`]).
     pub(crate) fn wait(&self, timeout: Option<Duration>) -> Option<Result<Value, CallError>> {
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         loop {
@@ -177,6 +188,7 @@ impl Pending<'_> {
                     return Some(answer.map_err(|err| self.connection.call_error(&err)));
                 }
                 Ok(Wake::Cancelled) => return Some(Err(CallError::Cancelled)),
+                Ok(Wake::SignInEvent) => return None,
                 Err(RecvTimeoutError::Timeout) => {
                     if self.connection.has_ended() {
                         // The SDK fails pending requests when the connection ends; give that
@@ -196,6 +208,18 @@ impl Pending<'_> {
     /// Asks the agent to give up on the request (`$/cancel_request`).
     pub(crate) fn cancel_request(&self) {
         let _ = self.cancellation.cancel();
+    }
+
+    /// Waits up to `wait` for the answer, whatever else wakes it meanwhile, and leaves it: gives
+    /// an agent asked to stop a moment to answer.
+    pub(crate) fn wait_out(&self, wait: Duration) {
+        let deadline = Instant::now().checked_add(wait);
+        loop {
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) || self.wait(left).is_some() {
+                return;
+            }
+        }
     }
 
     /// Waits for the answer as an ordinary request would: up to `timeout`, and when `cancel`
@@ -245,9 +269,19 @@ pub(crate) struct SignInBridge {
     /// The URLs shown so far, so one the agent prints again (or prints after asking for it in an
     /// elicitation) is shown once.
     pub(crate) urls: BTreeSet<String>,
+    /// Wakes `authenticate` to pass on what `events` gets, once its request is sent.
+    pub(crate) wake: Option<mpsc::Sender<Wake>>,
 }
 
 impl SignInBridge {
+    /// Hands `event` to the sign-in, waking it to pass it on.
+    pub(crate) fn send(&self, event: AuthEvent) {
+        let _ = self.events.send(event);
+        if let Some(wake) = &self.wake {
+            let _ = wake.send(Wake::SignInEvent);
+        }
+    }
+
     /// Whether `event` shows something new: anything but a URL or device code already shown.
     pub(crate) fn is_new(&mut self, event: &AuthEvent) -> bool {
         match event {
@@ -430,7 +464,7 @@ impl Shared {
                         // Shown even when the agent printed the same URL already: a device code
                         // comes with it.
                         bridge.is_new(&event);
-                        let _ = bridge.events.send(event);
+                        bridge.send(event);
                     }
                 }
                 return responder.respond(json!({ "action": "accept" }));
@@ -460,6 +494,27 @@ pub(crate) enum EarlyMessage {
 struct Ended {
     done: AtomicBool,
     reason: Mutex<Option<String>>,
+    /// Signalled, with `reason` locked, when the loop ends.
+    changed: Condvar,
+}
+
+impl Ended {
+    fn end(&self, reason: Option<String>) {
+        let mut slot = lock(&self.reason);
+        *slot = reason;
+        self.done.store(true, Ordering::SeqCst);
+        drop(slot);
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let reason = lock(&self.reason);
+        let _ = self
+            .changed
+            .wait_timeout_while(reason, timeout, |_| !self.done.load(Ordering::SeqCst))
+            .unwrap_or_else(PoisonError::into_inner);
+        self.done.load(Ordering::SeqCst)
+    }
 }
 
 /// A running agent and the ACP connection to it, over its stdin and stdout.
@@ -567,6 +622,7 @@ impl AcpConnection {
         let ended = Arc::new(Ended::default());
         let worker = {
             let ended = ended.clone();
+            let on_end = shared.clone();
             let on_request = shared.clone();
             let on_notification = shared.clone();
             let client_name = options.client_name.clone();
@@ -602,8 +658,9 @@ impl AcpConnection {
                             Ok(())
                         });
                     let result = futures::executor::block_on(driver);
-                    *lock(&ended.reason) = result.err().map(|err| err.to_string());
-                    ended.done.store(true, Ordering::SeqCst);
+                    ended.end(result.err().map(|err| err.to_string()));
+                    // Sign-in waits look at whether the connection is still there.
+                    on_end.wake_auth_waiters();
                 })
         };
         let worker = match worker {
@@ -734,6 +791,12 @@ impl AcpConnection {
         self.ended.done.load(Ordering::SeqCst)
     }
 
+    /// Waits up to `timeout` for the connection to end ([`AcpConnection::has_ended`]), and says
+    /// whether it did.
+    pub fn wait_for_end(&self, timeout: Duration) -> bool {
+        self.ended.wait(timeout)
+    }
+
     /// Sends a request and waits for the answer, for extension methods the crate doesn't wrap.
     /// Errors the agent answers with go through [`classify`](super::classify).
     pub fn request(
@@ -828,6 +891,11 @@ impl AcpConnection {
                 _ => break None,
             }
         };
+        if exit.is_some() {
+            // Stderr is read apart from the protocol: what the agent printed just before it exited
+            // can still be on its way.
+            self.stderr.wait_for_eof(STDERR_EOF_WAIT);
+        }
         let label = &self.shared.label;
         let how = match exit {
             Some(exit) if exit.code.is_some() => {

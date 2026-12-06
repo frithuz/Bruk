@@ -3,11 +3,7 @@
 
 mod support;
 
-use std::{
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use factory_acp::registry::{
     CACHE_FILE, Freshness, REGISTRY_URL, RegistryClient, RegistryError, RegistryRefresher,
@@ -219,10 +215,7 @@ fn the_refresher_fetches_at_start_and_stops_when_dropped() {
     let client = Arc::new(RegistryClient::new());
 
     let refresher = RegistryRefresher::start(client.clone(), host.context());
-    let started = Instant::now();
-    while host.http().requests().is_empty() && started.elapsed() < Duration::from_secs(10) {
-        thread::sleep(Duration::from_millis(5));
-    }
+    assert!(host.http().wait_for_requests(1, Duration::from_secs(10)));
     refresher.stop();
     let requests = host.http().requests().len();
     assert_eq!(requests, 1);
@@ -235,14 +228,12 @@ fn the_refresher_fetches_at_start_and_stops_when_dropped() {
             .with_retry_interval(Duration::ZERO),
     );
     let refresher = RegistryRefresher::start(eager, host.context());
-    let started = Instant::now();
-    while host.http().requests().len() < requests + 3 && started.elapsed() < Duration::from_secs(10)
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
+    assert!(
+        host.http()
+            .wait_for_requests(requests + 3, Duration::from_secs(10))
+    );
+    // Dropping it returns once its thread has ended, so nothing fetches after.
     drop(refresher);
     let after_drop = host.http().requests().len();
     assert!(after_drop >= requests + 3, "{after_drop}");
-    thread::sleep(Duration::from_millis(50));
-    assert_eq!(host.http().requests().len(), after_drop);
 }

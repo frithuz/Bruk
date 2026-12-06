@@ -39,7 +39,8 @@ mod workspace;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
 };
 
 pub use callbacks::{RecordingAuthEvents, RecordingProgress, RecordingSessionCallbacks};
@@ -204,6 +205,48 @@ fn check_step_types(
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Counts what a fake records, so a test can wait for something to be recorded rather than poll
+/// for it.
+#[derive(Debug, Default)]
+struct Changes {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Changes {
+    /// Something was recorded: wakes the waits.
+    fn note(&self) {
+        *lock(&self.count) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits up to `timeout` for `check` to hold, checking again each time something is recorded,
+    /// and says whether it did. `check` runs with nothing locked, so it can read the fake.
+    fn wait_until(&self, timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            let seen = *lock(&self.count);
+            if check() {
+                return true;
+            }
+            let mut count = lock(&self.count);
+            while *count == seen {
+                let left = match deadline {
+                    Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                    None => Duration::from_secs(3600),
+                };
+                if left.is_zero() {
+                    return false;
+                }
+                count = self
+                    .changed
+                    .wait_timeout(count, left)
+                    .map_or_else(|poisoned| poisoned.into_inner().0, |(count, _)| count);
+            }
+        }
+    }
 }
 
 /// Host services for tests. See the [module docs](self).

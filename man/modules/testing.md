@@ -45,6 +45,12 @@ reply) and answers permission requests with `allowing_once()` (as Bruk does in f
 still refuses a `SwitchMode`), the default refusal, or a policy of your own (`with_policy`).
 `RecordingAuthEvents` and `RecordingProgress` do the same for sign-in and installs.
 
+To wait for something a module does on a thread of its own, wait on what records it rather than
+sleeping or polling: `wait_for_event` on `RecordingSessionCallbacks` and `RecordingAuthEvents`,
+`wait_for_report` on `RecordingProgress`, `wait_for` (a line containing some text) on
+`host.log()`, `wait_for_requests` on `host.http()`, and `wait_until` on the callbacks and the log
+for any other condition. Each wakes as soon as it holds, and gives up after its timeout.
+
 For an issue source, `host.issue_sources(&module)` gives its providers, checked as `load` checks
 them. For a step type, `host.step_handlers(&module)` gives its handlers, checked as `load` checks
 them. Neither calls `init`, nor do `command_handler` and `view_provider` below.
@@ -110,8 +116,9 @@ For an agent that speaks ACP, `factory_acp::testing::FakeAcpAgent` is a process 
 process is a fake agent speaking ACP v1 over in-memory pipes. Each turn runs a closure the test
 writes, which streams updates, asks for permission, switches modes by itself, waits for Stop or
 steering and ends with usage; sign-in can succeed at once, wait for `$/cancel_request`, go through a
-URL elicitation, print its URL on stderr (`AuthBehavior::prints_url`, or `prints_url_and_waits` for
-an abandoned browser), fail with an error, or run a fake terminal command (`TerminalLogin::waiting`
+URL elicitation, print its URL on stderr (`AuthBehavior::prints_url`, signing in once the test has
+seen the URL and calls `release_auth`, or `prints_url_and_waits` for an abandoned browser), fail
+with an error, or run a fake terminal command (`TerminalLogin::waiting`
 for one that never finishes), and its `auth/status` can depend on the variables the process starts
 with (`with_status_for_env`, as Claude reports a key in its environment). Opening a session can
 report an MCP server connected (`with_ready_mcp_server`) or failed (`with_mcp_notice`), fail over
@@ -138,3 +145,7 @@ let connection = AcpConnection::spawn(&agent.context(), spec, options, Arc::new(
 // ... then check what the client sent:
 assert_eq!(agent.received("session/cancel").len(), 1);
 ```
+
+What the agent prints on stderr is read apart from the protocol, so wait for the client to log it
+(`agent.wait_for_log("stderr: listening", timeout)`, or `turn.log()` inside a turn) before relying on
+it.

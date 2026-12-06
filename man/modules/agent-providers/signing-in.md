@@ -139,8 +139,10 @@ step or reply fails saying why.
   (`auth/status_update`, merged with the legacy `_auth/status_update` account kind, plan and email).
   `AcpAuthStatus::to_auth_status` makes the `AuthStatus`.
 - `sign_in`: signs in whichever way the method works, within `SignInOptions::timeout` and until the
-  token fires, then reads the status again (`auth/status`, or the next push). A method with a terminal
-  command runs it; any other goes through `authenticate`.
+  token fires, then reads the status again (`auth/status`, or the next push), waiting up to
+  `SignInOptions::status_wait` (five seconds unless `with_status_wait` says otherwise) and stopping
+  at once when the token fires. A method with a terminal command runs it; any other goes through
+  `authenticate`.
 - `authenticate`: sends `authenticate` with the method's `_meta` (Codex's API key goes in
   `_meta["api-key"]`). URL elicitations the agent sends meanwhile reach the `AuthEventSink` as a device
   code or a URL and are accepted. So do the URLs the agent prints on stderr (Antigravity's Google

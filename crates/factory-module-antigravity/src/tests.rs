@@ -95,14 +95,6 @@ fn stdio(name: &str) -> McpServerConfig {
     )
 }
 
-fn eventually(what: &str, check: impl Fn() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !check() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
 fn read_json(path: PathBuf) -> Value {
     serde_json::from_slice(
         &fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display())),
@@ -1079,15 +1071,20 @@ fn signing_in_opens_the_google_page_and_sessions_then_start_with_that_method() {
     assert_eq!(probe.env["BROWSER"], "/usr/bin/true");
 
     let events = RecordingAuthEvents::new();
-    let status = f
-        .agent
-        .sign_in(
+    let status = thread::scope(|scope| {
+        // The server signs in once the page it printed has come through.
+        scope.spawn(|| {
+            events.wait_for_event(|event| matches!(event, AuthEvent::OpenUrl { .. }), WAIT);
+            f.fake.release_auth();
+        });
+        f.agent.sign_in(
             &f.ctx(),
             SignInRequest::new(GOOGLE_LOGIN),
             &events,
             &CancelToken::new(),
         )
-        .unwrap();
+    })
+    .unwrap();
     assert!(
         matches!(
             &status,
@@ -1420,14 +1417,23 @@ fn a_turn_whose_server_starts_a_google_sign_in_is_stopped_and_needs_signing_in()
 /// logger, then the exception), sends `error` as the turn's last message, and ends the turn as if
 /// it had worked.
 fn fail_like_the_server(turn: &mut FakeTurn, error: &str) -> FakeTurnEnd {
-    turn.stderr(&format!(
+    let line = format!(
         "ERROR:root:Antigravity SDK error processing prompt for session {}",
         turn.session_id()
-    ));
+    );
+    let log = turn.log();
+    let logged = || {
+        log.messages()
+            .iter()
+            .filter(|message| message.contains(&line))
+            .count()
+    };
+    let before = logged();
+    turn.stderr(&line);
     turn.stderr("Traceback (most recent call last):");
-    // Bruk reads stderr apart from the messages: give it a moment, as the server's own work
-    // between the two would.
-    thread::sleep(Duration::from_millis(50));
+    // Bruk reads stderr apart from the messages, and notes the line before it logs it: wait for
+    // that, as the server's own work between the two would.
+    log.wait_until(|| logged() > before, WAIT);
     turn.message(error);
     FakeTurnEnd::end_turn()
 }
@@ -1539,7 +1545,10 @@ fn the_servers_words_in_a_reply_are_only_a_reply() {
         }
         FakeTurnEnd::end_turn()
     });
-    let f = Fixture::with(fake);
+    let mut f = Fixture::with(fake);
+    // No line comes, so the end of a turn whose last message reads like the server's error
+    // needn't wait for one.
+    f.agent = f.agent.with_error_line_grace(Duration::ZERO);
     f.install(VERSION);
     f.sign_in_with_google();
     let callbacks = Arc::new(RecordingSessionCallbacks::new());
@@ -1708,9 +1717,10 @@ fn pythons_start_up_warnings_stay_out_of_the_log() {
         f.request(SandboxMode::ReadOnly),
         &Arc::new(RecordingSessionCallbacks::new()),
     );
-    eventually("the stderr line to be logged", || {
-        f.fake.log().contains("listening on stdio")
-    });
+    assert!(
+        f.fake.wait_for_log("listening on stdio", WAIT),
+        "the stderr line to be logged"
+    );
     assert!(!f.fake.log().contains("SyntaxWarning"));
     assert!(!f.fake.log().contains("re.compile"));
     session.close().unwrap();

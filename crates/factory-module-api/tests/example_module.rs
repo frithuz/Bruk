@@ -864,16 +864,12 @@ fn cancel_from_another_thread_stops_a_running_turn() {
         thread::spawn(move || session.prompt(PromptRequest::text("/wait"), &CancelToken::new()))
     };
     let started = Instant::now();
-    while !callbacks
-        .events()
-        .contains(&AgentEvent::warning("waiting for Stop"))
-    {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the turn never started"
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
+    callbacks
+        .wait_for_event(
+            |event| *event == AgentEvent::warning("waiting for Stop"),
+            Duration::from_secs(10),
+        )
+        .expect("the turn never started");
     session.cancel().unwrap();
 
     let outcome = turn.join().unwrap().unwrap();
@@ -939,7 +935,9 @@ fn passthrough_runs_real_programs_in_the_session_environment() {
         .process()
         .run(
             ProcessSpec::new("/bin/sh")
-                .with_args(["-c", "sleep 5"])
+                // `exec`, so the timeout stops the sleep itself rather than a shell that leaves it
+                // holding the output open.
+                .with_args(["-c", "exec sleep 5"])
                 .with_timeout_secs(0),
             &CancelToken::new(),
         )

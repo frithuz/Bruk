@@ -347,15 +347,23 @@ fn antigravitys_printed_page_is_opened_once_and_its_login_is_shared_machine_wide
         )
     });
     let events = RecordingAuthEvents::new();
-    let status = fixture
-        .host
-        .sign_in(
+    let status = thread::scope(|scope| {
+        // The agent signs in once the page it printed has come through.
+        scope.spawn(|| {
+            events.wait_for_event(
+                |event| matches!(event, AuthEvent::OpenUrl { .. }),
+                Duration::from_secs(10),
+            );
+            fixture.fake.release_auth();
+        });
+        fixture.host.sign_in(
             "antigravity",
             SignInRequest::new(antigravity::GOOGLE_LOGIN),
             &events,
             &CancelToken::new(),
         )
-        .unwrap();
+    })
+    .unwrap();
     assert_eq!(fixture.opened(), [GOOGLE_URL]);
     assert_eq!(events.events(), [AuthEvent::already_opened_url(GOOGLE_URL)]);
     assert!(matches!(

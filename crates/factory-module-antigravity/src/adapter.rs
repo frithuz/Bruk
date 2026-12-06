@@ -217,6 +217,8 @@ pub(crate) struct AntigravityAdapter {
     prompts: SignInPrompts,
     /// The last stderr line was a Python warning, whose source line comes next.
     after_warning: Mutex<bool>,
+    /// How long the end of a turn waits for the server's error line ([`ERROR_LINE_GRACE`]).
+    error_line_grace: Duration,
 }
 
 impl AntigravityAdapter {
@@ -225,7 +227,17 @@ impl AntigravityAdapter {
             failures,
             prompts,
             after_warning: Mutex::new(false),
+            error_line_grace: ERROR_LINE_GRACE,
         }
+    }
+
+    /// Waits `grace` for the server's error line at the end of a turn instead, so a test of a
+    /// turn whose last message only reads like the server's error doesn't wait for a line that
+    /// never comes.
+    #[cfg(test)]
+    pub(crate) fn with_error_line_grace(mut self, grace: Duration) -> Self {
+        self.error_line_grace = grace;
+        self
     }
 }
 
@@ -318,6 +330,7 @@ impl AcpAdapter for AntigravityAdapter {
                 .map(|server| server.name.clone())
                 .collect(),
             self.failures.clone(),
+            self.error_line_grace,
         )))
     }
 
@@ -409,6 +422,8 @@ struct ReplyReports {
     /// The turn's latest message, when it went out as part of the reply (before the server's error
     /// line was read) and nothing of the turn has followed it.
     last_message: Option<String>,
+    /// How long the end of a turn waits for the server's error line, when its last message is held.
+    error_line_grace: Duration,
 }
 
 /// Whether a message reads like the server's error in one of the forms it words itself:
@@ -431,12 +446,13 @@ fn continues_turn(kind: &str) -> bool {
 }
 
 impl ReplyReports {
-    fn new(servers: Vec<String>, failures: TurnFailures) -> Self {
+    fn new(servers: Vec<String>, failures: TurnFailures, error_line_grace: Duration) -> Self {
         Self {
             servers,
             failures,
             held: None,
             last_message: None,
+            error_line_grace,
         }
     }
 
@@ -529,7 +545,7 @@ impl EventFilter for ReplyReports {
             }
             return Vec::new();
         };
-        if !self.failures.error_logged(ERROR_LINE_GRACE) {
+        if !self.failures.error_logged(self.error_line_grace) {
             return events;
         }
         self.fail(&text);
@@ -553,11 +569,16 @@ mod tests {
     /// A turn's reply filter, and the adapter that reads the server's stderr, in a turn of
     /// `SESSION`.
     fn turn() -> (ReplyReports, AntigravityAdapter, TurnFailures) {
+        turn_waiting(ERROR_LINE_GRACE)
+    }
+
+    /// [`turn`], waiting `grace` for the server's error line at its end.
+    fn turn_waiting(grace: Duration) -> (ReplyReports, AntigravityAdapter, TurnFailures) {
         let failures = TurnFailures::default();
         failures.start_turn(SESSION);
         let adapter = AntigravityAdapter::new(failures.clone(), SignInPrompts::default());
         (
-            ReplyReports::new(Vec::new(), failures.clone()),
+            ReplyReports::new(Vec::new(), failures.clone(), grace),
             adapter,
             failures,
         )
@@ -673,8 +694,8 @@ mod tests {
         assert_eq!(filter.end_turn(), []);
         assert_eq!(failures.end_turn().error, None);
 
-        // As the turn's last message, with no line: held for a moment, then a reply.
-        let (mut filter, _adapter, failures) = turn();
+        // As the turn's last message, with no line: held for a moment (none, here), then a reply.
+        let (mut filter, _adapter, failures) = turn_waiting(Duration::ZERO);
         assert_eq!(message(&mut filter, "Usage Limit Reached, it says."), []);
         assert_eq!(
             filter.end_turn(),

@@ -8,13 +8,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Read},
     path::PathBuf,
-    sync::mpsc,
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
 
 use factory_module_api::{
-    CancelToken, ModuleContext,
+    CancelRegistration, CancelToken, ModuleContext,
     agent::{AgentError, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind, AuthStatus},
     services::{ProcessExit, ProcessSpec},
 };
@@ -396,6 +396,14 @@ impl Shared {
         self.auth_changed.notify_all();
     }
 
+    /// Wakes the threads waiting for a status ([`AcpConnection::wait_for_auth_push`], say), to
+    /// look again at whether to go on: their token fired, or the connection ended. Taking the lock
+    /// first makes sure a waiter that hasn't seen it yet is waiting.
+    pub(crate) fn wake_auth_waiters(&self) {
+        drop(lock(&self.auth));
+        self.auth_changed.notify_all();
+    }
+
     /// A line the agent printed outside the protocol. While `authenticate` runs, what the adapter
     /// finds in it ([`AcpAdapter::sign_in_output_events`](super::AcpAdapter::sign_in_output_events))
     /// goes to the sign-in, each URL once.
@@ -419,7 +427,7 @@ impl Shared {
         }
         for event in events {
             if bridge.is_new(&event) {
-                let _ = bridge.events.send(event);
+                bridge.send(event);
             }
         }
     }
@@ -439,6 +447,13 @@ impl AcpConnection {
     /// `_auth/status_update`), if it pushed one.
     pub fn pushed_auth_status(&self) -> Option<AcpAuthStatus> {
         lock(&self.shared.auth).status.clone()
+    }
+
+    /// Wakes the waits for a status when `cancel` fires, while the registration lives. Register
+    /// before taking the lock: a token that fired already runs the hook at once.
+    fn wake_auth_on_cancel(&self, cancel: &CancelToken) -> CancelRegistration {
+        let shared = self.shared.clone();
+        cancel.on_cancel(move || shared.wake_auth_waiters())
     }
 
     /// Whether the agent is signed in: from `auth/status` when it offers that, and otherwise the
@@ -469,6 +484,7 @@ impl AcpConnection {
         cancel: &CancelToken,
     ) -> Result<Option<AcpAuthStatus>, AgentError> {
         let deadline = Instant::now() + wait;
+        let _wake = self.wake_auth_on_cancel(cancel);
         let mut auth = lock(&self.shared.auth);
         if let Some(answer) = answer {
             // Codex initially answers "unknown" while it reads the account, then pushes the
@@ -491,7 +507,7 @@ impl AcpConnection {
             auth = self
                 .shared
                 .auth_changed
-                .wait_timeout(auth, left.min(Duration::from_millis(50)))
+                .wait_timeout(auth, left)
                 .map_or_else(|poisoned| poisoned.into_inner().0, |(auth, _)| auth);
         }
         if cancel.is_cancelled() {
@@ -501,18 +517,24 @@ impl AcpConnection {
     }
 
     /// Waits up to `wait` for the agent to push a status after the one it pushed last, and
-    /// returns the latest.
-    pub fn wait_for_auth_push(&self, after: u64, wait: Duration) -> Option<AcpAuthStatus> {
+    /// returns the latest. Stops waiting when `cancel` fires or the connection ends.
+    pub fn wait_for_auth_push(
+        &self,
+        after: u64,
+        wait: Duration,
+        cancel: &CancelToken,
+    ) -> Option<AcpAuthStatus> {
         let deadline = Instant::now() + wait;
+        let _wake = self.wake_auth_on_cancel(cancel);
         let mut auth = lock(&self.shared.auth);
-        while auth.pushes <= after && !self.has_ended() {
+        while auth.pushes <= after && !self.has_ended() && !cancel.is_cancelled() {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
             auth = self
                 .shared
                 .auth_changed
-                .wait_timeout(auth, left.min(Duration::from_millis(50)))
+                .wait_timeout(auth, left)
                 .map_or_else(|poisoned| poisoned.into_inner().0, |(auth, _)| auth);
         }
         auth.status.clone()
@@ -554,6 +576,7 @@ impl AcpConnection {
                 events: tx,
                 cancel: cancel.clone(),
                 urls: BTreeSet::new(),
+                wake: None,
             });
         }
         let _bridge = BridgeGuard(&self.shared);
@@ -563,6 +586,11 @@ impl AcpConnection {
         }
         let error = |err| self.agent_error(err, "authenticate", &[], false);
         let pending = self.send("authenticate", params).map_err(error)?;
+        // What the bridge gets from now on wakes the wait below; what it got before is passed on
+        // first.
+        if let Some(bridge) = lock(&self.shared.auth).sign_in.as_mut() {
+            bridge.wake = Some(pending.sign_in_waker());
+        }
         let _registration = cancel.on_cancel(pending.waker());
         let forward = || {
             while let Ok(event) = rx.try_recv() {
@@ -572,20 +600,16 @@ impl AcpConnection {
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         loop {
             forward();
-            let slice = match deadline {
-                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                    Some(left) => left.min(Duration::from_millis(50)),
-                    None => {
-                        pending.cancel_request();
-                        forward();
-                        return Err(AgentError::Timeout {
-                            after_secs: timeout.map(|timeout| timeout.as_secs()),
-                        });
-                    }
-                },
-                None => Duration::from_millis(50),
-            };
-            match pending.wait(Some(slice)) {
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                pending.cancel_request();
+                forward();
+                return Err(AgentError::Timeout {
+                    after_secs: timeout.map(|timeout| timeout.as_secs()),
+                });
+            }
+            match pending.wait(left) {
+                // The time ran out, or there is an event to pass on.
                 None => {}
                 Some(Ok(answer)) => {
                     forward();
@@ -593,7 +617,7 @@ impl AcpConnection {
                 }
                 Some(Err(CallError::Cancelled)) => {
                     pending.cancel_request();
-                    let _ = pending.wait(Some(self.options.cancel_grace));
+                    pending.wait_out(self.options.cancel_grace);
                     forward();
                     return Err(AgentError::Cancelled);
                 }
@@ -627,8 +651,9 @@ impl AcpConnection {
     /// sending `$/cancel_request`.
     ///
     /// The status is then read again: from `auth/status` when the agent offers it, and otherwise
-    /// the status it pushes next (it may take a few seconds). An agent that says nothing is
-    /// taken to be signed in, since the method succeeded.
+    /// the status it pushes next, waiting up to [`SignInOptions::status_wait`] for it (it may take
+    /// a few seconds). An agent that says nothing is taken to be signed in, since the method
+    /// succeeded.
     pub fn sign_in(
         &self,
         method_id: &str,
@@ -684,10 +709,10 @@ impl AcpConnection {
                     other => other,
                 })?;
             return Ok(self
-                .resolve_auth_status(Some(&answer), left(STATUS_AFTER_SIGN_IN), cancel)?
+                .resolve_auth_status(Some(&answer), left(options.status_wait), cancel)?
                 .unwrap_or_default());
         }
-        let pushed = self.wait_for_auth_push(pushes, left(STATUS_AFTER_SIGN_IN));
+        let pushed = self.wait_for_auth_push(pushes, left(options.status_wait), cancel);
         if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
@@ -701,8 +726,8 @@ impl AcpConnection {
     }
 }
 
-/// How long [`AcpConnection::sign_in`] waits for an agent without `auth/status` to push its new
-/// status.
+/// How long [`AcpConnection::sign_in`] waits by default for the agent to say how it's signed in
+/// afterwards ([`SignInOptions::status_wait`]).
 const STATUS_AFTER_SIGN_IN: Duration = Duration::from_secs(5);
 
 /// How [`AcpConnection::sign_in`] signs in.
@@ -716,6 +741,10 @@ pub struct SignInOptions {
     /// How long the sign-in may take, re-reading the status included. `None` waits as long as
     /// it takes, which only a caller with a Cancel of its own should do.
     pub timeout: Option<Duration>,
+    /// How long, at most, re-reading the status waits for the agent to say how it's signed in:
+    /// the status it pushes next, or a known state after an `auth/status` answer of `unknown`.
+    /// Five seconds unless set, and never past `timeout`.
+    pub status_wait: Duration,
 }
 
 impl SignInOptions {
@@ -726,6 +755,7 @@ impl SignInOptions {
             meta: None,
             terminal_urls: UrlOpening::HostOpens,
             timeout,
+            status_wait: STATUS_AFTER_SIGN_IN,
         }
     }
 
@@ -738,6 +768,12 @@ impl SignInOptions {
     #[must_use]
     pub fn with_terminal_urls(mut self, urls: UrlOpening) -> Self {
         self.terminal_urls = urls;
+        self
+    }
+
+    #[must_use]
+    pub fn with_status_wait(mut self, wait: Duration) -> Self {
+        self.status_wait = wait;
         self
     }
 }
@@ -786,12 +822,24 @@ pub fn find_urls(line: &str) -> Vec<String> {
     urls
 }
 
-fn read_lines(source: Box<dyn Read + Send>, lines: mpsc::Sender<String>) {
+/// What wakes a terminal sign-in waiting for its command.
+enum LoginOutput {
+    /// A line the command printed.
+    Line(String),
+    /// The caller's token fired.
+    Cancelled,
+}
+
+/// How often a terminal sign-in looks whether its command has exited, between the lines it
+/// prints.
+const EXIT_POLL: Duration = Duration::from_millis(50);
+
+fn read_lines(source: Box<dyn Read + Send>, lines: mpsc::Sender<LoginOutput>) {
     let reader = BufReader::new(source);
     for line in reader.split(b'\n') {
         let Ok(line) = line else { break };
         let line = String::from_utf8_lossy(&line).trim().to_owned();
-        if !line.is_empty() && lines.send(line).is_err() {
+        if !line.is_empty() && lines.send(LoginOutput::Line(line)).is_err() {
             break;
         }
     }
@@ -816,7 +864,7 @@ pub fn run_terminal_auth(
     let process = ctx.process().spawn_piped(spec, &token)?;
     // Kept open: Claude's login also accepts a code pasted on stdin, and reads EOF as giving up.
     let _stdin = process.take_stdin();
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::channel::<LoginOutput>();
     let mut readers = Vec::new();
     for source in [process.take_stdout(), process.take_stderr()]
         .into_iter()
@@ -825,7 +873,16 @@ pub fn run_terminal_auth(
         let tx = tx.clone();
         readers.push(thread::spawn(move || read_lines(source, tx)));
     }
-    drop(tx);
+    // Cancel stops the command at once, through the token it was started with, and wakes the wait
+    // below. The hook keeps a sender, so the channel stays open once the command closes its
+    // output, and the wait still waits.
+    let on_cancel = {
+        let token = token.clone();
+        cancel.on_cancel(move || {
+            token.cancel();
+            let _ = tx.send(LoginOutput::Cancelled);
+        })
+    };
 
     let mut seen = BTreeSet::new();
     let mut tail: Vec<String> = Vec::new();
@@ -855,15 +912,12 @@ pub fn run_terminal_auth(
     };
     let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
     let exit: ProcessExit = loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => report(line),
-            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
-        }
         if cancel.is_cancelled() {
             stop(&*process);
             return Err(AgentError::Cancelled);
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|left| left.is_zero()) {
             stop(&*process);
             return Err(AgentError::Timeout {
                 after_secs: timeout.map(|timeout| timeout.as_secs()),
@@ -877,12 +931,24 @@ pub fn run_terminal_auth(
                 return Err(err.into());
             }
         }
+        let slice = left.map_or(EXIT_POLL, |left| left.min(EXIT_POLL));
+        match rx.recv_timeout(slice) {
+            Ok(LoginOutput::Line(line)) => report(line),
+            Ok(LoginOutput::Cancelled) | Err(RecvTimeoutError::Timeout) => {}
+            // Nothing can send any more (the hook has run): wait rather than spin.
+            Err(RecvTimeoutError::Disconnected) => {
+                cancel.wait_timeout(slice);
+            }
+        }
     };
-    // What it printed just before exiting.
+    // What it printed just before exiting: the readers end with its output, once the hook's sender
+    // has gone.
+    drop(on_cancel);
     let drain_until = Instant::now() + Duration::from_millis(500);
     while let Some(left) = drain_until.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
-            Ok(line) => report(line),
+            Ok(LoginOutput::Line(line)) => report(line),
+            Ok(LoginOutput::Cancelled) => {}
             Err(_) => break,
         }
     }
