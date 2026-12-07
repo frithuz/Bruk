@@ -889,14 +889,15 @@ fn a_quiet_step_times_out_through_each_agents_module() {
         let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
         req.step_timeout = Some(Duration::from_millis(500));
         let events = run_with(req, |_, event| {
-            // Its reply shows once the tool call after it has come, which is its last activity:
-            // the step timeout passes from there, on the host's clock.
+            // Its tool call is its last activity, and shows only once the host has counted it:
+            // the step timeout passes from there, on the host's clock. Not its reply, which shows
+            // as the agent's adapter closes it, just before the tool call is counted.
             if matches!(
                 event,
                 RunnerEvent::TranscriptAppended {
-                    entry: StepTranscriptEntry::AgentTurn { .. },
+                    entry: StepTranscriptEntry::ToolCall { target, .. },
                     ..
-                }
+                } if target == "Read README.md"
             ) {
                 clock.advance(Duration::from_millis(500));
             }

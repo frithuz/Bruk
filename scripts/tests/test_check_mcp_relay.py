@@ -61,11 +61,16 @@ class CheckMcpRelayTests(TempDirTestCase):
             f'echo "$$ $!" > "{pids}.part" && mv "{pids}.part" "{pids}"\n'
             "read -r <&3\n"
         )
-        started = time.monotonic()
-        proc = self.check(binary, "0.5")
-        self.assertLess(time.monotonic() - started, 10)
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("still running after 0.5s", proc.stderr)
+        # The check stops the binary once the wait is over, which on a busy machine can come before
+        # the binary has written its pids: then it's checked again with a longer wait.
+        for wait in ("0.5", "2", "8"):
+            started = time.monotonic()
+            proc = self.check(binary, wait)
+            self.assertLess(time.monotonic() - started, float(wait) + 10)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(f"still running after {wait}s", proc.stderr)
+            if pids.exists():
+                break
         binary_pid, helper_pid = (int(pid) for pid in pids.read_text(encoding="utf-8").split())
         self.addCleanup(kill_if_running, helper_pid)
         self.assertNotEqual(binary_pid, helper_pid)
