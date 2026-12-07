@@ -89,7 +89,7 @@ one settings map per project between them, so their field ids must differ.
 |---|---|
 | `settings_schema`, `validate_settings` | The settings page, and checking values before Bruk saves them |
 | `test_and_sync` | *Test & Sync* on the settings page: say what's wrong with the settings, then list as `list_issues` does |
-| `list_issues` | The Work Queue's Sync, and the checks Bruk makes by itself at launch and every few minutes, one at a time per project: the open issues that pass the project's intake filters |
+| `list_issues` | The Work Queue's Sync, and the checks Bruk makes by itself at launch and every few minutes, one at a time per project: the open issues that pass the project's intake filters, and any completed recently (see [Completed issues](#completed-issues)) |
 | `comment_on_issue` | *Comment on issue* steps |
 | `update_labels` | *Set issue status* steps' labels, and the `agent-working` label while a run works on an issue, when the project adds it |
 | `set_status` | *Set issue status* steps' `status:`, in the tracker's own words (GitHub: `open`, `closed`, `not_planned`) |
@@ -102,6 +102,18 @@ dates, and `author_trusted`: whether whoever opened it has a say over the projec
 queue only trusted authors' issues, since anyone who can open an issue writes what the agent reads.
 Return `with_complete(false)` when the list stopped short of every match, and Bruk takes nothing out
 of the queue because the list lacks it.
+
+## Completed issues
+
+Since API 0.4, a source may also return issues completed in the tracker, with `completed_at` set
+(`Issue::with_completed_at`, an ISO 8601 timestamp), so the Work Queue shows work finished there.
+Bruk shows such an issue in the project's Done column, as completed in the tracker and when, and
+does nothing else with it: it's never queued, held in Unmatched, routed by an intake rule or
+started, Run… doesn't offer it, and syncs don't count it as open. It still has to pass the intake
+filters, and one that doesn't is left out. An issue waiting in Ready for agents, Unmatched or Needs
+setup that comes back completed moves to Done; one in progress or waiting on someone keeps its run.
+How far back to go is up to the source. Once a complete list stops returning an issue, it leaves
+Done. GitHub Issues returns open issues only.
 
 ## Filters
 

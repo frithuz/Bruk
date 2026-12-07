@@ -28,7 +28,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     assert!(app.screen().shows("Ready for agents"));
     assert!(app.screen().shows("In progress"));
     assert!(app.screen().shows("Needs you"));
-    assert!(app.screen().shows("Done this week"));
+    assert!(app.screen().shows("Done"));
     assert!(app.screen().shows("Add request ID to error responses"));
     assert!(
         app.screen()

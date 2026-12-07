@@ -649,7 +649,7 @@ mod tests {
         assert_eq!(json["id"], "bruk.codex");
         assert_eq!(
             json["api_version"],
-            serde_json::json!({ "major": 0, "minor": 3 })
+            serde_json::json!({ "major": 0, "minor": 4 })
         );
         assert_eq!(
             json["capabilities"][0],

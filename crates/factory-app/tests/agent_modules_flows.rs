@@ -5017,8 +5017,11 @@ fn a_held_runs_view_rebuilds_from_its_history_while_held_and_once_stopped() {
 /// The fake issue source's id.
 const ISSUES: &str = "test-issues";
 
-/// A module whose issue source lists one open issue, #7, from someone the project trusts.
-struct FakeIssuesModule;
+/// A module whose issue source lists one open issue, #7, from someone the project trusts, and,
+/// with `completed`, #8, which the tracker completed on 5 December.
+struct FakeIssuesModule {
+    completed: bool,
+}
 
 impl Module for FakeIssuesModule {
     fn manifest(&self) -> ModuleManifest {
@@ -5031,11 +5034,15 @@ impl Module for FakeIssuesModule {
     }
 
     fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
-        vec![Arc::new(FakeIssueSource)]
+        vec![Arc::new(FakeIssueSource {
+            completed: self.completed,
+        })]
     }
 }
 
-struct FakeIssueSource;
+struct FakeIssueSource {
+    completed: bool,
+}
 
 impl IssueSourceProvider for FakeIssueSource {
     fn descriptor(&self) -> IssueSourceDescriptor {
@@ -5057,14 +5064,20 @@ impl IssueSourceProvider for FakeIssueSource {
         _filters: &[IssueFilterClause],
         _cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
-        Ok(IssueList::new(
-            "acme/held",
-            vec![
-                Issue::new(7, "Fix the login page", "https://example.com/acme/held/7")
+        let mut issues = vec![
+            Issue::new(7, "Fix the login page", "https://example.com/acme/held/7")
+                .with_author("alice")
+                .with_author_trusted(true),
+        ];
+        if self.completed {
+            issues.push(
+                Issue::new(8, "Update the changelog", "https://example.com/acme/held/8")
                     .with_author("alice")
-                    .with_author_trusted(true),
-            ],
-        ))
+                    .with_author_trusted(true)
+                    .with_completed_at("2026-12-05T14:49:59Z"),
+            );
+        }
+        Ok(IssueList::new("acme/held", issues))
     }
 
     fn comment_on_issue(
@@ -5095,14 +5108,14 @@ impl IssueSourceProvider for FakeIssueSource {
 fn with_fake_and_issues(fake: &Fake) -> ModulesInPlace {
     with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
-        Arc::new(FakeIssuesModule),
+        Arc::new(FakeIssuesModule { completed: false }),
     ])
 }
 
 /// Registers the repository at `repo_dir` as the project `name` in the app at `db_path`, taking
 /// its work from the fake issue source, sending every issue to the workflow `workflow`, and
-/// starting matching work by itself.
-fn add_intake_project(db_path: &Path, name: &str, repo_dir: &Path, workflow: &str) {
+/// starting matching work by itself. Returns the project's id.
+fn add_intake_project(db_path: &Path, name: &str, repo_dir: &Path, workflow: &str) -> u64 {
     let db = ProjectDatabase::open(db_path).unwrap();
     let project = db.register_project(name, repo_dir, "main", "").unwrap();
     let mut settings =
@@ -5111,6 +5124,7 @@ fn add_intake_project(db_path: &Path, name: &str, repo_dir: &Path, workflow: &st
     settings.auto_start_matching_work = true;
     settings.set_fallback_workflow(workflow);
     db.save_project_settings(project.id, &settings).unwrap();
+    project.id
 }
 
 /// Opens the work queue of the first project and syncs its issues, which brings in #7.
@@ -5165,6 +5179,54 @@ fn wait_started_by_itself(app: &mut Headless, db_path: &Path, fake: &Fake) {
     let run = saved_run(db_path, 1);
     assert_eq!(run.status, factory_core::RunExecutionState::Succeeded);
     assert_eq!(run.issue_number, Some(7));
+}
+
+/// An issue the source returns completed shows in Done, beside the work Bruk finishes, as
+/// completed in the tracker and when. Its inspector names no workflow or rule, and offers
+/// neither Re-queue Issue nor what Bruk will do to the issue. It isn't counted as open
+/// (BRUK-197).
+#[test]
+fn an_issue_the_tracker_completed_shows_in_done_with_nothing_left_to_do() {
+    let fake = Fake::ready();
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(FakeIssuesModule { completed: true }),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("intake-done");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    let project_id = add_intake_project(&db_path, "intake-done", &repo_dir, "review-it");
+    let mut app = start_with_claude(db_path.clone());
+
+    // #7 waits for Claude's module, so nothing starts.
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    sync_intake(&mut app);
+    app.wait_for_within("id:wq-card-8", WAIT).unwrap();
+    assert!(app.screen().shows("Done"));
+    assert!(app.screen().shows("Completed in Fake Issues \u{b7} Dec 5"));
+    wait_until(&mut app, "saving the sync's open issues", || {
+        ProjectDatabase::open(&db_path)
+            .unwrap()
+            .load_project_settings(project_id)
+            .unwrap()
+            .is_some_and(|settings| settings.source_connected && settings.open_issues_count == 1)
+    });
+
+    app.press("id:wq-card-8").unwrap();
+    app.wait_for_within("acme/held #8", WAIT).unwrap();
+    let screen = app.screen();
+    assert!(screen.shows("Outcome"));
+    assert!(!screen.shows("Matched rule"));
+    assert!(!screen.shows("Workflow"));
+    assert!(!screen.matches("id:wq-inspector-requeue").unwrap());
+    assert!(!screen.shows("Bruk will update the issue"));
+
+    // #7, waiting in Ready for agents, still says what Bruk will do.
+    app.press("id:wq-card-7").unwrap();
+    app.wait_for_within("Bruk will update the issue", WAIT)
+        .unwrap();
+    assert!(fake.prompt_texts().is_empty());
 }
 
 /// An issue intake sends to a workflow whose agent's module is turned off doesn't start a run: it

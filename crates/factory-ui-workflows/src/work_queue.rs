@@ -464,8 +464,12 @@ fn issue_card(
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
-        )
-        .child(
+        );
+    // An issue the tracker completed ran no workflow here.
+    let select_body = if item.completed_in_tracker() {
+        select_body
+    } else {
+        select_body.child(
             view()
                 .flex_row()
                 .items_center()
@@ -476,7 +480,8 @@ fn issue_card(
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
-        );
+        )
+    };
 
     let mut footer = view()
         .flex_row()
@@ -782,7 +787,10 @@ fn list_issue_row(
                         .text_color(palette::text_primary()),
                 )
                 .child(label_pill(&item.label))
-                .child(
+                // An issue the tracker completed ran no workflow here.
+                .child(if item.completed_in_tracker() {
+                    view().w(px(170.0))
+                } else {
                     view()
                         .w(px(170.0))
                         .flex_row()
@@ -793,8 +801,8 @@ fn list_issue_row(
                             text(workflow_line)
                                 .text_size(px(12.0))
                                 .text_color(palette::text_muted()),
-                        ),
-                )
+                        )
+                })
                 .child(view().w(px(180.0)).child(match &wait {
                     Some(wait) => waiting_status(&list_row_id, wait).into_element(),
                     None => status_indicator(stage, &item.status_text).into_element(),
@@ -1069,12 +1077,18 @@ fn inspector_content(
     // Why it waits, when its workflow is switched off, can't take issues, or is held back from
     // new runs (BRUK-106).
     let mut held_banner: Option<AnyElement> = None;
+    // An issue the tracker completed ran no workflow here, matched no rule, and has nothing left
+    // for Bruk to do to it.
+    let completed_in_tracker = item.completed_in_tracker();
     // Metadata key-value rows
-    let mut meta = view().gap(px(7.5)).child(metadata_row(
-        "Matched rule",
-        item.matched_rule.clone(),
-        palette::text_primary(),
-    ));
+    let mut meta = view().gap(px(7.5));
+    if !completed_in_tracker {
+        meta = meta.child(metadata_row(
+            "Matched rule",
+            item.matched_rule.clone(),
+            palette::text_primary(),
+        ));
+    }
 
     match item.stage {
         WorkQueueStage::ReadyForAgents => {
@@ -1167,6 +1181,13 @@ fn inspector_content(
                     palette::pill_warning_text(),
                 ));
         }
+        WorkQueueStage::DoneThisWeek if completed_in_tracker => {
+            meta = meta.child(metadata_row(
+                "Outcome",
+                item.status_text.clone(),
+                palette::success_text(),
+            ));
+        }
         WorkQueueStage::DoneThisWeek => {
             let wf = match item.run_number {
                 Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
@@ -1194,6 +1215,10 @@ fn inspector_content(
         picker_open,
         workflow_picker_open,
     ));
+
+    if completed_in_tracker {
+        return panel;
+    }
 
     // "Bruk will update the issue" bulleted list
     panel = panel.child(
@@ -1510,6 +1535,8 @@ fn inspector_actions(
                             .text_color(palette::text_primary()),
                     ),
             ),
+        // There's nothing left to do for an issue the tracker completed.
+        WorkQueueStage::DoneThisWeek if !queue.can_requeue(issue_number) => view(),
         WorkQueueStage::DoneThisWeek => view().flex_row().child(
             button()
                 .test_id("wq-inspector-requeue")

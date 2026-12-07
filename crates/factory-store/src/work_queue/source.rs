@@ -293,7 +293,13 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                                 }
                                 match result {
                                     Ok(list) => {
-                                        let open_count = list.issues.len() as u32;
+                                        // Issues the tracker completed show in Done, not as open.
+                                        let open_count = list
+                                            .issues
+                                            .iter()
+                                            .filter(|issue| !issue.is_completed())
+                                            .count()
+                                            as u32;
                                         if let Some(settings) =
                                             settings_state.project_settings.get_mut(&project_name)
                                         {

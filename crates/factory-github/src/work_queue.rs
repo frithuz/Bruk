@@ -37,6 +37,8 @@ pub enum WorkQueueStage {
     NeedsYou,
     /// Unattended run paused before step 1 because a required secret or manager needs setup/unlock.
     NeedsSetup,
+    /// Done: by a Bruk run, or in the tracker ([`WorkQueueItem::completed_at`]). Saved queues
+    /// name it `done_this_week`, from when it showed only the week's runs.
     DoneThisWeek,
 }
 
@@ -55,7 +57,7 @@ impl WorkQueueStage {
             Self::InProgress => "In progress",
             Self::NeedsYou => "Needs you",
             Self::NeedsSetup => "Needs setup",
-            Self::DoneThisWeek => "Done this week",
+            Self::DoneThisWeek => "Done",
         }
     }
 }
@@ -188,6 +190,11 @@ pub struct WorkQueueItem {
     pub status_text: String,
     pub agent_provider: Option<String>,
     pub issue_url: String,
+    /// When the tracker completed the issue (ISO 8601), for an item in Done because its source
+    /// returned it completed rather than because a Bruk run finished it. Such an item has no run
+    /// or workflow, can't be re-queued, and leaves Done once a complete sync no longer returns it.
+    #[serde(default)]
+    pub completed_at: Option<String>,
 }
 
 /// The number Bruk gave the first ad-hoc run it started from the Work Queue, when it still did;
@@ -202,6 +209,12 @@ pub fn is_ad_hoc_number(number: u32) -> bool {
 }
 
 impl WorkQueueItem {
+    /// Whether the item is in Done because the tracker completed its issue, not a Bruk run
+    /// ([`WorkQueueItem::completed_at`]).
+    pub fn completed_in_tracker(&self) -> bool {
+        self.completed_at.is_some()
+    }
+
     /// How the item is named on its card: `#42`.
     pub fn reference(&self) -> String {
         format!("#{}", self.issue_number)
@@ -235,12 +248,15 @@ pub enum WorkQueueError {
     InvalidStageTransition(u32),
     #[error("workflow name cannot be empty")]
     EmptyWorkflowName,
+    #[error("issue #{0} was completed in the tracker")]
+    IssueCompleted(u32),
 }
 
-/// Summary returned after applying a project's open issues, as its issue source listed them, to
-/// a [`ProjectWorkQueue`].
+/// Summary returned after applying a project's issues, as its issue source listed them, to a
+/// [`ProjectWorkQueue`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntakeDiff {
+    /// The open issues listed, leaving out those the tracker completed.
     pub total_open: usize,
     pub newly_queued: Vec<u32>,
     pub ready_count: usize,
@@ -410,6 +426,7 @@ impl ProjectWorkQueue {
                     status_text: "Next in queue".to_owned(),
                     agent_provider: None,
                     issue_url: url(331),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 334,
@@ -423,6 +440,7 @@ impl ProjectWorkQueue {
                     status_text: "Queued".to_owned(),
                     agent_provider: None,
                     issue_url: url(334),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 329,
@@ -436,6 +454,7 @@ impl ProjectWorkQueue {
                     status_text: "Queued".to_owned(),
                     agent_provider: None,
                     issue_url: url(329),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 325,
@@ -449,6 +468,7 @@ impl ProjectWorkQueue {
                     status_text: "Codex · loop attempt 1 of 3".to_owned(),
                     agent_provider: Some("Codex".to_owned()),
                     issue_url: url(325),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 322,
@@ -462,6 +482,7 @@ impl ProjectWorkQueue {
                     status_text: "Claude · step 2 of 4".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
                     issue_url: url(322),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 318,
@@ -475,6 +496,7 @@ impl ProjectWorkQueue {
                     status_text: "Review gate".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
                     issue_url: url(318),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 310,
@@ -488,6 +510,7 @@ impl ProjectWorkQueue {
                     status_text: "PR merged · issue closed".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
                     issue_url: url(310),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 307,
@@ -501,6 +524,7 @@ impl ProjectWorkQueue {
                     status_text: "PR merged · issue closed".to_owned(),
                     agent_provider: Some("Codex".to_owned()),
                     issue_url: url(307),
+                    completed_at: None,
                 },
             ],
             unmatched_issues: vec![
@@ -581,6 +605,7 @@ impl ProjectWorkQueue {
                     status_text: "Queued".to_owned(),
                     agent_provider: None,
                     issue_url: url(340),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 342,
@@ -594,6 +619,7 @@ impl ProjectWorkQueue {
                     status_text: "Queued".to_owned(),
                     agent_provider: None,
                     issue_url: url(342),
+                    completed_at: None,
                 },
             ],
         }
@@ -644,6 +670,7 @@ impl ProjectWorkQueue {
                     status_text: "Next in queue".to_owned(),
                     agent_provider: None,
                     issue_url: url(118),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 115,
@@ -657,6 +684,7 @@ impl ProjectWorkQueue {
                     status_text: "Claude · step 3 of 4".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
                     issue_url: url(115),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 112,
@@ -670,6 +698,7 @@ impl ProjectWorkQueue {
                     status_text: "PR merged · issue closed".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
                     issue_url: url(112),
+                    completed_at: None,
                 },
             ],
             unmatched_issues: vec![
@@ -744,6 +773,7 @@ impl ProjectWorkQueue {
                     status_text: "Next in queue".to_owned(),
                     agent_provider: None,
                     issue_url: url(204),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 201,
@@ -757,6 +787,7 @@ impl ProjectWorkQueue {
                     status_text: "Review gate".to_owned(),
                     agent_provider: Some("Codex".to_owned()),
                     issue_url: url(201),
+                    completed_at: None,
                 },
                 WorkQueueItem {
                     issue_number: 196,
@@ -770,6 +801,7 @@ impl ProjectWorkQueue {
                     status_text: "PR merged · issue closed".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
                     issue_url: url(196),
+                    completed_at: None,
                 },
             ],
             unmatched_issues: vec![UnmatchedIssue {
@@ -835,6 +867,7 @@ impl ProjectWorkQueue {
                 status_text: "Next in queue".to_owned(),
                 agent_provider: None,
                 issue_url,
+                completed_at: None,
             }],
             unmatched_issues: vec![UnmatchedIssue {
                 issue_number: 15,
@@ -1108,9 +1141,10 @@ impl ProjectWorkQueue {
             .unwrap_or_else(|| "issue".to_owned())
     }
 
-    /// Applies the open issues the project's issue source listed, `tracker_name` being the
-    /// source's name (`"GitHub Issues"`). An incomplete list removes nothing from Ready for
-    /// agents, since an issue it lacks may only be past where the source stopped reading.
+    /// Applies the issues the project's issue source listed, `tracker_name` being the source's
+    /// name (`"GitHub Issues"`): its open issues, and those it returned completed, which show
+    /// in Done. An incomplete list removes nothing from Ready for agents or Done, since an issue
+    /// it lacks may only be past where the source stopped reading.
     pub fn apply_issue_list(&mut self, tracker_name: &str, list: &IssueList) -> IntakeDiff {
         let tracker = tracker_name.trim();
         if !tracker.is_empty() {
@@ -1124,7 +1158,8 @@ impl ProjectWorkQueue {
         )
     }
 
-    /// Applies open issues to this work queue, taking them to be every open issue.
+    /// Applies issues to this work queue, taking the open ones among them to be every open
+    /// issue, and showing those the tracker completed ([`Issue::completed_at`]) in Done.
     ///
     /// Preserves in-flight items (`InProgress`, `NeedsYou`, `DoneThisWeek`),
     /// manual workflow overrides, and explicitly skipped issue numbers while reconciling
@@ -1144,12 +1179,15 @@ impl ProjectWorkQueue {
         if !label.is_empty() {
             self.repo_slug = label.to_owned();
         }
+        let (completed, open): (Vec<&Issue>, Vec<&Issue>) =
+            issues.iter().partition(|issue| issue.is_completed());
+        self.apply_completed_issues(&completed, server_filtered, complete);
 
         // Remove ReadyForAgents tracker items that were closed in the tracker (or no longer
         // match a server-side search filter), keeping already-active work. Only a complete list
         // shows that: an issue missing from a truncated one may still be open.
         if complete {
-            let open_numbers: BTreeSet<u32> = issues.iter().map(|i| i.number).collect();
+            let open_numbers: BTreeSet<u32> = open.iter().map(|i| i.number).collect();
             self.items.retain(|item| {
                 item.stage != WorkQueueStage::ReadyForAgents
                     || open_numbers.contains(&item.issue_number)
@@ -1162,7 +1200,15 @@ impl ProjectWorkQueue {
         let mut next_unmatched = Vec::new();
         let mut newly_queued = Vec::new();
 
-        for issue in issues {
+        for issue in open {
+            // An issue the tracker completed that's open again goes through intake afresh.
+            if let Some(idx) = self
+                .items
+                .iter()
+                .position(|item| item.issue_number == issue.number && item.completed_in_tracker())
+            {
+                self.items.remove(idx);
+            }
             self.issue_labels.insert(issue.number, issue.labels.clone());
             self.issue_snapshots.insert(issue.number, issue.clone());
             let description = if issue.body.trim().is_empty() {
@@ -1269,6 +1315,7 @@ impl ProjectWorkQueue {
                 status_text: "Queued".to_owned(),
                 agent_provider: None,
                 issue_url: issue.url.clone(),
+                completed_at: None,
             });
             newly_queued.push(issue.number);
         }
@@ -1278,14 +1325,102 @@ impl ProjectWorkQueue {
         self.forget_issues_out_of_sight(issues);
 
         IntakeDiff {
-            total_open: issues.len(),
+            total_open: issues.len() - completed.len(),
             newly_queued,
             ready_count: self.stage_count(WorkQueueStage::ReadyForAgents),
             unmatched_count: self.unmatched_issues.len(),
         }
     }
 
-    /// Forgets what syncs recorded of issues that neither `issues`, the open issues just synced,
+    /// Shows the issues the source returned completed in Done, as completed in the tracker. None
+    /// is queued, held in Unmatched or routed by an intake rule. One waiting in Ready for agents
+    /// or Needs setup moves to Done. One a run is working on, or that waits on you, keeps its
+    /// run, as one closed in GitHub does, and one a Bruk run finished stays as it finished. Any
+    /// other shows only if it passes the intake filters, as it had to to become work. A complete
+    /// list also takes out of Done what the tracker completed and no longer returns.
+    fn apply_completed_issues(
+        &mut self,
+        completed: &[&Issue],
+        server_filtered: bool,
+        complete: bool,
+    ) {
+        let tracker = match self.tracker_name.trim() {
+            "" => "the tracker".to_owned(),
+            name => name.to_owned(),
+        };
+        for issue in completed {
+            let Some(completed_at) = issue.completed_at.clone() else {
+                continue;
+            };
+            // Recorded completed, so nothing starts, re-queues or offers it to run, even while
+            // a run it already had keeps going.
+            self.issue_labels.insert(issue.number, issue.labels.clone());
+            self.issue_snapshots.insert(issue.number, (*issue).clone());
+            self.unmatched_details.remove(&issue.number);
+            let status_text = completed_status_text(&tracker, &completed_at);
+            let description = if issue.body.trim().is_empty() {
+                "No description provided.".to_owned()
+            } else {
+                issue.body.clone()
+            };
+
+            if let Some(item) = self
+                .items
+                .iter_mut()
+                .find(|item| item.issue_number == issue.number)
+            {
+                let shows_as_completed = match item.stage {
+                    WorkQueueStage::ReadyForAgents | WorkQueueStage::NeedsSetup => true,
+                    WorkQueueStage::DoneThisWeek => item.completed_in_tracker(),
+                    WorkQueueStage::InProgress | WorkQueueStage::NeedsYou => false,
+                };
+                if shows_as_completed {
+                    item.title = issue.title.clone();
+                    item.description = description;
+                    item.issue_url = issue.url.clone();
+                    item.stage = WorkQueueStage::DoneThisWeek;
+                    item.run_number = None;
+                    item.agent_provider = None;
+                    item.status_text = status_text;
+                    item.completed_at = Some(completed_at);
+                    self.manually_queued_issue_numbers
+                        .retain(|number| *number != issue.number);
+                }
+                continue;
+            }
+
+            if self
+                .first_intake_filter_failure(issue, server_filtered)
+                .is_some()
+            {
+                continue;
+            }
+            let label = self.pick_primary_badge(issue);
+            self.items.push(WorkQueueItem {
+                issue_number: issue.number,
+                title: issue.title.clone(),
+                description,
+                label,
+                workflow_name: String::new(),
+                matched_rule: String::new(),
+                stage: WorkQueueStage::DoneThisWeek,
+                run_number: None,
+                status_text,
+                agent_provider: None,
+                issue_url: issue.url.clone(),
+                completed_at: Some(completed_at),
+            });
+        }
+
+        if complete {
+            let returned: BTreeSet<u32> = completed.iter().map(|issue| issue.number).collect();
+            self.items.retain(|item| {
+                !item.completed_in_tracker() || returned.contains(&item.issue_number)
+            });
+        }
+    }
+
+    /// Forgets what syncs recorded of issues that neither `issues`, the issues just synced,
     /// nor the queue shows any more (closed, or gone from what GitHub lists), so the record doesn't
     /// grow with every issue the repository ever had. A sync that lists such an issue again
     /// records it again.
@@ -1454,6 +1589,9 @@ impl ProjectWorkQueue {
         if self.items[idx].stage != WorkQueueStage::ReadyForAgents {
             return Err(WorkQueueError::InvalidStageTransition(issue_number));
         }
+        if self.tracker_completed(issue_number) {
+            return Err(WorkQueueError::IssueCompleted(issue_number));
+        }
 
         let run_number = self.next_run_number;
         self.next_run_number += 1;
@@ -1482,7 +1620,7 @@ impl ProjectWorkQueue {
         let next_issue = self
             .items_in_stage(WorkQueueStage::ReadyForAgents)
             .into_iter()
-            .find(|item| startable(item))
+            .find(|item| !self.tracker_completed(item.issue_number) && startable(item))
             .map(|item| item.issue_number)
             .ok_or(WorkQueueError::NoQueuedIssues)?;
         let run_number = self.start_issue(next_issue)?;
@@ -1679,23 +1817,49 @@ impl ProjectWorkQueue {
         requeued
     }
 
-    /// Re-queues a `DoneThisWeek` issue back into `ReadyForAgents`.
+    /// Re-queues a `DoneThisWeek` issue a Bruk run finished back into `ReadyForAgents`. One the
+    /// tracker completed can't be ([`Self::can_requeue`]).
     pub fn requeue_issue(&mut self, issue_number: u32) -> Result<(), WorkQueueError> {
+        let stage = self
+            .item(issue_number)
+            .ok_or(WorkQueueError::IssueNotFound(issue_number))?
+            .stage;
+        if stage != WorkQueueStage::DoneThisWeek {
+            return Err(WorkQueueError::InvalidStageTransition(issue_number));
+        }
+        if !self.can_requeue(issue_number) {
+            return Err(WorkQueueError::IssueCompleted(issue_number));
+        }
+
         let item = self
             .items
             .iter_mut()
             .find(|item| item.issue_number == issue_number)
             .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
-
-        if item.stage != WorkQueueStage::DoneThisWeek {
-            return Err(WorkQueueError::InvalidStageTransition(issue_number));
-        }
-
         item.stage = WorkQueueStage::ReadyForAgents;
         item.run_number = None;
         item.agent_provider = None;
         self.refresh_ready_labels();
         Ok(())
+    }
+
+    /// Whether Re-queue Issue can send issue `issue_number` from Done back to Ready for agents:
+    /// a Bruk run finished it, and the tracker hasn't completed it since.
+    pub fn can_requeue(&self, issue_number: u32) -> bool {
+        self.item(issue_number)
+            .is_some_and(|item| item.stage == WorkQueueStage::DoneThisWeek)
+            && !self.tracker_completed(issue_number)
+    }
+
+    /// Whether the last sync that listed issue `issue_number` said the tracker completed it, or
+    /// the queue shows it in Done as such.
+    fn tracker_completed(&self, issue_number: u32) -> bool {
+        self.issue_snapshots
+            .get(&issue_number)
+            .is_some_and(Issue::is_completed)
+            || self
+                .item(issue_number)
+                .is_some_and(WorkQueueItem::completed_in_tracker)
     }
 
     /// Promotes an unmatched issue into `ReadyForAgents` using current intake rules.
@@ -1756,6 +1920,7 @@ impl ProjectWorkQueue {
             status_text: "Queued".to_owned(),
             agent_provider: None,
             issue_url,
+            completed_at: None,
         });
         self.refresh_ready_labels();
         Ok(())
@@ -1775,12 +1940,20 @@ impl ProjectWorkQueue {
         Some(next)
     }
 
-    /// The project's issues a person can run a workflow for: those the last sync listed, and those
-    /// the queue holds that aren't done, newest first. Each has what the queue knows of it.
+    /// The project's issues a person can run a workflow for: those the last sync listed open, and
+    /// those the queue holds that aren't done, newest first. Each has what the queue knows of it.
+    /// None the tracker completed is among them, even one a run is still working on.
     pub fn known_issues(&self) -> Vec<Issue> {
-        let mut issues: BTreeMap<u32, Issue> = self.issue_snapshots.clone();
+        let mut issues: BTreeMap<u32, Issue> = self
+            .issue_snapshots
+            .iter()
+            .filter(|(number, _)| !self.tracker_completed(**number))
+            .map(|(number, issue)| (*number, issue.clone()))
+            .collect();
         for item in &self.items {
-            if item.stage != WorkQueueStage::DoneThisWeek {
+            if item.stage != WorkQueueStage::DoneThisWeek
+                && !self.tracker_completed(item.issue_number)
+            {
                 issues
                     .entry(item.issue_number)
                     .or_insert_with(|| self.issue_from_item(item));
@@ -1956,6 +2129,33 @@ impl ProjectWorkQueue {
             }
         }
     }
+}
+
+/// What an item in Done says of an issue `tracker` completed: `Completed in It's a Plan ·
+/// Dec 5`, the day being the one `completed_at` (ISO 8601) gives.
+fn completed_status_text(tracker: &str, completed_at: &str) -> String {
+    match short_day(completed_at) {
+        Some(day) => format!("Completed in {tracker} · {day}"),
+        None => format!("Completed in {tracker}"),
+    }
+}
+
+/// `Dec 5` for an ISO 8601 date or timestamp (`2026-12-05T14:49:59Z`), or `None` when it
+/// doesn't start with a date.
+fn short_day(iso: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = iso.get(..10)?.split('-');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    if year.len() != 4 || month.len() != 2 || day.len() != 2 {
+        return None;
+    }
+    year.parse::<u16>().ok()?;
+    let month: usize = month.parse().ok()?;
+    let day: u8 = day.parse().ok().filter(|day| (1..=31).contains(day))?;
+    let name = MONTHS.get(month.checked_sub(1)?)?;
+    Some(format!("{name} {day}"))
 }
 
 fn capitalize_first(input: &str) -> String {
@@ -2414,6 +2614,7 @@ mod tests {
             status_text: "Queued".to_owned(),
             agent_provider: None,
             issue_url: String::new(),
+            completed_at: None,
         };
         let among_the_issues = WorkQueueItem {
             issue_number: 3,
@@ -2703,5 +2904,351 @@ mod tests {
         assert!(loaded.issue_snapshots[&1].author_trusted);
         assert!(!loaded.issue_snapshots[&2].author_trusted);
         assert!(loaded.qualifiers.is_empty(), "qualifiers aren't saved");
+    }
+
+    /// `issue`, completed in the tracker on 5 December.
+    fn completed(issue: Issue) -> Issue {
+        issue.with_completed_at("2026-12-05T14:49:59Z")
+    }
+
+    /// A queue that takes issues labeled agent-ready and sends bugs to Fix issue, with no
+    /// fallback, so any other issue waits in Unmatched.
+    fn completing_queue() -> ProjectWorkQueue {
+        let mut queue = ProjectWorkQueue::empty("my-app");
+        queue.update_intake_rules(
+            vec![IssueFilterClause::label("agent-ready")],
+            vec![IntakeRule::by_label("bug", "Fix issue")],
+            String::new(),
+        );
+        queue
+    }
+
+    fn sync_from_plan(
+        queue: &mut ProjectWorkQueue,
+        issues: Vec<Issue>,
+        complete: bool,
+    ) -> IntakeDiff {
+        queue.apply_issue_list("It's a Plan", &snapshot(issues, complete))
+    }
+
+    fn bug(number: u32) -> Issue {
+        labeled_issue(number, &["agent-ready", "bug"])
+    }
+
+    fn done_numbers(queue: &ProjectWorkQueue) -> Vec<u32> {
+        queue
+            .items_in_stage(WorkQueueStage::DoneThisWeek)
+            .iter()
+            .map(|item| item.issue_number)
+            .collect()
+    }
+
+    /// A completed issue the source returns shows in Done, as completed in the tracker and when.
+    /// It's never queued, held in Unmatched or routed, even when no rule would take it, and it
+    /// can't be started or re-queued.
+    #[test]
+    fn completed_issues_go_to_done_and_never_become_work() {
+        let mut queue = completing_queue();
+        let diff = sync_from_plan(
+            &mut queue,
+            vec![
+                bug(1),
+                completed(bug(2)),
+                completed(labeled_issue(3, &["agent-ready"])),
+            ],
+            true,
+        );
+        assert_eq!(diff.total_open, 1);
+        assert_eq!(diff.newly_queued, [1]);
+        assert_eq!(diff.ready_count, 1);
+        assert_eq!(diff.unmatched_count, 0);
+        assert!(queue.unmatched_issues.is_empty());
+        assert_eq!(done_numbers(&queue), [2, 3]);
+
+        let done = queue.item(2).unwrap();
+        assert!(done.completed_in_tracker());
+        assert_eq!(done.completed_at.as_deref(), Some("2026-12-05T14:49:59Z"));
+        assert_eq!(done.status_text, "Completed in It's a Plan · Dec 5");
+        assert_eq!(done.title, "Issue 2");
+        assert_eq!(done.issue_url, "https://github.com/acme/my-app/issues/2");
+        assert_eq!(done.workflow_name, "");
+        assert_eq!(done.matched_rule, "");
+        assert_eq!(done.run_number, None);
+        assert_eq!(queue.item(3).unwrap().workflow_name, "");
+
+        assert_eq!(
+            queue.start_issue(2),
+            Err(WorkQueueError::InvalidStageTransition(2))
+        );
+        assert!(!queue.can_requeue(2));
+        assert_eq!(
+            queue.requeue_issue(2),
+            Err(WorkQueueError::IssueCompleted(2))
+        );
+        assert_eq!(queue.item(2).unwrap().stage, WorkQueueStage::DoneThisWeek);
+        assert_eq!(queue.start_next_queued().unwrap().0, 1);
+        assert_eq!(
+            queue.start_next_queued(),
+            Err(WorkQueueError::NoQueuedIssues)
+        );
+    }
+
+    /// Issues waiting in Ready for agents, in Unmatched, or in Needs setup (paused before step 1)
+    /// that come back completed move to Done.
+    #[test]
+    fn waiting_issues_that_come_back_completed_move_to_done() {
+        let mut queue = completing_queue();
+        // #2 has no bug label, and no rule takes it.
+        sync_from_plan(
+            &mut queue,
+            vec![bug(1), labeled_issue(2, &["agent-ready"]), bug(3)],
+            true,
+        );
+        queue.start_issue(3).unwrap();
+        assert!(queue.hold_item_for_setup(3, "GITHUB_TOKEN is locked"));
+        assert_eq!(queue.waiting_count(), 1);
+        assert_eq!(queue.unmatched_issues.len(), 1);
+        assert_eq!(queue.stage_count(WorkQueueStage::NeedsSetup), 1);
+
+        let diff = sync_from_plan(
+            &mut queue,
+            vec![
+                completed(bug(1)),
+                completed(labeled_issue(2, &["agent-ready"])),
+                completed(bug(3)),
+            ],
+            true,
+        );
+        assert_eq!(diff.total_open, 0);
+        assert_eq!(diff.ready_count, 0);
+        assert_eq!(diff.unmatched_count, 0);
+        assert!(queue.unmatched_issues.is_empty());
+        assert_eq!(queue.stage_count(WorkQueueStage::NeedsSetup), 0);
+        assert_eq!(done_numbers(&queue), [1, 3, 2]);
+        for number in 1..=3 {
+            let item = queue.item(number).unwrap();
+            assert!(item.completed_in_tracker(), "#{number}");
+            assert_eq!(item.run_number, None, "#{number}");
+            assert_eq!(item.agent_provider, None, "#{number}");
+            assert_eq!(item.status_text, "Completed in It's a Plan · Dec 5");
+        }
+    }
+
+    /// An issue a run is working on, or that waits on you, keeps its run when the tracker
+    /// completes it, as one closed in GitHub does. One a Bruk run finished keeps its run record,
+    /// and stays in Done once the source stops returning it.
+    #[test]
+    fn issues_with_a_run_keep_it_when_they_come_back_completed() {
+        let mut queue = completing_queue();
+        sync_from_plan(&mut queue, vec![bug(1), bug(2), bug(3)], true);
+        let first_run = queue.start_issue(1).unwrap();
+        queue.start_issue(2).unwrap();
+        queue
+            .items
+            .iter_mut()
+            .find(|item| item.issue_number == 2)
+            .unwrap()
+            .stage = WorkQueueStage::NeedsYou;
+        let finished_run = queue.start_issue(3).unwrap();
+        assert!(queue.finish_item_run(3, finished_run, QueueRunOutcome::Succeeded));
+        let before: Vec<WorkQueueItem> = queue.items.clone();
+
+        sync_from_plan(
+            &mut queue,
+            vec![completed(bug(1)), completed(bug(2)), completed(bug(3))],
+            true,
+        );
+        assert_eq!(queue.items, before);
+        assert_eq!(queue.item(1).unwrap().run_number, Some(first_run));
+        assert_eq!(queue.item(2).unwrap().stage, WorkQueueStage::NeedsYou);
+        let finished = queue.item(3).unwrap();
+        assert!(!finished.completed_in_tracker());
+        assert_eq!(
+            finished.status_text,
+            format!("Run #{finished_run} succeeded")
+        );
+
+        // Nothing re-queues the finished issue, which the tracker completed.
+        assert!(!queue.can_requeue(3));
+        assert_eq!(
+            queue.requeue_issue(3),
+            Err(WorkQueueError::IssueCompleted(3))
+        );
+
+        // Out of the source's window, the finished run stays in Done.
+        sync_from_plan(&mut queue, Vec::new(), true);
+        assert_eq!(queue.items, before);
+    }
+
+    /// An issue whose run was stopped after the tracker completed it waits in Ready for agents
+    /// until the next sync moves it to Done, and nothing starts it meanwhile.
+    #[test]
+    fn nothing_starts_an_issue_the_tracker_completed_while_its_run_went_on() {
+        let mut queue = completing_queue();
+        sync_from_plan(&mut queue, vec![bug(1), bug(2)], true);
+        let run = queue.start_issue(1).unwrap();
+        sync_from_plan(&mut queue, vec![completed(bug(1)), bug(2)], true);
+        assert_eq!(queue.item(1).unwrap().stage, WorkQueueStage::InProgress);
+
+        assert!(queue.finish_item_run(1, run, QueueRunOutcome::Stopped));
+        assert_eq!(queue.item(1).unwrap().stage, WorkQueueStage::ReadyForAgents);
+        assert_eq!(queue.start_issue(1), Err(WorkQueueError::IssueCompleted(1)));
+        assert_eq!(queue.start_next_queued().unwrap().0, 2);
+        assert_eq!(
+            queue.start_next_queued(),
+            Err(WorkQueueError::NoQueuedIssues)
+        );
+
+        sync_from_plan(&mut queue, vec![completed(bug(1))], true);
+        assert!(queue.item(1).unwrap().completed_in_tracker());
+    }
+
+    /// Done shows only completed issues that would have been work: one that fails the intake
+    /// filters, or whose author the project doesn't trust, is left out, not put in Unmatched.
+    #[test]
+    fn completed_issues_that_fail_the_intake_filters_are_left_out() {
+        let mut queue = completing_queue();
+        let issues = || {
+            vec![
+                completed(labeled_issue(1, &["bug"])),
+                completed(ready_issue(2, "mallory", None).with_label("bug")),
+                completed(bug(3)),
+            ]
+        };
+        sync_from_plan(&mut queue, issues(), true);
+        assert_eq!(done_numbers(&queue), [3]);
+        assert!(queue.unmatched_issues.is_empty());
+
+        // A project that queues anyone's issues shows the untrusted author's too.
+        queue.trusted_authors_only = false;
+        sync_from_plan(&mut queue, issues(), true);
+        assert_eq!(done_numbers(&queue), [3, 2]);
+        assert!(queue.unmatched_issues.is_empty());
+    }
+
+    /// Syncs count only open issues as open, and Run… never offers a completed one.
+    #[test]
+    fn completed_issues_are_neither_counted_as_open_nor_offered_to_run() {
+        let mut queue = completing_queue();
+        sync_from_plan(&mut queue, vec![bug(1), bug(2)], true);
+        let known = |queue: &ProjectWorkQueue| -> Vec<u32> {
+            queue
+                .known_issues()
+                .iter()
+                .map(|issue| issue.number)
+                .collect()
+        };
+        assert_eq!(known(&queue), [2, 1]);
+
+        let diff = sync_from_plan(
+            &mut queue,
+            vec![bug(1), completed(bug(2)), completed(bug(3))],
+            true,
+        );
+        assert_eq!(diff.total_open, 1);
+        assert_eq!(known(&queue), [1]);
+        assert!(queue.known_issue(2).is_none());
+        assert!(queue.known_issue(3).is_none());
+
+        // Nor one a run is still working on.
+        queue.start_issue(1).unwrap();
+        sync_from_plan(&mut queue, vec![completed(bug(1))], true);
+        assert_eq!(queue.item(1).unwrap().stage, WorkQueueStage::InProgress);
+        assert!(known(&queue).is_empty());
+    }
+
+    /// A tracker-completed issue the source stops returning (past its window) leaves Done at the
+    /// next complete sync, not at one that stopped short, while an issue a Bruk run finished
+    /// stays.
+    #[test]
+    fn issues_the_tracker_completed_leave_done_once_a_complete_sync_stops_returning_them() {
+        let mut queue = completing_queue();
+        sync_from_plan(&mut queue, vec![bug(1)], true);
+        let run = queue.start_issue(1).unwrap();
+        assert!(queue.finish_item_run(1, run, QueueRunOutcome::Failed));
+        sync_from_plan(
+            &mut queue,
+            vec![bug(1), completed(bug(2)), completed(bug(3))],
+            true,
+        );
+        assert_eq!(done_numbers(&queue), [1, 2, 3]);
+
+        sync_from_plan(&mut queue, vec![completed(bug(3))], false);
+        assert_eq!(done_numbers(&queue), [1, 2, 3]);
+
+        sync_from_plan(&mut queue, vec![completed(bug(3))], true);
+        assert_eq!(done_numbers(&queue), [1, 3]);
+        assert_eq!(
+            queue.item(1).unwrap().status_text,
+            format!("Run #{run} failed")
+        );
+    }
+
+    /// An issue the tracker completed and then reopened leaves Done and goes through intake
+    /// again, even from a list that stopped short.
+    #[test]
+    fn an_issue_reopened_in_the_tracker_goes_through_intake_again() {
+        let mut queue = completing_queue();
+        sync_from_plan(&mut queue, vec![completed(bug(1))], true);
+        assert!(queue.item(1).unwrap().completed_in_tracker());
+
+        let diff = sync_from_plan(&mut queue, vec![bug(1)], false);
+        assert_eq!(diff.newly_queued, [1]);
+        let item = queue.item(1).unwrap();
+        assert_eq!(item.stage, WorkQueueStage::ReadyForAgents);
+        assert_eq!(item.completed_at, None);
+        assert_eq!(item.workflow_name, "Fix issue");
+        assert_eq!(queue.known_issue(1).unwrap().number, 1);
+    }
+
+    /// Queues saved before sources could return completed issues have items and issues with no
+    /// `completed_at`: open issues, and Done items a Bruk run finished.
+    #[test]
+    fn queues_saved_before_completed_issues_read_their_items_and_issues_as_open() {
+        let mut json = serde_json::to_value(ProjectWorkQueue::for_project("api-gateway")).unwrap();
+        for item in json["items"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("completed_at");
+        }
+        json["issue_snapshots"] = serde_json::json!({
+            "7": { "number": 7, "title": "Retry webhooks", "url": "u", "state": "OPEN" }
+        });
+        let mut saved: ProjectWorkQueue = serde_json::from_value(json).unwrap();
+        assert!(saved.items.iter().all(|item| item.completed_at.is_none()));
+        assert_eq!(saved.known_issue(7).unwrap().completed_at, None);
+        let done = saved.items_in_stage(WorkQueueStage::DoneThisWeek)[0].issue_number;
+        assert!(saved.requeue_issue(done).is_ok());
+    }
+
+    #[test]
+    fn completed_items_say_where_and_on_what_day() {
+        assert_eq!(
+            completed_status_text("It's a Plan", "2026-01-09T23:59:59Z"),
+            "Completed in It's a Plan · Jan 9"
+        );
+        assert_eq!(
+            completed_status_text("GitHub Issues", "2026-12-31"),
+            "Completed in GitHub Issues · Dec 31"
+        );
+        for not_a_day in [
+            "yesterday",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-12-32",
+            "26-12-05",
+            "",
+        ] {
+            assert_eq!(
+                completed_status_text("It's a Plan", not_a_day),
+                "Completed in It's a Plan",
+                "{not_a_day:?}"
+            );
+        }
+        let mut queue = ProjectWorkQueue::empty("my-app");
+        queue.trusted_authors_only = false;
+        queue.apply_issues("acme/my-app", &[completed(bug(1))]);
+        assert_eq!(
+            queue.item(1).unwrap().status_text,
+            "Completed in the tracker · Dec 5"
+        );
     }
 }

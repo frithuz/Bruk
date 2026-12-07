@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// The module API version this crate defines. Every [`ModuleManifest`](crate::ModuleManifest)
 /// built with [`ModuleManifest::new`](crate::ModuleManifest::new) records it.
-pub const API_VERSION: ApiVersion = ApiVersion::new(0, 3);
+pub const API_VERSION: ApiVersion = ApiVersion::new(0, 4);
 
 /// A module API version, `major.minor`.
 ///
@@ -81,6 +81,6 @@ mod tests {
     #[test]
     fn serializes_as_major_and_minor() {
         let json = serde_json::to_value(API_VERSION).unwrap();
-        assert_eq!(json, serde_json::json!({ "major": 0, "minor": 3 }));
+        assert_eq!(json, serde_json::json!({ "major": 0, "minor": 4 }));
     }
 }

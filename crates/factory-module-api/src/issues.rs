@@ -15,7 +15,8 @@
 //!
 //! - [`IssueSourceProvider::test_and_sync`] for *Test & Sync* on the settings page, and
 //!   [`IssueSourceProvider::list_issues`] when the Work Queue syncs. Both list the project's open
-//!   issues that pass its intake filters, as [`Issue`]s Bruk queues and routes to workflows;
+//!   issues that pass its intake filters, as [`Issue`]s Bruk queues and routes to workflows, and
+//!   may add issues completed recently (see [Completed issues](#completed-issues));
 //! - [`IssueSourceProvider::comment_on_issue`], [`IssueSourceProvider::update_labels`] and
 //!   [`IssueSourceProvider::set_status`] for the workflow steps *Comment on issue* and *Set issue
 //!   status*, and for the label Bruk puts on an issue while an agent works on it.
@@ -33,6 +34,16 @@
 //! comment count, dates, and search expressions made of those. A source can offer qualifiers of
 //! its own as well (GitHub's `involves:`); only the source can check those, so Bruk relies on the
 //! source to apply them when it lists issues, and a rule that uses one never matches.
+//!
+//! # Completed issues
+//!
+//! A source may also return issues completed in the tracker, with [`Issue::completed_at`] set,
+//! so the Work Queue can show work finished there. Bruk shows such an issue in its Done column and
+//! nothing more: it never queues, routes or starts it, offers it as work, or counts it as open.
+//! The intake filters still apply to it, and one that doesn't pass is left out. How far back a
+//! source goes is up to it (It's a Plan: the completed window its settings give). An issue shown
+//! as done leaves Done once a complete list ([`IssueList::complete`]) stops returning it. Since
+//! API 0.4.
 
 use std::{fmt, path::PathBuf};
 
@@ -671,7 +682,7 @@ pub fn effective_clauses(clauses: &[IssueFilterClause]) -> Vec<IssueFilterClause
     out
 }
 
-/// One open issue, as a source lists it.
+/// One issue, as a source lists it: open, or completed when [`Issue::completed_at`] is set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Issue {
@@ -710,6 +721,11 @@ pub struct Issue {
     /// anyone who can open an issue writes what the agent reads.
     #[serde(default)]
     pub author_trusted: bool,
+    /// When it was completed in the tracker, as [`Issue::created_at`]. Set, the issue is done,
+    /// and the source returns it only so Bruk shows it as done (see
+    /// [Completed issues](self#completed-issues)). `None` for an open issue. Since API 0.4.
+    #[serde(default)]
+    pub completed_at: Option<String>,
 }
 
 impl Issue {
@@ -728,7 +744,13 @@ impl Issue {
             created_at: None,
             updated_at: None,
             author_trusted: false,
+            completed_at: None,
         }
+    }
+
+    /// Whether the tracker completed it ([`Issue::completed_at`]).
+    pub fn is_completed(&self) -> bool {
+        self.completed_at.is_some()
     }
 }
 
@@ -745,6 +767,7 @@ setters!(Issue {
     with_created_at(created_at): some String;
     with_updated_at(updated_at): some String;
     with_author_trusted(author_trusted): exact bool;
+    with_completed_at(completed_at): some String;
 });
 
 /// The project a call is for, and the values set on the source's settings page for it.
@@ -794,7 +817,7 @@ setters!(IssueProject {
     with_settings(settings): exact SettingsMap;
 });
 
-/// What listing a project's open issues found.
+/// What listing a project's issues found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct IssueList {
@@ -805,9 +828,10 @@ pub struct IssueList {
     /// clause on (`involves:`) is taken to pass it.
     #[serde(default)]
     pub server_filtered: bool,
-    /// Whether [`IssueList::issues`] holds every open issue that passes the filters. When it
-    /// doesn't (the source stopped after a limit), Bruk takes nothing out of the queue just
-    /// because the list lacks it.
+    /// Whether [`IssueList::issues`] holds every open issue that passes the filters, and every
+    /// completed one the source means to show. When it doesn't (the source stopped after a
+    /// limit), Bruk takes nothing out of the queue, or out of Done, just because the list lacks
+    /// it.
     #[serde(default = "yes")]
     pub complete: bool,
 }
@@ -884,6 +908,10 @@ pub trait IssueSourceProvider: Send + Sync {
     /// has a qualifier from [`IssueSourceProvider::filter_qualifiers`]. Apply the ones the
     /// tracker can and say so in [`IssueList::server_filtered`]; Bruk checks standard qualifiers
     /// on what comes back either way.
+    ///
+    /// The list may also hold issues completed in the tracker, with [`Issue::completed_at`] set,
+    /// for Bruk to show as done; how far back it goes is up to the source (see
+    /// [Completed issues](self#completed-issues)).
     fn list_issues(
         &self,
         ctx: &ModuleContext,
@@ -1132,5 +1160,23 @@ mod tests {
         }))
         .unwrap();
         assert!(!issue.author_trusted);
+    }
+
+    /// Issues saved, or sent by modules built, before API 0.4 have no `completed_at` and are
+    /// open.
+    #[test]
+    fn issues_are_open_unless_the_source_says_when_they_were_completed() {
+        let saved: Issue = serde_json::from_value(serde_json::json!({
+            "number": 1, "title": "t", "url": "u", "state": "OPEN"
+        }))
+        .unwrap();
+        assert_eq!(saved.completed_at, None);
+        assert!(!saved.is_completed());
+
+        let done = issue().with_completed_at("2026-12-05T14:49:59Z");
+        assert!(done.is_completed());
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["completed_at"], "2026-12-05T14:49:59Z");
+        assert_eq!(serde_json::from_value::<Issue>(json).unwrap(), done);
     }
 }

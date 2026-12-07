@@ -82,6 +82,20 @@ next check comes N minutes after the last sync, Sync's included, ended. A check 
 error showing meanwhile. A project that's archived, or whose source's module is turned off, isn't
 checked.
 
+## Done
+
+The Work Queue's **Done** column holds the issues Bruk's runs finished, which **Re-queue Issue**
+sends back to Ready for agents, and, from a source that returns them (GitHub Issues doesn't),
+issues completed in the tracker, each saying so and on which day. How far back those go is up to
+the source. A completed issue is only shown: it's never queued or started, Run… doesn't offer it,
+intake rules don't route it, it isn't counted among the open issues, and its inspector names no
+workflow or rule. Re-queue Issue isn't offered for an issue the tracker completed, even one a run
+finished. Only those that pass the search filters show (and,
+with **Only queue issues from members and collaborators**, only those from someone the source
+trusts). An issue waiting in Ready for agents, Unmatched or Needs setup when the tracker completes
+it moves to Done; one in progress or waiting on you keeps its run, as one closed in GitHub does. A
+completed issue leaves Done once a sync that read the whole list no longer returns it.
+
 ## GitHub Issues
 
 The built-in GitHub Issues module (`bruk.github`) makes a repository's open issues a project's work.

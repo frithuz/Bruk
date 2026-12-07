@@ -1924,6 +1924,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
         status_text: "Run #3 frozen".to_owned(),
         agent_provider: None,
         issue_url: String::new(),
+        completed_at: None,
     });
     db.save_project_work_queue(project.id, &queue).unwrap();
     let mut view = WorkflowRunViewData::empty("web", "Fix issue");
@@ -2617,6 +2618,7 @@ fn an_ad_hoc_run_a_queue_saved_is_dropped_as_bruk_loads() {
         status_text: "Run #2 succeeded".to_owned(),
         agent_provider: None,
         issue_url: String::new(),
+        completed_at: None,
     };
     let issue = factory_github::WorkQueueItem {
         issue_number: 3,
@@ -3326,6 +3328,7 @@ fn a_work_queue_item_is_only_its_own_bruks() {
         status_text: "Run #3 started".to_owned(),
         agent_provider: None,
         issue_url: String::new(),
+        completed_at: None,
     });
     db.save_project_work_queue(project.id, &queue).unwrap();
     let theirs_run = "run-queue-item-theirs";
