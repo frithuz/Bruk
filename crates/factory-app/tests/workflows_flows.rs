@@ -1111,30 +1111,30 @@ exit 0
         assert!(!app.screen().shows("Triage new issues · run #2"));
         app.press("role:button[Board]").unwrap();
         app.wait_for("id:wq-card-101").unwrap();
+
+        // #101's run has ended, so a background job takes the working label off it through `gh`.
+        // Wait for it while the app is still open: closing the app first can leave it undone.
+        wait_until(&mut app, "the working label to come off #101", || {
+            std::fs::read_to_string(&gh_log)
+                .unwrap_or_default()
+                .contains("issue edit 101 --repo acme/billing-api --remove-label agent-working")
+        });
     }
 
-    // Confirm `gh` received both the issue search and `issue edit --add-label agent-working`.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let log = std::fs::read_to_string(&gh_log).unwrap_or_default();
-        if log.contains("issue edit 101 --repo acme/billing-api --add-label agent-working")
-            && log.contains("issue edit 101 --repo acme/billing-api --remove-label agent-working")
-        {
-            assert!(
-                log.contains(
-                    "api --method GET search/issues -f q=repo:acme/billing-api is:issue is:open label:agent-ready"
-                ),
-                "{log}"
-            );
-            assert!(!log.contains("issue edit 102"), "{log}");
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "expected gh add-label call in log, got:\n{log}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    // Confirm `gh` received the issue search and `issue edit --add-label agent-working`, and
+    // nothing for #102.
+    let log = std::fs::read_to_string(&gh_log).unwrap();
+    assert!(
+        log.contains(
+            "api --method GET search/issues -f q=repo:acme/billing-api is:issue is:open label:agent-ready"
+        ),
+        "{log}"
+    );
+    assert!(
+        log.contains("issue edit 101 --repo acme/billing-api --add-label agent-working"),
+        "{log}"
+    );
+    assert!(!log.contains("issue edit 102"), "{log}");
 
     // Reopen the app against the same SQLite DB: settings and synced issues must persist.
     {
