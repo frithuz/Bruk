@@ -7,11 +7,14 @@ use serde_json::Value;
 use crate::{
     AGENT_WORKING_LABEL,
     api::{ApiError, Client, Route},
+    project::{ProjectSetup, text},
 };
 
 /// The account a key acts as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Account {
+    /// The user's id, which `@me` in an intake filter is checked by, since usernames are optional.
+    pub(crate) id: Option<String>,
     name: Option<String>,
     username: Option<String>,
 }
@@ -37,6 +40,10 @@ pub(crate) fn account(client: &Client, cancel: &CancelToken) -> Result<Account, 
         Some(true) => {
             let user = &me["user"];
             Ok(Account {
+                id: match &user["id"] {
+                    Value::Number(id) => Some(id.to_string()),
+                    id => text(id),
+                },
                 name: text(&user["name"]),
                 username: text(&user["username"]).or_else(|| text(&user["displayUsername"])),
             })
@@ -61,6 +68,8 @@ pub(crate) struct ProjectAccess {
     pub(crate) can_create_labels: bool,
     /// Whether the project has [`AGENT_WORKING_LABEL`] already.
     pub(crate) has_working_label: bool,
+    /// Its columns, labels, issue types and people, which listing its issues reads them by.
+    pub(crate) setup: ProjectSetup,
 }
 
 /// `GET /projects/{projectKey}`: whether `project` is one the key's owner can see, and what the key
@@ -87,20 +96,13 @@ pub(crate) fn project_access(
                 .is_some_and(|name| name.trim().eq_ignore_ascii_case(AGENT_WORKING_LABEL))
         })
     });
+    let reference = text(&details["ref"]).unwrap_or_else(|| project.to_owned());
     Ok(ProjectAccess {
-        project: text(&details["ref"]).unwrap_or_else(|| project.to_owned()),
+        setup: ProjectSetup::parse(&answer, &reference),
+        project: reference,
         can_read: allowed("work_items", "read"),
         can_edit: allowed("work_items", "edit"),
         can_create_labels: allowed("labels", "create"),
         has_working_label,
     })
-}
-
-/// A JSON string, trimmed, when it isn't blank.
-fn text(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
 }

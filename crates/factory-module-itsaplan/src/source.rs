@@ -1,12 +1,16 @@
 //! The It's a Plan issue source: one project's issues, with its settings under Project Settings ›
 //! Issues & intake.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use factory_module_api::{
     CancelToken, IssueSourceId, ModuleContext, ModuleError,
     issues::{
-        IssueFilterClause, IssueList, IssueProject, IssueSourceDescriptor, IssueSourceProvider,
+        IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject, IssueSourceDescriptor,
+        IssueSourceProvider, effective_clauses,
     },
     services::LogLevel,
     settings::{Field, FieldKind, FieldProblem, SettingsMap, SettingsSchema, SettingsSection},
@@ -14,46 +18,63 @@ use factory_module_api::{
 
 use crate::{
     AGENT_WORKING_LABEL, DEFAULT_COMPLETED_DAYS, LOG_TARGET, MAX_COMPLETED_DAYS, SOURCE_ID,
-    api::{self, ApiError, Client, Pause, capitalized, sentence},
-    check,
+    api::{self, ApiError, Client, Pause, sentence},
+    check::{self, Account, ProjectAccess},
     config::{self, Resolved, check_project_ref},
+    filters,
     pane::API_KEY_HELP,
     settings,
+    sync::{DetailsCache, Sync},
+    time::{self, Clock},
 };
 
 /// Where the pane is, as a project's page names it.
 const PANE: &str = "Settings › Modules › It's a Plan";
 
+/// The issue details read so far, per server and project.
+type DetailsCaches = HashMap<(String, String), DetailsCache>;
+
 /// It's a Plan: one project's issues.
 pub struct ItsAPlanIssues {
     pause: Arc<Pause>,
+    clock: Arc<Clock>,
+    /// The details read of each project's issues, by server and project, so a sync reads only
+    /// those of issues that are new or changed. Kept in memory only.
+    details: Mutex<DetailsCaches>,
 }
 
 impl ItsAPlanIssues {
     pub fn new() -> Self {
-        Self::with_pause(Arc::new(api::wait_out))
+        Self::with_parts(Arc::new(api::wait_out), Arc::new(time::now))
     }
 
-    pub(crate) fn with_pause(pause: Arc<Pause>) -> Self {
-        Self { pause }
+    /// The source, waiting out rate limits with `pause` and telling the time with `clock` (tests
+    /// pass their own).
+    pub(crate) fn with_parts(pause: Arc<Pause>, clock: Arc<Clock>) -> Self {
+        Self {
+            pause,
+            clock,
+            details: Mutex::default(),
+        }
     }
 
-    /// *Test & Sync*'s checks before it lists: that the server is It's a Plan and accepts the key,
-    /// that the key can read and change the project's work items, and whether it can create the
-    /// working label there. Every error, and what the checks found that will limit what Bruk can
-    /// do, says where the server and key came from.
-    fn check_connection(
+    /// What every sync does before it lists: reads the project, and checks that the key can read
+    /// and change its work items. Test & Sync (`testing`) first asks who the key acts as, which
+    /// says whether the server is It's a Plan and accepts the key, and also notes whether the key
+    /// can create the working label. Every error says where the server and key came from.
+    fn open(
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
+        testing: bool,
         cancel: &CancelToken,
-    ) -> Result<Checked, ModuleError> {
+    ) -> Result<Opened, ModuleError> {
         let resolved = config::resolve(ctx, project)?;
         let client = Client::new(ctx, &resolved.server, &resolved.key, self.pause.as_ref())
             .for_project(&resolved.project);
         let sources = resolved.sources();
         let fail = |err: ModuleError| {
-            if !err.is_cancelled() {
+            if testing && !err.is_cancelled() {
                 log_check(
                     ctx,
                     &resolved,
@@ -66,7 +87,11 @@ impl ItsAPlanIssues {
         };
         let from_api = |err: ApiError| fail(err.into_module_error());
 
-        check::account(&client, cancel).map_err(from_api)?;
+        let account = if testing {
+            Some(check::account(&client, cancel).map_err(from_api)?)
+        } else {
+            None
+        };
         let access = check::project_access(&client, &resolved.project, cancel).map_err(from_api)?;
         if !access.can_read {
             return Err(fail(ModuleError::invalid_input(format!(
@@ -89,23 +114,80 @@ impl ItsAPlanIssues {
                 access.project
             ));
         }
-        log_check(
-            ctx,
-            &resolved,
-            LogLevel::Info,
-            "passed",
-            &format!(
-                "server_from={} key_from={} completed_days={} completed_days_from={} notes={}",
-                resolved.server_from.name(),
-                resolved.key_from.name(),
-                resolved.completed_days,
-                resolved
-                    .completed_days_from
-                    .map_or("default", |from| from.name()),
-                notes.len()
-            ),
-        );
-        Ok(Checked { notes, sources })
+        if testing {
+            log_check(
+                ctx,
+                &resolved,
+                LogLevel::Info,
+                "passed",
+                &format!(
+                    "server_from={} key_from={} completed_days={} completed_days_from={} notes={}",
+                    resolved.server_from.name(),
+                    resolved.key_from.name(),
+                    resolved.completed_days,
+                    resolved
+                        .completed_days_from
+                        .map_or("default", |from| from.name()),
+                    notes.len()
+                ),
+            );
+        }
+        Ok(Opened {
+            resolved,
+            access,
+            account,
+            notes,
+            sources,
+        })
+    }
+
+    /// Lists the project `opened` read: its open issues and those completed in the window that
+    /// pass `filters`, reading only the details of issues new or changed since the last sync.
+    fn sync(
+        &self,
+        ctx: &ModuleContext,
+        opened: &Opened,
+        filters: &[IssueFilterClause],
+        cancel: &CancelToken,
+    ) -> Result<IssueList, ModuleError> {
+        let resolved = &opened.resolved;
+        let project = opened.access.project.as_str();
+        let client = Client::new(ctx, &resolved.server, &resolved.key, self.pause.as_ref())
+            .for_project(project);
+        let fail = |err: ApiError| explained(err.into_module_error(), &opened.sources);
+        let clauses = effective_clauses(filters);
+        let me = if filters::uses_me(&clauses) {
+            match &opened.account {
+                Some(account) => account.id.clone(),
+                None => check::account(&client, cancel).map_err(fail)?.id,
+            }
+        } else {
+            None
+        };
+
+        // Taken out while the sync runs, so syncs of other projects don't wait on it.
+        let key = (resolved.server.base().to_owned(), project.to_owned());
+        let mut cache = self.caches().remove(&key).unwrap_or_default();
+        let synced = Sync {
+            client: &client,
+            project,
+            setup: &opened.access.setup,
+            clauses: &clauses,
+            me: me.as_deref(),
+            completed_days: resolved.completed_days,
+            now: (self.clock)(),
+            cancel,
+        }
+        .run(&mut cache);
+        self.caches().insert(key, cache);
+        let synced = synced.map_err(fail)?;
+        Ok(IssueList::new(project, synced.issues)
+            .with_server_filtered(true)
+            .with_complete(synced.complete))
+    }
+
+    fn caches(&self) -> std::sync::MutexGuard<'_, DetailsCaches> {
+        self.details.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -115,8 +197,12 @@ impl Default for ItsAPlanIssues {
     }
 }
 
-/// What *Test & Sync*'s checks found that doesn't stop it.
-struct Checked {
+/// A project a sync can list, as [`ItsAPlanIssues::open`] read it.
+struct Opened {
+    resolved: Resolved,
+    access: ProjectAccess,
+    /// Who the key acts as, when Test & Sync asked.
+    account: Option<Account>,
     /// What the key can't do that limits what Bruk can do, one sentence each.
     notes: Vec<String>,
     /// Where the server and key came from ([`Resolved::sources`]).
@@ -141,6 +227,21 @@ fn log_check(
             resolved.project
         ),
     );
+}
+
+/// `err` after `notes`, what Test & Sync's checks found, keeping its kind.
+fn with_notes(err: ModuleError, notes: &[String]) -> ModuleError {
+    if notes.is_empty() {
+        return err;
+    }
+    let notes = notes.join(" ");
+    match err {
+        ModuleError::InvalidInput { message } => {
+            ModuleError::invalid_input(format!("{notes} {message}"))
+        }
+        ModuleError::Other { message } => ModuleError::other(format!("{notes} {message}")),
+        other => other,
+    }
 }
 
 /// `err` followed by `sources`, for an error people can act on.
@@ -169,6 +270,10 @@ impl IssueSourceProvider for ItsAPlanIssues {
     fn descriptor(&self) -> IssueSourceDescriptor {
         IssueSourceDescriptor::new(IssueSourceId::from_static(SOURCE_ID), "It's a Plan", "IP")
             .with_description("Issues from one It's a Plan project")
+    }
+
+    fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
+        filters::filter_qualifiers()
     }
 
     /// The project, and the server, key and completed window the pane's would otherwise give,
@@ -281,29 +386,21 @@ impl IssueSourceProvider for ItsAPlanIssues {
         filters: &[IssueFilterClause],
         cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
-        let checked = self.check_connection(ctx, project, cancel)?;
-        match self.list_issues(ctx, project, filters, cancel) {
-            Ok(list) => Ok(list),
-            Err(err) if checked.notes.is_empty() || err.is_cancelled() => Err(err),
-            // Until listing works, its error is how Test & Sync ends, so it carries what the
-            // checks found too.
-            Err(err) => Err(ModuleError::other(format!(
-                "{} {} {}",
-                checked.notes.join(" "),
-                checked.sources,
-                sentence(&capitalized(&err.to_string()))
-            ))),
-        }
+        // The project read by the checks is the one the sync lists from.
+        let opened = self.open(ctx, project, true, cancel)?;
+        self.sync(ctx, &opened, filters, cancel)
+            .map_err(|err| with_notes(err, &opened.notes))
     }
 
     fn list_issues(
         &self,
-        _ctx: &ModuleContext,
-        _project: &IssueProject,
-        _filters: &[IssueFilterClause],
-        _cancel: &CancelToken,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        filters: &[IssueFilterClause],
+        cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
-        Err(ModuleError::unsupported("syncing issues from It's a Plan"))
+        let opened = self.open(ctx, project, false, cancel)?;
+        self.sync(ctx, &opened, filters, cancel)
     }
 
     fn comment_on_issue(

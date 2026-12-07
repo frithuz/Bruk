@@ -11,7 +11,7 @@ use std::{
 
 use factory_module_api::{
     CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleSettingsHandler,
-    issues::{IssueList, IssueProject, IssueSourceProvider},
+    issues::{Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceProvider},
     secret::SecretString,
     services::{HttpError, HttpMethod, SettingsScope},
     settings::{Field, FieldKind, SettingActionOutcome, SettingsItem, SettingsMap, SettingsSchema},
@@ -25,7 +25,7 @@ use crate::{
     api::{ApiError, Client, Route, parse_retry_after, percent_encode},
     check_project_ref,
     config::{self, Origin, Server},
-    normalize_server, settings,
+    filters, normalize_server, settings, time,
 };
 
 const SERVER: &str = "https://plan.example.com";
@@ -34,6 +34,8 @@ const PROJECT: &str = "https://plan.example.com/api/projects/acme.MKT";
 const PANE: &str = "Settings › Modules › It's a Plan";
 const PROJECT_PAGE: &str = "Project Settings › Issues & intake";
 const PANE_KEY: &str = "iap-pane-0123456789";
+/// What the clock says in every test.
+const NOW: &str = "2026-12-06T12:00:00Z";
 const PROJECT_KEY: &str = "iap-project-9876543210";
 
 struct Fixture {
@@ -53,10 +55,13 @@ impl Fixture {
         let cancel_while_waiting = Arc::new(AtomicBool::new(false));
         let module = {
             let (pauses, cancelled) = (pauses.clone(), cancel_while_waiting.clone());
-            ItsAPlanModule::with_pause(Arc::new(move |_: &CancelToken, wait: Duration| {
-                pauses.lock().unwrap().push(wait);
-                cancelled.load(Ordering::SeqCst)
-            }))
+            ItsAPlanModule::with_parts(
+                Arc::new(move |_: &CancelToken, wait: Duration| {
+                    pauses.lock().unwrap().push(wait);
+                    cancelled.load(Ordering::SeqCst)
+                }),
+                Arc::new(|| time::parse(NOW).unwrap()),
+            )
         };
         let host = TestHost::for_module(&module, temp.path().join("home"));
         host.secrets().insert_picked("pane-key", PANE_KEY);
@@ -124,6 +129,61 @@ impl Fixture {
     fn pauses(&self) -> Vec<Duration> {
         self.pauses.lock().unwrap().clone()
     }
+
+    /// The pane with a server, key and 7 days, the checks passing and an empty board: a project
+    /// to sync, as most sync tests start.
+    fn board(&self) -> IssueProject {
+        self.save_pane(pane_values());
+        self.respond(ME, signed_in());
+        self.respond(PROJECT, board_answer(all_permissions()));
+        for column in 1..=3 {
+            self.serve(&open_url(column), vec![]);
+        }
+        self.serve(&done_url(WEEK_AGO), vec![]);
+        project(json!({ "project": "acme.MKT" }))
+    }
+
+    /// Answers `url` with `issues`, as the list route does.
+    fn serve(&self, url: &str, issues: Vec<Value>) {
+        self.respond(url, HttpFixture::json(&Value::Array(issues)));
+    }
+
+    /// Answers the details of issues `numbers`, each created by Ada.
+    fn serve_details(&self, numbers: impl IntoIterator<Item = u64>) {
+        for number in numbers {
+            self.respond(
+                &details_url(number),
+                details_answer(number, &format!("Body of {number}"), json!("u-1")),
+            );
+        }
+    }
+
+    fn list(
+        &self,
+        project: &IssueProject,
+        filters: &[IssueFilterClause],
+    ) -> Result<IssueList, ModuleError> {
+        self.source()
+            .list_issues(&self.ctx(), project, filters, &CancelToken::new())
+    }
+
+    /// The issues whose details were read, from the `since`th request on.
+    fn details_read(&self, since: usize) -> Vec<String> {
+        self.urls()[since..]
+            .iter()
+            .filter(|url| url.starts_with(&format!("{PROJECT}/issues/")))
+            .cloned()
+            .collect()
+    }
+
+    /// The columns whose lists were read, from the `since`th request on.
+    fn lists_read(&self, since: usize) -> Vec<String> {
+        self.urls()[since..]
+            .iter()
+            .filter(|url| url.starts_with(&format!("{PROJECT}/issues?")))
+            .cloned()
+            .collect()
+    }
 }
 
 fn map(values: Value) -> SettingsMap {
@@ -189,6 +249,152 @@ fn error(status: u16, body: Value) -> HttpFixture {
 
 fn message(err: &ModuleError) -> String {
     err.to_string()
+}
+
+/// Where the completed window starts when it's 7 days.
+const WEEK_AGO: &str = "2026-11-29T12:00:00Z";
+
+/// The project, on a board of every kind of column (given out of order, as the board's position
+/// orders them), with labels, issue types, members (one without a username) and an AI agent.
+fn board_answer(permissions: Value) -> HttpFixture {
+    board_answer_with(
+        permissions,
+        json!([
+            { "id": 10, "name": "bug", "color": "#d73a4a" },
+            { "id": 11, "name": "agent-ready", "color": "#0e8a16" },
+            { "id": 12, "name": "agent-working", "color": "#1d76db" },
+        ]),
+    )
+}
+
+fn board_answer_with(permissions: Value, labels: Value) -> HttpFixture {
+    HttpFixture::json(&json!({
+        "project": {
+            "id": 3,
+            "teamId": 12,
+            "teamName": "Acme",
+            "teamRef": "acme",
+            "key": "MKT",
+            "ref": "acme.MKT",
+            "name": "Marketing",
+        },
+        "columns": [
+            { "id": 4, "projectId": 3, "name": "Done", "stateType": "completed", "position": 4000 },
+            { "id": 1, "projectId": 3, "name": "Backlog", "stateType": "backlog", "position": 1000 },
+            { "id": 2, "projectId": 3, "name": "Todo", "stateType": "unstarted", "position": 2000 },
+            { "id": 3, "projectId": 3, "name": "In Progress", "stateType": "started", "position": 3000 },
+            { "id": 5, "projectId": 3, "name": "Canceled", "stateType": "canceled", "position": 5000 },
+        ],
+        "issueTypes": [{ "id": 20, "name": "Bug" }, { "id": 21, "name": "Feature" }],
+        "labels": labels,
+        "assignees": [
+            { "userId": "u-1", "name": "Ada Lovelace", "email": "ada@example.com", "username": "ada", "kind": "member" },
+            { "userId": "u-2", "name": "Grace Hopper", "email": "grace@example.com", "username": null, "kind": "member" },
+            { "userId": "a-1", "name": "Triage", "email": "triage@agents.example.com", "username": "triage", "kind": "agent", "agentKind": "claude" },
+        ],
+        "permissions": permissions,
+        "viewer": { "role": "member", "teamRole": "member", "via": "team" },
+    }))
+}
+
+/// The list route's URL for a column, with `filters` before the sort.
+fn list_url(column: u64, filters: &str) -> String {
+    format!("{PROJECT}/issues?columnId={column}{filters}&sort=created&dir=asc&limit=500")
+}
+
+fn open_url(column: u64) -> String {
+    list_url(column, "")
+}
+
+/// The completed column's URL, for issues changed since `updated_from`.
+fn done_url(updated_from: &str) -> String {
+    list_url(4, &format!("&updatedFrom={updated_from}"))
+}
+
+fn details_url(number: u64) -> String {
+    format!("{PROJECT}/issues/{number}")
+}
+
+/// An issue as the list route gives it, created and last changed at `created`.
+fn listed(number: u64, column: u64, created: &str) -> Value {
+    let (name, state) = match column {
+        1 => ("Backlog", "backlog"),
+        2 => ("Todo", "unstarted"),
+        3 => ("In Progress", "started"),
+        4 => ("Done", "completed"),
+        _ => ("Canceled", "canceled"),
+    };
+    json!({
+        "id": 9000 + number,
+        "sequenceNumber": number,
+        "identifier": format!("MKT-{number}"),
+        "title": format!("Issue {number}"),
+        "columnId": column,
+        "column": { "name": name, "stateType": state },
+        "position": number * 1000,
+        "typeId": 20,
+        "assigneeUserId": null,
+        "assignee": null,
+        "delegateUserId": null,
+        "priority": null,
+        "labelIds": [],
+        "archived": false,
+        "createdAt": created,
+        "updatedAt": created,
+        "completedAt": null,
+        "snippet": "",
+    })
+}
+
+/// `issue` with `changes` in it.
+fn with(mut issue: Value, changes: Value) -> Value {
+    for (key, value) in changes.as_object().unwrap() {
+        issue[key] = value.clone();
+    }
+    issue
+}
+
+/// An issue's details, with its description and who created it, but not when it was completed.
+fn details_answer(number: u64, description: &str, created_by: Value) -> HttpFixture {
+    HttpFixture::json(&json!({
+        "id": 9000 + number,
+        "sequenceNumber": number,
+        "identifier": format!("MKT-{number}"),
+        "title": format!("Issue {number}"),
+        "description": description,
+        "createdByUserId": created_by,
+        "repositoryIssue": null,
+    }))
+}
+
+/// `seconds` after 2026-11-01, as It's a Plan writes times.
+fn at(seconds: i64) -> String {
+    time::format(time::parse("2026-11-01").unwrap() + seconds)
+}
+
+/// `days` before [`NOW`].
+fn days_ago(days: i64) -> String {
+    time::format(time::parse(NOW).unwrap() - days * 86_400)
+}
+
+fn numbers(list: &IssueList) -> Vec<u32> {
+    list.issues.iter().map(|issue| issue.number).collect()
+}
+
+fn clause(id: &str, value: &str) -> IssueFilterClause {
+    filter(id, value, false)
+}
+
+fn not(id: &str, value: &str) -> IssueFilterClause {
+    filter(id, value, true)
+}
+
+fn filter(id: &str, value: &str, negated: bool) -> IssueFilterClause {
+    let qualifier = filters::filter_qualifiers()
+        .into_iter()
+        .find(|qualifier| qualifier.id == id)
+        .unwrap_or_else(|| panic!("no qualifier {id}"));
+    IssueFilterClause::new(&qualifier, value, negated)
 }
 
 fn field<'a>(schema: &'a SettingsSchema, id: &str) -> &'a Field {
@@ -590,17 +796,34 @@ fn the_key_goes_in_x_api_key_to_the_projects_own_server_only() {
     let f = Fixture::new();
     f.save_pane(json!({ "server": "https://pane.example.com", "api_key": "pane-key" }));
     f.respond(ME, signed_in());
-    f.respond(PROJECT, project_answer(all_permissions(), json!([])));
-    let err = f
+    f.respond(PROJECT, board_answer(all_permissions()));
+    for column in [1, 3] {
+        f.serve(&open_url(column), vec![]);
+    }
+    f.serve(&open_url(2), vec![listed(1, 2, &at(1))]);
+    f.serve(&done_url(WEEK_AGO), vec![]);
+    f.serve_details([1]);
+    let list = f
         .test_and_sync(&project(json!({
             "project": "acme.MKT",
             "server": "https://plan.example.com/api",
             "api_key": "project-key",
         })))
-        .unwrap_err();
-    assert!(matches!(err, ModuleError::Unsupported { .. }), "{err}");
+        .unwrap();
+    assert_eq!(numbers(&list), [1]);
 
-    assert_eq!(f.urls(), [ME, PROJECT]);
+    assert_eq!(
+        f.urls(),
+        [
+            ME.to_owned(),
+            PROJECT.to_owned(),
+            open_url(1),
+            open_url(2),
+            open_url(3),
+            done_url(WEEK_AGO),
+            details_url(1),
+        ]
+    );
     for request in f.host.http().requests() {
         assert_eq!(request.method, HttpMethod::Get);
         assert_eq!(
@@ -876,10 +1099,13 @@ fn a_short_rate_limit_is_waited_out_once_and_a_long_one_says_when_to_try_again()
         .http()
         .respond_once(HttpMethod::Get, PROJECT, limited(Some("2")));
     f.respond(PROJECT, project_answer(all_permissions(), json!([])));
-    let err = f
+    let list = f
         .test_and_sync(&project(json!({ "project": "acme.MKT" })))
-        .unwrap_err();
-    assert!(matches!(err, ModuleError::Unsupported { .. }), "{err}");
+        .unwrap();
+    assert!(
+        list.issues.is_empty(),
+        "a project without columns has no issues"
+    );
     assert_eq!(f.pauses(), [Duration::from_secs(2)]);
     assert_eq!(f.urls(), [ME, PROJECT, PROJECT]);
     assert!(
@@ -1058,50 +1284,60 @@ fn test_and_sync_says_whats_wrong_and_where_the_server_and_key_came_from() {
         )
     );
 
-    // A key that can't create labels doesn't stop the check: listing comes next, and its outcome
-    // carries what was found.
+    // A key that can't create labels doesn't stop the check. When listing then fails, its error
+    // carries what the check found too.
     let no_labels =
         json!({ "work_items": { "read": true, "edit": true }, "labels": { "create": false } });
-    let (_, err) = run(
-        &own_server_with_panes_key,
-        signed_in(),
-        Some(project_answer(
-            no_labels.clone(),
-            json!([{ "id": 1, "name": "bug" }]),
-        )),
+    let f = Fixture::new();
+    f.save_pane(json!({ "server": "https://plan.example.com", "api_key": "pane-key" }));
+    f.respond(ME, signed_in());
+    f.respond(
+        PROJECT,
+        board_answer_with(no_labels.clone(), json!([{ "id": 10, "name": "bug" }])),
     );
+    f.respond(
+        &open_url(1),
+        error(500, json!({ "error": "Database unavailable" })),
+    );
+    let err = f
+        .test_and_sync(&project(own_server_with_panes_key.clone()))
+        .unwrap_err();
+    assert!(matches!(err, ModuleError::Other { .. }));
     assert_eq!(
         message(&err),
         format!(
-            "This API key can't create labels in acme.MKT, so the agent-working label works only once the project has it. {own_server_pane_key} Syncing issues from It's a Plan isn't supported."
+            "This API key can't create labels in acme.MKT, so the agent-working label works only once the project has it. It's a Plan answered GET /api/projects/acme.MKT/issues?columnId=1&sort=created&dir=asc&limit=500 with HTTP 500: Database unavailable. {own_server_pane_key}"
         )
     );
-    let (_, err) = run(
-        &own_server_with_panes_key,
-        signed_in(),
-        Some(project_answer(
-            no_labels,
-            json!([{ "id": 2, "name": "Agent-Working" }]),
-        )),
-    );
-    assert_eq!(
-        err,
-        ModuleError::unsupported("syncing issues from It's a Plan"),
-        "the project has the label already"
-    );
-
-    let (f, err) = run(
-        &from_pane_with_own_key,
-        signed_in(),
-        Some(project_answer(all_permissions(), json!([]))),
-    );
-    assert_eq!(
-        err,
-        ModuleError::unsupported("syncing issues from It's a Plan")
+    for column in 1..=3 {
+        f.serve(&open_url(column), vec![]);
+    }
+    f.serve(&done_url(WEEK_AGO), vec![]);
+    assert!(
+        f.test_and_sync(&project(own_server_with_panes_key.clone()))
+            .is_ok()
     );
     assert!(f.host.log().contains(
-        "itsaplan.check.passed host=plan.example.com project=acme.MKT server_from=module key_from=project completed_days=7 completed_days_from=default notes=0"
+        "itsaplan.check.passed host=plan.example.com project=acme.MKT server_from=project key_from=module completed_days=7 completed_days_from=default notes=1"
     ));
+
+    for (permissions, labels) in [
+        (no_labels, json!([{ "id": 2, "name": "Agent-Working" }])),
+        (all_permissions(), json!([])),
+    ] {
+        let f = Fixture::new();
+        f.save_pane(json!({ "server": "https://plan.example.com", "api_key": "pane-key" }));
+        f.respond(ME, signed_in());
+        f.respond(PROJECT, project_answer(permissions, labels));
+        let list = f
+            .test_and_sync(&project(from_pane_with_own_key.clone()))
+            .unwrap();
+        assert_eq!(list.source_label, "acme.MKT");
+        assert!(list.issues.is_empty());
+        assert!(f.host.log().contains(
+            "itsaplan.check.passed host=plan.example.com project=acme.MKT server_from=module key_from=project completed_days=7 completed_days_from=default notes=0"
+        ));
+    }
 }
 
 #[test]
@@ -1121,16 +1357,12 @@ fn a_bare_key_names_the_project_by_the_ref_it_answers_with() {
 }
 
 #[test]
-fn listing_commenting_and_labelling_are_not_built_yet() {
+fn commenting_labelling_and_moving_are_not_built_yet() {
     let f = Fixture::new();
     let source = f.source();
     let project =
         project(json!({ "project": "acme.MKT", "server": SERVER, "api_key": "project-key" }));
     let cancel = CancelToken::new();
-    assert!(matches!(
-        source.list_issues(&f.ctx(), &project, &[], &cancel),
-        Err(ModuleError::Unsupported { .. })
-    ));
     assert!(matches!(
         source.comment_on_issue(&f.ctx(), &project, 12, "Done", &cancel),
         Err(ModuleError::Unsupported { .. })
@@ -1177,5 +1409,686 @@ fn path_segments_are_percent_encoded_and_retry_after_is_read_in_seconds() {
     assert_eq!(parse_retry_after(" 12 "), Some(12));
     for value in ["", "1.5", "-3", "Wed, 21 Oct 2026 07:28:00 GMT"] {
         assert_eq!(parse_retry_after(value), None, "{value}");
+    }
+}
+
+#[test]
+fn a_sync_reads_the_open_columns_and_issues_completed_in_the_window_but_never_the_board() {
+    let f = Fixture::new();
+    let p = f.board();
+    f.serve(&open_url(1), vec![listed(1, 1, &at(1))]);
+    f.serve(&open_url(2), vec![listed(2, 2, &at(2))]);
+    f.serve(&open_url(3), vec![listed(3, 3, &at(3))]);
+    f.serve(
+        &done_url(WEEK_AGO),
+        vec![
+            with(
+                listed(4, 4, &at(4)),
+                json!({ "updatedAt": "2026-12-05T14:49:59Z", "completedAt": "2026-12-05T14:49:59Z" }),
+            ),
+            // Changed this week, but completed before it.
+            with(
+                listed(5, 4, &at(5)),
+                json!({ "updatedAt": "2026-12-01T09:00:00Z", "completedAt": "2026-11-20T09:00:00Z" }),
+            ),
+            // In a completed column without saying when it was completed.
+            with(
+                listed(6, 4, &at(6)),
+                json!({ "updatedAt": "2026-12-02T09:00:00Z" }),
+            ),
+        ],
+    );
+    f.serve_details(1..=6);
+
+    let list = f.list(&p, &[]).unwrap();
+    assert_eq!(list.source_label, "acme.MKT");
+    assert!(list.server_filtered);
+    assert!(list.complete);
+    assert_eq!(numbers(&list), [1, 2, 3, 4]);
+    let states: Vec<&str> = list
+        .issues
+        .iter()
+        .map(|issue| issue.state.as_str())
+        .collect();
+    assert_eq!(states, ["backlog", "unstarted", "started", "completed"]);
+    assert!(list.issues[..3].iter().all(|issue| !issue.is_completed()));
+    assert_eq!(
+        list.issues[3].completed_at.as_deref(),
+        Some("2026-12-05T14:49:59Z")
+    );
+    assert_eq!(
+        f.urls(),
+        [
+            PROJECT.to_owned(),
+            open_url(1),
+            open_url(2),
+            open_url(3),
+            done_url(WEEK_AGO),
+            details_url(1),
+            details_url(2),
+            details_url(3),
+            details_url(4),
+        ],
+        "the canceled column, the board and what's left out aren't read"
+    );
+}
+
+#[test]
+fn pages_go_on_from_the_last_created_at_and_drop_issues_read_already() {
+    let f = Fixture::new();
+    let p = f.board();
+    let todo: Vec<Value> = (1..=600).map(|n| listed(n, 2, &at(n as i64))).collect();
+    f.serve(&open_url(2), todo[..500].to_vec());
+    // `createdFrom` takes in the issue the page ended on.
+    f.serve(
+        &list_url(2, &format!("&createdFrom={}", at(500))),
+        todo[499..].to_vec(),
+    );
+    f.serve_details(1..=600);
+    let list = f.list(&p, &[]).unwrap();
+    assert!(list.complete);
+    assert_eq!(numbers(&list), (1..=600).collect::<Vec<u32>>());
+    assert_eq!(f.details_read(0).len(), 600, "each issue's details once");
+
+    // A full page created in the same instant can't be paged past: the column stops there.
+    let f = Fixture::new();
+    let p = f.board();
+    let same: Vec<Value> = (1..=500).map(|n| listed(n, 2, &at(0))).collect();
+    f.serve(&open_url(2), same.clone());
+    f.serve(&list_url(2, &format!("&createdFrom={}", at(0))), same);
+    f.serve_details(1..=500);
+    let list = f.list(&p, &[]).unwrap();
+    assert!(!list.complete);
+    assert_eq!(list.issues.len(), 500);
+    assert_eq!(
+        f.lists_read(0),
+        [
+            open_url(1),
+            open_url(2),
+            list_url(2, &format!("&createdFrom={}", at(0))),
+            open_url(3),
+            done_url(WEEK_AGO),
+        ]
+    );
+    assert!(f.host.log().contains(&format!(
+        "itsaplan.issues.stuck host=plan.example.com project=acme.MKT column=2 created_from={}",
+        at(0)
+    )));
+}
+
+#[test]
+fn filters_the_list_route_takes_are_sent_to_it() {
+    let f = Fixture::new();
+    let p = f.board();
+    let filters = [
+        clause("label", "Bug"),
+        clause("assignee", "@Ada"),
+        clause("delegate", "triage"),
+        clause("type", "bug"),
+        clause("priority", "High"),
+        clause("created", ">=2026-11-01"),
+        clause("updated", ">2026-11-15"),
+    ];
+    let sent = "&labelIds=10&assigneeUserId=u-1&delegateUserId=a-1&typeId=20&priority=high&createdFrom=2026-11-01";
+    let matching = with(
+        listed(1, 2, "2026-11-20T10:00:00Z"),
+        json!({
+            "labelIds": [10],
+            "assigneeUserId": "u-1",
+            "delegateUserId": "a-1",
+            "priority": "high",
+            "updatedAt": "2026-11-21T10:00:00Z",
+        }),
+    );
+    for column in [1, 3] {
+        f.serve(
+            &list_url(column, &format!("{sent}&updatedFrom=2026-11-15")),
+            vec![],
+        );
+    }
+    f.serve(
+        &list_url(2, &format!("{sent}&updatedFrom=2026-11-15")),
+        vec![matching],
+    );
+    // The window starts after the filter's day, so completed issues are read from the window.
+    f.serve(
+        &list_url(4, &format!("{sent}&updatedFrom={WEEK_AGO}")),
+        vec![],
+    );
+    f.serve_details([1]);
+    assert_eq!(numbers(&f.list(&p, &filters).unwrap()), [1]);
+
+    // The filter's day starts after the window, so it's the one sent.
+    let f = Fixture::new();
+    let p = f.board();
+    for column in 1..=4 {
+        f.serve(&list_url(column, "&updatedFrom=2026-12-01"), vec![]);
+    }
+    f.list(&p, &[clause("updated", ">=2026-12-01")]).unwrap();
+    assert_eq!(
+        f.lists_read(0),
+        (1..=4)
+            .map(|column| list_url(column, "&updatedFrom=2026-12-01"))
+            .collect::<Vec<_>>()
+    );
+
+    // State and column clauses choose the open columns read; completed issues are read anyway.
+    for (filters, columns) in [
+        (vec![clause("state", "unstarted")], vec![2]),
+        (vec![clause("column", "in progress")], vec![3]),
+        (vec![not("state", "backlog")], vec![2, 3]),
+        (
+            vec![not("column", "todo"), not("column", "Backlog")],
+            vec![3],
+        ),
+        (
+            vec![clause("state", "backlog"), clause("state", "started")],
+            vec![],
+        ),
+        (vec![clause("state", "completed")], vec![]),
+    ] {
+        let f = Fixture::new();
+        let p = f.board();
+        f.list(&p, &filters).unwrap();
+        let mut expected: Vec<String> = columns.into_iter().map(open_url).collect();
+        expected.push(done_url(WEEK_AGO));
+        assert_eq!(f.lists_read(0), expected, "{filters:?}");
+    }
+
+    // What nothing in the project can pass reads nothing: a label, type, priority or person it
+    // hasn't got, a member as the agent, or two values of what an issue has one of.
+    for filters in [
+        vec![clause("label", "wontfix")],
+        vec![clause("type", "Chore")],
+        vec![clause("priority", "someday")],
+        vec![clause("assignee", "nobody")],
+        vec![clause("delegate", "ada")],
+        vec![clause("type", "Bug"), clause("type", "Feature")],
+        vec![clause("assignee", "ada"), clause("assignee", "triage")],
+        vec![clause("priority", "high"), clause("priority", "none")],
+    ] {
+        let f = Fixture::new();
+        let p = f.board();
+        let list = f.list(&p, &filters).unwrap();
+        assert!(list.issues.is_empty() && list.complete, "{filters:?}");
+        assert_eq!(f.urls(), [PROJECT], "{filters:?}");
+    }
+}
+
+#[test]
+fn what_the_list_route_cant_filter_is_checked_on_what_it_lists() {
+    let f = Fixture::new();
+    let p = f.board();
+    f.serve(
+        &open_url(2),
+        vec![
+            with(listed(1, 2, &at(1)), json!({ "priority": "high" })),
+            listed(2, 2, &at(2)),
+            with(
+                listed(3, 2, &at(3)),
+                json!({ "labelIds": [10], "typeId": 21 }),
+            ),
+            with(
+                listed(4, 2, &at(4)),
+                json!({ "title": "Login times out", "assigneeUserId": "u-1" }),
+            ),
+        ],
+    );
+    f.serve_details([1, 2, 4]);
+    f.respond(
+        &details_url(3),
+        details_answer(3, "Stack trace attached.", json!("u-2")),
+    );
+
+    // `priority=none` would ask for a priority named "none", so it's checked here.
+    assert_eq!(
+        numbers(&f.list(&p, &[clause("priority", "none")]).unwrap()),
+        [2, 3, 4]
+    );
+    assert!(f.urls().iter().all(|url| !url.contains("priority=")));
+    for (filters, expected) in [
+        (vec![not("label", "bug")], vec![1, 2, 4]),
+        (vec![not("priority", "high")], vec![2, 3, 4]),
+        (vec![not("assignee", "ada")], vec![1, 2, 3]),
+        (vec![not("type", "feature")], vec![1, 2, 4]),
+        (vec![clause("no", "assignee")], vec![1, 2, 3]),
+        (vec![clause("no", "label")], vec![1, 2, 4]),
+        (vec![clause("in_title", "login")], vec![4]),
+        (vec![clause("in_body", "stack trace")], vec![3]),
+        (vec![clause("text", "STACK")], vec![3]),
+        (vec![clause("author", "ada")], vec![1, 2, 4]),
+        (vec![not("author", "@ada")], vec![3]),
+        (
+            vec![not("in_title", "login"), clause("in_title", "issue")],
+            vec![1, 2, 3],
+        ),
+    ] {
+        assert_eq!(
+            numbers(&f.list(&p, &filters).unwrap()),
+            expected,
+            "{filters:?}"
+        );
+    }
+
+    // `@me` is the key's own user, by id, so one without a username works.
+    f.respond(
+        ME,
+        HttpFixture::json(&json!({
+            "authenticated": true,
+            "user": { "id": "u-2", "name": "Grace Hopper", "username": null },
+        })),
+    );
+    for column in 1..=3 {
+        f.serve(&list_url(column, "&assigneeUserId=u-2"), vec![]);
+    }
+    f.serve(
+        &list_url(2, "&assigneeUserId=u-2"),
+        vec![with(
+            listed(5, 2, &at(5)),
+            json!({ "assigneeUserId": "u-2" }),
+        )],
+    );
+    f.serve(
+        &list_url(4, &format!("&assigneeUserId=u-2&updatedFrom={WEEK_AGO}")),
+        vec![],
+    );
+    f.serve_details([5]);
+    let before = f.urls().len();
+    let list = f.list(&p, &[clause("assignee", "@me")]).unwrap();
+    assert_eq!(numbers(&list), [5]);
+    assert_eq!(list.issues[0].assignees, ["u-2"], "no username, so the id");
+    assert_eq!(f.urls()[before + 1], ME);
+    assert_eq!(
+        numbers(&f.list(&p, &[clause("author", "@me")]).unwrap()),
+        [3]
+    );
+    assert_eq!(
+        numbers(&f.list(&p, &[not("assignee", "@me")]).unwrap()),
+        [1, 2, 3, 4]
+    );
+}
+
+#[test]
+fn a_sync_reads_details_only_of_issues_new_or_changed_since_the_last() {
+    let f = Fixture::new();
+    let p = f.board();
+    f.serve(
+        &open_url(2),
+        vec![listed(1, 2, &at(1)), listed(2, 2, &at(2))],
+    );
+    f.serve(
+        &done_url(WEEK_AGO),
+        vec![with(
+            listed(3, 4, &at(3)),
+            json!({ "updatedAt": "2026-12-05T14:49:59Z", "completedAt": "2026-12-05T14:49:59Z" }),
+        )],
+    );
+    f.serve_details(1..=3);
+    let first = f.list(&p, &[]).unwrap();
+    assert_eq!(
+        f.details_read(0),
+        [details_url(1), details_url(2), details_url(3)]
+    );
+
+    let before = f.urls().len();
+    assert_eq!(f.list(&p, &[]).unwrap(), first);
+    assert!(f.details_read(before).is_empty());
+
+    // Only the changed issue's details are read again. The completed one keeps when it was
+    // completed, which its details don't say.
+    f.serve(
+        &open_url(2),
+        vec![
+            listed(1, 2, &at(1)),
+            with(
+                listed(2, 2, &at(2)),
+                json!({ "updatedAt": "2026-12-06T10:00:00Z" }),
+            ),
+        ],
+    );
+    f.respond(
+        &details_url(2),
+        details_answer(2, "Now with steps to reproduce.", json!("u-1")),
+    );
+    let before = f.urls().len();
+    let third = f.list(&p, &[]).unwrap();
+    assert_eq!(f.details_read(before), [details_url(2)]);
+    assert_eq!(third.issues[1].body, "Now with steps to reproduce.");
+    assert_eq!(
+        third.issues[2].completed_at.as_deref(),
+        Some("2026-12-05T14:49:59Z")
+    );
+}
+
+#[test]
+fn a_long_rate_limit_part_way_through_lists_what_was_read_and_the_next_sync_goes_on() {
+    let limited = || HttpFixture::status(429).with_header("Retry-After", "600");
+    let f = Fixture::new();
+    let p = f.board();
+    f.serve(
+        &open_url(2),
+        vec![
+            listed(1, 2, &at(1)),
+            listed(2, 2, &at(2)),
+            listed(3, 2, &at(3)),
+        ],
+    );
+    f.serve_details(1..=3);
+    f.host
+        .http()
+        .respond_once(HttpMethod::Get, details_url(3), limited());
+    let list = f.list(&p, &[]).unwrap();
+    assert!(!list.complete);
+    assert_eq!(numbers(&list), [1, 2]);
+    assert!(f.pauses().is_empty(), "too long to wait out");
+    assert!(f.host.log().contains(
+        "itsaplan.issues.partial host=plan.example.com project=acme.MKT reason=rate_limited issues=2 details_read=2"
+    ));
+
+    let before = f.urls().len();
+    let list = f.list(&p, &[]).unwrap();
+    assert!(list.complete);
+    assert_eq!(numbers(&list), [1, 2, 3]);
+    assert_eq!(f.details_read(before), [details_url(3)]);
+
+    // Limited before anything was read: the limit is the error.
+    let f = Fixture::new();
+    let p = f.board();
+    f.host
+        .http()
+        .respond_once(HttpMethod::Get, open_url(1), limited());
+    let err = f.list(&p, &[]).unwrap_err();
+    assert_eq!(
+        message(&err),
+        "It's a Plan is limiting this API key's requests: try again in 10 minutes. Bruk used the server from Settings › Modules (https://plan.example.com) and the key from Settings › Modules."
+    );
+    assert_eq!(f.urls(), [PROJECT.to_owned(), open_url(1)]);
+}
+
+#[test]
+fn a_key_that_cant_read_or_change_work_items_lists_nothing() {
+    for (permissions, expected) in [
+        (
+            json!({ "work_items": { "read": false, "edit": false } }),
+            "This API key can't read work items in acme.MKT.",
+        ),
+        (
+            json!({ "work_items": { "read": true, "edit": false } }),
+            "This API key can read issues in acme.MKT but can't change them. Bruk works only on issues it can comment on, label and move, so use a key whose owner can edit the project's work items.",
+        ),
+    ] {
+        let f = Fixture::new();
+        let p = f.board();
+        f.respond(PROJECT, board_answer(permissions));
+        let err = f.list(&p, &[]).unwrap_err();
+        assert!(matches!(err, ModuleError::InvalidInput { .. }));
+        assert_eq!(
+            message(&err),
+            format!(
+                "{expected} Bruk used the server from Settings › Modules (https://plan.example.com) and the key from Settings › Modules."
+            )
+        );
+        assert_eq!(f.urls(), [PROJECT]);
+    }
+}
+
+#[test]
+fn the_completed_window_comes_from_the_project_or_the_module_and_0_shows_none() {
+    let completed = |number: u64, days: i64| {
+        with(
+            listed(number, 4, &at(number as i64)),
+            json!({ "updatedAt": days_ago(days), "completedAt": days_ago(days) }),
+        )
+    };
+    let f = Fixture::new();
+    let from_pane = f.board();
+    f.save_pane(json!({ "server": SERVER, "api_key": "pane-key", "completed_days": 14 }));
+    f.serve(
+        &done_url("2026-11-22T12:00:00Z"),
+        vec![completed(1, 2), completed(2, 10), completed(3, 15)],
+    );
+    f.serve_details(1..=3);
+    assert_eq!(numbers(&f.list(&from_pane, &[]).unwrap()), [1, 2]);
+
+    let own = project(json!({ "project": "acme.MKT", "completed_days": 3 }));
+    f.serve(
+        &done_url("2026-12-03T12:00:00Z"),
+        vec![completed(1, 2), completed(2, 10)],
+    );
+    assert_eq!(numbers(&f.list(&own, &[]).unwrap()), [1]);
+
+    let none = project(json!({ "project": "acme.MKT", "completed_days": 0 }));
+    let before = f.urls().len();
+    assert!(f.list(&none, &[]).unwrap().issues.is_empty());
+    assert_eq!(
+        f.lists_read(before),
+        [open_url(1), open_url(2), open_url(3)]
+    );
+}
+
+#[test]
+fn issues_read_as_bruk_shows_them() {
+    let f = Fixture::new();
+    let p = f.board();
+    f.serve(
+        &open_url(2),
+        vec![
+            with(
+                listed(7, 2, "2026-10-30T14:49:59.123Z"),
+                json!({
+                    "title": "Fix the login timeout",
+                    "labelIds": [10, 11, 99],
+                    "assigneeUserId": "u-1",
+                    "updatedAt": "2026-12-01T08:00:00.000Z",
+                }),
+            ),
+            with(listed(8, 2, &at(8)), json!({ "assigneeUserId": "u-2" })),
+            with(
+                listed(9, 2, &at(9)),
+                json!({
+                    "assigneeUserId": "u-9",
+                    "assignee": { "userId": "u-9", "name": "Former", "username": "former" },
+                }),
+            ),
+            with(listed(10, 2, &at(10)), json!({ "archived": true })),
+        ],
+    );
+    f.respond(
+        &details_url(7),
+        details_answer(7, "Steps: sign in, wait.", json!("u-1")),
+    );
+    f.respond(&details_url(8), details_answer(8, "", Value::Null));
+    f.respond(&details_url(9), details_answer(9, "", json!("u-9")));
+    let list = f.list(&p, &[]).unwrap();
+    assert_eq!(numbers(&list), [7, 8, 9], "archived issues aren't work");
+    assert_eq!(
+        list.issues[0],
+        Issue::new(
+            7,
+            "Fix the login timeout",
+            "https://plan.example.com/acme/issue/MKT-7"
+        )
+        .with_body("Steps: sign in, wait.")
+        .with_state("unstarted")
+        .with_labels(["bug".to_owned(), "agent-ready".to_owned()])
+        .with_assignee("ada")
+        .with_author("ada")
+        .with_created_at("2026-10-30T14:49:59.123Z")
+        .with_updated_at("2026-12-01T08:00:00.000Z")
+    );
+    assert_eq!(list.issues[0].comments_count, 0);
+    assert!(!list.issues[0].author_trusted);
+    // Nobody recorded as creating it, and an assignee without a username: their id, never their
+    // email.
+    assert_eq!(list.issues[1].author, None);
+    assert_eq!(list.issues[1].assignees, ["u-2"]);
+    // Someone no longer among the project's people: the username the issue gives, else the id.
+    assert_eq!(list.issues[2].assignees, ["former"]);
+    assert_eq!(list.issues[2].author.as_deref(), Some("u-9"));
+    assert!(!format!("{list:?}").contains("@example.com"));
+}
+
+#[test]
+fn a_sync_lists_the_oldest_1000_open_issues_and_every_completed_one() {
+    let f = Fixture::new();
+    let p = f.board();
+    // 1001 open issues in two columns, created in turn.
+    let backlog: Vec<Value> = (0..501)
+        .map(|i| listed(2 * i + 1, 1, &at(2 * i as i64 + 1)))
+        .collect();
+    let todo: Vec<Value> = (0..500)
+        .map(|i| listed(2 * i + 2, 2, &at(2 * i as i64 + 2)))
+        .collect();
+    f.serve(&open_url(1), backlog[..500].to_vec());
+    f.serve(
+        &list_url(1, &format!("&createdFrom={}", at(999))),
+        backlog[499..].to_vec(),
+    );
+    f.serve(&open_url(2), todo.clone());
+    f.serve(
+        &list_url(2, &format!("&createdFrom={}", at(1000))),
+        todo[499..].to_vec(),
+    );
+    f.serve(
+        &done_url(WEEK_AGO),
+        vec![with(
+            listed(1002, 4, &at(1002)),
+            json!({ "updatedAt": days_ago(1), "completedAt": days_ago(1) }),
+        )],
+    );
+    f.serve_details(1..=1002);
+    let list = f.list(&p, &[]).unwrap();
+    assert!(!list.complete);
+    let mut expected: Vec<u32> = (1..=1000).collect();
+    expected.push(1002);
+    assert_eq!(numbers(&list), expected);
+    assert!(
+        !f.urls().contains(&details_url(1001)),
+        "nothing is read of the issue left out"
+    );
+}
+
+#[test]
+fn an_issue_numbered_past_what_bruk_can_name_is_left_out_with_a_warning() {
+    let f = Fixture::new();
+    let p = f.board();
+    f.serve(
+        &open_url(2),
+        vec![
+            listed(1, 2, &at(1)),
+            listed(2_147_483_647, 2, &at(2)),
+            listed(2_147_483_648, 2, &at(3)),
+        ],
+    );
+    f.serve_details([1, 2_147_483_647]);
+    let list = f.list(&p, &[]).unwrap();
+    assert!(list.complete);
+    assert_eq!(numbers(&list), [1, 2_147_483_647]);
+    assert!(f.host.log().contains(
+        "itsaplan.issue.skipped host=plan.example.com project=acme.MKT number=2147483648 reason=number_too_large"
+    ));
+}
+
+#[test]
+fn test_and_sync_lists_from_the_project_and_account_its_checks_read() {
+    let f = Fixture::new();
+    let p = f.board();
+    for column in 1..=3 {
+        f.serve(&list_url(column, "&assigneeUserId=u-1"), vec![]);
+    }
+    f.serve(
+        &list_url(4, &format!("&assigneeUserId=u-1&updatedFrom={WEEK_AGO}")),
+        vec![],
+    );
+    f.serve(
+        &list_url(2, "&assigneeUserId=u-1"),
+        vec![with(
+            listed(1, 2, &at(1)),
+            json!({ "assigneeUserId": "u-1" }),
+        )],
+    );
+    f.serve_details([1]);
+    let list = f
+        .source()
+        .test_and_sync(
+            &f.ctx(),
+            &p,
+            &[clause("assignee", "@me")],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(numbers(&list), [1]);
+    assert_eq!(list.issues[0].assignees, ["ada"]);
+    let urls = f.urls();
+    assert_eq!(urls.iter().filter(|url| *url == ME).count(), 1);
+    assert_eq!(urls.iter().filter(|url| *url == PROJECT).count(), 1);
+}
+
+#[test]
+fn the_source_offers_its_own_qualifiers_beside_the_standard_ones_it_can_check() {
+    let f = Fixture::new();
+    let qualifiers = f.source().filter_qualifiers();
+    let ids: Vec<&str> = qualifiers.iter().map(|q| q.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "label", "assignee", "author", "no", "in_title", "in_body", "text", "created",
+            "updated", "state", "column", "type", "priority", "delegate",
+        ]
+    );
+    let q = |id: &str| qualifiers.iter().find(|q| q.id == id).unwrap();
+    assert_eq!(q("label").label, "Has label");
+    assert_eq!(q("author").label, "Created by");
+    assert_eq!(q("state").label, "In state");
+    assert_eq!(q("column").label, "In column");
+    assert_eq!(q("type").label, "Issue type");
+    assert_eq!(q("delegate").label, "Delegated to");
+    assert!(q("delegate").names_person());
+    assert!(!q("no").negatable());
+    for id in ["state", "column", "type", "priority", "delegate"] {
+        assert!(q(id).summary.is_some(), "{id}");
+        assert!(q(id).negated_summary.is_some(), "{id}");
+    }
+    assert_eq!(
+        clause("state", "started").summary(Some(q("state"))),
+        "in state started"
+    );
+    assert_eq!(
+        not("delegate", "@triage").summary(Some(q("delegate"))),
+        "not delegated to @triage"
+    );
+}
+
+#[test]
+fn timestamps_are_read_in_utc_whatever_zone_they_are_written_in() {
+    assert_eq!(time::parse("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(
+        time::parse("2026-12-05"),
+        time::parse("2026-12-05T00:00:00Z")
+    );
+    assert_eq!(
+        time::parse("2026-12-05T09:49:59.123-05:00"),
+        time::parse("2026-12-05T14:49:59Z")
+    );
+    assert_eq!(
+        time::parse("2026-12-05T16:49:59+0200"),
+        time::parse("2026-12-05T14:49:59Z")
+    );
+    for bad in [
+        "",
+        "yesterday",
+        "2026-13-01",
+        "2026-12-05T25:00:00Z",
+        "2026-12-05T10:00:00 UTC",
+    ] {
+        assert_eq!(time::parse(bad), None, "{bad}");
+    }
+    assert_eq!(time::format(0), "1970-01-01T00:00:00Z");
+    for text in [
+        "2024-02-29T23:59:59Z",
+        "2026-12-06T12:00:00Z",
+        "2000-03-01T00:00:00Z",
+    ] {
+        assert_eq!(time::format(time::parse(text).unwrap()), text);
     }
 }

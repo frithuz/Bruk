@@ -60,6 +60,38 @@ impl Route {
         }
     }
 
+    /// `GET /projects/{projectKey}/issues?…`: one page of the project's issues, those `query`
+    /// asks for. It gives neither an issue's description nor who created it.
+    pub(crate) fn issues(project: &str, query: &[(&str, String)]) -> Self {
+        let query: Vec<String> = query
+            .iter()
+            .map(|(name, value)| format!("{name}={}", encode_query_value(value)))
+            .collect();
+        Self {
+            method: HttpMethod::Get,
+            path: format!(
+                "/projects/{}/issues?{}",
+                percent_encode(project),
+                query.join("&")
+            ),
+            action: "list the issues".to_owned(),
+            missing: format!("No project {project} that this key can read."),
+            probe: false,
+        }
+    }
+
+    /// `GET /projects/{projectKey}/issues/{sequenceNumber}`: one issue, with its description and
+    /// who created it, but not when it was completed. `key` is the project's key (`MKT`).
+    pub(crate) fn issue(project: &str, key: &str, number: u64) -> Self {
+        Self {
+            method: HttpMethod::Get,
+            path: format!("/projects/{}/issues/{number}", percent_encode(project)),
+            action: "read the issues".to_owned(),
+            missing: format!("{key}-{number} is no longer in {project}."),
+            probe: false,
+        }
+    }
+
     /// The path from the server's root (`/api/me`), for messages and log lines.
     fn shown(&self) -> String {
         format!("{API_PATH}{}", self.path)
@@ -315,7 +347,7 @@ impl<'a> Client<'a> {
     }
 
     /// The server's host and the project, as log lines start.
-    fn context(&self) -> String {
+    pub(crate) fn context(&self) -> String {
         format!(
             "host={} project={}",
             self.server.host(),
@@ -323,7 +355,7 @@ impl<'a> Client<'a> {
         )
     }
 
-    fn log(&self, level: LogLevel, message: &str) {
+    pub(crate) fn log(&self, level: LogLevel, message: &str) {
         self.ctx.log().log(level, LOG_TARGET, message);
     }
 }
@@ -371,6 +403,20 @@ pub(crate) fn percent_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `raw` percent-encoded for a query string's value: as [`percent_encode`] does, but leaving
+/// `,` and `:` as they are, which a query may hold, so lists and timestamps stay readable.
+fn encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~,:".contains(&byte) {
             out.push(byte as char);
         } else {
             out.push_str(&format!("%{byte:02X}"));

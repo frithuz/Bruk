@@ -18,8 +18,19 @@
 //!
 //! *Test Connection* on the pane asks the server who the key belongs to. *Test & Sync* on a
 //! project's page does too, then checks that the project exists and what the key may do in it,
-//! saying where the server and key it used came from. Listing a project's issues, and commenting
-//! on, labelling and moving them, aren't built yet: those calls are unsupported.
+//! saying where the server and key it used came from, and syncs from the project it read.
+//!
+//! A sync reads the project (its columns, labels, issue types and people, and what the key may do;
+//! a key that can't read and change its work items lists nothing), then each column whose state
+//! type is `backlog`, `unstarted` or `started`, oldest first, a page at a time, then each
+//! `completed` column for issues completed in the window. Canceled columns and the board aren't
+//! read. Up to [`MAX_SYNCED_ISSUES`] open issues are listed; completed ones don't count toward it.
+//! The list route gives no description or creator, so the module reads an issue's details only
+//! when it's new or its `updatedAt` changed, keeping them in memory per server and project. A
+//! rate limit longer than the module waits gives what was read so far as an incomplete list, and
+//! the next sync goes on from there. The intake filters the list route takes go to it; the module
+//! checks the rest itself. Commenting on, labelling and moving issues aren't built yet: those
+//! calls are unsupported.
 //!
 //! Everything goes through `factory-module-api`, as a module from outside Bruk would: requests go
 //! through the host's HTTP service, and the key comes from its secrets service, which removes it
@@ -28,10 +39,14 @@
 mod api;
 mod check;
 mod config;
+mod filters;
 mod pane;
+mod project;
 mod source;
+mod sync;
 #[cfg(test)]
 mod tests;
+mod time;
 
 use std::sync::Arc;
 
@@ -44,7 +59,7 @@ pub use config::{check_project_ref, normalize_server};
 pub use pane::ItsAPlanSettings;
 pub use source::ItsAPlanIssues;
 
-use crate::api::Pause;
+use crate::{api::Pause, time::Clock};
 
 /// The module's id, which names its settings and log category.
 pub const MODULE_ID: &str = "bruk.itsaplan";
@@ -60,6 +75,10 @@ pub const DEFAULT_COMPLETED_DAYS: u32 = 7;
 
 /// The most days completed issues can stay in view.
 pub const MAX_COMPLETED_DAYS: u32 = 90;
+
+/// The most open issues a sync lists, the oldest first; with more, the list says it's incomplete.
+/// Completed issues don't count toward it.
+pub const MAX_SYNCED_ISSUES: usize = 1000;
 
 /// The longest `Retry-After` the module waits out, once, before trying a request again. Past it, the
 /// call fails, saying when to try again.
@@ -95,14 +114,15 @@ pub struct ItsAPlanModule {
 
 impl ItsAPlanModule {
     pub fn new() -> Self {
-        Self::with_pause(Arc::new(api::wait_out))
+        Self::with_parts(Arc::new(api::wait_out), Arc::new(time::now))
     }
 
-    /// The module, waiting out rate limits with `pause` (tests record the waits instead).
-    pub(crate) fn with_pause(pause: Arc<Pause>) -> Self {
+    /// The module, waiting out rate limits with `pause` and telling the time with `clock` (tests
+    /// record the waits instead, and fix the time).
+    pub(crate) fn with_parts(pause: Arc<Pause>, clock: Arc<Clock>) -> Self {
         Self {
             settings: Arc::new(ItsAPlanSettings::with_pause(pause.clone())),
-            source: Arc::new(ItsAPlanIssues::with_pause(pause)),
+            source: Arc::new(ItsAPlanIssues::with_parts(pause, clock)),
         }
     }
 }
