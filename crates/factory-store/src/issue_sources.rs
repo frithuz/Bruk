@@ -45,6 +45,9 @@ pub struct IssueSourcePage {
     pub error: Option<String>,
     /// The page waits for the module host to start, to read itself once it has.
     waiting_for_host: bool,
+    /// Counts the reads of the page's schema, so only the newest one shows when they finish out of
+    /// order.
+    schema_reads: u64,
 }
 
 impl IssueSourcePage {
@@ -281,6 +284,8 @@ pub fn load_issue_source_page() {
             *page = IssueSourcePage {
                 project: project.clone(),
                 source: source.clone(),
+                // Counted on, so a read for the page shown before can't pass for a newer one.
+                schema_reads: page.schema_reads,
                 ..IssueSourcePage::default()
             };
         }
@@ -335,10 +340,13 @@ pub fn load_issue_source_page() {
             return;
         }
     };
+    let mut read = 0;
     update_page(|page| {
         fresh(page);
         page.loading = true;
         page.error = None;
+        page.schema_reads += 1;
+        read = page.schema_reads;
     });
     let id = source.clone();
     let project_id = issue_project.id;
@@ -362,7 +370,9 @@ pub fn load_issue_source_page() {
                     return;
                 }
                 page.loading = false;
+                // A read started since, after a change was saved, has the newer schema.
                 match schema {
+                    _ if page.schema_reads != read => {}
                     Ok(schema) => page.schema = Some(schema),
                     Err(err) => {
                         page.schema = None;
@@ -382,15 +392,26 @@ pub fn load_issue_source_page() {
 
 /// Reads the settings page's schema again when the page shows a source of `module`, after the
 /// module's pane in Settings › Modules was saved: a source's page can say what a field left blank
-/// gets from the pane (It's a Plan's *Blank uses …*), so a change there shows on the page at once.
-/// Only the schema is read, so values on their way to being saved stay as they are.
+/// gets from the pane (It's a Plan's *Blank uses …*), or offer what the pane's key reaches, so a
+/// change there shows on the page at once.
 pub(crate) fn reload_issue_source_schema_of(module: &str) {
     let page = page_untracked();
     let from_module = issue_sources_untracked().iter().any(|info| {
         info.module_id.as_str() == module && info.descriptor.id.as_str() == page.source
     });
+    if from_module {
+        reload_issue_source_schema();
+    }
+}
+
+/// Reads the schema of the page that shows again, as the source draws it from what is saved now:
+/// after a change on the page or on its module's pane, since a field can follow the others (It's a
+/// Plan's projects, listed with the server and key above them). Only the schema is read, so values
+/// on their way to being saved stay as they are, and only the newest read shows.
+fn reload_issue_source_schema() {
+    let page = page_untracked();
     // A page not read yet reads its schema as it's shown.
-    if !from_module || page.schema.is_none() {
+    if page.schema.is_none() {
         return;
     }
     let (project, source, Some(issue_project)) = active() else {
@@ -402,6 +423,11 @@ pub(crate) fn reload_issue_source_schema_of(module: &str) {
     let HostState::Ready(host) = module_host_slot().state() else {
         return;
     };
+    let mut read = 0;
+    update_page(|page| {
+        page.schema_reads += 1;
+        read = page.schema_reads;
+    });
     let id = source.clone();
     run_in_background(
         move || host.issue_source_settings_schema(&id, &issue_project),
@@ -411,7 +437,7 @@ pub(crate) fn reload_issue_source_schema_of(module: &str) {
                 Err(panicked) => Err(panicked.to_string()),
             };
             update_page(|page| {
-                if !page.is_for(&project, &source) {
+                if !page.is_for(&project, &source) || page.schema_reads != read {
                     return;
                 }
                 match schema {
@@ -442,8 +468,9 @@ pub(crate) fn source_saves() -> Arc<SettingsSaves<(String, String)>> {
 }
 
 /// Sets one field on the settings page of the active project's issue source, or clears it back
-/// to its default (`None`), and saves the page through the host. Changing them leaves the source
-/// to be verified again with *Test & Sync*.
+/// to its default (`None`), and saves the page through the host, then reads the page's schema
+/// again for what the change shows. Changing them leaves the source to be verified again with
+/// *Test & Sync*.
 pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
     let (project, source, Some(issue_project)) = active() else {
         return;
@@ -521,6 +548,7 @@ pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
             });
             if ok {
                 crate::project_settings::mark_issue_source_unverified(&project);
+                reload_issue_source_schema();
             }
         },
     );

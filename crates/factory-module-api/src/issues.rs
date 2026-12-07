@@ -8,7 +8,8 @@
 //! settings page there, drawn by Bruk from the [`SettingsSchema`] the source returns for that
 //! project (a [`SecretPicker`](crate::settings::FieldKind::SecretPicker) field picks a token from
 //! Bruk's secrets), and stored per project under
-//! [`SettingsScope::Project`](crate::services::SettingsScope::Project).
+//! [`SettingsScope::Project`](crate::services::SettingsScope::Project). A page can offer what the
+//! tracker has (see [Settings pages](#settings-pages)).
 //!
 //! Bruk then calls the source, always from a worker thread and with that project's settings in
 //! [`IssueProject::settings`]:
@@ -20,6 +21,16 @@
 //! - [`IssueSourceProvider::comment_on_issue`], [`IssueSourceProvider::update_labels`] and
 //!   [`IssueSourceProvider::set_status`] for the workflow steps *Comment on issue* and *Set issue
 //!   status*, and for the label Bruk puts on an issue while an agent works on it.
+//!
+//! # Settings pages
+//!
+//! Bruk reads a source's settings in two ways. [`IssueSourceProvider::settings_page`] is the page
+//! people see: Bruk reads it when the page is shown and again after each change on it is saved,
+//! so a field can follow the ones above it. A source whose field offers what the tracker has (It's
+//! a Plan's projects that the picked key can work in) reads the tracker there, and keeps what it
+//! read. [`IssueSourceProvider::settings_schema`] is the same page read offline: Bruk reads it
+//! before every call and every save, to fill in defaults and check values, so it reaches nothing
+//! and offers what `settings_page` last read. Since API 0.4.
 //!
 //! # Filters
 //!
@@ -967,12 +978,32 @@ pub trait IssueSourceProvider: Send + Sync {
 
     /// The source's settings for `project` (a repository, a sign-in, a token picked from Bruk's
     /// secrets), drawn under Project Settings › Issues & intake. `project.settings` holds the
-    /// values set so far. Called when the page is shown.
+    /// values set so far. Bruk reads it before every call and every save, to fill in defaults and
+    /// check values, so keep it quick and offline: a field whose choices come from the tracker
+    /// offers what [`IssueSourceProvider::settings_page`] last read (see
+    /// [Settings pages](self#settings-pages)).
     fn settings_schema(
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
     ) -> Result<SettingsSchema, ModuleError>;
+
+    /// The settings page as Bruk draws it for `project`: read when the page is shown and again
+    /// after each change on it is saved, from a worker thread. A source can read the tracker here
+    /// for what a field offers (the projects the key picked above can reach), keeping what it read
+    /// so that [`IssueSourceProvider::settings_schema`] offers the same when Bruk checks what
+    /// people pick. When the tracker can't be read, say why on the page rather than failing, so
+    /// people can fix the fields above. Stop and return [`ModuleError::Cancelled`] once `cancel`
+    /// fires. Unless a source says otherwise, the page is its `settings_schema`. Since API 0.4.
+    fn settings_page(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        cancel: &CancelToken,
+    ) -> Result<SettingsSchema, ModuleError> {
+        let _ = cancel;
+        self.settings_schema(ctx, project)
+    }
 
     /// Checks `project.settings` beyond what the schema can (a repository name's format), before
     /// Bruk saves them. Each value already fits its field. Return what's wrong, field by field;

@@ -89,7 +89,8 @@ one settings map per project between them, so their field ids must differ.
 
 | Method | Called for |
 |---|---|
-| `settings_schema`, `validate_settings` | The settings page, and checking values before Bruk saves them |
+| `settings_schema`, `validate_settings` | The settings page, read offline before every call and save to fill in defaults and check values, and checking values before Bruk saves them |
+| `settings_page` | Drawing the settings page, when it's shown and after each change on it is saved: `settings_schema` unless the page offers what the tracker has (see [Settings pages](#settings-pages)) |
 | `test_and_sync` | *Test & Sync* on the settings page: say what's wrong with the settings, then list as `list_issues` does |
 | `list_issues` | The Work Queue's Sync, and the checks Bruk makes by itself at launch and every few minutes, one at a time per project: the open issues that pass the project's intake filters, and any completed recently (see [Completed issues](#completed-issues)) |
 | `comment_on_issue` | *Comment on issue* steps |
@@ -98,6 +99,26 @@ one settings map per project between them, so their field ids must differ.
 
 Bruk calls them from worker threads while the module is on, holding the module busy, so it can't
 be turned off under a sync. Errors are shown to people with the secrets the module read removed.
+
+## Settings pages
+
+Since API 0.4, a page can offer what the tracker has: a pop-up of the projects a picked key can
+reach, say, as It's a Plan's Project does. Bruk reads a source's settings two ways:
+
+- `settings_page` is the page people see. Bruk reads it when the page is shown and again after
+  each change on it is saved, so a field can follow the fields above it. Read the tracker here,
+  stopping once its `CancelToken` fires, and keep what you read. When the tracker can't be read,
+  say why on the page (in the field's description or a `Notice` under it) rather than failing,
+  so people can fix the fields above.
+- `settings_schema` is the same page read offline. Bruk reads it before every call and every
+  save, to fill in defaults and check values, so it reaches nothing and offers what
+  `settings_page` last read. A `Choice` field only accepts its own options, so keep a value
+  that's already saved among them, listed or not, or saving any other field is refused.
+
+Without `settings_page`, the page is `settings_schema`. Don't mark a field that follows others
+`required`: a required field left blank keeps every other field on the page from being saved,
+the ones it follows among them. A `Choice` with no options and no custom value draws its pop-up
+disabled, so its description should say what to set first.
 An `Issue` has a number below `ISSUE_NUMBER_LIMIT` (Bruk calls it `#<number>`, and leaves out an
 issue whose number isn't), a URL, labels, assignees, the author and milestone, comment count and
 dates, and `author_trusted`: whether whoever opened it has a say over the project. Since API 0.4,

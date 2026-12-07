@@ -10,7 +10,10 @@ use factory_module_api::{
         IssueSourceDescriptor, IssueSourceProvider, standard,
     },
     services::{HttpRequest, ProcessSpec, SettingsScope},
-    settings::{Field, FieldKind, FieldProblem, SettingsMap, SettingsSchema, SettingsSection},
+    settings::{
+        Field, FieldKind, FieldProblem, Notice, NoticeTone, SettingsMap, SettingsSchema,
+        SettingsSection,
+    },
 };
 use serde_json::json;
 
@@ -24,6 +27,8 @@ struct Seen {
     projects: Vec<IssueProject>,
     filters: Vec<Vec<IssueFilterClause>>,
     calls: Vec<String>,
+    /// The project each time the settings page was drawn.
+    pages: Vec<IssueProject>,
 }
 
 struct Tracker {
@@ -73,6 +78,21 @@ impl IssueSourceProvider for Tracker {
                 )
                 .with_item(Field::new("token", "Token", FieldKind::secret_picker())),
         ))
+    }
+
+    /// The page, with what the board offers, as a page that reads the tracker would.
+    fn settings_page(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        _cancel: &CancelToken,
+    ) -> Result<SettingsSchema, ModuleError> {
+        lock(&self.seen).pages.push(project.clone());
+        let mut schema = self.settings_schema(ctx, project)?;
+        schema.sections[0]
+            .items
+            .push(Notice::new("found", NoticeTone::Info, "On the board", "3 columns").into());
+        Ok(schema)
     }
 
     fn validate_settings(
@@ -379,6 +399,44 @@ fn project_settings_are_checked_saved_per_project_and_passed_to_every_call() {
         lock(&tracker.seen).calls[1..],
         ["comment #1: Done", "labels #1: +[\"working\"] -[]"]
     );
+}
+
+#[test]
+fn the_page_is_drawn_from_settings_page_while_calls_and_saves_read_settings_schema() {
+    let settings = Arc::new(MemorySettings::new());
+    let module = Arc::new(TrackerModule::new("acme.tracker", "tracker"));
+    let (_home, host) = host(Arc::clone(&settings), vec![module.clone()]);
+    let tracker = module.tracker();
+
+    // Saving checks the values with the schema read offline, drawing nothing.
+    host.save_issue_source_settings(
+        "tracker",
+        &project(7),
+        &map(json!({ "board": "acme/board" })),
+    )
+    .unwrap();
+    assert!(lock(&tracker.seen).pages.is_empty());
+
+    // The page people see is the source's settings_page, from what is stored.
+    let page = host
+        .issue_source_settings_schema("tracker", &project(7))
+        .unwrap();
+    assert!(page.items().any(|item| item.id() == "found"));
+    {
+        let seen = lock(&tracker.seen);
+        assert_eq!(seen.pages.len(), 1);
+        assert_eq!(
+            seen.pages[0].settings,
+            map(json!({ "board": "acme/board" }))
+        );
+    }
+
+    // A sync fills in defaults from the schema read offline, drawing nothing either.
+    host.list_issues("tracker", &project(7), &[], &CancelToken::new())
+        .unwrap();
+    let seen = lock(&tracker.seen);
+    assert_eq!(seen.pages.len(), 1);
+    assert_eq!(seen.projects[0].settings["column"], "Todo");
 }
 
 #[test]

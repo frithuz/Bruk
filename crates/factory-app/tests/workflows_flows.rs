@@ -1262,6 +1262,8 @@ mod its_a_plan {
     const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
     const SERVER: &str = "https://plan.example.com";
     const PROJECT: &str = "https://plan.example.com/api/projects/acme.MKT";
+    /// The projects the key's owner is a member of, with what the key may do in each.
+    const PROJECTS: &str = "https://plan.example.com/api/projects?permissions=true";
     const PANE_KEY: &str = "iap-pane-0123456789";
     const PROJECT_KEY: &str = "iap-project-9876543210";
 
@@ -1270,9 +1272,10 @@ mod its_a_plan {
     }
 
     /// It's a Plan at https://plan.example.com, as the module reaches it: whose key it is (Ada's),
-    /// the project acme.MKT on a board of every kind of column, #12 in Todo and #14 in In Progress,
-    /// and #11, completed yesterday, each created by Ada, one of the project's members. It keeps
-    /// every request it gets.
+    /// the projects she's a member of (acme.MKT, whose work items the key can read and edit, and
+    /// acme.OPS, whose it can only read), acme.MKT on a board of every kind of column, #12 in Todo
+    /// and #14 in In Progress, and #11, completed yesterday, each created by Ada, one of the
+    /// project's members. It keeps every request it gets.
     #[derive(Default)]
     struct FakePlan {
         requests: Mutex<Vec<HttpRequest>>,
@@ -1298,6 +1301,9 @@ mod its_a_plan {
         fn answer(url: &str) -> (u16, Value) {
             if url == format!("{SERVER}/api/me") {
                 return (200, me());
+            }
+            if url == PROJECTS {
+                return (200, projects());
             }
             if url == PROJECT {
                 return (200, board());
@@ -1377,6 +1383,21 @@ mod its_a_plan {
                 "isAgent": false,
             },
         })
+    }
+
+    fn projects() -> Value {
+        json!([
+            {
+                "id": 3, "teamId": 12, "teamName": "Acme", "teamRef": "acme", "key": "MKT",
+                "ref": "acme.MKT", "name": "Marketing", "archivedAt": null, "role": "member",
+                "permissions": { "work_items": { "read": true, "edit": true } },
+            },
+            {
+                "id": 4, "teamId": 12, "teamName": "Acme", "teamRef": "acme", "key": "OPS",
+                "ref": "acme.OPS", "name": "Ops", "archivedAt": null, "role": "viewer",
+                "permissions": { "work_items": { "read": true, "edit": false } },
+            },
+        ])
     }
 
     fn board() -> Value {
@@ -1549,6 +1570,16 @@ mod its_a_plan {
                 .settings_schema(&reaching(&self.plan, ctx), project)
         }
 
+        fn settings_page(
+            &self,
+            ctx: &ModuleContext,
+            project: &IssueProject,
+            cancel: &CancelToken,
+        ) -> Result<SettingsSchema, ModuleError> {
+            self.real
+                .settings_page(&reaching(&self.plan, ctx), project, cancel)
+        }
+
         fn validate_settings(
             &self,
             ctx: &ModuleContext,
@@ -1685,11 +1716,12 @@ mod its_a_plan {
     }
 
     /// It's a Plan sits beside GitHub Issues under Issues & intake, its pane under Settings ›
-    /// Modules. A project that picks it and fills in only its project is told what's missing,
-    /// then, once the pane has a server and key, says at once that it uses them, syncs with them
-    /// its open issues into the Work Queue and the one completed yesterday into Done, and with a
-    /// key of its own uses that. Only GitHub's issues can be closed by a pull request, so linking
-    /// one is offered with GitHub Issues alone, which the project then syncs from again.
+    /// Modules. A project that picks it is told to set the server and key before its project,
+    /// then, once the pane has a server and key, says at once that it uses them, lists the
+    /// projects their key can work in, from which the project is picked, syncs with them its open
+    /// issues into the Work Queue and the one completed yesterday into Done, and with a key of its
+    /// own lists and syncs with that. Only GitHub's issues can be closed by a pull request, so
+    /// linking one is offered with GitHub Issues alone, which the project then syncs from again.
     #[test]
     fn its_a_plan_takes_a_projects_work_with_the_panes_server_and_key_or_its_own() {
         let plan = Arc::new(FakePlan::default());
@@ -1733,8 +1765,8 @@ mod its_a_plan {
         let project_key = add_app_secret(&mut app, &db_path, "WEB_PLAN_KEY", PROJECT_KEY);
         app.press_window_close("preferences").unwrap();
 
-        // It's a Plan sits beside GitHub Issues. Picked, its page asks for the project, and
-        // linking pull requests isn't offered.
+        // It's a Plan sits beside GitHub Issues. Picked, its page asks for the server, key and
+        // project, in that order, and linking pull requests isn't offered.
         app.press_key("mod+shift+,").unwrap();
         app.wait_for("web · Issues & intake").unwrap();
         app.wait_for_within("id:ps-source-itsaplan", WAIT).unwrap();
@@ -1760,12 +1792,11 @@ mod its_a_plan {
             "One is needed, here or under Settings \u{203a} Modules \u{203a} It's a Plan, which has none picked yet."
         ));
 
-        // With only the project filled in, Test & Sync says what's missing and where to set it,
-        // asking It's a Plan nothing.
-        app.type_text("id:ps-source-setting-project", "acme.MKT")
-            .unwrap();
-        app.press("id:ps-source-setting-project-save").unwrap();
-        settle_background_jobs(&mut app);
+        // So Project says what to set first, and Test & Sync says what's missing and where to set
+        // it, asking It's a Plan nothing.
+        assert!(app.screen().shows(
+            "Set the server and pick an API key first, here or under Settings \u{203a} Modules \u{203a} It's a Plan: the projects the key can read and edit work items in are listed here."
+        ));
         app.press("id:ps-source-sync-btn").unwrap();
         app.wait_for_within(
             "Sync error \u{b7} Set the It's a Plan server and pick an API key, for this project under Project Settings \u{203a} Issues & intake, or for every project under Settings \u{203a} Modules \u{203a} It's a Plan.",
@@ -1804,10 +1835,17 @@ mod its_a_plan {
         app.press("id:prefs-module-bruk-itsaplan-setting-action-test_connection")
             .unwrap();
         app.wait_for_within("Ada Lovelace (@ada)", WAIT).unwrap();
+        // The project's page listed the projects the pane's key can work in once it was picked.
+        let sent = plan.sent_since(0);
         assert_eq!(
-            plan.sent_since(0),
-            [(format!("{SERVER}/api/me"), PANE_KEY.to_owned())]
+            sent.last(),
+            Some(&(format!("{SERVER}/api/me"), PANE_KEY.to_owned()))
         );
+        assert!(
+            sent.contains(&(PROJECTS.to_owned(), PANE_KEY.to_owned())),
+            "{sent:?}"
+        );
+        assert!(sent.iter().all(|(_, key)| key == PANE_KEY), "{sent:?}");
         app.press_window_close("preferences").unwrap();
 
         // The project's page says at once what its blank server and key get from the pane.
@@ -1824,6 +1862,24 @@ mod its_a_plan {
             &mut app,
             "Blank uses the key picked under Settings \u{203a} Modules \u{203a} It's a Plan."
         ));
+
+        // The project is picked from those the key can read and edit work items in, by name and
+        // ref: not acme.OPS, whose work items it can only read.
+        settle_background_jobs(&mut app);
+        app.press("id:ps-source-setting-project").unwrap();
+        let pick_marketing = "id:ps-source-setting-project-option-acme.MKT";
+        app.wait_for(pick_marketing).unwrap();
+        assert!(app.screen().shows("Marketing \u{b7} acme.MKT"));
+        assert!(
+            !app.screen()
+                .matches("id:ps-source-setting-project-option-acme.OPS")
+                .unwrap()
+        );
+        app.press(pick_marketing).unwrap();
+        // The pop-up shows the project picked, which Test & Sync then syncs from.
+        app.wait_for_gone(pick_marketing, WAIT).unwrap();
+        app.wait_for_within("Marketing \u{b7} acme.MKT", WAIT)
+            .unwrap();
 
         // Test & Sync asks the pane's server with the pane's key, and syncs.
         settle_background_jobs(&mut app);
@@ -1884,10 +1940,21 @@ mod its_a_plan {
         app.press("id:ps-source-setting-api_key").unwrap();
         let pick_project_key = format!("id:ps-source-setting-api_key-option-{project_key}");
         app.wait_for(&pick_project_key).unwrap();
+        let before_pick = plan.sent();
         app.press(&pick_project_key).unwrap();
         app.wait_for_within("Ready to verify \u{b7} press Test & Sync", WAIT)
             .unwrap();
+        // The project's list is read again with that key, and the project stays picked.
+        wait_until(
+            &mut app,
+            "the projects to be listed with the project's key",
+            || {
+                plan.sent_since(before_pick)
+                    .contains(&(PROJECTS.to_owned(), PROJECT_KEY.to_owned()))
+            },
+        );
         settle_background_jobs(&mut app);
+        assert!(app.screen().shows("Marketing \u{b7} acme.MKT"));
         let before = plan.sent();
         app.press("id:ps-source-sync-btn").unwrap();
         app.wait_for_within(

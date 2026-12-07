@@ -85,6 +85,21 @@ impl Route {
         )
     }
 
+    /// `GET /projects?permissions=true`: the projects the key's owner is a member of, as an array,
+    /// each with what the key may do in it. Every It's a Plan has it, so a 404 means the server
+    /// isn't one.
+    pub(crate) fn projects() -> Self {
+        Self {
+            probe: true,
+            ..Self::new(
+                HttpMethod::Get,
+                "/projects?permissions=true".to_owned(),
+                "list projects",
+                String::new(),
+            )
+        }
+    }
+
     /// `GET /projects/{projectKey}/issues?…`: one page of the project's issues, those `query`
     /// asks for. It gives neither an issue's description nor who created it.
     pub(crate) fn issues(project: &str, query: &[(&str, String)]) -> Self {

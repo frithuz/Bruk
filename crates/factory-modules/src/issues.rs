@@ -127,6 +127,14 @@ impl ModuleHost {
         let schema = self.call("describing its issue source's settings", || {
             source.provider.settings_schema(&source.ctx, project)
         })?;
+        Self::checked_schema(source, schema)
+    }
+
+    /// `schema`, from `source`, once [`SettingsSchema::validate`] passes.
+    fn checked_schema(
+        source: &LoadedIssueSource,
+        schema: SettingsSchema,
+    ) -> Result<SettingsSchema, HostError> {
         schema.validate().map_err(|err| {
             HostError::Module(ModuleError::invalid_input(format!(
                 "the settings of the issue source `{}` are malformed: {err}",
@@ -159,8 +167,10 @@ impl ModuleHost {
             .load(module, SettingsScope::Project(project_id))?)
     }
 
-    /// The settings page of `source` for `project`, drawn from the values stored for it
-    /// (`project.settings` is ignored), checked with [`SettingsSchema::validate`].
+    /// The settings page of `source` for `project`, as people see it
+    /// ([`IssueSourceProvider::settings_page`], which may reach the tracker), drawn from the values
+    /// stored for it (`project.settings` is ignored), checked with [`SettingsSchema::validate`].
+    /// Blocks; call it from a worker thread.
     pub fn issue_source_settings_schema(
         &self,
         source: &str,
@@ -168,7 +178,13 @@ impl ModuleHost {
     ) -> Result<SettingsSchema, HostError> {
         let (loaded, _busy) = self.loaded_issue_source(source)?;
         let stored = self.stored_issue_settings(&loaded.module_id, project.id)?;
-        self.issue_source_schema(&loaded, &project.clone().with_settings(stored))
+        let project = project.clone().with_settings(stored);
+        let schema = self.call("drawing its issue source's settings page", || {
+            loaded
+                .provider
+                .settings_page(&loaded.ctx, &project, &CancelToken::new())
+        })?;
+        Self::checked_schema(&loaded, schema)
     }
 
     /// What is stored for `source`'s module for project `project_id` (defaults not filled in).

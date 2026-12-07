@@ -47,7 +47,7 @@ impl Origin {
     }
 
     /// Where people change the setting.
-    fn place(self) -> &'static str {
+    pub(crate) fn place(self) -> &'static str {
         match self {
             Self::Project => "under Project Settings › Issues & intake",
             Self::Module => "under Settings › Modules › It's a Plan",
@@ -272,13 +272,143 @@ pub(crate) struct Resolved {
 impl Resolved {
     /// Which server and key were used, and where each was set, as Test & Sync says it.
     pub(crate) fn sources(&self) -> String {
-        format!(
-            "Bruk used {} ({}) and {}.",
-            self.server_from.server(),
-            self.server.base(),
-            self.key_from.key()
-        )
+        sources(&self.server, self.server_from, self.key_from)
     }
+}
+
+/// Which server and key were used, and where each was set (`"Bruk used the server from Settings ›
+/// Modules (https://plan.example.com) and the key picked for this project."`).
+fn sources(server: &Server, server_from: Origin, key_from: Origin) -> String {
+    format!(
+        "Bruk used {} ({}) and {}.",
+        server_from.server(),
+        server.base(),
+        key_from.key()
+    )
+}
+
+/// The server and key a project would use, and where each was set, before the key is read.
+pub(crate) struct Picked<'a> {
+    pub(crate) server: Server,
+    pub(crate) server_from: Origin,
+    /// The picked key's reference, which names it in Bruk's secrets.
+    pub(crate) reference: &'a str,
+    pub(crate) key_from: Origin,
+}
+
+impl Picked<'_> {
+    /// Which server and key were used, and where each was set ([`Resolved::sources`]).
+    pub(crate) fn sources(&self) -> String {
+        sources(&self.server, self.server_from, self.key_from)
+    }
+}
+
+/// The server and key a project's calls use, and where each was set.
+pub(crate) struct Connection {
+    pub(crate) server: Server,
+    pub(crate) server_from: Origin,
+    pub(crate) key: SecretString,
+    pub(crate) key_from: Origin,
+}
+
+/// Why a project has no server and key to use yet.
+pub(crate) enum Unready {
+    /// Set at neither level: which of the two.
+    Missing { server: bool, key: bool },
+    /// Set, but not usable (a server that isn't an `https://` address, a key gone from Bruk's
+    /// secrets): what's wrong, and where it was set.
+    Invalid(ModuleError),
+}
+
+impl Unready {
+    /// What a call says: what's missing and both places to set it, or what's wrong.
+    pub(crate) fn into_error(self) -> ModuleError {
+        match self {
+            Self::Missing {
+                server: true,
+                key: true,
+            } => ModuleError::invalid_input(format!(
+                "Set the It's a Plan server and pick an API key, {BOTH_PLACES}."
+            )),
+            Self::Missing { server: true, .. } => {
+                ModuleError::invalid_input(format!("Set the It's a Plan server, {BOTH_PLACES}."))
+            }
+            Self::Missing { .. } => {
+                ModuleError::invalid_input(format!("Pick an It's a Plan API key, {BOTH_PLACES}."))
+            }
+            Self::Invalid(err) => err,
+        }
+    }
+}
+
+/// The server and key a project whose own settings are `values` picks: each of its own, or the
+/// pane's (`pane`) where it leaves one blank, without reading the key. A server or key set at
+/// neither level, or a server that isn't one, is [`Unready`].
+pub(crate) fn picked<'a>(
+    values: &'a SettingsMap,
+    pane: &'a SettingsMap,
+) -> Result<Picked<'a>, Unready> {
+    let ((raw_server, server_from), (reference, key_from)) = match (
+        pick(values, pane, settings::SERVER),
+        pick(values, pane, settings::API_KEY),
+    ) {
+        (Some(server), Some(key)) => (server, key),
+        (server, key) => {
+            return Err(Unready::Missing {
+                server: server.is_none(),
+                key: key.is_none(),
+            });
+        }
+    };
+    let server = Server::parse(raw_server).map_err(|problem| {
+        Unready::Invalid(ModuleError::invalid_input(format!(
+            "The It's a Plan server set {} {problem}.",
+            server_from.place()
+        )))
+    })?;
+    Ok(Picked {
+        server,
+        server_from,
+        reference,
+        key_from,
+    })
+}
+
+/// The server and key a project whose own settings are `values` uses ([`picked`]), with the key
+/// read. Nothing is sent: a server or key set at neither level, a server that isn't one, or a
+/// picked key that's gone from Bruk's secrets is [`Unready`].
+pub(crate) fn connection(
+    ctx: &ModuleContext,
+    values: &SettingsMap,
+    pane: &SettingsMap,
+) -> Result<Connection, Unready> {
+    let Picked {
+        server,
+        server_from,
+        reference,
+        key_from,
+    } = picked(values, pane)?;
+    let key = match key_from {
+        Origin::Project => read_picked(
+            ctx,
+            reference,
+            "picked for this project",
+            "Pick another under Project Settings › Issues & intake.",
+        ),
+        Origin::Module => read_picked(
+            ctx,
+            reference,
+            "picked under Settings › Modules › It's a Plan",
+            "Pick another there.",
+        ),
+    }
+    .map_err(Unready::Invalid)?;
+    Ok(Connection {
+        server,
+        server_from,
+        key,
+        key_from,
+    })
 }
 
 /// The project's own value of the setting `id`, or else the pane's.
@@ -296,48 +426,27 @@ fn pick<'a>(
 /// project leaves it blank. Only the completed window has a default ([`DEFAULT_COMPLETED_DAYS`]).
 /// A server or key set at neither level is an error naming both places to set it, and it comes
 /// before anything is sent; so does a picked key that's gone from Bruk's secrets, saying at which
-/// level it was picked.
+/// level it was picked. The project comes after them, as the page asks for it.
 pub(crate) fn resolve(
     ctx: &ModuleContext,
     project: &IssueProject,
 ) -> Result<Resolved, ModuleError> {
     let pane = pane_values(ctx)?;
     let values = &project.settings;
+    let Connection {
+        server,
+        server_from,
+        key,
+        key_from,
+    } = connection(ctx, values, &pane).map_err(Unready::into_error)?;
     let Some(raw_ref) = text(values, settings::PROJECT) else {
         return Err(ModuleError::invalid_input(
-            "Set the It's a Plan project (team.KEY) under Project Settings › Issues & intake first.",
+            "Pick the It's a Plan project under Project Settings › Issues & intake first.",
         ));
     };
     let project_ref = check_project_ref(raw_ref).map_err(|problem| {
         ModuleError::invalid_input(format!(
             "The It's a Plan project under Project Settings › Issues & intake {problem}."
-        ))
-    })?;
-    let ((raw_server, server_from), (reference, key_from)) = match (
-        pick(values, &pane, settings::SERVER),
-        pick(values, &pane, settings::API_KEY),
-    ) {
-        (Some(server), Some(key)) => (server, key),
-        (None, None) => {
-            return Err(ModuleError::invalid_input(format!(
-                "Set the It's a Plan server and pick an API key, {BOTH_PLACES}."
-            )));
-        }
-        (None, Some(_)) => {
-            return Err(ModuleError::invalid_input(format!(
-                "Set the It's a Plan server, {BOTH_PLACES}."
-            )));
-        }
-        (Some(_), None) => {
-            return Err(ModuleError::invalid_input(format!(
-                "Pick an It's a Plan API key, {BOTH_PLACES}."
-            )));
-        }
-    };
-    let server = Server::parse(raw_server).map_err(|problem| {
-        ModuleError::invalid_input(format!(
-            "The It's a Plan server set {} {problem}.",
-            server_from.place()
         ))
     })?;
     let (completed_days, completed_days_from) = match completed_days(values)
@@ -355,20 +464,6 @@ pub(crate) fn resolve(
         }
         None => (DEFAULT_COMPLETED_DAYS, None),
     };
-    let key = match key_from {
-        Origin::Project => read_picked(
-            ctx,
-            reference,
-            "picked for this project",
-            "Pick another under Project Settings › Issues & intake.",
-        ),
-        Origin::Module => read_picked(
-            ctx,
-            reference,
-            "picked under Settings › Modules › It's a Plan",
-            "Pick another there.",
-        ),
-    }?;
     Ok(Resolved {
         project: project_ref.to_owned(),
         server,

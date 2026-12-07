@@ -2,10 +2,10 @@
 //!
 //! It's a Plan is a project tracker that each team runs on a server of its own, so the module has
 //! no server to fall back on: whoever uses it names theirs. A project that takes its work from It's
-//! a Plan names one of its projects by its `ref` (`acme.MKT`) under Project Settings › Issues &
-//! intake. Three settings are made on the module's pane in Settings › Modules › It's a Plan, for
-//! every project, and each project can set its own beside its `ref`, the one closest to the project
-//! winning ([`config::resolve`]):
+//! a Plan picks one of its projects under Project Settings › Issues & intake, and keeps its `ref`
+//! (`acme.MKT`). Three settings are made on the module's pane in Settings › Modules › It's a Plan,
+//! for every project, and each project can set its own beside its `ref`, the one closest to the
+//! project winning ([`config::resolve`]):
 //!
 //! - the **server**, an `https://` address whose API is at `<server>/api`;
 //! - the **API key**, a personal key from It's a Plan's Account settings › API keys, picked from
@@ -15,6 +15,16 @@
 //! The key goes in the `x-api-key` header to the server that's set, and only there: the manifest
 //! asks for network access to any host, since the server is a setting, so the module builds every
 //! request on that server itself, and the host drops the header on a redirect to another host.
+//!
+//! A project's page asks for the server, the key, the project and the completed window, in that
+//! order. Its Project pop-up lists the projects whose work items the key the project uses can read
+//! and edit, from one `GET /projects?permissions=true` made when the page is drawn
+//! ([`IssueSourceProvider::settings_page`]),
+//! and again after a change on it is saved unless the same server and key gave them less than 30
+//! seconds before. What was read is kept in memory per server and key, and the page read offline,
+//! as Bruk checks values with it, offers that ([`projects`]). Until there's a server and key, the
+//! pop-up says which to set first; when the list fails, a notice under it says why. A `ref` saved
+//! before, or a key alone, stays one of its choices, listed or not.
 //!
 //! *Test Connection* on the pane asks the server who the key belongs to. *Test & Sync* on a
 //! project's page does too, then checks that the project exists and what the key may do in it,
@@ -65,6 +75,7 @@ mod config;
 mod filters;
 mod pane;
 mod project;
+mod projects;
 mod source;
 mod sync;
 #[cfg(test)]

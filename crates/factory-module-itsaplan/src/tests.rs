@@ -4,7 +4,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -14,7 +14,10 @@ use factory_module_api::{
     issues::{Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceProvider},
     secret::SecretString,
     services::{HttpError, HttpMethod, SettingsScope},
-    settings::{Field, FieldKind, SettingActionOutcome, SettingsItem, SettingsMap, SettingsSchema},
+    settings::{
+        Field, FieldKind, NoticeTone, SelectChoice, SettingActionOutcome, SettingsItem,
+        SettingsMap, SettingsSchema,
+    },
     testing::{HttpFixture, TestHost},
 };
 use serde_json::{Value, json};
@@ -32,6 +35,8 @@ use crate::{
 const SERVER: &str = "https://plan.example.com";
 const ME: &str = "https://plan.example.com/api/me";
 const PROJECT: &str = "https://plan.example.com/api/projects/acme.MKT";
+/// The projects the key's owner is a member of, with what the key may do in each.
+const PROJECTS: &str = "https://plan.example.com/api/projects?permissions=true";
 const PANE: &str = "Settings › Modules › It's a Plan";
 const PROJECT_PAGE: &str = "Project Settings › Issues & intake";
 const PANE_KEY: &str = "iap-pane-0123456789";
@@ -47,6 +52,8 @@ struct Fixture {
     pauses: Arc<Mutex<Vec<Duration>>>,
     /// Whether a wait ends as if the call were cancelled during it.
     cancel_while_waiting: Arc<AtomicBool>,
+    /// What the clock says, [`NOW`] unless a test moves it on.
+    now: Arc<AtomicI64>,
 }
 
 impl Fixture {
@@ -54,14 +61,16 @@ impl Fixture {
         let temp = TempDir::new().unwrap();
         let pauses: Arc<Mutex<Vec<Duration>>> = Arc::default();
         let cancel_while_waiting = Arc::new(AtomicBool::new(false));
+        let now = Arc::new(AtomicI64::new(time::parse(NOW).unwrap()));
         let module = {
-            let (pauses, cancelled) = (pauses.clone(), cancel_while_waiting.clone());
+            let (pauses, cancelled, clock) =
+                (pauses.clone(), cancel_while_waiting.clone(), now.clone());
             ItsAPlanModule::with_parts(
                 Arc::new(move |_: &CancelToken, wait: Duration| {
                     pauses.lock().unwrap().push(wait);
                     cancelled.load(Ordering::SeqCst)
                 }),
-                Arc::new(|| time::parse(NOW).unwrap()),
+                Arc::new(move || clock.load(Ordering::SeqCst)),
             )
         };
         let host = TestHost::for_module(&module, temp.path().join("home"));
@@ -73,7 +82,36 @@ impl Fixture {
             module,
             pauses,
             cancel_while_waiting,
+            now,
         }
+    }
+
+    /// Moves the clock on by `secs`.
+    fn advance(&self, secs: i64) {
+        self.now.fetch_add(secs, Ordering::SeqCst);
+    }
+
+    /// The project's page as people see it, the Project pop-up listing what the server and key
+    /// it uses give.
+    fn page(&self, values: Value) -> SettingsSchema {
+        let page = self
+            .source()
+            .settings_page(&self.ctx(), &project(values), &CancelToken::new())
+            .unwrap();
+        page.validate().unwrap();
+        page
+    }
+
+    /// The URL and `x-api-key` of each request for the projects, from the `since`th on.
+    fn projects_read(&self, since: usize) -> Vec<(String, String)> {
+        self.host.http().requests()[since..]
+            .iter()
+            .filter(|request| request.url == PROJECTS)
+            .map(|request| {
+                let key = request.headers.get("x-api-key").cloned();
+                (request.url.clone(), key.unwrap_or_default())
+            })
+            .collect()
     }
 
     fn ctx(&self) -> ModuleContext {
@@ -561,18 +599,38 @@ fn the_module_loads_with_its_pane_and_issue_source() {
         page.defaults(),
         map(json!({ "trust_members": true, "trust_agents": false, "trust_synced": false }))
     );
-    assert!(field(&page, settings::PROJECT).required);
+    // In the order they're filled in: the project is picked from what the server and key list.
+    let ids: Vec<&str> = page.sections[0]
+        .items
+        .iter()
+        .map(SettingsItem::id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            settings::SERVER,
+            settings::API_KEY,
+            settings::PROJECT,
+            settings::COMPLETED_DAYS
+        ]
+    );
+    // The server, key and completed window can be left to the pane, and a project left blank
+    // mustn't keep the server and key above it from being saved.
     for id in [
         settings::SERVER,
         settings::API_KEY,
+        settings::PROJECT,
         settings::COMPLETED_DAYS,
     ] {
-        assert!(!field(&page, id).required, "{id} can be left to the pane");
+        assert!(!field(&page, id).required, "{id}");
     }
-    assert_eq!(
-        placeholder(field(&page, settings::PROJECT)),
-        Some("team.KEY")
-    );
+    assert!(matches!(
+        field(&page, settings::PROJECT).kind,
+        FieldKind::Choice {
+            allow_custom: false,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -720,7 +778,10 @@ fn a_server_or_key_set_nowhere_names_both_places_and_sends_nothing() {
 
     f.save_pane(pane_values());
     let err = f.test_and_sync(&project(json!({}))).unwrap_err();
-    assert!(message(&err).starts_with("Set the It's a Plan project (team.KEY)"));
+    assert_eq!(
+        message(&err),
+        format!("Pick the It's a Plan project under {PROJECT_PAGE} first.")
+    );
 
     // A value saved before it was checked is caught before anything is sent too.
     let err = f
@@ -3043,4 +3104,451 @@ fn a_key_that_cant_read_the_members_fails_clearly_while_roles_limit_trust() {
     let list = f.test_and_sync(&by_role).unwrap();
     assert_eq!(trusted(&list), [1]);
     assert!(f.host.log().contains("trust=members,roles=1"));
+}
+
+// --- The Project pop-up -------------------------------------------------------------------
+
+/// A project as `GET /projects?permissions=true` lists it, with what the key may do in it.
+fn listed_project(
+    id: u64,
+    team_id: u64,
+    team: &str,
+    key: &str,
+    name: &str,
+    permissions: Value,
+) -> Value {
+    json!({
+        "id": id,
+        "teamId": team_id,
+        "teamName": team,
+        "teamRef": team,
+        "key": key,
+        "ref": format!("{team}.{key}"),
+        "name": name,
+        "archivedAt": null,
+        "role": "member",
+        "via": "member",
+        "permissions": permissions,
+    })
+}
+
+/// The projects Ada is a member of: Marketing and Design, whose work items the key can read and
+/// edit, Ops, whose work items it can only read, an archived one, and Legacy, whose permissions
+/// are left out.
+fn projects_answer() -> HttpFixture {
+    let mut archived = listed_project(5, 12, "acme", "OLD", "Old site", all_permissions());
+    archived["archivedAt"] = json!("2026-10-01T09:00:00Z");
+    let mut legacy = listed_project(8, 12, "acme", "LEG", "Legacy", Value::Null);
+    legacy.as_object_mut().unwrap().remove("permissions");
+    HttpFixture::json(&json!([
+        listed_project(3, 12, "acme", "MKT", "Marketing", all_permissions()),
+        listed_project(
+            4,
+            12,
+            "acme",
+            "OPS",
+            "Ops",
+            json!({ "work_items": { "read": true, "edit": false } }),
+        ),
+        archived,
+        listed_project(6, 31, "beta", "DSN", "Design", all_permissions()),
+        legacy,
+    ]))
+}
+
+/// The Project pop-up's choices.
+fn project_options(page: &SettingsSchema) -> Vec<SelectChoice> {
+    match &field(page, settings::PROJECT).kind {
+        FieldKind::Choice { options, .. } => options.clone(),
+        other => panic!("Project isn't a pop-up: {other:?}"),
+    }
+}
+
+/// The value and label of each of the Project pop-up's choices.
+fn project_choices(page: &SettingsSchema) -> Vec<(String, String)> {
+    project_options(page)
+        .into_iter()
+        .map(|choice| (choice.value, choice.label))
+        .collect()
+}
+
+fn choices(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(value, label)| ((*value).to_owned(), (*label).to_owned()))
+        .collect()
+}
+
+fn project_description(page: &SettingsSchema) -> String {
+    field(page, settings::PROJECT)
+        .description
+        .clone()
+        .unwrap_or_default()
+}
+
+/// The tone, title and body of the notice under the Project pop-up, when there's one.
+fn project_notice(page: &SettingsSchema) -> Option<(NoticeTone, String, String)> {
+    page.items().find_map(|item| match item {
+        SettingsItem::Notice(notice) if notice.id == "project_list" => {
+            Some((notice.tone, notice.title.clone(), notice.body.clone()))
+        }
+        _ => None,
+    })
+}
+
+const PROJECT_HELP: &str = "The It's a Plan project whose issues become work, from those the API key can read and edit work items in.";
+
+#[test]
+fn the_project_is_picked_from_the_projects_the_key_can_read_and_edit_work_items_in() {
+    let f = Fixture::new();
+    f.save_pane(pane_values());
+    f.respond(PROJECTS, projects_answer());
+
+    // One request lists them, by name and ref: not Ops, whose work items the key can only read,
+    // nor the archived project, nor Legacy, whose permissions don't say the key can, as Test &
+    // Sync reads them.
+    let page = f.page(json!({}));
+    assert_eq!(
+        project_choices(&page),
+        choices(&[
+            ("beta.DSN", "Design \u{b7} beta.DSN"),
+            ("acme.MKT", "Marketing \u{b7} acme.MKT"),
+        ])
+    );
+    assert_eq!(project_description(&page), PROJECT_HELP);
+    assert_eq!(project_notice(&page), None);
+    assert_eq!(
+        f.projects_read(0),
+        [(PROJECTS.to_owned(), PANE_KEY.to_owned())]
+    );
+    assert!(
+        f.host
+            .log()
+            .contains("itsaplan.projects.listed host=plan.example.com server_from=module key_from=module writable=2"),
+    );
+
+    // Bruk checks what's picked against the page read offline, which offers the same and asks
+    // It's a Plan nothing: a listed project's ref is saved, anything else isn't.
+    let before = f.urls().len();
+    let checked = f.project_schema();
+    assert_eq!(project_choices(&checked), project_choices(&page));
+    assert!(
+        checked
+            .check_values(&map(json!({ "project": "acme.MKT" })))
+            .is_empty()
+    );
+    let problems = checked.check_values(&map(json!({ "project": "acme.OPS" })));
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].field, settings::PROJECT);
+    assert_eq!(problems[0].message, "`acme.OPS` isn't one of the choices");
+    assert_eq!(f.urls().len(), before);
+
+    // An answer that isn't the array of projects isn't It's a Plan's.
+    f.advance(30);
+    f.respond(
+        PROJECTS,
+        HttpFixture::json(&json!({
+            "projects": [listed_project(3, 12, "acme", "MKT", "Marketing", all_permissions())],
+        })),
+    );
+    let page = f.page(json!({}));
+    assert_eq!(project_choices(&page), []);
+    assert!(
+        project_notice(&page)
+            .unwrap()
+            .2
+            .starts_with("plan.example.com doesn't answer like an It's a Plan server.")
+    );
+}
+
+#[test]
+fn the_projects_are_listed_with_the_server_and_key_the_project_uses() {
+    let f = Fixture::new();
+    f.save_pane(pane_values());
+    f.respond(PROJECTS, projects_answer());
+
+    // Blank, the project uses the pane's server and key.
+    f.page(json!({}));
+    assert_eq!(
+        f.projects_read(0),
+        [(PROJECTS.to_owned(), PANE_KEY.to_owned())]
+    );
+
+    // Its own key, on the pane's server.
+    let before = f.urls().len();
+    let page = f.page(json!({ "api_key": "project-key" }));
+    assert_eq!(
+        f.projects_read(before),
+        [(PROJECTS.to_owned(), PROJECT_KEY.to_owned())]
+    );
+    assert_eq!(project_choices(&page).len(), 2);
+
+    // Its own server, with the pane's key.
+    let elsewhere = "https://plan.acme.dev/api/projects?permissions=true";
+    f.respond(elsewhere, projects_answer());
+    let before = f.urls().len();
+    f.page(json!({ "server": "https://plan.acme.dev" }));
+    let sent: Vec<(String, Option<String>)> = f.host.http().requests()[before..]
+        .iter()
+        .map(|request| {
+            (
+                request.url.clone(),
+                request.headers.get("x-api-key").cloned(),
+            )
+        })
+        .collect();
+    assert_eq!(sent, [(elsewhere.to_owned(), Some(PANE_KEY.to_owned()))]);
+
+    // With nothing on the pane, its own server and key alone.
+    f.save_pane(json!({}));
+    f.advance(30);
+    let before = f.urls().len();
+    let page = f.page(json!({ "server": SERVER, "api_key": "project-key" }));
+    assert_eq!(
+        f.projects_read(before),
+        [(PROJECTS.to_owned(), PROJECT_KEY.to_owned())]
+    );
+    assert_eq!(project_choices(&page).len(), 2);
+}
+
+#[test]
+fn the_projects_are_read_again_once_the_server_or_key_changes_or_they_age() {
+    let f = Fixture::new();
+    f.save_pane(pane_values());
+    f.respond(PROJECTS, projects_answer());
+
+    // Saving one change after another reads the page again each time, but asks once.
+    f.page(json!({}));
+    f.page(json!({ "completed_days": 3 }));
+    f.page(json!({ "trust_agents": true }));
+    assert_eq!(f.projects_read(0).len(), 1);
+
+    // Another key reads them again, as does the same key replaced in Settings › Secrets.
+    f.page(json!({ "api_key": "project-key" }));
+    assert_eq!(f.projects_read(0).len(), 2);
+    f.host
+        .secrets()
+        .insert_picked("pane-key", "iap-pane-replaced-000");
+    f.page(json!({}));
+    let read = f.projects_read(0);
+    assert_eq!(read.len(), 3);
+    assert_eq!(read[2].1, "iap-pane-replaced-000");
+
+    // After 30 seconds, the page asks again.
+    f.advance(29);
+    f.page(json!({}));
+    assert_eq!(f.projects_read(0).len(), 3);
+    f.advance(1);
+    f.page(json!({}));
+    assert_eq!(f.projects_read(0).len(), 4);
+}
+
+#[test]
+fn before_a_server_and_key_work_the_project_says_what_to_set_first() {
+    let f = Fixture::new();
+    let first = |what: &str| {
+        format!(
+            "{what} first, here or under {PANE}: the projects the key can read and edit work items in are listed here."
+        )
+    };
+
+    let page = f.page(json!({}));
+    assert_eq!(project_choices(&page), []);
+    assert_eq!(
+        project_description(&page),
+        first("Set the server and pick an API key")
+    );
+    assert_eq!(project_notice(&page), None);
+    assert_eq!(
+        project_description(&f.page(json!({ "server": SERVER }))),
+        first("Pick an API key")
+    );
+    assert_eq!(
+        project_description(&f.page(json!({ "api_key": "project-key" }))),
+        first("Set the server")
+    );
+
+    // What's set but can't be used says what's wrong, and where.
+    let once_fixed =
+        "The projects the key can read and edit work items in are listed here once that's fixed.";
+    assert_eq!(
+        project_description(
+            &f.page(json!({ "server": "http://plan.example.com", "api_key": "project-key" }))
+        ),
+        format!(
+            "The It's a Plan server set under {PROJECT_PAGE} has to be an https:// address (https://plan.example.com). {once_fixed}"
+        )
+    );
+    assert_eq!(
+        project_description(&f.page(json!({ "server": SERVER, "api_key": "gone-key" }))),
+        format!(
+            "The It's a Plan API key picked for this project is no longer in Settings › Secrets. Pick another under {PROJECT_PAGE}. {once_fixed}"
+        )
+    );
+    assert!(f.urls().is_empty(), "requests were sent: {:?}", f.urls());
+}
+
+#[test]
+fn a_failed_list_says_why_under_the_project() {
+    let f = Fixture::new();
+    f.save_pane(pane_values());
+    let sources = format!(
+        "Bruk used the server from Settings › Modules ({SERVER}) and the key from Settings › Modules."
+    );
+    let says = |f: &Fixture, why: &str| {
+        f.advance(30);
+        let page = f.page(json!({}));
+        assert_eq!(project_choices(&page), []);
+        assert_eq!(project_description(&page), PROJECT_HELP);
+        assert_eq!(
+            project_notice(&page),
+            Some((
+                NoticeTone::Warning,
+                "Bruk couldn't list the It's a Plan projects".to_owned(),
+                format!("{why} {sources}")
+            ))
+        );
+        page
+    };
+
+    f.respond(PROJECTS, error(401, json!({ "error": "Unauthorized" })));
+    let page = says(&f, "It's a Plan rejected the API key.");
+    // Right under the field.
+    let ids: Vec<&str> = page.sections[0]
+        .items
+        .iter()
+        .map(SettingsItem::id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            settings::SERVER,
+            settings::API_KEY,
+            settings::PROJECT,
+            "project_list",
+            settings::COMPLETED_DAYS
+        ]
+    );
+    // Bruk's offline reads say the same, asking nothing.
+    let before = f.urls().len();
+    assert_eq!(project_notice(&f.project_schema()), project_notice(&page));
+    assert_eq!(f.urls().len(), before);
+
+    f.host.http().fail(
+        PROJECTS,
+        HttpError::Network {
+            url: PROJECTS.to_owned(),
+            message: "connection refused".to_owned(),
+        },
+    );
+    says(
+        &f,
+        "Couldn't reach It's a Plan at plan.example.com: connection refused.",
+    );
+    let not_its_a_plan = format!(
+        "plan.example.com doesn't answer like an It's a Plan server. Check its address: the API should be at {SERVER}/api."
+    );
+    f.respond(PROJECTS, error(404, json!({ "error": "Not found" })));
+    says(&f, &not_its_a_plan);
+    f.respond(PROJECTS, HttpFixture::json(&json!({ "ok": true })));
+    says(&f, &not_its_a_plan);
+
+    // A key that can work in no project says so.
+    f.advance(30);
+    f.respond(PROJECTS, HttpFixture::json(&json!([])));
+    let page = f.page(json!({}));
+    assert_eq!(project_choices(&page), []);
+    assert_eq!(project_notice(&page), None);
+    assert_eq!(
+        project_description(&page),
+        format!(
+            "This API key can't read and edit work items in any It's a Plan project. Use a key whose owner can, here or under {PANE}."
+        )
+    );
+}
+
+#[test]
+fn a_saved_project_stays_shown_and_saved_whether_listed_or_not() {
+    let f = Fixture::new();
+    f.save_pane(pane_values());
+    f.respond(PROJECTS, projects_answer());
+
+    // One the key can't edit any more comes first, so it still shows, and saving the page keeps it.
+    let page = f.page(json!({ "project": "acme.OPS" }));
+    let options = project_options(&page);
+    assert_eq!(options.len(), 3);
+    assert_eq!(options[0].value, "acme.OPS");
+    assert_eq!(options[0].label, "acme.OPS");
+    assert_eq!(
+        options[0].description.as_deref(),
+        Some("Saved before, but not one this key can read and edit work items in")
+    );
+    assert_eq!(
+        project_description(&page),
+        format!(
+            "{PROJECT_HELP} acme.OPS, saved before, isn't one of them: it stays picked until you pick another, and Test & Sync says what's wrong with it."
+        )
+    );
+    assert!(
+        page.check_values(&map(json!({ "project": "acme.OPS" })))
+            .is_empty()
+    );
+
+    // By its key alone, or its team's id and its key, the listed project keeps that value.
+    for saved in ["MKT", "12.MKT"] {
+        let page = f.page(json!({ "project": saved }));
+        let options = project_options(&page);
+        assert_eq!(options.len(), 2, "{saved}");
+        let marketing = options
+            .iter()
+            .find(|option| option.label == "Marketing \u{b7} acme.MKT")
+            .unwrap();
+        assert_eq!(marketing.value, saved);
+        assert_eq!(
+            marketing.description.as_deref(),
+            Some(format!("Saved as {saved}").as_str())
+        );
+        assert_eq!(project_description(&page), PROJECT_HELP);
+        assert!(
+            page.check_values(&map(json!({ "project": saved })))
+                .is_empty()
+        );
+    }
+    // Saved as its ref, it's the listed project, as it is.
+    let page = f.page(json!({ "project": "acme.MKT" }));
+    assert_eq!(project_options(&page)[1].value, "acme.MKT");
+    assert_eq!(project_options(&page)[1].description, None);
+
+    // A key alone that two listed projects share names neither, as It's a Plan won't take it.
+    f.advance(30);
+    f.respond(
+        PROJECTS,
+        HttpFixture::json(&json!([
+            listed_project(3, 12, "acme", "MKT", "Marketing", all_permissions()),
+            listed_project(7, 31, "beta", "MKT", "Beta marketing", all_permissions()),
+        ])),
+    );
+    let page = f.page(json!({ "project": "MKT" }));
+    let values: Vec<String> = project_options(&page)
+        .into_iter()
+        .map(|option| option.value)
+        .collect();
+    assert_eq!(values, ["MKT", "beta.MKT", "acme.MKT"]);
+
+    // Before a server and key, or when the list fails, it's the only choice.
+    let fresh = Fixture::new();
+    let page = fresh.page(json!({ "project": "MKT" }));
+    assert_eq!(project_choices(&page), choices(&[("MKT", "MKT")]));
+    assert!(
+        page.check_values(&map(json!({ "project": "MKT" })))
+            .is_empty()
+    );
+    fresh.save_pane(pane_values());
+    fresh.respond(
+        PROJECTS,
+        error(500, json!({ "error": "Database unavailable" })),
+    );
+    let page = fresh.page(json!({ "project": "MKT" }));
+    assert_eq!(project_choices(&page), choices(&[("MKT", "MKT")]));
+    assert!(project_notice(&page).is_some());
 }

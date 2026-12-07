@@ -392,10 +392,12 @@ impl SettingsForm {
         let open = self.state.open_choice;
         let key = self.key(&field.id);
         let toggle_key = key.clone();
+        // Nothing to choose and nothing to type: the field's description says why.
+        let nothing_to_choose = options.is_empty() && !allow_custom;
         let pop_up = button()
             .test_id(&self.id(&field.id))
             .accessibility_label(field.label.clone())
-            .disabled(self.disabled)
+            .disabled(self.disabled || nothing_to_choose)
             .on_press(move || {
                 if open.get().as_deref() == Some(toggle_key.as_str()) {
                     open.set(None);

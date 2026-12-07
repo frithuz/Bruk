@@ -3,7 +3,8 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    hash::{BuildHasher, RandomState},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use factory_module_api::{
@@ -14,8 +15,8 @@ use factory_module_api::{
     },
     services::LogLevel,
     settings::{
-        Field, FieldCondition, FieldKind, FieldProblem, SettingsMap, SettingsSchema,
-        SettingsSection,
+        Field, FieldCondition, FieldKind, FieldProblem, Notice, NoticeTone, SelectChoice,
+        SettingsMap, SettingsSchema, SettingsSection,
     },
 };
 use serde_json::json;
@@ -25,9 +26,10 @@ use crate::{
     api::{self, ApiError, Client, Pause, sentence},
     changes::{Changes, Comment, LabelChange},
     check::{self, Account, ProjectAccess},
-    config::{self, Resolved, check_project_ref},
+    config::{self, Resolved, Unready, check_project_ref},
     filters,
     pane::API_KEY_HELP,
+    projects::{self, Listed},
     settings,
     sync::{DetailsCache, Sync},
     time::{self, Clock},
@@ -46,6 +48,39 @@ const TRUSTED_AUTHORS_NOTE: &str = "Who counts is chosen under Trusted authors a
 /// The issue details read so far, per server and project.
 type DetailsCaches = HashMap<(String, String), DetailsCache>;
 
+/// How long the projects read for a project's page are used again when the page is read again,
+/// so saving one change after another asks It's a Plan once.
+const LISTING_REUSE_SECS: i64 = 30;
+
+/// What each server and key gave for the Project pop-up, by the server's address and the key's
+/// reference in Bruk's secrets.
+type Listings = HashMap<(String, String), Listing>;
+
+/// The projects a server and key gave for the Project pop-up, or why they gave none.
+#[derive(Debug, Clone)]
+struct Listing {
+    /// When, by the source's clock.
+    read_at: i64,
+    /// What the key held, as a fingerprint, so a secret replaced in Settings › Secrets is read
+    /// with again.
+    fingerprint: u64,
+    projects: Result<Vec<Listed>, String>,
+}
+
+/// What the Project pop-up has to offer.
+enum ProjectList {
+    /// No server and key to list with yet.
+    Unready(Unready),
+    /// Not read with this server and key yet.
+    Unread,
+    /// The projects the key can work in, or why It's a Plan gave none, and which server and key
+    /// it used and where each was set ([`Resolved::sources`]).
+    Read {
+        projects: Result<Vec<Listed>, String>,
+        sources: String,
+    },
+}
+
 /// It's a Plan: one project's issues.
 pub struct ItsAPlanIssues {
     pause: Arc<Pause>,
@@ -53,6 +88,10 @@ pub struct ItsAPlanIssues {
     /// The details read of each project's issues, by server and project, so a sync reads only
     /// those of issues that are new or changed. Kept in memory only.
     details: Mutex<DetailsCaches>,
+    /// The projects each server and key gave for the Project pop-up, in memory only.
+    listings: Mutex<Listings>,
+    /// Fingerprints the keys the projects were read with, with a seed of its own.
+    fingerprints: RandomState,
 }
 
 impl ItsAPlanIssues {
@@ -67,6 +106,8 @@ impl ItsAPlanIssues {
             pause,
             clock,
             details: Mutex::default(),
+            listings: Mutex::default(),
+            fingerprints: RandomState::new(),
         }
     }
 
@@ -233,10 +274,241 @@ impl ItsAPlanIssues {
         })
     }
 
-    fn caches(&self) -> std::sync::MutexGuard<'_, DetailsCaches> {
+    fn caches(&self) -> MutexGuard<'_, DetailsCaches> {
         self.details.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn listings(&self) -> MutexGuard<'_, Listings> {
+        self.listings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the Project pop-up offers a project whose own settings are `values`, with the server
+    /// and key it uses, its own or the pane's (`pane`). With `read`, the page is being drawn:
+    /// It's a Plan is asked for the projects the key can work in, unless the same server and key
+    /// gave them less than [`LISTING_REUSE_SECS`] ago. Without it, nothing is read, not even the
+    /// key: what the server and key gave last is offered, as Bruk checks values with it.
+    fn project_list(
+        &self,
+        ctx: &ModuleContext,
+        values: &SettingsMap,
+        pane: &SettingsMap,
+        read: Option<&CancelToken>,
+    ) -> Result<ProjectList, ModuleError> {
+        let picked = match config::picked(values, pane) {
+            Ok(picked) => picked,
+            Err(unready) => return Ok(ProjectList::Unready(unready)),
+        };
+        let at = (picked.server.base().to_owned(), picked.reference.to_owned());
+        let sources = picked.sources();
+        let kept = self.listings().get(&at).cloned();
+        let Some(cancel) = read else {
+            return Ok(
+                kept.map_or(ProjectList::Unread, |listing| ProjectList::Read {
+                    projects: listing.projects,
+                    sources,
+                }),
+            );
+        };
+        let connection = match config::connection(ctx, values, pane) {
+            Ok(connection) => connection,
+            Err(unready) => return Ok(ProjectList::Unready(unready)),
+        };
+        let fingerprint = self.fingerprints.hash_one(connection.key.expose().trim());
+        let now = (self.clock)();
+        if let Some(listing) = kept.filter(|listing| {
+            listing.fingerprint == fingerprint
+                && (0..LISTING_REUSE_SECS).contains(&(now - listing.read_at))
+        }) {
+            return Ok(ProjectList::Read {
+                projects: listing.projects,
+                sources,
+            });
+        }
+        let client = Client::new(
+            ctx,
+            &connection.server,
+            &connection.key,
+            self.pause.as_ref(),
+        );
+        let projects = match projects::writable(&client, cancel) {
+            Ok(listed) => {
+                ctx.log().log(
+                    LogLevel::Info,
+                    LOG_TARGET,
+                    &format!(
+                        "itsaplan.projects.listed host={} server_from={} key_from={} writable={}",
+                        connection.server.host(),
+                        connection.server_from.name(),
+                        connection.key_from.name(),
+                        listed.len()
+                    ),
+                );
+                Ok(listed)
+            }
+            Err(err) if err.is_cancelled() => return Err(ModuleError::Cancelled),
+            Err(err) => Err(err.describe()),
+        };
+        self.listings().insert(
+            at,
+            Listing {
+                read_at: now,
+                fingerprint,
+                projects: projects.clone(),
+            },
+        );
+        Ok(ProjectList::Read { projects, sources })
+    }
+
+    /// The project's page: its server, API key, project and completed window, in the order
+    /// they're filled in, and whose issues are trusted. The server, key and completed window have
+    /// no default: Bruk fills a project's values in from the defaults, which would hide the
+    /// pane's (`pane`). Each says what leaving it blank gives, from what the pane has saved now.
+    /// The project is picked from `list`, or says what to set first; it isn't required, since a
+    /// required field left blank would keep the server and key above it from being saved.
+    fn page(pane: &SettingsMap, project: &IssueProject, list: ProjectList) -> SettingsSchema {
+        let pane_server = config::text(pane, settings::SERVER);
+        let server = Field::new(
+            settings::SERVER,
+            "Server",
+            FieldKind::Text {
+                placeholder: Some(pane_server.unwrap_or("https://plan.example.com").to_owned()),
+                multiline: false,
+            },
+        )
+        .with_description(match pane_server {
+            Some(server) => format!("Blank uses {server}, from {PANE}."),
+            None => format!(
+                "The address of your It's a Plan. One is needed, here or under {PANE}, which has none yet."
+            ),
+        });
+
+        let pane_key = config::text(pane, settings::API_KEY).is_some();
+        let api_key = Field::new(
+            settings::API_KEY,
+            "API key",
+            FieldKind::SecretPicker {
+                placeholder: Some(
+                    if pane_key {
+                        "Blank uses the key from Settings › Modules"
+                    } else {
+                        "Choose an It's a Plan key"
+                    }
+                    .to_owned(),
+                ),
+            },
+        )
+        .with_description(if pane_key {
+            format!("Blank uses the key picked under {PANE}. {API_KEY_HELP}")
+        } else {
+            format!(
+                "One is needed, here or under {PANE}, which has none picked yet. {API_KEY_HELP}"
+            )
+        });
+
+        let saved = config::text(&project.settings, settings::PROJECT);
+        let (choices, description, problem) = project_choices(saved, list);
+        let project_field = Field::new(settings::PROJECT, "Project", FieldKind::choice(choices))
+            .with_description(description);
+
+        let pane_days = config::completed_days(pane)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(u64::from(DEFAULT_COMPLETED_DAYS));
+        let completed_days = Field::new(
+            settings::COMPLETED_DAYS,
+            "Show completed issues for",
+            FieldKind::integer(Some(0), Some(i64::from(MAX_COMPLETED_DAYS))),
+        )
+        .with_description(format!(
+            "How many days an issue completed in It's a Plan stays in the Work Queue, shown as done, where 0 shows none. Blank uses {}, from {PANE}.",
+            days(pane_days)
+        ));
+
+        let mut section = SettingsSection::new("project", "It's a Plan")
+            .with_item(server)
+            .with_item(api_key)
+            .with_item(project_field);
+        if let Some(problem) = problem {
+            section = section.with_item(problem);
+        }
+        SettingsSchema::new()
+            .with_section(section.with_item(completed_days))
+            .with_section(trusted_authors_section())
+    }
 }
+
+/// What the Project pop-up offers, `saved` being the project's `ref` or key saved so far: its
+/// choices, what it says under its label, and why It's a Plan listed nothing, to show under it.
+/// Whatever is saved stays one of the choices, listed or not, so it shows and stays saved.
+fn project_choices(
+    saved: Option<&str>,
+    list: ProjectList,
+) -> (Vec<SelectChoice>, String, Option<Notice>) {
+    let saved_only = || {
+        saved
+            .map(|saved| SelectChoice::new(saved, saved))
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    match list {
+        ProjectList::Unready(Unready::Missing { server, key }) => {
+            let first = match (server, key) {
+                (true, true) => "Set the server and pick an API key",
+                (true, false) => "Set the server",
+                _ => "Pick an API key",
+            };
+            (
+                saved_only(),
+                format!(
+                    "{first} first, here or under {PANE}: the projects the key can read and edit work items in are listed here."
+                ),
+                None,
+            )
+        }
+        ProjectList::Unready(Unready::Invalid(err)) => (
+            saved_only(),
+            format!(
+                "{} The projects the key can read and edit work items in are listed here once that's fixed.",
+                sentence(&err.to_string())
+            ),
+            None,
+        ),
+        ProjectList::Unread => (saved_only(), PROJECT_HELP.to_owned(), None),
+        ProjectList::Read {
+            projects: Err(why),
+            sources,
+        } => (
+            saved_only(),
+            PROJECT_HELP.to_owned(),
+            Some(Notice::new(
+                PROJECT_LIST_NOTICE,
+                NoticeTone::Warning,
+                "Bruk couldn't list the It's a Plan projects",
+                format!("{} {sources}", sentence(&why)),
+            )),
+        ),
+        ProjectList::Read {
+            projects: Ok(listed),
+            ..
+        } => {
+            let description = match saved {
+                _ if listed.is_empty() => format!(
+                    "This API key can't read and edit work items in any It's a Plan project. Use a key whose owner can, here or under {PANE}."
+                ),
+                Some(saved) if !projects::lists(&listed, saved) => format!(
+                    "{PROJECT_HELP} {saved}, saved before, isn't one of them: it stays picked until you pick another, and Test & Sync says what's wrong with it."
+                ),
+                _ => PROJECT_HELP.to_owned(),
+            };
+            (projects::choices(&listed, saved), description, None)
+        }
+    }
+}
+
+/// What the Project pop-up is for.
+const PROJECT_HELP: &str = "The It's a Plan project whose issues become work, from those the API key can read and edit work items in.";
+
+/// The id of the notice under the Project pop-up saying why It's a Plan listed no projects.
+const PROJECT_LIST_NOTICE: &str = "project_list";
 
 impl Default for ItsAPlanIssues {
     fn default() -> Self {
@@ -360,90 +632,29 @@ impl IssueSourceProvider for ItsAPlanIssues {
         filters::filter_qualifiers()
     }
 
-    /// The project, and the server, key and completed window the pane's would otherwise give,
-    /// none with a default: Bruk fills a project's values in from the defaults, which would hide
-    /// the pane's. Each says what leaving it blank gives, from what the pane has saved now. Then
-    /// whose issues are trusted, which only a project sets, so those have their defaults.
+    /// The page as Bruk checks values with it (`ItsAPlanIssues::page`), reaching nothing: the
+    /// Project pop-up offers what the server and key gave the last time the page was drawn.
     fn settings_schema(
         &self,
         ctx: &ModuleContext,
-        _project: &IssueProject,
+        project: &IssueProject,
     ) -> Result<SettingsSchema, ModuleError> {
         let pane = config::pane_values(ctx).unwrap_or_default();
-        let project = Field::new(
-            settings::PROJECT,
-            "Project",
-            FieldKind::Text {
-                placeholder: Some("team.KEY".to_owned()),
-                multiline: false,
-            },
-        )
-        .with_description(
-            "The It's a Plan project whose issues become work, by its ref: acme.MKT, or <team id>.MKT while the team has no slug. Its key alone (MKT) works while only one of the key owner's teams has a project with that key.",
-        )
-        .with_required(true);
+        let list = self.project_list(ctx, &project.settings, &pane, None)?;
+        Ok(Self::page(&pane, project, list))
+    }
 
-        let pane_server = config::text(&pane, settings::SERVER);
-        let server = Field::new(
-            settings::SERVER,
-            "Server",
-            FieldKind::Text {
-                placeholder: Some(pane_server.unwrap_or("https://plan.example.com").to_owned()),
-                multiline: false,
-            },
-        )
-        .with_description(match pane_server {
-            Some(server) => format!("Blank uses {server}, from {PANE}."),
-            None => format!(
-                "The address of your It's a Plan. One is needed, here or under {PANE}, which has none yet."
-            ),
-        });
-
-        let pane_key = config::text(&pane, settings::API_KEY).is_some();
-        let api_key = Field::new(
-            settings::API_KEY,
-            "API key",
-            FieldKind::SecretPicker {
-                placeholder: Some(
-                    if pane_key {
-                        "Blank uses the key from Settings › Modules"
-                    } else {
-                        "Choose an It's a Plan key"
-                    }
-                    .to_owned(),
-                ),
-            },
-        )
-        .with_description(if pane_key {
-            format!("Blank uses the key picked under {PANE}. {API_KEY_HELP}")
-        } else {
-            format!(
-                "One is needed, here or under {PANE}, which has none picked yet. {API_KEY_HELP}"
-            )
-        });
-
-        let pane_days = config::completed_days(&pane)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(u64::from(DEFAULT_COMPLETED_DAYS));
-        let completed_days = Field::new(
-            settings::COMPLETED_DAYS,
-            "Show completed issues for",
-            FieldKind::integer(Some(0), Some(i64::from(MAX_COMPLETED_DAYS))),
-        )
-        .with_description(format!(
-            "How many days an issue completed in It's a Plan stays in the Work Queue, shown as done, where 0 shows none. Blank uses {}, from {PANE}.",
-            days(pane_days)
-        ));
-
-        Ok(SettingsSchema::new()
-            .with_section(
-                SettingsSection::new("project", "It's a Plan")
-                    .with_item(project)
-                    .with_item(server)
-                    .with_item(api_key)
-                    .with_item(completed_days),
-            )
-            .with_section(trusted_authors_section()))
+    /// The page as people see it (`ItsAPlanIssues::page`), its Project pop-up listing the
+    /// projects the server and key the project uses can work in, or saying why it can't.
+    fn settings_page(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        cancel: &CancelToken,
+    ) -> Result<SettingsSchema, ModuleError> {
+        let pane = config::pane_values(ctx).unwrap_or_default();
+        let list = self.project_list(ctx, &project.settings, &pane, Some(cancel))?;
+        Ok(Self::page(&pane, project, list))
     }
 
     fn validate_settings(

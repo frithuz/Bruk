@@ -127,7 +127,8 @@ The built-in It's a Plan module (`bruk.itsaplan`) makes an It's a Plan project's
 work. Three of its settings can be made in two places: on the module's pane in Settings › Modules ›
 It's a Plan, for every project, and on a project's page under Project Settings › Issues & intake,
 for that project alone. A value the project sets wins; a field it leaves blank says what it gets
-from the pane.
+from the pane. A project's page lists them in the order you fill them in: Server, API key,
+Project, then Show completed issues for.
 
 - **Server**: the address of your It's a Plan, `https://` and its host
   (`https://plan.example.com`); its API's address, ending in `/api`, works too. Every It's a Plan
@@ -143,13 +144,20 @@ from the pane.
 
 **Test Connection** on the pane asks the server who the key acts as. A project's page also has:
 
-- **Project**, required: the It's a Plan project whose issues become work, by its ref,
-  `team.KEY` (`acme.MKT`, or the team's id and the key while the team has no slug). The key alone
-  (`MKT`) works while only one of the key owner's teams has a project with it.
+- **Project**: the It's a Plan project whose issues become work, picked from a pop-up of the
+  projects whose work items the key can read and edit, shown by name and ref (`Marketing ·
+  acme.MKT`). Picking one saves its ref, `team.KEY`. The pop-up lists them with the server and
+  key the project uses, its own or the pane's, and lists them again when either changes, on the
+  page or on the pane. Until there's a server and a key, it says which to set first and offers
+  nothing to pick; when It's a Plan can't list them (a key it rejects, a server it can't reach),
+  a note under it says why and which server and key Bruk used. A project saved before it was a
+  pop-up keeps what it had, even a key alone (`MKT`) or a project the key can no longer work in:
+  the pop-up still shows it, and it stays until you pick another.
 
 **Test & Sync** asks the server who the key acts as, checks that the project exists and what the
 key may do in it, and says which server and key it used and where each was set, before it syncs.
-With no server or key at either level, it says which is missing and where to set it.
+With no server or key at either level, it says which is missing and where to set it, and with no
+project picked, it says to pick one.
 
 ### Which issues sync
 
@@ -166,7 +174,7 @@ issues by labels and the other standard qualifiers.
 
 A project that had picked the itsaplan card Bruk showed under Issues & intake before It's a Plan had
 a module has It's a Plan picked, with nothing set on its page, so it uses the pane's server and key
-once its project is filled in.
+once its project is picked.
 
 ### Trusted authors
 
