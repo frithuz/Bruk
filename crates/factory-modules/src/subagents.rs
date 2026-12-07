@@ -969,12 +969,15 @@ impl Inner {
         }
         let result = session.prompt(PromptRequest::text(child.task.clone()), cancel);
         session.close();
+        // Read once, before the finding: it stops every child, this one among them, and a child
+        // whose own turn failed for a sign-in still failed rather than was stopped.
+        let stopped = cancel.is_cancelled();
         if let Err(err) = &result
-            && !cancel.is_cancelled()
+            && !stopped
         {
             self.found_signed_out(child, &err.error);
         }
-        report(child, result, cancel.is_cancelled())
+        report(child, result, stopped)
     }
 
     /// Keeps what `child` found when `error` says its agent is signed out (BRUK-126), unless
