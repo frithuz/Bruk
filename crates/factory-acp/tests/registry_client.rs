@@ -3,7 +3,11 @@
 
 mod support;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use factory_acp::registry::{
     CACHE_FILE, Freshness, REGISTRY_URL, RegistryClient, RegistryError, RegistryRefresher,
@@ -216,6 +220,13 @@ fn the_refresher_fetches_at_start_and_stops_when_dropped() {
 
     let refresher = RegistryRefresher::start(client.clone(), host.context());
     assert!(host.http().wait_for_requests(1, Duration::from_secs(10)));
+    // The request counts as soon as it's made, and stopping cancels a fetch under way: wait for
+    // its answer to be kept first.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.cached(&host.context()).is_none() {
+        assert!(Instant::now() < deadline, "the first fetch was never kept");
+        thread::sleep(Duration::from_millis(5));
+    }
     refresher.stop();
     let requests = host.http().requests().len();
     assert_eq!(requests, 1);
