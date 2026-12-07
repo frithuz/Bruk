@@ -146,7 +146,8 @@ Project, then Show completed issues for.
 
 - **Project**: the It's a Plan project whose issues become work, picked from a pop-up of the
   projects whose work items the key can read and edit, shown by name and ref (`Marketing ·
-  acme.MKT`). Picking one saves its ref, `team.KEY`. The pop-up lists them with the server and
+  acme.MKT`), with a box at the top of a long list to narrow it by typing part of a name or ref.
+  Picking one saves its ref, `team.KEY`. The pop-up lists them with the server and
   key the project uses, its own or the pane's, and lists them again when either changes, on the
   page or on the pane. Until there's a server and a key, it says which to set first and offers
   nothing to pick; when It's a Plan can't list them (a key it rejects, a server it can't reach),

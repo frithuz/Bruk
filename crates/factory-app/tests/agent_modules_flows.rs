@@ -3372,8 +3372,8 @@ fn antigravity_chats_stream_live_context_and_token_use() {
 
 // ---- Settings › Modules -------------------------------------------------------------------
 
-/// A module with a settings pane: which of Bruk's secrets it posts with, a region, and a button
-/// that shows what the module reads back from its saved settings.
+/// A module with a settings pane: which of Bruk's secrets it posts with, a region, a data center
+/// from a long list, and a button that shows what the module reads back from its saved settings.
 struct WebhookModule;
 
 impl Module for WebhookModule {
@@ -3412,6 +3412,11 @@ impl ModuleSettingsHandler for WebhookSettings {
         } else {
             "none"
         };
+        let datacenter = saved
+            .get("datacenter")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .to_owned();
         Ok(SettingsSchema::new().with_section(
             SettingsSection::new("hook", "Webhook")
                 .with_item(Field::new(
@@ -3432,10 +3437,33 @@ impl ModuleSettingsHandler for WebhookSettings {
                     )
                     .with_default("eu"),
                 )
+                .with_item(Field::new(
+                    "datacenter",
+                    "Data center",
+                    FieldKind::Choice {
+                        options: DATA_CENTERS
+                            .iter()
+                            .map(|(value, label, group)| {
+                                let choice = SelectChoice::new(*value, *label).with_group(*group);
+                                if *value == "syd" {
+                                    choice.with_description("Closest to Oceania")
+                                } else {
+                                    choice
+                                }
+                            })
+                            .collect(),
+                        allow_custom: true,
+                    },
+                ))
                 .with_item(InfoRow::new(
                     "saved",
                     "Saved",
                     format!("region {region}, token {token}"),
+                ))
+                .with_item(InfoRow::new(
+                    "saved-datacenter",
+                    "Saved data center",
+                    format!("data center {datacenter}"),
                 ))
                 .with_item(SettingAction::new("reload", "Show Saved")),
         ))
@@ -3450,6 +3478,19 @@ impl ModuleSettingsHandler for WebhookSettings {
         Ok(SettingActionOutcome::RefreshSchema)
     }
 }
+
+/// The webhook's data centers: more than a pop-up lists without a filter box.
+const DATA_CENTERS: &[(&str, &str, &str)] = &[
+    ("fra", "Frankfurt", "Europe"),
+    ("ams", "Amsterdam", "Europe"),
+    ("lhr", "London", "Europe"),
+    ("iad", "Virginia", "Americas"),
+    ("sfo", "San Francisco", "Americas"),
+    ("yyz", "Toronto", "Americas"),
+    ("nrt", "Tokyo", "Asia Pacific"),
+    ("sin", "Singapore", "Asia Pacific"),
+    ("syd", "Sydney", "Asia Pacific"),
+];
 
 /// Puts `modules` in place of Bruk's modules, as `with_fakes` does.
 fn with_modules(modules: Vec<Arc<dyn Module>>) -> ModulesInPlace {
@@ -3582,6 +3623,206 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
         .unwrap();
     assert!(app.screen().matches("role:button[Claude]").unwrap());
     assert!(!app.screen().shows("No agents yet"));
+}
+
+/// Waits until what `app` shows passes `shown`, applying what the app draws between looks.
+fn wait_for_screen(app: &mut Headless, what: &str, shown: impl Fn(&Headless) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !shown(app) {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        app.next_change(LOOK).unwrap();
+    }
+}
+
+/// The data centers whose choices the open pop-up lists.
+fn data_centers_listed(app: &Headless) -> Vec<&'static str> {
+    DATA_CENTERS
+        .iter()
+        .map(|(value, _, _)| *value)
+        .filter(|value| {
+            app.screen()
+                .matches(&format!(
+                    "id:prefs-module-acme-webhook-setting-datacenter-option-{value}"
+                ))
+                .unwrap()
+        })
+        .collect()
+}
+
+/// A pop-up with many choices starts with a filter box that narrows it as people type, for a
+/// module's choice and for Bruk's secrets alike, and a short one has none (BRUK-200).
+#[test]
+fn a_long_pop_up_narrows_its_choices_to_what_is_typed() {
+    const REGION: &str = "id:prefs-module-acme-webhook-setting-region";
+    const CENTER: &str = "id:prefs-module-acme-webhook-setting-datacenter";
+    const FILTER: &str = "id:prefs-module-acme-webhook-setting-datacenter-filter";
+    const TOKEN: &str = "id:prefs-module-acme-webhook-setting-token";
+    const TOKEN_FILTER: &str = "id:prefs-module-acme-webhook-setting-token-filter";
+    let fake = Fake::ready();
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(WebhookModule),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    // Enough of Bruk's secrets for their pop-up to filter.
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let secrets: Vec<factory_core::SecretRecord> = [
+        "WEBHOOK_TOKEN",
+        "DEPLOY_KEY",
+        "DEPLOY_KEY_STAGING",
+        "NPM_TOKEN",
+        "PYPI_TOKEN",
+        "SENTRY_DSN",
+        "SLACK_HOOK",
+        "AWS_ACCESS_KEY",
+    ]
+    .into_iter()
+    .map(|name| {
+        let secret = factory_core::SecretRecord::new_keychain(
+            name,
+            factory_core::SecretKind::Env {
+                scope: factory_core::EnvScope::App {
+                    shared_with: factory_core::Sharing::AllProjects,
+                },
+                exposure: factory_core::Exposure::AgentAndSteps,
+            },
+            0,
+        );
+        db.insert_secret_row(&secret).unwrap();
+        secret
+    })
+    .collect();
+    drop(db);
+    let option = |field: &str, value: &str| {
+        format!("id:prefs-module-acme-webhook-setting-{field}-option-{value}")
+    };
+    let mut app = open_module_page(db_path);
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-acme-webhook", WAIT)
+        .unwrap();
+    settle_background_jobs(&mut app);
+    app.press("id:prefs-module-row-acme-webhook").unwrap();
+    app.wait_for_within("id:prefs-module-acme-webhook-setting-section-hook", WAIT)
+        .unwrap();
+    settle_background_jobs(&mut app);
+
+    // Two regions are listed as they are, with no box to filter them.
+    press_for(&mut app, REGION, &option("region", "us"));
+    assert!(app.screen().matches(&option("region", "eu")).unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:prefs-module-acme-webhook-setting-region-filter")
+            .unwrap()
+    );
+    app.press(REGION).unwrap();
+    app.wait_for_gone(&option("region", "us"), WAIT).unwrap();
+
+    // Nine data centers start with an empty filter box above them all.
+    press_for(&mut app, CENTER, FILTER);
+    assert_eq!(app.screen().input_text(FILTER).unwrap(), Some(""));
+    assert_eq!(data_centers_listed(&app).len(), DATA_CENTERS.len());
+
+    // Typing narrows them to the ones with the text in their label, value, description or group,
+    // ignoring case, under the headings of the groups still listed.
+    app.type_text(FILTER, "asia").unwrap();
+    app.wait_for_gone(&option("datacenter", "fra"), WAIT)
+        .unwrap();
+    assert_eq!(data_centers_listed(&app), ["nrt", "sin", "syd"]);
+    assert!(app.screen().shows("Asia Pacific"));
+    assert!(!app.screen().shows("Americas"));
+    for (typed, listed) in [
+        ("TORON", vec!["yyz"]),
+        ("lhr", vec!["lhr"]),
+        ("oceania", vec!["syd"]),
+        ("americas", vec!["iad", "sfo", "yyz"]),
+    ] {
+        app.clear(FILTER).unwrap();
+        app.type_text(FILTER, typed).unwrap();
+        wait_for_screen(&mut app, &format!("{typed:?} to list {listed:?}"), |app| {
+            data_centers_listed(app) == listed
+        });
+    }
+
+    // With nothing matching, the list says so, and the box for another value stays below it.
+    app.clear(FILTER).unwrap();
+    app.type_text(FILTER, "atlantis").unwrap();
+    app.wait_for_within("Nothing matches \u{201c}atlantis\u{201d}.", WAIT)
+        .unwrap();
+    assert!(data_centers_listed(&app).is_empty());
+    assert!(
+        app.screen()
+            .matches("id:prefs-module-acme-webhook-setting-datacenter-no-match")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches("id:prefs-module-acme-webhook-setting-datacenter-custom")
+            .unwrap()
+    );
+
+    // A filtered choice is picked as any choice is: saved, and the list closes.
+    app.clear(FILTER).unwrap();
+    app.type_text(FILTER, "tok").unwrap();
+    app.wait_for_gone(
+        "id:prefs-module-acme-webhook-setting-datacenter-no-match",
+        WAIT,
+    )
+    .unwrap();
+    app.press(&option("datacenter", "nrt")).unwrap();
+    app.wait_for_gone(FILTER, WAIT).unwrap();
+    app.wait_for_within("Tokyo", WAIT).unwrap();
+    let mut read_back = false;
+    for _ in 0..10 {
+        app.press("id:prefs-module-acme-webhook-setting-action-reload")
+            .unwrap();
+        if app
+            .wait_for_within("data center nrt", Duration::from_secs(1))
+            .is_ok()
+        {
+            read_back = true;
+            break;
+        }
+    }
+    assert!(
+        read_back,
+        "the module didn't read back the data center picked"
+    );
+
+    // Opened again, the filter is empty and lists every data center.
+    press_for(&mut app, CENTER, FILTER);
+    assert_eq!(app.screen().input_text(FILTER).unwrap(), Some(""));
+    assert_eq!(data_centers_listed(&app).len(), DATA_CENTERS.len());
+    // What's typed in one pop-up's filter isn't in the next one's, nor in its own once reopened.
+    app.type_text(FILTER, "syd").unwrap();
+    app.wait_for_gone(&option("datacenter", "fra"), WAIT)
+        .unwrap();
+
+    // Bruk's secrets narrow the same way, by name.
+    press_for(&mut app, TOKEN, TOKEN_FILTER);
+    assert!(!app.screen().matches(FILTER).unwrap());
+    assert_eq!(app.screen().input_text(TOKEN_FILTER).unwrap(), Some(""));
+    let listed = |app: &Headless| -> Vec<String> {
+        secrets
+            .iter()
+            .filter(|secret| app.screen().matches(&option("token", &secret.id)).unwrap())
+            .map(|secret| secret.name.clone())
+            .collect()
+    };
+    assert_eq!(listed(&app).len(), secrets.len());
+    app.type_text(TOKEN_FILTER, "deploy").unwrap();
+    wait_for_screen(&mut app, "the deploy keys alone to be listed", |app| {
+        listed(app) == ["DEPLOY_KEY", "DEPLOY_KEY_STAGING"]
+    });
+    let staging = &secrets[2];
+    app.press(&option("token", &staging.id)).unwrap();
+    app.wait_for_gone(TOKEN_FILTER, WAIT).unwrap();
+    app.wait_for_within("DEPLOY_KEY_STAGING", WAIT).unwrap();
+
+    // And the data centers, opened again, list them all.
+    press_for(&mut app, CENTER, FILTER);
+    assert_eq!(app.screen().input_text(FILTER).unwrap(), Some(""));
+    assert_eq!(data_centers_listed(&app).len(), DATA_CENTERS.len());
 }
 
 /// How many agents Project Settings › Providers lists under Available accounts.

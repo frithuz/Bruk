@@ -13,9 +13,15 @@
 //! Test ids start with the form's prefix: `<prefix>-<field>` is a field's control (its switch,
 //! pop-up button or text box), `<prefix>-<field>-save` saves typed text,
 //! `<prefix>-<field>-option-<value>` is a choice (for a secret picker, the value is the secret's
-//! reference), `<prefix>-<field>-none` clears a secret picker, `<prefix>-<field>-manage` opens
-//! Bruk's secrets, `<prefix>-action-<id>` a button, `<prefix>-notice-<id>` a callout,
-//! `<prefix>-info-<id>` a read-only row and `<prefix>-section-<id>` a section.
+//! reference), `<prefix>-<field>-filter` the box that narrows a long pop-up's choices and
+//! `<prefix>-<field>-no-match` what it says when none match, `<prefix>-<field>-none` clears a
+//! secret picker, `<prefix>-<field>-manage` opens Bruk's secrets, `<prefix>-action-<id>` a
+//! button, `<prefix>-notice-<id>` a callout, `<prefix>-info-<id>` a read-only row and
+//! `<prefix>-section-<id>` a section.
+//!
+//! A pop-up with [`FILTER_FROM`] choices or more starts with a filter box: typing narrows it to
+//! the choices with the text in their label, value, description or group, ignoring case. It is
+//! empty each time the pop-up opens.
 //!
 //! A secret picker lists the secrets the caller passes to [`SettingsForm::secret_choices`] (their
 //! names only: the form never sees a secret's value), and keeps the reference of the one picked.
@@ -31,13 +37,16 @@ use nsh_base::{button, input};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
 use serde_json::Value;
 
-/// What a settings form keeps between redraws: text being typed, which pop-up is open, and which
-/// destructive button is waiting for confirmation. Create it once, outside anything drawn again.
+/// What a settings form keeps between redraws: text being typed, which pop-up is open and what
+/// its filter box holds, and which destructive button is waiting for confirmation. Create it
+/// once, outside anything drawn again.
 #[derive(Clone, Copy)]
 pub struct SettingsFormState {
     drafts: Signal<BTreeMap<String, String>>,
     errors: Signal<BTreeMap<String, String>>,
     open_choice: Signal<Option<String>>,
+    /// What's typed in the open pop-up's filter box: one pop-up is open at a time.
+    choice_filter: Signal<String>,
     confirming: Signal<Option<String>>,
 }
 
@@ -47,6 +56,7 @@ impl SettingsFormState {
             drafts: signal(BTreeMap::new()),
             errors: signal(BTreeMap::new()),
             open_choice: signal(None),
+            choice_filter: signal(String::new()),
             confirming: signal(None),
         }
     }
@@ -57,6 +67,10 @@ impl Default for SettingsFormState {
         Self::new()
     }
 }
+
+/// How many choices a pop-up has before it starts with a filter box. Shorter ones, such as a
+/// sign-in method or an effort level, are read at a glance.
+pub const FILTER_FROM: usize = 8;
 
 type OnChange = Rc<dyn Fn(&str, Option<Value>)>;
 type OnAction = Rc<dyn Fn(&str)>;
@@ -391,20 +405,13 @@ impl SettingsForm {
             );
         let open = self.state.open_choice;
         let key = self.key(&field.id);
-        let toggle_key = key.clone();
         // Nothing to choose and nothing to type: the field's description says why.
         let nothing_to_choose = options.is_empty() && !allow_custom;
         let pop_up = button()
             .test_id(&self.id(&field.id))
             .accessibility_label(field.label.clone())
             .disabled(self.disabled || nothing_to_choose)
-            .on_press(move || {
-                if open.get().as_deref() == Some(toggle_key.as_str()) {
-                    open.set(None);
-                } else {
-                    open.set(Some(toggle_key.clone()));
-                }
-            })
+            .on_press(self.toggle_pop_up(key.clone()))
             .flex_row()
             .items_center()
             .gap(px(6.0))
@@ -453,22 +460,8 @@ impl SettingsForm {
             .border_1()
             .border_color(palette::border_color())
             .bg(palette::card_inset_bg())
-            .overflow_hidden();
-        for (group, members) in grouped(options) {
-            if let Some(group) = group {
-                list = list.child(
-                    view().px(px(12.0)).pt(px(8.0)).pb(px(4.0)).child(
-                        text(group)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_muted()),
-                    ),
-                );
-            }
-            for option in members {
-                list = list.child(self.option_row(field, option, option.value == current));
-            }
-        }
+            .overflow_hidden()
+            .child(self.option_rows(field, options.to_vec(), current));
         if allow_custom {
             let key = self.key(&format!("{}#custom", field.id));
             let drafts = self.state.drafts;
@@ -543,6 +536,97 @@ impl SettingsForm {
             );
         }
         list.into_element()
+    }
+
+    /// What a pop-up's button does: opens the pop-up `key` with an empty filter, or closes it when
+    /// it's open.
+    fn toggle_pop_up(&self, key: String) -> impl Fn() + 'static {
+        let open = self.state.open_choice;
+        let filter = self.state.choice_filter;
+        move || {
+            if open.get().as_deref() == Some(key.as_str()) {
+                open.set(None);
+            } else {
+                filter.set(String::new());
+                open.set(Some(key.clone()));
+            }
+        }
+    }
+
+    /// A pop-up's choices under their groups' headings, a check beside `current`. With
+    /// [`FILTER_FROM`] or more, a filter box above them narrows them as people type, and says so
+    /// when none match.
+    fn option_rows(
+        self: &Rc<Self>,
+        field: &Field,
+        options: Vec<SelectChoice>,
+        current: &str,
+    ) -> AnyElement {
+        if options.len() < FILTER_FROM {
+            let all: Vec<&SelectChoice> = options.iter().collect();
+            return view()
+                .child(self.grouped_rows(field, &all, current))
+                .into_element();
+        }
+        let filter = self.state.choice_filter;
+        let form = self.clone();
+        let field_for_rows = field.clone();
+        let current = current.to_owned();
+        let no_match_id = self.id(&format!("{}-no-match", field.id));
+        view()
+            .child(
+                view().px(px(12.0)).pt(px(8.0)).pb(px(4.0)).child(
+                    text_box(self.id(&format!("{}-filter", field.id)))
+                        .value(move || filter.get())
+                        .on_change(move |typed: &str| filter.set(typed.to_owned()))
+                        .placeholder("Filter")
+                        .auto_focus(true),
+                ),
+            )
+            .child(dynamic(move || {
+                let typed = filter.get();
+                let shown = matching(&options, &typed);
+                if shown.is_empty() {
+                    return view()
+                        .test_id(&no_match_id)
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .child(
+                            text(format!("Nothing matches \u{201c}{}\u{201d}.", typed.trim()))
+                                .text_size(px(12.0))
+                                .text_color(palette::text_muted()),
+                        )
+                        .into_element();
+                }
+                form.grouped_rows(&field_for_rows, &shown, &current)
+            }))
+            .into_element()
+    }
+
+    /// `options` under their groups' headings, a check beside `current`.
+    fn grouped_rows(
+        self: &Rc<Self>,
+        field: &Field,
+        options: &[&SelectChoice],
+        current: &str,
+    ) -> AnyElement {
+        let mut rows = view();
+        for (group, members) in grouped(options) {
+            if let Some(group) = group {
+                rows = rows.child(
+                    view().px(px(12.0)).pt(px(8.0)).pb(px(4.0)).child(
+                        text(group)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_muted()),
+                    ),
+                );
+            }
+            for option in members {
+                rows = rows.child(self.option_row(field, option, option.value == current));
+            }
+        }
+        rows.into_element()
     }
 
     /// One option of a pop-up list: a check beside the chosen one, its label, its description.
@@ -630,18 +714,11 @@ impl SettingsForm {
         };
         let open = self.state.open_choice;
         let key = self.key(&field.id);
-        let toggle_key = key.clone();
         let pop_up = button()
             .test_id(&self.id(&field.id))
             .accessibility_label(field.label.clone())
             .disabled(self.disabled)
-            .on_press(move || {
-                if open.get().as_deref() == Some(toggle_key.as_str()) {
-                    open.set(None);
-                } else {
-                    open.set(Some(toggle_key.clone()));
-                }
-            })
+            .on_press(self.toggle_pop_up(key.clone()))
             .flex_row()
             .items_center()
             .gap(px(6.0))
@@ -698,21 +775,7 @@ impl SettingsForm {
                 ),
             );
         }
-        for (group, members) in grouped(&self.secret_choices) {
-            if let Some(group) = group {
-                list = list.child(
-                    view().px(px(12.0)).pt(px(8.0)).pb(px(4.0)).child(
-                        text(group)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_muted()),
-                    ),
-                );
-            }
-            for option in members {
-                list = list.child(self.option_row(field, option, option.value == current));
-            }
-        }
+        list = list.child(self.option_rows(field, self.secret_choices.clone(), current));
         if !current.is_empty() && !field.required {
             let on_change = self.on_change.clone();
             let id = field.id.clone();
@@ -972,14 +1035,39 @@ impl SettingsForm {
     }
 }
 
+/// The options with `typed` in their label, value, description or group, ignoring case and the
+/// spaces around it; all of them while nothing is typed.
+fn matching<'a>(options: &'a [SelectChoice], typed: &str) -> Vec<&'a SelectChoice> {
+    let typed = typed.trim().to_lowercase();
+    options
+        .iter()
+        .filter(|option| {
+            typed.is_empty()
+                || [
+                    Some(&option.label),
+                    Some(&option.value),
+                    option.description.as_ref(),
+                    option.group.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|text| text.to_lowercase().contains(&typed))
+        })
+        .collect()
+}
+
 /// `options` by group, in the order each group first appears, ungrouped options first.
-fn grouped(options: &[SelectChoice]) -> Vec<(Option<String>, Vec<&SelectChoice>)> {
+fn grouped<'a>(options: &[&'a SelectChoice]) -> Vec<(Option<String>, Vec<&'a SelectChoice>)> {
     let mut groups: Vec<(Option<String>, Vec<&SelectChoice>)> = Vec::new();
-    let ungrouped: Vec<&SelectChoice> = options.iter().filter(|o| o.group.is_none()).collect();
+    let ungrouped: Vec<&SelectChoice> = options
+        .iter()
+        .copied()
+        .filter(|o| o.group.is_none())
+        .collect();
     if !ungrouped.is_empty() {
         groups.push((None, ungrouped));
     }
-    for option in options.iter().filter(|o| o.group.is_some()) {
+    for option in options.iter().copied().filter(|o| o.group.is_some()) {
         match groups.iter_mut().find(|(group, _)| *group == option.group) {
             Some((_, members)) => members.push(option),
             None => groups.push((option.group.clone(), vec![option])),
@@ -1342,4 +1430,67 @@ pub fn notice_banner(notice: &Notice, test_id: &str) -> impl IntoElement {
         .bg(palette::card_inset_bg())
         .child(icon)
         .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn values(options: &[&SelectChoice]) -> Vec<String> {
+        options.iter().map(|option| option.value.clone()).collect()
+    }
+
+    #[test]
+    fn a_filter_matches_the_label_value_description_or_group_ignoring_case() {
+        let options = [
+            SelectChoice::new("acme.MKT", "Marketing"),
+            SelectChoice::new("acme.OPS", "Operations").with_description("On call"),
+            SelectChoice::new("sonnet", "Sonnet").with_group("Older models"),
+            SelectChoice::new("opus", "Opus"),
+        ];
+        for (typed, expected) in [
+            ("", vec!["acme.MKT", "acme.OPS", "sonnet", "opus"]),
+            ("   ", vec!["acme.MKT", "acme.OPS", "sonnet", "opus"]),
+            // The label, whatever its case, and with spaces around what's typed.
+            ("market", vec!["acme.MKT"]),
+            (" OPUS ", vec!["opus"]),
+            // The value.
+            ("acme.", vec!["acme.MKT", "acme.OPS"]),
+            ("mkt", vec!["acme.MKT"]),
+            // The description and the group.
+            ("on call", vec!["acme.OPS"]),
+            ("older", vec!["sonnet"]),
+            // Text inside a word, in any of them.
+            ("on", vec!["acme.OPS", "sonnet"]),
+            ("nothing like it", vec![]),
+        ] {
+            assert_eq!(values(&matching(&options, typed)), expected, "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn grouped_lists_ungrouped_options_first_then_each_group_where_it_first_comes() {
+        let options = [
+            SelectChoice::new("a", "A").with_group("Later"),
+            SelectChoice::new("b", "B"),
+            SelectChoice::new("c", "C").with_group("Earlier"),
+            SelectChoice::new("d", "D").with_group("Later"),
+        ];
+        let all: Vec<&SelectChoice> = options.iter().collect();
+        let groups: Vec<(Option<String>, Vec<String>)> = grouped(&all)
+            .into_iter()
+            .map(|(group, members)| (group, values(&members)))
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                (None, vec!["b".to_owned()]),
+                (
+                    Some("Later".to_owned()),
+                    vec!["a".to_owned(), "d".to_owned()]
+                ),
+                (Some("Earlier".to_owned()), vec!["c".to_owned()]),
+            ]
+        );
+    }
 }

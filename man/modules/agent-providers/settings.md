@@ -9,7 +9,9 @@ never depends on Bruk's UI. A schema has sections, and a section has:
   be required, and be shown only when a
   `FieldCondition` on other fields holds. A `Choice`'s options can carry a `description`, shown
   beside the label (what the option costs, say), and a `group` to be listed under; with
-  `allow_custom` people can also type a value the list doesn't have.
+  `allow_custom` people can also type a value the list doesn't have. A pop-up of eight options
+  or more starts with a filter box: typing narrows it to the options with the text in their
+  label, value, description or group.
 - `InfoRow`s: read-only values, such as the Node.js version and path the Codex module found.
 - `Notice`s: callouts, such as the caveats on Antigravity's settings page.
 - `SettingAction`s: buttons, such as Codex's *Re-detect*. Pressing one calls

@@ -71,7 +71,8 @@ A `FieldKind::SecretPicker` field lets people pick one of the secrets Bruk keeps
 Secrets: the app's "Agent and steps" secrets and its GitHub tokens) from a list of their names, so
 an API key is never typed into, or shown on, the module's page. The list groups them as *App
 secrets* and *GitHub tokens*, with *Manage Secrets…* to open Settings › Secrets, and a field
-whose secret was deleted says *Secret not found*. The field's value is the picked secret's
+whose secret was deleted says *Secret not found*. With eight secrets or more, the list starts with
+a box that narrows it as people type a name. The field's value is the picked secret's
 reference, an opaque string; read the secret it stands for when it's needed:
 
 ```rust
