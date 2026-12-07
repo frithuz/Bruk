@@ -94,12 +94,24 @@ pub fn run_form_issue_search(name: &str) -> String {
     run_form().with(|form| form.issue_searches.get(name).cloned().unwrap_or_default())
 }
 
-/// Narrows the issue pick of the input `name` to issues whose number or title has `search`.
+/// Narrows the issue pick of the input `name` to issues whose number, key (`MKT-12`) or title has
+/// `search`.
 pub fn set_run_form_issue_search(name: &str, search: &str) {
     let (name, search) = (name.to_owned(), search.to_owned());
     run_form().update(|form| {
         form.issue_searches.insert(name, search);
     });
+}
+
+/// Whether `issue` is among those Run…'s issue pick lists for `search`, in lower case and
+/// trimmed: its number starts with it (`#` before it or not), so does the key its source names
+/// it by (`mkt-1` finds `MKT-12`), or its title has it.
+pub(crate) fn issue_matches_search(issue: &Issue, search: &str) -> bool {
+    let number = search.trim_start_matches('#');
+    number.is_empty()
+        || issue.number.to_string().starts_with(number)
+        || (issue.key.is_some() && issue.reference().to_lowercase().starts_with(search))
+        || issue.title.to_lowercase().contains(number)
 }
 
 /// The selected project's issues the issue pick of the input `name` lists: those the work queue
@@ -112,14 +124,9 @@ pub fn run_form_issues(name: &str) -> Vec<Issue> {
         queues().with(|queues| {
             let project = core.selected_project_name();
             let known = queues.queue_for_name(core, &project).known_issues();
-            let search = search.trim_start_matches('#');
             let mut listed: Vec<Issue> = known
                 .iter()
-                .filter(|issue| {
-                    search.is_empty()
-                        || issue.number.to_string().starts_with(search)
-                        || issue.title.to_lowercase().contains(search)
-                })
+                .filter(|issue| issue_matches_search(issue, &search))
                 .take(ISSUES_LISTED)
                 .cloned()
                 .collect();

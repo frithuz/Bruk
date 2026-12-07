@@ -322,6 +322,10 @@ pub struct WorkflowRunRequest {
     pub catalog: BrukCatalog,
     pub inputs: BTreeMap<String, String>,
     pub issue_number: Option<u32>,
+    /// The key the run's issue's source names it by
+    /// ([`Issue::key`](factory_module_api::issues::Issue::key), `MKT-12`), which the issue steps
+    /// name it by. `None` names it `#<number>`.
+    pub issue_key: Option<String>,
     /// The project's issue source (`issues.backend`), which the issue steps comment on, label
     /// and move the run's issue through. `None` when the run has none to reach (Demo Mode's
     /// sample projects, which Bruk doesn't keep).
@@ -4053,6 +4057,7 @@ mod tests {
             catalog: BrukCatalog::builtin_only(),
             inputs: BTreeMap::new(),
             issue_number: None,
+            issue_key: None,
             issue_source: None,
             github_repo: None,
             github_auth: None,
@@ -4576,6 +4581,63 @@ mod tests {
         );
         assert_eq!(previews[2].0, RunStepStatus::Failed);
         assert!(previews[2].1.contains("not found"), "{previews:?}");
+    }
+
+    /// An issue its source names by a key is named by it in what the issue steps say they did.
+    #[test]
+    fn issue_steps_name_the_issue_by_its_source_key() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut req = tool_only_request(
+            &repo,
+            vec![
+                WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+                    id: "comment".to_owned(),
+                    name: "Comment".to_owned(),
+                    body: "Working on it".to_owned(),
+                    on_failure: None,
+                }),
+                WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
+                    id: "done".to_owned(),
+                    name: "Done".to_owned(),
+                    add_labels: Vec::new(),
+                    remove_labels: vec!["agent-ready".to_owned()],
+                    status: Some("closed".to_owned()),
+                    on_failure: None,
+                }),
+                WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
+                    id: "label".to_owned(),
+                    name: "Label".to_owned(),
+                    add_labels: vec!["triage".to_owned()],
+                    remove_labels: Vec::new(),
+                    status: None,
+                    on_failure: None,
+                }),
+            ],
+            temp.path().join("rt"),
+        );
+        let issues = fake_issues(None, None);
+        let _host = with_issue_source(&mut req, temp.path(), Arc::clone(&issues));
+        req.issue_key = Some("MKT-7".to_owned());
+        let events = run_to_end(req);
+
+        assert_eq!(run_status(&events), Some(RunExecutionState::Succeeded));
+        let previews: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::StepFinished { output_preview, .. } => Some(output_preview.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            previews,
+            [
+                "Posted comment on MKT-7 in Tracker",
+                "Updated MKT-7 in Tracker and moved it to 'closed'",
+                "Updated labels on MKT-7 in Tracker",
+            ]
+        );
     }
 
     #[test]

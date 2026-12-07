@@ -207,7 +207,7 @@ fn issue_input(prefix: &'static str, spec: &WorkflowInputSpec) -> impl IntoEleme
                 list = list.child(
                     button()
                         .test_id(&format!("{prefix}-run-issue-{name}-{number}"))
-                        .accessibility_label(format!("#{number} {}", issue.title))
+                        .accessibility_label(format!("{} {}", issue.reference(), issue.title))
                         .on_press(move || {
                             let picked = store::run_form_value(&input_name) == number;
                             let value = if picked { "" } else { number.as_str() };
@@ -235,7 +235,7 @@ fn issue_input(prefix: &'static str, spec: &WorkflowInputSpec) -> impl IntoEleme
                             }
                         })
                         .child(
-                            text(format!("#{}", issue.number))
+                            text(issue.reference())
                                 .flex_shrink_0()
                                 .text_size(px(11.5))
                                 .tabular_nums()

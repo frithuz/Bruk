@@ -3,6 +3,7 @@
 
 use std::{sync::Arc, time::Instant};
 
+use factory_module_api::issues::issue_reference;
 use factory_workflows::{
     definitions::{CommentOnIssueStepDef, SetIssueStatusStepDef},
     node_path::NodePath,
@@ -60,7 +61,13 @@ fn comment_on_issue(
                     &body,
                     env.control.agent_cancel(),
                 )
-                .map(|()| format!("Posted comment on #{issue_no} in {}", source.name))
+                .map(|()| {
+                    format!(
+                        "Posted comment on {} in {}",
+                        run_issue(env, issue_no),
+                        source.name
+                    )
+                })
                 .map_err(|err| RunnerError::Process(env.redactor.redact(&err.to_string())))
             }),
         _ => Ok(format!("Comment prepared (no linked issue): {body}")),
@@ -137,12 +144,13 @@ fn set_issue_status(
                     failures.push(format!("couldn't move it to '{status}': {err}"));
                 }
                 if failures.is_empty() {
+                    let issue = run_issue(env, issue_no);
                     Ok(match &status {
                         Some(status) => format!(
-                            "Updated #{issue_no} in {} and moved it to '{status}'",
+                            "Updated {issue} in {} and moved it to '{status}'",
                             source.name
                         ),
-                        None => format!("Updated labels on #{issue_no} in {}", source.name),
+                        None => format!("Updated labels on {issue} in {}", source.name),
                     })
                 } else {
                     Err(RunnerError::Process(
@@ -155,6 +163,12 @@ fn set_issue_status(
 
     finish_issue_step(env, step_index, node_path, started, outcome)?;
     Ok(StepOutput::default())
+}
+
+/// How the run's issue, numbered `issue_no`, is named: its source's key (`MKT-12`), or else
+/// `#<number>`.
+fn run_issue(env: &StepEnv<'_>, issue_no: u32) -> String {
+    issue_reference(issue_no, env.request.issue_key.as_deref())
 }
 
 /// The host that provides the run's issue source, telling the step's transcript while it waits

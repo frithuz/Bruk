@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use factory_config::{FailedRun, ProjectSettings};
 use factory_github::{QueueRunOutcome, issue_input_values, issue_task_prompt, one_line};
-use factory_module_api::issues::Issue;
+use factory_module_api::issues::{Issue, issue_reference};
 use factory_runner::{
     GateDecision, RunAccess, RunHoldReport, RunnerEvent, SubagentSettings, WorkflowRunRequest,
     spawn_workflow_run,
@@ -119,6 +119,8 @@ pub(crate) struct RunStart {
     issues: Vec<(String, Issue)>,
     /// The run's issue: the one its workflow's issue input got.
     pub(crate) issue_number: Option<u32>,
+    /// The key the run's issue's source names it by ([`Issue::key`], `MKT-12`), when it has one.
+    pub(crate) issue_key: Option<String>,
     /// The run's title: its issue's title, or else its workflow's name.
     pub(crate) task: String,
 }
@@ -128,29 +130,25 @@ impl RunStart {
     pub(crate) fn again(
         inputs: BTreeMap<String, String>,
         issue_number: Option<u32>,
+        issue_key: Option<String>,
         task: &str,
     ) -> Self {
         Self {
             inputs,
             issues: Vec::new(),
             issue_number,
+            issue_key,
             task: task.to_owned(),
         }
     }
 
     /// The run's inputs, as its steps read them, its issues being from `source` (`GitHub
     /// Issues`). Each issue input gives its issue as an agent reads it, quoting what whoever
-    /// opened the issue wrote, and its number, title and body ([`issue_input_values`]).
+    /// opened the issue wrote, and its number, key, title and body ([`issue_input_values`]).
     pub(crate) fn inputs(&self, source: &str) -> BTreeMap<String, String> {
         let mut inputs = self.inputs.clone();
         for (name, issue) in &self.issues {
-            inputs.extend(issue_input_values(
-                name,
-                source,
-                issue.number,
-                &issue.title,
-                &issue.body,
-            ));
+            inputs.extend(issue_input_values(name, source, issue));
         }
         inputs
     }
@@ -161,7 +159,8 @@ impl RunStart {
 /// by number. A required input without a default has to be given, an issue input an issue the
 /// project knows, and intake's issue only goes to a workflow an issue can run. Text given for an
 /// input the workflow doesn't declare goes nowhere. Every run gets `run.title`: `Issue #N:
-/// <title>` for its issue, or else the workflow's name.
+/// <title>` for its issue (`Issue MKT-12: <title>` for one its source names by a key), or else
+/// the workflow's name.
 pub(crate) fn resolve_run_inputs(
     workflow: &WorkflowDef,
     given: RunInputs,
@@ -186,6 +185,7 @@ pub(crate) fn resolve_run_inputs(
         inputs: BTreeMap::new(),
         issues: Vec::new(),
         issue_number: None,
+        issue_key: None,
         task: workflow.name.clone(),
     };
     let mut missing = Vec::new();
@@ -213,6 +213,7 @@ pub(crate) fn resolve_run_inputs(
         };
         if workflow.issue_input() == Some(name.as_str()) {
             start.issue_number = Some(found.number);
+            start.issue_key = found.key.clone();
             start.task = one_line(&found.title);
         }
         start.issues.push((name.clone(), found));
@@ -224,7 +225,11 @@ pub(crate) fn resolve_run_inputs(
         });
     }
     let run_title = match start.issue_number {
-        Some(number) => format!("Issue #{number}: {}", start.task),
+        Some(number) => format!(
+            "Issue {}: {}",
+            issue_reference(number, start.issue_key.as_deref()),
+            start.task
+        ),
         None => workflow.name.clone(),
     };
     start
@@ -245,7 +250,7 @@ fn inputs_runs_had(
         Some(number) => {
             inputs.insert(
                 "prompt".to_owned(),
-                issue_task_prompt(source, number, task, ""),
+                issue_task_prompt(source, &issue_reference(number, None), task, ""),
             );
             inputs.insert(
                 factory_workflows::RUN_TITLE_INPUT.to_owned(),
@@ -571,6 +576,7 @@ fn run_request(
         catalog,
         inputs,
         issue_number,
+        issue_key: start.issue_key.clone(),
         issue_source,
         github_repo,
         github_auth: None,
@@ -650,7 +656,24 @@ pub(crate) fn held_run_start(
     } else {
         record.inputs.clone()
     };
-    RunStart::again(inputs, record.issue_number, &record.task)
+    RunStart::again(
+        inputs,
+        record.issue_number,
+        held_issue_key(record),
+        &record.task,
+    )
+}
+
+/// The key held run `record`'s issue was named by when the run started: what its workflow's
+/// issue input gave as `<name>.key`, unless that was `#<number>`.
+pub(crate) fn held_issue_key(record: &HeldRunRecord) -> Option<String> {
+    let number = record.issue_number?;
+    let name = record.workflow.issue_input()?;
+    record
+        .inputs
+        .get(&format!("{name}.key"))
+        .filter(|key| **key != issue_reference(number, None))
+        .cloned()
 }
 
 /// Goes on with held run `held` from where it stopped, in its own checkout and with what its
@@ -742,6 +765,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
         view: resumed_view,
     } = launch;
     let issue_number = request.issue_number;
+    let issue_key = request.issue_key.clone();
     let held_workflow = request.workflow.clone();
     let held_inputs = request.inputs.clone();
     let resume = request.resume.clone();
@@ -1203,7 +1227,10 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     McpProblemContext {
                                         project_name: &proj_name,
                                         context_label: wf_name.clone(),
-                                        where_label: format!("Issue #{issue_no}"),
+                                        where_label: format!(
+                                            "Issue {}",
+                                            issue_reference(issue_no, issue_key.as_deref())
+                                        ),
                                         run_number,
                                         provider: default_provider(),
                                     },

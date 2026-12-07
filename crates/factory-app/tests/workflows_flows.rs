@@ -1846,7 +1846,8 @@ mod its_a_plan {
             "{sent:?}"
         );
 
-        // The open issues wait in the Work Queue, and #11, completed yesterday, shows in Done.
+        // The open issues wait in the Work Queue, and MKT-11, completed yesterday, shows in Done,
+        // each named as It's a Plan names it (BRUK-196).
         settle_background_jobs(&mut app);
         app.press("id:sidebar-work-queue-1").unwrap();
         app.wait_for_within("id:wq-card-12", WAIT).unwrap();
@@ -1854,6 +1855,10 @@ mod its_a_plan {
         assert!(app.screen().shows("Issue 12"));
         assert!(app.screen().shows("Issue 14"));
         assert!(app.screen().matches("id:wq-card-11").unwrap());
+        for key in ["MKT-11", "MKT-12", "MKT-14"] {
+            assert!(app.screen().shows(key), "{key}");
+        }
+        assert!(!app.screen().shows("#12"));
         let completed_day = (chrono::Utc::now() - chrono::Duration::days(1))
             .format("%b %-d")
             .to_string();
@@ -1866,7 +1871,7 @@ mod its_a_plan {
         app.press("id:wq-card-12").unwrap();
         app.wait_for_within("Bruk will update the issue", WAIT)
             .unwrap();
-        assert!(app.screen().shows("acme.MKT #12"));
+        assert!(app.screen().shows("acme.MKT MKT-12"));
         assert!(app.screen().shows("Open on It's a Plan"));
         assert!(!shows_starting(&mut app, "Link the pull request"));
 

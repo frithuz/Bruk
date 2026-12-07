@@ -100,7 +100,13 @@ Bruk calls them from worker threads while the module is on, holding the module b
 be turned off under a sync. Errors are shown to people with the secrets the module read removed.
 An `Issue` has a number below `ISSUE_NUMBER_LIMIT` (Bruk calls it `#<number>`, and leaves out an
 issue whose number isn't), a URL, labels, assignees, the author and milestone, comment count and
-dates, and `author_trusted`: whether whoever opened it has a say over the project. Projects can
+dates, and `author_trusted`: whether whoever opened it has a say over the project. Since API 0.4,
+a tracker that names its issues otherwise sets `key` (`Issue::with_key("MKT-12")`), and Bruk
+names the issue by it wherever it would say `#<number>`: in the Work Queue, in Run… (where
+searching for it finds the issue), in the prompt an agent gets, in run titles and in
+`{{ inputs.<name>.key }}`. It goes into the agent's prompt, so it has to be one word: at most
+`ISSUE_KEY_MAX_CHARS` (64) letters, digits and `-_.:/#`. Bruk names an issue whose key isn't such
+a word `#<number>`, as it does one without a key. Projects can
 queue only trusted authors' issues, since anyone who can open an issue writes what the agent reads.
 Since API 0.4, the descriptor names those people in your words:
 `with_trusted_authors("board members")`, a plural noun phrase in lower case (`"trusted authors"`

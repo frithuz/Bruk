@@ -243,6 +243,7 @@ fn request(
         catalog: BrukCatalog::builtin_only(),
         inputs: BTreeMap::new(),
         issue_number: Some(12),
+        issue_key: None,
         issue_source: None,
         github_repo: None,
         github_auth: None,

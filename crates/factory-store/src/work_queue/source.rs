@@ -51,6 +51,12 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
     let Some((source, project)) = job else {
         return;
     };
+    let issue = queues().with_untracked(|queues| {
+        queues.work_queues.get(project_name).map_or_else(
+            || format!("#{issue_number}"),
+            |queue| queue.issue_reference(issue_number),
+        )
+    });
     let slot = module_host_slot();
     run_in_background(
         move || {
@@ -76,7 +82,7 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
                 let verb = if add { "add" } else { "remove" };
                 shell().update(|shell| {
                     shell.status_message = Some(format!(
-                        "Could not {verb} '{AGENT_WORKING_LABEL}' label on #{issue_number}: {err}"
+                        "Could not {verb} '{AGENT_WORKING_LABEL}' label on {issue}: {err}"
                     ));
                 });
             }
@@ -164,8 +170,9 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                                 Some(imported) => {
                                     queues.work_queue_selected_issue = Some(imported.issue_number);
                                     format!(
-                                        "Synced {slug} — queued #{} {}",
-                                        imported.issue_number, imported.title
+                                        "Synced {slug} — queued {} {}",
+                                        imported.reference(),
+                                        imported.title
                                     )
                                 }
                                 None => format!("Synced {slug} — work queue is up to date"),

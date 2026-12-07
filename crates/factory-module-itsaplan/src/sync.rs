@@ -76,6 +76,8 @@ pub(crate) type DetailsCache = HashMap<u64, Details>;
 #[derive(Debug, Clone)]
 struct Listed {
     number: u64,
+    /// What people know it as (`MKT-12`).
+    identifier: Option<String>,
     title: String,
     /// Its column's state type and name.
     state: String,
@@ -102,6 +104,7 @@ impl Listed {
         let column = item["columnId"].as_u64().and_then(|id| setup.column(id));
         Some(Self {
             number,
+            identifier: text(&item["identifier"]),
             title: item["title"].as_str().unwrap_or_default().trim().to_owned(),
             state: column
                 .map(|column| column.state.clone())
@@ -461,6 +464,15 @@ impl Sync<'_> {
             .then_some(issue)
     }
 
+    /// What people know `listed` as: its `identifier`, or else the project's key and its number
+    /// (`MKT-12`), as It's a Plan names it.
+    fn identifier(&self, listed: &Listed) -> String {
+        listed
+            .identifier
+            .clone()
+            .unwrap_or_else(|| format!("{}-{}", self.setup.key, listed.number))
+    }
+
     fn issue(&self, listed: &Listed, details: Option<&Details>) -> Issue {
         let server = self.client.server();
         let mut issue = Issue::new(
@@ -477,6 +489,7 @@ impl Sync<'_> {
                 .map(str::to_owned),
         )
         .with_comments_count(0)
+        .with_key(self.identifier(listed))
         .with_author_trusted(details.is_some_and(|details| {
             self.trusted
                 .covers(self.setup, details.created_by.as_deref(), details.synced)

@@ -155,7 +155,9 @@ With no server or key at either level, it says which is missing and where to set
 
 A sync lists the issues in the project's open columns, those whose state is backlog, unstarted or
 started, oldest first and up to 1000, and the issues completed within **Show completed issues
-for**, which show in Done. Canceled issues don't sync. Besides the standard qualifiers, Search
+for**, which show in Done. Canceled issues don't sync. Bruk names each issue as It's a Plan does,
+`MKT-12` rather than `#12`: on its Work Queue card and in Unmatched, in **Run…**, in what the
+agent is told to work on, in the run's title and in what the issue steps report. Besides the standard qualifiers, Search
 filters take It's a Plan's own: `state:` narrows the open columns to one state (`state:started`),
 and `column:`, `type:`, `priority:` and `delegate:` narrow by column, issue type, priority
 (`none` for issues without one) and the AI agent an issue is delegated to. Only It's a Plan can

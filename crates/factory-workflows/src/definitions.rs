@@ -685,11 +685,13 @@ pub const TRIGGERS_DO_NOTHING: &str = "Its file has `triggers:`, which does noth
 pub const ISSUE_INPUT_TYPE: &str = "issue";
 
 /// What an input of type `issue` named `<name>` gives besides the issue itself:
-/// `{{ inputs.<name>.number }}`, `.title` and `.body`.
-pub const ISSUE_INPUT_FIELDS: &[&str] = &["number", "title", "body"];
+/// `{{ inputs.<name>.number }}`, `.key` (how Bruk names the issue: its source's key, as
+/// `MKT-12`, or else `#<number>`), `.title` and `.body`.
+pub const ISSUE_INPUT_FIELDS: &[&str] = &["number", "key", "title", "body"];
 
 /// The run input every run gets whatever its workflow declares: the run's title, `Issue #N:
-/// <title>` for a run for an issue and the workflow's name otherwise.
+/// <title>` (`Issue MKT-12: <title>` for an issue its source names by a key) for a run for an
+/// issue and the workflow's name otherwise.
 pub const RUN_TITLE_INPUT: &str = "run.title";
 
 /// Typed input parameter declaration on a workflow or composite.
@@ -3825,7 +3827,7 @@ fn check_workflow_shell_steps(workflow: &WorkflowDef) -> Result<(), CatalogError
 }
 
 /// Whether `key`, an input a step of `workflow` reads (`inputs.<key>`), is one it has: one it
-/// declares, `run.title`, an issue input's `.number`, `.title` or `.body`, or one of
+/// declares, `run.title`, an issue input's `.number`, `.key`, `.title` or `.body`, or one of
 /// `step_inputs`, an agent step's own.
 fn reads_declared_input(
     workflow: &WorkflowDef,
@@ -6731,8 +6733,8 @@ steps:
     }
 
     /// A step that reads an input its workflow doesn't declare reads nothing, so Validate reports
-    /// it. Declared inputs, `run.title`, an issue input's number, title and body, and an agent
-    /// step's own inputs in its prompt are fine.
+    /// it. Declared inputs, `run.title`, an issue input's number, key, title and body, and an
+    /// agent step's own inputs in its prompt are fine.
     #[test]
     fn validate_reports_references_to_inputs_the_workflow_does_not_declare() {
         let temp = TempDir::new().unwrap();
@@ -6745,7 +6747,7 @@ steps:
                 "  - kind: agent_task\n    id: plan\n    name: Plan\n    inputs:\n      focus: \"{{ inputs.target }}\"\n",
                 "    prompt: \"{{ inputs.bug }} {{ inputs.bug.title }} {{ focus }} {{ inputs.run.title }} {{ inputs.prompt }}\"\n",
                 "  - kind: comment_on_issue\n    id: note\n    name: Note\n",
-                "    body: \"#{{ inputs.bug.number }} {{ inputs.bug.labels }} {{ inputs.focus }} {{ steps.plan.output }}\"\n",
+                "    body: \"#{{ inputs.bug.number }} {{ inputs.bug.key }} {{ inputs.bug.labels }} {{ inputs.focus }} {{ steps.plan.output }}\"\n",
             ),
         );
         assert!(

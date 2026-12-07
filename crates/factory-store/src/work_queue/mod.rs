@@ -218,19 +218,21 @@ pub fn start_work_queue_issue(issue_number: u32) {
                             .filter(|item| item.stage == WorkQueueStage::ReadyForAgents)
                             .and_then(|item| queue_wait_untracked(&name, &item.workflow_name))
                     {
-                        shell.status_message = Some(format!(
-                            "Couldn't start #{issue_number}: {}",
-                            wait.message()
-                        ));
+                        let issue = queues.work_queues.get(&name).map_or_else(
+                            || format!("#{issue_number}"),
+                            |queue| queue.issue_reference(issue_number),
+                        );
+                        shell.status_message =
+                            Some(format!("Couldn't start {issue}: {}", wait.message()));
                         return;
                     }
                     let queue = queues.ensure_queue_mut(core, &name);
                     match queue.start_issue(issue_number) {
                         Ok(run_number) => {
+                            let issue = queue.issue_reference(issue_number);
                             queues.work_queue_selected_issue = Some(issue_number);
-                            shell.status_message = Some(format!(
-                                "Started issue #{issue_number} as run #{run_number}"
-                            ));
+                            shell.status_message =
+                                Some(format!("Started issue {issue} as run #{run_number}"));
                             queues.persist_active_work_queue(core);
                             if !demo {
                                 real_run = Some(name);
@@ -288,6 +290,7 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
                 queues().update(|queues| {
                     {
                         let queue = queues.ensure_queue_mut(core, project_name);
+                        let issue = queue.issue_reference(issue_number);
                         match &result {
                             Ok((_, run_number)) => {
                                 if let Some(item) = queue
@@ -298,9 +301,8 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
                                     item.run_number = Some(*run_number);
                                 }
                                 if announce {
-                                    shell.status_message = Some(format!(
-                                        "Started issue #{issue_number} as run #{run_number}"
-                                    ));
+                                    shell.status_message =
+                                        Some(format!("Started issue {issue} as run #{run_number}"));
                                 }
                             }
                             Err(not_started) => {
@@ -315,7 +317,7 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
                                 }
                                 if announce {
                                     shell.status_message = Some(format!(
-                                        "Couldn't start #{issue_number}: {}",
+                                        "Couldn't start {issue}: {}",
                                         not_started.message()
                                     ));
                                 }
@@ -436,10 +438,11 @@ pub fn start_next_queued_issue() {
                     }
                     match next {
                         Ok((issue_number, run_number)) => {
+                            let issue = queue.issue_reference(issue_number);
                             shell.active_view = ActiveView::WorkQueue;
                             queues.work_queue_selected_issue = Some(issue_number);
                             shell.status_message = Some(format!(
-                                "Started next queued issue #{issue_number} as run #{run_number}"
+                                "Started next queued issue {issue} as run #{run_number}"
                             ));
                             queues.persist_active_work_queue(core);
                             if !demo {
@@ -469,8 +472,9 @@ pub fn reassign_work_queue_workflow(issue_number: u32, workflow_name: &str) {
                     let queue = queues.ensure_queue_mut(core, &name);
                     match queue.reassign_workflow(issue_number, &wf) {
                         Ok(()) => {
+                            let issue = queue.issue_reference(issue_number);
                             shell.status_message =
-                                Some(format!("Assigned #{issue_number} to workflow '{wf}'"));
+                                Some(format!("Assigned {issue} to workflow '{wf}'"));
                             queues.persist_active_work_queue(core);
                         }
                         Err(err) => {
@@ -492,9 +496,10 @@ pub fn skip_work_queue_issue(issue_number: u32) {
                     let queue = queues.ensure_queue_mut(core, &name);
                     match queue.skip_issue(issue_number) {
                         Ok(()) => {
+                            let issue = queue.issue_reference(issue_number);
                             let next_selected = queue.default_selected_issue();
                             queues.work_queue_selected_issue = next_selected;
-                            shell.status_message = Some(format!("Skipped issue #{issue_number}"));
+                            shell.status_message = Some(format!("Skipped issue {issue}"));
                             queues.persist_active_work_queue(core);
                         }
                         Err(err) => {
@@ -516,10 +521,10 @@ pub fn approve_work_queue_review(issue_number: u32) {
                     let queue = queues.ensure_queue_mut(core, &name);
                     match queue.approve_review(issue_number) {
                         Ok(()) => {
+                            let issue = queue.issue_reference(issue_number);
                             queues.work_queue_selected_issue = Some(issue_number);
-                            shell.status_message = Some(format!(
-                                "Approved review gate for #{issue_number} — PR merged"
-                            ));
+                            shell.status_message =
+                                Some(format!("Approved review gate for {issue} — PR merged"));
                             queues.persist_active_work_queue(core);
                         }
                         Err(err) => {
@@ -541,10 +546,10 @@ pub fn request_changes_work_queue_review(issue_number: u32) {
                     let queue = queues.ensure_queue_mut(core, &name);
                     match queue.request_changes(issue_number) {
                         Ok(()) => {
+                            let issue = queue.issue_reference(issue_number);
                             queues.work_queue_selected_issue = Some(issue_number);
-                            shell.status_message = Some(format!(
-                                "Requested changes on #{issue_number} — resumed agent run"
-                            ));
+                            shell.status_message =
+                                Some(format!("Requested changes on {issue} — resumed agent run"));
                             queues.persist_active_work_queue(core);
                         }
                         Err(err) => {
@@ -570,9 +575,10 @@ pub fn stop_work_queue_issue(issue_number: u32) {
                     let queue = queues.ensure_queue_mut(core, &name);
                     match queue.stop_in_progress(issue_number) {
                         Ok(()) => {
+                            let issue = queue.issue_reference(issue_number);
                             queues.work_queue_selected_issue = Some(issue_number);
                             shell.status_message =
-                                Some(format!("Stopped run for #{issue_number} and re-queued"));
+                                Some(format!("Stopped run for {issue} and re-queued"));
                             queues.persist_active_work_queue(core);
                             stopped = Some(name);
                         }
@@ -619,8 +625,9 @@ pub fn requeue_work_queue_issue(issue_number: u32) {
                     let queue = queues.ensure_queue_mut(core, &name);
                     match queue.requeue_issue(issue_number) {
                         Ok(()) => {
+                            let issue = queue.issue_reference(issue_number);
                             queues.work_queue_selected_issue = Some(issue_number);
-                            shell.status_message = Some(format!("Re-queued issue #{issue_number}"));
+                            shell.status_message = Some(format!("Re-queued issue {issue}"));
                             queues.persist_active_work_queue(core);
                         }
                         Err(err) => {
@@ -642,9 +649,10 @@ pub fn queue_unmatched_work_issue(issue_number: u32) {
                     let queue = queues.ensure_queue_mut(core, &name);
                     match queue.queue_unmatched_issue(issue_number) {
                         Ok(()) => {
+                            let issue = queue.issue_reference(issue_number);
                             queues.work_queue_selected_issue = Some(issue_number);
                             shell.status_message =
-                                Some(format!("Added issue #{issue_number} to Ready for agents"));
+                                Some(format!("Added issue {issue} to Ready for agents"));
                             queues.persist_active_work_queue(core);
                         }
                         Err(err) => {
@@ -759,9 +767,9 @@ pub fn resume_work_queue_issue(issue_number: u32) {
                         item.stage = WorkQueueStage::ReadyForAgents;
                         item.status_text = "Queued".to_owned();
                     }
+                    let issue = queue.issue_reference(issue_number);
                     queues.persist_work_queue_by_name(core, &pname);
-                    shell.status_message =
-                        Some(format!("Moved #{issue_number} back to Ready for agents."));
+                    shell.status_message = Some(format!("Moved {issue} back to Ready for agents."));
                 })
             })
         })

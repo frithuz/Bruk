@@ -2029,7 +2029,12 @@ fn a_sync_reads_the_open_columns_and_issues_completed_in_the_window_but_never_th
     let f = Fixture::new();
     let p = f.board();
     f.serve(&open_url(1), vec![listed(1, 1, &at(1))]);
-    f.serve(&open_url(2), vec![listed(2, 2, &at(2))]);
+    // Without its identifier, an issue is named by the project's key and its number, as It's a
+    // Plan names it.
+    f.serve(
+        &open_url(2),
+        vec![with(listed(2, 2, &at(2)), json!({ "identifier": null }))],
+    );
     f.serve(&open_url(3), vec![listed(3, 3, &at(3))]);
     f.serve(
         &done_url(WEEK_AGO),
@@ -2063,6 +2068,8 @@ fn a_sync_reads_the_open_columns_and_issues_completed_in_the_window_but_never_th
         .map(|issue| issue.state.as_str())
         .collect();
     assert_eq!(states, ["backlog", "unstarted", "started", "completed"]);
+    let keys: Vec<String> = list.issues.iter().map(Issue::reference).collect();
+    assert_eq!(keys, ["MKT-1", "MKT-2", "MKT-3", "MKT-4"]);
     assert!(list.issues[..3].iter().all(|issue| !issue.is_completed()));
     assert_eq!(
         list.issues[3].completed_at.as_deref(),
@@ -2520,6 +2527,7 @@ fn issues_read_as_bruk_shows_them() {
             "Fix the login timeout",
             "https://plan.example.com/acme/issue/MKT-7"
         )
+        .with_key("MKT-7")
         .with_body("Steps: sign in, wait.")
         .with_state("unstarted")
         .with_labels(["bug".to_owned(), "agent-ready".to_owned()])

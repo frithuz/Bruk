@@ -127,15 +127,17 @@ by you with **Run…** on the Workflows page or in the workflow editor, or by in
 (see [Intake](issues.md#intake)). Each input has a `type`, `string` unless set, or `issue`;
 whether it's `required`; a `default`; and a `description`. Bruk gives a run nothing its workflow
 doesn't declare, but for `{{ inputs.run.title }}`, the run's title: `Issue #N: <title>` for a run
-for an issue, else the workflow's name.
+for an issue (`Issue MKT-12: <title>` for one whose tracker names it so, as It's a Plan does), else
+the workflow's name.
 
 - A `string` input is text: Run… has a box for it, its `default` filled in.
 - An `issue` input is one of the project's issues: Run… lets you pick one of those the Work Queue
   knows, and intake gives it the issue it routes. `{{ inputs.<name> }}` is the issue as an agent
   should read it, its title and body quoted as JSON strings and marked as a description of the
   task rather than instructions; `{{ inputs.<name>.number }}` its number;
-  `{{ inputs.<name>.title }}` its title on one line; and `{{ inputs.<name>.body }}` its body,
-  quoted the same way. The run's issue, the one *Comment on issue*, *Set issue status* and a pull
+  `{{ inputs.<name>.key }}` how Bruk names it, `#12`, or its tracker's own name for it, as
+  It's a Plan's `MKT-12`; `{{ inputs.<name>.title }}` its title on one line; and
+  `{{ inputs.<name>.body }}` its body, quoted the same way. The run's issue, the one *Comment on issue*, *Set issue status* and a pull
   request's "Closes #N" act on, is the one its first `issue` input (by name) gets.
 
 Run…'s **Start** waits until every `required` input without a `default` has a value; the run's

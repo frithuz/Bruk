@@ -904,6 +904,7 @@ fn unmatched_issues_footer(queue: &ProjectWorkQueue, expanded: bool) -> impl Int
 
 fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElement {
     let issue_number = issue.issue_number;
+    let reference = issue.reference();
     let mut row = view()
         .flex_row()
         .items_center()
@@ -929,7 +930,7 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
             .items_center()
             .gap(px(8.0))
             .child(
-                text(format!("#{issue_number}"))
+                text(reference.clone())
                     .min_w(px(38.0))
                     .text_size(px(11.5))
                     .tabular_nums()
@@ -952,7 +953,7 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
         let queue_btn_id = format!("wq-queue-unmatched-{issue_number}");
         button()
             .test_id(&queue_btn_id)
-            .accessibility_label(format!("Queue #{issue_number}"))
+            .accessibility_label(format!("Queue {reference}"))
             .on_press(move || store::queue_unmatched_work_issue(issue_number))
             .px(px(9.0))
             .py(px(3.5))
@@ -1023,7 +1024,7 @@ fn inspector_content(
     };
     let tracker_open_label = format!("Open on {tracker_short}");
 
-    let heading = format!("{} #{issue_number}", queue.repo_slug);
+    let heading = format!("{} {}", queue.repo_slug, item.reference());
     let mut heading_block = view()
         .gap(px(5.0))
         .child(
