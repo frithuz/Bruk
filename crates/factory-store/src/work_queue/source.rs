@@ -4,7 +4,7 @@
 use factory_github::AGENT_WORKING_LABEL;
 use factory_module_api::{CancelToken, issues::IssueFilterClause};
 use factory_modules::{HOST_START_LIMIT, HostError, ModuleHostSlot};
-use factory_types::{IssueSourceKind, current_unix_seconds};
+use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
 
 use crate::host::module_host_slot;
@@ -40,7 +40,7 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
                 return None;
             }
             let settings = settings_state.project_settings.get(project_name)?;
-            let source = settings.issue_source.module_source()?.to_owned();
+            let source = settings.issue_source.module_source().to_owned();
             if !settings.source_connected || !settings.add_working_label {
                 return None;
             }
@@ -121,6 +121,8 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
         project_name: String,
         source: String,
         source_name: String,
+        /// The module the source comes from, whose pane can hold settings the source uses.
+        module: Option<String>,
         project: factory_module_api::issues::IssueProject,
         filters: Vec<IssueFilterClause>,
     }
@@ -196,25 +198,19 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                             return;
                         }
 
-                        let source = match &settings.issue_source {
-                            IssueSourceKind::Module(source) => source.clone(),
-                            IssueSourceKind::ItsAPlan => {
-                                fail(
-                                    shell,
-                                    settings_state,
-                                    "itsaplan live sync is not wired yet — pick another issue source.".to_owned(),
-                                );
-                                return;
-                            }
-                        };
+                        let source = settings.issue_source.module_source().to_owned();
                         if let Some(why) = issue_source_unavailable(&settings.issue_source) {
                             fail(shell, settings_state, why);
                             return;
                         }
-                        let source_name = crate::issue_sources::issue_sources_untracked()
+                        let info = crate::issue_sources::issue_sources_untracked()
                             .into_iter()
-                            .find(|info| info.descriptor.id.as_str() == source)
-                            .map_or_else(|| source.clone(), |info| info.descriptor.name);
+                            .find(|info| info.descriptor.id.as_str() == source);
+                        let module = info
+                            .as_ref()
+                            .map(|info| info.module_id.as_str().to_owned());
+                        let source_name =
+                            info.map_or_else(|| source.clone(), |info| info.descriptor.name);
                         let Some(project) = issue_project(core, &settings) else {
                             fail(
                                 shell,
@@ -240,6 +236,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                             project_name: settings.project_name,
                             source,
                             source_name,
+                            module,
                             project,
                         });
                     })
@@ -252,6 +249,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
         project_name,
         source,
         source_name,
+        module,
         project,
         filters,
     }) = background_job
@@ -264,9 +262,15 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
     );
     let saves_key = (project_name.clone(), source.clone());
     let saves = crate::issue_sources::source_saves();
+    let pane_saves = crate::module_pages::pane_saves();
     let slot = module_host_slot();
     run_in_background(
         move || {
+            // What was just changed on the project's page, or on the pane of the source's module
+            // (a server or key every project uses unless it has its own), is saved first.
+            if let Some(module) = &module {
+                pane_saves.wait_for(module);
+            }
             saves.wait_for(&saves_key);
             let source = saves_key.1;
             with_host(&slot, |host| {

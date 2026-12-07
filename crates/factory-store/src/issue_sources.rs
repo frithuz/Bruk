@@ -122,9 +122,7 @@ fn qualifiers_in(
     sources: Vec<IssueSourceInfo>,
     source: &IssueSourceKind,
 ) -> Vec<IssueFilterQualifier> {
-    let Some(id) = source.module_source() else {
-        return Vec::new();
-    };
+    let id = source.module_source();
     sources
         .into_iter()
         .find(|info| info.descriptor.id.as_str() == id)
@@ -135,7 +133,7 @@ fn qualifiers_in(
 /// Why a project can't use its module source now, as Project Settings says it: the module is
 /// turned off, or no module provides it. `None` when it can, or the host hasn't started.
 pub fn issue_source_unavailable(source: &IssueSourceKind) -> Option<String> {
-    let id = source.module_source()?;
+    let id = source.module_source();
     if issue_source(id).is_some() {
         return None;
     }
@@ -205,13 +203,13 @@ pub(crate) fn issue_project(core: &Core, settings: &ProjectSettings) -> Option<I
     Some(project)
 }
 
-/// Project `settings`'s issue source as a run's issue steps reach it; `None` when the project
-/// has no module source, or Bruk doesn't keep the project.
+/// Project `settings`'s issue source as a run's issue steps reach it; `None` when Bruk doesn't
+/// keep the project (Demo Mode's samples).
 pub(crate) fn run_issue_source(
     core: &Core,
     settings: &ProjectSettings,
 ) -> Option<factory_runner::RunIssueSource> {
-    let id = settings.issue_source.module_source()?;
+    let id = settings.issue_source.module_source();
     let info = issue_sources_untracked()
         .into_iter()
         .find(|info| info.descriptor.id.as_str() == id);
@@ -245,17 +243,17 @@ fn update_page(f: impl FnOnce(&mut IssueSourcePage)) {
     }
 }
 
-/// The active project, its module source, and the project as the source sees it.
-fn active() -> Option<(String, String, Option<IssueProject>)> {
+/// The active project, its module source, and the project as the source sees it (`None` for a
+/// project Bruk doesn't keep).
+fn active() -> (String, String, Option<IssueProject>) {
     core().with_untracked(|core| {
         project_settings().with_untracked(|state| {
             let settings = state.active_project_settings_clone(core);
-            let source = settings.issue_source.module_source()?.to_owned();
-            Some((
+            (
                 settings.project_name.clone(),
-                source,
+                settings.issue_source.module_source().to_owned(),
                 issue_project(core, &settings),
-            ))
+            )
         })
     })
 }
@@ -265,9 +263,7 @@ fn active() -> Option<(String, String, Option<IssueProject>)> {
 /// draws, which the failed read itself has it do. Called each time Issues & intake shows a module
 /// source.
 pub fn ensure_issue_source_page() {
-    let Some((project, source, _)) = active() else {
-        return;
-    };
+    let (project, source, _) = active();
     let page = page_untracked();
     if page.is_for(&project, &source)
         && (page.loading || page.schema.is_some() || page.error.is_some())
@@ -279,9 +275,7 @@ pub fn ensure_issue_source_page() {
 
 /// Reads the settings page of the active project's issue source from its module again.
 pub fn load_issue_source_page() {
-    let Some((project, source, issue_project)) = active() else {
-        return;
-    };
+    let (project, source, issue_project) = active();
     let fresh = |page: &mut IssueSourcePage| {
         if !page.is_for(&project, &source) {
             *page = IssueSourcePage {
@@ -386,6 +380,49 @@ pub fn load_issue_source_page() {
     );
 }
 
+/// Reads the settings page's schema again when the page shows a source of `module`, after the
+/// module's pane in Settings › Modules was saved: a source's page can say what a field left blank
+/// gets from the pane (It's a Plan's *Blank uses …*), so a change there shows on the page at once.
+/// Only the schema is read, so values on their way to being saved stay as they are.
+pub(crate) fn reload_issue_source_schema_of(module: &str) {
+    let page = page_untracked();
+    let from_module = issue_sources_untracked().iter().any(|info| {
+        info.module_id.as_str() == module && info.descriptor.id.as_str() == page.source
+    });
+    // A page not read yet reads its schema as it's shown.
+    if !from_module || page.schema.is_none() {
+        return;
+    }
+    let (project, source, Some(issue_project)) = active() else {
+        return;
+    };
+    if !page.is_for(&project, &source) {
+        return;
+    }
+    let HostState::Ready(host) = module_host_slot().state() else {
+        return;
+    };
+    let id = source.clone();
+    run_in_background(
+        move || host.issue_source_settings_schema(&id, &issue_project),
+        move |answer| {
+            let schema = match answer {
+                Ok(schema) => schema.map_err(|err| err.to_string()),
+                Err(panicked) => Err(panicked.to_string()),
+            };
+            update_page(|page| {
+                if !page.is_for(&project, &source) {
+                    return;
+                }
+                match schema {
+                    Ok(schema) => page.schema = Some(schema),
+                    Err(err) => page.error = Some(sentence(err)),
+                }
+            });
+        },
+    );
+}
+
 fn sentence(text: String) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -408,7 +445,7 @@ pub(crate) fn source_saves() -> Arc<SettingsSaves<(String, String)>> {
 /// to its default (`None`), and saves the page through the host. Changing them leaves the source
 /// to be verified again with *Test & Sync*.
 pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
-    let Some((project, source, Some(issue_project))) = active() else {
+    let (project, source, Some(issue_project)) = active() else {
         return;
     };
     let HostState::Ready(host) = module_host_slot().state() else {

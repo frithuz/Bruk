@@ -282,13 +282,12 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     );
     assert!(app.screen().shows("GitHub Issues"));
     assert!(app.screen().shows("Issues and labels from one repository"));
-    assert!(app.screen().shows("itsaplan"));
-    assert!(
-        app.screen()
-            .shows("Work items delegated to an agent member")
-    );
-    // GitHub Issues comes from Bruk's GitHub module, which says so.
+    // GitHub Issues comes from Bruk's GitHub module, which says so, and It's a Plan, beside it,
+    // from its own.
     assert!(app.screen().shows("Module \u{b7} GitHub"));
+    assert!(app.screen().shows("It's a Plan"));
+    assert!(app.screen().shows("Issues from one It's a Plan project"));
+    assert!(app.screen().shows("Module \u{b7} It's a Plan"));
     assert_eq!(
         app.screen().input_text("id:ps-concurrency-input").unwrap(),
         Some("2")
@@ -343,13 +342,15 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     app.press("id:ps-rule-save").unwrap();
     app.wait_for("has label security").unwrap();
 
-    // Switch issue source to itsaplan and back to GitHub Issues, which then waits to be verified
-    // again.
+    // Switch issue source to It's a Plan, whose issues no pull request closes, so linking one
+    // isn't offered, and back to GitHub Issues, which offers it again and waits to be verified.
     app.press("id:ps-source-itsaplan").unwrap();
-    app.wait_for("Signed in as @factory-bot via workspace token")
+    app.wait_for_gone("id:ps-update-link-pr", std::time::Duration::from_secs(10))
         .unwrap();
+    assert!(app.screen().shows("Ready to verify · press Test & Sync"));
     app.press("id:ps-source-github").unwrap();
-    app.wait_for("Ready to verify · press Test & Sync").unwrap();
+    app.wait_for("id:ps-update-link-pr").unwrap();
+    assert!(app.screen().shows("Ready to verify · press Test & Sync"));
 
     // Toggle the trusted-author, auto-start and issue-update checkboxes.
     app.press("id:ps-trusted-authors-checkbox").unwrap();
@@ -1227,6 +1228,708 @@ fn github_settings_saved_before_the_module_become_its_settings() {
         app.screen().input_text("id:ps-github-repo").unwrap(),
         Some("acme/legacy-api")
     );
+}
+
+/// It's a Plan in place of the itsaplan placeholder (BRUK-195), against faked It's a Plan answers.
+#[cfg(unix)]
+mod its_a_plan {
+    use std::{
+        path::Path,
+        sync::{Arc, Mutex, MutexGuard, PoisonError},
+    };
+
+    use factory_core::ProjectDatabase;
+    use factory_module_api::{
+        CancelToken, Module, ModuleContext, ModuleError, ModuleManifest, ModuleSettingsHandler,
+        ProgressSink,
+        issues::{
+            IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
+            IssueSourceDescriptor, IssueSourceProvider,
+        },
+        services::{
+            DownloadOutcome, DownloadRequest, HttpError, HttpRequest, HttpResponse, HttpService,
+        },
+        settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
+    };
+    use factory_module_itsaplan::ItsAPlanModule;
+    use nsh_testing::Headless;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::wait_until;
+    use crate::common::*;
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    const SERVER: &str = "https://plan.example.com";
+    const PROJECT: &str = "https://plan.example.com/api/projects/acme.MKT";
+    const PANE_KEY: &str = "iap-pane-0123456789";
+    const PROJECT_KEY: &str = "iap-project-9876543210";
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// It's a Plan at https://plan.example.com, as the module reaches it: whose key it is (Ada's),
+    /// the project acme.MKT on a board of every kind of column, #12 in Todo and #14 in In Progress,
+    /// and #11, completed yesterday, each created by Ada, one of the project's members. It keeps
+    /// every request it gets.
+    #[derive(Default)]
+    struct FakePlan {
+        requests: Mutex<Vec<HttpRequest>>,
+    }
+
+    impl FakePlan {
+        /// How many requests it has had.
+        fn sent(&self) -> usize {
+            lock(&self.requests).len()
+        }
+
+        /// The URL and `x-api-key` of each request from the `since`th on.
+        fn sent_since(&self, since: usize) -> Vec<(String, String)> {
+            lock(&self.requests)[since..]
+                .iter()
+                .map(|request| {
+                    let key = request.headers.get("x-api-key").cloned();
+                    (request.url.clone(), key.unwrap_or_default())
+                })
+                .collect()
+        }
+
+        fn answer(url: &str) -> (u16, Value) {
+            if url == format!("{SERVER}/api/me") {
+                return (200, me());
+            }
+            if url == PROJECT {
+                return (200, board());
+            }
+            // A column's issues, read a page at a time: one page each here.
+            if let Some(query) = url.strip_prefix(&format!("{PROJECT}/issues?columnId=")) {
+                let issues = match query.split('&').next() {
+                    Some("2") => vec![listed(12, 2, None)],
+                    Some("3") => vec![listed(14, 3, None)],
+                    Some("4") => vec![listed(11, 4, Some(&yesterday()))],
+                    _ => Vec::new(),
+                };
+                return (200, Value::Array(issues));
+            }
+            if let Some(number) = url
+                .strip_prefix(&format!("{PROJECT}/issues/"))
+                .and_then(|number| number.parse().ok())
+            {
+                return (200, details(number));
+            }
+            (404, json!({ "error": "Not found" }))
+        }
+    }
+
+    impl HttpService for FakePlan {
+        fn get(
+            &self,
+            request: HttpRequest,
+            cancel: &CancelToken,
+        ) -> Result<HttpResponse, HttpError> {
+            self.send(request, cancel)
+        }
+
+        fn send(
+            &self,
+            request: HttpRequest,
+            _cancel: &CancelToken,
+        ) -> Result<HttpResponse, HttpError> {
+            let (status, body) = Self::answer(&request.url);
+            let url = request.url.clone();
+            lock(&self.requests).push(request);
+            Ok(
+                HttpResponse::new(status, url, body.to_string().into_bytes())
+                    .with_header("content-type", "application/json"),
+            )
+        }
+
+        fn download_file(
+            &self,
+            _request: DownloadRequest,
+            _progress: &dyn ProgressSink,
+            _cancel: &CancelToken,
+        ) -> Result<DownloadOutcome, HttpError> {
+            Err(HttpError::Denied {
+                reason: "It's a Plan's module downloads nothing".to_owned(),
+            })
+        }
+    }
+
+    /// Yesterday at this time, as It's a Plan writes times: inside the 7 days completed issues
+    /// stay in view.
+    fn yesterday() -> String {
+        (chrono::Utc::now() - chrono::Duration::days(1))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    }
+
+    fn me() -> Value {
+        json!({
+            "authenticated": true,
+            "user": {
+                "id": "u-1",
+                "name": "Ada Lovelace",
+                "email": "ada@example.com",
+                "username": "ada",
+                "displayUsername": "Ada",
+                "isAgent": false,
+            },
+        })
+    }
+
+    fn board() -> Value {
+        json!({
+            "project": {
+                "id": 3,
+                "teamId": 12,
+                "teamName": "Acme",
+                "teamRef": "acme",
+                "key": "MKT",
+                "ref": "acme.MKT",
+                "name": "Marketing",
+            },
+            "columns": [
+                { "id": 1, "projectId": 3, "name": "Backlog", "stateType": "backlog", "position": 1000 },
+                { "id": 2, "projectId": 3, "name": "Todo", "stateType": "unstarted", "position": 2000 },
+                { "id": 3, "projectId": 3, "name": "In Progress", "stateType": "started", "position": 3000 },
+                { "id": 4, "projectId": 3, "name": "Done", "stateType": "completed", "position": 4000 },
+                { "id": 5, "projectId": 3, "name": "Canceled", "stateType": "canceled", "position": 5000 },
+            ],
+            "issueTypes": [{ "id": 20, "name": "Bug" }],
+            "labels": [{ "id": 12, "name": "agent-working", "color": "#1d76db" }],
+            "assignees": [
+                { "userId": "u-1", "name": "Ada Lovelace", "email": "ada@example.com", "username": "ada", "kind": "member" },
+            ],
+            "permissions": {
+                "work_items": { "read": true, "edit": true },
+                "labels": { "create": true },
+            },
+            "viewer": { "role": "member", "teamRole": "member", "via": "team" },
+        })
+    }
+
+    /// Issue `number` as the list route gives it, in `column`, completed at `completed`.
+    fn listed(number: u64, column: u64, completed: Option<&str>) -> Value {
+        let (name, state) = match column {
+            2 => ("Todo", "unstarted"),
+            3 => ("In Progress", "started"),
+            _ => ("Done", "completed"),
+        };
+        let updated = completed.unwrap_or("2026-11-02T10:00:00Z");
+        json!({
+            "id": 9000 + number,
+            "sequenceNumber": number,
+            "identifier": format!("MKT-{number}"),
+            "title": format!("Issue {number}"),
+            "columnId": column,
+            "column": { "name": name, "stateType": state },
+            "position": number * 1000,
+            "typeId": 20,
+            "assigneeUserId": null,
+            "assignee": null,
+            "delegateUserId": null,
+            "priority": null,
+            "labelIds": [],
+            "archived": false,
+            "createdAt": "2026-11-02T10:00:00Z",
+            "updatedAt": updated,
+            "completedAt": completed,
+            "snippet": "",
+        })
+    }
+
+    /// Issue `number`'s details, Ada having created it.
+    fn details(number: u64) -> Value {
+        json!({
+            "id": 9000 + number,
+            "sequenceNumber": number,
+            "identifier": format!("MKT-{number}"),
+            "title": format!("Issue {number}"),
+            "description": format!("Body of {number}"),
+            "createdByUserId": "u-1",
+            "repositoryIssue": null,
+        })
+    }
+
+    /// `ctx` with `plan` answering its HTTP requests.
+    fn reaching(plan: &Arc<FakePlan>, ctx: &ModuleContext) -> ModuleContext {
+        ModuleContext::new(
+            ctx.module_id().clone(),
+            ctx.host().clone(),
+            ctx.services().clone().with_http(plan.clone()),
+        )
+    }
+
+    /// It's a Plan's module, with `plan` answering every request it makes: Bruk's own HTTP
+    /// service reaches real `https://` hosts only. Everything else (settings, secrets, logs) is
+    /// Bruk's.
+    struct ItsAPlanAt {
+        real: ItsAPlanModule,
+        plan: Arc<FakePlan>,
+    }
+
+    impl Module for ItsAPlanAt {
+        fn manifest(&self) -> ModuleManifest {
+            self.real.manifest()
+        }
+
+        fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
+            Some(Arc::new(PaneAt {
+                real: self.real.settings_handler()?,
+                plan: self.plan.clone(),
+            }))
+        }
+
+        fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
+            self.real
+                .issue_sources()
+                .into_iter()
+                .map(|real| {
+                    Arc::new(SourceAt {
+                        real,
+                        plan: self.plan.clone(),
+                    }) as Arc<dyn IssueSourceProvider>
+                })
+                .collect()
+        }
+    }
+
+    struct PaneAt {
+        real: Arc<dyn ModuleSettingsHandler>,
+        plan: Arc<FakePlan>,
+    }
+
+    impl ModuleSettingsHandler for PaneAt {
+        fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+            self.real.settings_schema(&reaching(&self.plan, ctx))
+        }
+
+        fn validate_settings(
+            &self,
+            ctx: &ModuleContext,
+            values: &SettingsMap,
+        ) -> Result<Vec<FieldProblem>, ModuleError> {
+            self.real
+                .validate_settings(&reaching(&self.plan, ctx), values)
+        }
+
+        fn invoke_setting_action(
+            &self,
+            ctx: &ModuleContext,
+            action_id: &str,
+            values: &SettingsMap,
+        ) -> Result<SettingActionOutcome, ModuleError> {
+            self.real
+                .invoke_setting_action(&reaching(&self.plan, ctx), action_id, values)
+        }
+    }
+
+    struct SourceAt {
+        real: Arc<dyn IssueSourceProvider>,
+        plan: Arc<FakePlan>,
+    }
+
+    impl IssueSourceProvider for SourceAt {
+        fn descriptor(&self) -> IssueSourceDescriptor {
+            self.real.descriptor()
+        }
+
+        fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
+            self.real.filter_qualifiers()
+        }
+
+        fn settings_schema(
+            &self,
+            ctx: &ModuleContext,
+            project: &IssueProject,
+        ) -> Result<SettingsSchema, ModuleError> {
+            self.real
+                .settings_schema(&reaching(&self.plan, ctx), project)
+        }
+
+        fn validate_settings(
+            &self,
+            ctx: &ModuleContext,
+            project: &IssueProject,
+        ) -> Result<Vec<FieldProblem>, ModuleError> {
+            self.real
+                .validate_settings(&reaching(&self.plan, ctx), project)
+        }
+
+        fn test_and_sync(
+            &self,
+            ctx: &ModuleContext,
+            project: &IssueProject,
+            filters: &[IssueFilterClause],
+            cancel: &CancelToken,
+        ) -> Result<IssueList, ModuleError> {
+            self.real
+                .test_and_sync(&reaching(&self.plan, ctx), project, filters, cancel)
+        }
+
+        fn list_issues(
+            &self,
+            ctx: &ModuleContext,
+            project: &IssueProject,
+            filters: &[IssueFilterClause],
+            cancel: &CancelToken,
+        ) -> Result<IssueList, ModuleError> {
+            self.real
+                .list_issues(&reaching(&self.plan, ctx), project, filters, cancel)
+        }
+
+        fn comment_on_issue(
+            &self,
+            ctx: &ModuleContext,
+            project: &IssueProject,
+            issue: u32,
+            body: &str,
+            cancel: &CancelToken,
+        ) -> Result<(), ModuleError> {
+            self.real
+                .comment_on_issue(&reaching(&self.plan, ctx), project, issue, body, cancel)
+        }
+
+        fn update_labels(
+            &self,
+            ctx: &ModuleContext,
+            project: &IssueProject,
+            issue: u32,
+            add: &[String],
+            remove: &[String],
+            cancel: &CancelToken,
+        ) -> Result<(), ModuleError> {
+            self.real.update_labels(
+                &reaching(&self.plan, ctx),
+                project,
+                issue,
+                add,
+                remove,
+                cancel,
+            )
+        }
+
+        fn set_status(
+            &self,
+            ctx: &ModuleContext,
+            project: &IssueProject,
+            issue: u32,
+            status: &str,
+            cancel: &CancelToken,
+        ) -> Result<(), ModuleError> {
+            self.real
+                .set_status(&reaching(&self.plan, ctx), project, issue, status, cancel)
+        }
+    }
+
+    /// Bruk's modules that reach nothing until asked, It's a Plan's answered by `plan`.
+    fn modules(plan: &Arc<FakePlan>) -> Vec<Arc<dyn Module>> {
+        factory_store::offline_builtin_modules()
+            .into_iter()
+            .map(|module| {
+                if module.manifest().id.as_str() == factory_module_itsaplan::MODULE_ID {
+                    Arc::new(ItsAPlanAt {
+                        real: ItsAPlanModule::new(),
+                        plan: plan.clone(),
+                    }) as Arc<dyn Module>
+                } else {
+                    module
+                }
+            })
+            .collect()
+    }
+
+    /// Adds the app secret `name`, holding `value`, on Settings › Secrets, which shows, and
+    /// returns its id, which secret pickers know it by.
+    fn add_app_secret(app: &mut Headless, db_path: &Path, name: &str, value: &str) -> String {
+        app.press("id:prefs-secrets-add-app-btn").unwrap();
+        app.wait_for("id:prefs-secrets-app-name-input").unwrap();
+        app.type_text("id:prefs-secrets-app-name-input", name)
+            .unwrap();
+        // Pasted, as keys usually are: the form is drawn again after each edit.
+        app.paste(
+            "id:prefs-secrets-app-value-input",
+            &nsh_core::PasteEvent::new(value),
+        )
+        .unwrap();
+        assert_eq!(
+            app.screen()
+                .input_text("id:prefs-secrets-app-value-input")
+                .unwrap(),
+            Some(value)
+        );
+        app.press("id:prefs-secrets-app-save").unwrap();
+        app.wait_for(&format!("Saved app secret '{name}' in Keychain."))
+            .unwrap();
+        app.wait_for_gone("id:prefs-secrets-app-name-input", WAIT)
+            .unwrap();
+        ProjectDatabase::open(db_path)
+            .unwrap()
+            .list_secrets()
+            .unwrap()
+            .into_iter()
+            .find(|secret| secret.name == name)
+            .unwrap()
+            .id
+            .to_string()
+    }
+
+    /// Whether any text on screen starts with `start`.
+    fn shows_starting(app: &mut Headless, start: &str) -> bool {
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.trim().starts_with(start))
+    }
+
+    /// It's a Plan sits beside GitHub Issues under Issues & intake, its pane under Settings ›
+    /// Modules. A project that picks it and fills in only its project is told what's missing,
+    /// then, once the pane has a server and key, says at once that it uses them, syncs with them
+    /// its open issues into the Work Queue and the one completed yesterday into Done, and with a
+    /// key of its own uses that. Only GitHub's issues can be closed by a pull request, so linking
+    /// one is offered with GitHub Issues alone, which the project then syncs from again.
+    #[test]
+    fn its_a_plan_takes_a_projects_work_with_the_panes_server_and_key_or_its_own() {
+        let plan = Arc::new(FakePlan::default());
+        let _modules = use_modules(modules(&plan));
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let repo_dir = temp.path().join("web");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        // `gh` for GitHub Issues once the project is back on it, answering that there are no open
+        // issues.
+        let bin_dir = temp.path().join("bin");
+        let gh_log = temp.path().join("gh.log");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        write_fake_cli(
+            &bin_dir,
+            "gh",
+            &format!(
+                "#!/bin/sh\necho \"ARGS=$*\" >> \"{}\"\nif [ \"$1\" = \"api\" ]; then echo '[]'; fi\nexit 0\n",
+                gh_log.display()
+            ),
+        );
+        let project_id = {
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            let project = db.register_project("web", &repo_dir, "main", "").unwrap();
+            let settings = factory_core::ProjectSettings::empty(
+                "web",
+                &repo_dir.display().to_string(),
+                "main",
+            );
+            db.save_project_settings(project.id, &settings).unwrap();
+            project.id
+        };
+        let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
+
+        // An API key for every project and one for this project, in Settings › Secrets.
+        app.press_key("mod+,").unwrap();
+        app.wait_for("id:prefs-tab-secrets").unwrap();
+        app.press("id:prefs-tab-secrets").unwrap();
+        app.wait_for("id:prefs-secrets-store-status").unwrap();
+        let pane_key = add_app_secret(&mut app, &db_path, "PLAN_KEY", PANE_KEY);
+        let project_key = add_app_secret(&mut app, &db_path, "WEB_PLAN_KEY", PROJECT_KEY);
+        app.press_window_close("preferences").unwrap();
+
+        // It's a Plan sits beside GitHub Issues. Picked, its page asks for the project, and
+        // linking pull requests isn't offered.
+        app.press_key("mod+shift+,").unwrap();
+        app.wait_for("web · Issues & intake").unwrap();
+        app.wait_for_within("id:ps-source-itsaplan", WAIT).unwrap();
+        assert!(app.screen().shows("Issues from one It's a Plan project"));
+        assert!(app.screen().shows("Module \u{b7} It's a Plan"));
+        assert!(app.screen().matches("id:ps-update-link-pr").unwrap());
+        // GitHub's page reads itself first: a press while it's drawn again would be lost.
+        app.wait_for_within("id:ps-source-setting-repository", WAIT)
+            .unwrap();
+        settle_background_jobs(&mut app);
+        app.press("id:ps-source-itsaplan").unwrap();
+        app.wait_for_within("id:ps-source-setting-project", WAIT)
+            .unwrap();
+        settle_background_jobs(&mut app);
+        assert!(!app.screen().matches("id:ps-update-link-pr").unwrap());
+        // The pane has neither a server nor a key yet, so the page has none to fall back on.
+        assert!(app.screen().shows(
+            "The address of your It's a Plan. One is needed, here or under Settings \u{203a} Modules \u{203a} It's a Plan, which has none yet."
+        ));
+        assert!(app.screen().shows("Choose an It's a Plan key"));
+        assert!(shows_starting(
+            &mut app,
+            "One is needed, here or under Settings \u{203a} Modules \u{203a} It's a Plan, which has none picked yet."
+        ));
+
+        // With only the project filled in, Test & Sync says what's missing and where to set it,
+        // asking It's a Plan nothing.
+        app.type_text("id:ps-source-setting-project", "acme.MKT")
+            .unwrap();
+        app.press("id:ps-source-setting-project-save").unwrap();
+        settle_background_jobs(&mut app);
+        app.press("id:ps-source-sync-btn").unwrap();
+        app.wait_for_within(
+            "Sync error \u{b7} Set the It's a Plan server and pick an API key, for this project under Project Settings \u{203a} Issues & intake, or for every project under Settings \u{203a} Modules \u{203a} It's a Plan.",
+            WAIT,
+        )
+        .unwrap();
+        assert_eq!(plan.sent(), 0);
+
+        // The server and a key on the module's pane, for every project; Test Connection asks the
+        // server who the key acts as.
+        app.press_key("mod+,").unwrap();
+        app.wait_for("id:prefs-tab-modules").unwrap();
+        app.press("id:prefs-tab-modules").unwrap();
+        app.wait_for_within("id:prefs-module-row-bruk-itsaplan", WAIT)
+            .unwrap();
+        settle_background_jobs(&mut app);
+        app.press("id:prefs-module-row-bruk-itsaplan").unwrap();
+        app.wait_for_within(
+            "id:prefs-module-bruk-itsaplan-setting-section-connection",
+            WAIT,
+        )
+        .unwrap();
+        settle_background_jobs(&mut app);
+        app.type_text("id:prefs-module-bruk-itsaplan-setting-server", SERVER)
+            .unwrap();
+        app.press("id:prefs-module-bruk-itsaplan-setting-server-save")
+            .unwrap();
+        settle_background_jobs(&mut app);
+        app.press("id:prefs-module-bruk-itsaplan-setting-api_key")
+            .unwrap();
+        let pick_pane_key =
+            format!("id:prefs-module-bruk-itsaplan-setting-api_key-option-{pane_key}");
+        app.wait_for(&pick_pane_key).unwrap();
+        app.press(&pick_pane_key).unwrap();
+        settle_background_jobs(&mut app);
+        app.press("id:prefs-module-bruk-itsaplan-setting-action-test_connection")
+            .unwrap();
+        app.wait_for_within("Ada Lovelace (@ada)", WAIT).unwrap();
+        assert_eq!(
+            plan.sent_since(0),
+            [(format!("{SERVER}/api/me"), PANE_KEY.to_owned())]
+        );
+        app.press_window_close("preferences").unwrap();
+
+        // The project's page says at once what its blank server and key get from the pane.
+        app.wait_for_within(
+            "Blank uses https://plan.example.com, from Settings \u{203a} Modules \u{203a} It's a Plan.",
+            WAIT,
+        )
+        .unwrap();
+        assert!(
+            app.screen()
+                .shows("Blank uses the key from Settings \u{203a} Modules")
+        );
+        assert!(shows_starting(
+            &mut app,
+            "Blank uses the key picked under Settings \u{203a} Modules \u{203a} It's a Plan."
+        ));
+
+        // Test & Sync asks the pane's server with the pane's key, and syncs.
+        settle_background_jobs(&mut app);
+        let before = plan.sent();
+        app.press("id:ps-source-sync-btn").unwrap();
+        app.wait_for_within(
+            "Connected \u{b7} 2 open issues \u{b7} synced just now",
+            WAIT,
+        )
+        .unwrap();
+        let sent = plan.sent_since(before);
+        assert!(
+            sent.iter()
+                .any(|(url, _)| url.starts_with(&format!("{PROJECT}/issues?"))),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .all(|(url, key)| url.starts_with(&format!("{SERVER}/api/")) && key == PANE_KEY),
+            "{sent:?}"
+        );
+
+        // The open issues wait in the Work Queue, and #11, completed yesterday, shows in Done.
+        settle_background_jobs(&mut app);
+        app.press("id:sidebar-work-queue-1").unwrap();
+        app.wait_for_within("id:wq-card-12", WAIT).unwrap();
+        assert!(app.screen().matches("id:wq-card-14").unwrap());
+        assert!(app.screen().shows("Issue 12"));
+        assert!(app.screen().shows("Issue 14"));
+        assert!(app.screen().matches("id:wq-card-11").unwrap());
+        let completed_day = (chrono::Utc::now() - chrono::Duration::days(1))
+            .format("%b %-d")
+            .to_string();
+        assert!(
+            app.screen()
+                .shows(&format!("Completed in It's a Plan \u{b7} {completed_day}"))
+        );
+        // What Bruk will do to a waiting issue leaves out linking a pull request.
+        assert!(app.screen().shows("It's a Plan \u{b7} 2"));
+        app.press("id:wq-card-12").unwrap();
+        app.wait_for_within("Bruk will update the issue", WAIT)
+            .unwrap();
+        assert!(app.screen().shows("acme.MKT #12"));
+        assert!(app.screen().shows("Open on It's a Plan"));
+        assert!(!shows_starting(&mut app, "Link the pull request"));
+
+        // A key picked for the project is the one its syncs use.
+        app.press_key("mod+shift+,").unwrap();
+        app.wait_for("web · Issues & intake").unwrap();
+        app.wait_for_within("id:ps-source-setting-api_key", WAIT)
+            .unwrap();
+        settle_background_jobs(&mut app);
+        app.press("id:ps-source-setting-api_key").unwrap();
+        let pick_project_key = format!("id:ps-source-setting-api_key-option-{project_key}");
+        app.wait_for(&pick_project_key).unwrap();
+        app.press(&pick_project_key).unwrap();
+        app.wait_for_within("Ready to verify \u{b7} press Test & Sync", WAIT)
+            .unwrap();
+        settle_background_jobs(&mut app);
+        let before = plan.sent();
+        app.press("id:ps-source-sync-btn").unwrap();
+        app.wait_for_within(
+            "Connected \u{b7} 2 open issues \u{b7} synced just now",
+            WAIT,
+        )
+        .unwrap();
+        let sent = plan.sent_since(before);
+        assert!(!sent.is_empty());
+        assert!(sent.iter().all(|(_, key)| key == PROJECT_KEY), "{sent:?}");
+
+        // Back on GitHub Issues, linking pull requests is offered again, and it syncs from GitHub.
+        settle_background_jobs(&mut app);
+        app.press("id:ps-source-github").unwrap();
+        app.wait_for_within("id:ps-source-setting-repository", WAIT)
+            .unwrap();
+        settle_background_jobs(&mut app);
+        assert!(app.screen().matches("id:ps-update-link-pr").unwrap());
+        app.type_text("id:ps-source-setting-repository", "acme/web")
+            .unwrap();
+        app.press("id:ps-source-setting-repository-save").unwrap();
+        settle_background_jobs(&mut app);
+        app.press("id:ps-source-sync-btn").unwrap();
+        app.wait_for_within(
+            "Connected \u{b7} 0 open issues \u{b7} synced just now",
+            WAIT,
+        )
+        .unwrap();
+        let gh = std::fs::read_to_string(&gh_log).unwrap();
+        assert!(
+            gh.contains("api --method GET repos/acme/web/issues"),
+            "{gh}"
+        );
+        settle_background_jobs(&mut app);
+        app.press("id:ps-update-link-pr").unwrap();
+        wait_until(
+            &mut app,
+            "the project to stop linking pull requests",
+            || {
+                ProjectDatabase::open(&db_path)
+                    .unwrap()
+                    .load_project_settings(project_id)
+                    .unwrap()
+                    .is_some_and(|settings| !settings.link_pr_closes_issue)
+            },
+        );
+    }
 }
 
 /// Waits up to ten seconds for `ready` to hold, applying what `app` draws between looks.

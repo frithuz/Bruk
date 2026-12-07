@@ -189,12 +189,9 @@ fn settings_content_pane() -> impl IntoElement {
 // --- Issues & Intake Tab (matching 05 ProjectSettings.png) ------------------------------
 //
 // Issue sources come from modules (`issues.backend`): one card per source a module that is on
-// contributes, with the module named on it (test id `ps-source-<source id>`), plus itsaplan,
-// which Bruk shows but can't sync yet. A module source's settings are drawn from its schema by the
-// shared settings form (test ids `ps-source-setting-<field id>`); `ps-source-sync-btn` is its
-// *Test & Sync*.
-
-const ITSAPLAN_TITLE: &str = "itsaplan";
+// contributes, with the module named on it (test id `ps-source-<source id>`). A source's settings
+// are drawn from its schema by the shared settings form (test ids `ps-source-setting-<field id>`);
+// `ps-source-sync-btn` is its *Test & Sync*.
 
 fn issues_and_intake_tab() -> impl IntoElement {
     let add_rule_open = signal(false);
@@ -224,7 +221,8 @@ fn issues_and_intake_tab() -> impl IntoElement {
 }
 
 /// The qualifiers the active project's issue source offers, for the intake editors. A source
-/// that offers none (itsaplan) gets the standard label filter, so rules can still be written.
+/// that offers none, or that no module that is on contributes, gets the standard label filter,
+/// so rules can still be written.
 fn active_qualifiers() -> Vec<IssueFilterQualifier> {
     let qualifiers = store::issue_source_qualifiers(&store::active_project_settings().issue_source);
     if qualifiers.is_empty() {
@@ -271,9 +269,8 @@ fn issue_source_section(form: SettingsFormState) -> impl IntoElement {
                 }));
             }
             // The project's source when no module that is on offers it any more.
-            if let Some(id) = selected.module_source()
-                && !sources.iter().any(|s| s.descriptor.id.as_str() == id)
-            {
+            let id = selected.module_source();
+            if !sources.iter().any(|s| s.descriptor.id.as_str() == id) {
                 cards = cards.child(source_option_card(SourceCard {
                     test_id: format!("ps-source-{id}"),
                     badge: "?".to_owned(),
@@ -286,24 +283,9 @@ fn issue_source_section(form: SettingsFormState) -> impl IntoElement {
                     kind: selected.clone(),
                 }));
             }
-            cards.child(source_option_card(SourceCard {
-                test_id: "ps-source-itsaplan".to_owned(),
-                badge: "IP".to_owned(),
-                title: ITSAPLAN_TITLE.to_owned(),
-                description: "Work items delegated to an agent member".to_owned(),
-                module: None,
-                selected: selected == IssueSourceKind::ItsAPlan,
-                disabled: false,
-                kind: IssueSourceKind::ItsAPlan,
-            }))
+            cards
         }))
-        .child(dynamic(move || {
-            if store::active_project_settings().issue_source == IssueSourceKind::ItsAPlan {
-                itsaplan_details_card().into_element()
-            } else {
-                module_source_details(form).into_element()
-            }
-        }))
+        .child(dynamic(move || module_source_details(form)))
 }
 
 struct SourceCard {
@@ -579,32 +561,6 @@ fn source_status_card(complete: bool) -> impl IntoElement {
         )
 }
 
-fn itsaplan_details_card() -> impl IntoElement {
-    view()
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_bg())
-        .overflow_hidden()
-        .child(itsaplan_source_rows())
-        .child(card_divider())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .px(px(16.0))
-                .py(px(11.0))
-                .child(form_row_label("Status"))
-                .child(
-                    text(|| store::active_project_settings().source_status_text())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::warning_text()),
-                ),
-        )
-}
-
 // --- Pull requests (General) ----------------------------------------------------------------
 //
 // The repository pull requests are opened on, and how `gh` signs in to GitHub to open them.
@@ -820,78 +776,6 @@ fn pull_request_rows(
                         )
                     },
                 )),
-        )
-}
-
-fn itsaplan_source_rows() -> impl IntoElement {
-    view()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .px(px(16.0))
-                .py(px(10.0))
-                .child(form_row_label("Workspace"))
-                .child(
-                    input()
-                        .test_id("ps-itsaplan-workspace")
-                        .flex_1()
-                        .value(|| store::active_project_settings().itsaplan_workspace)
-                        .on_change(store::set_project_itsaplan_workspace)
-                        .placeholder("workspace-slug")
-                        .app_class("font-mono")
-                        .px(px(10.0))
-                        .py(px(6.5))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::card_inset_bg())
-                        .text_size(px(12.5))
-                        .text_color(palette::text_primary()),
-                ),
-        )
-        .child(card_divider())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .px(px(16.0))
-                .py(px(10.0))
-                .child(form_row_label("Agent member"))
-                .child(
-                    input()
-                        .test_id("ps-itsaplan-member")
-                        .flex_1()
-                        .value(|| store::active_project_settings().itsaplan_agent_member)
-                        .on_change(store::set_project_itsaplan_agent_member)
-                        .placeholder("@factory-bot")
-                        .app_class("font-mono")
-                        .px(px(10.0))
-                        .py(px(6.5))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::card_inset_bg())
-                        .text_size(px(12.5))
-                        .text_color(palette::text_primary()),
-                ),
-        )
-        .child(card_divider())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .px(px(16.0))
-                .py(px(11.0))
-                .child(form_row_label("Sign-in"))
-                .child(
-                    text(|| store::active_project_settings().itsaplan_sign_in_summary())
-                        .text_size(px(13.0))
-                        .text_color(palette::text_primary()),
-                ),
         )
 }
 
@@ -1662,9 +1546,9 @@ fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) ->
 const TRUSTED_AUTHORS_NOTE: &str = "Anyone can open an issue. Issues from others wait in Unmatched, where you can still queue them yourself.";
 
 /// The active project's source's words for the authors it trusts, and what it says under the
-/// switch: Bruk's own for a source no module that is on offers (itsaplan's placeholder too).
+/// switch: Bruk's own for a source no module that is on offers.
 fn trusted_authors_words(source: &IssueSourceKind) -> (String, String) {
-    match source.module_source().and_then(store::issue_source) {
+    match store::issue_source(source.module_source()) {
         Some(info) => (
             info.descriptor.trusted_authors_phrase().to_owned(),
             info.descriptor
@@ -1836,12 +1720,15 @@ fn update_issue_fieldset() -> impl IntoElement {
                 store::toggle_project_comment_summary,
             ));
         }
-        fields = fields.child(checkbox_line(
-            "ps-update-link-pr",
-            "Link the pull request so merging closes the issue",
-            settings.link_pr_closes_issue,
-            store::toggle_project_link_pr_closes_issue,
-        ));
+        // Only a GitHub Issues source's issues can be closed by a pull request.
+        if settings.issue_source.pull_requests_close_issues() {
+            fields = fields.child(checkbox_line(
+                "ps-update-link-pr",
+                "Link the pull request so merging closes the issue",
+                settings.link_pr_closes_issue,
+                store::toggle_project_link_pr_closes_issue,
+            ));
+        }
         view().relative().pt(px(9.0)).child(fields).child(
             view()
                 .absolute()

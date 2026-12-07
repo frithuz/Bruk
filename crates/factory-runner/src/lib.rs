@@ -323,8 +323,8 @@ pub struct WorkflowRunRequest {
     pub inputs: BTreeMap<String, String>,
     pub issue_number: Option<u32>,
     /// The project's issue source (`issues.backend`), which the issue steps comment on, label
-    /// and move the run's issue through. `None` when the project's source isn't one steps can
-    /// reach (itsaplan, for now).
+    /// and move the run's issue through. `None` when the run has none to reach (Demo Mode's
+    /// sample projects, which Bruk doesn't keep).
     pub issue_source: Option<RunIssueSource>,
     /// The repository pull requests are opened on.
     pub github_repo: Option<String>,

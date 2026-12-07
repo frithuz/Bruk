@@ -31,6 +31,7 @@ factory-module-claude.workspace = true
 factory-module-codex.workspace = true
 factory-module-antigravity.workspace = true
 factory-module-github.workspace = true
+factory-module-itsaplan.workspace = true
 factory-module-openrouter.workspace = true
 factory-secrets.workspace = true
 factory-types.workspace = true

@@ -1698,6 +1698,7 @@ dependencies = [
  "factory-module-claude",
  "factory-module-codex",
  "factory-module-github",
+ "factory-module-itsaplan",
  "factory-module-openrouter",
  "factory-secrets",
  "factory-types",

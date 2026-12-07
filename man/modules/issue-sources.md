@@ -10,8 +10,9 @@ people press Sync and, once they have synced, by itself at launch and every few 
 issue status*, and the `agent-working` label (when the project adds it while a run is active), go
 through it to the run's issue. While the module is off,
 its sources leave Project Settings, a project that uses one says the module is turned off, and its
-syncs and issue steps fail saying so. GitHub Issues is Bruk's own module source
-(`crates/factory-module-github`).
+syncs and issue steps fail saying so. Bruk's own module sources are GitHub Issues
+(`crates/factory-module-github`) and It's a Plan (`crates/factory-module-itsaplan`), whose
+server and API key can also be set on its module's pane, for every project that leaves them blank.
 
 Implement `issues::IssueSourceProvider`, list its id in the manifest, and return it from
 `Module::issue_sources`:

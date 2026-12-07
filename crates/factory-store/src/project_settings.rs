@@ -195,9 +195,9 @@ pub fn clear_project_settings_messages() {
     });
 }
 
-/// Picks where the active project takes its work from: an issue source a module contributes,
-/// or the itsaplan placeholder. Its intake filters keep their clauses; a qualifier the new
-/// source doesn't offer is left out when it lists issues.
+/// Picks where the active project takes its work from: an issue source a module contributes. Its
+/// intake filters keep their clauses; a qualifier the new source doesn't offer is left out when
+/// it lists issues.
 pub fn set_project_issue_source(source: IssueSourceKind) {
     batch(|| {
         core().with_untracked(|core| {
@@ -257,32 +257,6 @@ pub fn set_project_fallback_workflow(workflow: &str) {
                     queues.persist_active_work_queue(core);
                 })
             })
-        })
-    });
-}
-
-pub fn set_project_itsaplan_workspace(workspace: &str) {
-    let workspace = workspace.to_owned();
-    core().with_untracked(|core| {
-        project_settings().update(|settings| {
-            settings
-                .ensure_project_settings_mut(core)
-                .itsaplan_workspace = workspace;
-            settings.project_settings_error = None;
-            settings.persist_active_project_settings(core);
-        })
-    });
-}
-
-pub fn set_project_itsaplan_agent_member(member: &str) {
-    let member = member.to_owned();
-    core().with_untracked(|core| {
-        project_settings().update(|settings| {
-            settings
-                .ensure_project_settings_mut(core)
-                .itsaplan_agent_member = member;
-            settings.project_settings_error = None;
-            settings.persist_active_project_settings(core);
         })
     });
 }
@@ -1081,15 +1055,13 @@ pub(crate) fn apply_project_settings_to_queue(
     queue.qualifiers =
         crate::issue_sources::issue_source_qualifiers_untracked(&settings.issue_source);
     queue.trusted_authors = String::new();
-    if let Some(source) = settings.issue_source.module_source()
-        && let Some(info) = crate::issue_sources::issue_sources_untracked()
-            .into_iter()
-            .find(|info| info.descriptor.id.as_str() == source)
+    let source = settings.issue_source.module_source();
+    if let Some(info) = crate::issue_sources::issue_sources_untracked()
+        .into_iter()
+        .find(|info| info.descriptor.id.as_str() == source)
     {
         queue.trusted_authors = info.descriptor.trusted_authors_phrase().to_owned();
         queue.tracker_name = info.descriptor.name;
-    } else if settings.issue_source == IssueSourceKind::ItsAPlan {
-        queue.tracker_name = "itsaplan".to_owned();
     }
     let rules: Vec<IntakeRule> = settings
         .intake_rules

@@ -589,9 +589,7 @@ fn run_request(
         // "Closes #N" names an issue of the pull request's repository, which only a GitHub
         // Issues source has.
         link_pr_closes_issue: settings.link_pr_closes_issue
-            && settings
-                .issue_source
-                .is_source(factory_types::GITHUB_ISSUE_SOURCE),
+            && settings.issue_source.pull_requests_close_issues(),
         project_env,
         path_env: core.path_lookup.resolve_path_env(),
         ssh_auth_sock: Some(core.preferences.advanced.ssh_auth_sock.trim().to_owned())

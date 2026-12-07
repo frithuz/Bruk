@@ -387,7 +387,10 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
 #[derive(Clone, Default)]
 struct PaneSaves(Arc<SettingsSaves<String>>);
 
-fn pane_saves() -> Arc<SettingsSaves<String>> {
+/// This Bruk's saves of modules' settings panes: a sync started right after a change to its
+/// source's module's pane waits for the change's save ([`SettingsSaves::wait_for`]), on its worker
+/// thread. Call it on the UI thread.
+pub(crate) fn pane_saves() -> Arc<SettingsSaves<String>> {
     global::<PaneSaves>().with_untracked(|saves| Arc::clone(&saves.0))
 }
 
@@ -443,6 +446,7 @@ pub fn set_module_setting(module: &str, field_id: &str, value: Option<Value>) {
                 }),
                 Err(panicked) => Err(Err(panicked.to_string())),
             };
+            let ok = saved.is_ok();
             update_pane(&module, |pane| match saved {
                 Ok(()) => {}
                 Err(Ok(problems)) => {
@@ -455,6 +459,10 @@ pub fn set_module_setting(module: &str, field_id: &str, value: Option<Value>) {
                     pane.error = Some(format!("Bruk couldn't save the settings: {err}"));
                 }
             });
+            // What a project's page of one of its sources says a field left blank gets.
+            if ok {
+                crate::issue_sources::reload_issue_source_schema_of(&module);
+            }
         },
     );
 }

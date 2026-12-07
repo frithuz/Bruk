@@ -212,8 +212,6 @@ pub struct ProjectSettings {
     /// Reusable named App-level GitHub PAT (`Internal { purpose: GitHubPat }`) selected for this project.
     #[serde(default)]
     pub github_pat_id: Option<SecretId>,
-    pub itsaplan_workspace: String,
-    pub itsaplan_agent_member: String,
     pub source_connected: bool,
     pub open_issues_count: u32,
     pub last_synced_label: String,
@@ -356,13 +354,11 @@ impl ProjectSettings {
         ) as u32;
     }
 
-    /// Whether Bruk checks the issue source for new issues by itself (BRUK-141): a module's
-    /// source, once its issues have synced (with Sync or Test & Sync), in a project that isn't
-    /// archived. Whether the module is on is the module host's to say.
+    /// Whether Bruk checks the issue source for new issues by itself (BRUK-141): once its issues
+    /// have synced (with Sync or Test & Sync), in a project that isn't archived. Whether the
+    /// source's module is on is the module host's to say.
     pub fn checks_issues_by_itself(&self) -> bool {
-        self.issue_source.module_source().is_some()
-            && self.last_synced_at.is_some()
-            && !self.archived
+        self.last_synced_at.is_some() && !self.archived
     }
 
     /// Turns Start matching work automatically on or off. Turning it on starts the count of failed
@@ -442,8 +438,6 @@ impl ProjectSettings {
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
             github_token_last4: None,
             github_pat_id: None,
-            itsaplan_workspace: String::new(),
-            itsaplan_agent_member: String::new(),
             source_connected: false,
             open_issues_count: 0,
             last_synced_label: "Never synced".to_owned(),
@@ -529,8 +523,6 @@ impl ProjectSettings {
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
             github_token_last4: None,
             github_pat_id: None,
-            itsaplan_workspace: "acme-engineering".to_owned(),
-            itsaplan_agent_member: "@factory-bot".to_owned(),
             source_connected: true,
             open_issues_count: 14,
             last_synced_label: "synced 1 min ago".to_owned(),
@@ -766,38 +758,24 @@ impl ProjectSettings {
 
     /// [`ProjectSettings::source_status_text`] as of `now_unix`, in Unix seconds.
     pub fn source_status_text_at(&self, now_unix: i64) -> String {
-        match &self.issue_source {
-            IssueSourceKind::Module(_) => {
-                if let Some(err) = self
-                    .source_error
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    format!("Sync error · {err}")
-                } else if !self.source_connected {
-                    "Ready to verify · press Test & Sync".to_owned()
-                } else {
-                    let synced = match self.last_synced_at {
-                        Some(ts) => format_synced_relative(ts, now_unix),
-                        None => self.last_synced_label.clone(),
-                    };
-                    format!(
-                        "Connected · {} open issues · {}",
-                        self.open_issues_count, synced
-                    )
-                }
-            }
-            IssueSourceKind::ItsAPlan => {
-                if self.itsaplan_workspace.trim().is_empty() {
-                    "Not configured · enter workspace".to_owned()
-                } else {
-                    format!(
-                        "Connected · {} delegated items · {}",
-                        self.open_issues_count, self.last_synced_label
-                    )
-                }
-            }
+        if let Some(err) = self
+            .source_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            format!("Sync error · {err}")
+        } else if !self.source_connected {
+            "Ready to verify · press Test & Sync".to_owned()
+        } else {
+            let synced = match self.last_synced_at {
+                Some(ts) => format_synced_relative(ts, now_unix),
+                None => self.last_synced_label.clone(),
+            };
+            format!(
+                "Connected · {} open issues · {}",
+                self.open_issues_count, synced
+            )
         }
     }
 
@@ -896,14 +874,6 @@ impl ProjectSettings {
                 }
             }
         }
-    }
-
-    /// The itsaplan placeholder's sign-in, for its rows under Issues & intake.
-    pub fn itsaplan_sign_in_summary(&self) -> String {
-        format!(
-            "Signed in as {} via workspace token",
-            self.itsaplan_agent_member
-        )
     }
 
     /// Selects the project's issue source. Switching to another one leaves it unverified until
@@ -1370,8 +1340,8 @@ mod tests {
         assert_eq!(round_trip.failed_runs_in_a_row, [failed(7)]);
     }
 
-    /// Only a module's source whose issues have synced checks for new ones by itself, and not
-    /// while its project is archived.
+    /// Only a source whose issues have synced checks for new ones by itself, and not while its
+    /// project is archived.
     #[test]
     fn a_project_checks_for_new_issues_by_itself_once_its_issues_have_synced() {
         let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
@@ -1385,9 +1355,6 @@ mod tests {
         assert!(settings.checks_issues_by_itself());
 
         settings.archived = true;
-        assert!(!settings.checks_issues_by_itself());
-        settings.archived = false;
-        settings.set_issue_source(IssueSourceKind::ItsAPlan);
         assert!(!settings.checks_issues_by_itself());
     }
 
@@ -1428,10 +1395,6 @@ mod tests {
                 "{saved}"
             );
         }
-        assert_eq!(
-            serde_json::from_str::<IssueSourceKind>(r#""its_a_plan""#).unwrap(),
-            IssueSourceKind::ItsAPlan
-        );
         let jira = IssueSourceKind::Module("jira".to_owned());
         let saved = serde_json::to_string(&jira).unwrap();
         assert_eq!(saved, r#"{"module":"jira"}"#);
@@ -1439,11 +1402,46 @@ mod tests {
             serde_json::from_str::<IssueSourceKind>(&saved).unwrap(),
             jira
         );
-        assert_eq!(
-            serde_json::to_string(&IssueSourceKind::ItsAPlan).unwrap(),
-            r#""its_a_plan""#
-        );
         assert!(serde_json::from_str::<IssueSourceKind>(r#""linear""#).is_err());
+    }
+
+    /// A project that picked the itsaplan placeholder Bruk showed before It's a Plan had a module
+    /// loads with that module's source picked, its workspace and agent member left behind, and
+    /// waits to be verified. Saved again, it names the module's source (BRUK-195).
+    #[test]
+    fn settings_saved_with_the_itsaplan_placeholder_load_with_its_a_plans_module_source() {
+        let its_a_plan = IssueSourceKind::Module(factory_types::ITS_A_PLAN_ISSUE_SOURCE.to_owned());
+        assert_eq!(
+            serde_json::from_str::<IssueSourceKind>(r#""its_a_plan""#).unwrap(),
+            its_a_plan
+        );
+
+        let mut json =
+            serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.insert("issue_source".to_owned(), serde_json::json!("its_a_plan"));
+        object.insert(
+            "itsaplan_workspace".to_owned(),
+            serde_json::json!("acme-engineering"),
+        );
+        object.insert(
+            "itsaplan_agent_member".to_owned(),
+            serde_json::json!("@factory-bot"),
+        );
+        let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.issue_source, its_a_plan);
+        assert_eq!(
+            loaded.source_status_text(),
+            "Ready to verify · press Test & Sync"
+        );
+
+        let saved = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(
+            saved["issue_source"],
+            serde_json::json!({ "module": "itsaplan" })
+        );
+        assert!(saved.get("itsaplan_workspace").is_none());
+        assert!(saved.get("itsaplan_agent_member").is_none());
     }
 
     #[test]

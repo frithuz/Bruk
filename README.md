@@ -50,8 +50,8 @@ so your own settings, hooks and MCP servers never reach a run or a chat.
 
 ### Issues in, work out
 
-Point a project at GitHub Issues, filter what comes in, and let matching issues start the right
-workflow on their own.
+Point a project at GitHub Issues or It's a Plan, filter what comes in, and let matching issues
+start the right workflow on their own.
 
 </td>
 </tr>

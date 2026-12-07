@@ -6,15 +6,17 @@ use serde::{Deserialize, Serialize};
 /// pick another.
 pub const GITHUB_ISSUE_SOURCE: &str = "github";
 
+/// The id of the issue source Bruk's It's a Plan module contributes.
+pub const ITS_A_PLAN_ISSUE_SOURCE: &str = "itsaplan";
+
 /// Where a project takes its work from.
 ///
-/// Saved as `"its_a_plan"` or `{ "module": "<source id>" }`. Settings saved before issue sources
-/// came from modules say `"git_hub_issues"`, which is GitHub's module source now; the `"module"`
-/// (once `"extension"`) placeholder could never be picked, so it reads the same way.
+/// Saved as `{ "module": "<source id>" }`. Settings saved before issue sources came from modules
+/// say `"git_hub_issues"`, which is GitHub's module source now, or `"its_a_plan"`, the placeholder
+/// Bruk showed before It's a Plan had a module, which is that module's source now. The `"module"`
+/// (once `"extension"`) placeholder could never be picked, so it reads as GitHub's.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IssueSourceKind {
-    /// itsaplan, which Bruk shows but can't sync yet.
-    ItsAPlan,
     /// An issue source a module contributes (`issues.backend`), by its id (`github`).
     Module(String),
 }
@@ -31,17 +33,23 @@ impl IssueSourceKind {
         Self::Module(GITHUB_ISSUE_SOURCE.to_owned())
     }
 
-    /// The id of the module's issue source, for one.
-    pub fn module_source(&self) -> Option<&str> {
+    /// The id of the module's issue source (`github`).
+    pub fn module_source(&self) -> &str {
         match self {
-            Self::Module(id) => Some(id),
-            Self::ItsAPlan => None,
+            Self::Module(id) => id,
         }
     }
 
     /// Whether this is the module issue source `id`.
     pub fn is_source(&self, id: &str) -> bool {
-        self.module_source() == Some(id)
+        self.module_source() == id
+    }
+
+    /// Whether a pull request a run opens can close the run's issue when it's merged ("Closes
+    /// #N"), which names an issue of the pull request's repository: only GitHub Issues' issues are
+    /// that.
+    pub fn pull_requests_close_issues(&self) -> bool {
+        self.is_source(GITHUB_ISSUE_SOURCE)
     }
 }
 
@@ -49,7 +57,6 @@ impl Serialize for IssueSourceKind {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         match self {
-            Self::ItsAPlan => serializer.serialize_str("its_a_plan"),
             Self::Module(id) => {
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry("module", id)?;
@@ -69,7 +76,7 @@ impl<'de> Deserialize<'de> for IssueSourceKind {
         }
         Ok(match Saved::deserialize(deserializer)? {
             Saved::Name(name) => match name.as_str() {
-                "its_a_plan" => Self::ItsAPlan,
+                "its_a_plan" => Self::Module(ITS_A_PLAN_ISSUE_SOURCE.to_owned()),
                 "git_hub_issues" | "module" | "extension" => Self::github(),
                 other => {
                     return Err(serde::de::Error::unknown_variant(

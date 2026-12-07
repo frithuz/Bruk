@@ -919,13 +919,13 @@ impl ProjectWorkQueue {
             + self.stage_count(WorkQueueStage::InProgress)
     }
 
-    /// Short tracker label for the sidebar badge: the first word of the issue source's name
-    /// (`GitHub` for GitHub Issues), or empty before any sync.
+    /// Short tracker label for the sidebar badge: the issue source's name without a trailing
+    /// `Issues` (`GitHub` for GitHub Issues, `It's a Plan` for It's a Plan), or empty before
+    /// any sync.
     pub fn tracker_short_label(&self) -> String {
-        self.tracker_name
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
+        let name = self.tracker_name.trim();
+        name.strip_suffix(" Issues")
+            .map_or(name, str::trim_end)
             .to_owned()
     }
 
@@ -2202,6 +2202,18 @@ mod tests {
             queue.start_issue(n).unwrap();
         }
         queue
+    }
+
+    /// The sidebar's badge and the inspector's Open on name the tracker without GitHub's
+    /// trailing "Issues", and It's a Plan in full.
+    #[test]
+    fn the_short_tracker_label_drops_a_trailing_issues() {
+        let mut queue = ProjectWorkQueue::empty("app");
+        assert_eq!(queue.tracker_short_label(), "");
+        queue.tracker_name = "GitHub Issues".to_owned();
+        assert_eq!(queue.tracker_short_label(), "GitHub");
+        queue.tracker_name = "It's a Plan".to_owned();
+        assert_eq!(queue.tracker_short_label(), "It's a Plan");
     }
 
     #[test]

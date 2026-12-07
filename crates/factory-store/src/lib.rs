@@ -192,7 +192,6 @@ pub use project_settings::{
     remove_project_trusted_host, select_project_github_pat, set_project_branch_prefix,
     set_project_default_branch, set_project_default_provider, set_project_fallback_workflow,
     set_project_github_repo, set_project_github_token, set_project_issue_source,
-    set_project_itsaplan_agent_member, set_project_itsaplan_workspace,
     set_project_max_concurrent_runs_str, set_project_model_override, set_project_network_requests,
     set_project_preferred_runner, set_project_sandbox_escapes, set_project_sandbox_mode,
     set_project_settings_tab, step_project_issue_check_minutes, step_project_max_concurrent_runs,

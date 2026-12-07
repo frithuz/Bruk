@@ -1221,26 +1221,30 @@ fn inspector_content(
     }
 
     // "Bruk will update the issue" bulleted list
-    panel = panel.child(
-        view()
-            .pt(px(6.0))
-            .gap(px(6.0))
-            .child(
-                text("Bruk will update the issue")
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::text_secondary()),
-            )
-            .child(bullet_item("Add label agent-working when the run starts"))
-            .child(bullet_item(
-                "Comment with a link to the run and the final summary",
-            ))
-            .child(bullet_item(&format!(
-                "Link the pull request; {tracker_short} closes the issue on merge"
-            ))),
-    );
+    let mut updates = view()
+        .pt(px(6.0))
+        .gap(px(6.0))
+        .child(
+            text("Bruk will update the issue")
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_secondary()),
+        )
+        .child(bullet_item("Add label agent-working when the run starts"))
+        .child(bullet_item(
+            "Comment with a link to the run and the final summary",
+        ));
+    // Only a GitHub Issues source's issues can be closed by a pull request.
+    if store::active_project_settings()
+        .issue_source
+        .pull_requests_close_issues()
+    {
+        updates = updates.child(bullet_item(&format!(
+            "Link the pull request; {tracker_short} closes the issue on merge"
+        )));
+    }
 
-    panel
+    panel.child(updates)
 }
 
 fn metadata_row(
