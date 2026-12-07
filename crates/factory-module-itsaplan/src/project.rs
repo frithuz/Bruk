@@ -41,6 +41,8 @@ pub(crate) struct Person {
 /// What listing a project's issues reads them by.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProjectSetup {
+    /// The project's internal id, which its issues name it by (`projectId`).
+    pub(crate) id: Option<u64>,
     /// The team's slug, or its id while it has none (`acme`).
     pub(crate) team: String,
     /// The project's key (`MKT`).
@@ -80,6 +82,7 @@ impl ProjectSetup {
                 .collect()
         };
         Self {
+            id: details["id"].as_u64(),
             team: text(&details["teamRef"]).unwrap_or_else(|| ref_team.to_owned()),
             key: text(&details["key"]).unwrap_or_else(|| ref_key.to_owned()),
             columns,

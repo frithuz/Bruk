@@ -23,6 +23,7 @@ use serde_json::json;
 use crate::{
     AGENT_WORKING_LABEL, DEFAULT_COMPLETED_DAYS, LOG_TARGET, MAX_COMPLETED_DAYS, SOURCE_ID,
     api::{self, ApiError, Client, Pause, sentence},
+    changes::{Changes, Comment, LabelChange},
     check::{self, Account, ProjectAccess},
     config::{self, Resolved, check_project_ref},
     filters,
@@ -210,6 +211,26 @@ impl ItsAPlanIssues {
         Ok(IssueList::new(project, synced.issues)
             .with_server_filtered(true)
             .with_complete(synced.complete))
+    }
+
+    /// Makes `change` to the project's issues, with the server and key it resolves to.
+    fn change(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        cancel: &CancelToken,
+        change: impl FnOnce(&Changes) -> Result<(), ModuleError>,
+    ) -> Result<(), ModuleError> {
+        let resolved = config::resolve(ctx, project)?;
+        let client = Client::new(ctx, &resolved.server, &resolved.key, self.pause.as_ref())
+            .for_project(&resolved.project);
+        let sources = resolved.sources();
+        change(&Changes {
+            client: &client,
+            project: &resolved.project,
+            sources: &sources,
+            cancel,
+        })
     }
 
     fn caches(&self) -> std::sync::MutexGuard<'_, DetailsCaches> {
@@ -469,28 +490,51 @@ impl IssueSourceProvider for ItsAPlanIssues {
         self.sync(ctx, &opened, filters, cancel)
     }
 
+    /// Posts `body` with every `@handle` in it broken, so it mentions no one, and cut to what It's a
+    /// Plan takes (`Comment::new`).
     fn comment_on_issue(
         &self,
-        _ctx: &ModuleContext,
-        _project: &IssueProject,
-        _issue: u32,
-        _body: &str,
-        _cancel: &CancelToken,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        issue: u32,
+        body: &str,
+        cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
-        Err(ModuleError::unsupported("commenting on It's a Plan issues"))
+        let comment = Comment::new(body)?;
+        self.change(ctx, project, cancel, |changes| {
+            changes.comment(issue, &comment)
+        })
     }
 
     fn update_labels(
         &self,
-        _ctx: &ModuleContext,
-        _project: &IssueProject,
-        _issue: u32,
-        _add: &[String],
-        _remove: &[String],
-        _cancel: &CancelToken,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        issue: u32,
+        add: &[String],
+        remove: &[String],
+        cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
-        Err(ModuleError::unsupported(
-            "changing It's a Plan issues' labels",
-        ))
+        let Some(change) = LabelChange::new(add, remove) else {
+            return Ok(());
+        };
+        self.change(ctx, project, cancel, |changes| {
+            changes.update_labels(issue, &change)
+        })
+    }
+
+    /// Moves the issue to a column by state type (`started`), by name (`In Review`), or by GitHub's
+    /// `open`, `closed` and `not_planned` (`Target::find`).
+    fn set_status(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        issue: u32,
+        status: &str,
+        cancel: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        self.change(ctx, project, cancel, |changes| {
+            changes.set_status(issue, status)
+        })
     }
 }

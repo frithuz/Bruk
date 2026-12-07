@@ -29,8 +29,23 @@
 //! when it's new or its `updatedAt` changed, keeping them in memory per server and project. A
 //! rate limit longer than the module waits gives what was read so far as an incomplete list, and
 //! the next sync goes on from there. The intake filters the list route takes go to it; the module
-//! checks the rest itself. Commenting on, labelling and moving issues aren't built yet: those
-//! calls are unsupported.
+//! checks the rest itself.
+//!
+//! Workflow steps change an issue through `changes`, each call finding it first by its number
+//! (`GET /projects/{projectKey}/issues/{sequenceNumber}`):
+//!
+//! - *Comment on issue* posts a comment, with every `@handle` in it broken by a zero-width space so
+//!   it notifies no member and starts no AI agent, since an agent wrote it; one past It's a Plan's
+//!   50,000 characters is cut, ending with a line saying so. An issue moved to another project
+//!   still gets it.
+//! - Labels, `agent-working` among them, are matched to the project's by name, ignoring case, and
+//!   those it hasn't got are created; one `PATCH` sets the issue's whole set.
+//! - *Set issue status* moves the issue to the first column of a state type (`started`), to a
+//!   column by name, or by GitHub's `open`, `closed` and `not_planned`, so one workflow works
+//!   with either source. One that has the status already stays where it is.
+//!
+//! Labels and status refuse an issue moved to another project, whose labels and columns are that
+//! project's.
 //!
 //! Whose issues are trusted, for Bruk's *Only queue issues from trusted authors*, is each
 //! project's choice, under Trusted authors on its page ([`trust`]): the project's members (all of
@@ -44,6 +59,7 @@
 //! from everything the module logs or reports.
 
 mod api;
+mod changes;
 mod check;
 mod config;
 mod filters;

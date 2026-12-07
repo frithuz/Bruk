@@ -144,3 +144,27 @@ page, and **Only queue issues from trusted authors** holds everyone else's in Un
 An issue is trusted when any choice that's on covers it, so the defaults trust the project's people
 and nobody else, as GitHub Issues does. Search filters (`author:`, `label:`, `state:` and the
 rest) narrow what's queued further.
+
+### Comments, labels and status
+
+The *Comment on issue* and *Set issue status* steps and the `agent-working` label change the
+issue in It's a Plan:
+
+- **Comments** carry every `@handle` broken by an invisible zero-width space after the `@`, in code
+  too, so a comment an agent wrote notifies no member and starts no AI agent there. It reads the
+  same. It's a Plan takes at most 50,000 characters, so a longer comment is cut, ending with a line
+  saying so, and an empty one fails.
+- **Labels** are matched to the project's by name, ignoring case. One the project hasn't got is
+  created, so `agent-working` works in a project that never had it, as long as the API key may
+  create labels there; one that can't be created fails the step, naming it, and the other changes
+  still apply. Removing a label the issue hasn't got does nothing.
+- **`status:`** takes a state, `backlog`, `unstarted`, `started`, `completed` or `canceled`,
+  which moves the issue to the first column of that state on the board, or a column's name, ignoring
+  case. GitHub's words work too, so one workflow works with either source: `open` is `unstarted`,
+  `closed` is `completed` and `not_planned` is `canceled`. An issue already in a column of that
+  state stays where it is. A column at its WIP limit, or open checklist items on an issue moving to
+  a completed column, fail the step saying so.
+
+An issue moved to another It's a Plan project still answers to its old number. It gets comments
+there, but Bruk leaves its labels and column alone, since they're the other project's now, and
+the step fails naming the issue as it is now.

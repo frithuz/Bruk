@@ -8,7 +8,7 @@ use factory_module_api::{
     secret::SecretString,
     services::{HttpError, HttpMethod, HttpRequest, HttpResponse, LogLevel},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     API_PATH, LOG_TARGET, MAX_RATE_LIMIT_WAIT_SECS,
@@ -33,6 +33,8 @@ pub(crate) struct Route {
     method: HttpMethod,
     /// After `/api`, with its segments percent-encoded (`/projects/acme.MKT`).
     path: String,
+    /// What the request sends, as JSON.
+    body: Option<Value>,
     /// What a 403 says the key can't do (`"read the project"`).
     action: String,
     /// What a 404 means.
@@ -41,31 +43,46 @@ pub(crate) struct Route {
     probe: bool,
     /// What a 403 means, when it means more than that the key can't do `action`.
     forbidden: Option<String>,
+    /// What a 409 with each `code` means here, before what it means on any route.
+    conflicts: Vec<(&'static str, String)>,
 }
 
 impl Route {
+    /// A route with no body, whose 403s and 409s mean what they mean on any route.
+    fn new(method: HttpMethod, path: String, action: &str, missing: String) -> Self {
+        Self {
+            method,
+            path,
+            body: None,
+            action: action.to_owned(),
+            missing,
+            probe: false,
+            forbidden: None,
+            conflicts: Vec::new(),
+        }
+    }
+
     /// `GET /me`: who the key acts as.
     pub(crate) fn me() -> Self {
         Self {
-            method: HttpMethod::Get,
-            path: "/me".to_owned(),
-            action: "say who it acts as".to_owned(),
-            missing: String::new(),
             probe: true,
-            forbidden: None,
+            ..Self::new(
+                HttpMethod::Get,
+                "/me".to_owned(),
+                "say who it acts as",
+                String::new(),
+            )
         }
     }
 
     /// `GET /projects/{projectKey}`: the project's setup, and what the key may do in it.
     pub(crate) fn project(project: &str) -> Self {
-        Self {
-            method: HttpMethod::Get,
-            path: format!("/projects/{}", percent_encode(project)),
-            action: "read the project".to_owned(),
-            missing: format!("No project {project} that this key can read."),
-            probe: false,
-            forbidden: None,
-        }
+        Self::new(
+            HttpMethod::Get,
+            format!("/projects/{}", percent_encode(project)),
+            "read the project",
+            format!("No project {project} that this key can read."),
+        )
     }
 
     /// `GET /projects/{projectKey}/issues?…`: one page of the project's issues, those `query`
@@ -75,31 +92,75 @@ impl Route {
             .iter()
             .map(|(name, value)| format!("{name}={}", encode_query_value(value)))
             .collect();
-        Self {
-            method: HttpMethod::Get,
-            path: format!(
+        Self::new(
+            HttpMethod::Get,
+            format!(
                 "/projects/{}/issues?{}",
                 percent_encode(project),
                 query.join("&")
             ),
-            action: "list the issues".to_owned(),
-            missing: format!("No project {project} that this key can read."),
-            probe: false,
-            forbidden: None,
-        }
+            "list the issues",
+            format!("No project {project} that this key can read."),
+        )
     }
 
     /// `GET /projects/{projectKey}/issues/{sequenceNumber}`: one issue, with its description and
     /// who created it, but not when it was completed. `key` is the project's key (`MKT`).
     pub(crate) fn issue(project: &str, key: &str, number: u64) -> Self {
+        Self::new(
+            HttpMethod::Get,
+            format!("/projects/{}/issues/{number}", percent_encode(project)),
+            "read the issues",
+            format!("{key}-{number} is no longer in {project}."),
+        )
+    }
+
+    /// `POST /issues/{issueId}/comments`: comments `body` on the issue whose internal id is `id`,
+    /// which people know as `identifier` (`MKT-12`).
+    pub(crate) fn comment(id: u64, identifier: &str, body: &str) -> Self {
         Self {
-            method: HttpMethod::Get,
-            path: format!("/projects/{}/issues/{number}", percent_encode(project)),
-            action: "read the issues".to_owned(),
-            missing: format!("{key}-{number} is no longer in {project}."),
-            probe: false,
-            forbidden: None,
+            body: Some(json!({ "body": body })),
+            ..Self::new(
+                HttpMethod::Post,
+                format!("/issues/{id}/comments"),
+                "comment on issues",
+                format!("{identifier} is no longer in It's a Plan."),
+            )
         }
+    }
+
+    /// `POST /projects/{projectKey}/labels`: makes a label called `name` in `project`. A 409 means
+    /// the project has one by that name already.
+    pub(crate) fn create_label(project: &str, name: &str) -> Self {
+        Self {
+            body: Some(json!({ "name": name })),
+            ..Self::new(
+                HttpMethod::Post,
+                format!("/projects/{}/labels", percent_encode(project)),
+                "create labels",
+                format!("No project {project} that this key can read."),
+            )
+        }
+    }
+
+    /// `PATCH /issues/{issueId}`: sets what `changes` holds on the issue whose internal id is `id`,
+    /// which people know as `identifier` (`MKT-12`).
+    pub(crate) fn update_issue(id: u64, identifier: &str, changes: Value) -> Self {
+        Self {
+            body: Some(changes),
+            ..Self::new(
+                HttpMethod::Patch,
+                format!("/issues/{id}"),
+                "change issues",
+                format!("{identifier} is no longer in It's a Plan."),
+            )
+        }
+    }
+
+    /// The route, with a 409 whose code is `code` meaning `message`.
+    pub(crate) fn with_conflict(mut self, code: &'static str, message: String) -> Self {
+        self.conflicts.push((code, message));
+        self
     }
 
     /// `GET /projects/{projectKey}/members?kind=human&page=…`: one page of the project's people,
@@ -107,15 +168,16 @@ impl Route {
     /// `members_manage.read` in the project.
     pub(crate) fn members(project: &str, page: u32) -> Self {
         Self {
-            method: HttpMethod::Get,
-            path: format!(
-                "/projects/{}/members?kind=human&page={page}&pageSize={MEMBERS_PAGE_SIZE}",
-                percent_encode(project)
-            ),
-            action: "read the project's members".to_owned(),
-            missing: format!("No project {project} that this key can read."),
-            probe: false,
             forbidden: Some(members_forbidden(project)),
+            ..Self::new(
+                HttpMethod::Get,
+                format!(
+                    "/projects/{}/members?kind=human&page={page}&pageSize={MEMBERS_PAGE_SIZE}",
+                    percent_encode(project)
+                ),
+                "read the project's members",
+                format!("No project {project} that this key can read."),
+            )
         }
     }
 
@@ -307,10 +369,13 @@ impl<'a> Client<'a> {
 
     /// Sends `route` once, with the key in `x-api-key`.
     fn send(&self, route: &Route, cancel: &CancelToken) -> Result<HttpResponse, ApiError> {
-        let request = HttpRequest::new(route.method, self.server.api_url(&route.path))
+        let mut request = HttpRequest::new(route.method, self.server.api_url(&route.path))
             .with_header("Accept", "application/json")
             .with_header("x-api-key", self.key.expose().trim())
             .with_timeout_secs(REQUEST_TIMEOUT_SECS);
+        if let Some(body) = &route.body {
+            request = request.with_json(body);
+        }
         let http = self.ctx.http();
         let sent = if route.method == HttpMethod::Get {
             http.get(request, cancel)
@@ -344,7 +409,12 @@ impl<'a> Client<'a> {
         }
         let (error, code) = error_body(response);
         let project = self.project.unwrap_or("this project");
-        let message = match (status, code.as_deref()) {
+        let conflict = route
+            .conflicts
+            .iter()
+            .find(|(known, _)| status == 409 && code.as_deref() == Some(*known))
+            .map(|(_, message)| message.clone());
+        let message = conflict.unwrap_or_else(|| match (status, code.as_deref()) {
             (401, _) => "It's a Plan rejected the API key.".to_owned(),
             (403, _) => match (&route.forbidden, self.project) {
                 (Some(forbidden), _) => forbidden.clone(),
@@ -372,7 +442,7 @@ impl<'a> Client<'a> {
                     route.shown()
                 ),
             },
-        };
+        });
         ApiError::Status { status, message }
     }
 

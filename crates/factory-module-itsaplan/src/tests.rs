@@ -23,6 +23,7 @@ use tempfile::TempDir;
 use crate::{
     ItsAPlanModule,
     api::{ApiError, Client, Route, parse_retry_after, percent_encode},
+    changes::{CUT_NOTE, Comment, MAX_COMMENT_CHARS},
     check_project_ref,
     config::{self, Origin, Server},
     filters, normalize_server, settings, time,
@@ -399,6 +400,98 @@ fn filter(id: &str, value: &str, negated: bool) -> IssueFilterClause {
 
 fn field<'a>(schema: &'a SettingsSchema, id: &str) -> &'a Field {
     schema.field(id).unwrap_or_else(|| panic!("no field {id}"))
+}
+
+/// Where issue 12, whose internal id is 9012, is changed.
+const ISSUE_12: &str = "https://plan.example.com/api/issues/9012";
+
+/// Where the project's labels are created.
+const LABELS: &str = "https://plan.example.com/api/projects/acme.MKT/labels";
+
+/// The pane with a server and key, and the board's project: a project whose issues to change.
+fn changing(f: &Fixture) -> IssueProject {
+    f.save_pane(pane_values());
+    f.respond(PROJECT, board_answer(all_permissions()));
+    project(json!({ "project": "acme.MKT" }))
+}
+
+/// Issue `number` of project 3, as It's a Plan gives it by number: in `column` with `labels`.
+fn found(number: u64, column: u64, labels: Value) -> HttpFixture {
+    found_in(3, &format!("MKT-{number}"), number, column, labels)
+}
+
+/// Issue `number`, now in project `project_id` as `identifier`.
+fn found_in(
+    project_id: u64,
+    identifier: &str,
+    number: u64,
+    column: u64,
+    labels: Value,
+) -> HttpFixture {
+    HttpFixture::json(&json!({
+        "id": 9000 + number,
+        "projectId": project_id,
+        "sequenceNumber": number,
+        "identifier": identifier,
+        "title": format!("Issue {number}"),
+        "description": "",
+        "columnId": column,
+        "labelIds": labels,
+        "createdByUserId": "u-1",
+    }))
+}
+
+/// The board, with a second started column, In Review, and a second completed one, Released,
+/// each after the first of its state.
+fn status_board() -> HttpFixture {
+    HttpFixture::json(&json!({
+        "project": { "id": 3, "teamRef": "acme", "key": "MKT", "ref": "acme.MKT" },
+        "columns": [
+            { "id": 7, "name": "Released", "stateType": "completed", "position": 4500 },
+            { "id": 6, "name": "In Review", "stateType": "started", "position": 3500 },
+            { "id": 4, "name": "Done", "stateType": "completed", "position": 4000 },
+            { "id": 1, "name": "Backlog", "stateType": "backlog", "position": 1000 },
+            { "id": 2, "name": "Todo", "stateType": "unstarted", "position": 2000 },
+            { "id": 3, "name": "In Progress", "stateType": "started", "position": 3000 },
+            { "id": 5, "name": "Canceled", "stateType": "canceled", "position": 5000 },
+        ],
+        "labels": [],
+        "permissions": all_permissions(),
+    }))
+}
+
+/// The URL and JSON body of each request sent with `method`, in order.
+fn sent(f: &Fixture, method: HttpMethod) -> Vec<(String, Value)> {
+    f.host
+        .http()
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == method)
+        .map(|request| {
+            let body = request
+                .body
+                .map_or(Value::Null, |body| serde_json::from_slice(&body).unwrap());
+            (request.url, body)
+        })
+        .collect()
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+/// The handles in `text` that would mention someone: an `@` right before a letter, digit, `.`, `_` or `-`.
+fn handles(text: &str) -> Vec<String> {
+    text.match_indices('@')
+        .filter_map(|(at, _)| {
+            let rest = &text[at + 1..];
+            let handle: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .collect();
+            (!handle.is_empty()).then_some(handle)
+        })
+        .collect()
 }
 
 fn placeholder(field: &Field) -> Option<&str> {
@@ -1366,34 +1459,544 @@ fn a_bare_key_names_the_project_by_the_ref_it_answers_with() {
 }
 
 #[test]
-fn commenting_labelling_and_moving_are_not_built_yet() {
+fn a_comment_goes_to_the_issues_id_with_every_handle_broken() {
     let f = Fixture::new();
-    let source = f.source();
-    let project =
-        project(json!({ "project": "acme.MKT", "server": SERVER, "api_key": "project-key" }));
-    let cancel = CancelToken::new();
-    assert!(matches!(
-        source.comment_on_issue(&f.ctx(), &project, 12, "Done", &cancel),
-        Err(ModuleError::Unsupported { .. })
-    ));
-    assert!(matches!(
-        source.update_labels(
+    let project = changing(&f);
+    f.respond(&details_url(12), found(12, 2, json!([])));
+    f.host.http().respond_to(
+        HttpMethod::Post,
+        format!("{ISSUE_12}/comments"),
+        HttpFixture::status(201).with_body(json!({ "id": 1 }).to_string()),
+    );
+    f.source()
+        .comment_on_issue(
             &f.ctx(),
             &project,
             12,
-            &["agent-working".to_owned()],
-            &[],
-            &cancel
-        ),
-        Err(ModuleError::Unsupported { .. })
-    ));
-    assert!(matches!(
-        source.set_status(&f.ctx(), &project, 12, "done", &cancel),
-        Err(ModuleError::Unsupported { .. })
-    ));
-    assert!(f.urls().is_empty());
+            "Done, @ada. cc @triage and @Grace-H; mail ada@example.com. `@Override` too. @ and @@ aren't handles.",
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    // The issue is found by its number, then commented on by its id; the project isn't read.
+    assert_eq!(f.urls(), [details_url(12), format!("{ISSUE_12}/comments")]);
+    let posted = sent(&f, HttpMethod::Post);
+    let body = posted[0].1["body"].as_str().unwrap();
+    assert_eq!(
+        body,
+        "Done, @\u{200B}ada. cc @\u{200B}triage and @\u{200B}Grace-H; mail ada@\u{200B}example.com. `@\u{200B}Override` too. @ and @@ aren't handles."
+    );
+    assert_eq!(handles(body), Vec::<String>::new());
+    let request = &f.host.http().requests()[1];
+    assert_eq!(
+        request.headers.get("Content-Type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        request.headers.get("x-api-key").map(String::as_str),
+        Some(PANE_KEY)
+    );
+
+    // A refusal people can act on says where the server and key came from.
+    f.host.http().respond_to(
+        HttpMethod::Post,
+        format!("{ISSUE_12}/comments"),
+        error(403, json!({ "error": "Forbidden" })),
+    );
+    let err = f
+        .source()
+        .comment_on_issue(&f.ctx(), &project, 12, "Done", &CancelToken::new())
+        .unwrap_err();
+    assert!(matches!(err, ModuleError::InvalidInput { .. }), "{err:?}");
+    assert_eq!(
+        message(&err),
+        format!(
+            "This API key can't comment on issues in acme.MKT. Bruk used the server from Settings › Modules ({SERVER}) and the key from Settings › Modules."
+        )
+    );
 }
 
+#[test]
+fn an_empty_comment_is_refused_and_a_long_one_is_cut_to_what_its_a_plan_takes() {
+    let f = Fixture::new();
+    let project = changing(&f);
+    for body in ["", "  \n\t "] {
+        let err = f
+            .source()
+            .comment_on_issue(&f.ctx(), &project, 12, body, &CancelToken::new())
+            .unwrap_err();
+        assert!(matches!(err, ModuleError::InvalidInput { .. }), "{err:?}");
+        assert_eq!(
+            message(&err),
+            "The comment is empty, and It's a Plan takes only comments with text in them."
+        );
+    }
+    assert!(f.urls().is_empty());
+
+    f.respond(&details_url(12), found(12, 2, json!([])));
+    f.host.http().respond_to(
+        HttpMethod::Post,
+        format!("{ISSUE_12}/comments"),
+        HttpFixture::status(201),
+    );
+    f.source()
+        .comment_on_issue(
+            &f.ctx(),
+            &project,
+            12,
+            &"word ".repeat(12_000),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let posted = sent(&f, HttpMethod::Post);
+    let body = posted[0].1["body"].as_str().unwrap();
+    assert!(body.starts_with("word word "));
+    assert!(body.ends_with(CUT_NOTE), "{}", &body[body.len() - 100..]);
+    assert!(body.encode_utf16().count() <= MAX_COMMENT_CHARS);
+    assert!(body.encode_utf16().count() > MAX_COMMENT_CHARS - 100);
+}
+
+#[test]
+fn comments_are_cut_by_utf16_code_units_closing_a_code_block_the_cut_leaves_open() {
+    let units = |text: &str| text.encode_utf16().count();
+
+    let short = Comment::new("Fixed in abc123.").unwrap();
+    assert_eq!(short.text, "Fixed in abc123.");
+    assert!(!short.cut);
+
+    let exact = "a".repeat(MAX_COMMENT_CHARS);
+    assert_eq!(Comment::new(&exact).unwrap().text, exact);
+
+    // Emoji take two code units each, as It's a Plan counts: 30,000 of them are too many.
+    let emoji = Comment::new(&"😀".repeat(30_000)).unwrap();
+    assert!(emoji.cut);
+    assert!(units(&emoji.text) <= MAX_COMMENT_CHARS);
+    assert!(
+        emoji
+            .text
+            .trim_end_matches(CUT_NOTE)
+            .chars()
+            .all(|c| c == '😀')
+    );
+
+    // A cut inside a code block closes it with its own fence, so the note reads as text.
+    let code = format!("Log:\n\n~~~~text\n{}", "line\n".repeat(20_000));
+    let cut = Comment::new(&code).unwrap();
+    assert!(cut.cut);
+    let before_note = cut.text.strip_suffix(CUT_NOTE).unwrap();
+    let (kept, fence) = before_note.rsplit_once('\n').unwrap();
+    assert_eq!(fence, "~~~~");
+    assert!(
+        "line".starts_with(kept.rsplit('\n').next().unwrap()),
+        "{kept}"
+    );
+    assert!(units(&cut.text) <= MAX_COMMENT_CHARS);
+
+    // One the cut leaves closed gets no fence.
+    let closed = format!("```\nfn main() {{}}\n```\n{}", "text ".repeat(20_000));
+    let cut = Comment::new(&closed).unwrap();
+    let kept = cut.text.strip_suffix(CUT_NOTE).unwrap();
+    let last_line = kept.rsplit('\n').next().unwrap();
+    assert!(last_line.starts_with("text text") && !last_line.contains('`'));
+
+    // Handles are broken before the cut, so the text still fits with every break in it.
+    let handles_only = Comment::new(&"@ada ".repeat(12_000)).unwrap();
+    assert!(handles_only.cut);
+    assert_eq!(handles_only.broken, 12_000);
+    assert!(units(&handles_only.text) <= MAX_COMMENT_CHARS);
+    assert_eq!(handles(&handles_only.text), Vec::<String>::new());
+}
+
+#[test]
+fn labels_are_set_by_id_in_one_patch_creating_those_the_project_hasnt_got() {
+    let f = Fixture::new();
+    let project = changing(&f);
+    f.respond(&details_url(12), found(12, 2, json!([10, 11])));
+    f.host.http().respond_to(
+        HttpMethod::Post,
+        LABELS,
+        HttpFixture::status(201).with_body(
+            json!({ "id": 13, "projectId": 3, "groupId": null, "name": "needs-review", "color": "#cccccc" })
+                .to_string(),
+        ),
+    );
+    f.host
+        .http()
+        .respond_to(HttpMethod::Patch, ISSUE_12, HttpFixture::json(&json!({})));
+    f.source()
+        .update_labels(
+            &f.ctx(),
+            &project,
+            12,
+            &strings(&["Agent-Working", "needs-review", " "]),
+            &strings(&["AGENT-READY", "wontfix"]),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        sent(&f, HttpMethod::Post),
+        [(LABELS.to_owned(), json!({ "name": "needs-review" }))]
+    );
+    // agent-working by its id, the new label by the id It's a Plan gave it, agent-ready gone and
+    // wontfix, which the project hasn't got, nothing to remove.
+    assert_eq!(
+        sent(&f, HttpMethod::Patch),
+        [(ISSUE_12.to_owned(), json!({ "labelIds": [10, 12, 13] }))]
+    );
+
+    // Adding a label the issue has and removing one it hasn't changes nothing, so nothing is sent.
+    let before = f.urls().len();
+    f.source()
+        .update_labels(
+            &f.ctx(),
+            &project,
+            12,
+            &strings(&["BUG"]),
+            &strings(&["agent-working", "nonexistent"]),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(f.urls()[before..], [PROJECT.to_owned(), details_url(12)]);
+    assert_eq!(sent(&f, HttpMethod::Patch).len(), 1);
+
+    // Nor does a call with no labels in it, which reads nothing.
+    f.source()
+        .update_labels(
+            &f.ctx(),
+            &project,
+            12,
+            &strings(&[" "]),
+            &[],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(f.urls().len(), before + 2);
+}
+
+#[test]
+fn a_label_someone_has_just_made_is_read_again_and_set() {
+    let f = Fixture::new();
+    let project = changing(&f);
+    let http = f.host.http();
+    let labels = |extra: Option<Value>| {
+        let mut labels = vec![
+            json!({ "id": 10, "name": "bug", "color": "#d73a4a" }),
+            json!({ "id": 11, "name": "agent-ready", "color": "#0e8a16" }),
+        ];
+        labels.extend(extra);
+        board_answer_with(all_permissions(), Value::Array(labels))
+    };
+    // The project hasn't got agent-working when it's read, and has it by the time it's created.
+    http.respond_once(HttpMethod::Get, PROJECT, labels(None));
+    http.respond_once(
+        HttpMethod::Get,
+        PROJECT,
+        labels(Some(
+            json!({ "id": 14, "name": "agent-working", "color": "#1d76db" }),
+        )),
+    );
+    f.respond(&details_url(12), found(12, 3, json!([11])));
+    http.respond_to(
+        HttpMethod::Post,
+        LABELS,
+        error(409, json!({ "error": "A label with that name exists" })),
+    );
+    http.respond_to(HttpMethod::Patch, ISSUE_12, HttpFixture::json(&json!({})));
+    f.source()
+        .update_labels(
+            &f.ctx(),
+            &project,
+            12,
+            &strings(&["agent-working"]),
+            &[],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        f.urls(),
+        [
+            PROJECT.to_owned(),
+            details_url(12),
+            LABELS.to_owned(),
+            PROJECT.to_owned(),
+            ISSUE_12.to_owned(),
+        ]
+    );
+    assert_eq!(
+        sent(&f, HttpMethod::Patch),
+        [(ISSUE_12.to_owned(), json!({ "labelIds": [11, 14] }))]
+    );
+}
+
+#[test]
+fn a_label_that_cant_be_created_is_reported_while_the_other_changes_apply() {
+    let f = Fixture::new();
+    let project = changing(&f);
+    f.respond(&details_url(12), found(12, 2, json!([10, 11])));
+    f.host.http().respond_to(
+        HttpMethod::Post,
+        LABELS,
+        error(403, json!({ "error": "Forbidden" })),
+    );
+    f.host
+        .http()
+        .respond_to(HttpMethod::Patch, ISSUE_12, HttpFixture::json(&json!({})));
+    let update = || {
+        f.source().update_labels(
+            &f.ctx(),
+            &project,
+            12,
+            &strings(&["needs-review", "agent-working"]),
+            &strings(&["agent-ready"]),
+            &CancelToken::new(),
+        )
+    };
+    let err = update().unwrap_err();
+    assert_eq!(
+        message(&err),
+        "couldn't add 'needs-review': This API key can't create labels in acme.MKT."
+    );
+    assert_eq!(
+        sent(&f, HttpMethod::Patch),
+        [(ISSUE_12.to_owned(), json!({ "labelIds": [10, 12] }))]
+    );
+
+    // When setting them fails, the error names every change it carried.
+    f.host.http().respond_to(
+        HttpMethod::Patch,
+        ISSUE_12,
+        error(403, json!({ "error": "Forbidden" })),
+    );
+    assert_eq!(
+        message(&update().unwrap_err()),
+        "couldn't add 'needs-review': This API key can't create labels in acme.MKT.; couldn't add 'agent-working' or remove 'agent-ready': This API key can't change issues in acme.MKT."
+    );
+}
+
+#[test]
+fn a_status_moves_the_issue_to_the_first_column_of_its_state_or_by_name() {
+    let f = Fixture::new();
+    let project = changing(&f);
+    f.respond(PROJECT, status_board());
+    f.host
+        .http()
+        .respond_to(HttpMethod::Patch, ISSUE_12, HttpFixture::json(&json!({})));
+    let cases: [(&str, u64); 15] = [
+        ("backlog", 1),
+        ("unstarted", 2),
+        ("started", 3),
+        ("completed", 4),
+        ("canceled", 5),
+        (" Started ", 3),
+        ("in progress", 3),
+        ("In Review", 6),
+        ("DONE", 4),
+        ("released", 7),
+        ("closed", 4),
+        ("not_planned", 5),
+        ("not planned", 5),
+        ("open", 2),
+        ("reopen", 2),
+    ];
+    for (status, column) in cases {
+        // From a column of no state the status names.
+        let from = if column == 5 { 1 } else { 5 };
+        f.respond(&details_url(12), found(12, from, json!([])));
+        let before = f.urls().len();
+        f.source()
+            .set_status(&f.ctx(), &project, 12, status, &CancelToken::new())
+            .unwrap_or_else(|err| panic!("{status}: {err}"));
+        assert_eq!(
+            f.urls()[before..],
+            [PROJECT.to_owned(), details_url(12), ISSUE_12.to_owned()],
+            "{status}"
+        );
+        assert_eq!(
+            sent(&f, HttpMethod::Patch).last().unwrap().1,
+            json!({ "columnId": column }),
+            "{status}"
+        );
+    }
+
+    // An issue that has the status already stays where it is: In Review is started, Released is
+    // completed. A column named moves it even from another of the same state.
+    for (status, from, moved) in [
+        ("started", 6, false),
+        ("closed", 7, false),
+        ("In Review", 6, false),
+        ("In Progress", 6, true),
+    ] {
+        f.respond(&details_url(12), found(12, from, json!([])));
+        let patches = sent(&f, HttpMethod::Patch).len();
+        f.source()
+            .set_status(&f.ctx(), &project, 12, status, &CancelToken::new())
+            .unwrap();
+        assert_eq!(
+            sent(&f, HttpMethod::Patch).len(),
+            patches + usize::from(moved),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_status_names_the_states_and_the_projects_columns() {
+    let f = Fixture::new();
+    let project = changing(&f);
+    let err = f
+        .source()
+        .set_status(&f.ctx(), &project, 12, "doing", &CancelToken::new())
+        .unwrap_err();
+    assert!(matches!(err, ModuleError::InvalidInput { .. }), "{err:?}");
+    assert_eq!(
+        message(&err),
+        "It's a Plan issues can't be moved to `doing`. Use a state (`backlog`, `unstarted`, `started`, `completed` or `canceled`), one of acme.MKT's columns by name (Backlog, Todo, In Progress, Done or Canceled), or GitHub's `open`, `closed` or `not_planned`."
+    );
+    // Nothing is asked of the issue.
+    assert_eq!(f.urls(), [PROJECT]);
+
+    // A state the board has no column of moves nowhere.
+    let without_canceled = HttpFixture::json(&json!({
+        "project": { "id": 3, "teamRef": "acme", "key": "MKT", "ref": "acme.MKT" },
+        "columns": [
+            { "id": 1, "name": "Backlog", "stateType": "backlog", "position": 1000 },
+            { "id": 4, "name": "Done", "stateType": "completed", "position": 4000 },
+        ],
+        "labels": [],
+        "permissions": all_permissions(),
+    }));
+    f.respond(PROJECT, without_canceled);
+    let err = f
+        .source()
+        .set_status(&f.ctx(), &project, 12, "not_planned", &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(
+        message(&err),
+        "acme.MKT has no canceled column to move the issue to (`not_planned`)."
+    );
+}
+
+#[test]
+fn a_move_its_a_plan_refuses_says_why_in_plain_words() {
+    let f = Fixture::new();
+    let project = changing(&f);
+    f.respond(&details_url(12), found(12, 2, json!([])));
+    let refused = |status: &str, body: Value| {
+        f.host
+            .http()
+            .respond_to(HttpMethod::Patch, ISSUE_12, error(409, body));
+        let err = f
+            .source()
+            .set_status(&f.ctx(), &project, 12, status, &CancelToken::new())
+            .unwrap_err();
+        assert!(matches!(err, ModuleError::Other { .. }), "{err:?}");
+        message(&err)
+    };
+    assert_eq!(
+        refused(
+            "started",
+            json!({ "error": "Column is at its WIP limit", "code": "wip_limit_exceeded" })
+        ),
+        "In Progress is at its WIP limit, so MKT-12 stays where it is."
+    );
+    assert_eq!(
+        refused(
+            "closed",
+            json!({ "error": "Checklist has open items", "code": "checklist_open" })
+        ),
+        "MKT-12 has open checklist items, so it can't move to Done."
+    );
+}
+
+#[test]
+fn an_issue_moved_to_another_project_gets_comments_but_keeps_its_labels_and_column() {
+    let f = Fixture::new();
+    let project = changing(&f);
+    // It still answers to MKT-12, from project 8, as OPS-4.
+    f.respond(&details_url(12), found_in(8, "OPS-4", 12, 40, json!([70])));
+    f.host.http().respond_to(
+        HttpMethod::Post,
+        format!("{ISSUE_12}/comments"),
+        HttpFixture::status(201),
+    );
+    let cancel = CancelToken::new();
+    f.source()
+        .comment_on_issue(&f.ctx(), &project, 12, "Done", &cancel)
+        .unwrap();
+    assert_eq!(
+        sent(&f, HttpMethod::Post),
+        [(format!("{ISSUE_12}/comments"), json!({ "body": "Done" }))]
+    );
+
+    let err = f
+        .source()
+        .update_labels(
+            &f.ctx(),
+            &project,
+            12,
+            &strings(&["agent-working"]),
+            &[],
+            &cancel,
+        )
+        .unwrap_err();
+    assert!(matches!(err, ModuleError::InvalidInput { .. }), "{err:?}");
+    assert_eq!(
+        message(&err),
+        "MKT-12 was moved out of acme.MKT and is now OPS-4, so Bruk left its labels alone."
+    );
+    let err = f
+        .source()
+        .set_status(&f.ctx(), &project, 12, "started", &cancel)
+        .unwrap_err();
+    assert_eq!(
+        message(&err),
+        "MKT-12 was moved out of acme.MKT and is now OPS-4, so Bruk didn't move it."
+    );
+    assert!(sent(&f, HttpMethod::Patch).is_empty());
+    assert_eq!(sent(&f, HttpMethod::Post).len(), 1);
+}
+
+#[test]
+fn an_unknown_issue_number_is_not_found_by_its_identifier() {
+    let f = Fixture::new();
+    let project = changing(&f);
+    f.respond(
+        &details_url(99),
+        error(404, json!({ "error": "Not found" })),
+    );
+    let cancel = CancelToken::new();
+    let source = f.source();
+    let ctx = f.ctx();
+    let errors = [
+        source
+            .comment_on_issue(&ctx, &project, 99, "Done", &cancel)
+            .unwrap_err(),
+        source
+            .update_labels(
+                &ctx,
+                &project,
+                99,
+                &strings(&["agent-working"]),
+                &[],
+                &cancel,
+            )
+            .unwrap_err(),
+        source
+            .set_status(&ctx, &project, 99, "closed", &cancel)
+            .unwrap_err(),
+    ];
+    for err in errors {
+        assert_eq!(err, ModuleError::not_found("MKT-99 in acme.MKT"));
+        assert_eq!(message(&err), "MKT-99 in acme.MKT wasn't found");
+    }
+    assert!(
+        f.host
+            .http()
+            .requests()
+            .iter()
+            .all(|request| request.method == HttpMethod::Get)
+    );
+}
 #[test]
 fn path_segments_are_percent_encoded_and_retry_after_is_read_in_seconds() {
     assert_eq!(percent_encode("acme.MKT"), "acme.MKT");
