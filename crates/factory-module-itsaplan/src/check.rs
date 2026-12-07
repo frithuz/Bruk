@@ -68,6 +68,9 @@ pub(crate) struct ProjectAccess {
     pub(crate) can_create_labels: bool,
     /// Whether the project has [`AGENT_WORKING_LABEL`] already.
     pub(crate) has_working_label: bool,
+    /// Read the project's members and their roles (`members_manage.read`), which trusting only
+    /// members of some roles takes.
+    pub(crate) can_read_members: bool,
     /// Its columns, labels, issue types and people, which listing its issues reads them by.
     pub(crate) setup: ProjectSetup,
 }
@@ -104,5 +107,6 @@ pub(crate) fn project_access(
         can_edit: allowed("work_items", "edit"),
         can_create_labels: allowed("labels", "create"),
         has_working_label,
+        can_read_members: allowed("members_manage", "read"),
     })
 }

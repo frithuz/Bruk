@@ -14,8 +14,9 @@ use crate::{
     MAX_SYNCED_ISSUES,
     api::{ApiError, Client, Route},
     filters::{self, Facts, Plan},
-    project::{COMPLETED_STATE, ProjectSetup, text},
+    project::{COMPLETED_STATE, ProjectSetup, text, user_id},
     time,
+    trust::Trusted,
 };
 
 /// How many issues one page of the list route holds, at most.
@@ -31,6 +32,9 @@ pub(crate) struct Details {
     description: String,
     /// A user id.
     created_by: Option<String>,
+    /// Whether It's a Plan synced it from a repository (GitHub, GitLab, Gitea, Forgejo,
+    /// Bitbucket): its `source` or `repositoryIssue` is set.
+    synced: bool,
 }
 
 impl Details {
@@ -48,7 +52,20 @@ impl Details {
             updated_at,
             description: issue["description"].as_str().unwrap_or_default().to_owned(),
             created_by: user_id(&issue["createdByUserId"]),
+            synced: is_set(&issue["source"]) || is_set(&issue["repositoryIssue"]),
         })
+    }
+}
+
+/// Whether `value` says something: not `null`, `false`, blank text or an empty list or object.
+fn is_set(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(set) => *set,
+        Value::Number(_) => true,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
     }
 }
 
@@ -136,14 +153,6 @@ fn entry_key(item: &Value) -> String {
     }
 }
 
-/// A user id, which It's a Plan writes as a string (or a number on older servers).
-fn user_id(value: &Value) -> Option<String> {
-    match value {
-        Value::Number(id) => Some(id.to_string()),
-        _ => text(value),
-    }
-}
-
 /// One sync of a project's issues.
 pub(crate) struct Sync<'a> {
     pub(crate) client: &'a Client<'a>,
@@ -154,6 +163,8 @@ pub(crate) struct Sync<'a> {
     pub(crate) clauses: &'a [IssueFilterClause],
     /// The key's own user id, when a clause asks about `@me`.
     pub(crate) me: Option<&'a str>,
+    /// Whose issues the project trusts.
+    pub(crate) trusted: &'a Trusted,
     /// How many days back completed issues are read, 0 for none.
     pub(crate) completed_days: u32,
     /// Seconds since 1970.
@@ -302,10 +313,14 @@ impl Sync<'_> {
             cache.retain(|number, _| listed.contains(number));
         }
         let completed_count = issues.iter().filter(|issue| issue.is_completed()).count();
+        let trusted_count = issues
+            .iter()
+            .filter(|issue| !issue.is_completed() && issue.author_trusted)
+            .count();
         self.client.log(
             LogLevel::Info,
             &format!(
-                "itsaplan.issues.fetched {} open={} completed={completed_count} details_read={details_read} complete={}",
+                "itsaplan.issues.fetched {} open={} trusted={trusted_count} completed={completed_count} details_read={details_read} complete={}",
                 self.client.context(),
                 issues.len() - completed_count,
                 reading.complete
@@ -462,7 +477,10 @@ impl Sync<'_> {
                 .map(str::to_owned),
         )
         .with_comments_count(0)
-        .with_author_trusted(false);
+        .with_author_trusted(details.is_some_and(|details| {
+            self.trusted
+                .covers(self.setup, details.created_by.as_deref(), details.synced)
+        }));
         if let Some(assignee) = &listed.assignee {
             issue = issue.with_assignee(
                 self.setup

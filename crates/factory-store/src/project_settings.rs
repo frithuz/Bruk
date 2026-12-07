@@ -1080,11 +1080,13 @@ pub(crate) fn apply_project_settings_to_queue(
     queue.trusted_authors_only = settings.trusted_authors_only;
     queue.qualifiers =
         crate::issue_sources::issue_source_qualifiers_untracked(&settings.issue_source);
+    queue.trusted_authors = String::new();
     if let Some(source) = settings.issue_source.module_source()
         && let Some(info) = crate::issue_sources::issue_sources_untracked()
             .into_iter()
             .find(|info| info.descriptor.id.as_str() == source)
     {
+        queue.trusted_authors = info.descriptor.trusted_authors_phrase().to_owned();
         queue.tracker_name = info.descriptor.name;
     } else if settings.issue_source == IssueSourceKind::ItsAPlan {
         queue.tracker_name = "itsaplan".to_owned();

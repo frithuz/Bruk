@@ -155,6 +155,15 @@ fn the_module_loads_with_its_issue_source() {
     assert_eq!(descriptor.id, "github");
     assert_eq!(descriptor.name, "GitHub Issues");
     assert_eq!(descriptor.badge, "GH");
+    assert_eq!(
+        descriptor.trusted_authors_phrase(),
+        "members and collaborators"
+    );
+    assert_eq!(
+        descriptor.trusted_authors_note(),
+        None,
+        "Bruk's own line says the rest"
+    );
     let qualifiers = f.source().filter_qualifiers();
     assert_eq!(qualifiers.len(), 18);
     assert_eq!(qualifiers[0].id, standard::LABEL);

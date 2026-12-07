@@ -4,7 +4,7 @@
 
 use factory_config::{PreferencesTab, ProjectIntakeRule, ProjectSettingsTab, SandboxRequestAnswer};
 use factory_module_api::issues::{
-    IssueFilterClause, IssueFilterQualifier, find_qualifier, standard,
+    DEFAULT_TRUSTED_AUTHORS, IssueFilterClause, IssueFilterQualifier, find_qualifier, standard,
 };
 use factory_types::{
     AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, ProviderLabel,
@@ -1658,9 +1658,33 @@ fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) ->
     block
 }
 
+/// What's under the trusted authors switch when the project's source has nothing of its own to say.
+const TRUSTED_AUTHORS_NOTE: &str = "Anyone can open an issue. Issues from others wait in Unmatched, where you can still queue them yourself.";
+
+/// The active project's source's words for the authors it trusts, and what it says under the
+/// switch: Bruk's own for a source no module that is on offers (itsaplan's placeholder too).
+fn trusted_authors_words(source: &IssueSourceKind) -> (String, String) {
+    match source.module_source().and_then(store::issue_source) {
+        Some(info) => (
+            info.descriptor.trusted_authors_phrase().to_owned(),
+            info.descriptor
+                .trusted_authors_note()
+                .unwrap_or(TRUSTED_AUTHORS_NOTE)
+                .to_owned(),
+        ),
+        None => (
+            DEFAULT_TRUSTED_AUTHORS.to_owned(),
+            TRUSTED_AUTHORS_NOTE.to_owned(),
+        ),
+    }
+}
+
 fn trusted_authors_card() -> impl IntoElement {
     dynamic(|| {
-        let checked = store::active_project_settings().trusted_authors_only;
+        let settings = store::active_project_settings();
+        let checked = settings.trusted_authors_only;
+        let (trusted, note) = trusted_authors_words(&settings.issue_source);
+        let title = format!("Only queue issues from {trusted}");
         view()
             .flex_row()
             .items_center()
@@ -1678,22 +1702,20 @@ fn trusted_authors_card() -> impl IntoElement {
                     .min_w(px(0.0))
                     .gap(px(2.0))
                     .child(
-                        text("Only queue issues from members and collaborators")
+                        text(title.clone())
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette::text_primary()),
                     )
                     .child(
-                        text(
-                            "Anyone can open an issue. Issues from others wait in Unmatched, where you can still queue them yourself.",
-                        )
-                        .text_size(px(11.5))
-                        .text_color(palette::text_muted()),
+                        text(note)
+                            .text_size(px(11.5))
+                            .text_color(palette::text_muted()),
                     ),
             )
             .child(macos_checkbox(
                 "ps-trusted-authors-checkbox",
-                "Only queue issues from members and collaborators",
+                title,
                 checked,
                 store::toggle_project_trusted_authors_only,
             ))
@@ -3511,13 +3533,13 @@ fn macos_switch(
 
 fn macos_checkbox(
     test_id: &'static str,
-    label: &'static str,
+    label: impl Into<String>,
     checked: bool,
     on_toggle: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
         .test_id(test_id)
-        .accessibility_label(label)
+        .accessibility_label(label.into())
         .on_press(on_toggle)
         .w(px(17.0))
         .h(px(17.0))

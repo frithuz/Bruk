@@ -28,6 +28,7 @@ impl IssueSourceProvider for Boards {
     fn descriptor(&self) -> IssueSourceDescriptor {
         IssueSourceDescriptor::new(IssueSourceId::from_static("boards"), "Boards", "Bd")
             .with_description("Cards from one board")
+            .with_trusted_authors("board members")
     }
 
     fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
@@ -100,6 +101,14 @@ An `Issue` has a number below `ISSUE_NUMBER_LIMIT` (Bruk calls it `#<number>`, a
 issue whose number isn't), a URL, labels, assignees, the author and milestone, comment count and
 dates, and `author_trusted`: whether whoever opened it has a say over the project. Projects can
 queue only trusted authors' issues, since anyone who can open an issue writes what the agent reads.
+Since API 0.4, the descriptor names those people in your words:
+`with_trusted_authors("board members")`, a plural noun phrase in lower case (`"trusted authors"`
+unless you say), goes in the switch that queues only their issues (**Only queue issues from board
+members**) and in why anyone else's wait in Unmatched (*Opened by @bob, not one of the project's
+board members*, or *Opened by someone not among the project's board members* for an issue without
+an author). `with_trusted_authors_description(…)` replaces Bruk's line under the switch, to say who
+counts and where people choose; GitHub Issues says "members and collaborators" and keeps Bruk's
+line, and It's a Plan points to the choices on its settings page.
 Return `with_complete(false)` when the list stopped short of every match, and Bruk takes nothing out
 of the queue because the list lacks it.
 

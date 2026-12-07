@@ -32,6 +32,13 @@
 //! checks the rest itself. Commenting on, labelling and moving issues aren't built yet: those
 //! calls are unsupported.
 //!
+//! Whose issues are trusted, for Bruk's *Only queue issues from trusted authors*, is each
+//! project's choice, under Trusted authors on its page ([`trust`]): the project's members (all of
+//! them, or those of some roles), its AI agents, and issues synced from a repository, in any mix.
+//! Filtering members by role reads the project's members, which takes a key whose owner has
+//! `members_manage.read` there; Test & Sync checks that it has, and a sync that's refused them
+//! fails saying so.
+//!
 //! Everything goes through `factory-module-api`, as a module from outside Bruk would: requests go
 //! through the host's HTTP service, and the key comes from its secrets service, which removes it
 //! from everything the module logs or reports.
@@ -47,6 +54,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 mod time;
+mod trust;
 
 use std::sync::Arc;
 
@@ -104,6 +112,18 @@ pub mod settings {
     pub const PROJECT: &str = "project";
     /// The pane's *Test Connection* button.
     pub const TEST_CONNECTION: &str = "test_connection";
+    /// Whether the project's members are trusted authors, `true` unless turned off (a project's
+    /// only).
+    pub const TRUST_MEMBERS: &str = "trust_members";
+    /// The roles that limit which members are trusted, a list of role names, empty for every
+    /// member (a project's only).
+    pub const TRUST_ROLES: &str = "trust_roles";
+    /// Whether issues the project's AI agents created are trusted, `false` unless turned on (a
+    /// project's only).
+    pub const TRUST_AGENTS: &str = "trust_agents";
+    /// Whether issues synced from a repository are trusted, `false` unless turned on (a project's
+    /// only).
+    pub const TRUST_SYNCED: &str = "trust_synced";
 }
 
 /// The It's a Plan module.

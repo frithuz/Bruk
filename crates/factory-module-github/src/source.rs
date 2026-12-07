@@ -56,6 +56,7 @@ impl IssueSourceProvider for GitHubIssues {
     fn descriptor(&self) -> IssueSourceDescriptor {
         IssueSourceDescriptor::new(IssueSourceId::from_static(SOURCE_ID), "GitHub Issues", "GH")
             .with_description("Issues and labels from one repository")
+            .with_trusted_authors("members and collaborators")
     }
 
     fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {

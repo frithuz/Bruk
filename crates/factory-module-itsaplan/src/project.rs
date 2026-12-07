@@ -139,6 +139,11 @@ impl ProjectSetup {
             .map(|kind| kind.id)
     }
 
+    /// The person whose user id is `user_id`, among the project's members and AI agents.
+    pub(crate) fn person(&self, user_id: &str) -> Option<&Person> {
+        self.people.iter().find(|person| person.user_id == user_id)
+    }
+
     /// How Bruk names user `user_id`: their username, else `fallback` (the username an issue
     /// gives with them, for someone no longer among the project's people), else their id. Never
     /// their email.
@@ -183,6 +188,14 @@ impl ProjectSetup {
 
 fn list(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
+}
+
+/// A user id, which It's a Plan writes as a string (or a number on older servers).
+pub(crate) fn user_id(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(id) => Some(id.to_string()),
+        _ => text(value),
+    }
 }
 
 /// A JSON string, trimmed, when it isn't blank.

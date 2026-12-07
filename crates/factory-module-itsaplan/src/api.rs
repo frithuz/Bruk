@@ -10,7 +10,11 @@ use factory_module_api::{
 };
 use serde_json::Value;
 
-use crate::{API_PATH, LOG_TARGET, MAX_RATE_LIMIT_WAIT_SECS, config::Server};
+use crate::{
+    API_PATH, LOG_TARGET, MAX_RATE_LIMIT_WAIT_SECS,
+    config::Server,
+    trust::{MEMBERS_PAGE_SIZE, members_forbidden},
+};
 
 /// Waits out a rate limit: blocks for the duration unless the token is cancelled first, and says
 /// whether it was.
@@ -35,6 +39,8 @@ pub(crate) struct Route {
     missing: String,
     /// Whether a 404 here means the server isn't It's a Plan, for a route every It's a Plan has.
     probe: bool,
+    /// What a 403 means, when it means more than that the key can't do `action`.
+    forbidden: Option<String>,
 }
 
 impl Route {
@@ -46,6 +52,7 @@ impl Route {
             action: "say who it acts as".to_owned(),
             missing: String::new(),
             probe: true,
+            forbidden: None,
         }
     }
 
@@ -57,6 +64,7 @@ impl Route {
             action: "read the project".to_owned(),
             missing: format!("No project {project} that this key can read."),
             probe: false,
+            forbidden: None,
         }
     }
 
@@ -77,6 +85,7 @@ impl Route {
             action: "list the issues".to_owned(),
             missing: format!("No project {project} that this key can read."),
             probe: false,
+            forbidden: None,
         }
     }
 
@@ -89,6 +98,24 @@ impl Route {
             action: "read the issues".to_owned(),
             missing: format!("{key}-{number} is no longer in {project}."),
             probe: false,
+            forbidden: None,
+        }
+    }
+
+    /// `GET /projects/{projectKey}/members?kind=human&page=…`: one page of the project's people,
+    /// with their roles, [`MEMBERS_PAGE_SIZE`] at a time. It takes a key whose owner has
+    /// `members_manage.read` in the project.
+    pub(crate) fn members(project: &str, page: u32) -> Self {
+        Self {
+            method: HttpMethod::Get,
+            path: format!(
+                "/projects/{}/members?kind=human&page={page}&pageSize={MEMBERS_PAGE_SIZE}",
+                percent_encode(project)
+            ),
+            action: "read the project's members".to_owned(),
+            missing: format!("No project {project} that this key can read."),
+            probe: false,
+            forbidden: Some(members_forbidden(project)),
         }
     }
 
@@ -319,9 +346,12 @@ impl<'a> Client<'a> {
         let project = self.project.unwrap_or("this project");
         let message = match (status, code.as_deref()) {
             (401, _) => "It's a Plan rejected the API key.".to_owned(),
-            (403, _) => match self.project {
-                Some(project) => format!("This API key can't {} in {project}.", route.action),
-                None => format!("This API key can't {}.", route.action),
+            (403, _) => match (&route.forbidden, self.project) {
+                (Some(forbidden), _) => forbidden.clone(),
+                (None, Some(project)) => {
+                    format!("This API key can't {} in {project}.", route.action)
+                }
+                (None, None) => format!("This API key can't {}.", route.action),
             },
             (404, _) => route.missing.clone(),
             (409, Some("wip_limit_exceeded")) => format!(

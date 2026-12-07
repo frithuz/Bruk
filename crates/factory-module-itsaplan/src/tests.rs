@@ -440,6 +440,13 @@ fn the_module_loads_with_its_pane_and_issue_source() {
         descriptor.description,
         "Issues from one It's a Plan project"
     );
+    assert_eq!(descriptor.trusted_authors_phrase(), "trusted authors");
+    assert_eq!(
+        descriptor.trusted_authors_note(),
+        Some(
+            "Who counts is chosen under Trusted authors above. Issues from anyone else wait in Unmatched, where you can still queue them yourself."
+        )
+    );
 
     let pane = f.pane().settings_schema(&f.ctx()).unwrap();
     pane.validate().unwrap();
@@ -455,9 +462,11 @@ fn the_module_loads_with_its_pane_and_issue_source() {
 
     let page = f.project_schema();
     page.validate().unwrap();
-    assert!(
-        page.defaults().is_empty(),
-        "a default would hide the pane's value"
+    // Only whose issues are trusted has defaults, which no pane would give: a default for the
+    // server, key or completed window would hide the pane's value.
+    assert_eq!(
+        page.defaults(),
+        map(json!({ "trust_members": true, "trust_agents": false, "trust_synced": false }))
     );
     assert!(field(&page, settings::PROJECT).required);
     for id in [
@@ -1318,7 +1327,7 @@ fn test_and_sync_says_whats_wrong_and_where_the_server_and_key_came_from() {
             .is_ok()
     );
     assert!(f.host.log().contains(
-        "itsaplan.check.passed host=plan.example.com project=acme.MKT server_from=project key_from=module completed_days=7 completed_days_from=default notes=1"
+        "itsaplan.check.passed host=plan.example.com project=acme.MKT server_from=project key_from=module completed_days=7 completed_days_from=default trust=members notes=1"
     ));
 
     for (permissions, labels) in [
@@ -1335,7 +1344,7 @@ fn test_and_sync_says_whats_wrong_and_where_the_server_and_key_came_from() {
         assert_eq!(list.source_label, "acme.MKT");
         assert!(list.issues.is_empty());
         assert!(f.host.log().contains(
-            "itsaplan.check.passed host=plan.example.com project=acme.MKT server_from=module key_from=project completed_days=7 completed_days_from=default notes=0"
+            "itsaplan.check.passed host=plan.example.com project=acme.MKT server_from=module key_from=project completed_days=7 completed_days_from=default trust=members notes=0"
         ));
     }
 }
@@ -1915,9 +1924,14 @@ fn issues_read_as_bruk_shows_them() {
         .with_author("ada")
         .with_created_at("2026-10-30T14:49:59.123Z")
         .with_updated_at("2026-12-01T08:00:00.000Z")
+        .with_author_trusted(true)
     );
     assert_eq!(list.issues[0].comments_count, 0);
-    assert!(!list.issues[0].author_trusted);
+    // Ada is a member of the project, so trusted; nobody, or someone no longer among the
+    // project's people, isn't.
+    assert!(list.issues[0].author_trusted);
+    assert!(!list.issues[1].author_trusted);
+    assert!(!list.issues[2].author_trusted);
     // Nobody recorded as creating it, and an assignee without a username: their id, never their
     // email.
     assert_eq!(list.issues[1].author, None);
@@ -2091,4 +2105,331 @@ fn timestamps_are_read_in_utc_whatever_zone_they_are_written_in() {
     ] {
         assert_eq!(time::format(time::parse(text).unwrap()), text);
     }
+}
+
+// ---- Trusted authors (BRUK-198) ----------------------------------------------------------------
+
+/// The members route's URL for page `page`, as many to a page as it gives.
+fn members_url(page: u32) -> String {
+    format!("{PROJECT}/members?kind=human&page={page}&pageSize=100")
+}
+
+/// A page of the members route: `members` of `total`.
+fn members_page(members: Vec<Value>, page: u32, total: usize) -> HttpFixture {
+    HttpFixture::json(&json!({
+        "items": members,
+        "total": total,
+        "page": page,
+        "pageSize": 100,
+        "ownerCount": 1,
+    }))
+}
+
+/// A person as the members route gives them, with a system `role` and, for a custom role, its
+/// name.
+fn member(user_id: &str, role: &str, role_name: Option<&str>) -> Value {
+    json!({
+        "userId": user_id,
+        "name": user_id,
+        "email": format!("{user_id}@example.com"),
+        "username": null,
+        "role": role,
+        "roleId": role_name.map(|_| 5),
+        "roleName": role_name,
+        "isAgent": false,
+        "source": "invite",
+    })
+}
+
+/// Ada, the project's owner, and Grace, a member whose custom role is Developer.
+fn ada_and_grace() -> Vec<Value> {
+    vec![
+        member("u-1", "owner", None),
+        member("u-2", "member", Some("Developer")),
+    ]
+}
+
+/// The numbers of the issues in `list` whose authors are trusted.
+fn trusted(list: &IssueList) -> Vec<u32> {
+    list.issues
+        .iter()
+        .filter(|issue| issue.author_trusted)
+        .map(|issue| issue.number)
+        .collect()
+}
+
+/// The board, with `permissions`, holding an issue for each kind of author: #1 by Ada (u-1) and
+/// #2 by Grace (u-2), members; #3 by Triage (a-1), an AI agent; #4 synced from GitHub, which
+/// nobody in It's a Plan created; #5 by someone who isn't among the project's people; and #6,
+/// which It's a Plan says nobody created.
+fn authors_board(f: &Fixture, permissions: Value) {
+    f.board();
+    f.respond(PROJECT, board_answer(permissions));
+    f.serve(
+        &open_url(2),
+        (1..=6)
+            .map(|number| listed(number, 2, &at(number as i64)))
+            .collect(),
+    );
+    for (number, created_by) in [
+        (1, json!("u-1")),
+        (2, json!("u-2")),
+        (3, json!("a-1")),
+        (5, json!("u-9")),
+        (6, Value::Null),
+    ] {
+        f.respond(&details_url(number), details_answer(number, "", created_by));
+    }
+    f.respond(
+        &details_url(4),
+        HttpFixture::json(&json!({
+            "id": 9004,
+            "sequenceNumber": 4,
+            "identifier": "MKT-4",
+            "title": "Issue 4",
+            "description": "Opened on GitHub.",
+            "createdByUserId": null,
+            "source": { "provider": "github", "url": "https://github.com/acme/web/issues/42" },
+            "repositoryIssue": {
+                "provider": "github",
+                "repository": "acme/web",
+                "number": 42,
+                "url": "https://github.com/acme/web/issues/42",
+            },
+        })),
+    );
+}
+
+fn members_permission() -> Value {
+    json!({
+        "work_items": { "read": true, "edit": true },
+        "labels": { "create": true },
+        "members_manage": { "read": true },
+    })
+}
+
+/// The members route's requests, from the `since`th on.
+fn members_read(f: &Fixture, since: usize) -> Vec<String> {
+    f.urls()[since..]
+        .iter()
+        .filter(|url| url.starts_with(&format!("{PROJECT}/members")))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn the_project_page_chooses_whose_issues_are_trusted_under_trusted_authors() {
+    let f = Fixture::new();
+    let page = f.project_schema();
+    let section = page
+        .sections
+        .iter()
+        .find(|section| section.id == "trusted_authors")
+        .expect("a Trusted authors section");
+    assert_eq!(section.title, "Trusted authors");
+    let ids: Vec<&str> = section.items.iter().map(SettingsItem::id).collect();
+    assert_eq!(
+        ids,
+        [
+            settings::TRUST_MEMBERS,
+            settings::TRUST_ROLES,
+            settings::TRUST_AGENTS,
+            settings::TRUST_SYNCED
+        ]
+    );
+    let label = |id| field(&page, id).label.clone();
+    assert_eq!(label(settings::TRUST_MEMBERS), "Project members");
+    assert_eq!(label(settings::TRUST_ROLES), "Only these roles");
+    assert_eq!(label(settings::TRUST_AGENTS), "AI agents");
+    assert_eq!(
+        label(settings::TRUST_SYNCED),
+        "Issues synced from a repository"
+    );
+    for id in [
+        settings::TRUST_MEMBERS,
+        settings::TRUST_AGENTS,
+        settings::TRUST_SYNCED,
+    ] {
+        assert_eq!(field(&page, id).kind, FieldKind::Bool, "{id}");
+    }
+    assert_eq!(
+        field(&page, settings::TRUST_ROLES).kind,
+        FieldKind::StringList
+    );
+    assert!(
+        field(&page, settings::TRUST_ROLES)
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("members_manage.read"),
+        "says what reading roles takes"
+    );
+
+    // Roles only limit members, so they show only while members are trusted.
+    let roles = section
+        .items
+        .iter()
+        .find(|item| item.id() == settings::TRUST_ROLES)
+        .unwrap();
+    let shown = |values: Value| SettingsSchema::is_visible(roles, &page.resolve(&map(values)));
+    assert!(shown(json!({})));
+    assert!(!shown(json!({ "trust_members": false })));
+
+    // Nothing the source checks about them before saving.
+    let problems = f
+        .source()
+        .validate_settings(
+            &f.ctx(),
+            &project(json!({
+                "project": "acme.MKT",
+                "trust_members": false,
+                "trust_roles": ["owner", "Developer"],
+                "trust_agents": true,
+                "trust_synced": true,
+            })),
+        )
+        .unwrap();
+    assert_eq!(problems, []);
+}
+
+#[test]
+fn each_trusted_authors_choice_trusts_the_issues_it_covers_and_the_defaults_only_members() {
+    let f = Fixture::new();
+    authors_board(&f, members_permission());
+    f.respond(&members_url(1), members_page(ada_and_grace(), 1, 2));
+    let trusted_with = |values: Value| {
+        let mut settings = json!({ "project": "acme.MKT" });
+        for (key, value) in values.as_object().unwrap() {
+            settings[key] = value.clone();
+        }
+        let list = f.list(&project(settings), &[]).unwrap();
+        assert_eq!(numbers(&list), [1, 2, 3, 4, 5, 6], "every issue is listed");
+        trusted(&list)
+    };
+
+    // The defaults, set or not: the project's members, and nobody else.
+    assert_eq!(trusted_with(json!({})), [1, 2]);
+    assert_eq!(
+        trusted_with(json!({
+            "trust_members": true, "trust_roles": [], "trust_agents": false, "trust_synced": false,
+        })),
+        [1, 2]
+    );
+    // Each choice alone.
+    assert_eq!(
+        trusted_with(json!({ "trust_members": false, "trust_agents": true })),
+        [3]
+    );
+    assert_eq!(
+        trusted_with(json!({ "trust_members": false, "trust_synced": true })),
+        [4]
+    );
+    // Roles limit the members, by system role or a custom role's name, ignoring case.
+    assert_eq!(trusted_with(json!({ "trust_roles": ["owner"] })), [1]);
+    assert_eq!(trusted_with(json!({ "trust_roles": [" developer "] })), [2]);
+    assert_eq!(
+        trusted_with(json!({ "trust_roles": ["Admin"] })),
+        Vec::<u32>::new()
+    );
+    // Any choice that's on covers an issue.
+    assert_eq!(
+        trusted_with(
+            json!({ "trust_roles": ["OWNER"], "trust_agents": true, "trust_synced": true })
+        ),
+        [1, 3, 4]
+    );
+    // Someone who isn't among the project's people, or nobody, is covered by none.
+    assert_eq!(
+        trusted_with(json!({ "trust_agents": true, "trust_synced": true })),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        trusted_with(json!({ "trust_members": false })),
+        Vec::<u32>::new()
+    );
+}
+
+#[test]
+fn members_are_read_only_while_roles_limit_them_and_across_every_page() {
+    let f = Fixture::new();
+    authors_board(&f, members_permission());
+    let list = |values: Value| f.list(&project(values), &[]).unwrap();
+
+    // No roles, or roles while members aren't trusted: the route isn't asked.
+    let since = f.urls().len();
+    assert_eq!(trusted(&list(json!({ "project": "acme.MKT" }))), [1, 2]);
+    assert_eq!(
+        trusted(&list(json!({
+            "project": "acme.MKT", "trust_members": false, "trust_roles": ["owner"],
+            "trust_agents": true,
+        }))),
+        [3]
+    );
+    assert_eq!(members_read(&f, since), Vec::<String>::new());
+
+    // 130 people: the first page holds 100 others, the second Grace, a Developer, among 30.
+    let others = |from: usize, count: usize| -> Vec<Value> {
+        (from..from + count)
+            .map(|n| member(&format!("u-{n}"), "member", None))
+            .collect()
+    };
+    f.respond(&members_url(1), members_page(others(100, 100), 1, 130));
+    let mut second = others(200, 28);
+    second.extend(ada_and_grace());
+    f.respond(&members_url(2), members_page(second, 2, 130));
+    let since = f.urls().len();
+    assert_eq!(
+        trusted(&list(
+            json!({ "project": "acme.MKT", "trust_roles": ["Developer"] })
+        )),
+        [2]
+    );
+    assert_eq!(members_read(&f, since), [members_url(1), members_url(2)]);
+    assert!(f.host.log().contains(
+        "itsaplan.members.read host=plan.example.com project=acme.MKT pages=2 members=130 with_roles=1"
+    ));
+}
+
+#[test]
+fn a_key_that_cant_read_the_members_fails_clearly_while_roles_limit_trust() {
+    let pane_sources = "Bruk used the server from Settings › Modules (https://plan.example.com) and the key from Settings › Modules.";
+    let forbidden = format!(
+        "This API key can't read the members of acme.MKT, which Bruk needs to filter trusted authors by role. Use a key whose owner has members_manage.read there, or clear Only these roles under Trusted authors. {pane_sources}"
+    );
+    let by_role = project(json!({ "project": "acme.MKT", "trust_roles": ["owner"] }));
+
+    // A sync the members route refuses fails, rather than trusting everyone or no one.
+    let f = Fixture::new();
+    authors_board(&f, members_permission());
+    f.respond(&members_url(1), error(403, json!({ "error": "Forbidden" })));
+    let since = f.urls().len();
+    let err = f.list(&by_role, &[]).unwrap_err();
+    assert!(matches!(err, ModuleError::InvalidInput { .. }), "{err:?}");
+    assert_eq!(message(&err), forbidden);
+    assert_eq!(f.lists_read(since), Vec::<String>::new(), "nothing listed");
+
+    // Test & Sync says so from the project's permissions, before asking for anything more.
+    let f = Fixture::new();
+    authors_board(&f, all_permissions());
+    let since = f.urls().len();
+    let err = f.test_and_sync(&by_role).unwrap_err();
+    assert!(matches!(err, ModuleError::InvalidInput { .. }), "{err:?}");
+    assert_eq!(message(&err), forbidden);
+    assert_eq!(members_read(&f, since), Vec::<String>::new());
+    assert_eq!(f.lists_read(since), Vec::<String>::new());
+    assert!(f.host.log().contains("itsaplan.check.failed"));
+
+    // Without roles the permission doesn't matter.
+    let list = f
+        .test_and_sync(&project(json!({ "project": "acme.MKT" })))
+        .unwrap();
+    assert_eq!(trusted(&list), [1, 2]);
+
+    // With it, Test & Sync reads the roles and lists.
+    let f = Fixture::new();
+    authors_board(&f, members_permission());
+    f.respond(&members_url(1), members_page(ada_and_grace(), 1, 2));
+    let list = f.test_and_sync(&by_role).unwrap();
+    assert_eq!(trusted(&list), [1]);
+    assert!(f.host.log().contains("trust=members,roles=1"));
 }

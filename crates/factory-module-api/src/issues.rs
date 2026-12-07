@@ -44,6 +44,15 @@
 //! source goes is up to it (It's a Plan: the completed window its settings give). An issue shown
 //! as done leaves Done once a complete list ([`IssueList::complete`]) stops returning it. Since
 //! API 0.4.
+//!
+//! # Trusted authors
+//!
+//! Projects can queue only the issues of people the source trusts ([`Issue::author_trusted`]),
+//! leaving everyone else's in Unmatched for someone to look at first. Who counts is up to the
+//! source (GitHub: the repository's owner, its organization's members and its collaborators; It's
+//! a Plan: whoever each project's settings choose). Bruk names them in the source's words,
+//! [`IssueSourceDescriptor::trusted_authors`], and shows
+//! [`IssueSourceDescriptor::trusted_authors_description`] under the switch. Since API 0.4.
 
 use std::{fmt, path::PathBuf};
 
@@ -57,6 +66,10 @@ use crate::{
 /// The first number Bruk doesn't accept as an issue's: an [`Issue::number`] has to be below it.
 pub const ISSUE_NUMBER_LIMIT: u32 = 1 << 31;
 
+/// What a source calls the people whose issues it trusts when it doesn't say
+/// ([`IssueSourceDescriptor::trusted_authors`]).
+pub const DEFAULT_TRUSTED_AUTHORS: &str = "trusted authors";
+
 /// Who a source is, as Project Settings shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -69,6 +82,22 @@ pub struct IssueSourceDescriptor {
     /// One line under the name (`"Issues and labels from one repository"`).
     #[serde(default)]
     pub description: String,
+    /// The people whose issues the source trusts ([`Issue::author_trusted`]), as a plural noun
+    /// phrase in lower case (`"members and collaborators"`). Bruk puts it in the switch that
+    /// queues only their issues (`"Only queue issues from members and collaborators"`) and in why
+    /// anyone else's wait in Unmatched (`"Opened by @bob, not one of the project's members and
+    /// collaborators"`). [`DEFAULT_TRUSTED_AUTHORS`] unless the source says. Since API 0.4.
+    #[serde(default = "default_trusted_authors")]
+    pub trusted_authors: String,
+    /// A sentence or two shown under that switch in place of Bruk's own line (that anyone can open
+    /// an issue, and that everyone else's issues wait in Unmatched), to say who counts and where
+    /// to choose. Since API 0.4.
+    #[serde(default)]
+    pub trusted_authors_description: Option<String>,
+}
+
+fn default_trusted_authors() -> String {
+    DEFAULT_TRUSTED_AUTHORS.to_owned()
 }
 
 impl IssueSourceDescriptor {
@@ -78,12 +107,33 @@ impl IssueSourceDescriptor {
             name: name.into(),
             badge: badge.into(),
             description: String::new(),
+            trusted_authors: default_trusted_authors(),
+            trusted_authors_description: None,
         }
+    }
+
+    /// [`IssueSourceDescriptor::trusted_authors`], trimmed, or [`DEFAULT_TRUSTED_AUTHORS`] when
+    /// it's blank.
+    pub fn trusted_authors_phrase(&self) -> &str {
+        match self.trusted_authors.trim() {
+            "" => DEFAULT_TRUSTED_AUTHORS,
+            phrase => phrase,
+        }
+    }
+
+    /// [`IssueSourceDescriptor::trusted_authors_description`], trimmed, when it isn't blank.
+    pub fn trusted_authors_note(&self) -> Option<&str> {
+        self.trusted_authors_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
     }
 }
 
 setters!(IssueSourceDescriptor {
     with_description(description): into String;
+    with_trusted_authors(trusted_authors): into String;
+    with_trusted_authors_description(trusted_authors_description): some String;
 });
 
 /// The qualifiers Bruk knows how to check on any [`Issue`], whatever its source. A source that
@@ -716,9 +766,11 @@ pub struct Issue {
     #[serde(default)]
     pub updated_at: Option<String>,
     /// Whether whoever opened it has a say over the project: on GitHub, the repository's owner,
-    /// a member of the organization that owns it, or a collaborator. Projects can queue only
-    /// such people's issues, and leave everyone else's for someone to look at first, since
-    /// anyone who can open an issue writes what the agent reads.
+    /// a member of the organization that owns it, or a collaborator; on It's a Plan, whoever the
+    /// project's settings say. Projects can queue only such people's issues, and leave everyone
+    /// else's for someone to look at first, since anyone who can open an issue writes what the
+    /// agent reads. Bruk names them as the source's descriptor does
+    /// ([`IssueSourceDescriptor::trusted_authors`]).
     #[serde(default)]
     pub author_trusted: bool,
     /// When it was completed in the tracker, as [`Issue::created_at`]. Set, the issue is done,
@@ -1178,5 +1230,45 @@ mod tests {
         let json = serde_json::to_value(&done).unwrap();
         assert_eq!(json["completed_at"], "2026-12-05T14:49:59Z");
         assert_eq!(serde_json::from_value::<Issue>(json).unwrap(), done);
+    }
+
+    /// Descriptors sent by modules built before API 0.4 name trusted authors as Bruk does by
+    /// default, with nothing more to say under the switch.
+    #[test]
+    fn descriptors_name_trusted_authors_as_the_source_says_or_bruks_way() {
+        let saved: IssueSourceDescriptor = serde_json::from_value(serde_json::json!({
+            "id": "boards", "name": "Boards", "badge": "Bd"
+        }))
+        .unwrap();
+        assert_eq!(saved.trusted_authors, DEFAULT_TRUSTED_AUTHORS);
+        assert_eq!(saved.trusted_authors_phrase(), "trusted authors");
+        assert_eq!(saved.trusted_authors_note(), None);
+        assert_eq!(
+            saved,
+            IssueSourceDescriptor::new(IssueSourceId::from_static("boards"), "Boards", "Bd")
+        );
+
+        let github =
+            IssueSourceDescriptor::new(IssueSourceId::from_static("github"), "GitHub", "GH")
+                .with_trusted_authors(" members and collaborators ")
+                .with_trusted_authors_description("Who counts is chosen above.");
+        assert_eq!(github.trusted_authors_phrase(), "members and collaborators");
+        assert_eq!(
+            github.trusted_authors_note(),
+            Some("Who counts is chosen above.")
+        );
+        let json = serde_json::to_value(&github).unwrap();
+        assert_eq!(json["trusted_authors"], " members and collaborators ");
+        assert_eq!(
+            serde_json::from_value::<IssueSourceDescriptor>(json).unwrap(),
+            github
+        );
+
+        let blank = github
+            .clone()
+            .with_trusted_authors("  ")
+            .with_trusted_authors_description(" ");
+        assert_eq!(blank.trusted_authors_phrase(), DEFAULT_TRUSTED_AUTHORS);
+        assert_eq!(blank.trusted_authors_note(), None);
     }
 }

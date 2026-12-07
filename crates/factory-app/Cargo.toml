@@ -44,6 +44,8 @@ nsh-core.workspace = true
 chrono.workspace = true
 factory-core.workspace = true
 factory-flags = { workspace = true, features = ["test-override"] }
+# It's a Plan's issue source, whose words the trusted authors flow checks Bruk shows.
+factory-module-itsaplan.workspace = true
 # Bruk's own agent modules with the fake ACP agent in place of their agents, for the flows that run
 # through them (`tests/builtin_agent_flows.rs`).
 factory-modules = { workspace = true, features = ["testing"] }

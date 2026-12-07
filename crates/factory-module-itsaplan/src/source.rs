@@ -13,8 +13,12 @@ use factory_module_api::{
         IssueSourceProvider, effective_clauses,
     },
     services::LogLevel,
-    settings::{Field, FieldKind, FieldProblem, SettingsMap, SettingsSchema, SettingsSection},
+    settings::{
+        Field, FieldCondition, FieldKind, FieldProblem, SettingsMap, SettingsSchema,
+        SettingsSection,
+    },
 };
+use serde_json::json;
 
 use crate::{
     AGENT_WORKING_LABEL, DEFAULT_COMPLETED_DAYS, LOG_TARGET, MAX_COMPLETED_DAYS, SOURCE_ID,
@@ -26,10 +30,17 @@ use crate::{
     settings,
     sync::{DetailsCache, Sync},
     time::{self, Clock},
+    trust::{self, Trust, Trusted},
 };
 
 /// Where the pane is, as a project's page names it.
 const PANE: &str = "Settings › Modules › It's a Plan";
+
+/// What the source calls the authors it trusts, as Bruk's switch and Unmatched name them.
+const TRUSTED_AUTHORS: &str = "trusted authors";
+
+/// What Bruk says under its switch: where people choose who counts.
+const TRUSTED_AUTHORS_NOTE: &str = "Who counts is chosen under Trusted authors above. Issues from anyone else wait in Unmatched, where you can still queue them yourself.";
 
 /// The issue details read so far, per server and project.
 type DetailsCaches = HashMap<(String, String), DetailsCache>;
@@ -61,7 +72,9 @@ impl ItsAPlanIssues {
     /// What every sync does before it lists: reads the project, and checks that the key can read
     /// and change its work items. Test & Sync (`testing`) first asks who the key acts as, which
     /// says whether the server is It's a Plan and accepts the key, and also notes whether the key
-    /// can create the working label. Every error says where the server and key came from.
+    /// can create the working label and, while the project trusts members of some roles only,
+    /// checks that it can read the project's members. Every error says where the server and key
+    /// came from.
     fn open(
         &self,
         ctx: &ModuleContext,
@@ -107,6 +120,14 @@ impl ItsAPlanIssues {
                 access.project
             ))));
         }
+        // Filtering trusted authors by role reads the project's members, which a sync would be
+        // refused: say so now rather than at the list.
+        let trust = Trust::from_settings(&project.settings);
+        if testing && trust.needs_roles() && !access.can_read_members {
+            return Err(fail(ModuleError::invalid_input(trust::members_forbidden(
+                &access.project,
+            ))));
+        }
         let mut notes = Vec::new();
         if !access.can_create_labels && !access.has_working_label {
             notes.push(format!(
@@ -121,13 +142,14 @@ impl ItsAPlanIssues {
                 LogLevel::Info,
                 "passed",
                 &format!(
-                    "server_from={} key_from={} completed_days={} completed_days_from={} notes={}",
+                    "server_from={} key_from={} completed_days={} completed_days_from={} trust={} notes={}",
                     resolved.server_from.name(),
                     resolved.key_from.name(),
                     resolved.completed_days,
                     resolved
                         .completed_days_from
                         .map_or("default", |from| from.name()),
+                    trust.describe(),
                     notes.len()
                 ),
             );
@@ -136,6 +158,7 @@ impl ItsAPlanIssues {
             resolved,
             access,
             account,
+            trust,
             notes,
             sources,
         })
@@ -164,6 +187,8 @@ impl ItsAPlanIssues {
         } else {
             None
         };
+        let trusted =
+            Trusted::read(opened.trust.clone(), &client, project, cancel).map_err(fail)?;
 
         // Taken out while the sync runs, so syncs of other projects don't wait on it.
         let key = (resolved.server.base().to_owned(), project.to_owned());
@@ -174,6 +199,7 @@ impl ItsAPlanIssues {
             setup: &opened.access.setup,
             clauses: &clauses,
             me: me.as_deref(),
+            trusted: &trusted,
             completed_days: resolved.completed_days,
             now: (self.clock)(),
             cancel,
@@ -203,6 +229,8 @@ struct Opened {
     access: ProjectAccess,
     /// Who the key acts as, when Test & Sync asked.
     account: Option<Account>,
+    /// Whose issues the project trusts, as its page chose.
+    trust: Trust,
     /// What the key can't do that limits what Bruk can do, one sentence each.
     notes: Vec<String>,
     /// Where the server and key came from ([`Resolved::sources`]).
@@ -266,10 +294,45 @@ fn days(days: u64) -> String {
     }
 }
 
+/// The Trusted authors section of a project's page: whose issues count as trusted, for Bruk's
+/// switch below it.
+fn trusted_authors_section() -> SettingsSection {
+    let members = Field::new(settings::TRUST_MEMBERS, "Project members", FieldKind::Bool)
+        .with_description("People It's a Plan lists among the project's members.")
+        .with_default(json!(true));
+    let roles = Field::new(settings::TRUST_ROLES, "Only these roles", FieldKind::StringList)
+        .with_description(
+            "Trusts only members with one of these roles, one per line: owner, member, or a custom role's name. Empty trusts every member. Reading their roles takes an API key whose owner has members_manage.read in the project.",
+        )
+        .with_visible_when(FieldCondition::equals(settings::TRUST_MEMBERS, true));
+    let agents = Field::new(settings::TRUST_AGENTS, "AI agents", FieldKind::Bool)
+        .with_description("Issues one of the project's AI agents created.")
+        .with_default(json!(false));
+    let synced = Field::new(
+        settings::TRUST_SYNCED,
+        "Issues synced from a repository",
+        FieldKind::Bool,
+    )
+    .with_description(
+        "Issues It's a Plan synced from GitHub, GitLab, Gitea, Forgejo or Bitbucket, whoever opened them there.",
+    )
+    .with_default(json!(false));
+    SettingsSection::new("trusted_authors", "Trusted authors")
+        .with_description(
+            "Whose issues count as trusted, for Only queue issues from trusted authors below. An issue is trusted when any choice that's on covers it.",
+        )
+        .with_item(members)
+        .with_item(roles)
+        .with_item(agents)
+        .with_item(synced)
+}
+
 impl IssueSourceProvider for ItsAPlanIssues {
     fn descriptor(&self) -> IssueSourceDescriptor {
         IssueSourceDescriptor::new(IssueSourceId::from_static(SOURCE_ID), "It's a Plan", "IP")
             .with_description("Issues from one It's a Plan project")
+            .with_trusted_authors(TRUSTED_AUTHORS)
+            .with_trusted_authors_description(TRUSTED_AUTHORS_NOTE)
     }
 
     fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
@@ -278,7 +341,8 @@ impl IssueSourceProvider for ItsAPlanIssues {
 
     /// The project, and the server, key and completed window the pane's would otherwise give,
     /// none with a default: Bruk fills a project's values in from the defaults, which would hide
-    /// the pane's. Each says what leaving it blank gives, from what the pane has saved now.
+    /// the pane's. Each says what leaving it blank gives, from what the pane has saved now. Then
+    /// whose issues are trusted, which only a project sets, so those have their defaults.
     fn settings_schema(
         &self,
         ctx: &ModuleContext,
@@ -350,13 +414,15 @@ impl IssueSourceProvider for ItsAPlanIssues {
             days(pane_days)
         ));
 
-        Ok(SettingsSchema::new().with_section(
-            SettingsSection::new("project", "It's a Plan")
-                .with_item(project)
-                .with_item(server)
-                .with_item(api_key)
-                .with_item(completed_days),
-        ))
+        Ok(SettingsSchema::new()
+            .with_section(
+                SettingsSection::new("project", "It's a Plan")
+                    .with_item(project)
+                    .with_item(server)
+                    .with_item(api_key)
+                    .with_item(completed_days),
+            )
+            .with_section(trusted_authors_section()))
     }
 
     fn validate_settings(

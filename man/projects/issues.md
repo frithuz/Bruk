@@ -14,9 +14,13 @@ project's source while its module is on, and the module can't be turned off in t
 Project Settings › Issues & intake also decides which of the source's open issues become work, and
 which workflow each one runs:
 
-- **Search filters** narrow what becomes work. An issue that doesn't pass them, or (with **Only
-  queue issues from members and collaborators**, on unless turned off) whose author the source
-  doesn't trust, waits in Unmatched, where you can still queue it yourself.
+- **Search filters** narrow what becomes work. An issue that doesn't pass them waits in Unmatched,
+  where you can still queue it yourself. So does one whose author the source doesn't trust, while
+  **Only queue issues from …** is on, as it is unless turned off. The switch, and why such an issue
+  waits ("Opened by @bob, not one of the project's members and collaborators"), name those people
+  in the source's words: **members and collaborators** for GitHub Issues, and **trusted authors**
+  for It's a Plan, whose projects each choose who they are (see
+  [Trusted authors](#trusted-authors)).
 - **Intake rules**, in order: an issue runs the workflow of the first rule it matches, else the
   **Fallback workflow**. One that matches no rule, with no fallback, waits in Unmatched. With no
   rules and no fallback at all, every issue queues as Unassigned, for you to pick its workflow.
@@ -91,8 +95,7 @@ the source. A completed issue is only shown: it's never queued or started, Run�
 intake rules don't route it, it isn't counted among the open issues, and its inspector names no
 workflow or rule. Re-queue Issue isn't offered for an issue the tracker completed, even one a run
 finished. Only those that pass the search filters show (and,
-with **Only queue issues from members and collaborators**, only those from someone the source
-trusts). An issue waiting in Ready for agents, Unmatched or Needs setup when the tracker completes
+with **Only queue issues from …** on, only those from someone the source trusts). An issue waiting in Ready for agents, Unmatched or Needs setup when the tracker completes
 it moves to Done; one in progress or waiting on you keeps its run, as one closed in GitHub does. A
 completed issue leaves Done once a sync that read the whole list no longer returns it.
 
@@ -115,3 +118,29 @@ says they're the repository's owner, a member of its organization or a collabora
 A project's GitHub repository and sign-in from before GitHub Issues was a module became the GitHub
 module's settings for it on the first launch after the change. Pull requests keep using them, under
 Project Settings › General › Pull requests.
+
+## It's a Plan
+
+The It's a Plan module (`bruk.itsaplan`) makes an It's a Plan project's issues a project's work.
+Bruk doesn't offer it under Issues & intake yet: until it does, itsaplan's card shows there but
+doesn't sync.
+
+### Trusted authors
+
+Whose issues count as trusted is each project's choice, under **Trusted authors** on its settings
+page, and **Only queue issues from trusted authors** holds everyone else's in Unmatched:
+
+- **Project members**, on unless turned off: the people It's a Plan lists as the project's members.
+- **Only these roles**, shown while Project members is on and empty unless set: trusts only the
+  members with one of these roles, one per line: `owner`, `member` or a custom role's name,
+  ignoring case. Bruk reads the project's members for their roles, which takes an API key whose
+  owner has `members_manage.read` in the project. **Test & Sync** says so when the key's owner
+  hasn't, and a sync It's a Plan won't give them to fails saying so, rather than trusting everyone
+  or no one.
+- **AI agents**, off unless turned on: issues one of the project's AI agents created.
+- **Issues synced from a repository**, off unless turned on: issues It's a Plan synced from GitHub,
+  GitLab, Gitea, Forgejo or Bitbucket, whoever opened them there.
+
+An issue is trusted when any choice that's on covers it, so the defaults trust the project's people
+and nobody else, as GitHub Issues does. Search filters (`author:`, `label:`, `state:` and the
+rest) narrow what's queued further.

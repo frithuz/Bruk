@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use factory_module_api::issues::{
-    Issue, IssueFilterClause, IssueFilterQualifier, IssueList, effective_clauses, normalize_handle,
-    standard,
+    DEFAULT_TRUSTED_AUTHORS, Issue, IssueFilterClause, IssueFilterQualifier, IssueList,
+    effective_clauses, normalize_handle, standard,
 };
 
 /// Display mode for the project work queue canvas.
@@ -291,14 +291,21 @@ pub struct ProjectWorkQueue {
     /// don't pass the intake filters or come from an author the project doesn't trust.
     #[serde(default)]
     manually_queued_issue_numbers: Vec<u32>,
-    /// Whether only issues opened by the repository's owner, members and collaborators are
-    /// queued. Anyone else's issues wait in Unmatched, where people can still queue them.
+    /// Whether only issues from authors the source trusts (on GitHub, the repository's owner,
+    /// members and collaborators) are queued. Anyone else's issues wait in Unmatched, where people
+    /// can still queue them.
     #[serde(default = "trusted_authors_only_by_default")]
     pub trusted_authors_only: bool,
     /// The filter qualifiers of the project's issue source, for how clauses read in summaries and
     /// reasons. Not saved: set from the source whenever the project's settings are applied.
     #[serde(skip)]
     pub qualifiers: Vec<IssueFilterQualifier>,
+    /// What the project's issue source calls the authors it trusts (`"members and
+    /// collaborators"`), for why anyone else's issues wait in Unmatched; blank for
+    /// [`DEFAULT_TRUSTED_AUTHORS`]. Not saved: set from the source whenever the project's settings
+    /// are applied.
+    #[serde(skip)]
+    pub trusted_authors: String,
 }
 
 fn trusted_authors_only_by_default() -> bool {
@@ -360,6 +367,7 @@ impl ProjectWorkQueue {
             manually_queued_issue_numbers: Vec::new(),
             trusted_authors_only: true,
             qualifiers: Vec::new(),
+            trusted_authors: String::new(),
         }
     }
 
@@ -592,6 +600,7 @@ impl ProjectWorkQueue {
             manually_queued_issue_numbers: Vec::new(),
             trusted_authors_only: true,
             qualifiers: Vec::new(),
+            trusted_authors: String::new(),
             sync_backlog: vec![
                 WorkQueueItem {
                     issue_number: 340,
@@ -725,6 +734,7 @@ impl ProjectWorkQueue {
             manually_queued_issue_numbers: Vec::new(),
             trusted_authors_only: true,
             qualifiers: Vec::new(),
+            trusted_authors: String::new(),
         }
     }
 
@@ -820,6 +830,7 @@ impl ProjectWorkQueue {
             manually_queued_issue_numbers: Vec::new(),
             trusted_authors_only: true,
             qualifiers: Vec::new(),
+            trusted_authors: String::new(),
         }
     }
 
@@ -885,6 +896,7 @@ impl ProjectWorkQueue {
             manually_queued_issue_numbers: Vec::new(),
             trusted_authors_only: true,
             qualifiers: Vec::new(),
+            trusted_authors: String::new(),
         }
     }
 
@@ -1034,6 +1046,15 @@ impl ProjectWorkQueue {
         effective_clauses(&self.intake_filters)
     }
 
+    /// What the project's issue source calls the authors it trusts: [`Self::trusted_authors`],
+    /// or [`DEFAULT_TRUSTED_AUTHORS`] while that's blank.
+    pub fn trusted_authors_phrase(&self) -> &str {
+        match self.trusted_authors.trim() {
+            "" => DEFAULT_TRUSTED_AUTHORS,
+            phrase => phrase,
+        }
+    }
+
     /// Evaluates project-level intake filters against `issue`.
     ///
     /// Returns `None` when `issue` passes all filters (or when `server_filtered` already satisfied
@@ -1041,9 +1062,10 @@ impl ProjectWorkQueue {
     /// doesn't trust, or the first failing clause.
     fn first_intake_filter_failure(&self, issue: &Issue, server_filtered: bool) -> Option<String> {
         if self.trusted_authors_only && !issue.author_trusted {
+            let trusted = self.trusted_authors_phrase();
             return Some(match issue.author.as_deref() {
-                Some(author) => format!("Opened by @{author}, who isn't a member or collaborator"),
-                None => "Opened by someone who isn't a member or collaborator".to_owned(),
+                Some(author) => format!("Opened by @{author}, not one of the project's {trusted}"),
+                None => format!("Opened by someone not among the project's {trusted}"),
             });
         }
         for clause in self.effective_intake_filter_clauses() {
@@ -2840,13 +2862,18 @@ mod tests {
     fn issues_from_untrusted_authors_wait_in_unmatched_unless_the_project_allows_anyone() {
         let mut queue = ProjectWorkQueue::empty("my-app");
         assert!(queue.trusted_authors_only, "on by default");
+        // As GitHub Issues' descriptor names them.
+        queue.trusted_authors = "members and collaborators".to_owned();
         queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
+        let mut anonymous = ready_issue(6, "", None);
+        anonymous.author = None;
         let issues = vec![
             ready_issue(1, "owner", Some("OWNER")),
             ready_issue(2, "collab", Some("COLLABORATOR")),
             ready_issue(3, "drive-by", Some("CONTRIBUTOR")),
             ready_issue(4, "stranger", Some("NONE")),
             ready_issue(5, "unknown", None),
+            anonymous,
         ];
 
         let diff = queue.apply_issues("acme/my-app", &issues);
@@ -2859,9 +2886,22 @@ mod tests {
         assert_eq!(
             unmatched,
             [
-                (3, "Opened by @drive-by, who isn't a member or collaborator"),
-                (4, "Opened by @stranger, who isn't a member or collaborator"),
-                (5, "Opened by @unknown, who isn't a member or collaborator"),
+                (
+                    3,
+                    "Opened by @drive-by, not one of the project's members and collaborators"
+                ),
+                (
+                    4,
+                    "Opened by @stranger, not one of the project's members and collaborators"
+                ),
+                (
+                    5,
+                    "Opened by @unknown, not one of the project's members and collaborators"
+                ),
+                (
+                    6,
+                    "Opened by someone not among the project's members and collaborators"
+                ),
             ]
         );
 
@@ -2883,8 +2923,51 @@ mod tests {
         // With the check off, everyone's issues are queued.
         queue.trusted_authors_only = false;
         let diff = queue.apply_issues("acme/my-app", &demoted);
-        assert_eq!(diff.newly_queued, vec![2, 3, 5]);
+        assert_eq!(diff.newly_queued, vec![2, 3, 5, 6]);
         assert!(queue.unmatched_issues.is_empty());
+    }
+
+    #[test]
+    fn untrusted_authors_are_named_in_the_sources_words() {
+        let mut queue = ProjectWorkQueue::empty("plan");
+        queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
+        let mut anonymous = ready_issue(2, "", None);
+        anonymous.author = None;
+        let issues = vec![ready_issue(1, "mallory", None), anonymous];
+        let reasons = |queue: &ProjectWorkQueue| -> Vec<String> {
+            queue
+                .unmatched_issues
+                .iter()
+                .map(|issue| issue.reason.clone())
+                .collect()
+        };
+
+        // Until the project's settings name the source's words, Bruk's own.
+        assert_eq!(queue.trusted_authors_phrase(), "trusted authors");
+        queue.apply_issues("acme.MKT", &issues);
+        assert_eq!(
+            reasons(&queue),
+            [
+                "Opened by @mallory, not one of the project's trusted authors",
+                "Opened by someone not among the project's trusted authors",
+            ]
+        );
+
+        queue.trusted_authors = "board members".to_owned();
+        queue.apply_issues("acme.MKT", &issues);
+        assert_eq!(
+            reasons(&queue),
+            [
+                "Opened by @mallory, not one of the project's board members",
+                "Opened by someone not among the project's board members",
+            ]
+        );
+
+        // The words come from the source each time settings are applied, never from what's saved.
+        let loaded: ProjectWorkQueue =
+            serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
+        assert_eq!(loaded.trusted_authors, "");
+        assert_eq!(loaded.trusted_authors_phrase(), "trusted authors");
     }
 
     #[test]

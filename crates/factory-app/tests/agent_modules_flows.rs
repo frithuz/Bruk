@@ -5021,6 +5021,22 @@ const ISSUES: &str = "test-issues";
 /// with `completed`, #8, which the tracker completed on 5 December.
 struct FakeIssuesModule {
     completed: bool,
+    /// Also lists #9, which mallory opened, and #10, which the tracker says nobody opened, from
+    /// authors the project doesn't trust.
+    untrusted: bool,
+    /// What the source calls trusted authors, and says under the switch, as this descriptor does.
+    words: Option<IssueSourceDescriptor>,
+}
+
+impl FakeIssuesModule {
+    /// The source with #7 alone, or with #8 completed too.
+    fn new(completed: bool) -> Self {
+        Self {
+            completed,
+            untrusted: false,
+            words: None,
+        }
+    }
 }
 
 impl Module for FakeIssuesModule {
@@ -5036,17 +5052,27 @@ impl Module for FakeIssuesModule {
     fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
         vec![Arc::new(FakeIssueSource {
             completed: self.completed,
+            untrusted: self.untrusted,
+            words: self.words.clone(),
         })]
     }
 }
 
 struct FakeIssueSource {
     completed: bool,
+    untrusted: bool,
+    words: Option<IssueSourceDescriptor>,
 }
 
 impl IssueSourceProvider for FakeIssueSource {
     fn descriptor(&self) -> IssueSourceDescriptor {
-        IssueSourceDescriptor::new(IssueSourceId::from_static(ISSUES), "Fake Issues", "FI")
+        let mut descriptor =
+            IssueSourceDescriptor::new(IssueSourceId::from_static(ISSUES), "Fake Issues", "FI");
+        if let Some(words) = &self.words {
+            descriptor.trusted_authors = words.trusted_authors.clone();
+            descriptor.trusted_authors_description = words.trusted_authors_description.clone();
+        }
+        descriptor
     }
 
     fn settings_schema(
@@ -5076,6 +5102,17 @@ impl IssueSourceProvider for FakeIssueSource {
                     .with_author_trusted(true)
                     .with_completed_at("2026-12-05T14:49:59Z"),
             );
+        }
+        if self.untrusted {
+            issues.push(
+                Issue::new(9, "Ship my plugin", "https://example.com/acme/held/9")
+                    .with_author("mallory"),
+            );
+            issues.push(Issue::new(
+                10,
+                "Imported request",
+                "https://example.com/acme/held/10",
+            ));
         }
         Ok(IssueList::new("acme/held", issues))
     }
@@ -5108,7 +5145,7 @@ impl IssueSourceProvider for FakeIssueSource {
 fn with_fake_and_issues(fake: &Fake) -> ModulesInPlace {
     with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
-        Arc::new(FakeIssuesModule { completed: false }),
+        Arc::new(FakeIssuesModule::new(false)),
     ])
 }
 
@@ -5190,7 +5227,7 @@ fn an_issue_the_tracker_completed_shows_in_done_with_nothing_left_to_do() {
     let fake = Fake::ready();
     let _modules = with_modules(vec![
         Arc::new(FakeModule(fake.clone())),
-        Arc::new(FakeIssuesModule { completed: true }),
+        Arc::new(FakeIssuesModule::new(true)),
     ]);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -5226,6 +5263,58 @@ fn an_issue_the_tracker_completed_shows_in_done_with_nothing_left_to_do() {
     app.press("id:wq-card-7").unwrap();
     app.wait_for_within("Bruk will update the issue", WAIT)
         .unwrap();
+    assert!(fake.prompt_texts().is_empty());
+}
+
+/// The switch that queues only trusted authors' issues, what it says under it, and why anyone
+/// else's issues wait in Unmatched, with an author and without, speak in the project's source's
+/// words: It's a Plan's here (GitHub's in the GitHub intake flows) (BRUK-198).
+#[test]
+fn the_trusted_authors_switch_and_unmatched_speak_in_the_sources_words() {
+    let fake = Fake::ready();
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(FakeIssuesModule {
+            untrusted: true,
+            words: Some(factory_module_itsaplan::ItsAPlanIssues::new().descriptor()),
+            ..FakeIssuesModule::new(false)
+        }),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("intake-words");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    add_intake_project(&db_path, "intake-words", &repo_dir, "review-it");
+    let mut app = start_with_claude(db_path.clone());
+
+    // #7 waits for Claude's module, so nothing starts.
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    sync_intake(&mut app);
+    assert!(
+        app.screen()
+            .shows("2 open issues don't match the intake rules")
+    );
+    app.press("id:wq-unmatched-toggle").unwrap();
+    app.wait_for_within(
+        "Opened by @mallory, not one of the project's trusted authors",
+        WAIT,
+    )
+    .unwrap();
+    assert!(
+        app.screen()
+            .shows("Opened by someone not among the project's trusted authors")
+    );
+
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for_within("intake-words · Issues & intake", WAIT)
+        .unwrap();
+    let screen = app.screen();
+    assert!(screen.shows("Only queue issues from trusted authors"));
+    assert!(screen.shows(
+        "Who counts is chosen under Trusted authors above. Issues from anyone else wait in Unmatched, where you can still queue them yourself."
+    ));
+    assert!(!screen.shows("members and collaborators"));
+    assert!(!screen.shows("Anyone can open an issue."));
     assert!(fake.prompt_texts().is_empty());
 }
 
