@@ -22,6 +22,7 @@ factory-module-codex
 factory-module-antigravity
 factory-module-github
 factory-module-openrouter
+factory-module-itsaplan
 factory-modules
 factory-machines
 factory-github

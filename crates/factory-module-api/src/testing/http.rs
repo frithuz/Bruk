@@ -1,7 +1,7 @@
 //! HTTP answered from fixtures.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Component, PathBuf},
     sync::Mutex,
@@ -74,6 +74,8 @@ impl HttpFixture {
 struct State {
     fixtures: HashMap<String, HttpFixture>,
     method_fixtures: HashMap<(HttpMethod, String), HttpFixture>,
+    /// Fixtures each answering one request, in the order they were queued.
+    queued: HashMap<(HttpMethod, String), VecDeque<HttpFixture>>,
     failures: HashMap<String, HttpError>,
     checksum_failures: HashSet<String>,
     requests: Vec<HttpRequest>,
@@ -82,7 +84,8 @@ struct State {
 }
 
 /// An [`HttpService`] for tests, answering from fixtures registered per URL, or per method and
-/// URL ([`FakeHttpService::respond_to`]). A URL without one fails with [`HttpError::Network`].
+/// URL ([`FakeHttpService::respond_to`]), and from fixtures that answer one request each, in turn
+/// ([`FakeHttpService::respond_once`]). A URL without one fails with [`HttpError::Network`].
 ///
 /// Downloads behave like the host's: size limits and checksums are checked before anything is
 /// written, the file is written to a `.part` file and renamed into place, and progress is
@@ -118,6 +121,20 @@ impl FakeHttpService {
         let mut state = lock(&self.state);
         state.failures.remove(&url);
         state.method_fixtures.insert((method, url), fixture);
+    }
+
+    /// Answers the next `method` request to `url` with `fixture`, once, before the URL's other
+    /// fixtures. Fixtures queued for the same method and URL answer one request each, in the order
+    /// they were queued, so a test can script a call that is tried again (a 429, then a 200).
+    pub fn respond_once(&self, method: HttpMethod, url: impl Into<String>, fixture: HttpFixture) {
+        let url = url.into();
+        let mut state = lock(&self.state);
+        state.failures.remove(&url);
+        state
+            .queued
+            .entry((method, url))
+            .or_default()
+            .push_back(fixture);
     }
 
     /// Fails requests and downloads of `url` with `error`.
@@ -157,13 +174,17 @@ impl FakeHttpService {
     }
 
     fn fixture_for(&self, method: HttpMethod, url: &str) -> Result<HttpFixture, HttpError> {
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
         if let Some(error) = state.failures.get(url) {
             return Err(error.clone());
         }
+        let key = (method, url.to_owned());
+        if let Some(fixture) = state.queued.get_mut(&key).and_then(VecDeque::pop_front) {
+            return Ok(fixture);
+        }
         state
             .method_fixtures
-            .get(&(method, url.to_owned()))
+            .get(&key)
             .or_else(|| state.fixtures.get(url))
             .cloned()
             .ok_or_else(|| HttpError::Network {
@@ -337,5 +358,40 @@ mod tests {
         assert!(http.wait_for_requests(2, Duration::from_secs(30)));
         client.join().unwrap();
         assert_eq!(http.requests().len(), 2);
+    }
+
+    #[test]
+    fn queued_fixtures_answer_once_each_in_turn_before_the_standing_one() {
+        let http = FakeHttpService::new();
+        let url = "https://example.com/limited";
+        http.respond(url, HttpFixture::ok("standing"));
+        http.respond_once(
+            HttpMethod::Get,
+            url,
+            HttpFixture::status(429).with_header("Retry-After", "1"),
+        );
+        http.respond_once(HttpMethod::Get, url, HttpFixture::ok("second"));
+        http.respond_once(HttpMethod::Post, url, HttpFixture::status(409));
+        let cancel = CancelToken::new();
+        let get = || http.get(HttpRequest::get(url), &cancel).unwrap();
+
+        let first = get();
+        assert_eq!(first.status, 429);
+        assert_eq!(first.header("retry-after"), Some("1"));
+        assert_eq!(get().text().unwrap(), "second");
+        assert_eq!(get().text().unwrap(), "standing");
+        assert_eq!(get().text().unwrap(), "standing");
+        // A fixture queued for another method waits for a request with that method.
+        assert_eq!(
+            http.send(HttpRequest::post(url), &cancel).unwrap().status,
+            409
+        );
+        assert_eq!(
+            http.send(HttpRequest::post(url), &cancel)
+                .unwrap()
+                .text()
+                .unwrap(),
+            "standing"
+        );
     }
 }

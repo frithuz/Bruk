@@ -1666,6 +1666,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-module-itsaplan"
+version = "0.0.0"
+dependencies = [
+ "factory-module-api",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "factory-module-openrouter"
 version = "0.0.0"
 dependencies = [

@@ -31,7 +31,7 @@ capability; `for_module` and `with_capabilities` grant only those listed. The fa
 | Fake | What it does |
 |---|---|
 | `host.process()` | Answers stubbed programs, records every `ProcessSpec` (check arguments, `env_mode` and removed variables), shows the environment a child would get (`resolve_env`), and really runs programs you allow (`allow_passthrough`), such as a fake ACP agent. Anything else fails as not found. |
-| `host.http()` | Answers from fixtures per URL, simulates checksum failures (`fail_checksum`), and downloads into the module's real temporary folders with progress. |
+| `host.http()` | Answers from fixtures per URL (`respond`, or `respond_to` for one method), or once each in turn (`respond_once`, for a call that's tried again, such as a 429 then a 200), simulates checksum failures (`fail_checksum`), and downloads into the module's real temporary folders with progress. |
 | `host.storage()` | Real folders under the temporary directory, laid out like Bruk's. |
 | `host.settings()` | Settings in memory. |
 | `host.secrets()` | Secrets in memory, with the label each was kept with (`value`, `label`, `insert`), and the secrets people picked from Bruk's, by reference (`insert_picked`, `remove_picked`). |

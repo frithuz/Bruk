@@ -28,6 +28,10 @@ use crate::storage::HostStorageService;
 /// Redirects followed before a request fails.
 pub const MAX_REDIRECTS: usize = 10;
 
+/// Headers that carry credentials, which a redirect to another host drops: `x-api-key` is how
+/// API keys go to It's a Plan, among others.
+const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "cookie", "x-api-key"];
+
 /// How long a [`HttpService::get`] or [`HttpService::send`] may take when the request doesn't say.
 const DEFAULT_GET_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -309,8 +313,9 @@ impl HostHttpService {
             if next_host != host {
                 // Credentials meant for one host don't follow a redirect to another.
                 headers.retain(|name, _| {
-                    !name.eq_ignore_ascii_case("authorization")
-                        && !name.eq_ignore_ascii_case("cookie")
+                    !CREDENTIAL_HEADERS
+                        .iter()
+                        .any(|credential| name.eq_ignore_ascii_case(credential))
                 });
                 host = next_host;
             }
@@ -885,6 +890,61 @@ mod tests {
             f.transport.sent().len(),
             3,
             "the disallowed host was contacted"
+        );
+    }
+
+    #[test]
+    fn api_keys_follow_a_redirect_on_their_host_but_not_to_another() {
+        // No hosts: any host, as for a module whose server is a setting (It's a Plan's).
+        let f = fixture(&[]);
+        f.transport.redirect_with(
+            "https://plan.example/api/projects/MKT",
+            "https://plan.example/api/projects/acme.MKT",
+            308,
+        );
+        f.transport.redirect_with(
+            "https://plan.example/api/projects/acme.MKT",
+            "https://elsewhere.example/api/projects/acme.MKT",
+            307,
+        );
+        f.transport.reply(
+            "https://elsewhere.example/api/projects/acme.MKT",
+            200,
+            b"{}",
+        );
+        let response = f
+            .service
+            .get(
+                HttpRequest::get("https://plan.example/api/projects/MKT")
+                    .with_header("x-api-key", "iap-key-0123")
+                    .with_header("Accept", "application/json"),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            response.final_url,
+            "https://elsewhere.example/api/projects/acme.MKT"
+        );
+        let sent = f.transport.sent();
+        assert_eq!(sent.len(), 3);
+        for (url, headers) in &sent[..2] {
+            assert_eq!(
+                headers.get("x-api-key").map(String::as_str),
+                Some("iap-key-0123"),
+                "the key was dropped on its own host, at {url}"
+            );
+        }
+        assert!(
+            !sent[2]
+                .1
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("x-api-key")),
+            "the API key followed a redirect to another host"
+        );
+        assert_eq!(
+            sent[2].1.get("Accept").map(String::as_str),
+            Some("application/json"),
+            "only credentials are dropped"
         );
     }
 
