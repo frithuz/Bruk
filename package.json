@@ -18,8 +18,8 @@
     "lint": "cargo clippy --workspace --all-targets -- -D warnings",
     "lint:modules": "python3 scripts/check-module-boundaries.py",
     "lint:commits": "bash scripts/lint-commit-trailers.sh",
+    "lint:nsh": "bash scripts/nsh-cli.sh --check",
     "release:preview": "bash scripts/release-preview.sh",
-    "nsh:install": "bash scripts/nsh-cli.sh install",
     "macos:setup-dev-cert": "bash scripts/setup-dev-cert.sh",
     "db:path": "bash scripts/db-path.sh",
     "clean": "cargo clean && rm -rf .nsh"
@@ -29,6 +29,7 @@
     "cargo-nextest": "gh-release:nextest-rs/nextest@cargo-nextest-0.9.152",
     "git-cliff": "gh-release:orhun/git-cliff@2.14.2",
     "jq": "gh-release:jqlang/jq@jq-1.8.2",
+    "nsh": "gh-release:longbridge/nsh@0.6.1",
     "sccache": "gh-release:mozilla/sccache@0.20.1",
     "zizmor": "gh-release:zizmorcore/zizmor@1.33.1"
   }

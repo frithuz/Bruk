@@ -1,4 +1,4 @@
-"""Tests for scripts/nsh-cli.sh, which installs and runs the nsh CLI at the nsh-core version in Cargo.lock."""
+"""Tests for scripts/nsh-cli.sh, which runs the nsh CLI pnpm installs, at the nsh-core version in Cargo.lock."""
 
 from __future__ import annotations
 
@@ -22,22 +22,17 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 """
 
-# Stands in for pnpm: names a global bin directory, warning on stderr as pnpm does, and for
-# `add -g crate:nsh-cli@<version>` logs what it was asked and installs an nsh of that version.
-FAKE_PNPM = """#!/usr/bin/env bash
-case "$1 $2" in
-  "bin -g")
-    echo "[WARN] Using --global skips the package manager check for this project" >&2
-    echo "$GLOBAL_BIN"
-    ;;
-  "add -g")
-    echo "add $3 strip=${CARGO_PROFILE_RELEASE_STRIP-unset}" >> "$PNPM_LOG"
-    mkdir -p "$GLOBAL_BIN"
-    printf '#!/usr/bin/env bash\\necho "nsh %s (abc1234)"\\n' "${3##*@}" > "$GLOBAL_BIN/nsh"
-    chmod +x "$GLOBAL_BIN/nsh"
-    ;;
-  *) exit 99 ;;
-esac
+# Laid out as pnpm writes package.json, with a script whose name holds "nsh" and another tool.
+PACKAGE_JSON = """{{
+  "private": true,
+  "scripts": {{
+    "dev:nsh": "bash scripts/nsh-cli.sh run --target macos"
+  }},
+  "devDependencies": {{
+    "jq": "gh-release:jqlang/jq@jq-1.8.2",
+    "nsh": "gh-release:longbridge/nsh@{version}"
+  }}
+}}
 """
 
 # Stands in for nsh: prints its version, or its arguments and the lockfile nsh's workspace starts from.
@@ -65,28 +60,31 @@ class NshCliTests(TempDirTestCase):
         for script in ("nsh-cli.sh", "nsh.sh"):
             shutil.copy2(SCRIPTS_DIR / script, self.tmp / "scripts" / script)
         (self.tmp / "Cargo.lock").write_text(CARGO_LOCK, encoding="utf-8")
-        self.global_bin = self.tmp / "global-bin"
-        self.pnpm_log = self.tmp / "pnpm.log"
-        make_executable(self.tmp / "fake-bin" / "pnpm", FAKE_PNPM)
+        self.pin_nsh("0.6.1")
+
+    def pin_nsh(self, version: str) -> None:
+        (self.tmp / "package.json").write_text(
+            PACKAGE_JSON.format(version=version), encoding="utf-8"
+        )
 
     def install_nsh(self, version_line: str) -> None:
-        make_executable(self.global_bin / "nsh", FAKE_NSH.format(version_line=version_line))
+        make_executable(
+            self.tmp / "node_modules" / ".bin" / "nsh", FAKE_NSH.format(version_line=version_line)
+        )
 
     def run_nsh_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        # An nsh on PATH is not the one the script runs.
+        make_executable(self.tmp / "fake-bin" / "nsh", FAKE_NSH.format(version_line="nsh 0.6.1"))
         return subprocess.run(
             ["bash", str(self.tmp / "scripts" / "nsh-cli.sh"), *args],
             cwd=self.tmp,
             capture_output=True,
             text=True,
             check=False,
-            env={
-                "PATH": f"{self.tmp / 'fake-bin'}:/usr/bin:/bin",
-                "GLOBAL_BIN": str(self.global_bin),
-                "PNPM_LOG": str(self.pnpm_log),
-            },
+            env={"PATH": f"{self.tmp / 'fake-bin'}:/usr/bin:/bin"},
         )
 
-    def test_runs_nsh_through_nsh_sh_when_it_is_the_locked_version(self) -> None:
+    def test_runs_pnpms_nsh_through_nsh_sh_when_it_is_the_locked_version(self) -> None:
         self.install_nsh("nsh 0.6.1 (abc1234)")
         proc = self.run_nsh_cli("package", "--target", "macos")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -95,27 +93,58 @@ class NshCliTests(TempDirTestCase):
             (self.tmp / ".nsh" / "rust" / "Cargo.lock").read_text(encoding="utf-8"), CARGO_LOCK
         )
 
-    def test_refuses_an_nsh_of_another_version(self) -> None:
+    def test_refuses_when_package_json_and_cargo_lock_disagree(self) -> None:
+        self.pin_nsh("0.6.2")
+        self.install_nsh("nsh 0.6.1 (abc1234)")
+        proc = self.run_nsh_cli("package")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(
+            "package.json installs nsh 0.6.2, but Cargo.lock locks nsh-core 0.6.1", proc.stderr
+        )
+        self.assertIn("Move both to the same version", proc.stderr)
+        self.assertNotIn("args:", proc.stdout)
+
+    def test_refuses_an_installed_nsh_of_another_version(self) -> None:
         self.install_nsh("nsh 0.6.10 (abc1234)")
         proc = self.run_nsh_cli("package")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("is nsh 0.6.10 (abc1234), not nsh 0.6.1", proc.stderr)
-        self.assertIn("pnpm nsh:install", proc.stderr)
+        self.assertIn("pnpm install", proc.stderr)
         self.assertNotIn("args:", proc.stdout)
 
     def test_refuses_when_nsh_is_not_installed(self) -> None:
         proc = self.run_nsh_cli("run")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("nsh CLI not found", proc.stderr)
-        self.assertIn("pnpm nsh:install", proc.stderr)
+        self.assertIn("node_modules/.bin/nsh", proc.stderr)
+        self.assertIn("pnpm install", proc.stderr)
+        self.assertNotIn("args:", proc.stdout)
 
-    def test_install_builds_the_locked_nsh_cli_without_stripping(self) -> None:
-        proc = self.run_nsh_cli("install")
+    def test_check_passes_when_the_versions_agree_without_running_nsh(self) -> None:
+        proc = self.run_nsh_cli("--check")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(
-            self.pnpm_log.read_text(encoding="utf-8"), "add crate:nsh-cli@0.6.1 strip=false\n"
+        self.assertEqual(proc.stdout, "")
+        self.assertFalse((self.tmp / ".nsh").exists())
+
+    def test_check_fails_when_the_versions_disagree(self) -> None:
+        self.pin_nsh("0.7.0")
+        proc = self.run_nsh_cli("--check")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(
+            "package.json installs nsh 0.7.0, but Cargo.lock locks nsh-core 0.6.1", proc.stderr
         )
-        self.assertIn("nsh 0.6.1", proc.stdout)
+
+    def test_fails_when_package_json_installs_no_nsh(self) -> None:
+        (self.tmp / "package.json").write_text(
+            '{\n  "devDependencies": {\n    "jq": "gh-release:jqlang/jq@jq-1.8.2"\n  }\n}\n',
+            encoding="utf-8",
+        )
+        self.install_nsh("nsh 0.6.1 (abc1234)")
+        proc = self.run_nsh_cli("package")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("package.json has no", proc.stderr)
+        self.assertIn("nsh 0.6.1", proc.stderr)
+        self.assertNotIn("args:", proc.stdout)
 
     def test_fails_when_cargo_lock_locks_no_nsh_core(self) -> None:
         (self.tmp / "Cargo.lock").write_text(

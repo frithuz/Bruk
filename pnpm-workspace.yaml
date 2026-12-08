@@ -10,6 +10,24 @@ supportedArchitectures:
     - linux-x64
     - linux-arm64
 
+# What pnpm can't pick from a gh-release: tool's assets on its own.
+ghReleaseTools:
+  # Each nsh release holds several tools for every platform (nsh-, nsh-gpui-, nsh-tui-), named
+  # with macos and x86_64. The CLI's archive holds nsh/bin/nsh and, in nsh/runtime, the runtimes
+  # it looks for next to bin, which pnpm keeps. Bruk is built on macOS and Linux only, and nsh's
+  # Windows releases are zips.
+  longbridge/nsh:
+    asset: nsh-{{.OS}}-{{.Arch}}.tar.gz
+    replacements:
+      darwin: macos
+      amd64: x86_64
+    files:
+      - name: nsh
+        src: nsh/bin/nsh
+    supported_envs:
+      - darwin
+      - linux
+
 # `pnpm pipeline` runs the checks CI runs, these scripts from package.json, all at once, and reports
 # every failure rather than stopping at the first. To pnpm the repository is one project, so it runs
 # them all when anything differs from origin/main (a commit, a change or a new file) and none when
@@ -21,6 +39,7 @@ pipelines:
     - lint
     - lint:modules
     - lint:commits
+    - lint:nsh
     - test:scripts
     - test
     - build

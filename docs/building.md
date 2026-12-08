@@ -24,10 +24,16 @@
   `package.json` lists, from their publishers' releases, with each download's checksum in
   `pnpm-lock.yaml`: [cargo-nextest](https://nexte.st), which runs the tests,
   [bats](https://bats-core.readthedocs.io), which runs the Bash script tests, and sccache,
-  git-cliff, zizmor and jq.
-- The [Native Shell](https://nsh.dev) CLI, only to package the `.app` bundle or run through `nsh`.
-  `pnpm nsh:install` builds it from the `nsh-cli` crate, at the version of `nsh-core` in
-  `Cargo.lock`. nsh builds the app through a workspace it writes in `.nsh/rust`, which needs crates
+  git-cliff, zizmor and jq. It also installs the [Native Shell](https://nsh.dev) CLI, which
+  packages the `.app` bundle (`pnpm package`) and runs the app through nsh (`pnpm dev:nsh`), from
+  nsh's GitHub release: `ghReleaseTools` in `pnpm-workspace.yaml` names the asset, and pnpm keeps
+  the runtimes nsh looks for next to it.
+- nsh packages the app with the nsh crates the app is built with, so the version `package.json`
+  installs nsh at (`gh-release:longbridge/nsh@<version>`) is always the version of `nsh-core` in
+  `Cargo.lock`. While the two differ, the tasks that run nsh (through `scripts/nsh-cli.sh`) refuse
+  to, and so do `pnpm lint:nsh`, `pnpm pipeline` and CI. To move nsh, change both together: the
+  nsh crates' version in `Cargo.toml` and nsh's in `package.json`, then `pnpm install`, which
+  locks both. nsh builds the app through a workspace it writes in `.nsh/rust`, which needs crates
   the app doesn't, for nsh's hosts on every platform. Cargo takes every crate in this repository
   from the ones pnpm vendors, so `factory-nsh-runners` locks those too, and the tasks start
   `.nsh/rust/Cargo.lock` from `Cargo.lock` (`scripts/nsh.sh`). After moving nsh to another version,
@@ -59,11 +65,10 @@ Cargo's release profile strips debug info, which rustc does on macOS with the to
 `rust-objcopy`. Rust 1.100's can't load `libLLVM.dylib`
 ([rust-lang/rust#164063](https://github.com/rust-lang/rust/issues/164063), fixed in Rust 1.101.0),
 so rustc would only warn and leave the debug info in. Until `rust-toolchain.toml` moves to 1.101.0,
-`.cargo/config.toml` turns that stripping off, for nsh's workspace in `.nsh/rust` too, and
-`pnpm nsh:install` turns it off for the nsh CLI, which pnpm builds outside this repository. The
+`.cargo/config.toml` turns that stripping off, for nsh's workspace in `.nsh/rust` too. The
 packaging tasks and the release workflow strip the app's executable with Xcode's `strip` instead,
 before it's signed, and fail if it still has debug map entries (`scripts/strip-macos-app.sh`).
-After the move, drop both settings.
+After the move, drop that setting.
 
 ## Build flags
 

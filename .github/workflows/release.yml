@@ -310,17 +310,12 @@ jobs:
           mv nsh.json.tmp nsh.json
           echo "Set updater.publicKey from the UPDATER_PUBLIC_KEY variable"
 
-      - name: Install Native Shell CLI
-        # Builds the nsh-cli crate at the nsh-core version in Cargo.lock, into pnpm's global bin
-        # directory, which pnpm/setup put on PATH.
-        run: |
-          pnpm nsh:install
-          nsh --version
-
       - name: Package macOS app bundle
         run: |
-          # scripts/nsh.sh starts nsh's own workspace from Cargo.lock, whose crates pnpm vendored.
-          bash scripts/nsh.sh package --target macos
+          # With the nsh CLI setup-rust's pnpm install put in node_modules/.bin, once it's checked
+          # to be the nsh-core version in Cargo.lock. scripts/nsh.sh starts nsh's own workspace
+          # from Cargo.lock, whose crates pnpm vendored.
+          bash scripts/nsh-cli.sh package --target macos
           # Drop the pre-signing ad-hoc archive created by `nsh package`; we re-archive
           # Bruk.app below after applying Assets.car, Developer ID signing, and stapling.
           rm -f .nsh/out/*.tar.gz

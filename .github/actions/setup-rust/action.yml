@@ -1,5 +1,5 @@
 name: Set up Rust and sccache
-description: Install the pinned pnpm, then the Rust toolchain, crates and tools it pins (cargo-nextest, sccache, git-cliff, jq and zizmor) from a cache of pnpm's store, and configure pnpr sccache WebDAV caching.
+description: Install the pinned pnpm, then the Rust toolchain, crates and tools it pins (cargo-nextest, sccache, git-cliff, jq, nsh and zizmor) from a cache of pnpm's store, and configure pnpr sccache WebDAV caching.
 
 inputs:
   pnpr-token:
@@ -60,7 +60,7 @@ runs:
 
         # Later steps run pnpm's copies rather than the runner's rustup: cargo, rustc, rustfmt
         # and clippy from the toolchain pnpm links into .pnpm/rust, and cargo-nextest, sccache,
-        # git-cliff, jq and zizmor from node_modules/.bin.
+        # git-cliff, jq, nsh and zizmor from node_modules/.bin.
         {
           echo "${GITHUB_WORKSPACE}/.pnpm/rust/bin"
           echo "${GITHUB_WORKSPACE}/node_modules/.bin"

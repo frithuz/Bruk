@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# The Native Shell CLI the package scripts use: the one in pnpm's global bin directory, built from
-# the nsh-cli crate at the version of nsh-core in Cargo.lock, so the CLI that packages the app always
-# matches the nsh crates the app is built with.
+# The Native Shell CLI the package scripts use: the one `pnpm install` links into node_modules/.bin
+# from nsh's GitHub release, at the version package.json pins. The CLI packages the app with the nsh
+# crates it's built with, so that version has to be the version of nsh-core in Cargo.lock.
 #
-#   bash scripts/nsh-cli.sh install                  # build and install it (pnpm nsh:install)
 #   bash scripts/nsh-cli.sh package --target macos   # run it through scripts/nsh.sh
+#   bash scripts/nsh-cli.sh --check                  # only check the two versions (pnpm lint:nsh)
 #
-# Anything but `install` goes to nsh, once the installed CLI is checked to be that version.
+# Anything but --check goes to nsh, once package.json and Cargo.lock are checked to name the same
+# version and the installed CLI to be it.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -17,23 +18,24 @@ if [[ -z "$version" ]]; then
   exit 1
 fi
 
-# pnpm warns on stderr that --global skips its package manager check.
-global_bin="$(pnpm bin -g 2>/dev/null)" || {
-  echo "error: pnpm names no global bin directory for nsh; see \`pnpm bin -g\`." >&2
+# The version after the last @ of devDependencies' "nsh": "gh-release:longbridge/nsh@<version>".
+pinned="$(awk -F'"' '$2 == "nsh" && $4 ~ /^gh-release:longbridge\/nsh@/ { sub(/.*@/, "", $4); print $4; exit }' "$root/package.json")"
+if [[ -z "$pinned" ]]; then
+  echo "error: package.json has no \"nsh\": \"gh-release:longbridge/nsh@<version>\" devDependency to install nsh $version, the nsh-core version in Cargo.lock, from." >&2
   exit 1
-}
-nsh="$global_bin/nsh"
+fi
+if [[ "$pinned" != "$version" ]]; then
+  echo "error: package.json installs nsh $pinned, but Cargo.lock locks nsh-core $version. Move both to the same version, as docs/building.md says: the nsh devDependency in package.json and the nsh crates in Cargo.toml, then run \`pnpm install\`." >&2
+  exit 1
+fi
 
-if [[ "${1-}" == install ]]; then
-  # pnpm builds the CLI outside this repository, where .cargo/config.toml doesn't turn off the
-  # release profile's stripping, which Rust 1.100 can't do on macOS (see there).
-  CARGO_PROFILE_RELEASE_STRIP=false pnpm add -g "crate:nsh-cli@$version"
-  "$nsh" --version
+if [[ "${1-}" == --check ]]; then
   exit 0
 fi
 
+nsh="$root/node_modules/.bin/nsh"
 if [[ ! -x "$nsh" ]]; then
-  echo "error: nsh CLI not found at $nsh. Run \`pnpm nsh:install\` first." >&2
+  echo "error: nsh CLI not found at $nsh. Run \`pnpm install\`, which installs it." >&2
   exit 1
 fi
 installed="$("$nsh" --version 2>/dev/null)" || installed=""
@@ -41,7 +43,7 @@ installed="${installed%%$'\n'*}"
 case "$installed" in
   "nsh $version" | "nsh $version "*) ;;
   *)
-    echo "error: $nsh is ${installed:-of an unknown version}, not nsh $version, the nsh-core version in Cargo.lock. Run \`pnpm nsh:install\`." >&2
+    echo "error: $nsh is ${installed:-of an unknown version}, not nsh $version, which package.json pins. Run \`pnpm install\`." >&2
     exit 1
     ;;
 esac
