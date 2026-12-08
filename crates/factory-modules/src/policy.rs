@@ -70,7 +70,9 @@
 //! nobody is ever offered "allow always".
 
 use std::{
-    io,
+    collections::VecDeque,
+    ffi::OsString,
+    fs, io,
     path::{Component, Path, PathBuf},
 };
 
@@ -103,7 +105,10 @@ impl PolicyContext {
     /// sandbox escape without asking.
     pub fn new(sandbox_mode: SandboxMode, working_dir: impl Into<PathBuf>) -> Self {
         let working_dir = working_dir.into();
-        let working_dir = working_dir.canonicalize().unwrap_or(working_dir);
+        let working_dir = working_dir
+            .canonicalize()
+            .or_else(|_| resolve_path(&working_dir))
+            .unwrap_or(working_dir);
         Self {
             sandbox_mode,
             working_dir,
@@ -241,6 +246,17 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
     if mode != SandboxMode::ReadOnly
         && let Some(verdict) = protected_change(request, ctx)
     {
+        if mode == SandboxMode::WorkspaceWrite
+            && matches!(verdict, Verdict::Ask(_))
+            && let Some(outside) = changed_paths(request)
+                .into_iter()
+                .find(|path| is_resolved_outside(&ctx.working_dir, path))
+        {
+            return Verdict::Refuse(format!(
+                "{} is outside the working directory, and a workspace-write step only changes files inside it",
+                outside.display()
+            ));
+        }
         return verdict;
     }
     match mode {
@@ -304,44 +320,112 @@ fn protected_change(request: &PermissionRequest, ctx: &PolicyContext) -> Option<
     {
         return None;
     }
-    let (path, folder) = changed_paths(request).into_iter().find_map(|path| {
-        protected_folder_of(&ctx.working_dir, path, &ctx.protected_folders)
-            .map(|folder| (path, folder))
+    let (path, hit) = changed_paths(request).into_iter().find_map(|path| {
+        protected_folder_of(&ctx.working_dir, path, &ctx.protected_folders).map(|hit| (path, hit))
     })?;
     let path = path.strip_prefix(&ctx.working_dir).unwrap_or(path);
-    Some(match ctx.network.sandbox_escapes {
-        SandboxRequestAnswer::Ask => Verdict::Ask(format!(
+    Some(match (ctx.network.sandbox_escapes, hit) {
+        (SandboxRequestAnswer::Ask, ProtectedHit::Folder(folder)) => Verdict::Ask(format!(
             "{} `{}`, in `{folder}`, which the agent's own sandbox protects",
             kind_label(request.kind),
             path.display()
         )),
-        SandboxRequestAnswer::Deny => Verdict::Refuse(format!(
+        (SandboxRequestAnswer::Deny, ProtectedHit::Folder(folder)) => Verdict::Refuse(format!(
             "`{}` is in `{folder}`, which the agent's own sandbox protects: Bruk only lets an agent change files there when the project's Commands outside the sandbox setting is Ask me, and someone allows it",
+            path.display()
+        )),
+        (SandboxRequestAnswer::Ask, ProtectedHit::Unresolved) => Verdict::Ask(format!(
+            "{} `{}`, whose path Bruk couldn't resolve to check against the folders the agent's own sandbox protects",
+            kind_label(request.kind),
+            path.display()
+        )),
+        (SandboxRequestAnswer::Deny, ProtectedHit::Unresolved) => Verdict::Refuse(format!(
+            "Bruk couldn't resolve `{}` to check whether it's in a folder the agent's own sandbox protects: Bruk only lets an agent change it when the project's Commands outside the sandbox setting is Ask me, and someone allows it",
             path.display()
         )),
     })
 }
 
-/// The folder of `folders`, at the top of `root` (canonical), that `path` is inside, if any: as
-/// it's written, or as it resolves through symbolic links as far as it exists.
-fn protected_folder_of<'a>(root: &Path, path: &Path, folders: &'a [String]) -> Option<&'a str> {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
-    let normalized = normalize(&joined)?;
-    let resolved = canonicalize_existing(&normalized).ok();
+/// Whether a path hits one of the agent's protected folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtectedHit<'a> {
+    /// Inside one of the protected folders (the folder's configured name).
+    Folder(&'a str),
+    /// The path couldn't be resolved (for example a symlink loop or permission error), so Bruk
+    /// can't tell whether it lands in a protected folder and treats it as one.
+    Unresolved,
+}
+
+/// Whether `path` hits a folder of `folders`, at the top of `root` (canonical): as it's written
+/// lexically, or as it resolves through symbolic links. Names are compared component by component
+/// with Unicode case folding. Fails closed with [`ProtectedHit::Unresolved`] if `path` can't be
+/// resolved.
+fn protected_folder_of<'a>(
+    root: &Path,
+    path: &Path,
+    folders: &'a [String],
+) -> Option<ProtectedHit<'a>> {
+    let joined = join_under(root, path);
+    if let Some(normalized) = normalize(&joined)
+        && let Some(folder) = match_protected_folder(root, &normalized, folders)
+    {
+        return Some(ProtectedHit::Folder(folder));
+    }
+    match resolve_path(&joined) {
+        Ok(resolved) => match_protected_folder(root, &resolved, folders).map(ProtectedHit::Folder),
+        Err(_) => Some(ProtectedHit::Unresolved),
+    }
+}
+
+/// The folder of `folders` under `root` that `path` is inside, if any, matching whole components
+/// with Unicode case folding.
+fn match_protected_folder<'a>(root: &Path, path: &Path, folders: &'a [String]) -> Option<&'a str> {
+    let rel = path.strip_prefix(root).ok()?;
     folders
         .iter()
-        .find(|folder| {
-            let protected = root.join(folder.as_str());
-            normalized.starts_with(&protected)
-                || resolved
-                    .as_ref()
-                    .is_some_and(|resolved| resolved.starts_with(&protected))
-        })
+        .find(|folder| path_starts_with_folded(rel, Path::new(folder.as_str())))
         .map(String::as_str)
+}
+
+/// Whether `path`'s leading components match `prefix`'s components under Unicode case folding
+/// (falling back to byte equality for non-UTF-8 names).
+fn path_starts_with_folded(path: &Path, prefix: &Path) -> bool {
+    let mut path_components = path
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir));
+    let mut prefix_components = prefix
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir));
+    let mut matched_any = false;
+    for expected in &mut prefix_components {
+        matched_any = true;
+        let Some(actual) = path_components.next() else {
+            return false;
+        };
+        if !component_eq_folded(actual, expected) {
+            return false;
+        }
+    }
+    matched_any
+}
+
+fn component_eq_folded(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Normal(a), Component::Normal(b)) => match (a.to_str(), b.to_str()) {
+            (Some(a), Some(b)) => fold_case(a).eq(fold_case(b)),
+            _ => a == b,
+        },
+        _ => a == b,
+    }
+}
+
+/// Full Unicode case folding (matching APFS's folding of characters such as `ſ` -> `s`, `K` -> `k`,
+/// and `ß`/`ẞ` -> `ss`).
+fn fold_case(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
 }
 
 /// Why the agent's tool lists rule `request` out, if they do: by the tool's name when the request
@@ -616,20 +700,25 @@ pub fn refuse(request: &PermissionRequest) -> PermissionDecision {
     request.choose(&[PermissionOptionKind::RejectOnce])
 }
 
-/// Whether `path` (relative paths are taken from `root`) is inside `root`, following symlinks as
-/// far as the path exists. `root` must be canonical.
+/// Whether `path` (relative paths are taken from `root`) is inside `root`, following symlinks
+/// (including dangling ones) before resolving `..`. `root` must be canonical.
 pub(crate) fn is_inside(root: &Path, path: &Path) -> bool {
-    let joined = if path.is_absolute() {
+    let joined = join_under(root, path);
+    resolve_path(&joined).is_ok_and(|resolved| resolved.starts_with(root))
+}
+
+/// Whether `path` cleanly resolves to a location outside `root` (`false` when it can't be
+/// resolved, leaving unresolved paths to `protected_change`).
+fn is_resolved_outside(root: &Path, path: &Path) -> bool {
+    let joined = join_under(root, path);
+    resolve_path(&joined).is_ok_and(|resolved| !resolved.starts_with(root))
+}
+
+fn join_under(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
         path.to_path_buf()
     } else {
         root.join(path)
-    };
-    let Some(normalized) = normalize(&joined) else {
-        return false;
-    };
-    match canonicalize_existing(&normalized) {
-        Ok(resolved) => resolved.starts_with(root),
-        Err(_) => false,
     }
 }
 
@@ -650,30 +739,85 @@ fn normalize(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// The path with its longest existing prefix canonicalized.
-fn canonicalize_existing(path: &Path) -> io::Result<PathBuf> {
-    let mut existing = path.to_path_buf();
-    let mut rest = Vec::new();
-    loop {
-        match existing.canonicalize() {
-            Ok(canonical) => {
-                return Ok(rest
-                    .into_iter()
-                    .rev()
-                    .fold(canonical, |path, name: std::ffi::OsString| path.join(name)));
+/// Matches macOS's `MAXSYMLINKS`: enough for any real path, low enough that symlink loops fail
+/// fast.
+const MAX_SYMLINK_HOPS: usize = 32;
+
+/// One owned component still to be walked by [`resolve_path`].
+enum PathStep {
+    Prefix(OsString),
+    Root,
+    Parent,
+    Name(OsString),
+}
+
+fn push_front_components(queue: &mut VecDeque<PathStep>, path: &Path) {
+    for component in path.components().rev() {
+        match component {
+            Component::Prefix(prefix) => {
+                queue.push_front(PathStep::Prefix(prefix.as_os_str().to_os_string()));
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let Some(name) = existing.file_name().map(ToOwned::to_owned) else {
-                    return Err(err);
-                };
-                rest.push(name);
-                if !existing.pop() {
-                    return Err(err);
-                }
-            }
-            Err(err) => return Err(err),
+            Component::RootDir => queue.push_front(PathStep::Root),
+            Component::CurDir => {}
+            Component::ParentDir => queue.push_front(PathStep::Parent),
+            Component::Normal(name) => queue.push_front(PathStep::Name(name.to_os_string())),
         }
     }
+}
+
+/// Resolves `path` component by component from the top down, following symbolic links (including
+/// dangling and chained ones) before resolving `..`, and canonicalizing the existing prefix so OS
+/// aliases (such as `/var` vs `/private/var` and on-disk casing) match a canonical root.
+///
+/// Fails if `..` climbs past the root, a symlink chain exceeds [`MAX_SYMLINK_HOPS`], or the
+/// filesystem returns an error other than [`io::ErrorKind::NotFound`].
+pub(crate) fn resolve_path(path: &Path) -> io::Result<PathBuf> {
+    let mut cur = PathBuf::new();
+    let mut queue = VecDeque::new();
+    push_front_components(&mut queue, path);
+    let mut hops = 0usize;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => cur.push(prefix),
+            PathStep::Root => cur.push(Component::RootDir),
+            PathStep::Parent => {
+                if !cur.pop() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "path climbs past root",
+                    ));
+                }
+            }
+            PathStep::Name(name) => {
+                cur.push(&name);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(io::Error::other("too many levels of symbolic links"));
+                        }
+                        let target = fs::read_link(&cur)?;
+                        if target.is_absolute() {
+                            cur.clear();
+                        } else if !cur.pop() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "path climbs past root",
+                            ));
+                        }
+                        push_front_components(&mut queue, &target);
+                    }
+                    Ok(_) => {
+                        cur = fs::canonicalize(&cur)?;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+    Ok(cur)
 }
 
 #[cfg(test)]
@@ -916,6 +1060,282 @@ mod tests {
         let ctx = ctx(SandboxMode::WorkspaceWrite, dir.path()).with_protected_folders([".codex"]);
         let edit = request(ToolKind::Edit).with_location(FileLocation::new("config/config.toml"));
         assert!(refused(&decide(&edit, &ctx).0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_inside_rejects_dangling_chained_dotdot_and_looping_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside_root = outside.path().canonicalize().unwrap();
+
+        // Dangling absolute link outside the working folder.
+        symlink(outside_root.join("new_file"), root.join("dangling_out")).unwrap();
+        assert!(!is_inside(&root, Path::new("dangling_out")));
+
+        // Chained dangling link: a -> b -> outside/new_chained.
+        symlink(outside_root.join("new_chained"), root.join("chain_b")).unwrap();
+        symlink("chain_b", root.join("chain_a")).unwrap();
+        assert!(!is_inside(&root, Path::new("chain_a")));
+
+        // Relative dangling link escaping with `..`.
+        let sub = root.join("sub");
+        fs::create_dir(&sub).unwrap();
+        symlink("../../outside_new", sub.join("rel_escape")).unwrap();
+        assert!(!is_inside(&root, Path::new("sub/rel_escape")));
+
+        // Link to a missing folder outside, traversed further.
+        symlink(outside_root.join("missing_dir"), root.join("dir_link")).unwrap();
+        assert!(!is_inside(&root, Path::new("dir_link/sub/file")));
+
+        // Lexical `..` after a symlink pointing outside resolves relative to the symlink's target.
+        let outside_sub = outside_root.join("nested");
+        fs::create_dir(&outside_sub).unwrap();
+        symlink(&outside_sub, root.join("outside_dir")).unwrap();
+        assert!(!is_inside(&root, Path::new("outside_dir/../x")));
+        assert!(!is_inside(&root, Path::new("dir_link/../x")));
+
+        // Symlink loop.
+        symlink("loop_b", root.join("loop_a")).unwrap();
+        symlink("loop_a", root.join("loop_b")).unwrap();
+        assert!(!is_inside(&root, Path::new("loop_a")));
+
+        // Traversing through a regular file fails closed.
+        fs::write(root.join("plain.txt"), "hi").unwrap();
+        assert!(!is_inside(&root, Path::new("plain.txt/child")));
+
+        // Climbing past the filesystem root fails closed.
+        assert!(!is_inside(&root, Path::new("/../etc/hosts")));
+
+        // A dangling link to a new file inside the working folder stays inside.
+        symlink("src/new_file.rs", root.join("inside_link")).unwrap();
+        assert!(is_inside(&root, Path::new("inside_link")));
+        symlink(root.join("nested/brand_new.rs"), root.join("inside_abs")).unwrap();
+        assert!(is_inside(&root, Path::new("inside_abs")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_folder_of_catches_dangling_symlinks_loops_and_case_or_unicode_aliases() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folders: Vec<String> = [".codex", ".agents", ".git"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // Dangling links (relative, absolute, chained, into missing folder, and with `..`).
+        symlink(".codex/config.toml", root.join("rel_codex")).unwrap();
+        symlink(root.join(".agents/hooks.json"), root.join("abs_agents")).unwrap();
+        symlink("git_hop", root.join("chained_git")).unwrap();
+        symlink(".git/hooks/pre-commit", root.join("git_hop")).unwrap();
+        symlink(".codex/newdir", root.join("codex_dir")).unwrap();
+
+        assert_eq!(
+            protected_folder_of(&root, Path::new("rel_codex"), &folders),
+            Some(ProtectedHit::Folder(".codex"))
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new("abs_agents"), &folders),
+            Some(ProtectedHit::Folder(".agents"))
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new("chained_git"), &folders),
+            Some(ProtectedHit::Folder(".git"))
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new("codex_dir/file"), &folders),
+            Some(ProtectedHit::Folder(".codex"))
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new("codex_dir/../config.toml"), &folders),
+            Some(ProtectedHit::Folder(".codex"))
+        );
+
+        // Mixed-case and Unicode-folded names when the folders don't exist yet.
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".Codex/config.toml"), &folders),
+            Some(ProtectedHit::Folder(".codex"))
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".AGENTS/hooks.json"), &folders),
+            Some(ProtectedHit::Folder(".agents"))
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".GIT/hooks/pre-commit"), &folders),
+            Some(ProtectedHit::Folder(".git"))
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".agent\u{017f}/hooks.json"), &folders),
+            Some(ProtectedHit::Folder(".agents"))
+        );
+        // Kelvin sign (U+212A) folds to `k`.
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".\u{212a}ey/secret"), &[".key".to_owned()]),
+            Some(ProtectedHit::Folder(".key"))
+        );
+
+        // Mixed-case and Unicode-folded names when the folders exist on disk with alternate casing.
+        fs::create_dir(root.join(".Codex")).unwrap();
+        fs::create_dir(root.join(".agent\u{017f}")).unwrap();
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".Codex/config.toml"), &folders),
+            Some(ProtectedHit::Folder(".codex"))
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".codex/config.toml"), &folders),
+            Some(ProtectedHit::Folder(".codex"))
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".agent\u{017f}/hooks.json"), &folders),
+            Some(ProtectedHit::Folder(".agents"))
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".agents/hooks.json"), &folders),
+            Some(ProtectedHit::Folder(".agents"))
+        );
+
+        // Symlink loop fails closed as unresolved.
+        symlink("loop_b", root.join("loop_a")).unwrap();
+        symlink("loop_a", root.join("loop_b")).unwrap();
+        assert_eq!(
+            protected_folder_of(&root, Path::new("loop_a"), &folders),
+            Some(ProtectedHit::Unresolved)
+        );
+
+        // Whole-component matching doesn't false-positive on sibling prefixes or non-UTF-8 names.
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".codex-backup/file"), &folders),
+            None
+        );
+        assert_eq!(
+            protected_folder_of(&root, Path::new(".gitignore"), &folders),
+            None
+        );
+        let non_utf8 = Path::new(OsStr::from_bytes(b".codex\xff/file"));
+        assert_eq!(protected_folder_of(&root, non_utf8, &folders), None);
+
+        // Unreadable directory inside the workspace fails closed when the OS enforces permissions.
+        let secret = root.join("locked");
+        fs::create_dir(&secret).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let locked_file = Path::new("locked/file");
+        let denied_by_os = fs::symlink_metadata(root.join(locked_file))
+            .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied);
+        if denied_by_os {
+            assert!(!is_inside(&root, locked_file));
+            assert_eq!(
+                protected_folder_of(&root, locked_file, &folders),
+                Some(ProtectedHit::Unresolved)
+            );
+        }
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decide_and_rule_block_dangling_symlink_escapes_and_protected_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside_root = outside.path().canonicalize().unwrap();
+        let protected = [".codex", ".agents", ".git"];
+
+        // WorkspaceWrite refuses dangling-link escapes, `link/../x`, and symlink loops.
+        symlink(outside_root.join("zshrc_new"), root.join("out")).unwrap();
+        let outside_sub = outside_root.join("dir");
+        fs::create_dir(&outside_sub).unwrap();
+        symlink(&outside_sub, root.join("esc_dir")).unwrap();
+        symlink("loop_b", root.join("loop_a")).unwrap();
+        symlink("loop_a", root.join("loop_b")).unwrap();
+        symlink("src/safe_new.rs", root.join("inside_new")).unwrap();
+
+        let ws = ctx(SandboxMode::WorkspaceWrite, dir.path());
+        for escape in ["out", "esc_dir/../x", "loop_a"] {
+            let edit = request(ToolKind::Edit).with_location(FileLocation::new(escape));
+            assert!(refused(&decide(&edit, &ws).0), "{escape}");
+        }
+        // Dangling link inside the working folder (not protected) is allowed.
+        let safe = request(ToolKind::Edit).with_location(FileLocation::new("inside_new"));
+        assert!(allowed(&decide(&safe, &ws).0));
+
+        // Codex protected-folder bypasses: dangling links, mixed case, Unicode alias, and loops.
+        symlink(".codex/config.toml", root.join("p_codex")).unwrap();
+        symlink(".agents/hooks.json", root.join("p_agents")).unwrap();
+        symlink(".git/hooks/pre-commit", root.join("p_git")).unwrap();
+        let patches = [
+            ("p_codex", true),
+            ("p_agents", true),
+            ("p_git", true),
+            (".Codex/config.toml", true),
+            (".AGENTS/hooks.json", true),
+            (".GIT/hooks/pre-commit", true),
+            (".agent\u{017f}/hooks.json", true),
+            ("loop_a", false),
+        ];
+        for mode in [SandboxMode::WorkspaceWrite, SandboxMode::FullAccess] {
+            for escapes in [SandboxRequestAnswer::Ask, SandboxRequestAnswer::Deny] {
+                let codex = ctx(mode, dir.path())
+                    .with_network_policy(asking(SandboxRequestAnswer::Deny, escapes, &[]))
+                    .with_protected_folders(protected);
+                for &(path, named_folder) in &patches {
+                    let edit = request(ToolKind::Edit).with_location(FileLocation::new(path));
+                    let ruling = rule(&edit, &codex);
+                    match escapes {
+                        SandboxRequestAnswer::Ask => assert!(
+                            matches!(&ruling, Ruling::Ask { subject } if subject.contains(path)),
+                            "{mode:?} {path}: {ruling:?}"
+                        ),
+                        SandboxRequestAnswer::Deny => {
+                            let (decision, reason) = decide(&edit, &codex);
+                            let reason = reason.unwrap();
+                            assert!(refused(&decision), "{mode:?} {path}");
+                            assert!(reason.contains(path), "{mode:?} {path}: {reason}");
+                            if !named_folder {
+                                assert!(
+                                    reason.contains("couldn't resolve"),
+                                    "{mode:?} {path}: {reason}"
+                                );
+                            }
+                        }
+                    }
+                    // With nobody to ask, `decide` refuses in every case.
+                    assert!(refused(&decide(&edit, &codex).0), "{mode:?} {path}");
+                }
+                // Non-matching lookalikes and safe inside dangling link are allowed.
+                for ok in [".codex-backup/file", ".gitignore", "inside_new"] {
+                    let edit = request(ToolKind::Edit).with_location(FileLocation::new(ok));
+                    assert!(
+                        allowed(&decide(&edit, &codex).0),
+                        "{mode:?} {escapes:?} {ok}"
+                    );
+                }
+            }
+        }
+
+        // In WorkspaceWrite, a symlink escape whose lexical path looks like `.codex` is refused
+        // outright even when `sandbox_escapes` is Ask.
+        let codex_ask = ctx(SandboxMode::WorkspaceWrite, dir.path())
+            .with_network_policy(asking(
+                SandboxRequestAnswer::Deny,
+                SandboxRequestAnswer::Ask,
+                &[],
+            ))
+            .with_protected_folders(protected);
+        let escape_as_codex = request(ToolKind::Edit)
+            .with_location(FileLocation::new("esc_dir/../.codex/config.toml"));
+        assert!(matches!(
+            rule(&escape_as_codex, &codex_ask),
+            Ruling::Answer(ref d, Some(_)) if refused(d)
+        ));
     }
 
     fn asking(

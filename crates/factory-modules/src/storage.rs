@@ -59,28 +59,7 @@ pub(crate) fn resolve_within(roots: &[PathBuf], path: &Path) -> Result<PathBuf, 
     {
         return Err(invalid(path, "the path can't contain `..`"));
     }
-    // Canonicalize the longest part that exists, then add the rest back.
-    let mut existing = path.to_path_buf();
-    let mut rest = Vec::new();
-    let canonical = loop {
-        match existing.canonicalize() {
-            Ok(canonical) => break canonical,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let Some(name) = existing.file_name().map(ToOwned::to_owned) else {
-                    return Err(invalid(path, "no part of the path exists"));
-                };
-                rest.push(name);
-                if !existing.pop() {
-                    return Err(invalid(path, "no part of the path exists"));
-                }
-            }
-            Err(err) => return Err(err.into()),
-        }
-    };
-    let resolved = rest
-        .into_iter()
-        .rev()
-        .fold(canonical, |path, name| path.join(name));
+    let resolved = crate::policy::resolve_path(path)?;
     if roots
         .iter()
         .any(|root| resolved.starts_with(root) && resolved != *root)
@@ -218,11 +197,46 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlink_out_of_the_folder_is_refused() {
+        use std::os::unix::fs::symlink;
+
         let home = tempfile::tempdir().unwrap();
         let storage = storage(home.path());
         let data = storage.data_dir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), data.join("escape")).unwrap();
+        symlink(outside.path(), data.join("escape")).unwrap();
         assert!(storage.resolve_writable(&data.join("escape/file")).is_err());
+
+        // Dangling symlink pointing outside data/cache.
+        symlink(outside.path().join("new_file"), data.join("dangling")).unwrap();
+        assert!(storage.resolve_writable(&data.join("dangling")).is_err());
+
+        // Chained dangling symlink pointing outside.
+        symlink(outside.path().join("chained_new"), data.join("chain_b")).unwrap();
+        symlink("chain_b", data.join("chain_a")).unwrap();
+        assert!(storage.resolve_writable(&data.join("chain_a")).is_err());
+
+        // Relative dangling symlink escaping via `..`.
+        symlink("../../../../outside_new", data.join("rel_escape")).unwrap();
+        assert!(storage.resolve_writable(&data.join("rel_escape")).is_err());
+
+        // Dangling symlink to a missing outside folder, traversed further.
+        symlink(outside.path().join("missing_dir"), data.join("missing")).unwrap();
+        assert!(
+            storage
+                .resolve_writable(&data.join("missing/sub/file"))
+                .is_err()
+        );
+
+        // Symlink loop is refused.
+        symlink("loop_b", data.join("loop_a")).unwrap();
+        symlink("loop_a", data.join("loop_b")).unwrap();
+        assert!(storage.resolve_writable(&data.join("loop_a")).is_err());
+
+        // A dangling symlink staying inside `data` is allowed and resolves to its target.
+        symlink("versions/1.0/agent.tar.gz", data.join("inside_link")).unwrap();
+        assert_eq!(
+            storage.resolve_writable(&data.join("inside_link")).unwrap(),
+            data.join("versions/1.0/agent.tar.gz")
+        );
     }
 }
