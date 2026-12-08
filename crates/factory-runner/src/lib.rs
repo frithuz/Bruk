@@ -2966,12 +2966,28 @@ impl<'a> GraphRun<'a> {
             .unwrap_or_else(|| self.env.working_dir.clone());
         let mut taken = Vec::new();
         for (at, (lane, position)) in def.lanes.iter().zip(lanes).enumerate() {
+            let publish_diff = |diffs| {
+                let _ = self.env.tx.send(RunnerEvent::LaneDiffUpdated {
+                    block: block_path.clone(),
+                    block_name: def.name.clone(),
+                    lane: lane.id.clone(),
+                    diffs,
+                });
+            };
             let copy = position
                 .copies
                 .last()
-                .filter(|copy| copy.block == block_path)
+                .filter(|copy| copy.block == block_path && copy.lane == lane.id)
                 .cloned();
             let Some(copy) = copy else {
+                if position
+                    .lane_end
+                    .as_ref()
+                    .is_some_and(|end| end.status == LaneStatus::Stopped)
+                {
+                    // Discard any live diff published while the stopped lane was running.
+                    publish_diff(Vec::new());
+                }
                 merge.changes.push(lanes::NO_CHANGES.to_owned());
                 merge.diffs.push(String::new());
                 taken.push(None);
@@ -2986,12 +3002,7 @@ impl<'a> GraphRun<'a> {
                 Ok((tree, changes)) => {
                     let mut files = changes.files.clone();
                     self.env.redactor.redact_diffs(&mut files);
-                    let _ = self.env.tx.send(RunnerEvent::LaneDiffUpdated {
-                        block: block_path.clone(),
-                        block_name: def.name.clone(),
-                        lane: lane.id.clone(),
-                        diffs: files,
-                    });
+                    publish_diff(files);
                     merge.changes.push(changes.summary.clone());
                     merge.diffs.push(changes.diff.clone());
                     taken.push(Some((copy, tree, changes)));

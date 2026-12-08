@@ -469,6 +469,9 @@ pub(crate) fn settle(
                         .first()
                         .map(|(_, position)| (*position).clone())
                         .expect("a block that stops its lanes has a lane that ended");
+                    // Only enclosing copies are shared with the lane we cloned.
+                    let block_path = &graph.region(block).path;
+                    stopped.copies.retain(|copy| &copy.block != block_path);
                     stopped.last_output.clear();
                     stopped.step_index = None;
                     stopped.lane_end = Some(LaneEnd {

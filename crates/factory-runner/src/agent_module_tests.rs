@@ -4636,6 +4636,67 @@ fn a_settings_change_the_join_brings_in_holds_the_run_before_the_next_agent_step
     assert!(!repo.join(".claude/settings.json").exists());
 }
 
+#[test]
+fn a_winning_lanes_settings_change_holds_the_parent_until_kept_or_undone() {
+    const SETTINGS: &str = ".claude/settings.json";
+    let WorkflowNodeDef::Parallel(mut block) = parallel(
+        "checks",
+        vec![
+            ("slow", vec![shell("wait", "exec sleep 60")]),
+            (
+                "winner",
+                vec![agent_step("change", None, "Change settings", &[])],
+            ),
+        ],
+    ) else {
+        unreachable!("a parallel block")
+    };
+    block.join = factory_workflows::JoinMode::First;
+    let nodes = vec![
+        WorkflowNodeDef::Parallel(block),
+        agent_step("after", None, "After", &[]),
+    ];
+
+    for undo in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let (host, rec) = fake_host(
+            temp.path(),
+            caps(),
+            writes_once(SETTINGS, "{}", WritesBy::Edit),
+        );
+        let mut req = module_request(&repo, nodes.clone(), temp.path().join("rt"), modules(&host));
+        let events = run_with(req.clone(), |_, _| {});
+        let (status, error, _, _) = run_finished(&events);
+        assert_eq!(status, RunExecutionState::SettingsChanged, "{error:?}");
+        assert_eq!(rec.prompt_texts(), ["Change settings"]);
+        assert!(events.iter().any(|event| {
+            matches!(event, RunnerEvent::StepStatusChanged {
+                node_path, status: RunStepStatus::Stopped, ..
+            } if *node_path == path("checks/slow/wait"))
+        }));
+
+        let report = held(&events);
+        assert_eq!(report.before.path, path("after"));
+        let mut resume = report.resume.unwrap();
+        let pending = resume.pending_settings.take().unwrap();
+        assert_eq!(pending.lane.as_deref(), Some("winner"));
+        assert_eq!(pending.change.paths().collect::<Vec<_>>(), [SETTINGS]);
+        assert_eq!(pending.dir_or(&repo), repo);
+        assert_eq!(fs::read_to_string(repo.join(SETTINGS)).unwrap(), "{}");
+        if undo {
+            pending.change.undo(pending.dir_or(&repo)).unwrap();
+        }
+        req.resume = Some(resume);
+        let events = run_with(req, |_, _| {});
+        let (status, error, _, _) = run_finished(&events);
+        assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+        assert_eq!(rec.prompt_texts(), ["Change settings", "After"]);
+        assert_eq!(repo.join(SETTINGS).exists(), !undo);
+    }
+}
+
 /// An agent step in a parallel block's `on_merge_conflict:` (BRUK-177) resolves the conflict its
 /// lanes' changes left in the run's directory, reading it in `conflicts` and `conflicts.files`;
 /// once no conflict is left, the run goes on after the block.

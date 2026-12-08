@@ -1583,6 +1583,39 @@ fn under_first_the_first_lane_to_succeed_wins() {
     );
 }
 
+#[test]
+fn a_stopped_position_has_no_copy_of_the_settled_block() {
+    let graph = compile(&checks("    join: first"), &[]);
+    let mut run = Lanes::new(&graph);
+    run.start_all();
+    run.done("build", "");
+    run.start_all();
+    let copy = factory_workflows::run_hold::LaneCopy {
+        block: "checks".parse().unwrap(),
+        lane: "lint".to_owned(),
+        dir: "lane-checks-lint".into(),
+        start: "tree".to_owned(),
+        checked_out: false,
+        links: Vec::new(),
+    };
+    run.running[0].position.copies.push(copy.clone());
+    run.merge = Box::new(move |_, lanes, _| {
+        let [winner, stopped] = lanes else {
+            panic!("two lanes")
+        };
+        assert_eq!(winner.copies, std::slice::from_ref(&copy));
+        assert_eq!(
+            stopped.lane_end.as_ref().unwrap().status,
+            LaneStatus::Stopped
+        );
+        assert!(stopped.copies.is_empty());
+        LaneMerge::default()
+    });
+    run.done("checks/lint/lint", "");
+    run.fail("checks/test/unit", "stopped");
+    assert_eq!(run.waiting(), ["ship"]);
+}
+
 /// What the lanes of a block changed (BRUK-176), as the runner's merge says: the first lane
 /// changed `a.ts`, the other nothing.
 fn changed_a_file() -> LaneMerge {

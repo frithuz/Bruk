@@ -1022,37 +1022,76 @@ fn a_step_that_names_no_lane_that_succeeded_fails_the_run() {
     }
 }
 
-/// Under `join: first`, only the winner's changes come in; the lane it stopped keeps its copy until
-/// the run ends, which goes once it succeeded.
-#[test]
-fn under_first_only_the_winners_changes_come_in() {
-    let project = Project::new(|marks| {
-        let marks = marks.display();
-        format!(
-            "id: wf
+/// The slow lane publishes its changes and starts another step before the fast lane finishes.
+fn writing_mirrors(marks: &Path, join: &str, fast_command: &str) -> String {
+    let marks = marks.display();
+    format!(
+        "id: wf
 name: Wf
 steps:
   - kind: parallel
     id: mirrors
     name: Mirrors
-    join: first
+    join: {join}
     lanes:
       - id: slow
         steps:
-          - {{ kind: shell_command, id: slow, name: Slow, command: \"echo slow > slow.txt; sleep 5\" }}
+          - {{ kind: shell_command, id: slow, name: Slow, command: \"echo slow > slow.txt\" }}
+          - {{ kind: shell_command, id: wait, name: Wait, command: \"touch '{marks}/waiting'; exec sleep 60\" }}
       - id: fast
         steps:
-          - {{ kind: shell_command, id: fast, name: Fast, command: \"sleep 0.3; echo fast > fast.txt\" }}
-  - {{ kind: shell_command, id: ship, name: Ship, command: \"ls > '{marks}/ship'\" }}
+          - {{ kind: shell_command, id: fast, name: Fast, command: \"until [ -f '{marks}/waiting' ]; do sleep 0.05; done; {fast_command}\" }}
+  - kind: shell_command
+    id: ship
+    name: Ship
+    command: ls > '{marks}/ship' && printf '%s|%s' \"$CHANGES\" \"$DIFF\"
+    env:
+      CHANGES: \"{{{{ steps.mirrors.lanes.slow.changes }}}}\"
+      DIFF: \"{{{{ steps.mirrors.lanes.slow.diff }}}}\"
 "
-        )
-    });
+    )
+}
+
+fn assert_stopped_mirror_diff(events: &[RunnerEvent]) {
+    assert_eq!(
+        ended(events, "mirrors/slow/wait"),
+        Some(RunStepStatus::Stopped)
+    );
+    assert_eq!(
+        lane_diffs(events),
+        [
+            ("fast".to_owned(), vec!["fast.txt".to_owned()]),
+            ("slow".to_owned(), Vec::new()),
+        ]
+    );
+}
+
+/// Under `join: first`, only the winner's changes come in and the stopped lane reports no changes.
+#[test]
+fn under_first_only_the_winners_changes_come_in() {
+    let project = Project::new(|marks| writing_mirrors(marks, "first", "echo fast > fast.txt"));
     let events = run_with(project.request.clone(), |_, _| {});
     assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
     let listed = fs::read_to_string(project.marks.join("ship")).unwrap();
     assert!(listed.contains("fast.txt"), "{listed}");
     assert!(!listed.contains("slow.txt"), "{listed}");
+    assert_eq!(printed(&events, "ship"), "no files changed|");
+    assert_stopped_mirror_diff(&events);
     assert!(lane_copies(&project.request).is_empty());
+}
+
+#[test]
+fn a_writing_lane_stopped_by_a_failure_reports_no_changes() {
+    // Under join: all, on_lane_failure defaults to cancel.
+    let project =
+        Project::new(|marks| writing_mirrors(marks, "all", "echo fast > fast.txt; exit 1"));
+    let events = run_with(project.request.clone(), |_, _| {});
+    assert_eq!(finished(&events).0, RunExecutionState::Failed);
+    assert_eq!(
+        ended(&events, "mirrors/fast/fast"),
+        Some(RunStepStatus::Failed)
+    );
+    assert_stopped_mirror_diff(&events);
 }
 
 /// A block that fails brings no lane's changes in, and its lanes' copies stay until the run ends:

@@ -118,9 +118,10 @@ its last output under it), and for each lane `lanes.<lane>.status`, `.output`, `
 it changed, as in that line) and `.diff` (its whole diff), `conflicts` and `conflicts.files`
 (see [When lanes conflict](#when-lanes-conflict)), and under `join: pick` `picked` (see
 [Picking a lane](#picking-a-lane)); a branch or a loop's exit conditions can
-test `lanes.<lane>.status`. The Diff tab shows what each lane changed under its own heading, and
-keeps it after the lane's copy has gone. A module reading the run sees which lane each step runs in,
-and which steps run at once.
+test `lanes.<lane>.status`. The Diff tab shows each lane's changes under its own heading and keeps
+them after its copy has gone. When the block stops a lane, the Diff tab clears its partial changes.
+That lane reports `no files changed` in `.changes` and an empty `.diff`. A module reading the run
+sees which lane each step runs in, and which steps run at once.
 
 In the workflow editor, a parallel block is a box with its lanes side by side, each with its id,
 its steps and **+ Add step**. Selecting the box opens its inspector: its name, when it's done
