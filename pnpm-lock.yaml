@@ -189,20 +189,20 @@ importers:
         specifier: 1.13.0
         version: 1.13.0
       cargo-nextest:
-        specifier: aqua:nextest-rs/nextest/cargo-nextest@0.9.152
-        version: aqua:nextest-rs/nextest/cargo-nextest@0.9.152
+        specifier: gh-release:nextest-rs/nextest@cargo-nextest-0.9.152
+        version: gh-release:nextest-rs/nextest@cargo-nextest-0.9.152
       git-cliff:
-        specifier: aqua:orhun/git-cliff@2.14.2
-        version: aqua:orhun/git-cliff@2.14.2
+        specifier: gh-release:orhun/git-cliff@2.14.2
+        version: gh-release:orhun/git-cliff@2.14.2
       jq:
-        specifier: aqua:jqlang/jq@1.8.2
-        version: aqua:jqlang/jq@1.8.2
+        specifier: gh-release:jqlang/jq@jq-1.8.2
+        version: gh-release:jqlang/jq@jq-1.8.2
       sccache:
-        specifier: aqua:mozilla/sccache@0.20.1
-        version: aqua:mozilla/sccache@0.20.1
+        specifier: gh-release:mozilla/sccache@0.20.1
+        version: gh-release:mozilla/sccache@0.20.1
       zizmor:
-        specifier: aqua:zizmorcore/zizmor@1.33.1
-        version: aqua:zizmorcore/zizmor@1.33.1
+        specifier: gh-release:zizmorcore/zizmor@1.33.1
+        version: gh-release:zizmorcore/zizmor@1.33.1
 
 packages:
 
@@ -210,7 +210,7 @@ packages:
     resolution: {integrity: sha512-giSYKGTOcPZyJDbfbTtzAedLcNWdjCLbXYU3/MwPnjyvDXzu6Dgw8d2M+8jHhZXSmsCMSQqCp+YBsJ603UO4vQ==}
     hasBin: true
 
-  cargo-nextest@aqua:nextest-rs/nextest/cargo-nextest@0.9.152:
+  cargo-nextest@gh-release:nextest-rs/nextest@cargo-nextest-0.9.152:
     resolution:
       type: variations
       variants:
@@ -231,12 +231,15 @@ packages:
             archive: tarball
             bin:
               cargo-nextest: cargo-nextest
-            integrity: sha256-yh+BpbhlM+tFq5fgBkqojpJeU6q5ppjKYzGnytH4Xwc=
+            integrity: sha256-8Wjb/pycOkskfPENnCYPPayQoTc/XEsb/TsLisjXcJU=
             type: binary
-            url: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-aarch64-unknown-linux-gnu.tar.gz
+            url: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-aarch64-unknown-linux-musl.tar.gz
           targets:
             - cpu: arm64
               os: linux
+            - cpu: arm64
+              os: linux
+              libc: musl
         - resolution:
             archive: tarball
             bin:
@@ -249,22 +252,10 @@ packages:
               os: darwin
             - cpu: arm64
               os: darwin
-        - resolution:
-            archive: tarball
-            bin:
-              cargo-nextest: cargo-nextest.exe
-            integrity: sha256-A4T8iaWlR9T9Xhg/zBAdMduig3/q/Y5k1eoAOg3bGUE=
-            type: binary
-            url: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz
-          targets:
-            - cpu: x64
-              os: win32
-            - cpu: arm64
-              os: win32
-    version: 0.9.152
+    version: cargo-nextest-0.9.152
     hasBin: true
 
-  git-cliff@aqua:orhun/git-cliff@2.14.2:
+  git-cliff@gh-release:orhun/git-cliff@2.14.2:
     resolution:
       type: variations
       variants:
@@ -337,7 +328,7 @@ packages:
     version: 2.14.2
     hasBin: true
 
-  jq@aqua:jqlang/jq@1.8.2:
+  jq@gh-release:jqlang/jq@jq-1.8.2:
     resolution:
       type: variations
       variants:
@@ -371,16 +362,6 @@ packages:
             archive: file
             bin:
               jq: jq
-            integrity: sha256-6UsmbjwmaQVQAGq+YxUreCKA9OFDdKzN8Ey96ETwC8A=
-            type: binary
-            url: https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-amd64
-          targets:
-            - cpu: x64
-              os: darwin
-        - resolution:
-            archive: file
-            bin:
-              jq: jq
             integrity: sha256-LXU0C6V6S0tMhwiiHC3I6VikiqqLuhOyf3f25MDsoH4=
             type: binary
             url: https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64
@@ -397,12 +378,20 @@ packages:
           targets:
             - cpu: x64
               os: win32
+        - resolution:
+            archive: file
+            bin:
+              jq: jq.exe
+            integrity: sha256-CDtTdzkrxXzycFK20gotkndwaDvKhEYykB/zi0t7Csc=
+            type: binary
+            url: https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-windows-arm64.exe
+          targets:
             - cpu: arm64
               os: win32
-    version: 1.8.2
+    version: jq-1.8.2
     hasBin: true
 
-  sccache@aqua:mozilla/sccache@0.20.1:
+  sccache@gh-release:mozilla/sccache@0.20.1:
     resolution:
       type: variations
       variants:
@@ -452,30 +441,10 @@ packages:
           targets:
             - cpu: arm64
               os: darwin
-        - resolution:
-            archive: tarball
-            bin:
-              sccache: sccache.exe
-            integrity: sha256-2WEX4EwERJFRqEgYWWNW33iHAmgJ9vuYiBf/dkYNEHM=
-            type: binary
-            url: https://github.com/mozilla/sccache/releases/download/v0.20.1/sccache-v0.20.1-x86_64-pc-windows-msvc.tar.gz
-          targets:
-            - cpu: x64
-              os: win32
-        - resolution:
-            archive: tarball
-            bin:
-              sccache: sccache.exe
-            integrity: sha256-XGzMU8MQu8+vWQnxynfqC4/iN8TGxVOuNCp8iOIxcMI=
-            type: binary
-            url: https://github.com/mozilla/sccache/releases/download/v0.20.1/sccache-v0.20.1-aarch64-pc-windows-msvc.tar.gz
-          targets:
-            - cpu: arm64
-              os: win32
     version: 0.20.1
     hasBin: true
 
-  zizmor@aqua:zizmorcore/zizmor@1.33.1:
+  zizmor@gh-release:zizmorcore/zizmor@1.33.1:
     resolution:
       type: variations
       variants:
@@ -529,8 +498,6 @@ packages:
           targets:
             - cpu: x64
               os: win32
-            - cpu: arm64
-              os: win32
     version: 1.33.1
     hasBin: true
 
@@ -538,12 +505,12 @@ snapshots:
 
   bats@1.13.0: {}
 
-  cargo-nextest@aqua:nextest-rs/nextest/cargo-nextest@0.9.152: {}
+  cargo-nextest@gh-release:nextest-rs/nextest@cargo-nextest-0.9.152: {}
 
-  git-cliff@aqua:orhun/git-cliff@2.14.2: {}
+  git-cliff@gh-release:orhun/git-cliff@2.14.2: {}
 
-  jq@aqua:jqlang/jq@1.8.2: {}
+  jq@gh-release:jqlang/jq@jq-1.8.2: {}
 
-  sccache@aqua:mozilla/sccache@0.20.1: {}
+  sccache@gh-release:mozilla/sccache@0.20.1: {}
 
-  zizmor@aqua:zizmorcore/zizmor@1.33.1: {}
+  zizmor@gh-release:zizmorcore/zizmor@1.33.1: {}
