@@ -637,6 +637,229 @@ fn keeping_a_lanes_version_resolves_the_conflict() {
     assert!(project.marked("ship"));
 }
 
+/// [`conflicting_lanes`] with `handler` as the block's `on_merge_conflict:` steps (BRUK-177): YAML
+/// lines, indented under it.
+fn resolving_lanes(marks: &Path, handler: &str) -> String {
+    conflicting_lanes(marks).replacen(
+        "    lanes:\n",
+        &format!("    on_merge_conflict:\n{handler}    lanes:\n"),
+        1,
+    )
+}
+
+/// The run's worktree.
+fn worktree_of(project: &Project) -> PathBuf {
+    project
+        .request
+        .runtime_root
+        .clone()
+        .unwrap()
+        .join("worktree")
+}
+
+/// A person resolves the conflict at an approval gate in `on_merge_conflict:`, which reads it in
+/// `conflicts`: once they approve, the run goes on after the block, which gives `ok`. Approved with
+/// the markers still there, the run is held as a merge conflict at the block, and goes on once
+/// they're resolved and it's resumed, without asking at the gate again.
+#[test]
+fn a_person_resolves_the_conflict_at_a_gate_in_on_merge_conflict() {
+    for resolve in [true, false] {
+        let project = Project::new(|marks| {
+            resolving_lanes(
+                marks,
+                r#"      - { kind: approval_gate, id: resolve, name: Resolve, prompt: "Resolve {{ steps.checks.conflicts }}" }
+"#,
+            )
+        });
+        let worktree = worktree_of(&project);
+        let mut asked = None;
+        let events = run_with(project.request.clone(), |control, event| {
+            if let RunnerEvent::ApprovalRequested {
+                gate_id,
+                node_path,
+                prompt,
+                ..
+            } = event
+            {
+                assert_eq!(node_path.to_string(), "checks/resolve");
+                let app = fs::read_to_string(worktree.join("app.ts")).unwrap();
+                assert!(app.contains("<<<<<<< one\n"), "{app}");
+                if resolve {
+                    fs::write(worktree.join("app.ts"), "export const a = 3;\n").unwrap();
+                }
+                asked = Some(prompt.clone());
+                assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+            }
+        });
+        assert_eq!(asked.as_deref(), Some("Resolve app.ts (one, two)"));
+        if resolve {
+            assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+            assert_eq!(
+                fs::read_to_string(project.marks.join("ship")).unwrap(),
+                "ok"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, RunnerEvent::RunHeld { .. }))
+            );
+            continue;
+        }
+        assert_eq!(finished(&events).0, RunExecutionState::MergeConflict);
+        assert!(!project.marked("ship"));
+        let report = held_report(&events);
+        let conflict = report.merge_conflict.clone().expect("the conflict");
+        assert_eq!(conflict.lines(), "app.ts (one, two)");
+        assert_eq!(report.before.path.to_string(), "checks");
+
+        fs::write(worktree.join("app.ts"), "export const a = 3;\n").unwrap();
+        let events = resume_from(&project, &report);
+        assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RunnerEvent::ApprovalRequested { .. }))
+        );
+        assert_eq!(
+            fs::read_to_string(project.marks.join("ship")).unwrap(),
+            "ok"
+        );
+    }
+}
+
+/// A person decides how to resolve the conflict at a gate with choices in `on_merge_conflict:`,
+/// and a branch on their choice resolves it: here, keeping lane `two`'s version. When they choose
+/// to resolve it themselves, no case holds, the markers are still there, and the run is held as a
+/// merge conflict.
+#[test]
+fn a_person_decides_at_a_gate_and_a_branch_resolves_the_conflict() {
+    for choice in ["two", "myself"] {
+        let project = Project::new(|marks| {
+            resolving_lanes(
+                marks,
+                r#"      - kind: approval_gate
+        id: decide
+        name: Decide
+        prompt: "Which version of {{ steps.checks.conflicts.files }}?"
+        choices:
+          - { id: one, label: Keep one }
+          - { id: two, label: Keep two }
+          - { id: myself, label: I'll resolve it }
+      - kind: branch
+        id: pick
+        name: Pick
+        cases:
+          - id: one
+            when:
+              - { step: decide, field: choice, operator: equals, expected: one }
+            steps:
+              - { kind: shell_command, id: keep_one, name: Keep one, command: "printf 'export const a = 1;\\n' > app.ts" }
+          - id: two
+            when:
+              - { step: decide, field: choice, operator: equals, expected: two }
+            steps:
+              - { kind: shell_command, id: keep_two, name: Keep two, command: "printf 'export const a = 2;\\n' > app.ts" }
+"#,
+            )
+        });
+        let mut asked = None;
+        let events = run_with(project.request.clone(), |control, event| {
+            if let RunnerEvent::ApprovalRequested {
+                gate_id,
+                prompt,
+                choices,
+                ..
+            } = event
+            {
+                asked = Some(prompt.clone());
+                assert_eq!(choices.len(), 3);
+                assert!(control.resolve_gate(
+                    gate_id,
+                    GateDecision::Choice {
+                        id: choice.to_owned(),
+                        note: None,
+                    }
+                ));
+            }
+        });
+        assert_eq!(asked.as_deref(), Some("Which version of app.ts?"));
+        if choice == "myself" {
+            assert_eq!(finished(&events).0, RunExecutionState::MergeConflict);
+            assert!(!project.marked("ship"));
+            continue;
+        }
+        assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+        assert_eq!(
+            ended(&events, "checks/pick/keep_two"),
+            Some(RunStepStatus::Done)
+        );
+        assert_eq!(
+            fs::read_to_string(worktree_of(&project).join("app.ts")).unwrap(),
+            "export const a = 2;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(project.marks.join("ship")).unwrap(),
+            "ok"
+        );
+    }
+}
+
+/// A shell step in `on_merge_conflict:` resolves the conflict, reading the files in
+/// `conflicts.files`.
+#[test]
+fn a_shell_step_resolves_the_files_in_conflicts_files() {
+    let project = Project::new(|marks| {
+        resolving_lanes(
+            marks,
+            r#"      - kind: shell_command
+        id: resolve
+        name: Resolve
+        command: 'for f in $FILES; do printf "export const a = 3;\n" > "$f"; done'
+        env:
+          FILES: "{{ steps.checks.conflicts.files }}"
+"#,
+        )
+    });
+    let events = run_with(project.request.clone(), |_, _| {});
+    assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+    assert_eq!(
+        fs::read_to_string(worktree_of(&project).join("app.ts")).unwrap(),
+        "export const a = 3;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project.marks.join("ship")).unwrap(),
+        "ok"
+    );
+}
+
+/// An `on_merge_conflict:` step that fails fails the block, and with no `on_failure:` the run,
+/// saying what conflicted and what failed; the step after the block doesn't run.
+#[test]
+fn a_failing_on_merge_conflict_step_fails_the_run() {
+    let project = Project::new(|marks| {
+        resolving_lanes(
+            marks,
+            r#"      - { kind: shell_command, id: resolve, name: Resolve, command: "exit 4" }
+"#,
+        )
+    });
+    let events = run_with(project.request.clone(), |_, _| {});
+    let (status, error) = finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    let error = error.unwrap();
+    assert!(
+        error.starts_with(
+            "parallel block 'Checks' had a merge conflict, and its on_merge_conflict step 'Resolve' failed:"
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        ended(&events, "checks/resolve"),
+        Some(RunStepStatus::Failed)
+    );
+    assert!(!project.marked("ship"));
+}
+
 /// Under `join: first`, only the winner's changes come in; the lane it stopped keeps its copy until
 /// the run ends, which goes once it succeeded.
 #[test]

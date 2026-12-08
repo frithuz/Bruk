@@ -125,7 +125,8 @@ pub fn definite_agent_steps_from_start(
 }
 
 /// The agent steps of `graph`'s workflow that only a branch's case runs (BRUK-173), in the order
-/// the workflow lists them, but for those of `on_failure:` handlers: a run is held for one only
+/// the workflow lists them, but for those of `on_failure:` and `on_merge_conflict:` handlers
+/// (BRUK-177), which count only once they start: a run is held for one only
 /// once it takes its case, so they don't hold the workflow back, but runs that take the case are
 /// held there while one can't run.
 pub fn case_agent_steps(
@@ -140,7 +141,7 @@ pub fn case_agent_steps(
             while let Some(region) = at {
                 match graph.region(region).kind {
                     RegionKind::Case { .. } => in_case = true,
-                    RegionKind::Handler { .. } => return false,
+                    RegionKind::Handler { .. } | RegionKind::ConflictHandler => return false,
                     _ => {}
                 }
                 at = graph.region(region).parent;
@@ -168,7 +169,8 @@ pub fn agent_steps(
 
 /// Calls `visit` with each agent step `nodes` could run, in the order they come: the steps of the
 /// composites they use, as `catalog` has them, of their loops, of each case of their branches,
-/// and of each `on_failure:` handler, after what it handles. A composite that uses itself isn't looked into again.
+/// of each lane of their parallel blocks and their `on_merge_conflict:` handlers (BRUK-177), and
+/// of each `on_failure:` handler, after what it handles. A composite that uses itself isn't looked into again.
 pub fn visit_agent_steps(
     nodes: &[WorkflowNodeDef],
     catalog: &BrukCatalog,
@@ -219,8 +221,8 @@ fn visit_node(
         | WorkflowNodeDef::Fail(_)
         | WorkflowNodeDef::ModuleStep(_) => {}
     }
-    if let Some(handler) = node.on_failure() {
-        visit_nodes(&handler.steps, catalog, composite_stack, visit);
+    for list in node.handler_step_lists() {
+        visit_nodes(list, catalog, composite_stack, visit);
     }
 }
 
@@ -454,8 +456,15 @@ pub struct RunPosition {
     pub copies: Vec<LaneCopy>,
     /// At a parallel block's join (the block's path), once its lanes' changes conflicted
     /// (BRUK-176): the run is held there, and goes on after the block once no conflict is left.
+    /// Once the block's `on_merge_conflict:` steps are done (BRUK-177), the conflict they
+    /// resolved, for the run to check whether any is left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<MergeConflict>,
+    /// The conflicts the `on_merge_conflict:` handlers it is in are resolving (BRUK-177),
+    /// outermost first: once a handler's steps are done, the run checks the files of its conflict
+    /// again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolving: Vec<MergeConflict>,
 }
 
 /// The copy of the run's files a writing lane of a parallel block works in (BRUK-176): a worktree
@@ -956,6 +965,7 @@ steps:
                         links: Vec::new(),
                     }],
                     conflict: None,
+                    resolving: Vec::new(),
                 }],
                 next_step_index: 3,
                 total_tokens: 120,

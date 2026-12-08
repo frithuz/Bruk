@@ -160,8 +160,9 @@ bring in `{{ inputs.<name> }}` and what an earlier step gave:
 `{{ steps.<id>.output }}`, and `.stdout`, `.stderr` and `.exit_code`. A `composite` step gives
 its composite's `outputs` instead (see [Composites](#composites)), a `module_step` also the
 outputs its type declares, an `approval_gate` also `choice` (see [Approval gates](#approval-gates)),
-a `branch` only `case` (see [Branches](#branches)), a `parallel` block `status` and `lanes` (see
-[Parallel blocks](#parallel-blocks)), and a `loop` or `set_issue_status` step gives nothing. An expression
+a `branch` only `case` (see [Branches](#branches)), a `parallel` block `status`, `lanes`,
+`conflicts` and `conflicts.files` (see [Parallel blocks](#parallel-blocks)), and a `loop` or
+`set_issue_status` step gives nothing. An expression
 that names nothing becomes empty, and Validate warns about a `steps.<id>.<name>` that names no
 step the workflow runs itself (one inside a composite doesn't count) or an output that step
 doesn't give, such as a misspelt `steps.plan.ouput`. It also warns about one whose step doesn't
@@ -183,7 +184,7 @@ workflow that runs it.
 | `composite` | `uses`, `with` | Runs a composite, with `with` as its inputs. |
 | `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes` | Runs `steps` again (see below). |
 | `branch` | `cases`, `else` | Runs the steps of the first case whose conditions hold, or `else`'s (see [Branches](#branches)). |
-| `parallel` | `lanes`, `join`, `on_lane_failure` | Runs its lanes' steps at once (see [Parallel blocks](#parallel-blocks)). |
+| `parallel` | `lanes`, `join`, `on_lane_failure`, `on_merge_conflict` | Runs its lanes' steps at once (see [Parallel blocks](#parallel-blocks)). |
 | `comment_on_issue` | `body` | Comments on the run's issue. |
 | `set_issue_status` | `add_labels`, `remove_labels`, `status` | Changes the run's issue's labels, and its state in the tracker's own words (GitHub: `open`, `closed` or `not_planned`). |
 | `open_pull_request` | `title`, `body`, `draft` | Opens a pull request from the run's branch, titled with the workflow's name and run number when `title` is empty; `draft` goes over Project Settings' **Open pull requests as drafts by default**. Its output is the pull request's address. |
@@ -333,8 +334,9 @@ no space until a file changes. When the block is done, what the lanes it keeps c
 the run's files, in the order the block lists them: every lane's under `join: all`, once every lane
 succeeded, and only the winner's under `join: first`; a block that fails brings in none. Nothing
 is committed, and the run's branch and git index stay as they were. Lanes whose changes conflict
-hold the run as **Merge conflict** (see [Held runs](../workflows/held-runs.md#merge-conflicts)), and
-Validate warns about a `join: all` block with more than one lane that changes files. Such a block
+go to the block's `on_merge_conflict:` steps (see below), or without them hold the run as **Merge
+conflict** (see [Held runs](../workflows/held-runs.md#merge-conflicts)), and Validate warns about a
+`join: all` block with more than one lane that changes files and no `on_merge_conflict:`. Such a block
 needs the run's folder to be the top of a git repository with at least one commit: a run without
 one fails at the block, before any of its steps start, saying why. Validate reports an
 `open_pull_request` step in a lane, and Bruk doesn't run the workflow.
@@ -347,9 +349,12 @@ and the last of them to end fails, naming them all ("`src/app.ts` changed while 
 run as Frozen (see [Held runs](../workflows/held-runs.md)).
 
 A block gives `status` (`ok` or `failed`, and `merge_conflict` while a conflict at its end waits
-for you) and `lanes`, its lanes' outcome as text to read: a line for each lane (`lint: ok, no files
-changed`, or `claude: ok, 3 files changed (+120 −14): src/app.ts, src/db.ts, tests/db.test.ts`),
-with its last output under it. For each lane it gives `lanes.<lane>.status` (`ok`, `failed` or
+for you or its `on_merge_conflict:` steps) and `lanes`, its lanes' outcome as text to read: a line
+for each lane (`lint: ok, no files changed`, or `claude: ok, 3 files changed (+120 −14): src/app.ts,
+src/db.ts, tests/db.test.ts`), with its last output under it. It gives `conflicts`, a line for each
+file its lanes' changes conflicted in with the lanes that changed it (`src/app.ts (lint, test)`),
+and `conflicts.files`, those files' paths alone, one to a line, for a shell step to read; both are
+empty when nothing conflicted. For each lane it gives `lanes.<lane>.status` (`ok`, `failed` or
 `stopped`) and `lanes.<lane>.output`, its last step's output, as well as `.changes`, what it
 changed as in that line (the first ten files, then how many more), and `.diff`, its whole diff
 from where the block started. A loop's
@@ -361,6 +366,40 @@ reads a step of one of its lanes, which may have been stopped.
 A step that fails in a lane fails its lane, unless an `on_failure:` inside the lane takes the
 failure; the block then fails as `join` says, and its own `on_failure:` takes that (see below). A run
 held while lanes run is held with all of them (see [Held runs](../workflows/held-runs.md#parallel-blocks)).
+
+`on_merge_conflict:` lists steps that run when the lanes' changes conflict as a `join: all` block
+brings them in, in place of holding the run:
+
+```yaml
+  - kind: parallel
+    id: checks
+    name: Checks
+    lanes:
+      - id: lint-lane
+        steps:
+          - { kind: shell_command, id: lint, name: Lint, command: npm run lint -- --fix }
+      - id: tests-lane
+        steps:
+          - { kind: agent_task, id: fix_tests, name: Fix tests, prompt: Make the tests pass }
+    on_merge_conflict:
+      - kind: agent_task
+        id: resolve
+        name: Resolve the conflict
+        prompt: "Resolve the conflict markers in: {{ steps.checks.conflicts }}"
+```
+
+They run one after another in the run's files, as the block left them: what doesn't conflict is in,
+and each file that does holds conflict markers. They read the block's `conflicts` and
+`conflicts.files`, and its `status` is `merge_conflict` meanwhile. Once they're done, the run goes
+on after the block, which gives `status` `ok`, when no file holds conflict markers any more;
+otherwise it's held as **Merge conflict**, as without them. One of them that fails fails the block,
+whose `status` is then `failed`: its `on_failure:` takes the failure, or it goes on outwards, the
+run's error naming both ("parallel block 'Checks' had a merge conflict, and its on_merge_conflict
+step 'Resolve the conflict' failed: …"). They are steps of the workflow, so their ids are unique
+among its steps, and a step with the id of one of the block's lanes doesn't load. Under
+`join: first` only the winner's changes come in, so nothing conflicts, and Validate warns that they
+never run. See [When lanes conflict](../workflows/README.md#when-lanes-conflict) for ways to use
+them.
 
 ### When a step fails
 

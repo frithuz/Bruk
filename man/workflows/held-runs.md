@@ -225,7 +225,10 @@ another lane won under `join: first`) brings nothing in.
 When a parallel block's lanes that change files are done, Bruk brings in what each one changed, in
 the order the block lists them (see [Parallel blocks](../projects/definitions.md#parallel-blocks)).
 When two of them changed the same lines of a file, or one deleted a file another changed, the
-changes conflict, and the run is held at the end of the block as **Merge conflict**. Everything
+changes conflict. A block with `on_merge_conflict:` steps runs them first (see
+[When lanes conflict](README.md#when-lanes-conflict)), and the run is held only when a file still
+holds conflict markers once they're done. Otherwise the run is held at the end of the block as
+**Merge conflict** at once. Everything
 that doesn't conflict is already in the run's files, and each file that does holds git's conflict
 markers, named for the lanes (`<<<<<<< lint`, `>>>>>>> test`). The steps after the block don't run
 yet. The run keeps its finished steps, their outputs, its worktree and what it has spent, saved with
@@ -245,7 +248,7 @@ It doesn't go on by itself:
 
 Either way, the run goes on after the block, which gives `status` `ok`; Restart Fresh isn't
 offered. Validate warns about a block under `join: all` with more than one lane that changes
-files: "Conflicts here will wait for you."
+files and no `on_merge_conflict:` steps: "Conflicts here will wait for you."
 
 ## Held-back workflows
 

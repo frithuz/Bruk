@@ -611,6 +611,10 @@ pub enum SpineItem<'d> {
         /// Each lane's steps, in the order its block draws them, each with its `on_failure:`
         /// handler.
         lanes: Vec<Vec<(&'d EditorStep, Option<DiagramHandler>)>>,
+        /// What runs once its lanes' changes conflict (`on_merge_conflict:`, BRUK-177), as the
+        /// diagram draws it; none without a handler. The editor shows it as the workflow file has
+        /// it; it is edited there.
+        on_merge_conflict: Vec<DiagramItem>,
         /// What runs once it fails.
         on_failure: Option<DiagramHandler>,
     },
@@ -1241,6 +1245,7 @@ impl WorkflowEditorDocument {
                                     .collect()
                             })
                             .collect(),
+                        on_merge_conflict: diagram_block.on_merge_conflict.clone(),
                         on_failure: diagram_block.on_failure.clone(),
                     });
                     continue;
@@ -3266,7 +3271,8 @@ fn rename_workflow_node(node: &mut WorkflowNodeDef, name: &str) {
 
 /// Converts an editor node back into a workflow node, starting from the node with the same id in
 /// the workflow the document was opened from: an untouched node is written back as it was, and
-/// an edited one keeps the settings the editor doesn't show, its `on_failure:` among them.
+/// an edited one keeps the settings the editor doesn't show, its `on_failure:` and a parallel
+/// block's `on_merge_conflict:` (BRUK-177) among them.
 fn merge_editor_node(node: &EditorNode, loaded: &LoadedWorkflow) -> WorkflowNodeDef {
     let id = editor_node_id(node);
     let original = loaded
@@ -3310,6 +3316,9 @@ fn merge_editor_node(node: &EditorNode, loaded: &LoadedWorkflow) -> WorkflowNode
                 unreachable!("an editor parallel block converts to a parallel block");
             };
             merged.on_failure.clone_from(&source_block.on_failure);
+            merged
+                .on_merge_conflict
+                .clone_from(&source_block.on_merge_conflict);
             for (lane, edited) in merged.lanes.iter_mut().zip(&block.lanes) {
                 lane.steps = edited
                     .steps
@@ -3440,6 +3449,7 @@ fn editor_node_to_workflow_node(node: &EditorNode) -> WorkflowNodeDef {
                         .collect(),
                 })
                 .collect(),
+            on_merge_conflict: Vec::new(),
             on_failure: None,
         }),
     }
@@ -3604,6 +3614,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
                 id: "lane-1".to_owned(),
                 steps: Vec::new(),
             }],
+            on_merge_conflict: Vec::new(),
             on_failure: None,
         }),
     }
@@ -3921,6 +3932,62 @@ steps:
             })
             .collect();
         assert_eq!(drawn, ["check", "route: ship | fix | ask", "after"]);
+    }
+
+    /// A parallel block's `on_merge_conflict:` steps (BRUK-177) show under it on the editor's
+    /// spine, as the workflow's diagram draws them. The editor doesn't edit them, so editing the
+    /// block keeps them.
+    #[test]
+    fn a_parallel_blocks_on_merge_conflict_steps_show_under_it_and_are_kept() {
+        let catalog = BrukCatalog::builtin_only();
+        let original = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: checks
+    name: Checks
+    lanes:
+      - id: one
+        steps:
+          - { kind: shell_command, id: one, name: One, command: one }
+      - id: two
+        steps:
+          - { kind: shell_command, id: two, name: Two, command: two }
+    on_merge_conflict:
+      - { kind: approval_gate, id: resolve, name: Resolve, prompt: Resolve them }
+",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .unwrap();
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        assert_eq!(doc.to_workflow_def(), original);
+        let shown: Vec<Vec<String>> = doc
+            .spine()
+            .iter()
+            .map(|item| match item {
+                SpineItem::Parallel {
+                    on_merge_conflict, ..
+                } => on_merge_conflict
+                    .iter()
+                    .map(|item| item.path().to_string())
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(shown, [["checks/resolve"]]);
+
+        doc.set_parallel_name("checks", "All checks");
+        let saved = doc.to_workflow_def();
+        let (WorkflowNodeDef::Parallel(block), WorkflowNodeDef::Parallel(was)) =
+            (&saved.nodes[0], &original.nodes[0])
+        else {
+            panic!("checks should stay a parallel block");
+        };
+        assert_eq!(block.name, "All checks");
+        assert_eq!(block.on_merge_conflict, was.on_merge_conflict);
     }
 
     /// A branch added from the palette starts on what the step before it gave; its cases, their

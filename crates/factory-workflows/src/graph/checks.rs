@@ -89,6 +89,19 @@ pub enum GraphProblem {
         /// The block's name.
         name: String,
     },
+    /// A parallel block with `on_merge_conflict:` steps under a `join` other than `all`
+    /// (BRUK-177): only one lane's changes come in, so nothing conflicts and they never run.
+    #[error(
+        "parallel block '{name}' has `on_merge_conflict:` steps, which never run: with `join: {join}` only one lane's changes come in, so nothing conflicts"
+    )]
+    UnusedConflictHandler {
+        /// The step of the workflow's own it is, or is in.
+        step: String,
+        /// The block's name.
+        name: String,
+        /// Its `join`, as the workflow writes it.
+        join: String,
+    },
 }
 
 /// How a step changes the run's files (BRUK-175), which makes the lane it is in one that works in
@@ -140,9 +153,10 @@ impl GraphProblem {
             | Self::DuplicateStepId { .. }
             | Self::PullRequestInLane { .. } => DiagnosticSeverity::Error,
             Self::Output(problem) => problem.severity(),
-            Self::Unreachable { .. } | Self::ThenInLoop { .. } | Self::MayConflict { .. } => {
-                DiagnosticSeverity::Warning
-            }
+            Self::Unreachable { .. }
+            | Self::ThenInLoop { .. }
+            | Self::MayConflict { .. }
+            | Self::UnusedConflictHandler { .. } => DiagnosticSeverity::Warning,
         }
     }
 
@@ -161,7 +175,8 @@ impl GraphProblem {
             | Self::Unreachable { step, .. }
             | Self::ThenInLoop { step, .. }
             | Self::PullRequestInLane { step, .. }
-            | Self::MayConflict { step, .. } => Some(step),
+            | Self::MayConflict { step, .. }
+            | Self::UnusedConflictHandler { step, .. } => Some(step),
             Self::Output(_) => None,
         }
     }
@@ -170,13 +185,15 @@ impl GraphProblem {
 impl WorkflowGraph {
     /// The steps of its own template scope nothing leads to from where a run starts, with why each
     /// never runs: what `why` says for it, or that nothing leads to it. A composite's own graph
-    /// says which of its steps never run.
+    /// says which of its steps never run. The `on_merge_conflict:` steps of a block that can't
+    /// conflict aren't among them: [`GraphProblem::UnusedConflictHandler`] says so once.
     pub(super) fn never_run(&self, why: &BTreeMap<NodeId, String>) -> Vec<GraphProblem> {
         let (reached, _) = self.reach(|_, _| false);
         self.nodes
             .iter()
             .enumerate()
             .filter(|(index, node)| node.scope.is_none() && !reached.contains(&NodeId(*index)))
+            .filter(|(index, _)| !self.in_unused_conflict_handler(NodeId(*index)))
             .filter_map(|(index, node)| {
                 let step = node.step()?;
                 Some(GraphProblem::Unreachable {
@@ -192,6 +209,19 @@ impl WorkflowGraph {
                 })
             })
             .collect()
+    }
+
+    /// Whether `node` is in the `on_merge_conflict:` handler of a parallel block under a `join`
+    /// other than `all` (BRUK-177), whose lanes' changes never conflict.
+    fn in_unused_conflict_handler(&self, node: NodeId) -> bool {
+        self.regions_around(node).into_iter().any(|region| {
+            matches!(self.region(region).kind, RegionKind::ConflictHandler)
+                && self
+                    .region(region)
+                    .parent
+                    .and_then(|block| self.parallel_def(block))
+                    .is_some_and(|def| def.join != JoinMode::All)
+        })
     }
 
     /// The nodes a run can reach from where it starts, along every edge but those `skip` says

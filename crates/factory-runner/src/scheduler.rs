@@ -24,7 +24,10 @@
 //! that ended, which of the block's other lanes the runner stops (under `on_lane_failure: cancel`
 //! once one fails, under `join: first` once one succeeds), and once every lane has ended, joins
 //! them into one position, which gives what the block gives and goes on after the block or along
-//! its failure edge.
+//! its failure edge. When the kept lanes' changes conflict, a block with an `on_merge_conflict:`
+//! handler (BRUK-177) goes on to its steps, which keep the conflict in the run's position while they
+//! run; once they're done, the run comes back to the block's join, and the runner checks whether
+//! any conflict is left ([`Schedule::checked`]). A block without one holds the run at its join.
 //!
 //! It runs no step and sends nothing, so it is tested on its own (`scheduler/tests.rs`). The
 //! runner (`lib.rs`) keeps a run's positions on the run's thread, starts each step through the step
@@ -36,8 +39,9 @@ use factory_types::{ExitOperator, LoopRepeatMode};
 use factory_workflows::{
     definitions::{ConditionDef, ELSE_CASE, JoinMode, LaneFailure, LoopNodeDef, ParallelNodeDef},
     graph::{
-        BRANCH_CASE_OUTPUT, EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT, HandlerThen, Handles,
-        LANES_OUTPUT, NodeId, NodeKind, RegionId, RegionKind, RunEnd, STATUS_OUTPUT, WorkflowGraph,
+        BRANCH_CASE_OUTPUT, CONFLICTS_OUTPUT, EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT,
+        HandlerThen, Handles, LANES_OUTPUT, NodeId, NodeKind, RegionId, RegionKind, RunEnd,
+        STATUS_OUTPUT, WorkflowGraph,
     },
     node_path::NodePath,
     run_hold::{
@@ -88,6 +92,11 @@ pub(crate) struct Schedule {
     /// The lanes of parallel blocks that ended on the way (BRUK-175), each at its block's join
     /// ([`RunPosition::lane_end`]), for [`settle`].
     pub(crate) ended: Vec<RunPosition>,
+    /// The joins of parallel blocks whose `on_merge_conflict:` steps are done (BRUK-177), each a
+    /// position with the conflict they resolved ([`RunPosition::conflict`]): the runner checks its
+    /// files, and the run goes on after the block once no conflict is left ([`past_conflict`]), or
+    /// is held there.
+    pub(crate) checked: Vec<RunPosition>,
 }
 
 impl Schedule {
@@ -98,6 +107,7 @@ impl Schedule {
         self.notices.extend(other.notices);
         self.skipped.extend(other.skipped);
         self.ended.extend(other.ended);
+        self.checked.extend(other.checked);
         if self.end.is_none() {
             self.end = other.end;
         }
@@ -180,6 +190,7 @@ pub(crate) fn start(graph: &WorkflowGraph, template: TemplateContext) -> Schedul
         lane_end: None,
         copies: Vec::new(),
         conflict: None,
+        resolving: Vec::new(),
     };
     let mover = Mover::new(graph, position);
     match graph.entry() {
@@ -245,9 +256,11 @@ pub(crate) fn resume(
         let composites = count(|kind| matches!(kind, RegionKind::Composite { .. }));
         let loops = count(|kind| matches!(kind, RegionKind::Loop { .. }));
         let handlers = count(|kind| matches!(kind, RegionKind::Handler { .. }));
+        let conflict_handlers = count(|kind| matches!(kind, RegionKind::ConflictHandler));
         if position.scopes.len() != composites + 1
             || position.loops.len() != loops
             || position.failures.len() != handlers
+            || position.resolving.len() != conflict_handlers
         {
             return Err(format!(
                 "it stopped at '{}', which its workflow now has in other blocks",
@@ -263,6 +276,7 @@ pub(crate) fn resume(
         notices: Vec::new(),
         skipped: Vec::new(),
         ended,
+        checked: Vec::new(),
     })
 }
 
@@ -342,8 +356,9 @@ pub(crate) struct Settled {
     /// is past caring: its lane has ended, stopped (see [`in_stopped_lane`]).
     pub(crate) stop: Vec<NodeId>,
     /// Where the run goes on from each block whose lanes have all ended, joined, in order: the
-    /// loop attempts that begin, what the run says, the steps it skips, and how it ends, if it
-    /// does. The steps it starts are among the run's steps waiting to start already, and the lanes
+    /// loop attempts that begin, what the run says, the steps it skips, how it ends, if it does,
+    /// and the joins it comes back to from `on_merge_conflict:` steps (BRUK-177), for the runner to
+    /// check. The steps it starts are among the run's steps waiting to start already, and the lanes
     /// it ends among those that ended.
     pub(crate) joined: Vec<Schedule>,
     /// The joins of the blocks whose kept lanes' changes conflicted (BRUK-176), each a position
@@ -640,11 +655,13 @@ fn stops_lanes(def: &ParallelNodeDef, ends: &[(usize, &RunPosition)]) -> bool {
 /// order the block lists them), into one position (BRUK-175). It renders with what every lane's
 /// steps gave, and the block gives `status`, `lanes` (a line for each lane, with what it changed
 /// and what its last step gave beneath it), and each lane's `status`, `output`, `changes` and
-/// `diff`, as `merged` says what the lanes changed (BRUK-176). A block whose lanes all succeeded
-/// under `join: all`, or one did under `join: first`, goes on after itself, or is held at its
-/// join when its kept lanes' changes conflict (its `status` `merge_conflict`); any other fails,
-/// as does one whose lanes' changes couldn't be brought in. The position leaves the block's
-/// lanes' copies behind.
+/// `diff`, as `merged` says what the lanes changed (BRUK-176), and `conflicts` and
+/// `conflicts.files`, the files its kept lanes' changes conflict in (BRUK-177), empty when none
+/// do. A block whose lanes all succeeded under `join: all`, or one did under `join: first`, goes
+/// on after itself; when its kept lanes' changes conflict (its `status` `merge_conflict`), it goes
+/// on to its `on_merge_conflict:` steps, carrying the conflict, or without them is held at its
+/// join. Any other fails, as does one whose lanes' changes couldn't be brought in. The position
+/// leaves the block's lanes' copies behind.
 fn join(
     graph: &WorkflowGraph,
     block: RegionId,
@@ -740,6 +757,12 @@ fn join(
     };
     outputs.insert(format!("{id}.{STATUS_OUTPUT}"), status.to_owned());
     outputs.insert(format!("{id}.{LANES_OUTPUT}"), text.clone());
+    let (conflicts, files) = match (ok, &merged.conflict) {
+        (true, Some(conflict)) => (conflict.lines(), conflict.paths()),
+        _ => (String::new(), String::new()),
+    };
+    outputs.insert(format!("{id}.{CONFLICTS_OUTPUT}"), conflicts);
+    outputs.insert(format!("{id}.{CONFLICTS_OUTPUT}.files"), files);
     base.node = graph.node(join).path.clone();
     base.lane_end = None;
     base.step_index = None;
@@ -755,6 +778,15 @@ fn join(
         );
     }
     if ok && let Some(conflict) = merged.conflict {
+        // Its `on_merge_conflict:` steps resolve it, or have someone do so (BRUK-177).
+        if let Some(handler) = graph
+            .edges_from(join)
+            .find(|edge| edge.kind == EdgeKind::MergeConflict)
+        {
+            let mut mover = Mover::new(graph, base);
+            mover.conflict = Some(conflict);
+            return Joined::On(mover.go(Some(join), handler.to));
+        }
         base.conflict = Some(conflict);
         return Joined::Held(base);
     }
@@ -836,6 +868,12 @@ struct Mover<'g> {
     /// The failure the move carries, from the step or loop that failed until a handler takes it,
     /// a loop's attempt goes on past it, or the run fails with it.
     failure: Option<Failure>,
+    /// The conflict the move carries from a parallel block's join into its `on_merge_conflict:`
+    /// steps (BRUK-177), which keep it in the position while they run.
+    conflict: Option<MergeConflict>,
+    /// The conflict whose `on_merge_conflict:` steps the move came out of, done, for the block's
+    /// join, where the runner checks it (BRUK-177).
+    resolved: Option<MergeConflict>,
 }
 
 impl<'g> Mover<'g> {
@@ -847,6 +885,8 @@ impl<'g> Mover<'g> {
             notices: Vec::new(),
             skipped: Vec::new(),
             failure: None,
+            conflict: None,
+            resolved: None,
         }
     }
 
@@ -858,6 +898,7 @@ impl<'g> Mover<'g> {
             notices: self.notices,
             skipped: self.skipped,
             ended: Vec::new(),
+            checked: Vec::new(),
         }
     }
 
@@ -904,6 +945,7 @@ impl<'g> Mover<'g> {
             notices: self.notices,
             skipped: self.skipped,
             ended: vec![self.position],
+            checked: Vec::new(),
         }
     }
 
@@ -926,6 +968,7 @@ impl<'g> Mover<'g> {
             notices,
             skipped,
             ended: Vec::new(),
+            checked: Vec::new(),
         };
         let mut lanes: Vec<(usize, EdgeTarget)> = graph
             .edges_from(fork)
@@ -1056,14 +1099,29 @@ impl<'g> Mover<'g> {
                         notices: self.notices,
                         skipped: self.skipped,
                         ended: Vec::new(),
+                        checked: Vec::new(),
                     };
                 }
                 NodeKind::Fork(block) => return self.fork(target, block),
-                // Lanes come to their block's join as they end ([`settle`]), never along an edge.
+                // Lanes come to their block's join as they end ([`settle`]); along an edge, only
+                // once its `on_merge_conflict:` steps are done (BRUK-177), with the conflict they
+                // resolved, for the runner to check.
                 NodeKind::Join(_) => {
-                    return self.end(Ending::Failed(RunnerError::Process(
-                        "the run came to a parallel block's join along an edge".to_owned(),
-                    )));
+                    let Some(conflict) = self.resolved.take() else {
+                        return self.end(Ending::Failed(RunnerError::Process(
+                            "the run came to a parallel block's join along an edge".to_owned(),
+                        )));
+                    };
+                    self.position.conflict = Some(conflict);
+                    return Schedule {
+                        attempts: self.attempts,
+                        start: Vec::new(),
+                        end: None,
+                        notices: self.notices,
+                        skipped: self.skipped,
+                        ended: Vec::new(),
+                        checked: vec![self.position],
+                    };
                 }
             };
             from = Some(target);
@@ -1087,7 +1145,8 @@ impl<'g> Mover<'g> {
 
     /// Goes into `region`: a composite's steps render in a scope of their own, with its inputs as
     /// its step gives them and what the steps before it gave; a loop starts its first attempt; an
-    /// `on_failure:` handler takes the failure the move carries, for as long as it runs.
+    /// `on_failure:` handler takes the failure the move carries, for as long as it runs, and an
+    /// `on_merge_conflict:` handler the conflict (BRUK-177).
     fn enter(&mut self, region: RegionId) {
         let graph = self.graph;
         match &graph.region(region).kind {
@@ -1130,6 +1189,16 @@ impl<'g> Mover<'g> {
                     step,
                     error: message,
                 });
+            }
+            RegionKind::ConflictHandler => {
+                if let Some(conflict) = self.conflict.take() {
+                    let cause = sentence(&conflict.cause());
+                    self.notices.push(format!(
+                        "{}, so its on_merge_conflict steps run.",
+                        cause.trim_end_matches('.')
+                    ));
+                    self.position.resolving.push(conflict);
+                }
             }
             // A branch's steps render in the scope around it, and its check picks its case. A
             // parallel block's lanes render in the scope around it too, each a copy of it, and its
@@ -1176,7 +1245,9 @@ impl<'g> Mover<'g> {
     /// the loop it is in, if it's in one, which failed when the move carries a failure out of it,
     /// whose failure the failure becomes. Coming out of an `on_failure:` handler, the failure it
     /// handled goes on outwards once it's done with `then: fail`; a failure of one of its steps
-    /// goes on outwards with it, named beside it.
+    /// goes on outwards with it, named beside it. Coming out of a parallel block's
+    /// `on_merge_conflict:` handler (BRUK-177), done, the conflict it resolved goes to the block's
+    /// join; a failure of one of its steps is the block's, which gives `status` `failed`.
     fn leave(&mut self, region: RegionId) {
         let graph = self.graph;
         let block = graph.region(region);
@@ -1222,6 +1293,27 @@ impl<'g> Mover<'g> {
                 return;
             }
             RegionKind::Case { .. } | RegionKind::Lane { .. } => return,
+            RegionKind::ConflictHandler => {
+                let resolved = self.position.resolving.pop();
+                let def = block.parent.and_then(|parent| graph.parallel_def(parent));
+                match (self.failure.as_mut(), def) {
+                    (Some(failure), Some(def)) => {
+                        failure.message = format!(
+                            "parallel block '{}' had a merge conflict, and its on_merge_conflict step '{}' failed: {}",
+                            def.name, failure.step, failure.message
+                        );
+                        failure.error = None;
+                        failure.noted = true;
+                        self.position
+                            .scope_mut()
+                            .step_outputs
+                            .insert(format!("{}.{STATUS_OUTPUT}", def.id), "failed".to_owned());
+                    }
+                    (Some(_), None) => {}
+                    (None, _) => self.resolved = resolved,
+                }
+                return;
+            }
             // Coming out of a parallel block's join (BRUK-175): what it gave is in the scope
             // already; it is a step of the loop it is in, if it's in one, which reads its lanes'
             // fields too.

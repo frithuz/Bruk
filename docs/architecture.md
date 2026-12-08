@@ -201,8 +201,14 @@ its first step starts (`lanes.rs`: a detached, unchecked-out worktree filled by 
 or checked out from the block's starting tree), its steps work there (`StepEnv::working_dir`,
 `StepEnv::lane`), and `scheduler::settle` asks the runner to merge the kept lanes at the join
 (`git merge-tree` on commits of the lanes' trees, applied with a two-way `read-tree` in a scratch
-index). A conflict holds the run at the join (`RunPosition::conflict`, `RunExecutionState::MergeConflict`). The run's status goes through `end_status`, and its view settles on what its steps do
-(`WorkflowRunViewData::settle_status`).
+index). A conflict holds the run at the join (`RunPosition::conflict`, `RunExecutionState::MergeConflict`), unless the block has
+`on_merge_conflict:` steps (BRUK-177): they compile to a `ConflictHandler` region in the block that
+the join's `MergeConflict` edge leads to and whose exits lead back to the join, and their failures
+are the block's. The join gives the block's `conflicts` and `conflicts.files` and moves on into
+them carrying the conflict (`RunPosition::resolving`); coming back to the join along an edge gives
+the position to the runner in `Schedule::checked`, which goes on after the block once no file holds
+markers (`scheduler::past_conflict`), or holds the run there. The run's status goes through
+`end_status`, and its view settles on what its steps do (`WorkflowRunViewData::settle_status`).
 
 Before each step, the run holds for an agent or model that can't be reached only when a step it
 will definitely reach uses it (`definite_agent_steps`): those on the straight-through walk from
@@ -215,7 +221,7 @@ same blocks; a run held by a Bruk that walked workflows saved none and can't go 
 
 A graph draws as a `WorkflowDiagram` (`WorkflowGraph::diagram`, BRUK-168): its steps in order, and
 each loop and composite a block of its steps in a row, a branch a row for each case and a parallel
-block one for each lane, drawn side by side, a loop's block with its attempts and when one passes, and each step and block with its
+block one for each lane, drawn side by side, with its `on_merge_conflict:` steps under them, a loop's block with its attempts and when one passes, and each step and block with its
 `on_failure:` handler (`DiagramHandler`): its steps, and whether the run goes on after them.
 The runner sends the diagram with `RunStarted` and the run's view keeps it, so a run draws as its
 workflow was when it started, after a restart too; a run saved before has none, and its view lists

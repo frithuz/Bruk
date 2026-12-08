@@ -2221,7 +2221,9 @@ impl<'a> GraphRun<'a> {
 
     /// Takes where the run goes on, as the scheduler gives it: what it does on the way, the steps
     /// it starts next (each in a writing lane with its lane's copy of the run's files, BRUK-176)
-    /// and the lanes that ended, then settles the run's parallel blocks.
+    /// and the lanes that ended, then settles the run's parallel blocks. The joins it came back to
+    /// from `on_merge_conflict:` steps (BRUK-177) go on after their blocks once no conflict is
+    /// left, or hold the run.
     fn take(&mut self, schedule: Schedule) {
         let Schedule {
             attempts,
@@ -2230,12 +2232,16 @@ impl<'a> GraphRun<'a> {
             notices,
             skipped,
             ended,
+            checked,
         } = schedule;
         self.on_the_way(attempts, notices, skipped, end, &start);
         self.give_copies(&mut start);
         self.waiting.extend(start);
         self.ended.extend(ended);
         self.settle();
+        for position in checked {
+            self.go_past_conflict(position);
+        }
     }
 
     /// Does what the run does on its way somewhere: says `notices`, begins loop attempts (in the
@@ -2305,20 +2311,26 @@ impl<'a> GraphRun<'a> {
                 self.env.control.stop_step(step.index);
             }
         }
+        let mut checked = Vec::new();
         for joined in settled.joined {
             let Schedule {
                 attempts,
                 notices,
                 skipped,
                 end,
+                checked: done,
                 ..
             } = joined;
             self.on_the_way(attempts, notices, skipped, end, &[]);
+            checked.extend(done);
         }
         for position in settled.held {
             if let Some(conflict) = position.conflict.clone() {
                 self.hold_at_conflict(position, conflict);
             }
+        }
+        for position in checked {
+            self.go_past_conflict(position);
         }
     }
 
@@ -3004,8 +3016,9 @@ impl<'a> GraphRun<'a> {
     }
 
     /// Goes on from the join of a parallel block a held run was held at for a merge conflict
-    /// (BRUK-176): after the block, once no file holds conflict markers any more; else the run is
-    /// held there again, for the files that still do.
+    /// (BRUK-176), or whose `on_merge_conflict:` steps are done (BRUK-177): after the block, once
+    /// no file holds conflict markers any more; else the run is held there, for the files that
+    /// still do.
     fn go_past_conflict(&mut self, mut position: RunPosition) {
         let Some(conflict) = position.conflict.as_mut() else {
             return;
@@ -3524,7 +3537,8 @@ fn loop_max_attempts(graph: &WorkflowGraph, region: RegionId) -> u32 {
         | RegionKind::Branch { .. }
         | RegionKind::Case { .. }
         | RegionKind::Parallel { .. }
-        | RegionKind::Lane { .. } => 1,
+        | RegionKind::Lane { .. }
+        | RegionKind::ConflictHandler => 1,
     }
 }
 
@@ -3664,8 +3678,8 @@ pub struct WorkflowSecretRequirements {
 }
 
 /// Walks the full workflow AST (recursing into composites, loops, agent `extends` chains, and
-/// `on_failure:` handlers) to collect all secret requirements for a single batched start-of-run
-/// preflight.
+/// `on_failure:` and `on_merge_conflict:` handlers) to collect all secret requirements for a
+/// single batched start-of-run preflight.
 pub fn collect_workflow_secret_requirements(
     workflow: &WorkflowDef,
     catalog: &BrukCatalog,
@@ -3736,14 +3750,8 @@ fn walk_workflow_secret_nodes(
             }
             WorkflowNodeDef::ApprovalGate(_) | WorkflowNodeDef::Fail(_) => {}
         }
-        if let Some(handler) = node.on_failure() {
-            walk_workflow_secret_nodes(
-                &handler.steps,
-                catalog,
-                github_auth_mode,
-                visited_composites,
-                req,
-            );
+        for list in node.handler_step_lists() {
+            walk_workflow_secret_nodes(list, catalog, github_auth_mode, visited_composites, req);
         }
     }
 }
@@ -4514,6 +4522,7 @@ mod tests {
                             actor_badge: "Claude".to_owned(),
                             on_failure: None,
                         })]],
+                        on_merge_conflict: Vec::new(),
                         on_failure: Some(DiagramHandler {
                             steps: Vec::new(),
                             then: HandlerThen::Continue,

@@ -1,6 +1,7 @@
 //! Visual Workflow Editor page: breadcrumb header with unsaved badge & actions,
-//! left step-types palette, centered visual flow canvas with loops and `on_failure:` handlers,
-//! and contextual right-hand inspector matching `13 WorkflowEditor.png`.
+//! left step-types palette, centered visual flow canvas with loops, `on_failure:` handlers and
+//! parallel blocks' `on_merge_conflict:` handlers, and contextual right-hand inspector matching
+//! `13 WorkflowEditor.png`.
 
 use factory_config::PreferencesTab;
 use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
@@ -23,7 +24,8 @@ use crate::run_form::run_form_card;
 const PALETTE_WIDTH: f32 = 252.0;
 const INSPECTOR_WIDTH: f32 = 316.0;
 const CANVAS_FLOW_WIDTH: f32 = 564.0;
-/// How far a step's or block's `on_failure:` card sits in from the left of the spine.
+/// How far a step's or block's `on_failure:` card (or a parallel block's `on_merge_conflict:`
+/// card) sits in from the left of the spine.
 const HANDLER_INDENT: f32 = 36.0;
 
 // --- Top Header Bar (Full-Width Editor Mode) --------------------------------------------
@@ -1055,7 +1057,8 @@ fn inputs_header_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
 
 /// The workflow's steps top to bottom, laid out from its diagram as the run view draws a run's
 /// (BRUK-168): each loop with its steps inside, each branch with its cases side by side
-/// (BRUK-173), and each step or block with its `on_failure:` handler under it (BRUK-170).
+/// (BRUK-173), each parallel block with its `on_merge_conflict:` handler under it (BRUK-177), and
+/// each step or block with its `on_failure:` handler under it (BRUK-170).
 fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
     let mut spine = view().w_full().gap(px(0.0));
     for item in &doc.spine() {
@@ -1101,12 +1104,16 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
             SpineItem::Parallel {
                 block,
                 lanes,
+                on_merge_conflict,
                 on_failure,
             } => {
                 let is_selected = doc.selected == EditorSelection::Parallel(block.id.clone());
                 spine = spine
                     .child(vertical_connector(18.0))
                     .child(parallel_container_card(doc, block, lanes, is_selected));
+                if !on_merge_conflict.is_empty() {
+                    spine = spine.child(on_merge_conflict_card(block, on_merge_conflict));
+                }
                 if let Some(handler) = on_failure {
                     spine = spine.child(on_failure_card(&block.id, handler));
                 }
@@ -1133,8 +1140,43 @@ fn on_failure_card(owner: &str, handler: &DiagramHandler) -> impl IntoElement {
         (HandlerThen::Continue, true) => "The run goes on.",
         (HandlerThen::Continue, false) => "Then the run goes on.",
     };
+    handler_card(
+        &format!("wfe-on-failure-{owner}"),
+        "On failure",
+        &handler.steps,
+        then,
+    )
+}
+
+/// The `on_merge_conflict:` handler of the parallel block `block`, under it (BRUK-177): the steps
+/// that run once its lanes' changes conflict as it joins them, and how the run goes on after them.
+/// Under `join: first` nothing conflicts, and the card says they never run. The editor shows it as
+/// the workflow file has it; it is edited there.
+fn on_merge_conflict_card(block: &EditorParallelBlock, steps: &[DiagramItem]) -> impl IntoElement {
+    let then = match block.join {
+        JoinMode::All => {
+            "Then the run goes on once no conflict is left, and waits for you while one is."
+        }
+        JoinMode::First => "They never run: only the first lane's changes come in.",
+    };
+    handler_card(
+        &format!("wfe-on-merge-conflict-{}", block.id),
+        "On merge conflict",
+        steps,
+        then,
+    )
+}
+
+/// A handler's card under what it handles: `title` over its steps, each with who runs it, and
+/// `then`, how the run goes on after them.
+fn handler_card(
+    test_id: &str,
+    title: &str,
+    steps: &[DiagramItem],
+    then: &str,
+) -> impl IntoElement + use<> {
     let mut steps_col = view().w_full().gap(px(4.0));
-    for item in &handler.steps {
+    for item in steps {
         let (title, badge) = match item {
             DiagramItem::Step(step) => (step.title.clone(), step.actor_badge.clone()),
             DiagramItem::Block(block) => (
@@ -1185,7 +1227,7 @@ fn on_failure_card(owner: &str, handler: &DiagramHandler) -> impl IntoElement {
         .child(amber_connector(10.0))
         .child(
             view()
-                .test_id(&format!("wfe-on-failure-{owner}"))
+                .test_id(test_id)
                 .w_full()
                 .px(px(12.0))
                 .py(px(10.0))
@@ -1201,7 +1243,7 @@ fn on_failure_card(owner: &str, handler: &DiagramHandler) -> impl IntoElement {
                         .gap(px(6.0))
                         .child(icons::alert_circle(palette::editor_unsaved_text()))
                         .child(
-                            text("On failure")
+                            text(title.to_owned())
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::editor_unsaved_text()),
@@ -1209,7 +1251,7 @@ fn on_failure_card(owner: &str, handler: &DiagramHandler) -> impl IntoElement {
                 )
                 .child(steps_col)
                 .child(
-                    text(then)
+                    text(then.to_owned())
                         .text_size(px(11.0))
                         .text_color(palette::text_muted()),
                 ),

@@ -1214,6 +1214,9 @@ struct Lanes<'g> {
     kept: Vec<Vec<String>>,
     /// The joins the run is held at, as their lanes' changes conflicted.
     held: Vec<RunPosition>,
+    /// The joins the run came back to once their `on_merge_conflict:` steps were done (BRUK-177),
+    /// for the runner to check.
+    checked: Vec<RunPosition>,
 }
 
 impl<'g> Lanes<'g> {
@@ -1229,6 +1232,7 @@ impl<'g> Lanes<'g> {
             merge: Box::new(|_, _, _| LaneMerge::default()),
             kept: Vec::new(),
             held: Vec::new(),
+            checked: Vec::new(),
         };
         lanes.take(start(graph, inputs(&[])));
         lanes
@@ -1241,12 +1245,14 @@ impl<'g> Lanes<'g> {
             ended,
             end,
             notices,
+            checked,
             ..
         } = schedule;
         self.end_with(end);
         self.notices.extend(notices);
         self.waiting.extend(start);
         self.ended.extend(ended);
+        self.checked.extend(checked);
         self.settle();
     }
 
@@ -1288,6 +1294,7 @@ impl<'g> Lanes<'g> {
             assert!(joined.start.is_empty() && joined.ended.is_empty());
             self.notices.extend(joined.notices);
             self.end_with(joined.end);
+            self.checked.extend(joined.checked);
         }
         self.held.extend(settled.held);
     }
@@ -1661,6 +1668,197 @@ fn a_conflict_holds_the_run_at_the_join_until_its_resolved() {
         start.position.scope().step_outputs["checks.lanes.lint.changes"],
         "1 file changed (+1 \u{2212}0): a.ts"
     );
+}
+
+/// The conflict [`checks`]' lanes run into: both changed `a.ts`.
+fn a_ts_conflict() -> MergeConflict {
+    MergeConflict {
+        block: "Checks".to_owned(),
+        dir: "/runs/1/worktree".into(),
+        files: vec![factory_workflows::ConflictFile {
+            path: "a.ts".to_owned(),
+            lanes: vec!["lint".to_owned(), "test".to_owned()],
+        }],
+        lanes: Vec::new(),
+    }
+}
+
+/// [`checks`] with `on_merge_conflict:` steps (BRUK-177), `resolve` then `tidy`, and `more`, the
+/// block's settings besides them.
+fn checks_resolving(more: &str) -> String {
+    checks(&format!(
+        "    on_merge_conflict:
+      - {{ kind: shell_command, id: resolve, name: Resolve, command: resolve }}
+      - {{ kind: shell_command, id: tidy, name: Tidy, command: tidy }}
+{more}"
+    ))
+}
+
+/// Lanes whose changes conflict take a block with `on_merge_conflict:` steps to them (BRUK-177),
+/// rather than holding the run: they read the conflict in `conflicts` and `conflicts.files`, and
+/// the block's `status` `merge_conflict`. Once they're done, the run comes back to the join with
+/// the conflict, for the runner to check; once none is left, it goes on after the block, which
+/// gives `ok`.
+#[test]
+fn a_conflict_runs_the_blocks_on_merge_conflict_steps_then_comes_back_to_its_join() {
+    let graph = compile(&checks_resolving(""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.merge = Box::new(|_, _, _| LaneMerge {
+        conflict: Some(a_ts_conflict()),
+        ..changed_a_file()
+    });
+    run_to_the_join(&mut run);
+    assert!(run.held.is_empty() && run.checked.is_empty());
+    assert_eq!(run.end, None);
+    assert_eq!(run.waiting(), ["checks/resolve"]);
+    assert_eq!(
+        run.reads("checks/resolve", "checks.status"),
+        "merge_conflict"
+    );
+    assert_eq!(
+        run.reads("checks/resolve", "checks.conflicts"),
+        "a.ts (lint, test)"
+    );
+    assert_eq!(
+        run.reads("checks/resolve", "checks.conflicts.files"),
+        "a.ts"
+    );
+    assert!(
+        run.notices.contains(
+            &"The lanes of parallel block 'Checks' changed a.ts (lint, test) in ways that conflict, so its on_merge_conflict steps run."
+                .to_owned()
+        ),
+        "{:?}",
+        run.notices
+    );
+    let position = &run.waiting[0].position;
+    assert_eq!(position.resolving, [a_ts_conflict()]);
+    assert_eq!(position.conflict, None);
+
+    run.start_all();
+    run.done("checks/resolve", "resolved");
+    assert_eq!(run.waiting(), ["checks/tidy"]);
+    run.start_all();
+    run.done("checks/tidy", "tidied");
+    assert!(run.waiting.is_empty() && run.held.is_empty());
+    assert_eq!(run.end, None);
+    let [checked] = run.checked.as_slice() else {
+        panic!("back at one join: {:?}", run.checked);
+    };
+    assert_eq!(checked.node.to_string(), "checks");
+    assert_eq!(checked.conflict, Some(a_ts_conflict()));
+    assert!(checked.resolving.is_empty());
+
+    let past = past_conflict(&graph, checked.clone());
+    let [start] = past.start.as_slice() else {
+        panic!("it goes on after the block: {:?}", past.start);
+    };
+    assert_eq!(start.position.node.to_string(), "ship");
+    let outputs = &start.position.scope().step_outputs;
+    assert_eq!(outputs["checks.status"], "ok");
+    assert_eq!(outputs["checks.conflicts"], "a.ts (lint, test)");
+    assert_eq!(outputs["tidy.stdout"], "tidied");
+}
+
+/// A block whose lanes' changes don't conflict never runs its `on_merge_conflict:` steps, and gives
+/// empty `conflicts` and `conflicts.files`.
+#[test]
+fn without_a_conflict_the_on_merge_conflict_steps_dont_run() {
+    let graph = compile(&checks_resolving(""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.merge = Box::new(|_, _, _| changed_a_file());
+    run_to_the_join(&mut run);
+    assert_eq!(run.waiting(), ["ship"]);
+    assert_eq!(run.reads("ship", "checks.status"), "ok");
+    assert_eq!(run.reads("ship", "checks.conflicts"), "");
+    assert!(
+        run.waiting[0]
+            .position
+            .scope()
+            .step_outputs
+            .contains_key("checks.conflicts.files")
+    );
+}
+
+/// An `on_merge_conflict:` step that fails fails the block (BRUK-177): its `on_failure:` takes it,
+/// reading `status` `failed`, or the run fails, saying both what conflicted and what failed.
+#[test]
+fn a_failing_on_merge_conflict_step_fails_the_block() {
+    let graph = compile(
+        &checks_resolving(
+            "    on_failure:
+      steps:
+        - { kind: shell_command, id: report, name: Report, command: report }
+      then: continue
+",
+        ),
+        &[],
+    );
+    let mut run = Lanes::new(&graph);
+    run.merge = Box::new(|_, _, _| LaneMerge {
+        conflict: Some(a_ts_conflict()),
+        ..changed_a_file()
+    });
+    run_to_the_join(&mut run);
+    run.start_all();
+    run.fail("checks/resolve", "can't tell which to keep");
+    assert!(run.checked.is_empty() && run.held.is_empty());
+    assert_eq!(run.waiting(), ["report"]);
+    assert_eq!(run.reads("report", "checks.status"), "failed");
+    let position = &run.waiting[0].position;
+    assert!(position.resolving.is_empty());
+    assert_eq!(
+        position.failures,
+        [HandledFailure {
+            step: "Checks".to_owned(),
+            error: "parallel block 'Checks' had a merge conflict, and its on_merge_conflict step 'Resolve' failed: can't tell which to keep".to_owned(),
+        }]
+    );
+    run.start_all();
+    run.done("report", "reported");
+    assert_eq!(run.waiting(), ["ship"]);
+
+    let graph = compile(&checks_resolving(""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.merge = Box::new(|_, _, _| LaneMerge {
+        conflict: Some(a_ts_conflict()),
+        ..changed_a_file()
+    });
+    run_to_the_join(&mut run);
+    run.start_all();
+    run.fail("checks/resolve", "can't tell which to keep");
+    assert!(run.waiting.is_empty());
+    assert_eq!(
+        run.end,
+        Some(Err(
+            "parallel block 'Checks' had a merge conflict, and its on_merge_conflict step 'Resolve' failed: can't tell which to keep"
+                .to_owned()
+        ))
+    );
+}
+
+/// A run held at an `on_merge_conflict:` step goes on from there with the conflict it resolves; a
+/// position there without one was saved for another workflow.
+#[test]
+fn a_run_held_in_on_merge_conflict_steps_goes_on_with_its_conflict() {
+    let graph = compile(&checks_resolving(""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.merge = Box::new(|_, _, _| LaneMerge {
+        conflict: Some(a_ts_conflict()),
+        ..changed_a_file()
+    });
+    run_to_the_join(&mut run);
+    let held = run.waiting[0].position.clone();
+    let resumed = resume(&graph, vec![held.clone()]).expect("it goes on");
+    let (path, position) = at(&resumed);
+    assert_eq!(path, "checks/resolve");
+    assert_eq!(position.resolving, [a_ts_conflict()]);
+
+    let lost = RunPosition {
+        resolving: Vec::new(),
+        ..held
+    };
+    assert!(resume(&graph, vec![lost]).is_err());
 }
 
 /// A block whose lanes' changes couldn't be brought in fails, saying why.

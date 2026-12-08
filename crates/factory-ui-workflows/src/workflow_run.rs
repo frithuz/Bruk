@@ -11,7 +11,7 @@ use factory_types::{
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_workflows::{
     BlockKind, DiagramBlock, DiagramCase, DiagramHandler, DiagramItem, DiagramStep, HandlerThen,
-    LoopAttempts, LoopRepeatMode, NodePath, RunDetailTab, RunExecutionState, RunPath,
+    JoinMode, LoopAttempts, LoopRepeatMode, NodePath, RunDetailTab, RunExecutionState, RunPath,
     RunStepDetail, RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
     ToolStatusTone, WorkflowRunViewData, workflow_run::StepSubagentRun,
 };
@@ -607,8 +607,8 @@ fn unstarted_step_card(step: &DiagramStep) -> impl IntoElement {
 }
 
 /// A block of the diagram: what it is and, for a loop, the attempt it shows with a pick of the
-/// others; its steps, a row each set of them stacked; when a loop's attempt passes; and what runs
-/// once it fails.
+/// others; its steps, a row each set of them stacked; when a loop's attempt passes; for a parallel
+/// block, what runs once its lanes' changes conflict (BRUK-177); and what runs once it fails.
 fn diagram_block(
     run: &WorkflowRunViewData,
     block: &DiagramBlock,
@@ -765,6 +765,14 @@ fn diagram_block(
                         .text_color(palette::text_secondary()),
                 ),
         );
+    }
+    if !block.on_merge_conflict.is_empty() {
+        frame = frame.child(view().mx(px(12.0)).mb(px(12.0)).child(conflict_handler(
+            run,
+            block,
+            path,
+            selected_idx,
+        )));
     }
     if let Some(handler) = &block.on_failure {
         let when = match block.kind {
@@ -981,6 +989,56 @@ fn failure_handler(
             .text_size(px(11.0))
             .text_color(palette::text_muted()),
     )
+}
+
+/// What runs once the lanes of the parallel block `block` changed files in ways that conflict
+/// (its `on_merge_conflict:`, BRUK-177), and how the run goes on from there: after the block once
+/// no conflict is left, or held for a person while one is.
+fn conflict_handler(
+    run: &WorkflowRunViewData,
+    block: &DiagramBlock,
+    path: &RunPath,
+    selected_idx: usize,
+) -> impl IntoElement {
+    let then = match block.kind {
+        BlockKind::Parallel {
+            join: JoinMode::First,
+            ..
+        } => "They never run: only the first lane's changes come in.",
+        _ => "Then the run goes on once no conflict is left, and waits for you while one is.",
+    };
+    view()
+        .test_id(&format!("wf-diagram-conflict-handler-{}", block.path))
+        .p(px(10.0))
+        .gap(px(8.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::editor_fallback_border())
+        .bg(palette::editor_fallback_bg())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icons::alert_circle(palette::editor_unsaved_text()))
+                .child(
+                    text("If lanes conflict")
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::editor_unsaved_text()),
+                ),
+        )
+        .child(diagram_row(
+            run,
+            &block.on_merge_conflict,
+            path,
+            selected_idx,
+        ))
+        .child(
+            text(then)
+                .text_size(px(11.0))
+                .text_color(palette::text_muted()),
+        )
 }
 
 fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoElement {

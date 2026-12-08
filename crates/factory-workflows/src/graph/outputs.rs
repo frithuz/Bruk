@@ -46,6 +46,12 @@ pub const STATUS_OUTPUT: &str = "status";
 /// lane on a line of its own with how it ended, followed by its last step's output.
 pub const LANES_OUTPUT: &str = "lanes";
 
+/// What a parallel block gives besides [`STATUS_OUTPUT`] and [`LANES_OUTPUT`] (BRUK-177):
+/// `steps.<block>.conflicts`, a line for each file its lanes' changes conflicted in, naming the lanes
+/// that changed it (`src/app.ts (lint-lane, tests-lane)`), empty when nothing conflicted; and
+/// `steps.<block>.conflicts.files`, the files' bare paths, one to a line, for shell steps.
+pub const CONFLICTS_OUTPUT: &str = "conflicts";
+
 /// What a parallel block gives of each of its lanes (BRUK-175), as
 /// `steps.<block>.lanes.<lane>.<field>`: how it ended (`ok`, `failed` or `stopped`), its last
 /// step's output, and the files it changed and how (empty while lanes only read).
@@ -293,10 +299,16 @@ impl GiverDef<'_> {
     }
 }
 
-/// What a parallel block gives (BRUK-175): [`STATUS_OUTPUT`], [`LANES_OUTPUT`], and
-/// `lanes.<lane>.<field>` of each of [`LANE_FIELDS`] for each of its lanes.
+/// What a parallel block gives (BRUK-175): [`STATUS_OUTPUT`], [`LANES_OUTPUT`],
+/// [`CONFLICTS_OUTPUT`] and `conflicts.files` (BRUK-177), and `lanes.<lane>.<field>` of each of
+/// [`LANE_FIELDS`] for each of its lanes.
 fn parallel_gives(block: &ParallelNodeDef) -> Vec<String> {
-    let mut gives = vec![STATUS_OUTPUT.to_owned(), LANES_OUTPUT.to_owned()];
+    let mut gives = vec![
+        STATUS_OUTPUT.to_owned(),
+        LANES_OUTPUT.to_owned(),
+        CONFLICTS_OUTPUT.to_owned(),
+        format!("{CONFLICTS_OUTPUT}.files"),
+    ];
     for lane in &block.lanes {
         for field in LANE_FIELDS {
             gives.push(format!("{LANES_OUTPUT}.{}.{field}", lane.id));
@@ -630,7 +642,10 @@ impl WorkflowGraph {
                 RegionKind::Loop { .. } => unreachable!("a loop gives as its check"),
                 RegionKind::Branch { .. } => unreachable!("a branch gives as its check"),
                 RegionKind::Parallel { .. } => unreachable!("a parallel block gives as its join"),
-                RegionKind::Handler { .. } | RegionKind::Case { .. } | RegionKind::Lane { .. } => {
+                RegionKind::Handler { .. }
+                | RegionKind::Case { .. }
+                | RegionKind::Lane { .. }
+                | RegionKind::ConflictHandler => {
                     unreachable!("a handler, a case or a lane gives nothing itself")
                 }
             },

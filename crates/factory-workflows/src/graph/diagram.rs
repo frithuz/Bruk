@@ -4,7 +4,8 @@
 //! when it's taken, and one for each lane of a parallel block (BRUK-175), drawn side by side. A
 //! loop says how many attempts it has and when one passes, and a parallel block when it is done. A
 //! step or block with an `on_failure:` (BRUK-170) has its handler under it: the steps that run
-//! once it fails, and how the run goes on from them.
+//! once it fails, and how the run goes on from them. A parallel block with an `on_merge_conflict:`
+//! (BRUK-177) has those steps under its lanes, inside it.
 //!
 //! A run keeps the diagram of its workflow as it was when it started, in its start event and in its
 //! view, so its view draws the same diagram after Bruk restarts, whatever became of the workflow
@@ -53,6 +54,7 @@ impl WorkflowDiagram {
                 for row in &block.rows {
                     walk(row, step, found);
                 }
+                walk(&block.on_merge_conflict, step, found);
                 if let Some(handler) = &block.on_failure {
                     walk(&handler.steps, step, found);
                 }
@@ -143,6 +145,12 @@ pub struct DiagramBlock {
     /// branch one for each of its cases, as [`BlockKind::Branch`] lists them, and a parallel block
     /// one for each of its lanes, as [`BlockKind::Parallel`] lists them, drawn side by side.
     pub rows: Vec<Vec<DiagramItem>>,
+    /// For a parallel block, what runs once its lanes' changes conflict as it joins them
+    /// (`on_merge_conflict:`, BRUK-177), in the order they run: inside the block, under its lanes,
+    /// their paths under its own (`checks/resolve`). Then the run goes on after the block, or waits
+    /// for a person while conflicts are left.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_merge_conflict: Vec<DiagramItem>,
     /// What runs once it fails: for a loop, once it runs out of attempts (BRUK-170).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<DiagramHandler>,
@@ -314,14 +322,17 @@ impl Layout<'_> {
     /// What's directly in `region` (the workflow itself for `None`), in the order of its nodes:
     /// its own nodes, and each block in it where its first node is. A block's nodes come one after
     /// another, as the compiler adds them. An `on_failure:` handler isn't one: it is drawn with
-    /// what it handles.
+    /// what it handles; nor is a parallel block's `on_merge_conflict:`, drawn with its block.
     fn members(&self, region: Option<RegionId>) -> Vec<Member> {
         let mut members: Vec<Member> = Vec::new();
         for (index, node) in self.graph.nodes().iter().enumerate() {
             if let Some(member) = self.member_of(region, NodeId(index), node.region)
                 && members.last() != Some(&member)
                 && !matches!(member, Member::Region(inner)
-                    if matches!(self.graph.region(inner).kind, RegionKind::Handler { .. }))
+                if matches!(
+                    self.graph.region(inner).kind,
+                    RegionKind::Handler { .. } | RegionKind::ConflictHandler
+                ))
             {
                 members.push(member);
             }
@@ -387,6 +398,7 @@ impl Layout<'_> {
                         passes_when: passes_when(def),
                     },
                     rows: vec![self.items(&steps)],
+                    on_merge_conflict: Vec::new(),
                     on_failure,
                 }
             }
@@ -397,6 +409,7 @@ impl Layout<'_> {
                     uses: step.uses.clone(),
                 },
                 rows: vec![self.items(&members)],
+                on_merge_conflict: Vec::new(),
                 on_failure,
             },
             RegionKind::Branch { def, .. } => {
@@ -425,6 +438,7 @@ impl Layout<'_> {
                     title: def.name.clone(),
                     kind: BlockKind::Branch { cases },
                     rows,
+                    on_merge_conflict: Vec::new(),
                     on_failure,
                 }
             }
@@ -442,6 +456,11 @@ impl Layout<'_> {
                             .unwrap_or_default(),
                     );
                 }
+                let on_merge_conflict = self
+                    .graph
+                    .conflict_handler_of(id)
+                    .map(|region| self.items(&self.members(Some(region))))
+                    .unwrap_or_default();
                 DiagramBlock {
                     path: region.path.clone(),
                     title: def.name.clone(),
@@ -451,10 +470,14 @@ impl Layout<'_> {
                         lanes,
                     },
                     rows,
+                    on_merge_conflict,
                     on_failure,
                 }
             }
             RegionKind::Handler { .. } => unreachable!("a handler is drawn with what it handles"),
+            RegionKind::ConflictHandler => {
+                unreachable!("a parallel block's on_merge_conflict is drawn with its block")
+            }
             RegionKind::Case { .. } => unreachable!("a case is drawn as a row of its branch"),
             RegionKind::Lane { .. } => unreachable!("a lane is drawn as a row of its block"),
         }

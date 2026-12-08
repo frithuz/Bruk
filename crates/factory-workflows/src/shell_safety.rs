@@ -189,9 +189,10 @@ impl<'a> Walk<'a> {
                 | WorkflowNodeDef::Fail(_)
                 | WorkflowNodeDef::ModuleStep(_) => {}
             }
-            // An `on_failure:` handler's steps render in the scope of what they handle.
-            if let Some(handler) = node.on_failure() {
-                self.nodes(&handler.steps, untrusted);
+            // A handler's steps (`on_failure:`, or a parallel block's `on_merge_conflict:`)
+            // render in the scope of what they handle.
+            for list in node.handler_step_lists() {
+                self.nodes(list, untrusted);
             }
         }
     }

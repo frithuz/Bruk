@@ -405,13 +405,17 @@ impl<'c> Compiler<'c> {
     /// once its steps are done (along their ways on) or once one of them fails (along its failure
     /// edge): a failure in a lane is the lane's, for the join to judge. A lane with no steps leads to
     /// the join at once. The block goes on from its join, or fails from there, as its `join` says;
-    /// directly in a loop, the attempt goes on after it either way.
+    /// directly in a loop, the attempt goes on after it either way. Its `on_merge_conflict:` steps
+    /// (BRUK-177) come last, in a region of their own at the block's path, which the join's merge
+    /// conflict edge leads to under `join: all`; once they're done they lead back to the join, and a
+    /// failure among them is the block's.
     fn parallel_block(&mut self, block: &ParallelNodeDef) -> (Fragment, Handles) {
         self.check_id(&block.id);
         let mut shape = block.clone();
         for lane in &mut shape.lanes {
             lane.steps.clear();
         }
+        shape.on_merge_conflict.clear();
         shape.on_failure = None;
         let region = self.add_region(
             self.path.child(&block.id),
@@ -463,6 +467,10 @@ impl<'c> Compiler<'c> {
         self.connect(failed, lane_end(true));
         // What the block gives, it gives once its lanes are done.
         self.add_giver(&block.id, Giver::Node(join));
+        let mut failures = vec![(join, EdgeKind::Failure)];
+        if !block.on_merge_conflict.is_empty() {
+            failures.extend(self.conflict_handler(block, region, join));
+        }
         self.path.pop();
         self.region = outer;
         self.check_conflicts(block, region);
@@ -470,9 +478,42 @@ impl<'c> Compiler<'c> {
         let fragment = Fragment {
             first: Some(fork),
             exits: vec![(join, EdgeKind::Next)],
-            failures: vec![(join, EdgeKind::Failure)],
+            failures,
         };
         (fragment, Handles::Region(region))
+    }
+
+    /// The `on_merge_conflict:` steps of the parallel block `block`, of `region` and with its join
+    /// at `join` (BRUK-177), in a region of their own in the block, at its path: under `join: all`
+    /// the join's merge conflict edge leads to the first of them, and once they're done they lead
+    /// back to the join. Under `join: first` nothing leads to them, as only one lane's changes come
+    /// in, and that's a warning. It gives the ways their failures leave them, which are the block's.
+    fn conflict_handler(
+        &mut self,
+        block: &ParallelNodeDef,
+        region: RegionId,
+        join: NodeId,
+    ) -> Vec<(NodeId, EdgeKind)> {
+        let handler = self.add_region(self.path.clone(), RegionKind::ConflictHandler);
+        self.region = Some(handler);
+        let steps = self.list(&block.on_merge_conflict, false);
+        self.region = Some(region);
+        match (block.join, steps.first) {
+            (JoinMode::All, Some(first)) => {
+                self.edge(join, EdgeTarget::Node(first), EdgeKind::MergeConflict);
+            }
+            (JoinMode::All, None) => {}
+            (join_mode, _) => {
+                let problem = GraphProblem::UnusedConflictHandler {
+                    step: self.own_step(&block.id),
+                    name: block.name.clone(),
+                    join: join_mode.as_str().to_owned(),
+                };
+                self.problem(problem);
+            }
+        }
+        self.connect(steps.exits, EdgeTarget::Node(join));
+        steps.failures
     }
 
     /// `handler`, the `on_failure:` of `node` (compiled as `fragment`, the step or block
@@ -571,9 +612,10 @@ impl<'c> Compiler<'c> {
 
     /// Notes the parallel block `block`, of `region`, whose lanes' changes can conflict at its
     /// join (BRUK-176): under `join: all`, more than one of its lanes changes the run's files, as
-    /// far as the workflow tells, and a conflict waits for a person.
+    /// far as the workflow tells, and with no `on_merge_conflict:` (BRUK-177) a conflict waits for
+    /// a person.
     fn check_conflicts(&mut self, block: &ParallelNodeDef, region: RegionId) {
-        if block.join != JoinMode::All {
+        if block.join != JoinMode::All || !block.on_merge_conflict.is_empty() {
             return;
         }
         let writing = self

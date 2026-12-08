@@ -1365,6 +1365,7 @@ fn a_step_waiting_to_start_beside_a_step_that_holds_the_run_is_held_at_once() {
             lane("review", agent_step("review", None, "Review", &["broken"])),
             lane("lint", moves),
         ],
+        on_merge_conflict: Vec::new(),
         on_failure: None,
     });
     let mut req = module_request(&repo, vec![block], temp.path().join("rt"), modules(&host));
@@ -3463,6 +3464,7 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
         lane_end: None,
         copies: Vec::new(),
         conflict: None,
+        resolving: Vec::new(),
     };
     let only_in_a_loop = RunPosition {
         node: path("only"),
@@ -4484,6 +4486,7 @@ fn parallel(id: &str, lanes: Vec<(&str, Vec<WorkflowNodeDef>)>) -> WorkflowNodeD
                 steps,
             })
             .collect(),
+        on_merge_conflict: Vec::new(),
         on_failure: None,
     })
 }
@@ -4628,6 +4631,60 @@ fn a_settings_change_the_join_brings_in_holds_the_run_before_the_next_agent_step
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
     assert_eq!(rec.prompt_texts(), ["Change things", "After"]);
     assert!(!repo.join(".claude/settings.json").exists());
+}
+
+/// An agent step in a parallel block's `on_merge_conflict:` (BRUK-177) resolves the conflict its
+/// lanes' changes left in the run's directory, reading it in `conflicts` and `conflicts.files`;
+/// once no conflict is left, the run goes on after the block.
+#[test]
+fn an_agent_in_on_merge_conflict_resolves_the_conflict_and_the_run_goes_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script = writes_once("README.md", "hello\nfrom both\n", WritesBy::Edit);
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let runtime_root = temp.path().join("rt");
+    let WorkflowNodeDef::Parallel(mut block) = parallel(
+        "checks",
+        vec![
+            (
+                "one",
+                vec![shell("one", "printf 'hello\\none\\n' > README.md")],
+            ),
+            (
+                "two",
+                vec![shell("two", "printf 'hello\\ntwo\\n' > README.md")],
+            ),
+        ],
+    ) else {
+        unreachable!("a parallel block")
+    };
+    block.on_merge_conflict = vec![agent_step(
+        "resolve",
+        None,
+        "Resolve {{ steps.checks.conflicts }} in {{ steps.checks.conflicts.files }}",
+        &[],
+    )];
+    let nodes = vec![
+        WorkflowNodeDef::Parallel(block),
+        shell("after", "cp README.md after.txt"),
+    ];
+    let req = module_request(&repo, nodes, runtime_root.clone(), modules(&host));
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    let prompts = rec.prompt_texts();
+    assert!(
+        prompts
+            .iter()
+            .any(|prompt| prompt.contains("Resolve README.md (one, two) in README.md")),
+        "{prompts:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("after.txt")).unwrap(),
+        "hello\nfrom both\n"
+    );
+    assert!(lane_copies_in(&runtime_root).is_empty());
 }
 
 /// A step that changes nothing in the agents' settings, whatever else it changes, holds nothing,

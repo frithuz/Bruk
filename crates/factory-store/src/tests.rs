@@ -2491,6 +2491,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                     lane_end: None,
                     copies: Vec::new(),
                     conflict: None,
+                    resolving: Vec::new(),
                 }],
                 next_step_index: 1,
                 total_tokens: 120,

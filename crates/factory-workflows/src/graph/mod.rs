@@ -21,8 +21,10 @@
 //! edge to its `else:`, or to what comes after it. A parallel block (BRUK-175) is a region with a
 //! region for each of its lanes: its fork comes first, with a fork edge to each lane's first step,
 //! and its join last, which each lane leads to once it's done or has failed, and which goes on after
-//! the block or along its failure edge, as its `join` says. Lanes that write bring the edges they
-//! need later (merge conflict and choice edges).
+//! the block or along its failure edge, as its `join` says. A block's `on_merge_conflict:`
+//! handler (BRUK-177) is a region in the block, after its join: a merge conflict edge leads from the
+//! join to its first step, for when the lanes' changes conflict, and its last steps lead back to the
+//! join, where the run checks whether any conflict is left.
 
 mod checks;
 mod compile;
@@ -45,8 +47,8 @@ pub use diagram::{
     WorkflowDiagram, case_when_text, step_actor_badge,
 };
 pub use outputs::{
-    BRANCH_CASE_OUTPUT, GATE_CHOICE_OUTPUT, LANE_FIELDS, LANES_OUTPUT, STATUS_OUTPUT, STEP_OUTPUTS,
-    StepOutputProblem,
+    BRANCH_CASE_OUTPUT, CONFLICTS_OUTPUT, GATE_CHOICE_OUTPUT, LANE_FIELDS, LANES_OUTPUT,
+    STATUS_OUTPUT, STEP_OUTPUTS, StepOutputProblem,
 };
 
 /// A node's place in its graph.
@@ -119,7 +121,9 @@ pub enum NodeKind {
     Fork(RegionId),
     /// Where the parallel block of this region is done with its lanes (BRUK-175): each lane leads
     /// here once its steps are done, or once one of them has failed, along its failure edge. It goes
-    /// on after the block, or along its own failure edge, as the block's `join` says.
+    /// on after the block, or along its own failure edge, as the block's `join` says, or along its
+    /// merge conflict edge to the block's `on_merge_conflict:` handler (BRUK-177), whose last steps
+    /// lead back here once they're done.
     Join(RegionId),
 }
 
@@ -204,6 +208,10 @@ pub enum EdgeKind {
     /// From a parallel block's fork to the first step of its lane of this place (from 0), which
     /// starts beside the others (BRUK-175); to its join, for a lane with no steps.
     Fork(usize),
+    /// From a parallel block's join to the first step of its `on_merge_conflict:` handler, once
+    /// its lanes' changes conflict as the join brings them in (BRUK-177). Only a block under
+    /// `join: all` with a handler has one.
+    MergeConflict,
 }
 
 impl EdgeKind {
@@ -213,8 +221,11 @@ impl EdgeKind {
         match self {
             // Every lane of a parallel block starts.
             Self::Next | Self::LoopExit | Self::Approve | Self::Fork(_) => true,
-            // Which case a branch takes isn't known before it does.
-            Self::Failure | Self::LoopBack | Self::Case(_) | Self::Else => false,
+            // Which case a branch takes isn't known before it does, and lanes' changes conflict
+            // only now and then.
+            Self::Failure | Self::LoopBack | Self::Case(_) | Self::Else | Self::MergeConflict => {
+                false
+            }
         }
     }
 }
@@ -270,6 +281,12 @@ pub enum RegionKind {
     /// One of the lanes of the parallel block it is in, its parent: the lane of this place (from
     /// 0), at the path `<block>/<lane id>`, which its steps' paths are under.
     Lane { lane: usize },
+    /// The `on_merge_conflict:` handler of the parallel block it is in, its parent (BRUK-177): the
+    /// steps that run once the block's lanes' changes conflict, at the block's path, which their
+    /// paths are under (`checks/resolve`). They render in the scope around the block, and work in
+    /// the directory the lanes' changes went into. Once they're done, the run comes back to the
+    /// block's join; one of them that fails fails the block.
+    ConflictHandler,
 }
 
 /// What an `on_failure:` handler is on.
@@ -421,8 +438,8 @@ impl WorkflowGraph {
 
     /// The steps a run skips once the branch of `branch` takes its case of place `taken` (from
     /// 0), or its `else:` (or nothing, without one) for `None` (BRUK-173): those of its other
-    /// cases, in the order the workflow lists them, but for the steps of their `on_failure:`
-    /// handlers, which would run only once something failed.
+    /// cases, in the order the workflow lists them, but for the steps of their `on_failure:` and
+    /// `on_merge_conflict:` handlers, which would run only once something failed or conflicted.
     pub fn skipped_steps(&self, branch: RegionId, taken: Option<usize>) -> Vec<NodeId> {
         (0..self.nodes.len())
             .map(NodeId)
@@ -438,7 +455,10 @@ impl WorkflowGraph {
                 });
                 not_taken
                     && !inside.iter().any(|&region| {
-                        matches!(self.region(region).kind, RegionKind::Handler { .. })
+                        matches!(
+                            self.region(region).kind,
+                            RegionKind::Handler { .. } | RegionKind::ConflictHandler
+                        )
                     })
             })
             .collect()
@@ -495,7 +515,8 @@ impl WorkflowGraph {
                 RegionKind::Composite { .. }
                 | RegionKind::Handler { .. }
                 | RegionKind::Parallel { .. }
-                | RegionKind::Lane { .. } => return None,
+                | RegionKind::Lane { .. }
+                | RegionKind::ConflictHandler => return None,
             }
         }
         None
@@ -518,11 +539,23 @@ impl WorkflowGraph {
                 RegionKind::Composite { step, .. } => &step.name,
                 RegionKind::Branch { def, .. } => &def.name,
                 RegionKind::Parallel { def, .. } => &def.name,
-                RegionKind::Handler { .. } | RegionKind::Case { .. } | RegionKind::Lane { .. } => {
-                    ""
-                }
+                RegionKind::Handler { .. }
+                | RegionKind::Case { .. }
+                | RegionKind::Lane { .. }
+                | RegionKind::ConflictHandler => "",
             },
         }
+    }
+
+    /// The region of the `on_merge_conflict:` handler of the parallel block of `block`
+    /// (BRUK-177); `None` when it has none.
+    pub fn conflict_handler_of(&self, block: RegionId) -> Option<RegionId> {
+        self.regions
+            .iter()
+            .position(|region| {
+                region.parent == Some(block) && matches!(region.kind, RegionKind::ConflictHandler)
+            })
+            .map(RegionId)
     }
 
     /// The region of the lane of place `lane` (from 0) of the parallel block of `block`

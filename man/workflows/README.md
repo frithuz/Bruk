@@ -44,7 +44,9 @@ the selected step's run in it, or else its first step. A composite step is a box
 too. A branch is a box with a row for each of its cases, each saying when the branch takes it, and
 one for its `else:` (see [Branches](#branches)). A parallel block is a box with its lanes side by
 side, which says when it's done ("Parallel · joins on all lanes"); each lane shows its id, how many
-of its steps are running, and its steps (see [Parallel blocks](#parallel-blocks)). A step or box with an `on_failure:` (see
+of its steps are running, and its steps (see [Parallel blocks](#parallel-blocks)). Its
+`on_merge_conflict:` steps are in the box under its lanes ("If lanes conflict"), with how the run
+goes on after them (see [When lanes conflict](#when-lanes-conflict)). A step or box with an `on_failure:` (see
 [When a step fails](../projects/definitions.md#when-a-step-fails)) has it under it: its steps, as
 the run went through them, and whether the run then goes on or the failure goes on ("If out of
 attempts" for a loop, "If it fails" otherwise). The diagram scrolls sideways when it's long, and a
@@ -52,7 +54,8 @@ run's view draws the same after Bruk restarts. A run an older Bruk saved shows i
 in the order they started.
 
 The workflow editor lays out its steps from the same diagram, top to bottom, each step's and loop's
-`on_failure:` under it, as the workflow file has it (it is edited in the file). Its palette's
+`on_failure:` under it, and each parallel block's `on_merge_conflict:`, as the workflow file has
+them (they are edited in the file). Its palette's
 **Fail** step fails on purpose, with a message, and its **Branch** adds a branch on what the step
 before it gave.
 
@@ -91,9 +94,10 @@ A lane with a step that may change the run's files works in a copy of them of it
 folder, so lanes don't step on each other's changes. Once the block is done, what each lane changed
 comes into the run's files: every lane's, in the order the block lists them, under `join: all`,
 and only the winner's under `join: first`. A block that fails brings none in. Lanes whose changes
-conflict hold the run as **Merge conflict** until you keep one lane's version or resolve them
-yourself (see [Held runs](held-runs.md#merge-conflicts)), and Validate warns about a block where
-that can happen. Lanes that change files need git: a run outside a git repository, or in a folder
+conflict run the block's `on_merge_conflict:` steps (see [When lanes conflict](#when-lanes-conflict)),
+or without them hold the run as **Merge conflict** until you keep one lane's version or resolve
+them yourself (see [Held runs](held-runs.md#merge-conflicts)), and Validate warns about a block
+without them where that can happen. Lanes that change files need git: a run outside a git repository, or in a folder
 inside one rather than at its top, fails at such a block, before it starts, saying why. A kept
 lane's copy goes once its changes are in; the others stay until the run ends, and then go when it
 succeeded, and stay after a failed or stopped run when Settings › Advanced › **Keep failed git
@@ -109,7 +113,8 @@ they keep theirs.
 The steps after the block read what it gives: its `status`, its `lanes` as text to read (a line for
 each lane, `claude: ok, 3 files changed (+120 −14): src/app.ts, src/db.ts, tests/db.test.ts`, with
 its last output under it), and for each lane `lanes.<lane>.status`, `.output`, `.changes` (what
-it changed, as in that line) and `.diff` (its whole diff); a branch or a loop's exit conditions can
+it changed, as in that line) and `.diff` (its whole diff), and `conflicts` and `conflicts.files`
+(see [When lanes conflict](#when-lanes-conflict)); a branch or a loop's exit conditions can
 test `lanes.<lane>.status`. The Diff tab shows what each lane changed under its own heading, and
 keeps it after the lane's copy has gone. A module reading the run sees which lane each step runs in,
 and which steps run at once.
@@ -118,7 +123,75 @@ In the workflow editor, a parallel block is a box with its lanes side by side, e
 its steps and **+ Add step**. Selecting the box opens its inspector: its name, when it's done
 (**Every lane succeeds** or **One lane succeeds**), under the first what a lane that fails does to
 the others, and its lanes' ids; **+ Add lane** adds one. A shell step's inspector has **Doesn't
-change files (writes: false)**, which a shell step in a lane needs.
+change files (writes: false)**, which a shell step in a lane needs. Its `on_merge_conflict:`
+steps show under the box (**On merge conflict**), as the workflow file has them; they are edited
+there.
+
+### When lanes conflict
+
+A `join: all` block's `on_merge_conflict:` steps run when its lanes' changes conflict as it brings
+them in (see [Parallel blocks](../projects/definitions.md#parallel-blocks)). They run in the run's
+files as the block left them, each file that conflicts holding git's conflict markers named for the
+lanes, and read `{{ steps.<block>.conflicts }}`, a line for each of those files with the lanes
+that changed it (`src/app.ts (lint-lane, tests-lane)`), and `{{ steps.<block>.conflicts.files }}`,
+their paths alone, one to a line. Once they're done, the run goes on after the block when no file
+holds conflict markers any more, and is held as **Merge conflict** when one still does (see
+[Held runs](held-runs.md#merge-conflicts)). One of them that fails fails the block, and its
+`on_failure:` takes that, or the failure goes on outwards. Under `join: first` nothing conflicts,
+and Validate warns that they never run. Three ways to use them:
+
+A person resolves the conflict, at an approval gate. They resolve the markers in the run's worktree
+(or the project's checkout, for a run without one) with their editor or git, then approve; approved
+with markers left, the run is held as **Merge conflict**, which offers each lane's version.
+Request Changes fails the gate, and so the block.
+
+```yaml
+    on_merge_conflict:
+      - kind: approval_gate
+        id: resolve
+        name: Resolve the conflict
+        prompt: "Resolve the conflict markers in {{ steps.checks.conflicts }}, then approve."
+```
+
+An agent resolves it:
+
+```yaml
+    on_merge_conflict:
+      - kind: agent_task
+        id: resolve
+        name: Resolve the conflict
+        prompt: "Resolve the conflict markers in these files, keeping what each lane meant: {{ steps.checks.conflicts }}"
+```
+
+A person decides who resolves it, at a gate with choices, and a branch on their choice sends it to
+an agent. With **I'll resolve it**, the branch runs nothing, the markers are still there, and the
+run is held as **Merge conflict**, where they keep a lane's version or resolve it and Resume.
+
+```yaml
+    on_merge_conflict:
+      - kind: approval_gate
+        id: decide
+        name: Decide who resolves
+        prompt: "These files conflict: {{ steps.checks.conflicts }}"
+        choices:
+          - { id: agent, label: Send to an agent }
+          - { id: myself, label: I'll resolve it }
+      - kind: branch
+        id: who
+        name: Who resolves
+        cases:
+          - id: agent
+            when:
+              - { step: decide, field: choice, operator: equals, expected: agent }
+            steps:
+              - kind: agent_task
+                id: resolve
+                name: Resolve the conflict
+                prompt: "Resolve the conflict markers in: {{ steps.checks.conflicts.files }}"
+```
+
+A shell step can resolve them too, reading `conflicts.files` through its `env`, as any step's
+output (`FILES: "{{ steps.checks.conflicts.files }}"`, then `"$FILES"`).
 
 ## When a step fails
 

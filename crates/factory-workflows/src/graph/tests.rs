@@ -165,6 +165,7 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loops_and_composite() {
                     RegionKind::Case { .. } => "case",
                     RegionKind::Parallel { .. } => "parallel",
                     RegionKind::Lane { .. } => "lane",
+                    RegionKind::ConflictHandler => "conflict handler",
                 },
             )
         })
@@ -1093,7 +1094,8 @@ steps:
 }
 
 /// The diagram's items, each as one line: a step by its path, a block as `[kind path: …]` with
-/// its rows and a loop's `passes when`, and each with its `on_failure:`.
+/// its rows and a loop's `passes when`, a parallel block with its `on_merge_conflict:`, and each
+/// with its `on_failure:`.
 fn draw(items: &[DiagramItem]) -> Vec<String> {
     items
         .iter()
@@ -1149,6 +1151,12 @@ fn draw(items: &[DiagramItem]) -> Vec<String> {
                             .join(" || ")
                     ),
                 };
+                if !block.on_merge_conflict.is_empty() {
+                    drawn.push_str(&format!(
+                        "; on merge conflict {}",
+                        draw(&block.on_merge_conflict).join(", ")
+                    ));
+                }
                 if let Some(handler) = &block.on_failure {
                     drawn.push_str(&format!(
                         "; on failure {} then {:?}",
@@ -1749,7 +1757,8 @@ steps:
 /// A step in a lane can't read a step of another lane of its block, which runs beside it: that
 /// keeps the workflow from running. After a block under `join: all` every lane's steps have run;
 /// under `join: first`, Bruk may have stopped the lane before its step ran, which is a warning.
-/// The block gives its `status`, its `lanes`, and each lane's fields.
+/// The block gives its `status`, its `lanes`, its `conflicts` and `conflicts.files` (BRUK-177),
+/// and each lane's fields.
 #[test]
 fn lanes_dont_read_each_other_and_a_first_block_may_have_stopped_a_lane() {
     let workflow = |join: &str| {
@@ -1780,7 +1789,7 @@ steps:
         messages(&all),
         [
             "step 'Review' reads '{{ steps.lint.stdout }}', but step 'Lint' is in another lane of parallel block 'Checks': lanes run at once and don't read each other",
-            "step 'After' reads '{{ steps.checks.lanes.nope.status }}', which step 'Checks' doesn't give: it gives status, lanes, lanes.lint.status, lanes.lint.output, lanes.lint.changes, lanes.lint.diff, lanes.review.status, lanes.review.output, lanes.review.changes and lanes.review.diff",
+            "step 'After' reads '{{ steps.checks.lanes.nope.status }}', which step 'Checks' doesn't give: it gives status, lanes, conflicts, conflicts.files, lanes.lint.status, lanes.lint.output, lanes.lint.changes, lanes.lint.diff, lanes.review.status, lanes.review.output, lanes.review.changes and lanes.review.diff",
         ]
     );
     assert!(all.refusal().is_some_and(|problem| matches!(
@@ -1899,6 +1908,99 @@ steps:
     assert!(messages(&first).is_empty(), "{:?}", messages(&first));
 }
 
+/// A parallel block with `on_merge_conflict:` steps (BRUK-177), its lanes `one` and `two` both
+/// changing files, under `join`.
+fn resolving_block(join: &str) -> String {
+    format!(
+        "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: checks
+    name: Checks
+    join: {join}
+    lanes:
+      - id: one
+        steps:
+          - {{ kind: shell_command, id: one, name: One, command: one }}
+      - id: two
+        steps:
+          - {{ kind: shell_command, id: two, name: Two, command: two }}
+    on_merge_conflict:
+      - kind: approval_gate
+        id: resolve
+        name: Resolve
+        prompt: 'Resolve {{{{ steps.checks.conflicts }}}} ({{{{ steps.checks.conflicts.files }}}}, {{{{ steps.checks.status }}}}, {{{{ steps.one.output }}}})'
+      - {{ kind: shell_command, id: tidy, name: Tidy, command: tidy }}
+    on_failure:
+      steps:
+        - {{ kind: shell_command, id: report, name: Report, command: report }}
+  - {{ kind: agent_task, id: ship, name: Ship, prompt: 'Ship {{{{ steps.checks.conflicts }}}}' }}
+"
+    )
+}
+
+/// A parallel block's `on_merge_conflict:` steps (BRUK-177) are a region of their own in the block,
+/// off the straight way through: under `join: all` its join leads to the first of them, and the
+/// last leads back to it; a failure of one of them is the block's, which its `on_failure:` takes.
+/// They read what the block gives, `conflicts` and `conflicts.files` among it, as the steps after
+/// it do; and the block's writing lanes aren't noted as a conflict waiting for a person, as the
+/// steps take it. The diagram draws them in the block, under its lanes.
+#[test]
+fn on_merge_conflict_steps_follow_the_join_and_lead_back_to_it() {
+    let graph = compile(&resolving_block("all"), &[]);
+    assert_eq!(messages(&graph), Vec::<String>::new());
+    let drawn = edges(&graph);
+    for edge in [
+        "checks -MergeConflict-> checks/resolve",
+        "checks/resolve -Approve-> checks/tidy",
+        "checks/tidy -Next-> checks",
+        "checks/resolve -Failure-> report",
+        "checks/tidy -Failure-> report",
+        "checks -Next-> ship",
+    ] {
+        assert!(drawn.contains(&edge.to_owned()), "{edge}: {drawn:#?}");
+    }
+    let resolve = graph.node_at(&"checks/resolve".parse().unwrap()).unwrap();
+    let region = graph.node(resolve).region.unwrap();
+    assert_eq!(graph.region(region).kind, RegionKind::ConflictHandler);
+    assert_eq!(graph.region(region).path.to_string(), "checks");
+    let block = graph.region(region).parent.unwrap();
+    assert!(matches!(
+        graph.region(block).kind,
+        RegionKind::Parallel { .. }
+    ));
+    assert_eq!(graph.conflict_handler_of(block), Some(region));
+    assert!(!planned(&graph).contains(&"checks/resolve".to_owned()));
+    assert_eq!(
+        draw(&graph.diagram().items),
+        [
+            "[parallel checks when all lanes: one: checks/one/one || two: checks/two/two; on merge conflict checks/resolve, checks/tidy; on failure report then Fail]",
+            "ship",
+        ]
+    );
+}
+
+/// Under `join: first` only one lane's changes come in, so nothing conflicts: a block's
+/// `on_merge_conflict:` steps never run, which is a warning, and the only one about them.
+#[test]
+fn on_merge_conflict_under_first_is_a_warning() {
+    let graph = compile(&resolving_block("first"), &[]);
+    assert_eq!(
+        messages(&graph),
+        [
+            "parallel block 'Checks' has `on_merge_conflict:` steps, which never run: with `join: first` only one lane's changes come in, so nothing conflicts"
+        ]
+    );
+    assert_eq!(graph.problems()[0].severity(), DiagnosticSeverity::Warning);
+    assert!(graph.refusal().is_none());
+    assert!(
+        !edges(&graph)
+            .iter()
+            .any(|edge| edge.contains("MergeConflict"))
+    );
+}
+
 /// Directly in a loop, a parallel block is a step of the attempt as a whole: its lanes' steps are
 /// the lanes', and the attempt goes on after the block whether it failed or not.
 #[test]
@@ -1961,7 +2063,8 @@ fn a_parallel_block_draws_its_lanes_as_rows() {
 }
 
 /// A parallel block's settings are checked as its file is read: `on_lane_failure` only under
-/// `join: all`, and lane ids as a branch's case ids are, unique within their block only.
+/// `join: all`, lane ids as a branch's case ids are, unique within their block only, and no
+/// `on_merge_conflict:` step with a lane's id (BRUK-177), whose path would be the lane's.
 #[test]
 fn a_parallel_blocks_lanes_and_settings_are_checked_as_its_file_is_read() {
     let parse = |yaml: &str| {
@@ -2012,4 +2115,68 @@ fn a_parallel_blocks_lanes_and_settings_are_checked_as_its_file_is_read() {
         parse(&format!("max_parallel_steps: 2\n{}", block("", &["a"]))),
         Ok(())
     );
+    let resolving = "    on_merge_conflict:\n      - { kind: approval_gate, id: a, name: A }\n";
+    assert_eq!(parse(&block(resolving, &["b", "c"])), Ok(()));
+    assert_eq!(
+        parse(&block(resolving, &["b", "a"])),
+        Err("parallel block 'block' has an `on_merge_conflict:` step with the id 'a', which one of its lanes has too: give the step another".to_owned())
+    );
+}
+
+/// A parallel block's `on_merge_conflict:` steps (BRUK-177) are read from its file and written
+/// back with it, after its lanes; a block without them writes none.
+#[test]
+fn a_parallel_blocks_on_merge_conflict_steps_are_read_and_written_back() {
+    let yaml = "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: checks
+    name: Checks
+    lanes:
+      - id: one
+        steps: []
+    on_merge_conflict:
+      - { kind: approval_gate, id: resolve, name: Resolve, prompt: Resolve them }
+  - kind: parallel
+    id: other
+    name: Other
+    lanes:
+      - id: two
+        steps: []
+";
+    let workflow = WorkflowDef::parse_yaml(
+        "wf",
+        yaml,
+        crate::definitions::DefinitionOrigin::BuiltIn,
+        "wf.yaml",
+    )
+    .unwrap();
+    let crate::definitions::WorkflowNodeDef::Parallel(block) = &workflow.nodes[0] else {
+        panic!("a parallel block");
+    };
+    let ids: Vec<&str> = block
+        .on_merge_conflict
+        .iter()
+        .map(|step| step.id())
+        .collect();
+    assert_eq!(ids, ["resolve"]);
+    let written = workflow.to_yaml().unwrap();
+    assert_eq!(
+        written.matches("on_merge_conflict:").count(),
+        1,
+        "{written}"
+    );
+    assert!(
+        written.find("lanes:") < written.find("on_merge_conflict:"),
+        "{written}"
+    );
+    let again = WorkflowDef::parse_yaml(
+        "wf",
+        &written,
+        crate::definitions::DefinitionOrigin::BuiltIn,
+        "wf.yaml",
+    )
+    .unwrap();
+    assert_eq!(again.nodes, workflow.nodes);
 }

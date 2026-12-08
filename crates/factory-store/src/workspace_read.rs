@@ -686,6 +686,7 @@ mod tests {
                         vec![step("checks/lint/lint")],
                         vec![step("checks/test/test")],
                     ],
+                    on_merge_conflict: Vec::new(),
                     on_failure: None,
                 }),
             ],

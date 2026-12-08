@@ -1029,6 +1029,14 @@ pub struct ParallelNodeDef {
     pub on_lane_failure: Option<LaneFailure>,
     #[serde(default)]
     pub lanes: Vec<LaneDef>,
+    /// What runs once its lanes' changes conflict as its join brings them in (BRUK-177), under
+    /// `join: all`: steps that resolve the conflicts, or have a person or an agent do so, in the
+    /// directory the changes went into, conflict markers included. Once they're done, the run goes
+    /// on after the block when no conflict is left, and is held as Merge conflict when one is; one
+    /// of them that fails fails the block. With none, a conflict holds the run for a person.
+    /// Validate warns about it under `join: first`, where nothing can conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_merge_conflict: Vec<WorkflowNodeDef>,
     /// What runs once it fails, and how the run goes on after that (BRUK-170).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<FailureHandlerDef>,
@@ -1499,10 +1507,24 @@ impl WorkflowNodeDef {
 
     /// The lists of steps it holds itself, in the order they come: a loop's steps, each of a
     /// branch's cases' and its `else:` (BRUK-173), or each of a parallel block's lanes'
-    /// (BRUK-175), then its `on_failure:` steps. A composite
+    /// (BRUK-175), then its handlers' steps ([`Self::handler_step_lists`]). A composite
     /// step's steps are its composite's, which the catalog has.
     pub fn step_lists(&self) -> Vec<&[WorkflowNodeDef]> {
         let mut lists = self.inner_step_lists();
+        lists.extend(self.handler_step_lists());
+        lists
+    }
+
+    /// The lists of steps that run only once something happens to it, in the order they come: a
+    /// parallel block's `on_merge_conflict:` steps (BRUK-177), once its lanes' changes conflict,
+    /// then its `on_failure:` steps, once it fails. They render in the template scope it is in.
+    pub fn handler_step_lists(&self) -> Vec<&[WorkflowNodeDef]> {
+        let mut lists = Vec::new();
+        if let Self::Parallel(block) = self
+            && !block.on_merge_conflict.is_empty()
+        {
+            lists.push(block.on_merge_conflict.as_slice());
+        }
         if let Some(handler) = self.on_failure() {
             lists.push(handler.steps.as_slice());
         }
@@ -3341,8 +3363,8 @@ impl BrukCatalog {
                 | WorkflowNodeDef::Fail(_)
                 | WorkflowNodeDef::ModuleStep(_) => {}
             }
-            if let Some(handler) = node.on_failure() {
-                self.push_used_definition_problems(&handler.steps, within, visited, problems);
+            for list in node.handler_step_lists() {
+                self.push_used_definition_problems(list, within, visited, problems);
             }
         }
     }
@@ -3686,8 +3708,8 @@ impl BrukCatalog {
                 | WorkflowNodeDef::Fail(_)
                 | WorkflowNodeDef::ModuleStep(_) => {}
             }
-            if let Some(handler) = node.on_failure() {
-                self.validate_nodes(subject, &handler.steps, visited_composites, diagnostics);
+            for list in node.handler_step_lists() {
+                self.validate_nodes(subject, list, visited_composites, diagnostics);
             }
         }
     }
@@ -3964,8 +3986,9 @@ fn check_branch_cases(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
 /// What's wrong with the parallel blocks in `nodes`, inside other blocks and `on_failure:`
 /// handlers too (BRUK-175), as `(step id, why)`, in order: `on_lane_failure` under a `join` other
 /// than `all`, a lane with no id, a lane whose id isn't an identifier by
-/// [`validate_identifier`]'s rule, and an id two of one block's lanes share. A lane's id needs only
-/// be unique within its block, as a branch's case ids are.
+/// [`validate_identifier`]'s rule, an id two of one block's lanes share, and an `on_merge_conflict:`
+/// step with a lane's id (BRUK-177), whose path would be the lane's. A lane's id needs only be
+/// unique within its block, as a branch's case ids are.
 pub fn invalid_parallel_blocks(nodes: &[WorkflowNodeDef]) -> Vec<(&str, String)> {
     fn walk<'a>(nodes: &'a [WorkflowNodeDef], invalid: &mut Vec<(&'a str, String)>) {
         for node in nodes {
@@ -3997,6 +4020,17 @@ pub fn invalid_parallel_blocks(nodes: &[WorkflowNodeDef]) -> Vec<(&str, String)>
                         continue;
                     };
                     invalid.push((&block.id, reason));
+                }
+                for step in &block.on_merge_conflict {
+                    let id = step.id();
+                    if block.lane_index(id).is_some() {
+                        invalid.push((
+                            &block.id,
+                            format!(
+                                "has an `on_merge_conflict:` step with the id '{id}', which one of its lanes has too: give the step another"
+                            ),
+                        ));
+                    }
                 }
             }
             for list in node.step_lists() {
