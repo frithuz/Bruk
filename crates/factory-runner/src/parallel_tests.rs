@@ -1303,3 +1303,145 @@ steps:
     );
     assert!(project.marked("ship"));
 }
+
+#[test]
+fn a_failure_during_a_hold_cancels_the_held_lane_and_gate_on_resume() {
+    let project = Project::new(|marks| {
+        let marks = marks.display();
+        format!(
+            r#"id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: checks
+    name: Checks
+    join: all
+    on_lane_failure: cancel
+    lanes:
+      - id: review
+        steps:
+          - {{ kind: approval_gate, id: gate, name: Review, prompt: Approve? }}
+      - id: broken
+        steps:
+          - {{ kind: shell_command, id: fail, name: Fail, command: "while [ ! -f '{marks}/release' ]; do sleep 0.02; done; exit 1" }}
+      - id: held
+        steps:
+          - {{ kind: shell_command, id: move, name: Move, writes: false, command: "git checkout -q -b moved" }}
+          - {{ kind: shell_command, id: write, name: Write, command: "touch never" }}
+    on_failure:
+      then: continue
+      steps:
+        - {{ kind: shell_command, id: handle, name: Handle, command: "echo handled >> '{marks}/handled'" }}
+  - {{ kind: shell_command, id: after, name: After, command: "echo after >> '{marks}/after'" }}
+"#
+        )
+    });
+    let release = project.marks.join("release");
+    let mut view = WorkflowRunViewData::starting("repo", "Wf", 1);
+    let events = run_with(project.request.clone(), |control, event| {
+        apply_runner_event_to_view_data(&mut view, event);
+        crate::tests::release_during_hold(control, event, "fail", &release);
+    });
+    assert_eq!(finished(&events), (RunExecutionState::Frozen, None));
+    assert!(!project.marked("handled"));
+    let mut resume = held_report(&events).resume.unwrap();
+    let moved = resume
+        .positions
+        .iter()
+        .find(|p| p.node.to_string() == "checks/held/move")
+        .unwrap();
+    assert!(
+        resume
+            .lane_copies
+            .contains(&moved.copies.last().unwrap().dir)
+    );
+    let gate = resume
+        .positions
+        .iter()
+        .find(|p| p.node.to_string() == "checks/review/gate")
+        .unwrap();
+    let gate_index = gate.step_index.unwrap();
+    assert_eq!(view.steps[gate_index].status, RunStepStatus::NeedsApproval);
+    let gate_id = approval_gate_id(&project.request.run_id, gate_index);
+    resume
+        .gate_answers
+        .insert(gate_id.clone(), GateAnswer::Approve { note: None });
+    let mut request = project.request.clone();
+    request.resume = Some(resume);
+    let events = run_with(request, |control, event| {
+        apply_runner_event_to_view_data(&mut view, event);
+        if matches!(event, RunnerEvent::RunFinished { .. }) {
+            assert!(!control.kept_gate_answers().contains_key(&gate_id));
+        }
+    });
+    assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+    assert_eq!(
+        ended(&events, "checks/held/move"),
+        Some(RunStepStatus::Stopped)
+    );
+    assert_eq!(view.steps[gate_index].status, RunStepStatus::Stopped);
+    assert!(view.steps[gate_index].next_callout.is_none());
+    assert_eq!(
+        fs::read_to_string(project.marks.join("handled")).unwrap(),
+        "handled\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project.marks.join("after")).unwrap(),
+        "after\n"
+    );
+}
+
+#[test]
+fn a_siblings_next_loop_attempt_discards_changes_without_waiting_during_a_hold() {
+    let project = Project::new(|marks| {
+        let marks = marks.display();
+        format!(
+            r#"id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: checks
+    name: Checks
+    lanes:
+      - id: poll
+        steps:
+          - kind: loop
+            id: poll
+            name: Poll
+            max_attempts: 2
+            wait_between: one_minute
+            discard_file_changes: true
+            steps:
+              - kind: shell_command
+                id: check
+                name: Check
+                command: "if [ -f '{marks}/retried' ]; then exit 0; fi; while [ ! -f '{marks}/release' ]; do sleep 0.02; done; touch '{marks}/retried'; echo dirty > app.ts; exit 1"
+      - id: held
+        steps:
+          - {{ kind: shell_command, id: move, name: Move, writes: false, command: "if [ ! -f '{marks}/moved' ]; then touch '{marks}/moved'; git checkout -q -b moved; fi" }}
+"#
+        )
+    });
+    let release = project.marks.join("release");
+    let mut request = project.request.clone();
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&waits);
+    request.test_hooks.loop_wait = Some(Arc::new(move |wait| recorded.lock().unwrap().push(wait)));
+    let events = run_with(request.clone(), |control, event| {
+        crate::tests::release_during_hold(control, event, "check", &release);
+    });
+    assert_eq!(finished(&events), (RunExecutionState::Frozen, None));
+    let resume = held_report(&events).resume.unwrap();
+    let check = resume
+        .positions
+        .iter()
+        .find(|p| p.node.to_string() == "checks/poll/poll/check")
+        .unwrap();
+    assert_eq!(check.loops.last().unwrap().attempt, 2);
+    let file = check.copies.last().unwrap().dir.join("app.ts");
+    assert_eq!(fs::read_to_string(file).unwrap(), "export {};\n");
+    request.resume = Some(resume);
+    let events = run_with(request, |_, _| {});
+    assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+    assert!(waits.lock().unwrap().is_empty());
+}

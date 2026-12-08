@@ -75,7 +75,7 @@ fn run_approval_gate(
     let (diffs, diff_summary) = gate_diffs(env);
     let _ = env.tx.send(RunnerEvent::DiffUpdated { diffs });
 
-    let gate_id = format!("gate-{}-{step_index}", env.request.run_id);
+    let gate_id = crate::approval_gate_id(&env.request.run_id, step_index);
     // Open the gate before announcing it: listeners may resolve it as soon as they receive
     // ApprovalRequested, possibly before this thread reaches wait_for_gate.
     // A gate answered while its run was held there (BRUK-175) takes that answer as it opens, and

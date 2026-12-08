@@ -472,7 +472,7 @@ fn decide_workflow_run_review_gate(choice: Option<&str>) {
                             run.steps
                                 .iter()
                                 .position(|step| step.status == RunStepStatus::NeedsApproval)
-                                .map(|index| format!("gate-{id}-{index}"))
+                                .map(|index| factory_runner::approval_gate_id(&id, index))
                         });
                         let kept = held_gate.is_some();
                         let offered = run

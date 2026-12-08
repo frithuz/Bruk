@@ -382,6 +382,8 @@ pub(crate) struct Settled {
     /// another lane of their block failed, under `join: first` another succeeded. How each ends
     /// is past caring: its lane has ended, stopped (see [`in_stopped_lane`]).
     pub(crate) stop: Vec<NodeId>,
+    /// Steps with a reserved run-view index that were held when their lane stopped on resume.
+    pub(crate) stopped_waiting: Vec<(usize, NodeId)>,
     /// Where the run goes on from each block whose lanes have all ended, joined, in order: the
     /// loop attempts that begin, what the run says, the steps it skips, how it ends, if it does,
     /// and the joins it comes back to from `on_merge_conflict:` steps (BRUK-177), for the runner to
@@ -449,7 +451,13 @@ pub(crate) fn settle(
                     continue;
                 }
                 let inside = |node: NodeId| graph.lane_of(node, block) == Some(lane);
-                waiting.retain(|start| !inside(start.node));
+                waiting.retain(|start| {
+                    let stopped = inside(start.node);
+                    if stopped && let Some(index) = start.position.step_index {
+                        settled.stopped_waiting.push((index, start.node));
+                    }
+                    !stopped
+                });
                 let before = ended.len();
                 ended.retain(|position| {
                     ended_block(graph, position).is_none_or(|of| {

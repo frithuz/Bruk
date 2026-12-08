@@ -581,6 +581,12 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
         "it offers Approve and Request Changes"
     );
 
+    // Stopping one lane on resume closes its review while the run's other gates stay open.
+    let mut inbox = crate::inbox::Inbox {
+        inbox: InboxState::empty(),
+        ..Default::default()
+    };
+    inbox.inbox.pending.push(gate);
     // A gate with choices of its own offers them in its item instead (BRUK-171).
     let choices = vec![factory_types::GateChoice {
         id: "agent".to_owned(),
@@ -604,6 +610,13 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
         panic!("{:?}", gate.body);
     };
     assert_eq!(detail.choices, choices);
+
+    inbox.inbox.pending.push(gate);
+    let stopped = factory_runner::approval_gate_id("run-1", 3);
+    assert_eq!(inbox.settle_stopped_gate(&stopped), Some(stopped.clone()));
+    assert!(inbox.inbox.pending_by_id(&stopped).is_none());
+    assert!(inbox.inbox.pending_by_id("gate-run-1-4").is_some());
+    assert_eq!(inbox.settle_stopped_gate(&stopped), None);
 
     // A gate offering a parallel block's lanes (BRUK-178) shows the files each lane changed.
     let lanes = vec![factory_types::GateChoice {

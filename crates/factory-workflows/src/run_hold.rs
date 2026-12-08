@@ -438,9 +438,8 @@ pub struct RunPosition {
     /// (BRUK-170): the run's error once a handler that goes on with `then: fail` is done.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<HandledFailure>,
-    /// The number the step at it took in the run view, for a step that had started when the run
-    /// was held there (BRUK-175): an approval gate waiting for a person when another lane held the
-    /// run. It goes on as the same step, with the same Inbox item.
+    /// The run-view row reserved for a held step, including a gate waiting for a person or a
+    /// parallel lane held before its step started. Resuming or stopping it updates the same row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_index: Option<usize>,
     /// What the last step to end on the way to it gave as its output, for its lane's line in its

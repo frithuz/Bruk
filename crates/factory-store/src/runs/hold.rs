@@ -687,6 +687,13 @@ impl Inbox {
         (self.inbox.notifications_snoozed_minutes.is_none()).then_some(notification)
     }
 
+    /// Closes a gate as soon as its lane stops, including a gate parked by an earlier hold.
+    pub(crate) fn settle_stopped_gate(&mut self, gate_id: &str) -> Option<String> {
+        let answered = self.inbox.settle(gate_id, "Lane stopped", None)?;
+        self.sync_inbox_selection_and_drafts();
+        Some(answered.id)
+    }
+
     /// Settles run `run_id`'s Inbox item, saying how its hold ended, and returns its id.
     pub(crate) fn settle_held_run(&mut self, run_id: &str, outcome: &str) -> Option<String> {
         let answered = self

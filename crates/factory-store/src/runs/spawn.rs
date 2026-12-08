@@ -8,7 +8,7 @@ use factory_github::{QueueRunOutcome, issue_input_values, issue_task_prompt, one
 use factory_module_api::issues::{Issue, issue_reference};
 use factory_runner::{
     GateDecision, RunAccess, RunHoldReport, RunnerEvent, SubagentSettings, WorkflowRunRequest,
-    spawn_workflow_run,
+    approval_gate_id, spawn_workflow_run,
 };
 use factory_secrets::{SecretFix, SecretProblem};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
@@ -17,7 +17,8 @@ use factory_types::{
 };
 use factory_workflows::{
     BrukCatalog, HeldRunRecord, RecentRunStatus, RunExecutionState, RunOutcomeDot, RunStatusEvent,
-    StepAgent, StepAgentDefaults, WorkflowDef, WorkflowNodeDef, WorkflowRunViewData, agent_steps,
+    RunStepStatus, StepAgent, StepAgentDefaults, WorkflowDef, WorkflowNodeDef, WorkflowRunViewData,
+    agent_steps,
 };
 use nsh_core::prelude::*;
 
@@ -1072,6 +1073,15 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             }
                         });
                         close_notifications(closed);
+                    }
+                    RunnerEvent::StepStatusChanged { step_index, status: RunStepStatus::Stopped, .. } => {
+                        let gate_id = approval_gate_id(&run_id, *step_index);
+                        if let Ok(mut reg) = runner_registry().lock() {
+                            reg.gates_by_id.remove(&gate_id);
+                        }
+                        let mut closed = None;
+                        inbox().update(|s| closed = s.settle_stopped_gate(&gate_id));
+                        close_notifications(closed.into_iter().collect());
                     }
                     RunnerEvent::StepResumed { .. } | RunnerEvent::RunFinished { .. }
                         if run_views().with(|s| s.run_start_gates.contains_key(&run_id)) =>

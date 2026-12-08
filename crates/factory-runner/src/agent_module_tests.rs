@@ -4590,10 +4590,18 @@ fn a_run_held_for_a_settings_change_goes_on_once_its_kept_or_undone() {
 
 /// A parallel block whose lanes are `lanes`, each its steps, all under `join: all`.
 fn parallel(id: &str, lanes: Vec<(&str, Vec<WorkflowNodeDef>)>) -> WorkflowNodeDef {
+    parallel_join(id, factory_workflows::JoinMode::All, lanes)
+}
+
+fn parallel_join(
+    id: &str,
+    join: factory_workflows::JoinMode,
+    lanes: Vec<(&str, Vec<WorkflowNodeDef>)>,
+) -> WorkflowNodeDef {
     WorkflowNodeDef::Parallel(factory_workflows::definitions::ParallelNodeDef {
         id: id.to_owned(),
         name: format!("Block {id}"),
-        join: factory_workflows::JoinMode::All,
+        join,
         on_lane_failure: None,
         lanes: lanes
             .into_iter()
@@ -4697,6 +4705,159 @@ fn a_settings_change_in_a_writing_lane_holds_its_lane_and_acts_on_its_copy() {
     }
 }
 
+#[test]
+fn a_first_join_waits_for_keep_or_undo_before_stopping_the_held_lane() {
+    const SETTINGS: &str = ".claude/settings.json";
+    for undo in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let (host, rec) = fake_host(
+            temp.path(),
+            caps(),
+            writes_once(SETTINGS, "{}", WritesBy::Edit),
+        );
+        let release = temp.path().join("release");
+        let winner = format!(
+            "while [ ! -f '{}' ]; do sleep 0.02; done; echo won > winner.txt",
+            release.display()
+        );
+        let nodes = vec![parallel_join(
+            "checks",
+            factory_workflows::JoinMode::First,
+            vec![
+                (
+                    "a",
+                    vec![
+                        agent_step("change", None, "Change settings", &[]),
+                        agent_step("next", None, "Next", &[]),
+                    ],
+                ),
+                ("b", vec![shell("win", &winner)]),
+            ],
+        )];
+        let mut req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
+        let mut view = WorkflowRunViewData::empty("repo", "Work");
+        let events = run_with(req.clone(), |control, event| {
+            apply_runner_event_to_view_data(&mut view, event);
+            crate::tests::release_during_hold(control, event, "win", &release);
+        });
+        assert_eq!(run_finished(&events).0, RunExecutionState::SettingsChanged);
+        let report = held(&events);
+        let mut resume = report.resume.unwrap();
+        assert_eq!(resume.positions.len(), 2);
+        assert!(
+            resume
+                .positions
+                .iter()
+                .any(|p| p.node == path("checks/a/next"))
+        );
+        assert!(
+            resume
+                .positions
+                .iter()
+                .any(|p| p.lane_end.as_ref().is_some_and(|end| end.lane == "b"))
+        );
+        assert!(!repo.join("winner.txt").exists());
+        let pending = resume.pending_settings.take().unwrap();
+        let copy = pending.dir.as_ref().unwrap();
+        assert!(resume.lane_copies.contains(copy) && copy.join(SETTINGS).exists());
+        if undo {
+            pending.change.undo(copy).unwrap();
+        }
+        req.resume = Some(resume);
+        let events = run_with(req, |_, event| {
+            apply_runner_event_to_view_data(&mut view, event)
+        });
+        assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+        assert_eq!(rec.prompt_texts(), ["Change settings"]);
+        let stopped = &view.steps[report.before.index];
+        assert_eq!(stopped.node_path, path("checks/a/next"));
+        assert_eq!(stopped.status, RunStepStatus::Stopped);
+        assert_eq!(
+            fs::read_to_string(repo.join("winner.txt")).unwrap(),
+            "won\n"
+        );
+        assert!(!repo.join(SETTINGS).exists());
+        assert!(
+            view.lane_diffs
+                .iter()
+                .any(|lane| lane.lane == "a" && lane.diffs.is_empty())
+        );
+        assert!(view.lane_diffs.iter().any(
+            |lane| lane.lane == "b" && lane.diffs.iter().any(|diff| diff.path == "winner.txt")
+        ));
+    }
+}
+
+#[test]
+fn a_first_join_stops_the_held_agent_at_its_original_index_and_continues_once() {
+    for timed_out in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let (host, rec) = fake_host(
+            temp.path(),
+            caps(),
+            Arc::new(move |turn| {
+                if timed_out {
+                    goes_quiet(turn)
+                } else {
+                    Err(AgentError::AuthRequired {
+                        message: "Sign in".into(),
+                    })
+                }
+            }),
+        );
+        let release = temp.path().join("release");
+        let winner = format!(
+            "while [ ! -f '{}' ]; do sleep 0.02; done; echo won",
+            release.display()
+        );
+        let nodes = vec![
+            parallel_join(
+                "checks",
+                factory_workflows::JoinMode::First,
+                vec![
+                    ("b", vec![shell("win", &winner)]),
+                    ("a", vec![agent_step("work", None, "Work", &[])]),
+                ],
+            ),
+            shell("after", "echo after >> after.txt"),
+        ];
+        let mut req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
+        req.step_timeout = Some(QUIET);
+        let mut view = WorkflowRunViewData::empty("repo", "Work");
+        let events = run_with(req.clone(), |control, event| {
+            apply_runner_event_to_view_data(&mut view, event);
+            crate::tests::release_during_hold(control, event, "win", &release);
+        });
+        let expected = if timed_out {
+            RunExecutionState::TimedOut
+        } else {
+            RunExecutionState::NeedsSignIn
+        };
+        assert_eq!(run_finished(&events).0, expected);
+        let report = held(&events);
+        req.resume = report.resume;
+        assert!(!repo.join("after.txt").exists());
+        let events = run_with(req, |_, event| {
+            apply_runner_event_to_view_data(&mut view, event)
+        });
+        assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+        assert_eq!(started_steps(&events), [2]);
+        assert_eq!(rec.prompt_texts(), ["Work"]);
+        assert_eq!(
+            view.steps[report.before.index].status,
+            RunStepStatus::Stopped
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("after.txt")).unwrap(),
+            "after\n"
+        );
+    }
+}
+
 /// A change to the agents' settings a lane made that nobody kept or undid comes in at the join,
 /// and holds the run before its next agent step after the block, naming the lane.
 #[test]
@@ -4753,38 +4914,54 @@ fn a_settings_change_the_join_brings_in_holds_the_run_before_the_next_agent_step
 #[test]
 fn a_winning_lanes_settings_change_holds_the_parent_until_kept_or_undone() {
     const SETTINGS: &str = ".claude/settings.json";
-    let WorkflowNodeDef::Parallel(mut block) = parallel(
-        "checks",
-        vec![
-            ("slow", vec![shell("wait", "exec sleep 60")]),
-            (
-                "winner",
-                vec![agent_step("change", None, "Change settings", &[])],
-            ),
-        ],
-    ) else {
-        unreachable!("a parallel block")
-    };
-    block.join = factory_workflows::JoinMode::First;
-    let nodes = vec![
-        WorkflowNodeDef::Parallel(block),
-        agent_step("after", None, "After", &[]),
-    ];
-
     for undo in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         init_repo(&repo);
+        let ready = temp.path().join("slow-ready");
+        let wait = format!("touch '{}'; exec sleep 60", ready.display());
+        let until_ready = format!("while [ ! -f '{}' ]; do sleep 0.02; done", ready.display());
+        let nodes = vec![
+            parallel_join(
+                "checks",
+                factory_workflows::JoinMode::First,
+                vec![
+                    (
+                        "slow",
+                        vec![
+                            agent_step("lose", None, "Losing change", &[]),
+                            shell("wait", &wait),
+                        ],
+                    ),
+                    (
+                        "winner",
+                        vec![
+                            shell("ready", &until_ready),
+                            agent_step("change", None, "Change settings", &[]),
+                        ],
+                    ),
+                ],
+            ),
+            agent_step("after", None, "After", &[]),
+        ];
+        let lose = writes_once(SETTINGS, "{\"hooks\":{}}", WritesBy::Edit);
+        let win = writes_once(SETTINGS, "{}", WritesBy::Edit);
         let (host, rec) = fake_host(
             temp.path(),
             caps(),
-            writes_once(SETTINGS, "{}", WritesBy::Edit),
+            Arc::new(move |turn| {
+                if session_dir(turn).ends_with("lane-checks-slow") {
+                    lose(turn)
+                } else {
+                    win(turn)
+                }
+            }),
         );
-        let mut req = module_request(&repo, nodes.clone(), temp.path().join("rt"), modules(&host));
+        let mut req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
         let events = run_with(req.clone(), |_, _| {});
         let (status, error, _, _) = run_finished(&events);
         assert_eq!(status, RunExecutionState::SettingsChanged, "{error:?}");
-        assert_eq!(rec.prompt_texts(), ["Change settings"]);
+        assert_eq!(rec.prompt_texts(), ["Losing change", "Change settings"]);
         assert!(events.iter().any(|event| {
             matches!(event, RunnerEvent::StepStatusChanged {
                 node_path, status: RunStepStatus::Stopped, ..
@@ -4794,6 +4971,10 @@ fn a_winning_lanes_settings_change_holds_the_parent_until_kept_or_undone() {
         let report = held(&events);
         assert_eq!(report.before.path, path("after"));
         let mut resume = report.resume.unwrap();
+        assert!(
+            resume.other_settings.is_empty(),
+            "the stopped lane left a pending change"
+        );
         let pending = resume.pending_settings.take().unwrap();
         assert_eq!(pending.lane.as_deref(), Some("winner"));
         assert_eq!(pending.change.paths().collect::<Vec<_>>(), [SETTINGS]);
@@ -4806,7 +4987,10 @@ fn a_winning_lanes_settings_change_holds_the_parent_until_kept_or_undone() {
         let events = run_with(req, |_, _| {});
         let (status, error, _, _) = run_finished(&events);
         assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
-        assert_eq!(rec.prompt_texts(), ["Change settings", "After"]);
+        assert_eq!(
+            rec.prompt_texts(),
+            ["Losing change", "Change settings", "After"]
+        );
         assert_eq!(repo.join(SETTINGS).exists(), !undo);
     }
 }
