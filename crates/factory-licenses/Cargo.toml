@@ -1,0 +1,22 @@
+[package]
+name = "factory-licenses"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+# Lists the crates the app is built with and checks the notices (build/main.rs).
+build = "build/main.rs"
+
+[lib]
+doctest = false
+
+[build-dependencies]
+# Reads the licenses two-face keeps of the syntax definitions and themes it embeds, a zlib stream.
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# Writes the files the build script's reading of two-face's licenses is tested on.
+flate2.workspace = true
+# Reads about.toml and deny.toml, whose license lists have to match.
+toml.workspace = true

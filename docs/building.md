@@ -23,8 +23,10 @@
   them where Cargo builds them from offline. And it installs the tools
   `package.json` lists, from their publishers' releases, with each download's checksum in
   `pnpm-lock.yaml`: [cargo-nextest](https://nexte.st), which runs the tests,
-  [bats](https://bats-core.readthedocs.io), which runs the Bash script tests, and sccache,
-  git-cliff, zizmor and jq. It also installs the [Native Shell](https://nsh.dev) CLI, which
+  [bats](https://bats-core.readthedocs.io), which runs the Bash script tests,
+  [cargo-about](https://github.com/EmbarkStudios/cargo-about), which lists the app's crates and
+  their licenses as it's built, [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), which
+  checks those licenses, and sccache, git-cliff, zizmor and jq. It also installs the [Native Shell](https://nsh.dev) CLI, which
   packages the `.app` bundle (`pnpm package`) and runs the app through nsh (`pnpm dev:nsh`), from
   nsh's GitHub release: `ghReleaseTools` in `pnpm-workspace.yaml` names the asset, and pnpm keeps
   the runtimes nsh looks for next to it.
@@ -69,6 +71,34 @@ so rustc would only warn and leave the debug info in. Until `rust-toolchain.toml
 packaging tasks and the release workflow strip the app's executable with Xcode's `strip` instead,
 before it's signed, and fail if it still has debug map entries (`scripts/strip-macos-app.sh`).
 After the move, drop that setting.
+
+## Licenses
+
+`factory-licenses`' build script makes the notices Bruk › Licenses… shows and `<binary> license`
+prints (see [Architecture](architecture.md)): it runs cargo-about to list the crates the app is
+built with and their licenses, reads the standard library's notices from the toolchain, and reads
+the licenses of what the crates embed. It takes pnpm's cargo-about from `node_modules/.bin` even
+outside `pnpm`, so rust-analyzer's builds have it too. Each run takes a few seconds, again only
+when a lockfile, the tool, the toolchain or `about.toml` changes.
+
+Then it checks the notices hold what has to ship while what needs it is in the app. A release build,
+and any build in CI, fails on anything missing: cargo-about, the standard library's notices, a
+crate that ships its own license listed with the license's standard text, or the license file of
+code a crate builds in from elsewhere. Any other build warns and goes without what's missing, which
+the app then says. None of this pins a crate's version or the words of its license, so updating
+dependencies or the toolchain fails a build only when a notice really can't be made.
+
+Each message says what to do. A crate whose license files cargo-about can't read, a new one or one
+whose update renamed them, gets them named in `crates/factory-licenses/build/clarify.rs`, by their
+paths in the crate's package (in `.pnpm/crates`).
+
+CI's checks run `pnpm lint:licenses` (`cargo deny check licenses`), which fails on a crate under a
+license `deny.toml` doesn't allow. Allowing another is a decision to make on purpose, in
+`deny.toml` and `crates/factory-licenses/about.toml` together. That check sees the workspace's
+crates; the crates nsh adds for the app it packages are checked against the same list as the
+packaged build lists them, and the release workflow checks that the packaged binary prints them,
+the standard library's notices, and what the crates on its list need
+(`scripts/check-license-notices.py`).
 
 ## Build flags
 

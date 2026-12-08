@@ -11,7 +11,7 @@ targets, CI, releases and other notes for people working on Bruk itself belong i
 ## Layout
 
 - Each area of focus is a folder: `projects/`, `agents/`, `chats/`, `workflows/`, `costs/`,
-  `modules/`, `troubleshooting/`. An area's `README.md` introduces it and links its pages.
+  `modules/`, `troubleshooting/`, `about/`. An area's `README.md` introduces it and links its pages.
 - `README.md` at the top indexes every area. Link a new area or page from it and from its area's
   `README.md`.
 - One topic per page. When a page grows past its topic, split it and link the pieces.

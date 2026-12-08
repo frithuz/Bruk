@@ -20,11 +20,16 @@ use nsh_core::{element::Root, prelude::*};
 /// Registers this crate's Native Shell UI set (`nsh.json` `"rust"`).
 ///
 /// The `main` that `nsh` generates for `nsh run` and `nsh package` calls it before it starts the
-/// app, and does nothing else of Bruk's, so it first checks whether an agent started this binary
-/// as the relay to Bruk's own MCP server, and relays instead of starting the app when it did.
-/// `factory-desktop`'s `main` (`cargo run`) checks the same way before it starts the app.
+/// app, and does nothing else of Bruk's, so it first checks whether this binary was started as
+/// `<binary> license`, and prints the licenses of what Bruk ships instead of starting the app when
+/// it was, then whether an agent started it as the relay to Bruk's own MCP server, and relays
+/// instead when one did. `factory-desktop`'s `main` (`cargo run`) checks the same way before it
+/// starts the app.
 #[native_module("software-factory/native")]
 fn native(registry: &mut Registry) {
+    if let Some(code) = factory_licenses::run_if_asked() {
+        std::process::exit(code);
+    }
     if let Some(code) = factory_modules::McpRelay::run_if_asked() {
         std::process::exit(code);
     }
@@ -237,6 +242,7 @@ fn app_surface() -> impl IntoElement {
         .child(when(|| !store::needs_home_setup(), ui::shell))
         .child(ui::menubar::menubar_popover_window())
         .child(ui::preferences::preferences_window())
+        .child(ui::licenses::licenses_window())
 }
 
 #[cfg(test)]

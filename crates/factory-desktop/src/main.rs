@@ -4,6 +4,10 @@
 fn main() -> impl std::process::Termination {
     use nsh_platform_macos as platform;
 
+    // Started as `<binary> license`: print the licenses of what Bruk ships, and never start the app.
+    if let Some(code) = factory_licenses::run_if_asked() {
+        std::process::exit(code);
+    }
     // Started by an agent as the relay to Bruk's own MCP server: relay, and never start the app.
     if let Some(code) = factory_modules::McpRelay::run_if_asked() {
         std::process::exit(code);

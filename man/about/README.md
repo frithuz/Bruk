@@ -1,0 +1,30 @@
+# About Bruk
+
+## Licenses
+
+Bruk includes fonts, Rust code and other works that other people made, each used under its
+license. To read them, choose **Bruk › Licenses…**, or type "licenses" in the command palette (⌘K).
+
+The list on the left has:
+
+- **Fonts**: the Atkinson Hyperlegible fonts, which Bruk draws its interface and code in, under the
+  SIL Open Font License.
+- **Rust**: the Rust standard library, which every program written in Rust includes, with the
+  notices of the crates it's built from.
+- **Rust crates**: the licenses the crates Bruk is built with are used under, each with how many
+  crates use it. A license many crates use, such as MIT, has a copy for each crate whose copyright
+  differs, each under the names and versions of the crates that use it. A few crates don't include
+  a copy of their license; theirs shows the license's standard text, and says so.
+- **Embedded in crates**: the syntax definitions and themes Bruk highlights code with, each under
+  the license of the project it comes from.
+
+Select one to read it. Every text can be selected and copied.
+
+The same notices print as text in Terminal, from the app's own program:
+
+```sh
+/Applications/Bruk.app/Contents/MacOS/Bruk license
+```
+
+The agents Bruk installs for you, such as Claude, Codex and Antigravity, aren't part of Bruk and
+aren't listed here: each comes under its own terms.

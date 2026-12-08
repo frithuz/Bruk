@@ -21,6 +21,8 @@ factory-config.workspace = true
 factory-flags.workspace = true
 factory-fonts.workspace = true
 factory-github.workspace = true
+# The licenses of what Bruk ships, for Bruk › Licenses… and `<binary> license`.
+factory-licenses.workspace = true
 factory-logging.workspace = true
 factory-module-api.workspace = true
 # Its native module runs the relay to Bruk's own MCP server when an agent starts the packaged app

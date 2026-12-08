@@ -23,6 +23,7 @@ members = [
     "crates/factory-logging",
     "crates/factory-updater",
     "crates/factory-fonts",
+    "crates/factory-licenses",
     "crates/factory-ui-kit",
     "crates/factory-store",
     "crates/factory-ui-common",
@@ -50,6 +51,7 @@ factory-core = { path = "crates/factory-core" }
 factory-flags = { path = "crates/factory-flags" }
 factory-fonts = { path = "crates/factory-fonts" }
 factory-github = { path = "crates/factory-github" }
+factory-licenses = { path = "crates/factory-licenses" }
 factory-logging = { path = "crates/factory-logging" }
 factory-machines = { path = "crates/factory-machines" }
 factory-acp = { path = "crates/factory-acp" }

@@ -100,6 +100,15 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
             .keywords(&["preferences"]),
         BuiltinCommand::new("modules", "Modules…", menu::open_modules_preferences)
             .keywords(&["extensions", "plugins"]),
+        BuiltinCommand::new("licenses", "Licenses…", crate::ui::licenses::open_licenses).keywords(
+            &[
+                "acknowledgements",
+                "notices",
+                "open source",
+                "third-party",
+                "about",
+            ],
+        ),
         BuiltinCommand::new("toggle-sidebar", "Toggle Sidebar", store::toggle_sidebar)
             .shortcut("ctrl+cmd+s"),
     ]);

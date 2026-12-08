@@ -346,8 +346,9 @@ EOF
   for path in $GLOBAL_TRIGGER_PREFIXES; do
     [[ -d "$REPO_ROOT/$path" ]] || { echo "no such directory: $path"; return 1; }
   done
+  # A folder (assets/) or a file (deny.toml).
   for entry in $EXTRA_PATH_TO_CRATES; do
-    [[ -d "$REPO_ROOT/${entry%%:*}" ]] || { echo "no such directory: ${entry%%:*}"; return 1; }
+    [[ -e "$REPO_ROOT/${entry%%:*}" ]] || { echo "no such file or folder: ${entry%%:*}"; return 1; }
   done
 }
 

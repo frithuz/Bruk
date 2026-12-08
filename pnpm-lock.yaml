@@ -190,6 +190,12 @@ importers:
       bats:
         specifier: 1.13.0
         version: 1.13.0
+      cargo-about:
+        specifier: gh-release:EmbarkStudios/cargo-about@0.9.3
+        version: gh-release:EmbarkStudios/cargo-about@0.9.3
+      cargo-deny:
+        specifier: gh-release:EmbarkStudios/cargo-deny@0.22.3
+        version: gh-release:EmbarkStudios/cargo-deny@0.22.3
       cargo-nextest:
         specifier: gh-release:nextest-rs/nextest@cargo-nextest-0.9.152
         version: gh-release:nextest-rs/nextest@cargo-nextest-0.9.152
@@ -213,6 +219,122 @@ packages:
 
   bats@1.13.0:
     resolution: {integrity: sha512-giSYKGTOcPZyJDbfbTtzAedLcNWdjCLbXYU3/MwPnjyvDXzu6Dgw8d2M+8jHhZXSmsCMSQqCp+YBsJ603UO4vQ==}
+    hasBin: true
+
+  cargo-about@gh-release:EmbarkStudios/cargo-about@0.9.3:
+    resolution:
+      type: variations
+      variants:
+        - resolution:
+            archive: tarball
+            bin:
+              cargo-about: cargo-about
+            integrity: sha256-OtHpTqHmPWnRlh9PsVzLvpV12QYRH5bSy03ObfSPcbQ=
+            type: binary
+            url: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
+          targets:
+            - cpu: x64
+              os: linux
+            - cpu: x64
+              os: linux
+              libc: musl
+        - resolution:
+            archive: tarball
+            bin:
+              cargo-about: cargo-about
+            integrity: sha256-602f9uvSUYFSqDCHKUMaBLODbnHSvV6teupp+RpxFi4=
+            type: binary
+            url: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-aarch64-unknown-linux-musl.tar.gz
+          targets:
+            - cpu: arm64
+              os: linux
+            - cpu: arm64
+              os: linux
+              libc: musl
+        - resolution:
+            archive: tarball
+            bin:
+              cargo-about: cargo-about
+            integrity: sha256-RVIN+GgJeKbnxAI6zg4/MRxz78IIzWjlp/TtSCL6A0k=
+            type: binary
+            url: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-aarch64-apple-darwin.tar.gz
+          targets:
+            - cpu: arm64
+              os: darwin
+        - resolution:
+            archive: tarball
+            bin:
+              cargo-about: cargo-about.exe
+            integrity: sha256-nilCUz7xxZLEpwvbOEyuFVCj9fya5AN5tmYuPS8W/gI=
+            type: binary
+            url: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-pc-windows-msvc.tar.gz
+          targets:
+            - cpu: x64
+              os: win32
+        - resolution:
+            archive: tarball
+            bin:
+              cargo-about: cargo-about.exe
+            integrity: sha256-8Fp5w47v+kUJgJH2MlaC7wgBoQeLTnBuAkWF+iv7ZBs=
+            type: binary
+            url: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-aarch64-pc-windows-msvc.tar.gz
+          targets:
+            - cpu: arm64
+              os: win32
+    version: 0.9.3
+    hasBin: true
+
+  cargo-deny@gh-release:EmbarkStudios/cargo-deny@0.22.3:
+    resolution:
+      type: variations
+      variants:
+        - resolution:
+            archive: tarball
+            bin:
+              cargo-deny: cargo-deny
+            integrity: sha256-8DXNrpRlO6VJJBtO+eRCs1ZJ6ff1we5GI4FXF2Op/4w=
+            type: binary
+            url: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          targets:
+            - cpu: x64
+              os: linux
+            - cpu: x64
+              os: linux
+              libc: musl
+        - resolution:
+            archive: tarball
+            bin:
+              cargo-deny: cargo-deny
+            integrity: sha256-cFjtWW0MOVx5P4udoqX5wXAbz4CYi+rQ43dLMPwVto0=
+            type: binary
+            url: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-aarch64-unknown-linux-musl.tar.gz
+          targets:
+            - cpu: arm64
+              os: linux
+            - cpu: arm64
+              os: linux
+              libc: musl
+        - resolution:
+            archive: tarball
+            bin:
+              cargo-deny: cargo-deny
+            integrity: sha256-vpvzh2TXuHmYonzRiX5QcWG9asGPyhJgnLKStoU7pMk=
+            type: binary
+            url: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-aarch64-apple-darwin.tar.gz
+          targets:
+            - cpu: arm64
+              os: darwin
+        - resolution:
+            archive: tarball
+            bin:
+              cargo-deny: cargo-deny.exe
+            integrity: sha256-JEzhEW6SagwW3sMv/8qskvZYDBR2jIYJw75oYSkdckw=
+            type: binary
+            url: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-pc-windows-msvc.tar.gz
+          targets:
+            - cpu: x64
+              os: win32
+    version: 0.22.3
     hasBin: true
 
   cargo-nextest@gh-release:nextest-rs/nextest@cargo-nextest-0.9.152:
@@ -562,6 +684,10 @@ packages:
 snapshots:
 
   bats@1.13.0: {}
+
+  cargo-about@gh-release:EmbarkStudios/cargo-about@0.9.3: {}
+
+  cargo-deny@gh-release:EmbarkStudios/cargo-deny@0.22.3: {}
 
   cargo-nextest@gh-release:nextest-rs/nextest@cargo-nextest-0.9.152: {}
 

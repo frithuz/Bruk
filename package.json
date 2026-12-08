@@ -19,6 +19,7 @@
     "lint:modules": "python3 scripts/check-module-boundaries.py",
     "lint:commits": "bash scripts/lint-commit-trailers.sh",
     "lint:nsh": "bash scripts/nsh-cli.sh --check",
+    "lint:licenses": "cargo deny --frozen check licenses",
     "release:preview": "bash scripts/release-preview.sh",
     "macos:setup-dev-cert": "bash scripts/setup-dev-cert.sh",
     "db:path": "bash scripts/db-path.sh",
@@ -26,6 +27,8 @@
   },
   "devDependencies": {
     "bats": "1.13.0",
+    "cargo-about": "gh-release:EmbarkStudios/cargo-about@0.9.3",
+    "cargo-deny": "gh-release:EmbarkStudios/cargo-deny@0.22.3",
     "cargo-nextest": "gh-release:nextest-rs/nextest@cargo-nextest-0.9.152",
     "git-cliff": "gh-release:orhun/git-cliff@2.14.2",
     "jq": "gh-release:jqlang/jq@jq-1.8.2",

@@ -1479,6 +1479,7 @@ dependencies = [
  "factory-flags",
  "factory-fonts",
  "factory-github",
+ "factory-licenses",
  "factory-logging",
  "factory-module-api",
  "factory-module-itsaplan",
@@ -1562,6 +1563,7 @@ name = "factory-desktop"
 version = "0.0.0"
 dependencies = [
  "factory-app",
+ "factory-licenses",
  "factory-modules",
  "nsh-platform-macos",
 ]
@@ -1595,6 +1597,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "factory-licenses"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

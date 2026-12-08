@@ -9,9 +9,11 @@ import unittest
 
 from support import SCRIPTS_DIR, TempDirTestCase
 
-# Stands in for nsh: prints its arguments and the lockfile nsh's workspace starts from.
+# Stands in for nsh: prints its arguments, the crate whose dependencies the app lists with their
+# licenses, and the lockfile nsh's workspace starts from.
 FAKE_NSH = """#!/usr/bin/env bash
 echo "args: $*"
+echo "licenses of: $BRUK_LICENSES_APP_MANIFEST"
 cat .nsh/rust/Cargo.lock
 exit 7
 """
@@ -54,6 +56,11 @@ class NshTests(TempDirTestCase):
         proc = self.run_nsh("run")
         self.assertNotIn("no longer vendors", proc.stdout)
         self.assertIn("# the app's lock", stale.read_text(encoding="utf-8"))
+
+    def test_lists_the_licenses_of_the_crate_nsh_builds_the_macos_app_through(self) -> None:
+        proc = self.run_nsh("package", "--target", "macos")
+        manifest = self.tmp / ".nsh" / "rust" / "rust-macos" / "Cargo.toml"
+        self.assertIn(f"licenses of: {manifest}", proc.stdout)
 
     def test_exits_with_nsh_status(self) -> None:
         self.assertEqual(self.run_nsh("package").returncode, 7)

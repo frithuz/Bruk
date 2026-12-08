@@ -20,9 +20,65 @@ Bruk is a Rust workspace of crates under `crates/`, built into one macOS app wit
   Protocol client the agent modules use. The built-in modules are `factory-module-claude`,
   `-codex`, `-antigravity`, `-github`, `-itsaplan` and `-openrouter`.
 - **Support**: build flags (`factory-flags`), system logging (`factory-logging`), self-update
-  (`factory-updater`) and fonts (`factory-fonts`). `factory-nsh-runners` holds no code and is never
+  (`factory-updater`), fonts (`factory-fonts`) and the licenses of what Bruk ships
+  (`factory-licenses`). `factory-nsh-runners` holds no code and is never
   built: it locks the crates of the workspace nsh builds the app through, so pnpm vendors them
   (see [Building](building.md)).
+
+## Licenses of what Bruk ships
+
+`factory-licenses` holds the notices for what others made that Bruk ships (BRUK-71):
+
+- the Atkinson Hyperlegible fonts' license, from `factory-fonts/ATKINSON-LICENSE.txt`;
+- the Rust standard library's notices, which every Rust program builds in: the
+  `share/doc/rust/COPYRIGHT-library.html` the toolchain ships for that, as text, with each crate's
+  notice kept once for all the crates that ship the same one;
+- every Rust crate the app is built with, grouped by the license Bruk uses it under, with each
+  crate's copy of that license, or the license's standard text, marked as such, for a crate that
+  ships none;
+- and what those crates embed from elsewhere under licenses of its own: the syntax definitions and
+  themes of two-face, whose licenses it keeps in `generated/acknowledgements_full.bin`.
+
+Bruk › Licenses… shows them, and the binary prints them as text when started as
+`<binary> license`, which every entry point checks for first, before the relay's flag (see below).
+
+Its build script (`build/`) lists the crates with cargo-about, from the crate the app is built
+from: `factory-desktop` under Cargo, and nsh's macOS runner (`.nsh/rust/rust-macos`) under
+`nsh run` and `nsh package`, which `scripts/nsh.sh` names in `BRUK_LICENSES_APP_MANIFEST`. The
+runner links `nsh-macos-app`, which `factory-desktop` doesn't. `factory-nsh-runners` can't stand
+in for it: it locks nsh's crates under `cfg(any())`, which cargo-about (and cargo-deny) never
+follow. The list leaves out dev-dependencies, Bruk's own crates and crates only other platforms
+use, and keeps build dependencies and proc macros, which err on the side of listing. Agents Bruk
+installs at run time aren't redistributed, so they aren't listed.
+
+Where cargo-about can't read a crate's license files alone, and so would list the license's standard
+text, the build script lists the crate's files itself (`build/clarify.rs`, by their paths in the
+crate's package). It also adds the licenses of code crates build in from elsewhere: Oniguruma's, in
+`onig_sys`. It reads them from whatever version of the crate the app is built with, so updating a
+crate needs nothing there unless the update moves one of those files.
+
+Then it checks the notices hold what has to ship, for as long as what needs it is in the app: it
+looks only at the crates on the list, so a notice stops being asked for once its crate leaves. A
+release build, or any build in CI, fails when:
+
+- a crate ships a license file of its own but is listed with the license's standard text;
+- a crate that builds in code from elsewhere is on the list but that code's license file can't be
+  read;
+- two-face is on the list but its works' licenses can't be read;
+- or the toolchain's standard library notices can't be read.
+
+None of these looks at a version, or at the words of a license, so a dependency or toolchain update
+alone fails the build only when it really leaves Bruk unable to ship a notice it has to. That
+happens when it moves a license file, ships one cargo-about can't read, or changes how two-face or
+the toolchain store theirs. A clarified file that has gone missing only gets a warning: the
+standard-text check decides whether that matters. The build script reads two-face's file itself
+rather than through two-face, which as its dependency would keep two-face on the list after the app
+stopped using it.
+
+The licenses Bruk takes crates under are `accepted` in the crate's `about.toml` and
+`licenses.allow` in `deny.toml`, which its tests keep the same: those its crates used when the
+list came in. A crate under any other fails CI's `cargo deny check licenses`, and the build that
+lists it.
 
 ## Everything goes through modules
 

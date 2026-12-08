@@ -157,6 +157,7 @@ fn app_menu(snapshot: &MenuSnapshot) -> MenuItem {
         "Bruk",
         [
             MenuItem::role(MenuRole::About),
+            MenuItem::new("Licenses…").on_select(crate::ui::licenses::open_licenses),
             update_menu_item(&snapshot.updater_state),
             MenuItem::separator(),
             MenuItem::new("Settings…")
@@ -595,7 +596,7 @@ pub(crate) fn open_project_dialog() {
 fn close_active_window() {
     if store::preferences_open() && store::preferences_focused() {
         store::close_preferences();
-    } else {
+    } else if !crate::ui::licenses::close_licenses_if_focused() {
         main_window().close();
     }
 }
@@ -852,6 +853,15 @@ pub(crate) mod tests {
             !debug.contains("Software Factory"),
             "did not expect legacy 'Software Factory' label in {debug}"
         );
+    }
+
+    #[test]
+    fn licenses_comes_right_after_about_bruk() {
+        let menu = format!("{:?}", app_menu(&sample_snapshot()));
+        let about = menu.find("About").expect(&menu);
+        let licenses = menu.find("Licenses…").expect(&menu);
+        let settings = menu.find("Settings…").expect(&menu);
+        assert!(about < licenses && licenses < settings, "{menu}");
     }
 
     #[test]

@@ -344,6 +344,124 @@ fn preferences_opens_centred_on_the_main_window_and_escape_closes_it() {
     assert!(app.window_state("preferences").unwrap().is_none());
 }
 
+/// A Licenses row's test id for a license's SPDX id or a crate's name: `apache-2-0`.
+fn row_id(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn licenses_window_shows_what_bruk_ships_and_its_licenses() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    assert!(app.window_state("licenses").unwrap().is_none());
+
+    // Bruk › Licenses…, which the command palette offers too, as it does the menus' commands.
+    app.press_key("mod+k").unwrap();
+    app.wait_for("id:command-palette-input").unwrap();
+    app.type_text("id:command-palette-input", "acknowledgements")
+        .unwrap();
+    app.wait_for("Licenses…").unwrap();
+    app.press("id:palette-licenses").unwrap();
+    app.wait_for("Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono")
+        .unwrap();
+    assert!(app.window_state("licenses").unwrap().is_some());
+
+    // The fonts come first, with their license whole: their copyright and Reserved Font Names.
+    assert!(app.screen().shows(factory_licenses::FONTS.text.trim()));
+
+    // The rest follows what this build lists, whichever crates and versions those are.
+    match factory_licenses::missing_crates() {
+        None => {
+            // Each license the crates are used under, the one most use first; each shows its
+            // texts under the crates that use them.
+            let groups = factory_licenses::crate_licenses();
+            assert!(app.screen().shows(&format!(
+                "Rust crates · {}",
+                factory_licenses::crate_count()
+            )));
+            for group in [&groups[0], &groups[groups.len() - 1]] {
+                assert!(app.screen().shows(&match group.crates {
+                    1 => "1 crate".to_owned(),
+                    n => format!("{n} crates"),
+                }));
+                app.press(&format!("id:licenses-row-{}", row_id(group.id)))
+                    .unwrap();
+                let first = &group.texts[0];
+                let used_by: Vec<String> = first.used_by.iter().map(ToString::to_string).collect();
+                app.wait_for(&format!("text:{}", used_by.join(", ")))
+                    .unwrap();
+                assert!(app.screen().shows(first.text));
+                assert!(!app.screen().shows(factory_licenses::FONTS.text.trim()));
+            }
+
+            // A text that's the license's standard one says so, as these crates have no copy.
+            if let Some(group) = groups.iter().find(|group| group.texts[0].standard) {
+                app.press(&format!("id:licenses-row-{}", row_id(group.id)))
+                    .unwrap();
+                app.wait_for(factory_licenses::STANDARD_TEXT_NOTE).unwrap();
+            }
+        }
+        Some(_) => {
+            // A development build made without cargo-about says so in their place.
+            assert!(app.screen().matches("id:licenses-missing").unwrap());
+            assert!(app.screen().shows("Not in this build"));
+        }
+    }
+
+    // The Rust standard library, which every Rust program builds in, with its notices.
+    app.press("id:licenses-row-std").unwrap();
+    match factory_licenses::std_library() {
+        Ok(std) => {
+            app.wait_for(&format!("Built into Bruk by {}", std.toolchain))
+                .unwrap();
+            assert!(app.screen().shows(std.about));
+            app.wait_for(&format!("text:{}", std.notices[0].covers.join(", ")))
+                .unwrap();
+            assert!(app.screen().shows(std.notices[0].text));
+        }
+        Err(_) => app.wait_for("id:licenses-std-missing").unwrap(),
+    }
+
+    // And what the crates embed, while they're in the app: two-face's syntax definitions and
+    // themes.
+    for works in factory_licenses::embedded() {
+        app.press(&format!(
+            "id:licenses-row-embedded-{}",
+            row_id(works.by.name)
+        ))
+        .unwrap();
+        app.wait_for(&format!("Embedded in {}", works.by)).unwrap();
+        assert!(app.screen().shows(works.about));
+        assert!(app.screen().shows(works.notices[0].text));
+    }
+
+    app.press("id:licenses-row-fonts").unwrap();
+    app.wait_for("Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono")
+        .unwrap();
+
+    // File › Close Window (⌘W) closes it while it's in front, as Escape does.
+    app.press_key("mod+w").unwrap();
+    assert!(app.window_state("licenses").unwrap().is_none());
+    app.press_key("mod+k").unwrap();
+    app.wait_for("id:command-palette-input").unwrap();
+    app.type_text("id:command-palette-input", "licenses")
+        .unwrap();
+    app.wait_for("id:palette-licenses").unwrap();
+    app.press("id:palette-licenses").unwrap();
+    app.wait_for("Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    assert!(app.window_state("licenses").unwrap().is_none());
+}
+
 #[test]
 fn application_menu_shortcuts_navigate_views_and_toggle_sidebar() {
     let temp = TempDir::new().unwrap();
