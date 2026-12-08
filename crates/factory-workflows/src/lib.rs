@@ -25,30 +25,32 @@ pub use definitions::{
     BrukCatalog, BrukManifest, CaseWhen, CatalogDiagnostic, CatalogError, CommentOnIssueStepDef,
     CompositeDef, CompositeStepDef, ConditionDef, DefinitionOrigin, DefinitionRef,
     DiagnosticSeverity, ELSE_CASE, FailStepDef, FailureHandlerDef, ISSUE_INPUT_FIELDS,
-    ISSUE_INPUT_TYPE, InputParamDef, LoadedModuleInfo, LoopNodeDef, ModuleDecl, ModuleDefinitions,
-    ModuleSource, ModuleStepDef, OpenPullRequestStepDef, PROJECT_NAMESPACE, RUN_TITLE_INPUT,
-    ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef, SkillDef, SubagentProblem,
-    TRIGGERS_DO_NOTHING, UndeclaredInput, UnloadedDefinition, UnloadedKind, WorkflowDef,
-    WorkflowInputSpec, WorkflowNodeDef, check_step_ids, invalid_branch_cases, invalid_gate_choices,
-    invalid_module_steps, invalid_step_ids, issue_problem, sync_project_workflows_from_catalog,
+    ISSUE_INPUT_TYPE, InputParamDef, JoinMode, LaneDef, LaneFailure, LoadedModuleInfo, LoopNodeDef,
+    ModuleDecl, ModuleDefinitions, ModuleSource, ModuleStepDef, OpenPullRequestStepDef,
+    PROJECT_NAMESPACE, ParallelNodeDef, RUN_TITLE_INPUT, ResolvedAgent, SetIssueStatusStepDef,
+    ShellCommandStepDef, SkillDef, SubagentProblem, TRIGGERS_DO_NOTHING, UndeclaredInput,
+    UnloadedDefinition, UnloadedKind, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
+    check_step_ids, invalid_branch_cases, invalid_gate_choices, invalid_module_steps,
+    invalid_parallel_blocks, invalid_step_ids, issue_problem, sync_project_workflows_from_catalog,
     validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use graph::{
     BRANCH_CASE_OUTPUT, BlockKind, DiagramBlock, DiagramCase, DiagramHandler, DiagramItem,
-    DiagramStep, EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT, GraphEdge, GraphNode, GraphProblem,
-    HandlerThen, Handles, NodeId, NodeKind, Region, RegionId, RegionKind, RunEnd, STATUS_OUTPUT,
-    STEP_OUTPUTS, StepOutputProblem, WorkflowDiagram, WorkflowGraph, case_when_text,
-    step_actor_badge,
+    DiagramLane, DiagramStep, EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT, GraphEdge, GraphNode,
+    GraphProblem, HandlerThen, Handles, LANE_FIELDS, LANES_OUTPUT, LaneWriter, NodeId, NodeKind,
+    Region, RegionId, RegionKind, RunEnd, STATUS_OUTPUT, STEP_OUTPUTS, StepOutputProblem,
+    WorkflowDiagram, WorkflowGraph, case_when_text, lane_writer, step_actor_badge,
 };
 pub use node_path::{InvalidNodePath, NodePath};
 pub use repository_deny_rules::{ClaudeBrukDenials, claude_bruk_denial_warning};
 pub use repository_hooks::{ClaudeRepositoryHooks, claude_hook_warning};
 pub use run_diagram::{LoopAttempts, RunPath};
 pub use run_hold::{
-    AgentStepRef, HandledFailure, HeldRunRecord, HeldStep, LoopAttempt, LoopStepCapture,
-    RunPosition, RunResume, StepAgent, StepAgentDefaults, StepSettingsChange, agent_steps,
-    case_agent_steps, definite_agent_steps, definite_agent_steps_from_start, visit_agent_steps,
+    AgentStepRef, GateAnswer, HandledFailure, HeldRunRecord, HeldStep, LaneEnd, LaneStatus,
+    LoopAttempt, LoopStepCapture, RunPosition, RunResume, StepAgent, StepAgentDefaults,
+    StepSettingsChange, agent_steps, case_agent_steps, definite_agent_steps,
+    definite_agent_steps_from_start, visit_agent_steps,
 };
 pub use run_status::{RunHold, RunStatusEvent, RunStatusRefused};
 pub use shell_safety::{
@@ -60,10 +62,10 @@ pub use step_context::{
     compile_step_context, default_step_runtime_dir, step_provider_and_model,
 };
 pub use workflow_editor::{
-    EditorBranchBlock, EditorBranchCase, EditorLoopBlock, EditorModuleStep, EditorNode,
-    EditorRevision, EditorSelection, EditorStep, ExitField, ExitOperator, LoopExitCondition,
-    LoopRepeatMode, LoopWaitBetween, ModuleStepType, PaletteCategory, SpineItem, StepTypeKind,
-    ValidationReport, WorkflowEditorDocument, inputs_summary,
+    EditorBranchBlock, EditorBranchCase, EditorLane, EditorLoopBlock, EditorModuleStep, EditorNode,
+    EditorParallelBlock, EditorRevision, EditorSelection, EditorStep, ExitField, ExitOperator,
+    LoopExitCondition, LoopRepeatMode, LoopWaitBetween, ModuleStepType, PaletteCategory, SpineItem,
+    StepTypeKind, ValidationReport, WorkflowEditorDocument, inputs_summary,
 };
 pub use workflow_run::{
     AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, RunDetailTab, RunExecutionState,

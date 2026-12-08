@@ -160,7 +160,9 @@ pub use subagents::{
     Subagents,
 };
 pub use views::{ModuleViews, ViewRefreshSink};
-pub use workspace::ReadOnlyCheck;
+pub use workspace::{
+    ReadOnlyCheck, WorkspaceSnapshot, check_read_only, snapshot as workspace_snapshot,
+};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)

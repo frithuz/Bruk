@@ -1078,6 +1078,21 @@ fn general_tab() -> impl IntoElement {
                                 ),
                             )),
                     )
+                    .child(
+                        grouped_card("Workflow runs")
+                            .child(card_divider())
+                            .child(setting_row(
+                                "Steps at once",
+                                "How many steps of a run run at the same time in its parallel blocks' lanes. More wait their turn, in the order the workflow lists them; an approval gate waiting for you doesn't count. A project or workflow can set its own.",
+                                stepper_control(
+                                    prefs.max_parallel_steps.to_string(),
+                                    "Decrease steps at once",
+                                    "Increase steps at once",
+                                    || store::step_max_parallel_steps(-1),
+                                    || store::step_max_parallel_steps(1),
+                                ),
+                            )),
+                    )
                     .child(software_updates_card(prefs.auto_check_updates))
             })),
     )

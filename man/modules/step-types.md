@@ -139,6 +139,23 @@ later step reads them; it redacts each line on its own, so don't split a value a
 module counts as busy while a step runs, so it can't be turned off mid-step, and Stop fires the
 `CancelToken`: stop and return `ModuleError::Cancelled`.
 
+## Steps that only read
+
+A parallel block's lanes run at once in the run's files, and for now they can only read them (see
+[Parallel blocks](../projects/definitions.md#parallel-blocks)). A step type writes unless its
+descriptor says otherwise, so a step of it in a lane keeps its workflow from running, and Validate
+says so. A type that leaves the run's files as they are says it with `with_writes(false)`:
+
+```rust
+StepTypeDescriptor::new(StepTypeId::from_static("post"), "Post update", "PU")
+    .with_writes(false)
+```
+
+Bruk holds it to that: once a step of such a type has run, Bruk checks the run's files, puts back
+what changed and fails the step ("`notify` changed `notes.md` though its type says it doesn't
+write"). With other steps running beside it, Bruk checks once they've all ended, and the last of
+them to end fails, naming them all. One that checked out another branch holds the run as Frozen.
+
 ## Usage and cost
 
 A step that pays for what it does, such as a model call, says what it used with

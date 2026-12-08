@@ -115,6 +115,7 @@ steps:
 | `draft` | `true` makes it a draft: marked Draft on the Workflows page, under its Drafts filter, and with its switch in Project Settings › Workflows off until turned on, so it starts no run. |
 | `inputs` | What a run of it is given, by name (see [Inputs](#inputs)). |
 | `max_concurrent_subagents` | How many [subagents](../agents/subagents.md) each of its agent steps runs at once, over Project Settings' and Settings'. A whole number of at least 1, or the file doesn't load; more than 16 runs 16. |
+| `max_parallel_steps` | How many of its steps run at once in [parallel blocks](#parallel-blocks), over Project Settings' and Settings'. A whole number from 1 to 16, or the file doesn't load. |
 | `steps` | Its steps, in order (see [Steps](#steps)). A file with `nodes:`, the key before, doesn't load: rename it to `steps:`. |
 
 A file that still has `triggers:` loads, and Validate warns that it does nothing; saving the
@@ -159,8 +160,8 @@ bring in `{{ inputs.<name> }}` and what an earlier step gave:
 `{{ steps.<id>.output }}`, and `.stdout`, `.stderr` and `.exit_code`. A `composite` step gives
 its composite's `outputs` instead (see [Composites](#composites)), a `module_step` also the
 outputs its type declares, an `approval_gate` also `choice` (see [Approval gates](#approval-gates)),
-a `branch` only `case` (see [Branches](#branches)), and a `loop` or `set_issue_status` step gives
-nothing. An expression
+a `branch` only `case` (see [Branches](#branches)), a `parallel` block `status` and `lanes` (see
+[Parallel blocks](#parallel-blocks)), and a `loop` or `set_issue_status` step gives nothing. An expression
 that names nothing becomes empty, and Validate warns about a `steps.<id>.<name>` that names no
 step the workflow runs itself (one inside a composite doesn't count) or an output that step
 doesn't give, such as a misspelt `steps.plan.ouput`. It also warns about one whose step doesn't
@@ -177,11 +178,12 @@ workflow that runs it.
 | `kind` | Keys | What it does |
 | --- | --- | --- |
 | `agent_task` | `agent`, `provider`, `model`, `prompt`, `skills`, `mcp`, `inputs`, `outputs` | Runs a turn of an agent (see [Agent steps](../workflows/README.md#agent-steps)); `inputs` sets inputs for its prompt alone. `outputs` is accepted but adds nothing, and Validate warns about it: an agent step gives `output`, `stdout`, `stderr` and `exit_code`. |
-| `shell_command` | `command`, `env` | Runs `command` with `/bin/sh -c`. Text a person or an agent wrote, such as `inputs.prompt`, an `issue` input or a step's output, goes in through `env`, as a variable the command reads (`"$PROMPT"`); a command that takes it directly doesn't load, nor does an `env` name with anything but letters, digits and `_`, or starting with a digit. |
+| `shell_command` | `command`, `env`, `writes` | Runs `command` with `/bin/sh -c`. Text a person or an agent wrote, such as `inputs.prompt`, an `issue` input or a step's output, goes in through `env`, as a variable the command reads (`"$PROMPT"`); a command that takes it directly doesn't load, nor does an `env` name with anything but letters, digits and `_`, or starting with a digit. `writes: false` says it doesn't change the run's files, which Bruk checks once it has run (see [Parallel blocks](#parallel-blocks)). |
 | `approval_gate` | `prompt`, `choices` | Waits for a person, in the Inbox and the run view (see [Approval gates](#approval-gates)). |
 | `composite` | `uses`, `with` | Runs a composite, with `with` as its inputs. |
 | `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes` | Runs `steps` again (see below). |
 | `branch` | `cases`, `else` | Runs the steps of the first case whose conditions hold, or `else`'s (see [Branches](#branches)). |
+| `parallel` | `lanes`, `join`, `on_lane_failure` | Runs its lanes' steps at once (see [Parallel blocks](#parallel-blocks)). |
 | `comment_on_issue` | `body` | Comments on the run's issue. |
 | `set_issue_status` | `add_labels`, `remove_labels`, `status` | Changes the run's issue's labels, and its state in the tracker's own words (GitHub: `open`, `closed` or `not_planned`). |
 | `open_pull_request` | `title`, `body`, `draft` | Opens a pull request from the run's branch, titled with the workflow's name and run number when `title` is empty; `draft` goes over Project Settings' **Open pull requests as drafts by default**. Its output is the pull request's address. |
@@ -287,9 +289,68 @@ the failure goes on outwards. Directly in a loop, the branch's steps are the att
 the attempt goes on. A run is held for an agent that only a case's steps use once it takes that
 case, not before (see [Held-back workflows](../workflows/held-runs.md#held-back-workflows)).
 
+### Parallel blocks
+
+A `parallel` block runs its `lanes` at once, each lane's steps in order, and the run goes on after
+it once it's done:
+
+```yaml
+  - kind: parallel
+    id: checks
+    name: Checks
+    join: all
+    on_lane_failure: wait
+    lanes:
+      - id: lint
+        steps:
+          - { kind: shell_command, id: lint, name: Lint, command: npm run lint, writes: false }
+      - id: review
+        steps:
+          - { kind: agent_task, id: review, name: Review, agent: reviewer, prompt: Review the change }
+```
+
+`join` says when it's done: `all` (unless set) once every lane is, and `first` once one lane
+succeeds, when Bruk stops the others. Under `all`, a lane that fails fails the block, and
+`on_lane_failure` says what happens to the other lanes then: `cancel` (unless set) stops them at
+once, and `wait` lets them finish first. Under `first`, the block fails only once every lane has,
+and a block that sets `on_lane_failure` doesn't load. A lane's `id` follows the rule for a case's
+and needs only be unique in its block; a block with no lanes, a lane without an id or two lanes with
+the same id don't load. Blocks nest anywhere: in a loop, a case, a composite or another block's
+lane.
+
+How many steps run at once is the workflow's `max_parallel_steps`, else Project Settings › Agents &
+limits › **Steps at once**, else Settings › General › **Steps at once** (4 unless you change it),
+from 1 to 16. Steps beyond it wait their turn and start in the order the workflow lists them. An
+approval gate waiting for a person takes no slot.
+
+For now a lane only reads the run's files, as every lane works in the same checkout: its agent
+steps run with a `read_only` sandbox (their agent's, else the project's mode), its shell steps say
+`writes: false`, and its module steps are of a type that doesn't write. Validate reports a step in
+a lane that may write, and an `open_pull_request` step in a lane, and Bruk doesn't run the workflow.
+A shell step with `writes: false` is checked once it has run, in a lane or not: if it changed files,
+Bruk puts them back and the step fails ("`lint` changed `src/app.ts` though it says
+`writes: false`"). With other steps running beside it, any of which could have made the change,
+Bruk checks once they've all ended (a step waiting for you before its session opens doesn't count),
+and the last of them to end fails, naming them all ("`src/app.ts` changed while `lint` and
+`review` ran, though they say they don't write"). One that checked out another branch holds the
+run as Frozen (see [Held runs](../workflows/held-runs.md)).
+
+A block gives `status` (`ok` or `failed`) and `lanes`, its lanes' outcome as text to read: a line
+for each lane (`lint: ok, no files changed`), with its last output under it. For each lane it gives
+`lanes.<lane>.status` (`ok`, `failed` or `stopped`) and `lanes.<lane>.output`, its last step's
+output, as well as `.changes` and `.diff`, which stay empty while lanes don't write. A loop's
+`exit_conditions` and a branch's conditions can test `lanes.<lane>.status`. The steps after the
+block also read its lanes' steps, but a step in a lane can't read one in another lane of its block,
+which runs at the same time: Validate reports it. It warns about a step after a `first` block that
+reads a step of one of its lanes, which may have been stopped.
+
+A step that fails in a lane fails its lane, unless an `on_failure:` inside the lane takes the
+failure; the block then fails as `join` says, and its own `on_failure:` takes that (see below). A run
+held while lanes run is held with all of them (see [Held runs](../workflows/held-runs.md#parallel-blocks)).
+
 ### When a step fails
 
-Any step or block (a `composite`, `loop` or `branch` step) can say what runs once it fails, in one form:
+Any step or block (a `composite`, `loop`, `branch` or `parallel` step) can say what runs once it fails, in one form:
 
 ```yaml
   - kind: loop

@@ -143,6 +143,29 @@ pub struct StepSnapshot {
     pub inputs: Vec<StepBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<StepOutputName>,
+    /// The lane of a parallel block it runs in, when it runs in one: its steps run at once with
+    /// the other lanes'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<StepLane>,
+}
+
+/// The lane of a parallel block a step runs in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StepLane {
+    /// The block's place in its workflow (`"checks"`, `"fix_loop/checks"`).
+    pub block: String,
+    /// The lane's id in its block (`"lint"`).
+    pub lane: String,
+}
+
+impl StepLane {
+    pub fn new(block: impl Into<String>, lane: impl Into<String>) -> Self {
+        Self {
+            block: block.into(),
+            lane: lane.into(),
+        }
+    }
 }
 
 impl StepSnapshot {
@@ -159,6 +182,7 @@ impl StepSnapshot {
             duration: None,
             inputs: Vec::new(),
             outputs: Vec::new(),
+            lane: None,
         }
     }
 }
@@ -172,6 +196,7 @@ setters!(StepSnapshot {
     with_duration(duration): some String;
     with_input(inputs): push StepBinding;
     with_output(outputs): push StepOutputName;
+    with_lane(lane): some_exact StepLane;
 });
 
 /// The run open in Bruk's run view.
@@ -207,6 +232,9 @@ pub struct RunSnapshot {
     /// The number of the step it is on, or stopped at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_step: Option<usize>,
+    /// The numbers of the steps that run now: in parallel blocks' lanes, several at once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_steps: Vec<usize>,
     #[serde(default)]
     pub steps: Vec<StepSnapshot>,
 }
@@ -234,6 +262,7 @@ impl RunSnapshot {
             cost_is_estimate: false,
             cost_unreported: false,
             current_step: None,
+            running_steps: Vec::new(),
             steps: Vec::new(),
         }
     }
@@ -252,6 +281,7 @@ setters!(RunSnapshot {
     with_cost_is_estimate(cost_is_estimate): exact bool;
     with_cost_unreported(cost_unreported): exact bool;
     with_current_step(current_step): some_exact usize;
+    with_running_step(running_steps): push usize;
     with_step(steps): push StepSnapshot;
 });
 

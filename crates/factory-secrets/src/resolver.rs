@@ -178,7 +178,10 @@ impl SecretsCache for NoopSecretsCache {
 
 /// Per-workflow-run secret cache. Cleared and zeroized immediately when suspending at an
 /// `ApprovalGate` so credentials do not sit in RAM while waiting for human review (§4).
-#[derive(Debug, Default)]
+///
+/// A step that runs beside others (BRUK-175) works with a copy, which the run takes back
+/// ([`RunSecretsCache::absorb`]) once the step ends.
+#[derive(Debug, Default, Clone)]
 pub struct RunSecretsCache {
     generation: u64,
     values: BTreeMap<SecretId, SecretString>,
@@ -191,6 +194,16 @@ impl RunSecretsCache {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// Takes in what a copy of this cache resolved since it was made: of the newer generation,
+    /// only that generation's values are kept.
+    pub fn absorb(&mut self, other: RunSecretsCache) {
+        if other.generation > self.generation {
+            *self = other;
+        } else if other.generation == self.generation {
+            self.values.extend(other.values);
+        }
     }
 }
 

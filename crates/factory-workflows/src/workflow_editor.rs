@@ -13,10 +13,11 @@ use crate::{
     definitions::{
         AgentDef, AgentModels, AgentTaskStepDef, ApprovalGateStepDef, BranchCaseDef, BranchNodeDef,
         BrukCatalog, CaseWhen, CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef,
-        ConditionDef, DefinitionOrigin, DiagnosticSeverity, ELSE_CASE, FailStepDef, LoopNodeDef,
-        ModuleStepDef, OpenPullRequestStepDef, ResolvedAgent, SetIssueStatusStepDef,
-        ShellCommandStepDef, SubagentProblem, TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec,
-        WorkflowNodeDef, invalid_branch_cases, invalid_module_steps, invalid_step_ids,
+        ConditionDef, DefinitionOrigin, DiagnosticSeverity, ELSE_CASE, FailStepDef, JoinMode,
+        LaneDef, LaneFailure, LoopNodeDef, ModuleStepDef, OpenPullRequestStepDef, ParallelNodeDef,
+        ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef, SubagentProblem,
+        TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef, invalid_branch_cases,
+        invalid_module_steps, invalid_parallel_blocks, invalid_step_ids,
     },
     graph::{BlockKind, DiagramHandler, DiagramItem, GraphProblem, WorkflowDiagram, WorkflowGraph},
     shell_safety::{ShellStepProblem, workflow_shell_step_problems},
@@ -70,6 +71,9 @@ pub enum StepTypeKind {
     /// A branch (BRUK-173), which runs the steps of the first of its cases that holds. Added from
     /// the palette, it's a branch block; a branch inside a block shows as a step of this kind.
     Branch,
+    /// A parallel block (BRUK-175), which runs its lanes of steps at once. Added from the palette,
+    /// it's a parallel block; one inside a block shows as a step of this kind.
+    Parallel,
     /// A `fail` step (BRUK-170), which fails on purpose with its message.
     Fail,
     ApprovalGate,
@@ -92,6 +96,7 @@ impl StepTypeKind {
         Self::AntigravityTask,
         Self::Loop,
         Self::Branch,
+        Self::Parallel,
         Self::Fail,
         Self::ApprovalGate,
         Self::ShellCommand,
@@ -104,9 +109,12 @@ impl StepTypeKind {
     pub fn category(self) -> PaletteCategory {
         match self {
             Self::ClaudeTask | Self::CodexTask | Self::AntigravityTask => PaletteCategory::Agents,
-            Self::Loop | Self::Branch | Self::Fail | Self::ApprovalGate | Self::ShellCommand => {
-                PaletteCategory::Control
-            }
+            Self::Loop
+            | Self::Branch
+            | Self::Parallel
+            | Self::Fail
+            | Self::ApprovalGate
+            | Self::ShellCommand => PaletteCategory::Control,
             Self::CompositeFixUntilTestsPass | Self::CompositeReviewAndOpenPr => {
                 PaletteCategory::Composites
             }
@@ -122,6 +130,7 @@ impl StepTypeKind {
             Self::AntigravityTask => "Antigravity task",
             Self::Loop => "Loop",
             Self::Branch => "Branch",
+            Self::Parallel => "Parallel",
             Self::Fail => "Fail",
             Self::ApprovalGate => "Approval gate",
             Self::ShellCommand => "Shell command",
@@ -140,6 +149,7 @@ impl StepTypeKind {
             Self::AntigravityTask => "Antigravity in the project",
             Self::Loop => "Repeat steps until a check passes",
             Self::Branch => "Run one set of steps or another",
+            Self::Parallel => "Run lanes of steps at once",
             Self::Fail => "Fails with a message",
             Self::ApprovalGate => "Waits for a person",
             Self::ShellCommand => "Allow-listed commands only",
@@ -159,6 +169,7 @@ impl StepTypeKind {
             Self::AntigravityTask => Some("Ag"),
             Self::Loop => None,
             Self::Branch => Some("Br"),
+            Self::Parallel => Some("Pa"),
             Self::Fail => Some("Fl"),
             Self::ApprovalGate => Some("Ap"),
             Self::ShellCommand => Some("Sh"),
@@ -183,6 +194,7 @@ impl StepTypeKind {
             Self::AntigravityTask => "Antigravity",
             Self::Loop => "Loop",
             Self::Branch => "Branch",
+            Self::Parallel => "Parallel",
             Self::Fail => "Fail",
             Self::ApprovalGate => "You",
             Self::ShellCommand => "Shell · npm test",
@@ -201,6 +213,7 @@ impl StepTypeKind {
             Self::AntigravityTask => "wfe-palette-antigravity-task",
             Self::Loop => "wfe-palette-loop",
             Self::Branch => "wfe-palette-branch",
+            Self::Parallel => "wfe-palette-parallel",
             Self::Fail => "wfe-palette-fail",
             Self::ApprovalGate => "wfe-palette-approval-gate",
             Self::ShellCommand => "wfe-palette-shell-command",
@@ -259,6 +272,10 @@ pub struct EditorStep {
     /// For a module step (`StepTypeKind::ModuleStep`): its step type and inputs.
     #[serde(default)]
     pub module_step: Option<EditorModuleStep>,
+    /// For a shell command: it says it doesn't change the run's files (`writes: false`), so it
+    /// can run in a parallel block's lane (BRUK-175).
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl EditorStep {
@@ -269,6 +286,7 @@ impl EditorStep {
             // Saved as a placeholder command; it is a loop all the same.
             StepTypeKind::Loop => Some(factory_module_api::steps::StepKind::Loop),
             StepTypeKind::Branch => Some(factory_module_api::steps::StepKind::Branch),
+            StepTypeKind::Parallel => Some(factory_module_api::steps::StepKind::Parallel),
             _ => editor_step_to_workflow_node(self).step_kind(),
         }
     }
@@ -493,6 +511,51 @@ impl EditorBranchBlock {
     }
 }
 
+/// One of a parallel block's lanes (BRUK-175): its id and the steps it runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorLane {
+    /// Unique within its block; `{{ steps.<block>.lanes.<lane>.status }}` names it by it.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub steps: Vec<EditorStep>,
+}
+
+/// Visual parallel block (BRUK-175): its lanes side by side, and when it's done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorParallelBlock {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub join: JoinMode,
+    /// What a lane that fails does to the others, under `join: all`; `None` for the default
+    /// (stop them).
+    #[serde(default)]
+    pub on_lane_failure: Option<LaneFailure>,
+    pub lanes: Vec<EditorLane>,
+}
+
+impl EditorParallelBlock {
+    /// Its steps, its lanes' in order.
+    pub fn steps(&self) -> impl Iterator<Item = &EditorStep> {
+        self.lanes.iter().flat_map(|lane| lane.steps.iter())
+    }
+
+    /// Its lists of steps, to change: its lanes'.
+    fn step_lists_mut(&mut self) -> impl Iterator<Item = &mut Vec<EditorStep>> {
+        self.lanes.iter_mut().map(|lane| &mut lane.steps)
+    }
+
+    /// When it's done, as its card says it.
+    pub fn joins_when(&self) -> &'static str {
+        match (self.join, self.on_lane_failure) {
+            (JoinMode::All, Some(LaneFailure::Wait)) => "all lanes, each to its end",
+            (JoinMode::All, _) => "all lanes",
+            (JoinMode::First, _) => "first lane to succeed",
+        }
+    }
+}
+
 /// Top-level node in the visual workflow spine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -501,6 +564,8 @@ pub enum EditorNode {
     Loop(EditorLoopBlock),
     /// A branch block (BRUK-173).
     Branch(EditorBranchBlock),
+    /// A parallel block (BRUK-175).
+    Parallel(EditorParallelBlock),
 }
 
 impl EditorNode {
@@ -510,6 +575,7 @@ impl EditorNode {
             Self::Step(step) => vec![step],
             Self::Loop(block) => block.steps.iter().collect(),
             Self::Branch(block) => block.steps().collect(),
+            Self::Parallel(block) => block.steps().collect(),
         }
     }
 }
@@ -539,6 +605,15 @@ pub enum SpineItem<'d> {
         /// What runs once it fails.
         on_failure: Option<DiagramHandler>,
     },
+    /// A parallel block (BRUK-175), its lanes side by side.
+    Parallel {
+        block: &'d EditorParallelBlock,
+        /// Each lane's steps, in the order its block draws them, each with its `on_failure:`
+        /// handler.
+        lanes: Vec<Vec<(&'d EditorStep, Option<DiagramHandler>)>>,
+        /// What runs once it fails.
+        on_failure: Option<DiagramHandler>,
+    },
 }
 
 impl SpineItem<'_> {
@@ -547,7 +622,8 @@ impl SpineItem<'_> {
         match self {
             Self::Step { on_failure, .. }
             | Self::Loop { on_failure, .. }
-            | Self::Branch { on_failure, .. } => on_failure.as_ref(),
+            | Self::Branch { on_failure, .. }
+            | Self::Parallel { on_failure, .. } => on_failure.as_ref(),
         }
     }
 }
@@ -562,6 +638,8 @@ pub enum EditorSelection {
     Loop(String),
     /// A branch block, by its id (BRUK-173).
     Branch(String),
+    /// A parallel block, by its id (BRUK-175).
+    Parallel(String),
 }
 
 /// Recorded revision entry shown in the Version History drawer.
@@ -702,6 +780,7 @@ impl WorkflowEditorDocument {
                     skills: Vec::new(),
                     mcp: Vec::new(),
                     module_step: None,
+                    read_only: false,
                 }),
                 EditorNode::Loop(EditorLoopBlock {
                     id: "loop-fix-tests".to_owned(),
@@ -731,6 +810,7 @@ impl WorkflowEditorDocument {
                             skills: Vec::new(),
                             mcp: Vec::new(),
                             module_step: None,
+                            read_only: false,
                         },
                         EditorStep {
                             id: "step-run-tests".to_owned(),
@@ -744,6 +824,7 @@ impl WorkflowEditorDocument {
                             skills: Vec::new(),
                             mcp: Vec::new(),
                             module_step: None,
+                            read_only: false,
                         },
                     ],
                 }),
@@ -759,6 +840,7 @@ impl WorkflowEditorDocument {
                     skills: Vec::new(),
                     mcp: Vec::new(),
                     module_step: None,
+                    read_only: false,
                 }),
                 EditorNode::Step(EditorStep {
                     id: "step-open-pr".to_owned(),
@@ -772,6 +854,7 @@ impl WorkflowEditorDocument {
                     skills: Vec::new(),
                     mcp: Vec::new(),
                     module_step: None,
+                    read_only: false,
                 }),
                 EditorNode::Step(EditorStep {
                     id: "step-comment-issue".to_owned(),
@@ -785,6 +868,7 @@ impl WorkflowEditorDocument {
                     skills: Vec::new(),
                     mcp: Vec::new(),
                     module_step: None,
+                    read_only: false,
                 }),
             ],
             selected: EditorSelection::Loop("loop-fix-tests".to_owned()),
@@ -856,6 +940,7 @@ impl WorkflowEditorDocument {
                         skills: Vec::new(),
                         mcp: Vec::new(),
                         module_step: None,
+                        read_only: false,
                     }));
                 }
                 WorkflowStepGroup::Loop { title, steps, .. } => {
@@ -881,6 +966,7 @@ impl WorkflowEditorDocument {
                             skills: Vec::new(),
                             mcp: Vec::new(),
                             module_step: None,
+                            read_only: false,
                         });
                     }
                     let exit_step_id = inner_steps
@@ -944,6 +1030,37 @@ impl WorkflowEditorDocument {
                         }
                     }
                     nodes.push(EditorNode::Branch(block));
+                }
+                WorkflowStepGroup::Parallel { title, lanes } => {
+                    let block_id = format!("parallel-{counter}");
+                    counter += 1;
+                    let lanes = lanes
+                        .iter()
+                        .map(|lane| EditorLane {
+                            id: lane.label.clone(),
+                            steps: lane
+                                .steps
+                                .iter()
+                                .map(|child| {
+                                    let mut step = palette_step(
+                                        format!("step-{counter}"),
+                                        infer_step_kind(&child.actor, &child.name),
+                                    );
+                                    counter += 1;
+                                    step.name = child.name.clone();
+                                    step.actor_badge = child.actor.clone();
+                                    step
+                                })
+                                .collect(),
+                        })
+                        .collect();
+                    nodes.push(EditorNode::Parallel(EditorParallelBlock {
+                        id: block_id,
+                        name: title.clone(),
+                        join: JoinMode::All,
+                        on_lane_failure: None,
+                        lanes,
+                    }));
                 }
             }
         }
@@ -1035,7 +1152,16 @@ impl WorkflowEditorDocument {
             .collect();
         let mut seen_steps: BTreeMap<String, usize> = BTreeMap::new();
         let mut seen_loops: BTreeMap<String, usize> = BTreeMap::new();
+        let blocks: Vec<&EditorParallelBlock> = self
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                EditorNode::Parallel(block) => Some(block),
+                _ => None,
+            })
+            .collect();
         let mut seen_branches: BTreeMap<String, usize> = BTreeMap::new();
+        let mut seen_blocks: BTreeMap<String, usize> = BTreeMap::new();
         let nth = |seen: &mut BTreeMap<String, usize>, id: &str| {
             let count = seen.entry(id.to_owned()).or_default();
             *count += 1;
@@ -1095,6 +1221,31 @@ impl WorkflowEditorDocument {
                     continue;
                 }
             }
+            if let DiagramItem::Block(diagram_block) = item
+                && let BlockKind::Parallel { .. } = diagram_block.kind
+            {
+                let id = item.path().id().unwrap_or_default();
+                let n = nth(&mut seen_blocks, id);
+                if let Some(block) = blocks.iter().copied().filter(|b| b.id == id).nth(n) {
+                    spine.push(SpineItem::Parallel {
+                        block,
+                        lanes: diagram_block
+                            .rows
+                            .iter()
+                            .map(|row| {
+                                row.iter()
+                                    .filter_map(|item| {
+                                        step_for(item)
+                                            .map(|step| (step, item.on_failure().cloned()))
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                        on_failure: diagram_block.on_failure.clone(),
+                    });
+                    continue;
+                }
+            }
             if let Some(step) = step_for(item) {
                 spine.push(SpineItem::Step {
                     step,
@@ -1124,6 +1275,9 @@ impl WorkflowEditorDocument {
                     num += 1;
                 }
                 EditorNode::Branch(block) => {
+                    num += block.steps().count() as u32;
+                }
+                EditorNode::Parallel(block) => {
                     num += block.steps().count() as u32;
                 }
                 EditorNode::Loop(block) => {
@@ -1159,6 +1313,7 @@ impl WorkflowEditorDocument {
         match &self.selected {
             EditorSelection::Loop(_) => Some(StepTypeKind::Loop),
             EditorSelection::Branch(_) => Some(StepTypeKind::Branch),
+            EditorSelection::Parallel(_) => Some(StepTypeKind::Parallel),
             EditorSelection::Step(step_id) => self.find_step(step_id).map(|s| s.kind),
             EditorSelection::Inputs => None,
         }
@@ -1181,6 +1336,15 @@ impl WorkflowEditorDocument {
                     }
                 }
                 EditorNode::Branch(block) => {
+                    if let Some(step) = block
+                        .step_lists_mut()
+                        .flat_map(|steps| steps.iter_mut())
+                        .find(|s| s.id == step_id)
+                    {
+                        return Some(step);
+                    }
+                }
+                EditorNode::Parallel(block) => {
                     if let Some(step) = block
                         .step_lists_mut()
                         .flat_map(|steps| steps.iter_mut())
@@ -1214,6 +1378,20 @@ impl WorkflowEditorDocument {
     pub fn find_branch_mut(&mut self, branch_id: &str) -> Option<&mut EditorBranchBlock> {
         self.nodes.iter_mut().find_map(|node| match node {
             EditorNode::Branch(block) if block.id == branch_id => Some(block),
+            _ => None,
+        })
+    }
+
+    pub fn find_parallel(&self, block_id: &str) -> Option<&EditorParallelBlock> {
+        self.nodes.iter().find_map(|node| match node {
+            EditorNode::Parallel(block) if block.id == block_id => Some(block),
+            _ => None,
+        })
+    }
+
+    pub fn find_parallel_mut(&mut self, block_id: &str) -> Option<&mut EditorParallelBlock> {
+        self.nodes.iter_mut().find_map(|node| match node {
+            EditorNode::Parallel(block) if block.id == block_id => Some(block),
             _ => None,
         })
     }
@@ -1280,6 +1458,7 @@ impl WorkflowEditorDocument {
                         skills: Vec::new(),
                         mcp: Vec::new(),
                         module_step: None,
+                        read_only: false,
                     },
                     EditorStep {
                         id: step_b_id,
@@ -1293,6 +1472,7 @@ impl WorkflowEditorDocument {
                         skills: Vec::new(),
                         mcp: Vec::new(),
                         module_step: None,
+                        read_only: false,
                     },
                 ],
             }));
@@ -1338,6 +1518,39 @@ impl WorkflowEditorDocument {
             return branch_id;
         }
 
+        if kind == StepTypeKind::Parallel {
+            let block_id = format!("parallel-{id_num}");
+            // It starts with two lanes of checks that only read the run's files, as lanes can
+            // for now.
+            let check = |id: String, name: &str, command: &str| {
+                let mut step = palette_step(id, StepTypeKind::ShellCommand);
+                step.name = name.to_owned();
+                step.detail = command.to_owned();
+                step.actor_badge = format!("Shell · {command}");
+                step.read_only = true;
+                step
+            };
+            self.nodes.push(EditorNode::Parallel(EditorParallelBlock {
+                id: block_id.clone(),
+                name: "Check at once".to_owned(),
+                join: JoinMode::All,
+                on_lane_failure: None,
+                lanes: vec![
+                    EditorLane {
+                        id: "lint".to_owned(),
+                        steps: vec![check(format!("step-{id_num}-a"), "Lint", "npm run lint")],
+                    },
+                    EditorLane {
+                        id: "test".to_owned(),
+                        steps: vec![check(format!("step-{id_num}-b"), "Test", "npm test")],
+                    },
+                ],
+            }));
+            self.selected = EditorSelection::Parallel(block_id.clone());
+            self.has_unsaved_changes = true;
+            return block_id;
+        }
+
         let step_id = format!("step-{id_num}");
         self.nodes
             .push(EditorNode::Step(palette_step(step_id.clone(), kind)));
@@ -1354,7 +1567,10 @@ impl WorkflowEditorDocument {
         case: Option<usize>,
         kind: StepTypeKind,
     ) -> Option<String> {
-        if matches!(kind, StepTypeKind::Loop | StepTypeKind::Branch) {
+        if matches!(
+            kind,
+            StepTypeKind::Loop | StepTypeKind::Branch | StepTypeKind::Parallel
+        ) {
             return None;
         }
         let id_num = self.next_id_counter;
@@ -1369,6 +1585,123 @@ impl WorkflowEditorDocument {
         self.selected = EditorSelection::Step(step_id.clone());
         self.has_unsaved_changes = true;
         Some(step_id)
+    }
+
+    /// Adds a step of `kind` at the end of the lane of place `lane` (from 0) of the parallel
+    /// block `block_id`, and selects it. A shell command added there says it doesn't change the
+    /// run's files, as lanes can only read them for now.
+    pub fn add_parallel_step(
+        &mut self,
+        block_id: &str,
+        lane: usize,
+        kind: StepTypeKind,
+    ) -> Option<String> {
+        if matches!(
+            kind,
+            StepTypeKind::Loop | StepTypeKind::Branch | StepTypeKind::Parallel
+        ) {
+            return None;
+        }
+        let id_num = self.next_id_counter;
+        let block = self.find_parallel_mut(block_id)?;
+        let steps = &mut block.lanes.get_mut(lane)?.steps;
+        let step_id = format!("step-{id_num}");
+        let mut step = palette_step(step_id.clone(), kind);
+        step.read_only = kind == StepTypeKind::ShellCommand;
+        steps.push(step);
+        self.next_id_counter += 1;
+        self.selected = EditorSelection::Step(step_id.clone());
+        self.has_unsaved_changes = true;
+        Some(step_id)
+    }
+
+    pub fn set_parallel_name(&mut self, block_id: &str, name: &str) {
+        if let Some(block) = self.find_parallel_mut(block_id)
+            && block.name != name
+        {
+            block.name = name.to_owned();
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Sets when the parallel block is done. Under `join: first`, a lane that fails doesn't stop
+    /// the others, so what it says for that goes.
+    pub fn set_parallel_join(&mut self, block_id: &str, join: JoinMode) {
+        if let Some(block) = self.find_parallel_mut(block_id)
+            && block.join != join
+        {
+            block.join = join;
+            if join != JoinMode::All {
+                block.on_lane_failure = None;
+            }
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Sets what a lane that fails does to the others, under `join: all`: `Cancel` is the
+    /// default, and saves as nothing.
+    pub fn set_parallel_lane_failure(&mut self, block_id: &str, on_lane_failure: LaneFailure) {
+        let value = (on_lane_failure != LaneFailure::Cancel).then_some(on_lane_failure);
+        if let Some(block) = self.find_parallel_mut(block_id)
+            && block.join == JoinMode::All
+            && block.on_lane_failure != value
+        {
+            block.on_lane_failure = value;
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Adds a lane after the block's others, with an id none of them has and no steps.
+    pub fn add_parallel_lane(&mut self, block_id: &str) {
+        let Some(block) = self.find_parallel_mut(block_id) else {
+            return;
+        };
+        let id = (block.lanes.len() + 1..)
+            .map(|n| format!("lane-{n}"))
+            .find(|id| block.lanes.iter().all(|lane| lane.id != *id))
+            .unwrap_or_default();
+        block.lanes.push(EditorLane {
+            id,
+            steps: Vec::new(),
+        });
+        self.has_unsaved_changes = true;
+    }
+
+    /// Removes the block's lane of place `index` (from 0), steps and all; a block keeps at least
+    /// one.
+    pub fn remove_parallel_lane(&mut self, block_id: &str, index: usize) {
+        if let Some(block) = self.find_parallel_mut(block_id)
+            && block.lanes.len() > 1
+            && index < block.lanes.len()
+        {
+            block.lanes.remove(index);
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Sets the id of the block's lane of place `index`.
+    pub fn set_parallel_lane_id(&mut self, block_id: &str, index: usize, id: &str) {
+        let id = id.trim();
+        if let Some(lane) = self
+            .find_parallel_mut(block_id)
+            .and_then(|block| block.lanes.get_mut(index))
+            && lane.id != id
+        {
+            lane.id = id.to_owned();
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Sets whether the shell step `step_id` says it doesn't change the run's files
+    /// (`writes: false`, BRUK-175).
+    pub fn set_step_read_only(&mut self, step_id: &str, read_only: bool) {
+        if let Some(step) = self.find_step_mut(step_id)
+            && step.kind == StepTypeKind::ShellCommand
+            && step.read_only != read_only
+        {
+            step.read_only = read_only;
+            self.has_unsaved_changes = true;
+        }
     }
 
     pub fn set_branch_name(&mut self, branch_id: &str, name: &str) {
@@ -1590,6 +1923,15 @@ impl WorkflowEditorDocument {
                 }
                 true
             }
+            // So may a lane: it is done at once.
+            EditorNode::Parallel(block) => {
+                for steps in block.step_lists_mut() {
+                    let before = steps.len();
+                    steps.retain(|s| s.id != step_id);
+                    removed |= steps.len() != before;
+                }
+                true
+            }
         });
         if removed {
             self.has_unsaved_changes = true;
@@ -1600,6 +1942,7 @@ impl WorkflowEditorDocument {
                     EditorNode::Step(s) => EditorSelection::Step(s.id.clone()),
                     EditorNode::Loop(l) => EditorSelection::Loop(l.id.clone()),
                     EditorNode::Branch(b) => EditorSelection::Branch(b.id.clone()),
+                    EditorNode::Parallel(b) => EditorSelection::Parallel(b.id.clone()),
                 })
                 .unwrap_or(EditorSelection::Inputs);
         }
@@ -1792,6 +2135,14 @@ impl WorkflowEditorDocument {
                         issues.push(format!("Branch '{}' has no cases.", block.name));
                     }
                 }
+                EditorNode::Parallel(block) => {
+                    if block.name.trim().is_empty() {
+                        issues.push("Every parallel block must have a name.".to_owned());
+                    }
+                    if block.lanes.is_empty() {
+                        issues.push(format!("Parallel block '{}' has no lanes.", block.name));
+                    }
+                }
                 EditorNode::Loop(block) => {
                     if block.name.trim().is_empty() {
                         issues.push("Every loop block must have a name.".to_owned());
@@ -1836,6 +2187,11 @@ impl WorkflowEditorDocument {
             invalid_branch_cases(&workflow.nodes)
                 .into_iter()
                 .map(|(id, reason)| as_sentence(&format!("branch '{id}' {reason}"))),
+        );
+        issues.extend(
+            invalid_parallel_blocks(&workflow.nodes)
+                .into_iter()
+                .map(|(id, reason)| as_sentence(&format!("parallel block '{id}' {reason}"))),
         );
         issues.extend(invalid_module_steps(&workflow.nodes).into_iter().map(|(id, uses)| {
             format!(
@@ -1976,6 +2332,32 @@ impl WorkflowEditorDocument {
                         cases,
                     });
                 }
+                EditorNode::Parallel(block) => {
+                    let lanes = block
+                        .lanes
+                        .iter()
+                        .map(|lane| WorkflowCasePreview {
+                            label: lane.id.clone(),
+                            steps: lane
+                                .steps
+                                .iter()
+                                .map(|step| {
+                                    let step = WorkflowStepPreview {
+                                        number: num,
+                                        name: step.name.clone(),
+                                        actor: step.actor_badge.clone(),
+                                    };
+                                    num += 1;
+                                    step
+                                })
+                                .collect(),
+                        })
+                        .collect();
+                    groups.push(WorkflowStepGroup::Parallel {
+                        title: block.name.clone(),
+                        lanes,
+                    });
+                }
             }
         }
         groups
@@ -2063,6 +2445,29 @@ impl WorkflowEditorDocument {
                         else_steps: branch.else_steps.as_deref().map(steps),
                     }));
                 }
+                WorkflowNodeDef::Parallel(block) => {
+                    if default_selection.is_none() {
+                        default_selection = Some(EditorSelection::Parallel(block.id.clone()));
+                    }
+                    nodes.push(EditorNode::Parallel(EditorParallelBlock {
+                        id: block.id.clone(),
+                        name: block.name.clone(),
+                        join: block.join,
+                        on_lane_failure: block.on_lane_failure,
+                        lanes: block
+                            .lanes
+                            .iter()
+                            .map(|lane| EditorLane {
+                                id: lane.id.clone(),
+                                steps: lane
+                                    .steps
+                                    .iter()
+                                    .map(|child| editor_step_from_node(child, catalog))
+                                    .collect(),
+                            })
+                            .collect(),
+                    }));
+                }
                 other => {
                     let step = editor_step_from_node(other, catalog);
                     if default_selection.is_none() {
@@ -2133,11 +2538,12 @@ impl WorkflowEditorDocument {
                 None => editor_node_to_workflow_node(node),
             })
             .collect();
-        let (inputs, max_concurrent_subagents) = loaded
+        let (inputs, max_concurrent_subagents, max_parallel_steps) = loaded
             .map(|loaded| {
                 (
                     loaded.workflow.inputs.clone(),
                     loaded.workflow.max_concurrent_subagents,
+                    loaded.workflow.max_parallel_steps,
                 )
             })
             .unwrap_or_default();
@@ -2151,6 +2557,7 @@ impl WorkflowEditorDocument {
             max_concurrent_subagents,
             has_triggers: false,
             origin: self.origin.clone().unwrap_or_default(),
+            max_parallel_steps,
         }
     }
 
@@ -2171,6 +2578,7 @@ impl WorkflowEditorDocument {
             skills: Vec::new(),
             mcp: Vec::new(),
             module_step: None,
+            read_only: false,
         }));
         self.selected = EditorSelection::Step(step_id.clone());
         self.has_unsaved_changes = true;
@@ -2208,6 +2616,7 @@ impl WorkflowEditorDocument {
             skills: Vec::new(),
             mcp: Vec::new(),
             module_step: None,
+            read_only: false,
         }));
         self.selected = EditorSelection::Step(step_id.clone());
         self.has_unsaved_changes = true;
@@ -2235,6 +2644,7 @@ impl WorkflowEditorDocument {
                 uses: step_type.uses.clone(),
                 with: BTreeMap::new(),
             }),
+            read_only: false,
         }));
         self.selected = EditorSelection::Step(step_id.clone());
         self.has_unsaved_changes = true;
@@ -2603,6 +3013,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
                 skills: step.skills.clone(),
                 mcp: step.mcp.clone(),
                 module_step: None,
+                read_only: false,
             }
         }
         WorkflowNodeDef::ShellCommand(step) => {
@@ -2623,6 +3034,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
                 skills: Vec::new(),
                 mcp: Vec::new(),
                 module_step: None,
+                read_only: !step.writes(),
             }
         }
         WorkflowNodeDef::ApprovalGate(step) => EditorStep {
@@ -2637,6 +3049,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             skills: Vec::new(),
             mcp: Vec::new(),
             module_step: None,
+            read_only: false,
         },
         WorkflowNodeDef::Composite(step) => {
             let comp = catalog.resolve_composite(&step.uses);
@@ -2660,6 +3073,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
                 skills: Vec::new(),
                 mcp: Vec::new(),
                 module_step: None,
+                read_only: false,
             }
         }
         WorkflowNodeDef::CommentOnIssue(step) => EditorStep {
@@ -2674,6 +3088,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             skills: Vec::new(),
             mcp: Vec::new(),
             module_step: None,
+            read_only: false,
         },
         WorkflowNodeDef::SetIssueStatus(step) => EditorStep {
             id: step.id.clone(),
@@ -2687,6 +3102,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             skills: Vec::new(),
             mcp: Vec::new(),
             module_step: None,
+            read_only: false,
         },
         WorkflowNodeDef::OpenPullRequest(step) => EditorStep {
             id: step.id.clone(),
@@ -2700,6 +3116,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             skills: Vec::new(),
             mcp: Vec::new(),
             module_step: None,
+            read_only: false,
         },
         WorkflowNodeDef::Fail(step) => EditorStep {
             id: step.id.clone(),
@@ -2713,6 +3130,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             skills: Vec::new(),
             mcp: Vec::new(),
             module_step: None,
+            read_only: false,
         },
         WorkflowNodeDef::ModuleStep(step) => EditorStep {
             id: step.id.clone(),
@@ -2729,6 +3147,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
                 uses: step.uses.clone(),
                 with: step.with.clone(),
             }),
+            read_only: false,
         },
         WorkflowNodeDef::Loop(lp) => EditorStep {
             id: lp.id.clone(),
@@ -2742,6 +3161,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             skills: Vec::new(),
             mcp: Vec::new(),
             module_step: None,
+            read_only: false,
         },
         // A branch inside a block shows as a step, kept as it is when saved.
         WorkflowNodeDef::Branch(branch) => EditorStep {
@@ -2756,6 +3176,22 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             skills: Vec::new(),
             mcp: Vec::new(),
             module_step: None,
+            read_only: false,
+        },
+        // So does a parallel block (BRUK-175).
+        WorkflowNodeDef::Parallel(block) => EditorStep {
+            id: block.id.clone(),
+            name: block.name.clone(),
+            kind: StepTypeKind::Parallel,
+            actor_badge: "Parallel".to_owned(),
+            subtitle: None,
+            detail: String::new(),
+            agent_ref: None,
+            composite_ref: None,
+            skills: Vec::new(),
+            mcp: Vec::new(),
+            module_step: None,
+            read_only: false,
         },
     }
 }
@@ -2786,6 +3222,7 @@ fn editor_node_id(node: &EditorNode) -> &str {
         EditorNode::Step(step) => &step.id,
         EditorNode::Loop(lp) => &lp.id,
         EditorNode::Branch(branch) => &branch.id,
+        EditorNode::Parallel(block) => &block.id,
     }
 }
 
@@ -2822,6 +3259,7 @@ fn rename_workflow_node(node: &mut WorkflowNodeDef, name: &str) {
         WorkflowNodeDef::Fail(s) => &mut s.name,
         WorkflowNodeDef::ModuleStep(s) => &mut s.name,
         WorkflowNodeDef::Branch(s) => &mut s.name,
+        WorkflowNodeDef::Parallel(s) => &mut s.name,
     };
     *slot = name.to_owned();
 }
@@ -2867,8 +3305,24 @@ fn merge_editor_node(node: &EditorNode, loaded: &LoadedWorkflow) -> WorkflowNode
             merged.else_steps = branch.else_steps.as_deref().map(merge);
             WorkflowNodeDef::Branch(merged)
         }
+        (EditorNode::Parallel(block), Some(WorkflowNodeDef::Parallel(source_block))) => {
+            let WorkflowNodeDef::Parallel(mut merged) = editor_node_to_workflow_node(node) else {
+                unreachable!("an editor parallel block converts to a parallel block");
+            };
+            merged.on_failure.clone_from(&source_block.on_failure);
+            for (lane, edited) in merged.lanes.iter_mut().zip(&block.lanes) {
+                lane.steps = edited
+                    .steps
+                    .iter()
+                    .map(|step| merge_editor_step(step, loaded))
+                    .collect();
+            }
+            WorkflowNodeDef::Parallel(merged)
+        }
         (EditorNode::Step(step), _) => merge_editor_step(step, loaded),
-        (EditorNode::Loop(_) | EditorNode::Branch(_), _) => editor_node_to_workflow_node(node),
+        (EditorNode::Loop(_) | EditorNode::Branch(_) | EditorNode::Parallel(_), _) => {
+            editor_node_to_workflow_node(node)
+        }
     }
 }
 
@@ -2884,6 +3338,7 @@ fn merge_editor_step(step: &EditorStep, loaded: &LoadedWorkflow) -> WorkflowNode
     // new name.
     if (step.kind == StepTypeKind::Loop && matches!(source, WorkflowNodeDef::Loop(_)))
         || (step.kind == StepTypeKind::Branch && matches!(source, WorkflowNodeDef::Branch(_)))
+        || (step.kind == StepTypeKind::Parallel && matches!(source, WorkflowNodeDef::Parallel(_)))
     {
         let mut kept = source.clone();
         rename_workflow_node(&mut kept, &step.name);
@@ -2968,6 +3423,25 @@ fn editor_node_to_workflow_node(node: &EditorNode) -> WorkflowNodeDef {
                 on_failure: None,
             })
         }
+        EditorNode::Parallel(block) => WorkflowNodeDef::Parallel(ParallelNodeDef {
+            id: block.id.clone(),
+            name: block.name.clone(),
+            join: block.join,
+            on_lane_failure: block.on_lane_failure,
+            lanes: block
+                .lanes
+                .iter()
+                .map(|lane| LaneDef {
+                    id: lane.id.trim().to_owned(),
+                    steps: lane
+                        .steps
+                        .iter()
+                        .map(editor_step_to_workflow_node)
+                        .collect(),
+                })
+                .collect(),
+            on_failure: None,
+        }),
     }
 }
 
@@ -3027,6 +3501,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             command: step.detail.clone(),
             env: BTreeMap::new(),
             on_failure: None,
+            writes: step.read_only.then_some(false),
         }),
         StepTypeKind::ApprovalGate => WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
             id: step.id.clone(),
@@ -3107,6 +3582,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             command: step.detail.clone(),
             env: BTreeMap::new(),
             on_failure: None,
+            writes: None,
         }),
         // A branch shown as a step keeps what it was when saved; one that wasn't is a branch with
         // one case and no steps, which does nothing.
@@ -3115,6 +3591,19 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             name: step.name.clone(),
             cases: vec![BranchCaseDef::default()],
             else_steps: None,
+            on_failure: None,
+        }),
+        // So does a parallel block (BRUK-175): one that wasn't is a block with one lane and no
+        // steps, which does nothing.
+        StepTypeKind::Parallel => WorkflowNodeDef::Parallel(ParallelNodeDef {
+            id: step.id.clone(),
+            name: step.name.clone(),
+            join: JoinMode::All,
+            on_lane_failure: None,
+            lanes: vec![LaneDef {
+                id: "lane-1".to_owned(),
+                steps: Vec::new(),
+            }],
             on_failure: None,
         }),
     }
@@ -3134,6 +3623,7 @@ fn palette_step(id: String, kind: StepTypeKind) -> EditorStep {
         skills: Vec::new(),
         mcp: Vec::new(),
         module_step: None,
+        read_only: false,
     }
 }
 
@@ -3276,6 +3766,7 @@ mod tests {
             max_concurrent_subagents: None,
             has_triggers: false,
             origin: DefinitionOrigin::BuiltIn,
+            max_parallel_steps: None,
         }
     }
 
@@ -3289,6 +3780,7 @@ mod tests {
             command: "printf '%s' \"$PROMPT\"".to_owned(),
             env: env.clone(),
             on_failure: None,
+            writes: None,
         })]);
         let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
 
@@ -3425,6 +3917,7 @@ steps:
                 ),
                 SpineItem::Step { step, .. } => step.id.clone(),
                 SpineItem::Loop { block, .. } => block.id.clone(),
+                SpineItem::Parallel { block, .. } => block.id.clone(),
             })
             .collect();
         assert_eq!(drawn, ["check", "route: ship | fix | ask", "after"]);
@@ -3441,6 +3934,7 @@ steps:
             command: "make".to_owned(),
             env: BTreeMap::new(),
             on_failure: None,
+            writes: None,
         })]);
         let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
         doc.mark_saved();
@@ -3557,6 +4051,7 @@ steps:
             command: "cargo test".to_owned(),
             env: BTreeMap::new(),
             on_failure: None,
+            writes: None,
         })]);
         let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
         assert!(doc.validate().is_valid, "{:?}", doc.validate().issues);
@@ -3588,6 +4083,7 @@ steps:
             name: "Run".to_owned(),
             command: "cargo test".to_owned(),
             env: BTreeMap::new(),
+            writes: None,
             on_failure: None,
         })]);
         let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
@@ -4273,6 +4769,7 @@ steps:
                 command: "cargo test".to_owned(),
                 env: BTreeMap::new(),
                 on_failure: None,
+                writes: None,
             })]);
         original.max_concurrent_subagents = Some(0);
         let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
@@ -4301,6 +4798,7 @@ steps:
                     ("TARGET".to_owned(), "{{ inputs.target }}".to_owned()),
                 ]),
                 on_failure: None,
+                writes: None,
             })]);
         original.has_triggers = true;
         let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
@@ -4466,6 +4964,21 @@ steps:
                             .collect::<Vec<_>>()
                             .join(" | "),
                     ),
+                    SpineItem::Parallel { block, lanes, .. } => format!(
+                        "{} [{}]{handler}",
+                        block.name,
+                        lanes
+                            .iter()
+                            .map(|steps| {
+                                steps
+                                    .iter()
+                                    .map(|(step, _)| step.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" || "),
+                    ),
                 }
             })
             .collect();
@@ -4500,7 +5013,7 @@ steps:
             let steps = match node {
                 EditorNode::Step(step) => std::slice::from_mut(step),
                 EditorNode::Loop(block) => block.steps.as_mut_slice(),
-                EditorNode::Branch(_) => &mut [],
+                EditorNode::Branch(_) | EditorNode::Parallel(_) => &mut [],
             };
             for step in steps {
                 step.id = ["", "has space", "a/b"][renamed % 3].to_owned();
@@ -4515,6 +5028,7 @@ steps:
                 SpineItem::Step { .. } => 1,
                 SpineItem::Loop { steps, .. } => 1 + steps.len(),
                 SpineItem::Branch { cases, .. } => 1 + cases.iter().map(Vec::len).sum::<usize>(),
+                SpineItem::Parallel { lanes, .. } => 1 + lanes.iter().map(Vec::len).sum::<usize>(),
             })
             .sum::<usize>();
         let listed = doc
@@ -4522,7 +5036,9 @@ steps:
             .iter()
             .map(|node| match node {
                 EditorNode::Step(_) => 1,
-                EditorNode::Loop(_) | EditorNode::Branch(_) => 1 + node.steps().len(),
+                EditorNode::Loop(_) | EditorNode::Branch(_) | EditorNode::Parallel(_) => {
+                    1 + node.steps().len()
+                }
             })
             .sum::<usize>();
         assert_eq!(shown, listed);

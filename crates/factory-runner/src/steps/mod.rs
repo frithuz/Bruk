@@ -43,7 +43,9 @@ pub(crate) trait Step {
 /// What every step of a run runs with.
 pub(crate) struct StepEnv<'a> {
     pub(crate) request: &'a WorkflowRunRequest,
-    pub(crate) control: &'a RunControlHandle,
+    /// What stops the step, and the gates and steering notes it takes: the step's own handle on
+    /// the run's control (BRUK-175), which the run's Stop stops too.
+    pub(crate) control: RunControlHandle,
     /// Where the steps' events go.
     pub(crate) tx: &'a mpsc::Sender<RunnerEvent>,
     /// The run's own worktree, or the project's checkout.
@@ -68,7 +70,44 @@ pub(crate) struct StepEnv<'a> {
     pub(crate) usage: RunUsageTotals,
 }
 
-impl StepEnv<'_> {
+impl<'a> StepEnv<'a> {
+    /// A copy of this environment for a step that runs on its own thread, maybe beside others
+    /// (BRUK-175), with `control` its own: it starts with the run's secrets and redactor, and
+    /// counts what it uses from nothing. [`Self::absorb`] takes back what it found.
+    pub(crate) fn fork(&self, control: RunControlHandle) -> StepEnv<'a> {
+        StepEnv {
+            request: self.request,
+            control,
+            tx: self.tx,
+            working_dir: self.working_dir,
+            branch_name: self.branch_name,
+            is_isolated_worktree: self.is_isolated_worktree,
+            diff_base: self.diff_base.clone(),
+            secrets_cache: self.secrets_cache.clone(),
+            redactor: self.redactor.clone(),
+            run_secrets: self.run_secrets.clone(),
+            usage: RunUsageTotals::default(),
+        }
+    }
+
+    /// Takes back what a step's copy of this environment ([`Self::fork`]) found: the secrets it
+    /// resolved, for the redactor to cover, and what it used.
+    pub(crate) fn absorb(&mut self, fork: StepEnv<'_>) {
+        let StepEnv {
+            secrets_cache,
+            run_secrets,
+            usage,
+            ..
+        } = fork;
+        self.redact_secrets(
+            run_secrets
+                .iter()
+                .map(|(label, value)| (label.as_str(), value)),
+        );
+        self.secrets_cache.absorb(secrets_cache);
+        self.usage.absorb(usage);
+    }
+
     /// Adds the secrets a step resolved to the run's redactor.
     pub(crate) fn redact_resolved(&mut self, resolved: &ResolvedSecrets) {
         self.redact_secrets(resolved.secret_values());
@@ -193,6 +232,17 @@ pub(crate) struct RunUsageTotals {
 }
 
 impl RunUsageTotals {
+    /// Adds what a step that ran on its own thread used ([`StepEnv::fork`]).
+    pub(crate) fn absorb(&mut self, other: RunUsageTotals) {
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.cost_micros = self.cost_micros.saturating_add(other.cost_micros);
+        self.cost_is_estimate |= other.cost_is_estimate;
+        self.estimated_cost_micros = self
+            .estimated_cost_micros
+            .saturating_add(other.estimated_cost_micros);
+        self.cost_unreported |= other.cost_unreported;
+    }
+
     /// Counts what one turn, subagent or module step reported using toward the run, and says
     /// what it counted. Tokens it reported no cost for count with none: Bruk keeps no price list,
     /// so the run's cost then covers only the steps that reported one.

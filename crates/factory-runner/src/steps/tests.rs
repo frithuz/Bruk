@@ -52,7 +52,7 @@ pub(crate) fn run_alone(
         let runner = scope.spawn(move || {
             let mut env = StepEnv {
                 request,
-                control,
+                control: control.clone(),
                 tx: &tx,
                 working_dir: &request.project_root,
                 branch_name: &request.default_branch,
@@ -157,6 +157,7 @@ fn shell_step(id: &str, name: &str, command: &str) -> ShellCommandStepDef {
         command: command.to_owned(),
         env: BTreeMap::new(),
         on_failure: None,
+        writes: None,
     }
 }
 

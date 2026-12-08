@@ -35,7 +35,7 @@ pub use storage::{StorageError, StorageService};
 pub use ui_refresh::UiRefreshService;
 pub use workspace::{
     DiffFile, DiffSnapshot, MAX_DIFF_BYTES, MAX_STEP_OUTPUT_BYTES, ProjectSnapshot, RunSnapshot,
-    StepBinding, StepOutput, StepOutputEntry, StepOutputName, StepSnapshot, StepState,
+    StepBinding, StepLane, StepOutput, StepOutputEntry, StepOutputName, StepSnapshot, StepState,
     WorkspaceReadService,
 };
 

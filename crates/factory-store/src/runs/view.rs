@@ -365,9 +365,12 @@ pub fn stop_workflow_run() {
     }
 }
 
+/// Steers the step the run view has selected. With several steps running at once (BRUK-175), the
+/// note goes to that one, which has to be one of them; otherwise to the one that runs.
 pub fn steer_workflow_run_step(instruction: &str) -> bool {
     let mut sent = false;
     let mut control = None;
+    let mut to_step = None;
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
@@ -376,6 +379,20 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
                     let step_index = run_views.workflow_run_selected_step;
                     let (project, workflow) = run_views.active_workflow_run_key.clone();
                     let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
+                    let running = run.running_steps();
+                    if running > 1 {
+                        let selected_runs = run
+                            .steps
+                            .get(step_index)
+                            .is_some_and(|step| step.status == RunStepStatus::Running);
+                        if !selected_runs {
+                            shell.status_message = Some(format!(
+                                "{running} steps are running: pick the one to steer"
+                            ));
+                            return;
+                        }
+                        to_step = Some(step_index);
+                    }
                     match run.steer_step(step_index, instruction) {
                         Ok(()) => {
                             control = active_control;
@@ -395,7 +412,10 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
         })
     });
     if sent && let Some(handle) = control {
-        handle.push_steering(instruction.to_owned());
+        match to_step {
+            Some(step_index) => handle.push_steering_to(step_index, instruction.to_owned()),
+            None => handle.push_steering(instruction.to_owned()),
+        }
     }
     sent
 }
@@ -436,9 +456,25 @@ fn decide_workflow_run_review_gate(choice: Option<&str>) {
                                 .contains_key(run_id)
                                 .then(|| reg.review_gate_of(run_id))
                         });
+                        // A run held while its gate waited (BRUK-175) keeps the answer for when
+                        // it goes on.
+                        let held_run = live_gate.is_none()
+                            .then_some(run_id.as_deref())
+                            .flatten()
+                            .filter(|id| {
+                                held_runs().with_untracked(|held| held.runs.contains_key(*id))
+                            })
+                            .map(str::to_owned);
                         let (project, workflow) = run_views.active_workflow_run_key.clone();
                         let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
                         let run_no = run.run_number;
+                        let held_gate = held_run.and_then(|id| {
+                            run.steps
+                                .iter()
+                                .position(|step| step.status == RunStepStatus::NeedsApproval)
+                                .map(|index| format!("gate-{id}-{index}"))
+                        });
+                        let kept = held_gate.is_some();
                         let offered = run
                             .steps
                             .iter()
@@ -458,12 +494,16 @@ fn decide_workflow_run_review_gate(choice: Option<&str>) {
                                 return;
                             }
                         };
-                        let approved = match live_gate {
-                            Some(gate) => {
+                        let approved = match (live_gate, held_gate) {
+                            (Some(gate), _) => {
                                 gate_id = gate;
                                 gate_id.is_some()
                             }
-                            None => {
+                            (None, Some(gate)) => {
+                                gate_id = Some(gate);
+                                true
+                            }
+                            (None, None) => {
                                 let approved = run.approve_review_gate();
                                 if approved {
                                     run_views.workflow_run_selected_step = run.active_step_index;
@@ -477,6 +517,12 @@ fn decide_workflow_run_review_gate(choice: Option<&str>) {
                                 "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no} gate_id={gate_id:?} choice={choice:?}"
                             );
                             shell.status_message = Some(match &label {
+                                Some(label) if kept => format!(
+                                    "Chose \"{label}\" at the review gate for run #{run_no}: it goes on with it when you resume it"
+                                ),
+                                None if kept => format!(
+                                    "Approved review gate for run #{run_no}: it goes on from there when you resume it"
+                                ),
                                 Some(label) => format!(
                                     "Chose \"{label}\" at the review gate for run #{run_no}"
                                 ),

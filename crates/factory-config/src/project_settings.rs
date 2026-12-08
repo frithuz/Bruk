@@ -233,6 +233,11 @@ pub struct ProjectSettings {
     /// step's workflow says otherwise; `None` follows Preferences (see [`crate::subagents`]).
     #[serde(default)]
     pub max_concurrent_subagents: Option<u32>,
+    /// How many steps of a run run at once in its parallel blocks' lanes in this project, unless
+    /// its workflow says otherwise; `None` follows Preferences (see [`crate::parallel_steps`],
+    /// BRUK-175).
+    #[serde(default)]
+    pub max_parallel_steps: Option<u32>,
     pub auto_start_matching_work: bool,
     /// How often Bruk checks the issue source for new issues by itself, in minutes: "Check for
     /// new issues every N minutes". Settings saved before it existed check every
@@ -448,6 +453,7 @@ impl ProjectSettings {
             trusted_authors_only: true,
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
+            max_parallel_steps: None,
             auto_start_matching_work: false,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
             failed_runs_in_a_row: Vec::new(),
@@ -552,6 +558,7 @@ impl ProjectSettings {
             trusted_authors_only: true,
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
+            max_parallel_steps: None,
             auto_start_matching_work: true,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
             failed_runs_in_a_row: Vec::new(),

@@ -912,6 +912,25 @@ pub fn step_project_max_concurrent_subagents(delta: i32) {
     });
 }
 
+/// Moves how many steps of a run run at once in the active project's parallel blocks' lanes
+/// (BRUK-175). Unset, it starts from Preferences' default, and going below 1 unsets it again, so it
+/// follows Preferences.
+pub fn step_project_max_parallel_steps(delta: i32) {
+    core().with_untracked(|core| {
+        let app = core.preferences.general.max_parallel_steps;
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.max_parallel_steps =
+                factory_config::parallel_steps::step_project_parallel_steps(
+                    settings.max_parallel_steps,
+                    delta,
+                    app,
+                );
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
 pub fn step_project_max_loop_attempts(delta: i32) {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {

@@ -624,6 +624,14 @@ fn diagram_block(
             icons::git_branch(palette::text_muted()).into_element(),
             "Branch · first case that holds".to_owned(),
         ),
+        // Its lanes run at once (BRUK-175); the badge says what it waits for.
+        BlockKind::Parallel { .. } => (
+            icons::parallel_lanes(palette::text_muted()).into_element(),
+            format!(
+                "Parallel · joins on {}",
+                block.kind.joins_when().unwrap_or("all lanes")
+            ),
+        ),
     };
     let mut header = view()
         .flex_row()
@@ -674,6 +682,20 @@ fn diagram_block(
                     run,
                     &block.path,
                     case,
+                    row,
+                    path,
+                    selected_idx,
+                ));
+            }
+        }
+        // A parallel block's lanes, one under another as they run side by side (BRUK-175), each
+        // with its id and how it ended, over its steps.
+        BlockKind::Parallel { lanes, .. } => {
+            for (lane, row) in lanes.iter().zip(&block.rows) {
+                rows = rows.child(lane_row(
+                    run,
+                    &block.path,
+                    &lane.id,
                     row,
                     path,
                     selected_idx,
@@ -734,7 +756,9 @@ fn diagram_block(
     if let Some(handler) = &block.on_failure {
         let when = match block.kind {
             BlockKind::Loop { .. } => "If out of attempts",
-            BlockKind::Composite { .. } | BlockKind::Branch { .. } => "If it fails",
+            BlockKind::Composite { .. } | BlockKind::Branch { .. } | BlockKind::Parallel { .. } => {
+                "If it fails"
+            }
         };
         frame = frame.child(view().mx(px(12.0)).mb(px(12.0)).child(failure_handler(
             run,
@@ -784,6 +808,60 @@ fn branch_case_row(
     view()
         .test_id(&format!("wf-diagram-case-{branch}-{}", case.id))
         .gap(px(6.0))
+        .child(label)
+        .child(steps)
+}
+
+/// One of a parallel block's lanes (BRUK-175): its id, and how many of its steps run, over its
+/// steps, which run at once with the other lanes'.
+fn lane_row(
+    run: &WorkflowRunViewData,
+    block: &NodePath,
+    lane: &str,
+    row: &[DiagramItem],
+    path: &RunPath,
+    selected_idx: usize,
+) -> impl IntoElement {
+    let lane_path = format!("{block}/{lane}/");
+    let running = run
+        .steps
+        .iter()
+        .filter(|step| {
+            step.status == RunStepStatus::Running
+                && step.node_path.to_string().starts_with(&lane_path)
+        })
+        .count();
+    let mut label = view().flex_row().items_center().gap(px(6.0)).child(
+        text(lane.to_owned())
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette::text_secondary()),
+    );
+    if running > 0 {
+        label = label.child(
+            text(if running == 1 {
+                "running".to_owned()
+            } else {
+                format!("{running} running")
+            })
+            .text_size(px(11.0))
+            .text_color(palette::link_blue()),
+        );
+    }
+    let steps: AnyElement = if row.is_empty() {
+        text("No steps; this lane is done at once.")
+            .text_size(px(11.0))
+            .text_color(palette::text_muted())
+            .into_element()
+    } else {
+        diagram_row(run, row, path, selected_idx)
+    };
+    view()
+        .test_id(&format!("wf-diagram-lane-{block}-{lane}"))
+        .gap(px(6.0))
+        .pl(px(8.0))
+        .border_l_1()
+        .border_color(palette::divider_color())
         .child(label)
         .child(steps)
 }
@@ -2256,52 +2334,122 @@ fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
         }
     };
 
-    view().px(px(22.0)).pt(px(8.0)).pb(px(14.0)).child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .pl(px(12.0))
-            .pr(px(6.0))
-            .py(px(5.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_bg())
-            .child(
-                input()
-                    .test_id("wf-run-steer-input")
-                    .value(move || steer_draft.get())
-                    .on_change(move |value: &str| steer_draft.set(value.to_owned()))
-                    .on_submit(move |_: &str| submit())
-                    .placeholder("Steer this step — e.g. \"skip the e2e suite\"")
-                    .flex_1()
-                    .py(px(5.0))
-                    .text_color(palette::text_primary()),
-            )
-            .child(
-                button()
-                    .test_id("wf-run-steer-send")
-                    .accessibility_label("Send")
-                    .disabled(move || {
-                        steer_draft.with(|text| text.trim().is_empty())
-                            || store::active_workflow_run_state().is_terminal()
-                    })
-                    .on_press(submit)
-                    .px(px(14.0))
-                    .py(px(6.5))
-                    .rounded(px(7.0))
-                    .bg(palette::nav_active_bg())
-                    .active(|s| s.opacity(0.85))
-                    .disabled_style(|s| s.opacity(0.5))
-                    .child(
-                        text("Send")
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::nav_active_fg()),
-                    ),
-            ),
-    )
+    view()
+        .px(px(22.0))
+        .pt(px(8.0))
+        .pb(px(14.0))
+        .gap(px(6.0))
+        .child(dynamic(steering_target_picker))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .pl(px(12.0))
+                .pr(px(6.0))
+                .py(px(5.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::card_bg())
+                .child(
+                    input()
+                        .test_id("wf-run-steer-input")
+                        .value(move || steer_draft.get())
+                        .on_change(move |value: &str| steer_draft.set(value.to_owned()))
+                        .on_submit(move |_: &str| submit())
+                        .placeholder("Steer this step — e.g. \"skip the e2e suite\"")
+                        .flex_1()
+                        .py(px(5.0))
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    button()
+                        .test_id("wf-run-steer-send")
+                        .accessibility_label("Send")
+                        .disabled(move || {
+                            steer_draft.with(|text| text.trim().is_empty())
+                                || store::active_workflow_run_state().is_terminal()
+                        })
+                        .on_press(submit)
+                        .px(px(14.0))
+                        .py(px(6.5))
+                        .rounded(px(7.0))
+                        .bg(palette::nav_active_bg())
+                        .active(|s| s.opacity(0.85))
+                        .disabled_style(|s| s.opacity(0.5))
+                        .child(
+                            text("Send")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::nav_active_fg()),
+                        ),
+                ),
+        )
+}
+
+/// With several steps running at once (BRUK-175), which of them a steering note goes to: the
+/// selected one, picked here. Nothing while one step runs.
+fn steering_target_picker() -> AnyElement {
+    let run = store::active_workflow_run();
+    let running: Vec<(usize, String)> = run
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| step.status == RunStepStatus::Running)
+        .map(|(index, step)| (index, step.title.clone()))
+        .collect();
+    if running.len() < 2 {
+        return view().into_element();
+    }
+    let selected = store::workflow_run_selected_step();
+    let picked = running.iter().any(|(index, _)| *index == selected);
+    let mut row = view()
+        .test_id("wf-run-steer-target")
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(if picked {
+                "Steer"
+            } else {
+                "Several steps are running. Steer"
+            })
+            .text_size(px(11.5))
+            .text_color(palette::text_muted()),
+        );
+    for (index, title) in running {
+        let is_selected = index == selected;
+        row = row.child(
+            button()
+                .test_id(&format!("wf-run-steer-target-{index}"))
+                .accessibility_label(format!("Steer {title}"))
+                .on_press(move || store::select_workflow_run_step(index))
+                .px(px(9.0))
+                .py(px(3.0))
+                .rounded_full()
+                .border_1()
+                .border_color(if is_selected {
+                    palette::link_blue()
+                } else {
+                    palette::border_color()
+                })
+                .bg(if is_selected {
+                    palette::card_selected_bg()
+                } else {
+                    palette::card_bg()
+                })
+                .active(|s| s.opacity(0.85))
+                .child(
+                    text(title)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                ),
+        );
+    }
+    row.into_element()
 }
 
 // --- Right Step Inspector ---------------------------------------------------------------

@@ -78,24 +78,28 @@ fn run_approval_gate(
     let gate_id = format!("gate-{}-{step_index}", env.request.run_id);
     // Open the gate before announcing it: listeners may resolve it as soon as they receive
     // ApprovalRequested, possibly before this thread reaches wait_for_gate.
-    env.control.open_gate_offering(
+    // A gate answered while its run was held there (BRUK-175) takes that answer as it opens, and
+    // asks nobody.
+    let answered = env.control.open_gate_offering(
         &gate_id,
         step.choices
             .iter()
             .map(|choice| choice.id.clone())
             .collect(),
     );
-    let _ = env.tx.send(RunnerEvent::ApprovalRequested {
-        gate_id: gate_id.clone(),
-        step_index,
-        node_path: node_path.clone(),
-        step_title: step_name.to_owned(),
-        prompt: env.redactor.redact(&rendered_prompt),
-        branch_name: env.branch_name.to_owned(),
-        base_branch: env.request.default_branch.clone(),
-        diff_summary,
-        choices: step.choices.clone(),
-    });
+    if !answered {
+        let _ = env.tx.send(RunnerEvent::ApprovalRequested {
+            gate_id: gate_id.clone(),
+            step_index,
+            node_path: node_path.clone(),
+            step_title: step_name.to_owned(),
+            prompt: env.redactor.redact(&rendered_prompt),
+            branch_name: env.branch_name.to_owned(),
+            base_branch: env.request.default_branch.clone(),
+            diff_summary,
+            choices: step.choices.clone(),
+        });
+    }
 
     // Clear and zeroize RunSecrets immediately before suspending at an ApprovalGate (§4)
     // so decrypted credentials never sit in RAM while waiting for human review.
@@ -107,6 +111,15 @@ fn run_approval_gate(
     );
 
     let decision = env.control.wait_for_gate();
+    // Another step held the run while the gate waited (BRUK-175): it stays open, a position the
+    // run goes on from, with its Inbox item, and waits again as the same step once the run goes on.
+    if decision == GateDecision::Stop && env.control.is_held() && !env.control.is_stopped() {
+        log::info!(
+            "workflow.gate.held run_id={} gate_id={gate_id}",
+            env.request.run_id,
+        );
+        return Err(RunnerError::HeldAtGate);
+    }
     let duration_ms = started.elapsed().as_millis() as u64;
     let decision_label = match &decision {
         GateDecision::Approve { .. } => APPROVE,

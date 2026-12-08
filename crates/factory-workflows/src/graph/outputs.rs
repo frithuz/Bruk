@@ -6,7 +6,8 @@
 //! step or block fails. It may get nothing, too, from a step that failed under an `on_failure:`
 //! that goes on with `then: continue` (BRUK-170), or from a step in a branch's case, which the run
 //! skips when the branch takes another case (BRUK-173). A branch's conditions read step outputs
-//! the same way. Validate warns about each.
+//! the same way. Validate warns about each. A step in a parallel block's lane can't read a step in
+//! another of the block's lanes, which runs beside it (BRUK-175): Validate refuses that.
 
 use std::collections::BTreeMap;
 
@@ -14,12 +15,11 @@ use factory_types::ExitField;
 use thiserror::Error;
 
 use super::{
-    EdgeKind, EdgeTarget, HandlerThen, Handles, NodeId, NodeKind, RegionId, RegionKind,
-    WorkflowGraph,
+    EdgeKind, HandlerThen, Handles, NodeId, NodeKind, RegionId, RegionKind, WorkflowGraph,
 };
 use crate::definitions::{
-    BranchNodeDef, BrukCatalog, CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowNodeDef,
-    node_templates,
+    BranchNodeDef, BrukCatalog, CompositeDef, CompositeStepDef, DiagnosticSeverity, JoinMode,
+    LoopNodeDef, ParallelNodeDef, WorkflowNodeDef, node_templates,
 };
 use crate::step_context::{TemplateRef, template_expressions};
 
@@ -38,8 +38,18 @@ pub const GATE_CHOICE_OUTPUT: &str = "choice";
 pub const BRANCH_CASE_OUTPUT: &str = "case";
 
 /// What a condition (a loop's exit condition or a branch's) can read of a step that gives
-/// `exit_code`, besides what it gives: `ok`, or `failed` once the step failed.
+/// `exit_code`, besides what it gives: `ok`, or `failed` once the step failed. A parallel block
+/// gives it itself (BRUK-175).
 pub const STATUS_OUTPUT: &str = "status";
+
+/// What a parallel block gives besides [`STATUS_OUTPUT`] (BRUK-175): `steps.<block>.lanes`, each
+/// lane on a line of its own with how it ended, followed by its last step's output.
+pub const LANES_OUTPUT: &str = "lanes";
+
+/// What a parallel block gives of each of its lanes (BRUK-175), as
+/// `steps.<block>.lanes.<lane>.<field>`: how it ended (`ok`, `failed` or `stopped`), its last
+/// step's output, and the files it changed and how (empty while lanes only read).
+pub const LANE_FIELDS: [&str; 4] = ["status", "output", "changes", "diff"];
 
 /// Something in a workflow or a composite that reads a step's output and would get nothing, or may
 /// get nothing, or an agent step's `outputs`, which nothing fills (BRUK-147). Validate warns about
@@ -124,6 +134,39 @@ pub enum StepOutputProblem {
         /// The name of the branch that may skip it.
         branch: String,
     },
+    /// A `{{ steps.<id>.<name> }}` read in a lane of a parallel block whose step is in another of
+    /// its lanes (BRUK-175): the lanes run beside each other, so what one gives isn't there for the
+    /// others. Validate refuses it.
+    #[error(
+        "{reader} reads '{{{{ {expression} }}}}', but step '{step}' is in another lane of parallel block '{block}': lanes run at once and don't read each other"
+    )]
+    OtherLane {
+        /// What reads it: `step '<name>'`, or a branch's conditions.
+        reader: String,
+        /// The expression, as written.
+        expression: String,
+        /// The name of the step it names.
+        step: String,
+        /// The name of the parallel block.
+        block: String,
+    },
+    /// A `{{ steps.<id>.<name> }}` read after a parallel block under `join: first` whose step is
+    /// in one of its lanes (BRUK-175): once another lane succeeds, Bruk stops that one, maybe
+    /// before its step ran.
+    #[error(
+        "{reader} reads '{{{{ {expression} }}}}' where it may be missing: step '{step}' is in a lane of parallel block '{block}', which stops its other lanes once one succeeds"
+    )]
+    MayBeStopped {
+        /// What reads it: `step '<name>'`, a branch's conditions, or a composite's
+        /// `output '<name>'`.
+        reader: String,
+        /// The expression, as written.
+        expression: String,
+        /// The name of the step it names.
+        step: String,
+        /// The name of the parallel block.
+        block: String,
+    },
     /// A loop's exit condition on a step that isn't one of the loop's own: it checks only what
     /// those gave in the attempt.
     #[error(
@@ -135,6 +178,17 @@ pub enum StepOutputProblem {
         /// The step id the condition names.
         step: String,
     },
+}
+
+impl StepOutputProblem {
+    /// How much it matters: a read of another lane (BRUK-175) keeps a run from starting; the rest
+    /// are warnings.
+    pub fn severity(&self) -> DiagnosticSeverity {
+        match self {
+            Self::OtherLane { .. } => DiagnosticSeverity::Error,
+            _ => DiagnosticSeverity::Warning,
+        }
+    }
 }
 
 /// What a step gives, `gives`, as [`StepOutputProblem::NotGiven`] says it: `it gives output,
@@ -170,7 +224,8 @@ pub(super) enum Reader {
 /// A step or block of a graph's own template scope, which `steps.<id>` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Giver {
-    /// A step, or a loop's or branch's check, for the loop or branch.
+    /// A step, or a loop's or branch's check, for the loop or branch, or a parallel block's join,
+    /// for the block.
     Node(NodeId),
     /// A composite step's composite, which gives its outputs once the run comes out of it.
     Region(RegionId),
@@ -181,6 +236,7 @@ pub(super) enum GiverDef<'g> {
     Step(&'g WorkflowNodeDef),
     Loop(&'g LoopNodeDef),
     Branch(&'g BranchNodeDef),
+    Parallel(&'g ParallelNodeDef),
     Composite {
         step: &'g CompositeStepDef,
         composite: &'g CompositeDef,
@@ -193,6 +249,7 @@ impl GiverDef<'_> {
             Self::Step(step) => step.name(),
             Self::Loop(lp) => &lp.name,
             Self::Branch(branch) => &branch.name,
+            Self::Parallel(block) => &block.name,
             Self::Composite { step, .. } => &step.name,
         }
     }
@@ -222,6 +279,8 @@ impl GiverDef<'_> {
             }
             Self::Composite { composite, .. } => Some(composite_gives(composite)),
             Self::Branch(_) => Some(vec![BRANCH_CASE_OUTPUT.to_owned()]),
+            Self::Parallel(block) => Some(parallel_gives(block)),
+            Self::Step(WorkflowNodeDef::Parallel(block)) => Some(parallel_gives(block)),
             Self::Loop(_)
             | Self::Step(
                 WorkflowNodeDef::Loop(_)
@@ -232,6 +291,18 @@ impl GiverDef<'_> {
             Self::Step(WorkflowNodeDef::ModuleStep(_)) => None,
         }
     }
+}
+
+/// What a parallel block gives (BRUK-175): [`STATUS_OUTPUT`], [`LANES_OUTPUT`], and
+/// `lanes.<lane>.<field>` of each of [`LANE_FIELDS`] for each of its lanes.
+fn parallel_gives(block: &ParallelNodeDef) -> Vec<String> {
+    let mut gives = vec![STATUS_OUTPUT.to_owned(), LANES_OUTPUT.to_owned()];
+    for lane in &block.lanes {
+        for field in LANE_FIELDS {
+            gives.push(format!("{LANES_OUTPUT}.{}.{field}", lane.id));
+        }
+    }
+    gives
 }
 
 /// What a composite step gives: its composite's `outputs`, the first also as `output`.
@@ -470,6 +541,7 @@ impl WorkflowGraph {
                 },
                 Some(giver) => {
                     let def = self.giver_def(*giver);
+                    let other_lane = at.and_then(|at| self.other_lane(*giver, at));
                     match gives(&def) {
                         Some(gives) if !gives.iter().any(|given| given == name) => {
                             StepOutputProblem::NotGiven {
@@ -479,17 +551,36 @@ impl WorkflowGraph {
                                 gives,
                             }
                         }
+                        _ if !check.references_only && other_lane.is_some() => {
+                            StepOutputProblem::OtherLane {
+                                reader: reader.to_owned(),
+                                expression: expression.to_owned(),
+                                step: def.name().to_owned(),
+                                block: other_lane
+                                    .map(|block| self.handled_name(Handles::Region(block)))
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            }
+                        }
                         _ if !check.references_only
                             && at.is_some_and(|at| !self.runs_before(*giver, at)) =>
                         {
-                            match at.and_then(|at| self.skipped_before(*giver, at)) {
-                                Some(branch) => StepOutputProblem::MayBeSkipped {
+                            let skipped = at.and_then(|at| self.skipped_before(*giver, at));
+                            let stopped = at.and_then(|at| self.stopped_before(*giver, at));
+                            match (skipped, stopped) {
+                                (Some(branch), _) => StepOutputProblem::MayBeSkipped {
                                     reader: reader.to_owned(),
                                     expression: expression.to_owned(),
                                     step: def.name().to_owned(),
                                     branch: self.handled_name(Handles::Region(branch)).to_owned(),
                                 },
-                                None => StepOutputProblem::NotYetRun {
+                                (None, Some(block)) => StepOutputProblem::MayBeStopped {
+                                    reader: reader.to_owned(),
+                                    expression: expression.to_owned(),
+                                    step: def.name().to_owned(),
+                                    block: self.handled_name(Handles::Region(block)).to_owned(),
+                                },
+                                (None, None) => StepOutputProblem::NotYetRun {
                                     reader: reader.to_owned(),
                                     expression: expression.to_owned(),
                                     step: def.name().to_owned(),
@@ -525,6 +616,12 @@ impl WorkflowGraph {
                     RegionKind::Branch { def, .. } => GiverDef::Branch(def),
                     _ => unreachable!("a branch's check is in its branch"),
                 },
+                NodeKind::Fork(region) | NodeKind::Join(region) => {
+                    match &self.region(*region).kind {
+                        RegionKind::Parallel { def, .. } => GiverDef::Parallel(def),
+                        _ => unreachable!("a parallel block's fork and join are in the block"),
+                    }
+                }
             },
             Giver::Region(region) => match &self.region(region).kind {
                 RegionKind::Composite { step, composite } => {
@@ -532,8 +629,9 @@ impl WorkflowGraph {
                 }
                 RegionKind::Loop { .. } => unreachable!("a loop gives as its check"),
                 RegionKind::Branch { .. } => unreachable!("a branch gives as its check"),
-                RegionKind::Handler { .. } | RegionKind::Case { .. } => {
-                    unreachable!("a handler or a case gives nothing itself")
+                RegionKind::Parallel { .. } => unreachable!("a parallel block gives as its join"),
+                RegionKind::Handler { .. } | RegionKind::Case { .. } | RegionKind::Lane { .. } => {
+                    unreachable!("a handler, a case or a lane gives nothing itself")
                 }
             },
         }
@@ -546,9 +644,10 @@ impl WorkflowGraph {
         let handles = match giver {
             Giver::Node(node) => match self.node(node).kind {
                 NodeKind::Step(_) => Handles::Node(node),
-                NodeKind::LoopCheck(region) | NodeKind::BranchCheck(region) => {
-                    Handles::Region(region)
-                }
+                NodeKind::LoopCheck(region)
+                | NodeKind::BranchCheck(region)
+                | NodeKind::Fork(region)
+                | NodeKind::Join(region) => Handles::Region(region),
             },
             Giver::Region(region) => Handles::Region(region),
         };
@@ -617,6 +716,46 @@ impl WorkflowGraph {
         None
     }
 
+    /// The parallel blocks `giver` is in a lane of, outermost first, each with its lane.
+    fn giver_lanes(&self, giver: Giver) -> Vec<(RegionId, usize)> {
+        match giver {
+            Giver::Node(node) => self.lanes_around(node),
+            Giver::Region(region) => self.lanes_of_region(Some(region)),
+        }
+    }
+
+    /// The parallel block (the outermost, if several) `giver` is in another lane of than a run
+    /// reading at `at` is (BRUK-175), which reads nothing of it.
+    fn other_lane(&self, giver: Giver, at: ReadAt) -> Option<RegionId> {
+        let ReadAt::Node(node) = at else {
+            return None;
+        };
+        let reader = self.lanes_around(node);
+        self.giver_lanes(giver)
+            .into_iter()
+            .find_map(|(block, lane)| {
+                reader
+                    .iter()
+                    .any(|&(of, other)| of == block && other != lane)
+                    .then_some(block)
+            })
+    }
+
+    /// The parallel block under `join: first` (the innermost, if several) `giver` is in a lane of
+    /// and a run reading at `at` is outside of (BRUK-175): once another lane succeeds, Bruk stops
+    /// the one `giver` is in.
+    fn stopped_before(&self, giver: Giver, at: ReadAt) -> Option<RegionId> {
+        self.giver_lanes(giver)
+            .into_iter()
+            .rev()
+            .map(|(block, _)| block)
+            .find(|&block| {
+                self.parallel_def(block)
+                    .is_some_and(|def| def.join == JoinMode::First)
+                    && !matches!(at, ReadAt::Node(node) if self.is_in(node, block))
+            })
+    }
+
     /// Whether `giver` has always given its outputs by the time a run reads at `at`: every way a
     /// run reaches `at` passes it (for a composite, comes out of it) first.
     fn runs_before(&self, giver: Giver, at: ReadAt) -> bool {
@@ -628,11 +767,11 @@ impl WorkflowGraph {
                 if self.entry == Some(node) {
                     return true;
                 }
-                self.reach(|_, edge| edge.to == EdgeTarget::Node(node))
+                self.reach(|_, edge| edge.to.node() == Some(node))
             }
             Giver::Region(region) => self.reach(|from, edge| {
                 self.is_in(from, region)
-                    && !matches!(edge.to, EdgeTarget::Node(to) if self.is_in(to, region))
+                    && !matches!(edge.to.node(), Some(to) if self.is_in(to, region))
             }),
         };
         match at {

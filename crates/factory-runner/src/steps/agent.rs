@@ -2030,6 +2030,15 @@ fn run_through_module(
             None => wait_to_start_without(env, &mut transcript, waits),
         };
         if !again {
+            // Another step held the run while this one waited for you before its session opened
+            // (BRUK-175): it starts again, as the same step, once the run goes on.
+            if env.control.is_held() && !env.control.is_stopped() {
+                log::info!(
+                    "workflow.step.held_at_start run_id={} step_index={step_index}",
+                    env.request.run_id
+                );
+                return Err(RunnerError::HeldAtGate);
+            }
             break end;
         }
         waits += 1;

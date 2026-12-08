@@ -7,8 +7,9 @@ use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 use factory_ui_common::settings_form::{SettingsForm, SettingsFormState};
 use factory_workflows::graph::{BlockKind, DiagramHandler, DiagramItem, HandlerThen};
 use factory_workflows::{
-    EditorBranchBlock, EditorLoopBlock, EditorSelection, EditorStep, LoopExitCondition,
-    ModuleStepType, PaletteCategory, SpineItem, StepTypeKind, WorkflowEditorDocument,
+    EditorBranchBlock, EditorLoopBlock, EditorParallelBlock, EditorSelection, EditorStep, JoinMode,
+    LaneFailure, LoopExitCondition, ModuleStepType, PaletteCategory, SpineItem, StepTypeKind,
+    WorkflowEditorDocument,
 };
 use nsh_base::{ButtonElement, SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
@@ -1097,6 +1098,19 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
                     spine = spine.child(on_failure_card(&block.id, handler));
                 }
             }
+            SpineItem::Parallel {
+                block,
+                lanes,
+                on_failure,
+            } => {
+                let is_selected = doc.selected == EditorSelection::Parallel(block.id.clone());
+                spine = spine
+                    .child(vertical_connector(18.0))
+                    .child(parallel_container_card(doc, block, lanes, is_selected));
+                if let Some(handler) = on_failure {
+                    spine = spine.child(on_failure_card(&block.id, handler));
+                }
+            }
         }
     }
 
@@ -1129,6 +1143,7 @@ fn on_failure_card(owner: &str, handler: &DiagramHandler) -> impl IntoElement {
                     BlockKind::Loop { .. } => "Loop".to_owned(),
                     BlockKind::Composite { .. } => "Composite".to_owned(),
                     BlockKind::Branch { .. } => "Branch".to_owned(),
+                    BlockKind::Parallel { .. } => "Parallel".to_owned(),
                 },
             ),
         };
@@ -1574,6 +1589,126 @@ fn branch_container_card(
         .child(view().w_full().px(px(12.0)).pb(px(12.0)).child(columns))
 }
 
+/// A parallel block on the canvas (BRUK-175): its name over its lanes side by side, each with its
+/// id over its steps, which run at once with the other lanes'; selecting it edits its lanes and
+/// when it's done.
+fn parallel_container_card(
+    doc: &WorkflowEditorDocument,
+    block: &EditorParallelBlock,
+    lanes: &[Vec<(&EditorStep, Option<DiagramHandler>)>],
+    is_selected: bool,
+) -> impl IntoElement {
+    let block_id = block.id.clone();
+    let mut columns = view().w_full().flex_row().items_start().gap(px(8.0));
+    for (idx, steps) in lanes.iter().enumerate() {
+        let lane_id = block
+            .lanes
+            .get(idx)
+            .map_or_else(String::new, |lane| lane.id.clone());
+        let mut column = view()
+            .test_id(&format!("wfe-parallel-lane-{}-{lane_id}", block.id))
+            .flex_1()
+            .min_w(px(0.0))
+            .gap(px(6.0))
+            .p(px(8.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(palette::divider_color())
+            .bg(palette::card_inset_bg())
+            .child(
+                text(lane_id)
+                    .app_class("font-mono")
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_secondary()),
+            );
+        for (child_step, on_failure) in steps {
+            let number = doc.step_number(&child_step.id).unwrap_or(1);
+            let child_selected = doc.selected == EditorSelection::Step(child_step.id.clone());
+            column = column.child(step_card(child_step, number, child_selected));
+            if let Some(handler) = on_failure {
+                column = column.child(on_failure_card(&child_step.id, handler));
+            }
+        }
+        let add_to = block_id.clone();
+        column = column.child(
+            button()
+                .test_id(&format!("wfe-parallel-add-step-{}-{idx}", block.id))
+                .accessibility_label("Add step to this lane")
+                .on_press(move || {
+                    store::add_workflow_editor_parallel_step(
+                        &add_to,
+                        idx,
+                        StepTypeKind::ShellCommand,
+                    );
+                })
+                .py(px(2.0))
+                .hover(|s| s.opacity(0.8))
+                .active(|s| s.opacity(0.65))
+                .child(
+                    text("+ Add step")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::link_blue()),
+                ),
+        );
+        columns = columns.child(column);
+    }
+
+    let outer = view()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(palette::card_bg())
+        .overflow_hidden();
+    let outer = if is_selected {
+        outer
+            .border_2()
+            .border_color(palette::card_selected_border())
+    } else {
+        outer.border_1().border_color(palette::border_color())
+    };
+    outer
+        .child(
+            button()
+                .test_id(&format!("wfe-node-{}", block.id))
+                .accessibility_label(format!("Parallel block: {}", block.name))
+                .on_press(move || {
+                    store::select_workflow_editor_node(EditorSelection::Parallel(block_id.clone()));
+                })
+                .w_full()
+                .px(px(14.0))
+                .py(px(11.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .hover(|s| s.opacity(0.95))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icons::parallel_lanes(palette::text_muted()))
+                        .child(
+                            text(block.name.clone())
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary()),
+                        ),
+                )
+                .child(
+                    text(format!("Joins on {}", block.joins_when()))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_muted()),
+                ),
+        )
+        .child(view().w_full().px(px(12.0)).pb(px(12.0)).child(columns))
+}
+
 fn add_step_canvas_button() -> impl IntoElement {
     button()
         .test_id("wfe-canvas-add-step")
@@ -1617,6 +1752,9 @@ fn right_inspector_pane() -> impl IntoElement {
                     EditorSelection::Loop(loop_id) => loop_inspector(&loop_id).into_element(),
                     EditorSelection::Branch(branch_id) => {
                         branch_inspector(&branch_id).into_element()
+                    }
+                    EditorSelection::Parallel(block_id) => {
+                        parallel_inspector(&block_id).into_element()
                     }
                     EditorSelection::Step(step_id) => step_inspector(&step_id).into_element(),
                     EditorSelection::Inputs => inputs_inspector().into_element(),
@@ -2363,6 +2501,296 @@ fn loop_between_attempts_section(
         )
 }
 
+/// Whether the shell step `step_id` changes the run's files (BRUK-175): one that doesn't saves as
+/// `writes: false`, is checked after it runs, and can run in a parallel block's lane.
+fn shell_read_only_toggle(step_id: String) -> impl IntoElement {
+    let id_check = step_id.clone();
+    button()
+        .test_id("wfe-step-read-only")
+        .accessibility_label("Doesn't change files")
+        .on_press(move || {
+            let read_only = store::active_workflow_editor()
+                .find_step(&step_id)
+                .is_some_and(|s| s.read_only);
+            store::set_workflow_editor_step_read_only(&step_id, !read_only);
+        })
+        .w_full()
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
+        .active(|s| s.opacity(0.85))
+        .child(view().pt(px(1.5)).child(dynamic(move || {
+            let checked = store::active_workflow_editor()
+                .find_step(&id_check)
+                .is_some_and(|s| s.read_only);
+            checkbox_box(checked)
+        })))
+        .child(
+            view()
+                .flex_1()
+                .gap(px(2.0))
+                .child(
+                    text("Doesn't change files (writes: false)")
+                        .text_size(px(12.0))
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text("Bruk checks after it runs, and puts back anything it changed. It can run in a parallel block's lane.")
+                        .text_size(px(11.5))
+                        .text_color(palette::text_muted()),
+                ),
+        )
+}
+
+// --- Parallel Inspector (BRUK-175) ------------------------------------------------------
+
+/// A parallel block's name, when it's done (every lane, or the first to succeed), what a lane that
+/// fails does to the others under `join: all`, and its lanes, each with its id.
+fn parallel_inspector(block_id: &str) -> impl IntoElement {
+    let id_name_val = block_id.to_owned();
+    let id_name_chg = block_id.to_owned();
+    let id_count = block_id.to_owned();
+    let id_lanes = block_id.to_owned();
+    let id_add = block_id.to_owned();
+    let id_failure_cond = block_id.to_owned();
+    let id_failure = block_id.to_owned();
+    // Draw the lanes again only when how many there are changes, keeping inputs' focus.
+    let lane_count = computed(move || {
+        store::active_workflow_editor()
+            .find_parallel(&id_count)
+            .map_or(0, |b| b.lanes.len())
+    });
+
+    let mut joins = view()
+        .gap(px(8.0))
+        .child(inspector_field_label("Done when"));
+    for (join, title, hint) in [
+        (
+            JoinMode::All,
+            "Every lane succeeds",
+            "A lane that fails fails the block.",
+        ),
+        (
+            JoinMode::First,
+            "One lane succeeds",
+            "Bruk stops the other lanes; the block fails only once every lane has.",
+        ),
+    ] {
+        let id_check = block_id.to_owned();
+        let id_press = block_id.to_owned();
+        joins = joins.child(
+            button()
+                .test_id(&format!("wfe-parallel-join-{}", join.as_str()))
+                .accessibility_label(title)
+                .on_press(move || store::set_workflow_editor_parallel_join(&id_press, join))
+                .w_full()
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .active(|s| s.opacity(0.85))
+                .child(view().pt(px(1.5)).child(dynamic(move || {
+                    let selected = store::active_workflow_editor()
+                        .find_parallel(&id_check)
+                        .is_some_and(|b| b.join == join);
+                    radio_dot(selected)
+                })))
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(2.0))
+                        .child(
+                            text(title)
+                                .text_size(px(12.0))
+                                .text_color(palette::text_primary()),
+                        )
+                        .child(
+                            text(hint)
+                                .text_size(px(11.5))
+                                .text_color(palette::text_muted()),
+                        ),
+                ),
+        );
+    }
+
+    view()
+        .w_full()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .px(px(16.0))
+                .py(px(12.0))
+                .border_b_1()
+                .border_color(palette::border_color())
+                .child(icons::parallel_lanes(palette::text_muted()))
+                .child(
+                    text("Parallel · runs its lanes at once")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_secondary()),
+                ),
+        )
+        .child(
+            view()
+                .p(px(16.0))
+                .gap(px(16.0))
+                .child(
+                    view()
+                        .gap(px(6.0))
+                        .child(inspector_field_label("Name"))
+                        .child(
+                            input()
+                                .test_id("wfe-parallel-name")
+                                .value(move || {
+                                    store::active_workflow_editor()
+                                        .find_parallel(&id_name_val)
+                                        .map(|b| b.name.clone())
+                                        .unwrap_or_default()
+                                })
+                                .on_change(move |next: &str| {
+                                    store::set_workflow_editor_parallel_name(&id_name_chg, next);
+                                })
+                                .h(px(32.0))
+                                .px(px(10.0))
+                                .rounded(px(7.0))
+                                .border_1()
+                                .border_color(palette::border_color())
+                                .bg(palette::control_bg())
+                                .text_size(px(12.5))
+                                .text_color(palette::text_primary()),
+                        ),
+                )
+                .child(joins)
+                .child(when(
+                    move || {
+                        store::active_workflow_editor()
+                            .find_parallel(&id_failure_cond)
+                            .is_some_and(|b| b.join == JoinMode::All)
+                    },
+                    move || lane_failure_section(id_failure.clone()),
+                ))
+                .child(dynamic(move || {
+                    let total = lane_count.get();
+                    let mut lanes = view().gap(px(10.0)).child(inspector_field_label("Lanes"));
+                    for index in 0..total {
+                        lanes = lanes.child(parallel_lane_row(id_lanes.clone(), index, total > 1));
+                    }
+                    lanes
+                }))
+                .child(
+                    button()
+                        .test_id("wfe-parallel-add-lane")
+                        .accessibility_label("Add lane")
+                        .on_press(move || store::add_workflow_editor_parallel_lane(&id_add))
+                        .py(px(2.0))
+                        .hover(|s| s.opacity(0.8))
+                        .active(|s| s.opacity(0.65))
+                        .child(
+                            text("+ Add lane")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::link_blue()),
+                        ),
+                )
+                .child(
+                    text(
+                        "Lanes read the run's files and don't change them, for now: give their agent steps a read-only agent, and say a shell step doesn't change files.",
+                    )
+                    .text_size(px(11.5))
+                    .text_color(palette::text_muted()),
+                ),
+        )
+}
+
+/// What a lane that fails does to the parallel block `block_id`'s other lanes, under `join: all`.
+fn lane_failure_section(block_id: String) -> impl IntoElement {
+    let mut section = view()
+        .gap(px(8.0))
+        .child(inspector_field_label("When a lane fails"));
+    for (failure, title) in [
+        (LaneFailure::Cancel, "Stop the other lanes at once"),
+        (LaneFailure::Wait, "Let the other lanes finish first"),
+    ] {
+        let id_check = block_id.clone();
+        let id_press = block_id.clone();
+        section = section.child(
+            button()
+                .test_id(&format!("wfe-parallel-lane-failure-{}", failure.as_str()))
+                .accessibility_label(title)
+                .on_press(move || {
+                    store::set_workflow_editor_parallel_lane_failure(&id_press, failure);
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .active(|s| s.opacity(0.8))
+                .child(dynamic(move || {
+                    let selected = store::active_workflow_editor()
+                        .find_parallel(&id_check)
+                        .is_some_and(|b| b.on_lane_failure.unwrap_or_default() == failure);
+                    radio_dot(selected)
+                }))
+                .child(
+                    text(title)
+                        .text_size(px(12.0))
+                        .text_color(palette::text_primary()),
+                ),
+        );
+    }
+    section
+}
+
+/// The parallel block's lane of place `index` (from 0) in its inspector: its id.
+fn parallel_lane_row(block_id: String, index: usize, can_remove: bool) -> impl IntoElement {
+    let id_val = block_id.clone();
+    let id_chg = block_id.clone();
+    let number = index + 1;
+    let mut row = view().flex_row().items_center().gap(px(8.0)).child(
+        input()
+            .test_id(&format!("wfe-parallel-lane-id-{index}"))
+            .placeholder(format!("lane-{number}"))
+            .value(move || {
+                store::active_workflow_editor()
+                    .find_parallel(&id_val)
+                    .and_then(|b| b.lanes.get(index))
+                    .map(|lane| lane.id.clone())
+                    .unwrap_or_default()
+            })
+            .on_change(move |next: &str| {
+                store::set_workflow_editor_parallel_lane_id(&id_chg, index, next);
+            })
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(6.5))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .app_class("font-mono")
+            .text_size(px(12.0))
+            .text_color(palette::text_primary()),
+    );
+    if can_remove {
+        let id_rm = block_id;
+        row = row.child(
+            button()
+                .test_id(&format!("wfe-parallel-remove-lane-{index}"))
+                .accessibility_label(format!("Remove lane {number}"))
+                .on_press(move || store::remove_workflow_editor_parallel_lane(&id_rm, index))
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(px(5.0))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .child(icons::close_x(palette::text_muted())),
+        );
+    }
+    row
+}
+
 // --- Branch Inspector (BRUK-173) --------------------------------------------------------
 
 /// A branch's name, its cases in order, each with its id, whether all its conditions or one of
@@ -2643,6 +3071,8 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
     let id_skills_val = step_id.to_owned();
     let id_skills_chg = step_id.to_owned();
     let id_remove = step_id.to_owned();
+    let id_read_only_cond = step_id.to_owned();
+    let id_read_only = step_id.to_owned();
 
     view()
         .w_full()
@@ -2771,6 +3201,14 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
                                         .text_color(palette::text_primary()),
                                 )
                     },
+                ))
+                .child(when(
+                    move || {
+                        store::active_workflow_editor()
+                            .find_step(&id_read_only_cond)
+                            .is_some_and(|s| s.kind == StepTypeKind::ShellCommand)
+                    },
+                    move || shell_read_only_toggle(id_read_only.clone()),
                 ))
                 .child(when(
                     move || is_module_step(&id_module_cond),

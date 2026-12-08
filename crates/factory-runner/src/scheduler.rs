@@ -1,10 +1,11 @@
 //! The scheduler that runs a workflow's graph (BRUK-169).
 //!
-//! A run is at positions in its workflow's graph ([`RunPosition`]), one at a time for now: the
-//! step it runs next, with the template scopes that step renders in and the attempts of the loops
-//! it is in. [`advance`] takes a position and how its step ended and gives where the run goes on
-//! ([`Schedule`]): the steps to start, each at its new position, the loop attempts that begin on
-//! the way, or how the run ends. It follows the graph's edges: a step's way on, a loop's check
+//! A run is at positions in its workflow's graph ([`RunPosition`]): each the step it runs next,
+//! with the template scopes that step renders in and the attempts of the loops it is in. A run has
+//! several once it comes to a parallel block (BRUK-175), one for each lane. [`advance`] takes a
+//! position and how its step ended and gives where the run goes on ([`Schedule`]): the steps to
+//! start, each at its new position, the lanes that ended, the loop attempts that begin on the way,
+//! or how the run ends. It follows the graph's edges: a step's way on, a loop's check
 //! passing, starting another attempt or running out, a branch's check taking the first of its
 //! cases whose conditions hold, or its `else:` (BRUK-173), and the run's end. Coming out of a
 //! composite gives its outputs to the scope around it, and a step or block directly in a loop, or
@@ -18,6 +19,13 @@
 //! failure goes on outwards (`then: fail`); a handler step that fails goes on outwards too, and
 //! the run's error names both failures.
 //!
+//! A parallel block's fork gives a position for each of its lanes. A lane that ends, done or
+//! failed, waits at the block's join ([`RunPosition::lane_end`]); [`settle`] says, from the lanes
+//! that ended, which of the block's other lanes the runner stops (under `on_lane_failure: cancel`
+//! once one fails, under `join: first` once one succeeds), and once every lane has ended, joins
+//! them into one position, which gives what the block gives and goes on after the block or along
+//! its failure edge.
+//!
 //! It runs no step and sends nothing, so it is tested on its own (`scheduler/tests.rs`). The
 //! runner (`lib.rs`) keeps a run's positions on the run's thread, starts each step through the step
 //! code, waits before a loop's next attempt, and holds the run before a step that can't run.
@@ -26,13 +34,13 @@ use std::collections::BTreeMap;
 
 use factory_types::{ExitOperator, LoopRepeatMode};
 use factory_workflows::{
-    definitions::{ConditionDef, ELSE_CASE, LoopNodeDef},
+    definitions::{ConditionDef, ELSE_CASE, JoinMode, LaneFailure, LoopNodeDef, ParallelNodeDef},
     graph::{
-        BRANCH_CASE_OUTPUT, EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT, HandlerThen, Handles, NodeId,
-        NodeKind, RegionId, RegionKind, RunEnd, STATUS_OUTPUT, WorkflowGraph,
+        BRANCH_CASE_OUTPUT, EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT, HandlerThen, Handles,
+        LANES_OUTPUT, NodeId, NodeKind, RegionId, RegionKind, RunEnd, STATUS_OUTPUT, WorkflowGraph,
     },
     node_path::NodePath,
-    run_hold::{HandledFailure, LoopAttempt, LoopStepCapture, RunPosition},
+    run_hold::{HandledFailure, LaneEnd, LaneStatus, LoopAttempt, LoopStepCapture, RunPosition},
     step_context::TemplateContext,
 };
 
@@ -74,6 +82,23 @@ pub(crate) struct Schedule {
     /// The steps the run skips on the way, in order (BRUK-173): those of the cases of the branches
     /// it comes to that they don't take. Each is a step of the run view of its own.
     pub(crate) skipped: Vec<Skip>,
+    /// The lanes of parallel blocks that ended on the way (BRUK-175), each at its block's join
+    /// ([`RunPosition::lane_end`]), for [`settle`].
+    pub(crate) ended: Vec<RunPosition>,
+}
+
+impl Schedule {
+    /// Adds what `other` says to what this says: another lane's way on from the same fork.
+    fn absorb(&mut self, other: Schedule) {
+        self.attempts.extend(other.attempts);
+        self.start.extend(other.start);
+        self.notices.extend(other.notices);
+        self.skipped.extend(other.skipped);
+        self.ended.extend(other.ended);
+        if self.end.is_none() {
+            self.end = other.end;
+        }
+    }
 }
 
 /// A step a run skips: it is in a case of a branch that took another case, or none (BRUK-173).
@@ -147,6 +172,9 @@ pub(crate) fn start(graph: &WorkflowGraph, template: TemplateContext) -> Schedul
         scopes: vec![template],
         loops: Vec::new(),
         failures: Vec::new(),
+        step_index: None,
+        last_output: String::new(),
+        lane_end: None,
     };
     let mover = Mover::new(graph, position);
     match graph.entry() {
@@ -169,7 +197,30 @@ pub(crate) fn resume(
         );
     }
     let mut start = Vec::new();
+    let mut ended = Vec::new();
     for position in positions {
+        // A lane that had ended waits at its block's join again (BRUK-175).
+        if let Some(lane_end) = &position.lane_end {
+            let block =
+                graph
+                    .node_at(&position.node)
+                    .and_then(|node| match graph.node(node).kind {
+                        NodeKind::Fork(block) => Some(block),
+                        _ => None,
+                    });
+            match block.and_then(|block| graph.parallel_def(block)) {
+                Some(def) if def.lane_index(&lane_end.lane).is_some() => {
+                    ended.push(position);
+                    continue;
+                }
+                _ => {
+                    return Err(format!(
+                        "it had a lane '{}' of '{}', which its workflow no longer has",
+                        lane_end.lane, position.node
+                    ));
+                }
+            }
+        }
         let node = graph
             .node_at(&position.node)
             .filter(|&node| graph.node(node).step().is_some())
@@ -206,6 +257,7 @@ pub(crate) fn resume(
         end: None,
         notices: Vec::new(),
         skipped: Vec::new(),
+        ended,
     })
 }
 
@@ -241,6 +293,7 @@ pub(crate) fn advance(graph: &WorkflowGraph, position: RunPosition, end: StepEnd
                 ..LoopStepCapture::default()
             };
             mover.give_attempt(graph_node.region, id, capture);
+            mover.position.last_output = process_failure(&error);
             mover.fail(node, Failure::new(name, error))
         }
         StepEnd::Done { capture, outputs } => {
@@ -248,6 +301,7 @@ pub(crate) fn advance(graph: &WorkflowGraph, position: RunPosition, end: StepEnd
             // is everything else the step gives, a module step's own outputs included (BRUK-173).
             let choice = outputs.get(&format!("{id}.{GATE_CHOICE_OUTPUT}")).cloned();
             let exit_code = capture.exit_code;
+            mover.position.last_output.clone_from(&capture.output);
             let capture = LoopStepCapture {
                 choice,
                 ..loop_capture(capture)
@@ -272,6 +326,349 @@ pub(crate) fn advance(graph: &WorkflowGraph, position: RunPosition, end: StepEnd
                 .map_or(EdgeTarget::End(RunEnd::Succeeded), |edge| edge.to);
             mover.go(Some(node), way_on)
         }
+    }
+}
+
+/// What [`settle`] found the runner has to do about the run's parallel blocks (BRUK-175).
+#[derive(Debug, Default)]
+pub(crate) struct Settled {
+    /// The running steps to stop, as their lanes are stopped: under `on_lane_failure: cancel`
+    /// another lane of their block failed, under `join: first` another succeeded. How each ends
+    /// is past caring: its lane has ended, stopped (see [`in_stopped_lane`]).
+    pub(crate) stop: Vec<NodeId>,
+    /// Where the run goes on from each block whose lanes have all ended, joined, in order: the
+    /// loop attempts that begin, what the run says, the steps it skips, and how it ends, if it
+    /// does. The steps it starts are among the run's steps waiting to start already, and the lanes
+    /// it ends among those that ended.
+    pub(crate) joined: Vec<Schedule>,
+}
+
+/// Settles the run's parallel blocks once lanes of them ended (BRUK-175). `ended` holds the lanes
+/// that ended, each waiting at its block's join, `waiting` the steps the run starts next, and
+/// `running` the steps that run.
+///
+/// A lane another lane's end stops (under `on_lane_failure: cancel` one failed, under `join:
+/// first` one succeeded) starts no more steps: those waiting are dropped, and the lanes of the
+/// blocks in it that ended with them. Its running steps are for the runner to stop, and once none
+/// runs, it has ended, stopped. Once every lane of a block has ended, they join into one position,
+/// which gives what the block gives and goes on after the block, or, when the block failed, along
+/// its failure edge.
+pub(crate) fn settle(
+    graph: &WorkflowGraph,
+    ended: &mut Vec<RunPosition>,
+    waiting: &mut Vec<Start>,
+    running: &[NodeId],
+) -> Settled {
+    let mut settled = Settled::default();
+    loop {
+        let mut changed = false;
+        for block in ended_blocks(graph, ended) {
+            let def = parallel_def(graph, block);
+            if !stops_lanes(def, &lane_ends(graph, ended, block)) {
+                continue;
+            }
+            for (lane, lane_def) in def.lanes.iter().enumerate() {
+                if lane_end_of(graph, ended, block, lane).is_some() {
+                    continue;
+                }
+                let inside = |node: NodeId| graph.lane_of(node, block) == Some(lane);
+                waiting.retain(|start| !inside(start.node));
+                let before = ended.len();
+                ended.retain(|position| {
+                    ended_block(graph, position).is_none_or(|of| {
+                        graph
+                            .fork_and_join(of)
+                            .is_none_or(|(fork, _)| !inside(fork))
+                    })
+                });
+                changed |= ended.len() != before;
+                let busy: Vec<NodeId> = running
+                    .iter()
+                    .copied()
+                    .filter(|&node| inside(node))
+                    .collect();
+                if busy.is_empty() {
+                    let mut stopped = lane_ends(graph, ended, block)
+                        .first()
+                        .map(|(_, position)| (*position).clone())
+                        .expect("a block that stops its lanes has a lane that ended");
+                    stopped.last_output.clear();
+                    stopped.step_index = None;
+                    stopped.lane_end = Some(LaneEnd {
+                        lane: lane_def.id.clone(),
+                        status: LaneStatus::Stopped,
+                        error: String::new(),
+                    });
+                    ended.push(stopped);
+                    changed = true;
+                } else {
+                    for node in busy {
+                        if !settled.stop.contains(&node) {
+                            settled.stop.push(node);
+                        }
+                    }
+                }
+            }
+        }
+        // One block joins at a time: what it gives may end a lane of the block it is in.
+        let ready = ended_blocks(graph, ended).into_iter().find(|&block| {
+            (0..parallel_def(graph, block).lanes.len())
+                .all(|lane| lane_end_of(graph, ended, block, lane).is_some())
+        });
+        if let Some(block) = ready {
+            let lanes: Vec<RunPosition> = (0..parallel_def(graph, block).lanes.len())
+                .map(|lane| {
+                    let at = lane_end_of(graph, ended, block, lane).expect("every lane has ended");
+                    ended.remove(at)
+                })
+                .collect();
+            let mut schedule = join(graph, block, lanes);
+            waiting.append(&mut schedule.start);
+            ended.append(&mut schedule.ended);
+            settled.joined.push(schedule);
+            changed = true;
+        }
+        if !changed {
+            return settled;
+        }
+    }
+}
+
+/// Whether `node` is in a lane of a parallel block that another lane's end stops (BRUK-175), given
+/// the lanes that ended (`ended`): a step there that ends is done with.
+pub(crate) fn in_stopped_lane(graph: &WorkflowGraph, ended: &[RunPosition], node: NodeId) -> bool {
+    graph.lanes_around(node).into_iter().any(|(block, lane)| {
+        let ends = lane_ends(graph, ended, block);
+        stops_lanes(parallel_def(graph, block), &ends)
+            && lane_end_of(graph, ended, block, lane).is_none_or(|at| {
+                ended[at]
+                    .lane_end
+                    .as_ref()
+                    .is_some_and(|end| end.status == LaneStatus::Stopped)
+            })
+    })
+}
+
+/// The parallel block of `region`.
+fn parallel_def(graph: &WorkflowGraph, region: RegionId) -> &ParallelNodeDef {
+    graph
+        .parallel_def(region)
+        .expect("a fork or join is a parallel block's")
+}
+
+/// The parallel block whose lane `position` is the end of, if it is a lane's end.
+fn ended_block(graph: &WorkflowGraph, position: &RunPosition) -> Option<RegionId> {
+    position.lane_end.as_ref()?;
+    match graph.node(graph.node_at(&position.node)?).kind {
+        NodeKind::Fork(block) | NodeKind::Join(block) => Some(block),
+        _ => None,
+    }
+}
+
+/// The parallel blocks lanes in `ended` are of, in the order they ended.
+fn ended_blocks(graph: &WorkflowGraph, ended: &[RunPosition]) -> Vec<RegionId> {
+    let mut blocks = Vec::new();
+    for block in ended
+        .iter()
+        .filter_map(|position| ended_block(graph, position))
+    {
+        if !blocks.contains(&block) {
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
+/// The lanes of the block of `block` that ended, as `ended` has them, each with its place.
+fn lane_ends<'e>(
+    graph: &WorkflowGraph,
+    ended: &'e [RunPosition],
+    block: RegionId,
+) -> Vec<(usize, &'e RunPosition)> {
+    let def = parallel_def(graph, block);
+    ended
+        .iter()
+        .filter(|position| ended_block(graph, position) == Some(block))
+        .filter_map(|position| {
+            let lane = def.lane_index(&position.lane_end.as_ref()?.lane)?;
+            Some((lane, position))
+        })
+        .collect()
+}
+
+/// Where in `ended` the end of the lane of place `lane` of the block of `block` is, if it ended.
+fn lane_end_of(
+    graph: &WorkflowGraph,
+    ended: &[RunPosition],
+    block: RegionId,
+    lane: usize,
+) -> Option<usize> {
+    let id = &parallel_def(graph, block).lanes.get(lane)?.id;
+    ended.iter().position(|position| {
+        ended_block(graph, position) == Some(block)
+            && position
+                .lane_end
+                .as_ref()
+                .is_some_and(|end| &end.lane == id)
+    })
+}
+
+/// Whether the lanes of `def` that ended (`ends`) stop its others: under `join: all` with
+/// `on_lane_failure: cancel`, one failed; under `join: first`, one is done.
+fn stops_lanes(def: &ParallelNodeDef, ends: &[(usize, &RunPosition)]) -> bool {
+    let any = |status: LaneStatus| {
+        ends.iter().any(|(_, position)| {
+            position
+                .lane_end
+                .as_ref()
+                .is_some_and(|end| end.status == status)
+        })
+    };
+    match def.join {
+        JoinMode::All => def.lane_failure() == LaneFailure::Cancel && any(LaneStatus::Failed),
+        JoinMode::First => any(LaneStatus::Ok),
+    }
+}
+
+/// Joins the lanes of the parallel block of `block`, which have all ended (`lanes`, in the
+/// order the block lists them), into one position (BRUK-175). It renders with what every lane's
+/// steps gave, and the block gives `status`, `lanes` (a line for each lane, with what its last
+/// step gave beneath it), and each lane's `status`, `output`, `changes` and `diff`. A block
+/// whose lanes all succeeded under `join: all`, or one did under `join: first`, goes on after
+/// itself; any other fails.
+fn join(graph: &WorkflowGraph, block: RegionId, lanes: Vec<RunPosition>) -> Schedule {
+    let def = parallel_def(graph, block);
+    let (_, join) = graph
+        .fork_and_join(block)
+        .expect("a parallel block has a fork and a join");
+    let status = |position: &RunPosition| {
+        position
+            .lane_end
+            .as_ref()
+            .map_or(LaneStatus::Stopped, |end| end.status)
+    };
+    let mut base = lanes
+        .iter()
+        .find(|position| status(position) != LaneStatus::Stopped)
+        .or(lanes.first())
+        .cloned()
+        .expect("a parallel block has at least one lane");
+    for position in &lanes {
+        if let Some(scope) = position.scopes.last() {
+            base.scope_mut().step_outputs.extend(
+                scope
+                    .step_outputs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+        }
+    }
+    let id = &def.id;
+    let mut text = Vec::new();
+    let mut failed = Vec::new();
+    let outputs = &mut base.scope_mut().step_outputs;
+    for (lane, position) in def.lanes.iter().zip(&lanes) {
+        let status = status(position);
+        let error = position
+            .lane_end
+            .as_ref()
+            .map_or("", |end| end.error.as_str());
+        let mut line = format!("{}: {}, no files changed", lane.id, status.as_str());
+        if status == LaneStatus::Failed {
+            failed.push((lane.id.as_str(), error));
+            if !error.is_empty() {
+                line.push_str(": ");
+                line.push_str(error);
+            }
+        }
+        text.push(line);
+        let output = position.last_output.trim_end();
+        if !output.is_empty() && output != error {
+            text.extend(
+                output
+                    .lines()
+                    .map(|line| format!("  {line}").trim_end().to_owned()),
+            );
+        }
+        let field = |name: &str| format!("{id}.{LANES_OUTPUT}.{}.{name}", lane.id);
+        outputs.insert(field("status"), status.as_str().to_owned());
+        outputs.insert(field("output"), position.last_output.clone());
+        // What a lane changed comes with lanes that may change the run's files (BRUK-176).
+        outputs.insert(field("changes"), String::new());
+        outputs.insert(field("diff"), String::new());
+    }
+    let ok = match def.join {
+        JoinMode::All => lanes
+            .iter()
+            .all(|position| status(position) == LaneStatus::Ok),
+        JoinMode::First => lanes
+            .iter()
+            .any(|position| status(position) == LaneStatus::Ok),
+    };
+    let text = text.join("\n");
+    outputs.insert(
+        format!("{id}.{STATUS_OUTPUT}"),
+        if ok { "ok" } else { "failed" }.to_owned(),
+    );
+    outputs.insert(format!("{id}.{LANES_OUTPUT}"), text.clone());
+    base.node = graph.node(join).path.clone();
+    base.lane_end = None;
+    base.step_index = None;
+    base.last_output = text;
+    let mover = Mover::new(graph, base);
+    if ok {
+        let next = graph
+            .edges_from(join)
+            .find(|edge| edge.kind == EdgeKind::Next)
+            .map_or(EdgeTarget::End(RunEnd::Succeeded), |edge| edge.to);
+        return mover.go(Some(join), next);
+    }
+    let message = lanes_failure(def, &failed);
+    mover.fail(join, Failure::new(&def.name, RunnerError::Handled(message)))
+}
+
+/// Why the parallel block `def` failed, its lanes `failed` having failed, each with its error:
+/// "lane 'lint' of parallel block 'Checks' failed: …", or under `join: first`, "every lane of
+/// parallel block 'Checks' failed: 'lint': …; 'test': …".
+fn lanes_failure(def: &ParallelNodeDef, failed: &[(&str, &str)]) -> String {
+    let each = || {
+        failed
+            .iter()
+            .map(|(lane, error)| format!("'{lane}': {error}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    if def.join == JoinMode::First {
+        return format!(
+            "every lane of parallel block '{}' failed: {}",
+            def.name,
+            each()
+        );
+    }
+    match failed {
+        [] => format!("parallel block '{}' failed", def.name),
+        [(lane, error)] => format!(
+            "lane '{lane}' of parallel block '{}' failed: {error}",
+            def.name
+        ),
+        _ => {
+            let names: Vec<String> = failed.iter().map(|(lane, _)| format!("'{lane}'")).collect();
+            format!(
+                "lanes {} of parallel block '{}' failed: {}",
+                and_list(&names),
+                def.name,
+                each()
+            )
+        }
+    }
+}
+
+/// `items` as a list in a sentence: "a", "a and b", "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -317,7 +714,101 @@ impl<'g> Mover<'g> {
             end: Some(end),
             notices: self.notices,
             skipped: self.skipped,
+            ended: Vec::new(),
         }
+    }
+
+    /// Ends the lane of place `lane` (from 0; for `None`, the one `from` is in) of the parallel
+    /// block whose join is `join`: the position waits there, done, or `failed` with the failure
+    /// the move carries (BRUK-175).
+    fn end_lane(
+        mut self,
+        lane: Option<usize>,
+        from: Option<NodeId>,
+        join: NodeId,
+        failed: bool,
+    ) -> Schedule {
+        let graph = self.graph;
+        let NodeKind::Join(block) = graph.node(join).kind else {
+            return self.end(Ending::Failed(RunnerError::Process(
+                "a lane ended somewhere other than its block's join".to_owned(),
+            )));
+        };
+        let def = parallel_def(graph, block);
+        let lane = lane
+            .or_else(|| from.and_then(|from| graph.lane_of(from, block)))
+            .unwrap_or_default();
+        let failure = self.failure.take();
+        let (status, error) = match failure {
+            Some(failure) => (LaneStatus::Failed, failure.message),
+            None if failed => (LaneStatus::Failed, "it failed".to_owned()),
+            None => (LaneStatus::Ok, String::new()),
+        };
+        self.position.node = graph.node(join).path.clone();
+        self.position.lane_end = Some(LaneEnd {
+            lane: def
+                .lanes
+                .get(lane)
+                .map(|lane| lane.id.clone())
+                .unwrap_or_default(),
+            status,
+            error,
+        });
+        Schedule {
+            attempts: self.attempts,
+            start: Vec::new(),
+            end: None,
+            notices: self.notices,
+            skipped: self.skipped,
+            ended: vec![self.position],
+        }
+    }
+
+    /// Forks the position at `fork`, the fork of the parallel block of `block`, into one for each
+    /// of its lanes, in the order the workflow lists them (BRUK-175): each goes on to its lane's
+    /// first step, or, for a lane with no steps, ends at once.
+    fn fork(self, fork: NodeId, block: RegionId) -> Schedule {
+        let graph = self.graph;
+        let Mover {
+            position,
+            attempts,
+            notices,
+            skipped,
+            ..
+        } = self;
+        let mut schedule = Schedule {
+            attempts,
+            start: Vec::new(),
+            end: None,
+            notices,
+            skipped,
+            ended: Vec::new(),
+        };
+        let mut lanes: Vec<(usize, EdgeTarget)> = graph
+            .edges_from(fork)
+            .filter_map(|edge| match edge.kind {
+                EdgeKind::Fork(lane) => Some((lane, edge.to)),
+                _ => None,
+            })
+            .collect();
+        lanes.sort_by_key(|(lane, _)| *lane);
+        for (lane, to) in lanes {
+            let mut position = position.clone();
+            position.last_output.clear();
+            let mover = Mover::new(graph, position);
+            schedule.absorb(match to {
+                EdgeTarget::LaneEnd { join, failed } => {
+                    mover.end_lane(Some(lane), Some(fork), join, failed)
+                }
+                _ => mover.go(Some(fork), to),
+            });
+        }
+        if graph.parallel_def(block).is_none() {
+            schedule.end = Some(Ending::Failed(RunnerError::Process(
+                "a fork that isn't a parallel block's".to_owned(),
+            )));
+        }
+        schedule
     }
 
     /// Carries `failure`, of the step or loop check `node`, along its failure edge.
@@ -339,7 +830,9 @@ impl<'g> Mover<'g> {
         loop {
             let left = from.map_or_else(Vec::new, |from| graph.regions_around(from));
             let entered = match to {
-                EdgeTarget::Node(target) => graph.regions_around(target),
+                EdgeTarget::Node(target) | EdgeTarget::LaneEnd { join: target, .. } => {
+                    graph.regions_around(target)
+                }
                 EdgeTarget::End(_) => Vec::new(),
             };
             let common = left
@@ -352,6 +845,9 @@ impl<'g> Mover<'g> {
             }
             let target = match to {
                 EdgeTarget::Node(target) => target,
+                EdgeTarget::LaneEnd { join, failed } => {
+                    return self.end_lane(None, from, join, failed);
+                }
                 EdgeTarget::End(RunEnd::Succeeded) => return self.end(Ending::Succeeded),
                 EdgeTarget::End(RunEnd::Failed) => {
                     let error = match self.failure.take() {
@@ -416,7 +912,15 @@ impl<'g> Mover<'g> {
                         end: None,
                         notices: self.notices,
                         skipped: self.skipped,
+                        ended: Vec::new(),
                     };
+                }
+                NodeKind::Fork(block) => return self.fork(target, block),
+                // Lanes come to their block's join as they end ([`settle`]), never along an edge.
+                NodeKind::Join(_) => {
+                    return self.end(Ending::Failed(RunnerError::Process(
+                        "the run came to a parallel block's join along an edge".to_owned(),
+                    )));
                 }
             };
             from = Some(target);
@@ -484,8 +988,13 @@ impl<'g> Mover<'g> {
                     error: message,
                 });
             }
-            // A branch's steps render in the scope around it, and its check picks its case.
-            RegionKind::Branch { .. } | RegionKind::Case { .. } => {}
+            // A branch's steps render in the scope around it, and its check picks its case. A
+            // parallel block's lanes render in the scope around it too, each a copy of it, and its
+            // fork starts them.
+            RegionKind::Branch { .. }
+            | RegionKind::Case { .. }
+            | RegionKind::Parallel { .. }
+            | RegionKind::Lane { .. } => {}
         }
     }
 
@@ -569,7 +1078,29 @@ impl<'g> Mover<'g> {
                 }
                 return;
             }
-            RegionKind::Case { .. } => return,
+            RegionKind::Case { .. } | RegionKind::Lane { .. } => return,
+            // Coming out of a parallel block's join (BRUK-175): what it gave is in the scope
+            // already; it is a step of the loop it is in, if it's in one, which reads its lanes'
+            // fields too.
+            RegionKind::Parallel { def, .. } => {
+                let prefix = format!("{}.", def.id);
+                let given: BTreeMap<String, String> = self
+                    .position
+                    .scope()
+                    .step_outputs
+                    .iter()
+                    .filter(|(key, _)| key.starts_with(&prefix))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                self.give_attempt_outputs(block.parent, &given);
+                LoopStepCapture {
+                    output: given
+                        .get(&format!("{}.{LANES_OUTPUT}", def.id))
+                        .cloned()
+                        .unwrap_or_default(),
+                    ..LoopStepCapture::default()
+                }
+            }
             RegionKind::Handler { then, .. } => {
                 let handled = self.position.failures.pop();
                 self.failure = match (self.failure.take(), handled) {

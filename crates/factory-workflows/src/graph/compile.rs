@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use factory_types::LoopRepeatMode;
 
+use super::checks::lane_writer;
 use super::outputs::{Giver, OutputCheck, Reader};
 use super::{
     EdgeKind, EdgeTarget, GraphEdge, GraphNode, GraphProblem, HandlerThen, Handles, NodeId,
@@ -11,7 +12,7 @@ use super::{
 };
 use crate::definitions::{
     BranchNodeDef, BrukCatalog, CompositeDef, CompositeStepDef, FailureHandlerDef, LoopNodeDef,
-    WorkflowDef, WorkflowNodeDef, validate_identifier,
+    ParallelNodeDef, WorkflowDef, WorkflowNodeDef, validate_identifier,
 };
 use crate::node_path::NodePath;
 
@@ -61,7 +62,8 @@ struct Compiler<'c> {
     graph: WorkflowGraph,
     /// The block the steps being compiled are in.
     path: NodePath,
-    /// The innermost loop, composite, `on_failure:` handler, branch or case they are in.
+    /// The innermost loop, composite, `on_failure:` handler, branch, case, parallel block or lane
+    /// they are in.
     region: Option<RegionId>,
     /// The innermost composite they are in, whose template scope they render in.
     scope: Option<RegionId>,
@@ -163,6 +165,7 @@ impl<'c> Compiler<'c> {
         let (fragment, handles) = match node {
             WorkflowNodeDef::Loop(lp) => self.loop_block(lp),
             WorkflowNodeDef::Branch(branch) => self.branch_block(branch),
+            WorkflowNodeDef::Parallel(block) => self.parallel_block(block),
             WorkflowNodeDef::Composite(step) => self.composite(step, node),
             _ => self.step(node),
         };
@@ -181,6 +184,9 @@ impl<'c> Compiler<'c> {
         *shape.on_failure_mut() = None;
         let id = self.add_node(self.path.child(step.id()), NodeKind::Step(Box::new(shape)));
         self.add_giver(step.id(), Giver::Node(id));
+        if let Some(block) = self.lane_block() {
+            self.check_lane_step(step, block);
+        }
         if self.scope.is_none() {
             self.graph.readers.push(Reader::Step(id));
         }
@@ -394,6 +400,80 @@ impl<'c> Compiler<'c> {
         (fragment, Handles::Region(region))
     }
 
+    /// A parallel block (BRUK-175): its fork, then each lane's steps, in a region of their own at
+    /// `<block>/<lane id>`, which its fork edge leads to, then its join, which each lane leads to
+    /// once its steps are done (along their ways on) or once one of them fails (along its failure
+    /// edge): a failure in a lane is the lane's, for the join to judge. A lane with no steps leads to
+    /// the join at once. The block goes on from its join, or fails from there, as its `join` says;
+    /// directly in a loop, the attempt goes on after it either way.
+    fn parallel_block(&mut self, block: &ParallelNodeDef) -> (Fragment, Handles) {
+        self.check_id(&block.id);
+        let mut shape = block.clone();
+        for lane in &mut shape.lanes {
+            lane.steps.clear();
+        }
+        shape.on_failure = None;
+        let region = self.add_region(
+            self.path.child(&block.id),
+            RegionKind::Parallel {
+                def: shape,
+                // Set once they're there: the fork before the lanes' steps, the join after them.
+                fork: NodeId(usize::MAX),
+                join: NodeId(usize::MAX),
+            },
+        );
+
+        let outer = self.region;
+        self.region = Some(region);
+        self.path.push(&block.id);
+        let fork = self.add_node(self.path.clone(), NodeKind::Fork(region));
+        let mut empty = Vec::new();
+        let mut done = Vec::new();
+        let mut failed = Vec::new();
+        for (index, lane) in block.lanes.iter().enumerate() {
+            let lane_region =
+                self.add_region(self.path.child(&lane.id), RegionKind::Lane { lane: index });
+            self.region = Some(lane_region);
+            self.path.push(&lane.id);
+            let body = self.list(&lane.steps, false);
+            self.path.pop();
+            self.region = Some(region);
+            match body.first {
+                Some(first) => self.edge(fork, EdgeTarget::Node(first), EdgeKind::Fork(index)),
+                None => empty.push(index),
+            }
+            done.extend(body.exits);
+            failed.extend(body.failures);
+        }
+        let join = self.add_node(self.path.clone(), NodeKind::Join(region));
+        if let RegionKind::Parallel {
+            fork: at_fork,
+            join: at_join,
+            ..
+        } = &mut self.graph.regions[region.0].kind
+        {
+            *at_fork = fork;
+            *at_join = join;
+        }
+        let lane_end = |failed| EdgeTarget::LaneEnd { join, failed };
+        for index in empty {
+            self.edge(fork, lane_end(false), EdgeKind::Fork(index));
+        }
+        self.connect(done, lane_end(false));
+        self.connect(failed, lane_end(true));
+        // What the block gives, it gives once its lanes are done.
+        self.add_giver(&block.id, Giver::Node(join));
+        self.path.pop();
+        self.region = outer;
+
+        let fragment = Fragment {
+            first: Some(fork),
+            exits: vec![(join, EdgeKind::Next)],
+            failures: vec![(join, EdgeKind::Failure)],
+        };
+        (fragment, Handles::Region(region))
+    }
+
     /// `handler`, the `on_failure:` of `node` (compiled as `fragment`, the step or block
     /// `handles`): its steps, in a region beside it, which its failures lead to. Once they're
     /// done, the run goes on after it (`then: continue`), or the failure goes on outwards
@@ -464,6 +544,39 @@ impl<'c> Compiler<'c> {
             exits,
             failures,
         }
+    }
+
+    /// The innermost parallel block the steps being compiled are in a lane of (BRUK-175).
+    fn lane_block(&self) -> Option<RegionId> {
+        self.graph
+            .lanes_of_region(self.region)
+            .last()
+            .map(|(block, _)| *block)
+    }
+
+    /// Checks `step`, in a lane of the parallel block of `block` (BRUK-175): it can't open a pull
+    /// request there, and can't change the run's files, as far as the workflow tells. Whether an
+    /// agent step whose agent doesn't say its sandbox writes, or a module step does, its host
+    /// checks ([`WorkflowGraph::lane_writers`]).
+    fn check_lane_step(&mut self, step: &WorkflowNodeDef, block: RegionId) {
+        let block = self.graph.handled_name(Handles::Region(block)).to_owned();
+        let problem = if let WorkflowNodeDef::OpenPullRequest(_) = step {
+            GraphProblem::PullRequestInLane {
+                step: self.own_step(step.id()),
+                name: step.name().to_owned(),
+                block,
+            }
+        } else if let Some(writer) = lane_writer(step, self.catalog, None, &|_| None) {
+            GraphProblem::WritingLane {
+                step: self.own_step(step.id()),
+                name: step.name().to_owned(),
+                block,
+                writer,
+            }
+        } else {
+            return;
+        };
+        self.problem(problem);
     }
 
     /// Checks the id of a step or block: an identifier, and the only one of its template scope
@@ -554,11 +667,12 @@ impl<'c> Compiler<'c> {
 
 /// Adds to `ids` the ids of the steps and blocks of a loop's attempt among `nodes`, its own:
 /// each of `nodes`, and the steps of the branches among them, which are steps of the attempt too
-/// (BRUK-173).
+/// (BRUK-173), and of the lanes of the parallel blocks among them, whose outputs the attempt gets
+/// once the block is done (BRUK-175).
 fn attempt_step_ids(nodes: &[WorkflowNodeDef], ids: &mut Vec<String>) {
     for node in nodes {
         ids.push(node.id().to_owned());
-        if let WorkflowNodeDef::Branch(_) = node {
+        if let WorkflowNodeDef::Branch(_) | WorkflowNodeDef::Parallel(_) = node {
             for list in node.inner_step_lists() {
                 attempt_step_ids(list, ids);
             }

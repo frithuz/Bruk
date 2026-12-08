@@ -458,7 +458,7 @@ impl Kept {
 
 /// The repository's uncommitted state when a read-only step started.
 #[derive(Debug, Clone)]
-pub(crate) struct WorkspaceSnapshot {
+pub struct WorkspaceSnapshot {
     top: PathBuf,
     /// The working directory, relative to `top` (`""` or `"sub/dir/"`).
     prefix: String,
@@ -494,7 +494,7 @@ fn status_paths(output: &[u8]) -> Vec<String> {
 }
 
 /// Takes the snapshot a read-only step is checked against. Fails outside a git repository.
-pub(crate) fn snapshot(working_dir: &Path) -> Result<WorkspaceSnapshot, String> {
+pub fn snapshot(working_dir: &Path) -> Result<WorkspaceSnapshot, String> {
     let top = PathBuf::from(git_line(working_dir, &["rev-parse", "--show-toplevel"])?);
     let prefix = git_line(working_dir, &["rev-parse", "--show-prefix"])?;
     let head = git_line(&top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
@@ -713,6 +713,13 @@ pub(crate) fn check_and_revert(
         check_named(top, named, &is_ignored, &mut check);
     }
     Ok(check)
+}
+
+/// Compares the workspace with `baseline` and puts back every file changed since, as
+/// [`check_and_revert`] does, for steps that say they don't change the run's files (BRUK-175): a
+/// shell step with `writes: false`, and the steps that ran beside it.
+pub fn check_read_only(baseline: &WorkspaceSnapshot) -> Result<ReadOnlyCheck, String> {
+    check_and_revert(baseline, None, &[])
 }
 
 /// What became of `HEAD` in a read-only step.

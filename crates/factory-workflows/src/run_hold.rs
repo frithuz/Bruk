@@ -196,7 +196,7 @@ fn visit_node(
 ) {
     match node {
         WorkflowNodeDef::AgentTask(step) => visit(step),
-        WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) => {
+        WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) | WorkflowNodeDef::Parallel(_) => {
             for list in node.inner_step_lists() {
                 visit_nodes(list, catalog, composite_stack, visit);
             }
@@ -353,6 +353,31 @@ pub struct RunResume {
     /// (BRUK-154): the run holds before its next agent step until someone does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_settings: Option<StepSettingsChange>,
+    /// The answers given, while the run was held, at the approval gates it was held waiting at
+    /// (BRUK-175), by gate id: each gate takes its own as it opens again once the run goes on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gate_answers: BTreeMap<String, GateAnswer>,
+}
+
+/// An answer given at an approval gate while its run was held there (BRUK-175), kept for the
+/// gate to take as it opens again once the run goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum GateAnswer {
+    Approve {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    RequestChanges {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// One of the gate's own choices (BRUK-171), by its id.
+    Choice {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
 }
 
 /// Where a run is in its workflow's graph (BRUK-169): the step it runs next, what that step
@@ -372,6 +397,55 @@ pub struct RunPosition {
     /// (BRUK-170): the run's error once a handler that goes on with `then: fail` is done.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<HandledFailure>,
+    /// The number the step at it took in the run view, for a step that had started when the run
+    /// was held there (BRUK-175): an approval gate waiting for a person when another lane held the
+    /// run. It goes on as the same step, with the same Inbox item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
+    /// What the last step to end on the way to it gave as its output, for its lane's line in its
+    /// parallel block's `lanes` (BRUK-175).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_output: String,
+    /// For a lane of a parallel block that has ended, at the block's path: how it ended (BRUK-175).
+    /// It waits there for the block's join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_end: Option<LaneEnd>,
+}
+
+/// How a lane of a parallel block ended (BRUK-175), as it waits at its block's join.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneEnd {
+    /// The lane's id.
+    pub lane: String,
+    pub status: LaneStatus,
+    /// Why it failed, for a lane that failed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+/// How a lane of a parallel block ended (BRUK-175), as `steps.<block>.lanes.<lane>.status` gives
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneStatus {
+    /// Its steps are done.
+    Ok,
+    /// One of its steps failed, and no `on_failure:` in the lane took it.
+    Failed,
+    /// Bruk stopped it: another lane failed under `on_lane_failure: cancel`, or another lane
+    /// succeeded under `join: first`.
+    Stopped,
+}
+
+impl LaneStatus {
+    /// How `steps.<block>.lanes.<lane>.status` gives it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 /// The failure an `on_failure:` handler a run is in handles (BRUK-170).
@@ -712,6 +786,9 @@ steps:
                         step: "Run tests".to_owned(),
                         error: "exit code 1".to_owned(),
                     }],
+                    step_index: None,
+                    last_output: String::new(),
+                    lane_end: None,
                 }],
                 next_step_index: 3,
                 total_tokens: 120,
@@ -735,6 +812,7 @@ steps:
                         }],
                     },
                 }),
+                gate_answers: BTreeMap::new(),
             }),
             quiet_secs: Some(1_800),
             quiet_subagents: vec!["Reviewer (reviewer-1)".to_owned()],

@@ -450,6 +450,15 @@ pub fn composite_grid(color: impl IntoReactive<AdaptiveColor>) -> impl IntoEleme
     .text_color(color)
 }
 
+/// Three lanes forking from one line, for parallel blocks (BRUK-175).
+pub fn parallel_lanes(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+    icon_svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 8h2.6"/><path d="M4.8 8c1.7 0 1.5-3.8 3.4-3.8h5.6"/><path d="M4.8 8h9"/><path d="M4.8 8c1.7 0 1.5 3.8 3.4 3.8h5.6"/></svg>"#,
+        13.5,
+    )
+    .text_color(color)
+}
+
 /// Vertical blue return-arrow rail connecting the bottom step of a loop back to the first step.
 pub fn loop_return_arrow(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     svg(ImageSrc::svg_markup(

@@ -29,7 +29,7 @@ use factory_module_api::{CancelToken, issues::IssueProject};
 use factory_modules::{ChildOutcome, worktrees};
 use factory_secrets::{
     CancellationToken, ResolvedSecrets, RunSecretsCache, SecretId, SecretProblem, SecretRedactor,
-    SecretResolver,
+    SecretResolver, SecretsCache,
 };
 use factory_types::{
     AgentProviderId, DiffFileChange, GateChoice, IssueSourceAuthMode, ProjectId,
@@ -38,12 +38,12 @@ use factory_types::{
 use factory_workflows::{
     definitions::{BrukCatalog, LoopNodeDef, WorkflowDef, WorkflowNodeDef},
     graph::{
-        GraphProblem, NodeId, RegionId, RegionKind, WorkflowDiagram, WorkflowGraph,
+        GraphProblem, NodeId, RegionId, RegionKind, WorkflowDiagram, WorkflowGraph, lane_writer,
         step_actor_badge,
     },
     node_path::NodePath,
     run_hold::{
-        AgentStepRef, HeldStep, RunPosition, RunResume, StepAgent, StepAgentDefaults,
+        AgentStepRef, GateAnswer, HeldStep, RunPosition, RunResume, StepAgent, StepAgentDefaults,
         StepSettingsChange, definite_agent_steps, definite_agent_steps_from_start,
     },
     run_status::{RunHold, RunStatusEvent},
@@ -60,6 +60,8 @@ mod agent_module_tests;
 mod git;
 #[cfg(test)]
 mod module_step_tests;
+#[cfg(test)]
+mod parallel_tests;
 mod scheduler;
 mod steps;
 
@@ -129,6 +131,10 @@ pub enum RunnerError {
     /// A `fail` step failed on purpose, with its message (BRUK-170).
     #[error("{0}")]
     Fail(String),
+    /// An approval gate stopped waiting for a person as another step held the run (BRUK-175): it
+    /// waits again, as the same step, once the run goes on.
+    #[error("the run was held while this gate waited")]
+    HeldAtGate,
 }
 
 /// Why an agent or model can't run a step now, as Bruk's settings say. A run stops before its
@@ -371,6 +377,9 @@ pub struct WorkflowRunRequest {
     /// as the step's, though while they run, only the agent's own tool calls and questions do of
     /// what it sends. `None` never times a step out.
     pub step_timeout: Option<Duration>,
+    /// How many steps run at once at most (BRUK-175), besides the approval gates waiting for a
+    /// person: the workflow's `max_parallel_steps`, else the project's, else Preferences'.
+    pub parallel_steps: usize,
     /// What this crate's tests change about how the run waits ([`TestHooks`]).
     #[cfg(test)]
     pub(crate) test_hooks: TestHooks,
@@ -420,6 +429,36 @@ pub struct RunIssueSource {
     pub project: IssueProject,
 }
 
+impl GateDecision {
+    /// The decision as a held run keeps it (BRUK-175): `None` for one only a live run takes.
+    pub fn answer(&self) -> Option<GateAnswer> {
+        match self {
+            Self::Approve { note } => Some(GateAnswer::Approve { note: note.clone() }),
+            Self::RequestChanges { note } => {
+                Some(GateAnswer::RequestChanges { note: note.clone() })
+            }
+            Self::Choice { id, note } => Some(GateAnswer::Choice {
+                id: id.clone(),
+                note: note.clone(),
+            }),
+            Self::Stop | Self::StartWithout { .. } => None,
+        }
+    }
+}
+
+impl From<&GateAnswer> for GateDecision {
+    fn from(answer: &GateAnswer) -> Self {
+        match answer {
+            GateAnswer::Approve { note } => Self::Approve { note: note.clone() },
+            GateAnswer::RequestChanges { note } => Self::RequestChanges { note: note.clone() },
+            GateAnswer::Choice { id, note } => Self::Choice {
+                id: id.clone(),
+                note: note.clone(),
+            },
+        }
+    }
+}
+
 /// Decision supplied by the operator to unblock a suspended approval gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
@@ -444,19 +483,19 @@ pub enum GateDecision {
     },
 }
 
+/// A gate waiting for a decision: an approval gate, or an agent step asking what to do.
 #[derive(Default)]
 struct GateSlot {
-    pending_gate_id: Option<String>,
     decision: Option<GateDecision>,
-    /// The ids of the choices the pending gate offers in place of Approve and Request Changes
+    /// The ids of the choices the gate offers in place of Approve and Request Changes
     /// (BRUK-171); empty for a gate that offers those two.
     choices: Vec<String>,
 }
 
 impl GateSlot {
-    /// Whether the pending gate takes `decision`: a gate with choices takes one of them, any
-    /// other gate Approve and Request Changes, and every gate Stop (and `StartWithout`, which
-    /// stops the run anywhere but at a step waiting for MCP servers).
+    /// Whether the gate takes `decision`: a gate with choices takes one of them, any other gate
+    /// Approve and Request Changes, and every gate Stop (and `StartWithout`, which stops the run
+    /// anywhere but at a step waiting for MCP servers).
     fn offers(&self, decision: &GateDecision) -> bool {
         match decision {
             GateDecision::Approve { .. } | GateDecision::RequestChanges { .. } => {
@@ -468,6 +507,17 @@ impl GateSlot {
     }
 }
 
+/// The gates a run waits at (BRUK-175): several lanes can wait for a person at once, each gate
+/// with its own Inbox item.
+#[derive(Default)]
+struct Gates {
+    /// The gates open now, by id.
+    open: BTreeMap<String, GateSlot>,
+    /// Decisions given while the run was held, by gate id ([`Self::keep_gate_decision`] on
+    /// [`RunControlHandle`]): a gate takes its own once the run goes on and it opens again.
+    kept: BTreeMap<String, GateDecision>,
+}
+
 struct ControlShared {
     stopped: AtomicBool,
     cancel: CancellationToken,
@@ -475,18 +525,48 @@ struct ControlShared {
     /// process (a shell step's command, or the `git` and `gh` calls that open a pull request)
     /// the moment Stop is pressed.
     agent_cancel: CancelToken,
-    gate: Mutex<GateSlot>,
+    gates: Mutex<Gates>,
     gate_cv: Condvar,
-    steering_queue: Mutex<Vec<String>>,
+    steering_queue: Mutex<Vec<SteeringNote>>,
     /// What [`RunControlHandle::on_steering`] registered, woken each time a note is queued.
     steering_wakes: Mutex<SteeringWakes>,
+    /// The steps that run, by number, each with what stops it alone (BRUK-175).
+    steps: Mutex<BTreeMap<usize, Arc<StepStop>>>,
 }
 
-/// The wakes [`RunControlHandle::on_steering`] registered, by their ids.
+/// A steering note, with the step it is for (BRUK-175): `None` for the first agent step to take
+/// one.
+struct SteeringNote {
+    step: Option<usize>,
+    text: String,
+}
+
+/// A wake [`RunControlHandle::on_steering`] registered: its id, the step it is for, and what it
+/// calls.
+type RegisteredWake = (u64, Option<usize>, Arc<dyn Fn() + Send + Sync>);
+
+/// The wakes [`RunControlHandle::on_steering`] registered, by their ids, each with the step it
+/// is for.
 #[derive(Default)]
 struct SteeringWakes {
     next_id: u64,
-    wakes: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
+    wakes: Vec<RegisteredWake>,
+}
+
+/// What stops one running step without stopping the run (BRUK-175): Bruk stops the steps of a
+/// lane another lane's end stops, and holds the run at an approval gate waiting for a person once
+/// another step holds the run. The run's Stop stops it too.
+struct StepStop {
+    stopped: AtomicBool,
+    /// The run is held while the step, an approval gate, waits for a person: it ends without a
+    /// decision, and waits again once the run goes on.
+    held: AtomicBool,
+    /// The step waits for a person at a gate it opened, from the gate's opening to its decision.
+    waiting: AtomicBool,
+    cancel: CancellationToken,
+    agent_cancel: CancelToken,
+    /// Keep the run's Stop cancelling the step's own tokens.
+    _links: [factory_module_api::CancelRegistration; 2],
 }
 
 /// Keeps a [`RunControlHandle::on_steering`] wake registered. Dropping it unregisters the wake.
@@ -509,7 +589,7 @@ impl Drop for SteeringWake {
             wakes
                 .wakes
                 .iter()
-                .position(|(id, _)| *id == self.id)
+                .position(|(id, _, _)| *id == self.id)
                 .map(|index| wakes.wakes.swap_remove(index))
         };
         // The wake (and what it captured) is dropped here, outside the lock.
@@ -518,9 +598,16 @@ impl Drop for SteeringWake {
 }
 
 /// Thread-safe handle used by the UI or tests to stop, steer, or unblock approval gates.
+///
+/// A running step has a handle of its own (BRUK-175): Bruk can stop that step alone, the gate it
+/// waits at is its own, and steering notes for it go to it alone.
 #[derive(Clone)]
 pub struct RunControlHandle {
     shared: Arc<ControlShared>,
+    /// The step this handle is for, for a step's own handle.
+    step: Option<(usize, Arc<StepStop>)>,
+    /// The gate this handle opened last, for [`Self::wait_for_gate`] to wait at.
+    opened: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for RunControlHandle {
@@ -536,41 +623,63 @@ impl RunControlHandle {
                 stopped: AtomicBool::new(false),
                 cancel: CancellationToken::new(),
                 agent_cancel: CancelToken::new(),
-                gate: Mutex::new(GateSlot::default()),
+                gates: Mutex::default(),
                 gate_cv: Condvar::new(),
                 steering_queue: Mutex::new(Vec::new()),
                 steering_wakes: Mutex::default(),
+                steps: Mutex::default(),
             }),
+            step: None,
+            opened: Arc::default(),
         }
     }
 
-    /// Cooperative cancellation token wired to this run's stop handle.
+    /// Cooperative cancellation token wired to this run's stop handle (and, for a step's own
+    /// handle, to Bruk stopping that step).
     pub fn cancellation_token(&self) -> &CancellationToken {
-        &self.shared.cancel
+        match &self.step {
+            Some((_, step)) => &step.cancel,
+            None => &self.shared.cancel,
+        }
     }
 
     /// The token Stop cancels. It stops an agent module session while it starts, and the process
     /// a step runs, with everything that process started. A running turn is stopped by its step,
     /// which sees [`Self::is_stopped`].
     pub(crate) fn agent_cancel(&self) -> &CancelToken {
-        &self.shared.agent_cancel
+        match &self.step {
+            Some((_, step)) => &step.agent_cancel,
+            None => &self.shared.agent_cancel,
+        }
     }
 
-    /// Requests cancellation and unblocks gates. The running step's process (a shell step, or the
-    /// `git` and `gh` calls that open a pull request) and any in-flight secret manager
+    /// Requests cancellation and unblocks gates. Every running step's process (a shell step, or
+    /// the `git` and `gh` calls that open a pull request) and any in-flight secret manager
     /// subprocesses are stopped with everything they started, and an agent module session that
-    /// is starting is stopped (the running step cancels its turn).
+    /// is starting is stopped (the running step cancels its turn). Every lane stops.
     pub fn stop(&self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.cancel.cancel();
         self.shared.agent_cancel.cancel();
-        let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
-        guard.decision = Some(GateDecision::Stop);
+        let _guard = self.shared.gates.lock().expect("gate mutex poisoned");
         self.shared.gate_cv.notify_all();
     }
 
+    /// Whether the run was stopped, or for a step's own handle, that step.
     pub fn is_stopped(&self) -> bool {
         self.shared.stopped.load(Ordering::SeqCst)
+            || self
+                .step
+                .as_ref()
+                .is_some_and(|(_, step)| step.stopped.load(Ordering::SeqCst))
+    }
+
+    /// Whether the run is held while this handle's step, an approval gate, waits for a person
+    /// (BRUK-175).
+    pub(crate) fn is_held(&self) -> bool {
+        self.step
+            .as_ref()
+            .is_some_and(|(_, step)| step.held.load(Ordering::SeqCst))
     }
 
     /// Unblocks the gate `gate_id` with the operator's decision, and returns whether it did.
@@ -579,22 +688,68 @@ impl RunControlHandle {
     /// it waits at now. It is ignored, too, when the gate doesn't offer it (BRUK-171): a choice
     /// the gate doesn't have, or Approve or Request Changes at a gate with choices of its own.
     pub fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool {
-        let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
-        if guard.pending_gate_id.as_deref() != Some(gate_id)
-            || guard.decision.is_some()
-            || !guard.offers(&decision)
-        {
+        let mut gates = self.shared.gates.lock().expect("gate mutex poisoned");
+        let Some(gate) = gates.open.get_mut(gate_id) else {
+            return false;
+        };
+        if gate.decision.is_some() || !gate.offers(&decision) {
             return false;
         }
-        guard.decision = Some(decision);
+        gate.decision = Some(decision);
         self.shared.gate_cv.notify_all();
         true
     }
 
+    /// Keeps `decision` for the gate `gate_id`, given while the run was held there (BRUK-175), for
+    /// a run that goes on: the gate takes it as it opens again, if it offers it.
+    pub fn keep_gate_decision(&self, gate_id: &str, decision: GateDecision) {
+        self.shared
+            .gates
+            .lock()
+            .expect("gate mutex poisoned")
+            .kept
+            .insert(gate_id.to_owned(), decision);
+    }
+
+    /// The answers kept for gates that haven't opened again yet (BRUK-175), by gate id.
+    pub fn kept_gate_answers(&self) -> BTreeMap<String, GateAnswer> {
+        self.shared
+            .gates
+            .lock()
+            .expect("gate mutex poisoned")
+            .kept
+            .iter()
+            .filter_map(|(id, decision)| Some((id.clone(), decision.answer()?)))
+            .collect()
+    }
+
+    /// The gates the run waits at now, by id.
+    pub fn open_gates(&self) -> Vec<String> {
+        self.shared
+            .gates
+            .lock()
+            .expect("gate mutex poisoned")
+            .open
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Queues a steering note for the agent. An agent module that can be steered mid-turn gets
     /// it in its running turn; otherwise it goes into the next agent step's prompt (or loop
-    /// retry's).
+    /// retry's). With several agent steps running (BRUK-175), the first to take one takes it: to
+    /// steer one of them, [`Self::push_steering_to`].
     pub fn push_steering(&self, note: String) {
+        self.queue_steering(None, note);
+    }
+
+    /// Queues a steering note for the step numbered `step_index` alone (BRUK-175), one of several
+    /// agent steps running at once.
+    pub fn push_steering_to(&self, step_index: usize, note: String) {
+        self.queue_steering(Some(step_index), note);
+    }
+
+    fn queue_steering(&self, step: Option<usize>, note: String) {
         let trimmed = note.trim();
         if trimmed.is_empty() {
             return;
@@ -603,7 +758,10 @@ impl RunControlHandle {
             .steering_queue
             .lock()
             .expect("steering mutex poisoned")
-            .push(trimmed.to_owned());
+            .push(SteeringNote {
+                step,
+                text: trimmed.to_owned(),
+            });
         // The running agent step hears of it at once, to give it to its agent's turn.
         let wakes: Vec<Arc<dyn Fn() + Send + Sync>> = self
             .shared
@@ -612,17 +770,18 @@ impl RunControlHandle {
             .expect("steering mutex poisoned")
             .wakes
             .iter()
-            .map(|(_, wake)| Arc::clone(wake))
+            .filter(|(_, of, _)| step.is_none() || of.is_none() || *of == step)
+            .map(|(_, _, wake)| Arc::clone(wake))
             .collect();
         for wake in wakes {
             wake();
         }
     }
 
-    /// Calls `wake` each time a steering note is queued ([`Self::push_steering`]) until the
-    /// returned [`SteeringWake`] is dropped, so the running agent step gives it to its agent as it
-    /// comes rather than looking for notes every so often. It runs on the thread that queues the
-    /// note: keep it short.
+    /// Calls `wake` each time a steering note is queued ([`Self::push_steering`] and
+    /// [`Self::push_steering_to`]) for this handle's step until the returned [`SteeringWake`] is
+    /// dropped, so the running agent step gives it to its agent as it comes rather than looking
+    /// for notes every so often. It runs on the thread that queues the note: keep it short.
     pub(crate) fn on_steering(&self, wake: impl Fn() + Send + Sync + 'static) -> SteeringWake {
         let mut wakes = self
             .shared
@@ -631,20 +790,28 @@ impl RunControlHandle {
             .expect("steering mutex poisoned");
         let id = wakes.next_id;
         wakes.next_id += 1;
-        wakes.wakes.push((id, Arc::new(wake)));
+        let step = self.step.as_ref().map(|(index, _)| *index);
+        wakes.wakes.push((id, step, Arc::new(wake)));
         SteeringWake {
             shared: Arc::downgrade(&self.shared),
             id,
         }
     }
 
+    /// Takes the steering notes queued for this handle's step: those for it, and those for any
+    /// step.
     fn drain_steering(&self) -> Vec<String> {
         let mut q = self
             .shared
             .steering_queue
             .lock()
             .expect("steering mutex poisoned");
-        std::mem::take(&mut *q)
+        let step = self.step.as_ref().map(|(index, _)| *index);
+        let (mine, rest): (Vec<SteeringNote>, Vec<SteeringNote>) = std::mem::take(&mut *q)
+            .into_iter()
+            .partition(|note| step.is_none() || note.step.is_none() || note.step == step);
+        *q = rest;
+        mine.into_iter().map(|note| note.text).collect()
     }
 
     /// Puts notes the running turn couldn't take back at the front of the queue, for the next
@@ -655,7 +822,12 @@ impl RunControlHandle {
             .steering_queue
             .lock()
             .expect("steering mutex poisoned");
-        let later = std::mem::replace(&mut *q, notes);
+        let later = std::mem::take(&mut *q);
+        q.extend(
+            notes
+                .into_iter()
+                .map(|text| SteeringNote { step: None, text }),
+        );
         q.extend(later);
     }
 
@@ -667,21 +839,35 @@ impl RunControlHandle {
     }
 
     /// [`Self::open_gate`] for an approval gate that offers `choices`, by id, in place of
-    /// Approve and Request Changes (BRUK-171); none offers those two.
-    fn open_gate_offering(&self, gate_id: &str, choices: Vec<String>) {
-        let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
-        guard.pending_gate_id = Some(gate_id.to_owned());
-        guard.decision = None;
-        guard.choices = choices;
+    /// Approve and Request Changes (BRUK-171); none offers those two. A decision given while the
+    /// run was held at the gate ([`Self::keep_gate_decision`]) decides it at once.
+    fn open_gate_offering(&self, gate_id: &str, choices: Vec<String>) -> bool {
+        let mut gates = self.shared.gates.lock().expect("gate mutex poisoned");
+        let mut gate = GateSlot {
+            decision: None,
+            choices,
+        };
+        if let Some(kept) = gates.kept.remove(gate_id)
+            && gate.offers(&kept)
+        {
+            gate.decision = Some(kept);
+        }
+        let decided = gate.decision.is_some();
+        if !decided && let Some((_, step)) = &self.step {
+            step.waiting.store(true, Ordering::SeqCst);
+        }
+        gates.open.insert(gate_id.to_owned(), gate);
+        *self.opened.lock().expect("gate mutex poisoned") = Some(gate_id.to_owned());
+        decided
     }
 
     /// Waits `wait`, unless the run is stopped first, and returns whether it was: Stop ends the
     /// wait at once.
     fn wait_unless_stopped(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
-        // Stop sets `stopped` and then notifies the condvar under the gate's lock, so a Stop that
+        // Stop sets `stopped` and then notifies the condvar under the gates' lock, so a Stop that
         // comes after the check below is never missed.
-        let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
+        let mut guard = self.shared.gates.lock().expect("gate mutex poisoned");
         while !self.is_stopped() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -697,34 +883,137 @@ impl RunControlHandle {
         true
     }
 
-    /// Whether the open gate has a decision waiting for [`Self::wait_for_gate`], for tests that
+    /// Whether an open gate has a decision waiting for [`Self::wait_for_gate`], for tests that
     /// check that a decision it doesn't take never reached it.
     #[cfg(test)]
     fn has_pending_gate_decision(&self) -> bool {
         self.shared
-            .gate
+            .gates
             .lock()
             .expect("gate mutex poisoned")
-            .decision
-            .is_some()
+            .open
+            .values()
+            .any(|gate| gate.decision.is_some())
     }
 
-    /// Blocks until the gate opened by [`Self::open_gate`] is resolved or the run is stopped.
+    /// Blocks until the gate this handle opened last ([`Self::open_gate`]) is resolved, or the
+    /// run (or this handle's step) is stopped, which is a Stop; or the run is held while the
+    /// gate waits ([`Self::is_held`]), which is a Stop too, for the step to tell apart.
     fn wait_for_gate(&self) -> GateDecision {
-        let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
-        while guard.decision.is_none() && !self.is_stopped() {
-            guard = self
+        let gate_id = self.opened.lock().expect("gate mutex poisoned").take();
+        let mut gates = self.shared.gates.lock().expect("gate mutex poisoned");
+        let decided = |gates: &Gates| {
+            gate_id
+                .as_ref()
+                .and_then(|id| gates.open.get(id))
+                .is_some_and(|gate| gate.decision.is_some())
+        };
+        while gate_id.is_some() && !decided(&gates) && !self.is_stopped() && !self.is_held() {
+            gates = self
                 .shared
                 .gate_cv
-                .wait(guard)
+                .wait(gates)
                 .expect("gate mutex poisoned");
         }
-        guard.pending_gate_id = None;
-        if self.is_stopped() {
-            GateDecision::Stop
-        } else {
-            guard.decision.take().unwrap_or(GateDecision::Stop)
+        let gate = gate_id.and_then(|id| gates.open.remove(&id));
+        if let Some((_, step)) = &self.step {
+            step.waiting.store(false, Ordering::SeqCst);
         }
+        if self.is_stopped() {
+            return GateDecision::Stop;
+        }
+        gate.and_then(|gate| gate.decision)
+            .unwrap_or(GateDecision::Stop)
+    }
+
+    /// A handle of the step numbered `index`'s own (BRUK-175), which [`Self::stop_step`] and
+    /// [`Self::hold_step`] reach, as Stop does. [`Self::end_step`] lets go of it once the step
+    /// ends.
+    pub(crate) fn for_step(&self, index: usize) -> RunControlHandle {
+        let cancel = CancellationToken::new();
+        let agent_cancel = CancelToken::new();
+        let links = [
+            {
+                let cancel = cancel.clone();
+                self.shared.cancel.on_cancel(move || cancel.cancel())
+            },
+            {
+                let agent_cancel = agent_cancel.clone();
+                self.shared
+                    .agent_cancel
+                    .on_cancel(move || agent_cancel.cancel())
+            },
+        ];
+        let step = Arc::new(StepStop {
+            stopped: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            cancel,
+            agent_cancel,
+            _links: links,
+        });
+        self.shared
+            .steps
+            .lock()
+            .expect("steps mutex poisoned")
+            .insert(index, Arc::clone(&step));
+        RunControlHandle {
+            shared: Arc::clone(&self.shared),
+            step: Some((index, step)),
+            opened: Arc::default(),
+        }
+    }
+
+    /// Whether the running step numbered `index` waits for a person at a gate it opened
+    /// (BRUK-175), doing nothing meanwhile.
+    pub(crate) fn waits_for_person(&self, index: usize) -> bool {
+        self.step_stop(index)
+            .is_some_and(|step| step.waiting.load(Ordering::SeqCst))
+    }
+
+    /// The running step numbered `index`'s own stop, if it runs.
+    fn step_stop(&self, index: usize) -> Option<Arc<StepStop>> {
+        self.shared
+            .steps
+            .lock()
+            .expect("steps mutex poisoned")
+            .get(&index)
+            .cloned()
+    }
+
+    /// Stops the step numbered `index` alone (BRUK-175), as Stop stops every step: its lane was
+    /// stopped, or the run failed in another lane.
+    pub(crate) fn stop_step(&self, index: usize) {
+        let Some(step) = self.step_stop(index) else {
+            return;
+        };
+        step.stopped.store(true, Ordering::SeqCst);
+        step.cancel.cancel();
+        step.agent_cancel.cancel();
+        let _guard = self.shared.gates.lock().expect("gate mutex poisoned");
+        self.shared.gate_cv.notify_all();
+    }
+
+    /// Holds the run at the step numbered `index` where it waits for a person (BRUK-175): an
+    /// approval gate, or a step waiting before its agent's session opens, stops waiting without a
+    /// decision and waits again once the run goes on. A step that isn't waiting goes on, and a
+    /// wait it comes to ends at once.
+    pub(crate) fn hold_step(&self, index: usize) {
+        let Some(step) = self.step_stop(index) else {
+            return;
+        };
+        step.held.store(true, Ordering::SeqCst);
+        let _guard = self.shared.gates.lock().expect("gate mutex poisoned");
+        self.shared.gate_cv.notify_all();
+    }
+
+    /// Lets go of the step numbered `index`'s own handle once the step has ended.
+    pub(crate) fn end_step(&self, index: usize) {
+        self.shared
+            .steps
+            .lock()
+            .expect("steps mutex poisoned")
+            .remove(&index);
     }
 }
 
@@ -935,6 +1224,14 @@ pub enum RunnerEvent {
         /// of what it used (BRUK-160).
         tokens_unreported: bool,
     },
+    /// A step that had finished turned out to have failed after all (BRUK-175): it said it doesn't
+    /// change the run's files, and the check after it found it did.
+    StepStatusChanged {
+        step_index: usize,
+        node_path: NodePath,
+        status: RunStepStatus,
+        output_preview: String,
+    },
     StepFinished {
         step_index: usize,
         node_path: NodePath,
@@ -1023,6 +1320,7 @@ impl RunnerEvent {
             | Self::SubagentTranscriptAppended { node_path, .. }
             | Self::SubagentFinished { node_path, .. }
             | Self::StepFinished { node_path, .. }
+            | Self::StepStatusChanged { node_path, .. }
             | Self::ApprovalRequested { node_path, .. }
             | Self::RunResumed { node_path, .. } => Some(node_path),
             Self::SecretProblem { node_path, .. } => node_path.as_ref(),
@@ -1122,6 +1420,8 @@ pub fn execute_workflow_blocking(
     // from where it stopped works in the checkout it had.
     let checkout = if let Some(problem) = graph.refusal() {
         Err(RunnerError::InvalidWorkflow(problem.clone()))
+    } else if let Some(problem) = writing_lanes(&request, &graph).into_iter().next() {
+        Err(RunnerError::InvalidWorkflow(problem))
     } else if let Some(problem) =
         workflow_shell_step_problems(&request.workflow, Some(&request.catalog))
             .into_iter()
@@ -1204,10 +1504,16 @@ pub fn execute_workflow_blocking(
         }
     }
 
+    // The answers given at the gates the run waited at while it was held (BRUK-175).
+    if let Some(resume) = &request.resume {
+        for (gate_id, answer) in &resume.gate_answers {
+            control.keep_gate_decision(gate_id, GateDecision::from(answer));
+        }
+    }
     let mut run = GraphRun {
         env: StepEnv {
             request: &request,
-            control: &control,
+            control: control.clone(),
             tx: &tx,
             working_dir: &working_dir,
             branch_name: &branch_name,
@@ -1231,6 +1537,12 @@ pub fn execute_workflow_blocking(
         next_step_index: resume.as_ref().map_or(0, |r| r.next_step_index),
         pending_settings: resume.as_ref().and_then(|r| r.pending_settings.clone()),
         last_step: None,
+        waiting: Vec::new(),
+        ended: Vec::new(),
+        running: Vec::new(),
+        held: Vec::new(),
+        ending: None,
+        window: None,
     };
 
     // Start-of-run AST secret preflight (`9): resolve all required workflow secrets in one batch
@@ -1348,6 +1660,8 @@ pub fn execute_workflow_blocking(
             elapsed_ms: total_duration_ms,
             held_at_step,
             pending_settings: run.pending_settings.clone(),
+            // Those a gate didn't take yet, as it never opened again before this hold.
+            gate_answers: control.kept_gate_answers(),
         };
         let _ = tx.send(RunnerEvent::RunHeld {
             report: Box::new(RunHoldReport {
@@ -1589,73 +1903,296 @@ fn starting_template(request: &WorkflowRunRequest) -> TemplateContext {
 
 /// A run going through its workflow's graph (BRUK-169): what every step runs with, where the run
 /// is, kept on the run's own thread, and what it carries from one step to the next. The scheduler
-/// says where it goes from each step ([`scheduler::advance`]).
+/// says where it goes from each step ([`scheduler::advance`]) and settles the lanes of its parallel
+/// blocks ([`scheduler::settle`]).
+///
+/// Each step runs on a thread of its own, several at once in a parallel block's lanes (BRUK-175):
+/// at most [`WorkflowRunRequest::parallel_steps`] of them, besides the approval gates waiting for a
+/// person, which take no slot. Steps waiting for a slot start in lane order: the order the workflow
+/// lists them. Once the run is ending (it failed, was stopped, or is held), no step starts; a hold
+/// waits for the steps that run to finish the step they're on, and holds the gates waiting for a
+/// person at once.
 struct GraphRun<'a> {
-    /// What every step of the run runs with.
+    /// What every step of the run runs with: each step a copy of it ([`StepEnv::fork`]).
     env: StepEnv<'a>,
     /// The graph the run's workflow compiled into.
     graph: &'a WorkflowGraph,
-    /// Where the run is: at the steps it starts next, or is running. A run held there saves them
-    /// to go on from.
+    /// Where a held run is held, to go on from: the steps that held it and the gates that waited
+    /// as it was held, each to run again as the same step, then the steps it starts next, then the
+    /// lanes that ended.
     positions: Vec<RunPosition>,
     /// The number the next step the run starts takes.
     next_step_index: usize,
     /// What an agent step changed in the agents' settings that nobody has kept or put back yet
     /// (BRUK-154): the run stops before its next agent step while there is one.
     pending_settings: Option<StepSettingsChange>,
-    /// The number and place in the workflow of the last step the run started, for what the run
-    /// says in that step's transcript.
+    /// The number and place in the workflow of the step that ended last, or else started last,
+    /// for what the run says as it goes on from it, in that step's transcript: with several steps
+    /// running at once (BRUK-175), the one whose end the run goes on from.
     last_step: Option<(usize, NodePath)>,
+    /// The steps the run starts next, as slots free up.
+    waiting: Vec<Start>,
+    /// The lanes of parallel blocks that ended, each waiting at its block's join.
+    ended: Vec<RunPosition>,
+    /// The steps that run.
+    running: Vec<Running>,
+    /// The positions of the steps that held the run, and of the gates that waited as it was held.
+    held: Vec<RunPosition>,
+    /// How the run ends once no step runs, once it is ending.
+    ending: Option<RunEnding>,
+    /// What the steps that say they don't change the run's files are checked against.
+    window: Option<ReadOnlyWindow>,
 }
 
-impl GraphRun<'_> {
-    /// Runs the run's steps from `schedule` on, one at a time, as the scheduler gives them, until
-    /// the run ends, stops or is held. A held run keeps the positions it is held at.
-    fn run(&mut self, mut schedule: Schedule) -> Result<(), RunnerError> {
-        loop {
-            let Schedule {
-                attempts,
-                start,
-                end,
-                notices,
-                skipped,
-            } = schedule;
-            self.positions = start.iter().map(|start| start.position.clone()).collect();
-            for notice in notices {
-                self.notice_in_last_step(self.env.redactor.redact(&notice));
+/// A step that runs, on a thread of its own (BRUK-175).
+struct Running {
+    index: usize,
+    node: NodeId,
+    position: RunPosition,
+    /// An approval gate: waiting for a person, it takes no slot, and a hold coming doesn't wait
+    /// for it.
+    gate: bool,
+}
+
+/// What a step's thread gives back once its step has ended.
+struct Finished<'a> {
+    index: usize,
+    result: std::thread::Result<StepResult>,
+    env: StepEnv<'a>,
+}
+
+/// How a run ends once none of its steps runs (BRUK-175). A stop outranks a failure, which
+/// outranks a hold, which outranks the run's end.
+enum RunEnding {
+    Succeeded,
+    Held(Box<RunHeldAt>),
+    Failed(RunnerError),
+    Stopped,
+}
+
+impl RunEnding {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Succeeded => 0,
+            Self::Held(_) => 1,
+            Self::Failed(_) => 2,
+            Self::Stopped => 3,
+        }
+    }
+}
+
+/// The run's check of the steps that say they don't change its files (BRUK-175): shell steps with
+/// `writes: false`, and module steps whose type says it doesn't write. It opens as one of them
+/// starts, with the working directory as it was then, and takes in every step that runs while it
+/// is open, as any of them could have changed what changed. Once none of them runs, it checks:
+/// what changed is put back, and the step whose end closed it fails, naming it, or for a checkout
+/// moved in a way Bruk doesn't undo, holds the run, frozen.
+struct ReadOnlyWindow {
+    /// The working directory as it was when it opened; `None` outside a git repository, where
+    /// nothing is checked.
+    snapshot: Option<factory_modules::WorkspaceSnapshot>,
+    /// The steps that ran while it was open, by number and name, in the order they started, each
+    /// with whether it is a shell step.
+    steps: Vec<(usize, String, bool)>,
+    /// The numbers of those that still run.
+    running: Vec<usize>,
+}
+
+impl<'a> GraphRun<'a> {
+    /// Runs the run's steps from `schedule` on, as the scheduler gives them, each on a thread of
+    /// its own, until the run ends, stops or is held. A held run keeps the positions it is held at.
+    fn run(&mut self, schedule: Schedule) -> Result<(), RunnerError> {
+        std::thread::scope(|scope| {
+            let (done_tx, done_rx) = mpsc::channel::<Finished<'a>>();
+            self.take(schedule);
+            loop {
+                if self.env.control.is_stopped() {
+                    self.end_as(RunEnding::Stopped);
+                }
+                if self.ending.is_none() {
+                    self.start_waiting(scope, &done_tx);
+                }
+                match &self.ending {
+                    // A gate waiting for a person doesn't keep the run from being held: it stays
+                    // open, a position the run goes on from, with its Inbox item. So does a step
+                    // waiting for a person before its agent's session opens, which starts again.
+                    // A step at work finishes the step it's on: only a wait for a person holds.
+                    Some(RunEnding::Held(_)) => {
+                        for step in &self.running {
+                            self.env.control.hold_step(step.index);
+                        }
+                    }
+                    Some(RunEnding::Failed(_)) => {
+                        for step in &self.running {
+                            self.env.control.stop_step(step.index);
+                        }
+                    }
+                    _ => {}
+                }
+                if self.running.is_empty() {
+                    return self.finish();
+                }
+                let finished = done_rx
+                    .recv()
+                    .expect("a running step's thread says when its step ends");
+                self.step_ended(finished);
             }
-            for attempt in attempts {
-                self.begin_attempt(attempt)?;
+        })
+    }
+
+    /// How the run ends, once none of its steps runs.
+    fn finish(&mut self) -> Result<(), RunnerError> {
+        match self.ending.take() {
+            None if !self.ended.is_empty() => Err(RunnerError::Process(
+                "a parallel block's lanes ended without joining".to_owned(),
+            )),
+            None | Some(RunEnding::Succeeded) => Ok(()),
+            Some(RunEnding::Failed(error)) => Err(error),
+            Some(RunEnding::Stopped) => Err(RunnerError::Stopped),
+            Some(RunEnding::Held(at)) => {
+                let mut positions = std::mem::take(&mut self.held);
+                positions.extend(self.waiting.drain(..).map(|start| start.position));
+                positions.append(&mut self.ended);
+                self.positions = positions;
+                Err(RunnerError::Held(at))
             }
-            for skip in skipped {
-                self.skip_step(skip);
-            }
-            match end {
-                Some(Ending::Succeeded) => return Ok(()),
-                Some(Ending::Failed(error)) => return Err(error),
-                None => {}
-            }
-            // One position at a time, for now: branches and parallel lanes come later.
-            let Some(Start { node, position }) = start.into_iter().next() else {
-                return Ok(());
-            };
-            let end = self.run_step_at(node, &position)?;
-            schedule = scheduler::advance(self.graph, position, end);
         }
     }
 
-    /// Runs the step at `node`, where the run's position is `position`, and says how it ended;
-    /// or stops or holds the run. It starts only when every step the run will definitely reach from
-    /// it can run, and an agent step only once nothing waits for a change to the agents' settings
-    /// to be kept or undone.
-    fn run_step_at(
-        &mut self,
-        node: NodeId,
-        position: &RunPosition,
-    ) -> Result<StepEnd, RunnerError> {
-        if self.env.control.is_stopped() {
-            return Err(RunnerError::Stopped);
+    /// Ends the run as `ending` says once none of its steps runs, unless it is ending in a way that
+    /// outranks it.
+    fn end_as(&mut self, ending: RunEnding) {
+        if self
+            .ending
+            .as_ref()
+            .is_none_or(|now| ending.rank() > now.rank())
+        {
+            self.ending = Some(ending);
         }
+    }
+
+    /// Ends the run with `error`: stopped, held or failed, as it says.
+    fn end_with(&mut self, error: RunnerError) {
+        match error {
+            RunnerError::Stopped => self.end_as(RunEnding::Stopped),
+            RunnerError::Held(at) => self.end_as(RunEnding::Held(at)),
+            error => self.end_as(RunEnding::Failed(error)),
+        }
+    }
+
+    /// Takes where the run goes on, as the scheduler gives it: what it does on the way, the steps
+    /// it starts next and the lanes that ended, then settles the run's parallel blocks.
+    fn take(&mut self, schedule: Schedule) {
+        let Schedule {
+            attempts,
+            start,
+            end,
+            notices,
+            skipped,
+            ended,
+        } = schedule;
+        self.on_the_way(attempts, notices, skipped, end);
+        self.waiting.extend(start);
+        self.ended.extend(ended);
+        self.settle();
+    }
+
+    /// Does what the run does on its way somewhere: says `notices`, begins loop attempts, says
+    /// which steps it skipped, and ends as `end` says, if it does.
+    fn on_the_way(
+        &mut self,
+        attempts: Vec<AttemptStart>,
+        notices: Vec<String>,
+        skipped: Vec<Skip>,
+        end: Option<Ending>,
+    ) {
+        for notice in notices {
+            self.notice_in_last_step(self.env.redactor.redact(&notice));
+        }
+        for attempt in attempts {
+            if let Err(error) = self.begin_attempt(attempt) {
+                self.end_with(error);
+            }
+        }
+        for skip in skipped {
+            self.skip_step(skip);
+        }
+        match end {
+            Some(Ending::Succeeded) => self.end_as(RunEnding::Succeeded),
+            Some(Ending::Failed(error)) => self.end_with(error),
+            None => {}
+        }
+    }
+
+    /// Settles the run's parallel blocks ([`scheduler::settle`]): stops the steps of the lanes
+    /// another lane's end stops, and goes on from each block whose lanes have all ended.
+    fn settle(&mut self) {
+        let running: Vec<NodeId> = self.running.iter().map(|step| step.node).collect();
+        let settled = scheduler::settle(self.graph, &mut self.ended, &mut self.waiting, &running);
+        for node in settled.stop {
+            for step in self.running.iter().filter(|step| step.node == node) {
+                log::info!(
+                    "workflow.lane.stop run_id={} step_index={} node={}",
+                    self.env.request.run_id,
+                    step.index,
+                    step.position.node,
+                );
+                self.env.control.stop_step(step.index);
+            }
+        }
+        for joined in settled.joined {
+            let Schedule {
+                attempts,
+                notices,
+                skipped,
+                end,
+                ..
+            } = joined;
+            self.on_the_way(attempts, notices, skipped, end);
+        }
+    }
+
+    /// Starts the steps waiting to start, in lane order, while slots are free: approval gates
+    /// take none.
+    fn start_waiting<'scope>(
+        &mut self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        done_tx: &mpsc::Sender<Finished<'a>>,
+    ) where
+        'a: 'scope,
+    {
+        let slots = self.env.request.parallel_steps.max(1);
+        while self.ending.is_none() {
+            self.waiting.sort_by_key(|start| start.node);
+            let graph = self.graph;
+            let busy = self.running.iter().filter(|step| !step.gate).count();
+            let Some(at) = self
+                .waiting
+                .iter()
+                .position(|start| is_gate(graph, start.node) || busy < slots)
+            else {
+                break;
+            };
+            let start = self.waiting.remove(at);
+            self.start(scope, done_tx, start);
+        }
+    }
+
+    /// Starts the step at `start` on a thread of its own, or stops or holds the run. It starts only
+    /// when every step the run will definitely reach from it can run, and an agent step only once
+    /// nothing waits for a change to the agents' settings to be kept or undone. A step that ran
+    /// when the run was held (an approval gate waiting for a person, or a step that held it) runs
+    /// again as the same step; any other takes the run's next number. Its events name it by its
+    /// number and by its place in the workflow.
+    fn start<'scope>(
+        &mut self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        done_tx: &mpsc::Sender<Finished<'a>>,
+        start: Start,
+    ) where
+        'a: 'scope,
+    {
+        let Start { node, mut position } = start;
         let graph = self.graph;
         let step = graph
             .node(node)
@@ -1664,22 +2201,33 @@ impl GraphRun<'_> {
         match step {
             // A composite the catalog doesn't have stays a step of its own, which fails the run.
             WorkflowNodeDef::Composite(composite) => {
-                return Ok(StepEnd::Failed(RunnerError::CompositeNotFound(
-                    composite.uses.clone(),
-                )));
+                let end = StepEnd::Failed(RunnerError::CompositeNotFound(composite.uses.clone()));
+                self.take(scheduler::advance(graph, position, end));
+                return;
             }
-            WorkflowNodeDef::Loop(_) => {
-                unreachable!("a loop is a region of its graph, never a step")
-            }
-            WorkflowNodeDef::Branch(_) => {
-                unreachable!("a branch is a region of its graph, never a step")
+            WorkflowNodeDef::Loop(_)
+            | WorkflowNodeDef::Branch(_)
+            | WorkflowNodeDef::Parallel(_) => {
+                unreachable!(
+                    "a loop, branch or parallel block is a region of its graph, never a step"
+                )
             }
             _ => {}
         }
-        self.hold_before_step(node, step)?;
-        self.hold_for_settings(node, step)?;
-
-        let ctx = position.scope();
+        if let Err(error) = self
+            .hold_before_step(node, step)
+            .and_then(|()| self.hold_for_settings(node, step))
+        {
+            self.waiting.push(Start { node, position });
+            self.end_with(error);
+            return;
+        }
+        let index = position.step_index.take().unwrap_or_else(|| {
+            self.next_step_index += 1;
+            self.next_step_index - 1
+        });
+        let path = graph.node(node).path.clone();
+        self.last_step = Some((index, path.clone()));
         let (attempt, max_attempts) = match graph.attempt_loop(node) {
             Some(region) => (
                 position.loops.last().map(|attempt| attempt.attempt),
@@ -1687,81 +2235,291 @@ impl GraphRun<'_> {
             ),
             None => (None, None),
         };
-        match step {
-            WorkflowNodeDef::Fail(step) => self.start_step(node, step, ctx, attempt, max_attempts),
-            WorkflowNodeDef::AgentTask(step) => {
-                self.start_step(node, step, ctx, attempt, max_attempts)
-            }
-            WorkflowNodeDef::ShellCommand(step) => {
-                self.start_step(node, step, ctx, attempt, max_attempts)
-            }
-            WorkflowNodeDef::ApprovalGate(step) => {
-                self.start_step(node, step, ctx, attempt, max_attempts)
-            }
-            WorkflowNodeDef::CommentOnIssue(step) => {
-                self.start_step(node, step, ctx, attempt, max_attempts)
-            }
-            WorkflowNodeDef::SetIssueStatus(step) => {
-                self.start_step(node, step, ctx, attempt, max_attempts)
-            }
-            WorkflowNodeDef::OpenPullRequest(step) => {
-                self.start_step(node, step, ctx, attempt, max_attempts)
-            }
-            WorkflowNodeDef::ModuleStep(step) => {
-                self.start_step(node, step, ctx, attempt, max_attempts)
-            }
-            WorkflowNodeDef::Composite(_)
-            | WorkflowNodeDef::Loop(_)
-            | WorkflowNodeDef::Branch(_) => {
-                unreachable!("handled above")
-            }
+        let gate = matches!(step, WorkflowNodeDef::ApprovalGate(_));
+        if !gate {
+            self.open_window(step, index);
         }
+        let mut env = self.env.fork(self.env.control.for_step(index));
+        let template = position.scope().clone();
+        let done_tx = done_tx.clone();
+        scope.spawn(move || {
+            let input = StepInput {
+                index,
+                path,
+                attempt,
+                max_attempts,
+                template: &template,
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_step(step, &mut env, &input)
+            }));
+            let _ = done_tx.send(Finished { index, result, env });
+        });
+        self.running.push(Running {
+            index,
+            node,
+            position,
+            gate,
+        });
+        self.clear_secrets_at_gates();
     }
 
-    /// Starts `step`, at `node`, as the run's next step, rendering with `ctx`, in the loop attempt
-    /// `attempt` of `max_attempts` when it is directly in a loop, and keeps what it changed in the
-    /// agents' settings for the agent steps after it. Its events name it by its number and by its
-    /// place in the workflow.
-    fn start_step(
-        &mut self,
-        node: NodeId,
-        step: &impl Step,
-        ctx: &TemplateContext,
-        attempt: Option<u32>,
-        max_attempts: Option<u32>,
-    ) -> Result<StepEnd, RunnerError> {
-        let index = self.next_step_index;
-        self.next_step_index += 1;
-        let path = self.graph.node(node).path.clone();
-        self.last_step = Some((index, path.clone()));
-        let input = StepInput {
-            index,
-            path,
-            attempt,
-            max_attempts,
-            template: ctx,
-        };
+    /// Takes how the step a thread ran ended: what it found back into the run's environment, then
+    /// where the run goes from it. A step of a lane another lane's end stopped is done with, as is
+    /// any step once the run fails or is stopped. A step that holds the run keeps its position, to
+    /// run again as the same step.
+    fn step_ended(&mut self, finished: Finished<'a>) {
+        let Finished { index, result, env } = finished;
+        self.env.control.end_step(index);
+        let at = self
+            .running
+            .iter()
+            .position(|step| step.index == index)
+            .expect("a step that ended was running");
+        let Running {
+            node, mut position, ..
+        } = self.running.remove(at);
+        self.env.absorb(env);
         let StepResult {
             outcome,
             settings_change,
-        } = step.run(&mut self.env, &input);
+        } = match result {
+            Ok(result) => result,
+            // A step that panicked stops the run's other steps, and the run goes on panicking.
+            Err(panic) => {
+                self.env.control.stop();
+                std::panic::resume_unwind(panic);
+            }
+        };
         if let Some(change) = settings_change {
             self.keep_settings_change(change);
         }
+        let outcome = self.close_window(index, node, outcome);
+        // What the run says as it goes on from here goes in this step's transcript.
+        self.last_step = Some((index, self.graph.node(node).path.clone()));
+        let done_with = matches!(self.ending, Some(RunEnding::Failed(_) | RunEnding::Stopped))
+            || scheduler::in_stopped_lane(self.graph, &self.ended, node);
+        if done_with {
+            // A step its lane's stop ended (BRUK-175) says so itself, as the run goes on.
+            if matches!(outcome, Err(RunnerError::Stopped)) {
+                let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
+                    step_index: index,
+                    node_path: self.graph.node(node).path.clone(),
+                    status: RunStepStatus::Stopped,
+                    output_preview: String::new(),
+                });
+            }
+            self.settle();
+            self.clear_secrets_at_gates();
+            return;
+        }
         match outcome {
-            Ok(StepOutput { capture, outputs }) => Ok(StepEnd::Done { capture, outputs }),
+            Ok(StepOutput { capture, outputs }) => {
+                let end = StepEnd::Done { capture, outputs };
+                self.take(scheduler::advance(self.graph, position, end));
+            }
             // Going on runs the step again (or starts it, when it held the run before its agent
             // started), as the same step of the run view. A step that holds the run at itself (an
             // agent step that timed out, found its agent signed out, moved its checkout or found
             // its module turned off) doesn't know what comes after it: the agent steps the run will
             // definitely reach are its own, then those after it.
             Err(RunnerError::Held(mut at)) => {
-                self.next_step_index = index;
                 at.ahead = self.agent_steps_ahead(node);
-                Err(RunnerError::Held(at))
+                if index + 1 == self.next_step_index {
+                    self.next_step_index = index;
+                } else {
+                    position.step_index = Some(index);
+                }
+                self.held.push(position);
+                self.end_as(RunEnding::Held(at));
             }
-            Err(RunnerError::Stopped) => Err(RunnerError::Stopped),
-            Err(err) => Ok(StepEnd::Failed(err)),
+            // A gate waiting for a person as the run was held waits again once it goes on.
+            Err(RunnerError::HeldAtGate) => {
+                position.step_index = Some(index);
+                self.held.push(position);
+            }
+            Err(RunnerError::Stopped) => self.end_as(RunEnding::Stopped),
+            Err(error) => {
+                self.take(scheduler::advance(
+                    self.graph,
+                    position,
+                    StepEnd::Failed(error),
+                ));
+            }
+        }
+        self.clear_secrets_at_gates();
+    }
+
+    /// Clears the run's secrets once every step that runs is an approval gate waiting for a
+    /// person, and only then (BRUK-175): steps running beside a gate still need theirs.
+    fn clear_secrets_at_gates(&mut self) {
+        if !self.running.is_empty() && self.running.iter().all(|step| step.gate) {
+            self.env.secrets_cache.clear_and_zeroize();
+        }
+    }
+
+    /// Opens the run's read-only check as `step`, numbered `index`, starts, if it says it doesn't
+    /// change the run's files and none is open; takes the step into the one that is open.
+    fn open_window(&mut self, step: &WorkflowNodeDef, index: usize) {
+        let shell = matches!(step, WorkflowNodeDef::ShellCommand(_));
+        if let Some(window) = &mut self.window {
+            window.steps.push((index, step.name().to_owned(), shell));
+            window.running.push(index);
+            return;
+        }
+        if !self.says_it_doesnt_write(step) {
+            return;
+        }
+        let snapshot = factory_modules::workspace_snapshot(self.env.working_dir).ok();
+        let mut steps = Vec::new();
+        let mut running = Vec::new();
+        for other in self.running.iter().filter(|other| !other.gate) {
+            if let Some(other_step) = self.graph.node(other.node).step() {
+                steps.push((
+                    other.index,
+                    other_step.name().to_owned(),
+                    matches!(other_step, WorkflowNodeDef::ShellCommand(_)),
+                ));
+                running.push(other.index);
+            }
+        }
+        steps.push((index, step.name().to_owned(), shell));
+        running.push(index);
+        self.window = Some(ReadOnlyWindow {
+            snapshot,
+            steps,
+            running,
+        });
+    }
+
+    /// Whether `step` says it doesn't change the run's files: a shell step with `writes: false`,
+    /// or a module step whose type says so.
+    fn says_it_doesnt_write(&self, step: &WorkflowNodeDef) -> bool {
+        match step {
+            WorkflowNodeDef::ShellCommand(step) => !step.writes(),
+            WorkflowNodeDef::ModuleStep(step) => {
+                self.env.request.agent_modules.step_type_writes(&step.uses) == Some(false)
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes the step numbered `index`, at `node`, which ended as `outcome` says, out of the run's
+    /// read-only check, and checks once none of its steps runs: what changed is put back, and the
+    /// step fails, saying so, or holds the run, frozen, when the checkout moved in a way Bruk
+    /// doesn't undo.
+    fn close_window(
+        &mut self,
+        index: usize,
+        node: NodeId,
+        outcome: Result<StepOutput, RunnerError>,
+    ) -> Result<StepOutput, RunnerError> {
+        let Some(window) = &mut self.window else {
+            return outcome;
+        };
+        window.running.retain(|&running| running != index);
+        // A step waiting for a person before its agent's session opens does nothing meanwhile,
+        // and doesn't keep the check waiting (BRUK-175): it isn't one of the steps that ran.
+        let control = &self.env.control;
+        let waiting: Vec<usize> = window
+            .running
+            .iter()
+            .copied()
+            .filter(|&running| control.waits_for_person(running))
+            .collect();
+        if waiting.len() == window.running.len() {
+            window.running.clear();
+            window.steps.retain(|(step, _, _)| !waiting.contains(step));
+        }
+        if !window.running.is_empty() {
+            return outcome;
+        }
+        let Some(window) = self.window.take() else {
+            return outcome;
+        };
+        let Some(snapshot) = window.snapshot else {
+            return outcome;
+        };
+        let check = factory_modules::check_read_only(&snapshot).unwrap_or_else(|error| {
+            factory_modules::ReadOnlyCheck {
+                error: Some(error),
+                ..factory_modules::ReadOnlyCheck::default()
+            }
+        });
+        if check.is_clean() {
+            return outcome;
+        }
+        let graph_node = self.graph.node(node);
+        let path = graph_node.path.clone();
+        let (step_id, title) = graph_node
+            .step()
+            .map_or((String::new(), String::new()), |step| {
+                (step.id().to_owned(), step.name().to_owned())
+            });
+        let steps: Vec<(String, bool)> = window
+            .steps
+            .iter()
+            .map(|(_, name, shell)| (name.clone(), *shell))
+            .collect();
+        let reason = self.env.redactor.redact(&read_only_failure(&steps, &check));
+        log::warn!(
+            "workflow.step.wrote_read_only run_id={} step_index={index} steps={:?} changed={:?} head_moved={:?}",
+            self.env.request.run_id,
+            window.steps,
+            check.changed,
+            check.head_moved,
+        );
+        let _ = self.env.tx.send(RunnerEvent::TranscriptAppended {
+            step_index: index,
+            node_path: path.clone(),
+            entry: StepTranscriptEntry::Notice {
+                message: reason.clone(),
+            },
+        });
+        if let Some(moved) = check.head_moved.clone() {
+            let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
+                step_index: index,
+                node_path: path.clone(),
+                status: RunStepStatus::Failed,
+                output_preview: reason.clone(),
+            });
+            return Err(RunnerError::Held(Box::new(RunHeldAt {
+                before: HeldStep {
+                    index,
+                    title: title.clone(),
+                    path,
+                },
+                blocked: AgentStepRef {
+                    step_id,
+                    title,
+                    agent: StepAgent {
+                        provider: self.env.request.default_provider.clone(),
+                        model: None,
+                    },
+                },
+                hold: AgentHold {
+                    needs_sign_in: false,
+                    cause: reason,
+                },
+                ahead: Vec::new(),
+                quiet: None,
+                quiet_subagents: Vec::new(),
+                signed_out: false,
+                moved: Some(moved),
+                settings_changed: false,
+            })));
+        }
+        match outcome {
+            Ok(_) => {
+                let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
+                    step_index: index,
+                    node_path: path,
+                    status: RunStepStatus::Failed,
+                    output_preview: reason.clone(),
+                });
+                Err(RunnerError::Process(reason))
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -1889,7 +2647,8 @@ impl GraphRun<'_> {
         });
     }
 
-    /// Says `message` in the transcript of the last step the run started, if it started one.
+    /// Says `message` in the transcript of the step that ended last, or else started last, if
+    /// the run started one.
     fn notice_in_last_step(&self, message: String) {
         if let Some((step_index, node_path)) = &self.last_step {
             let _ = self.env.tx.send(RunnerEvent::TranscriptAppended {
@@ -1999,6 +2758,139 @@ impl GraphRun<'_> {
     }
 }
 
+/// The steps in `graph`'s parallel blocks' lanes that may change the run's files (BRUK-175), which
+/// lanes can't have until they can work on copies of the run's files (BRUK-176): agent steps whose
+/// sandbox isn't read-only (the project's, for an agent that doesn't set one), shell steps without
+/// `writes: false`, and module steps whose type writes.
+fn writing_lanes(request: &WorkflowRunRequest, graph: &WorkflowGraph) -> Vec<GraphProblem> {
+    let module_writes = |step: &factory_workflows::definitions::ModuleStepDef| {
+        request.agent_modules.step_type_writes(&step.uses)
+    };
+    graph.lane_writers(|step| {
+        lane_writer(
+            step,
+            &request.catalog,
+            Some(request.default_sandbox),
+            &module_writes,
+        )
+    })
+}
+
+/// Whether the step at `node` is an approval gate, which waits for a person and takes no slot.
+fn is_gate(graph: &WorkflowGraph, node: NodeId) -> bool {
+    matches!(
+        graph.node(node).step(),
+        Some(WorkflowNodeDef::ApprovalGate(_))
+    )
+}
+
+/// Runs `step` in `env` as `input` says, as its kind runs.
+fn run_step(step: &WorkflowNodeDef, env: &mut StepEnv<'_>, input: &StepInput<'_>) -> StepResult {
+    match step {
+        WorkflowNodeDef::Fail(step) => step.run(env, input),
+        WorkflowNodeDef::AgentTask(step) => step.run(env, input),
+        WorkflowNodeDef::ShellCommand(step) => step.run(env, input),
+        WorkflowNodeDef::ApprovalGate(step) => step.run(env, input),
+        WorkflowNodeDef::CommentOnIssue(step) => step.run(env, input),
+        WorkflowNodeDef::SetIssueStatus(step) => step.run(env, input),
+        WorkflowNodeDef::OpenPullRequest(step) => step.run(env, input),
+        WorkflowNodeDef::ModuleStep(step) => step.run(env, input),
+        WorkflowNodeDef::Composite(_)
+        | WorkflowNodeDef::Loop(_)
+        | WorkflowNodeDef::Branch(_)
+        | WorkflowNodeDef::Parallel(_) => {
+            unreachable!("composites, loops, branches and parallel blocks are regions of the graph")
+        }
+    }
+}
+
+/// Why the steps that ran while the run's read-only check was open (`steps`, each with whether
+/// it is a shell step) fail, as `check` found (BRUK-175): "`lint` changed `src/app.ts` though it
+/// says `writes: false`", or with several, "`src/app.ts` changed while `lint` and `review` ran,
+/// though they say they don't write", with what Bruk put back and couldn't.
+fn read_only_failure(steps: &[(String, bool)], check: &factory_modules::ReadOnlyCheck) -> String {
+    let quoted = |items: &mut dyn Iterator<Item = &str>| {
+        and_list(&items.map(|item| format!("`{item}`")).collect::<Vec<_>>())
+    };
+    let names = quoted(&mut steps.iter().map(|(name, _)| name.as_str()));
+    if let Some(error) = &check.error {
+        return format!(
+            "Bruk couldn't check that {names} left the run's files as they were: {error}"
+        );
+    }
+    let mut what = Vec::new();
+    if !check.changed.is_empty() {
+        what.push(quoted(&mut check.changed.iter().map(String::as_str)));
+    }
+    let mut reason = match steps {
+        [(name, shell)] => {
+            let says = if *shell {
+                "though it says `writes: false`"
+            } else {
+                "though its type says it doesn't write"
+            };
+            let mut did = Vec::new();
+            if !what.is_empty() {
+                did.push(format!("changed {}", what.join(", ")));
+            }
+            if check.commits_undone > 0 {
+                did.push(format!("made {}", commit_count(check.commits_undone)));
+            }
+            if let Some(moved) = &check.head_moved {
+                did.push(moved.clone());
+            }
+            format!("`{name}` {} {says}", and_list(&did))
+        }
+        _ => {
+            let mut changed = what;
+            if check.commits_undone > 0 {
+                changed.push(commit_count(check.commits_undone));
+            }
+            let mut reason = if changed.is_empty() {
+                String::new()
+            } else {
+                format!("{} changed while {names} ran", and_list(&changed))
+            };
+            if let Some(moved) = &check.head_moved {
+                if reason.is_empty() {
+                    reason = format!("the checkout {moved} while {names} ran");
+                } else {
+                    reason.push_str(&format!(", and the checkout {moved}"));
+                }
+            }
+            format!("{reason}, though they say they don't write")
+        }
+    };
+    if !check.not_reverted.is_empty() {
+        let left: Vec<String> = check
+            .not_reverted
+            .iter()
+            .map(|(path, _)| format!("`{path}`"))
+            .collect();
+        reason.push_str(&format!("; Bruk couldn't put back {}", and_list(&left)));
+    } else if !check.changed.is_empty() {
+        reason.push_str("; Bruk put the files back");
+    }
+    reason
+}
+
+/// "1 commit" or "3 commits".
+fn commit_count(count: usize) -> String {
+    match count {
+        1 => "1 commit".to_owned(),
+        count => format!("{count} commits"),
+    }
+}
+
+/// `items` as a list in a sentence: "a", "a and b", "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// How many attempts the loop of `region` makes, at least one.
 fn loop_max_attempts(graph: &WorkflowGraph, region: RegionId) -> u32 {
     match &graph.region(region).kind {
@@ -2006,7 +2898,9 @@ fn loop_max_attempts(graph: &WorkflowGraph, region: RegionId) -> u32 {
         RegionKind::Composite { .. }
         | RegionKind::Handler { .. }
         | RegionKind::Branch { .. }
-        | RegionKind::Case { .. } => 1,
+        | RegionKind::Case { .. }
+        | RegionKind::Parallel { .. }
+        | RegionKind::Lane { .. } => 1,
     }
 }
 
@@ -2203,7 +3097,9 @@ fn walk_workflow_secret_nodes(
                     }
                 }
             }
-            WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) => {
+            WorkflowNodeDef::Loop(_)
+            | WorkflowNodeDef::Branch(_)
+            | WorkflowNodeDef::Parallel(_) => {
                 for list in node.inner_step_lists() {
                     walk_workflow_secret_nodes(
                         list,
@@ -2584,18 +3480,29 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 usage.estimated_micros = usage.estimated_micros.saturating_add(*cost_micros);
             }
             usage.cost_unreported |= *cost_unreported;
+            // Once no step runs, a gate waiting for a person shows (BRUK-175).
+            view.settle_status();
+        }
+        RunnerEvent::StepStatusChanged {
+            step_index, status, ..
+        } => {
+            if let Some(step) = view.steps.get_mut(*step_index) {
+                step.status = *status;
+            }
+            view.settle_status();
         }
         // The transcript entry sent alongside it carries the problem into the view.
         RunnerEvent::McpProblem { .. }
         | RunnerEvent::SecretProblem { .. }
         | RunnerEvent::McpServerFailed { .. }
         | RunnerEvent::McpServersReady { .. } => {}
+        // The run shows paused once no other step runs (BRUK-175).
         RunnerEvent::McpServersBlocked { step_index, .. }
         | RunnerEvent::SessionOpenTimedOut { step_index, .. } => {
-            let _ = view.change_status(RunStatusEvent::Paused);
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = RunStepStatus::Paused;
             }
+            view.settle_status();
         }
         RunnerEvent::StepResumed { step_index, .. } => {
             let _ = view.change_status(RunStatusEvent::Unpaused);
@@ -2651,12 +3558,13 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             choices,
             ..
         } => {
-            let _ = view.change_status(RunStatusEvent::ApprovalRequested);
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = RunStepStatus::NeedsApproval;
                 step.next_callout = Some(("Review required".to_owned(), prompt.clone()));
                 step.gate_choices.clone_from(choices);
             }
+            // The run needs approval once no other step runs (BRUK-175).
+            view.settle_status();
         }
         RunnerEvent::RunHeld { report } => {
             if let Some(step) = view.steps.get_mut(report.before.index) {
@@ -3716,6 +4624,7 @@ mod tests {
                         ("NOTE".to_owned(), "{{ steps.decide.output }}".to_owned()),
                     ]),
                     on_failure: None,
+                    writes: None,
                 }),
             ],
             temp.path().join("rt"),
@@ -3802,6 +4711,7 @@ mod tests {
                                 "{{ loop.previous.review.output }}".to_owned(),
                             )]),
                             on_failure: None,
+                            writes: None,
                         }),
                         WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
                             id: "review".to_owned(),
@@ -3825,6 +4735,7 @@ mod tests {
                         ("NOTE".to_owned(), "{{ steps.review.output }}".to_owned()),
                     ]),
                     on_failure: None,
+                    writes: None,
                 }),
             ],
             temp.path().join("rt"),
@@ -3927,6 +4838,7 @@ mod tests {
                 command: "echo took \"$CASE\"".to_owned(),
                 env: BTreeMap::from([("CASE".to_owned(), "{{ steps.route.case }}".to_owned())]),
                 on_failure: None,
+                writes: None,
             }),
         ];
         let mut view = WorkflowRunViewData::empty("repo", "Fix");
@@ -4053,6 +4965,7 @@ mod tests {
                 max_concurrent_subagents: None,
                 origin: factory_workflows::definitions::DefinitionOrigin::BuiltIn,
                 has_triggers: false,
+                max_parallel_steps: None,
             },
             catalog: BrukCatalog::builtin_only(),
             inputs: BTreeMap::new(),
@@ -4082,6 +4995,7 @@ mod tests {
             subagents: SubagentSettings::default(),
             step_timeout: None,
             test_hooks: TestHooks::default(),
+            parallel_steps: 4,
         }
     }
 
@@ -4163,6 +5077,7 @@ mod tests {
             command: command.to_owned(),
             env: BTreeMap::new(),
             on_failure: None,
+            writes: None,
         })
     }
 
@@ -4452,6 +5367,7 @@ mod tests {
                     command: "echo fixed > status.txt".to_owned(),
                     env: BTreeMap::new(),
                     on_failure: None,
+                    writes: None,
                 }),
                 WorkflowNodeDef::OpenPullRequest(OpenPullRequestStepDef {
                     id: "pr".to_owned(),
@@ -4701,6 +5617,7 @@ mod tests {
             command: "echo touched > marker.txt".to_owned(),
             env: BTreeMap::new(),
             on_failure: None,
+            writes: None,
         })]
     }
 
@@ -5953,6 +6870,7 @@ mod tests {
                     ),
                 ]),
                 on_failure: None,
+                writes: None,
             })],
             runtime_root.clone(),
         );

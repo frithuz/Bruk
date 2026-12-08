@@ -624,6 +624,7 @@ pub fn create_overview_workflow(name: &str, description: &str, as_draft: bool) -
                 max_concurrent_subagents: None,
                 has_triggers: false,
                 origin: DefinitionOrigin::BuiltIn,
+                max_parallel_steps: None,
             };
             match BrukCatalog::save_project_workflow(&project_root, &wf) {
                 Ok(_) => {
@@ -708,6 +709,7 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                                     max_concurrent_subagents: None,
                                     has_triggers: false,
                                     origin: DefinitionOrigin::BuiltIn,
+                                    max_parallel_steps: None,
                                 });
                             let mut candidate = wf.id.clone();
                             let mut suffix = 2u32;

@@ -139,7 +139,9 @@ impl<'a> Walk<'a> {
                         });
                     }
                 }
-                WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) => {
+                WorkflowNodeDef::Loop(_)
+                | WorkflowNodeDef::Branch(_)
+                | WorkflowNodeDef::Parallel(_) => {
                     for list in node.inner_step_lists() {
                         self.nodes(list, untrusted);
                     }
@@ -273,6 +275,7 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
             on_failure: None,
+            writes: None,
         })
     }
 

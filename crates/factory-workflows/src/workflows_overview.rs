@@ -192,6 +192,11 @@ pub enum WorkflowStepGroup {
         title: String,
         cases: Vec<WorkflowCasePreview>,
     },
+    /// A parallel block (BRUK-175): its lanes, each labelled with its id, with its steps.
+    Parallel {
+        title: String,
+        lanes: Vec<WorkflowCasePreview>,
+    },
 }
 
 /// One of a branch's cases as the Workflows page lists it: what `{{ steps.<branch>.case }}` gives
@@ -1596,6 +1601,32 @@ fn workflow_entry_from_def(wf: &WorkflowDef, catalog: &BrukCatalog) -> WorkflowO
                     cases,
                 });
             }
+            WorkflowNodeDef::Parallel(block) => {
+                let lanes = block
+                    .lanes
+                    .iter()
+                    .map(|lane| WorkflowCasePreview {
+                        label: lane.id.clone(),
+                        steps: lane
+                            .steps
+                            .iter()
+                            .map(|child| {
+                                let step = WorkflowStepPreview {
+                                    number: step_num,
+                                    name: child.name().to_owned(),
+                                    actor: actor_label_for_node(child, catalog),
+                                };
+                                step_num += 1;
+                                step
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                step_groups.push(WorkflowStepGroup::Parallel {
+                    title: block.name.clone(),
+                    lanes,
+                });
+            }
             other => {
                 step_groups.push(WorkflowStepGroup::Single(WorkflowStepPreview {
                     number: step_num,
@@ -1665,6 +1696,7 @@ fn actor_label_for_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> String
         WorkflowNodeDef::Composite(step) => format!("Composite · {}", step.uses),
         WorkflowNodeDef::Loop(_) => "Loop".to_owned(),
         WorkflowNodeDef::Branch(_) => "Branch".to_owned(),
+        WorkflowNodeDef::Parallel(_) => "Parallel".to_owned(),
         WorkflowNodeDef::CommentOnIssue(_) | WorkflowNodeDef::SetIssueStatus(_) => {
             "Issue source".to_owned()
         }

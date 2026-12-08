@@ -1,8 +1,8 @@
 //! A workflow's diagram (BRUK-168): its steps and blocks as the run view and the workflow editor
 //! draw them, laid out from its graph. A block holds its steps in rows, stacked inside it: one for
 //! a loop or a composite, one for each case of a branch and its `else:` (BRUK-173), each saying
-//! when it's taken, and one for each lane of a parallel block once those come (BRUK-175). A loop
-//! says how many attempts it has and when one passes. A
+//! when it's taken, and one for each lane of a parallel block (BRUK-175), drawn side by side. A
+//! loop says how many attempts it has and when one passes, and a parallel block when it is done. A
 //! step or block with an `on_failure:` (BRUK-170) has its handler under it: the steps that run
 //! once it fails, and how the run goes on from them.
 //!
@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Handles, NodeId, RegionId, RegionKind, WorkflowGraph};
 use crate::definitions::{
-    BranchNodeDef, CaseWhen, ConditionDef, ELSE_CASE, HandlerThen, LoopNodeDef, WorkflowNodeDef,
+    BranchNodeDef, CaseWhen, ConditionDef, ELSE_CASE, HandlerThen, JoinMode, LaneFailure,
+    LoopNodeDef, WorkflowNodeDef,
 };
 use crate::node_path::NodePath;
 use crate::workflows_overview::module_step_actor;
@@ -32,6 +33,34 @@ impl WorkflowDiagram {
     /// Whether it draws nothing, as the diagram of a run an older Bruk saved reads.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// The lane of a parallel block (BRUK-175) the step at `step` runs in: the innermost block's
+    /// path, and the lane's id. `None` for a step in no lane.
+    pub fn lane_of(&self, step: &NodePath) -> Option<(NodePath, String)> {
+        fn walk(items: &[DiagramItem], step: &NodePath, found: &mut Option<(NodePath, String)>) {
+            for item in items {
+                let DiagramItem::Block(block) = item else {
+                    continue;
+                };
+                if let BlockKind::Parallel { lanes, .. } = &block.kind {
+                    for lane in lanes {
+                        if step.is_within(&block.path.child(&lane.id)) {
+                            *found = Some((block.path.clone(), lane.id.clone()));
+                        }
+                    }
+                }
+                for row in &block.rows {
+                    walk(row, step, found);
+                }
+                if let Some(handler) = &block.on_failure {
+                    walk(&handler.steps, step, found);
+                }
+            }
+        }
+        let mut found = None;
+        walk(&self.items, step, &mut found);
+        found
     }
 }
 
@@ -110,8 +139,9 @@ pub struct DiagramBlock {
     pub path: NodePath,
     pub title: String,
     pub kind: BlockKind,
-    /// Its steps, a row for each set of them, drawn stacked: a loop and a composite have one, and a
-    /// branch one for each of its cases, as [`BlockKind::Branch`] lists them.
+    /// Its steps, a row for each set of them, drawn stacked: a loop and a composite have one, a
+    /// branch one for each of its cases, as [`BlockKind::Branch`] lists them, and a parallel block
+    /// one for each of its lanes, as [`BlockKind::Parallel`] lists them, drawn side by side.
     pub rows: Vec<Vec<DiagramItem>>,
     /// What runs once it fails: for a loop, once it runs out of attempts (BRUK-170).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,6 +166,45 @@ pub enum BlockKind {
     /// in order, its `else:` last when it has one, each with the row of the block's `rows` at its
     /// place.
     Branch { cases: Vec<DiagramCase> },
+    /// A parallel block (BRUK-175), which runs its lanes at once and is done as its `join` says:
+    /// its lanes in order, each with the row of the block's `rows` at its place.
+    Parallel {
+        join: JoinMode,
+        /// What a lane that fails does to the others, under `join: all`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_lane_failure: Option<LaneFailure>,
+        lanes: Vec<DiagramLane>,
+    },
+}
+
+/// One of a parallel block's lanes, as its block says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagramLane {
+    /// Its id, which its steps' paths are under (`<block>/<lane>/<step>`).
+    pub id: String,
+}
+
+impl BlockKind {
+    /// When a parallel block is done, as its block says it (`all lanes`, `all lanes, each to
+    /// the end`, `first lane to succeed`); `None` for any other block.
+    pub fn joins_when(&self) -> Option<&'static str> {
+        match self {
+            Self::Parallel {
+                join: JoinMode::All,
+                on_lane_failure: Some(LaneFailure::Wait),
+                ..
+            } => Some("all lanes, each to its end"),
+            Self::Parallel {
+                join: JoinMode::All,
+                ..
+            } => Some("all lanes"),
+            Self::Parallel {
+                join: JoinMode::First,
+                ..
+            } => Some("first lane to succeed"),
+            _ => None,
+        }
+    }
 }
 
 /// One of a branch's cases, as its block says it.
@@ -186,6 +255,7 @@ pub fn step_actor_badge(step: &WorkflowNodeDef) -> String {
         WorkflowNodeDef::ModuleStep(s) => module_step_actor(&s.uses),
         WorkflowNodeDef::Loop(_) => "Loop".to_owned(),
         WorkflowNodeDef::Branch(_) => "Branch".to_owned(),
+        WorkflowNodeDef::Parallel(_) => "Parallel".to_owned(),
     }
 }
 
@@ -358,8 +428,35 @@ impl Layout<'_> {
                     on_failure,
                 }
             }
+            RegionKind::Parallel { def, .. } => {
+                let mut lanes = Vec::new();
+                let mut rows = Vec::new();
+                for (index, lane) in def.lanes.iter().enumerate() {
+                    lanes.push(DiagramLane {
+                        id: lane.id.clone(),
+                    });
+                    rows.push(
+                        self.graph
+                            .lane_region(id, index)
+                            .map(|region| self.items(&self.members(Some(region))))
+                            .unwrap_or_default(),
+                    );
+                }
+                DiagramBlock {
+                    path: region.path.clone(),
+                    title: def.name.clone(),
+                    kind: BlockKind::Parallel {
+                        join: def.join,
+                        on_lane_failure: def.on_lane_failure,
+                        lanes,
+                    },
+                    rows,
+                    on_failure,
+                }
+            }
             RegionKind::Handler { .. } => unreachable!("a handler is drawn with what it handles"),
             RegionKind::Case { .. } => unreachable!("a case is drawn as a row of its branch"),
+            RegionKind::Lane { .. } => unreachable!("a lane is drawn as a row of its block"),
         }
     }
 

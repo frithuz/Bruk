@@ -196,6 +196,7 @@ impl Fixture {
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
                 has_triggers: false,
+                max_parallel_steps: None,
             },
             catalog: BrukCatalog::load_for_project(&self.repo),
             inputs: BTreeMap::new(),
@@ -227,6 +228,7 @@ impl Fixture {
             resume: None,
             subagents: SubagentSettings::default(),
             step_timeout: None,
+            parallel_steps: 4,
         }
     }
 

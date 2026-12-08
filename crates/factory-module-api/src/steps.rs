@@ -118,6 +118,8 @@ pub enum StepKind {
     Fail,
     /// Runs the steps of the first of its cases that holds, or of its `else:`.
     Branch,
+    /// Runs its lanes of steps at once.
+    Parallel,
     /// A step of a type a module contributes (`step.type`).
     Module {
         module: ModuleId,
@@ -127,7 +129,7 @@ pub enum StepKind {
 
 impl StepKind {
     /// The kinds of step Bruk runs itself, in the order its docs list them.
-    pub const BUILTIN: [StepKind; 10] = [
+    pub const BUILTIN: [StepKind; 11] = [
         StepKind::AgentTask,
         StepKind::ShellCommand,
         StepKind::ApprovalGate,
@@ -138,6 +140,7 @@ impl StepKind {
         StepKind::OpenPullRequest,
         StepKind::Fail,
         StepKind::Branch,
+        StepKind::Parallel,
     ];
 
     /// The step type `step_type` of module `module`.
@@ -190,6 +193,7 @@ impl StepKind {
             Self::OpenPullRequest => "open_pull_request",
             Self::Fail => "fail",
             Self::Branch => "branch",
+            Self::Parallel => "parallel",
             Self::Module { .. } => return None,
         })
     }
@@ -423,6 +427,16 @@ pub struct StepTypeDescriptor {
     /// What the step gives the steps after it, besides its summary (`steps.<step id>.<output>`).
     #[serde(default)]
     pub outputs: Vec<StepPort>,
+    /// Whether a step of the type changes the run's files (BRUK-175). One that does can't run in
+    /// a parallel block's lane until lanes that write have copies of their own: a workflow with
+    /// one there doesn't run. A type that doesn't say writes.
+    #[serde(default = "writes_by_default")]
+    pub writes: bool,
+}
+
+/// What [`StepTypeDescriptor::writes`] is for a type that doesn't say: it writes.
+fn writes_by_default() -> bool {
+    true
 }
 
 impl StepTypeDescriptor {
@@ -434,6 +448,7 @@ impl StepTypeDescriptor {
             monogram: monogram.into(),
             inputs: Vec::new(),
             outputs: Vec::new(),
+            writes: true,
         }
     }
 
@@ -609,6 +624,7 @@ setters!(StepTypeDescriptor {
     with_subtitle(subtitle): into String;
     with_input(inputs): push StepPort;
     with_output(outputs): push StepPort;
+    with_writes(writes): exact bool;
 });
 
 /// A problem with a [`StepTypeDescriptor`], or with its form.

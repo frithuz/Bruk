@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 use factory_config::{AttentionRequest, AttentionRequestBody, AttentionRequestKind, RunHeldDetail};
 use factory_github::QueueRunOutcome;
 use factory_modules::subagents::quiet_cause;
-use factory_runner::{AgentHold, RunnerEvent, apply_runner_event_to_view_data};
+use factory_runner::{AgentHold, GateDecision, RunnerEvent, apply_runner_event_to_view_data};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{
     AgentProviderId, DiffFileChange, ProjectId, ProviderLabel, current_unix_seconds,
@@ -739,6 +739,58 @@ pub(crate) fn hold_run(s: &mut AppStateMut<'_>, run: HeldRun) {
     s.held.runs.insert(saved.id.clone(), run);
 }
 
+/// Whether `gate_id` names an approval gate of run `run_id`: `gate-<run id>-<step index>`.
+pub(crate) fn is_gate_of(gate_id: &str, run_id: &str) -> bool {
+    gate_id
+        .strip_prefix("gate-")
+        .and_then(|rest| rest.strip_prefix(run_id))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Keeps `decision`, given at the approval gate `gate_id` of a run held while that gate waited
+/// (BRUK-175), for the gate to take as it opens again when the run goes on; Stop, and what only a
+/// live run takes, aren't kept. Returns whether it was.
+pub(crate) fn keep_held_gate_answer(gate_id: &str, decision: &GateDecision) -> bool {
+    let Some(answer) = decision.answer() else {
+        return false;
+    };
+    let mut kept = None;
+    held_runs().update(|held| {
+        let Some(run) = held
+            .runs
+            .values_mut()
+            .find(|run| is_gate_of(gate_id, &run.saved.id))
+        else {
+            return;
+        };
+        let Some(resume) = run.record.resume.as_mut() else {
+            return;
+        };
+        resume.gate_answers.insert(gate_id.to_owned(), answer);
+        kept = Some((run.saved.id.clone(), run.record.clone()));
+    });
+    let Some((run_id, record)) = kept else {
+        return false;
+    };
+    core().with_untracked(|core| {
+        if let Some(db) = core.db.as_ref()
+            && let Ok(db) = db.lock()
+            && let Err(err) = db.save_workflow_run_hold(&run_id, Some(&record))
+        {
+            log::error!(
+                target: "bruk::storage",
+                "db.save_workflow_run_hold_failed run_id={run_id} err={err}"
+            );
+        }
+    });
+    log::info!(
+        target: "bruk::workflow",
+        "workflow.run.held_gate_answer_kept run_id={run_id} gate_id={gate_id}"
+    );
+    true
+}
+
 /// Files the Inbox items of the runs held when Bruk opened.
 pub(crate) fn file_held_run_items(inbox: &mut Inbox, held: &HeldRuns) {
     for run in held.runs.values() {
@@ -1106,6 +1158,7 @@ fn end_held_run(
     let issue = run.record.issue_number;
     let key = (saved.project_name.clone(), saved.workflow_name.clone());
     let mut closed = None;
+    let mut closed_gates = Vec::new();
     let mut worktree_goes = false;
     update_app_state(|s| {
         if let Some(db) = s.core.db.as_ref() {
@@ -1124,6 +1177,27 @@ fn end_held_run(
         s.run_views
             .replace_shown_run(&key, saved.run_number, &saved.view);
         closed = s.inbox.settle_held_run(&run_id, outcome);
+        // The approval gates it was held waiting at (BRUK-175) wait no more.
+        let gates: Vec<String> = s
+            .inbox
+            .inbox
+            .pending
+            .iter()
+            .filter(|item| is_gate_of(&item.id, &run_id))
+            .map(|item| item.id.clone())
+            .collect();
+        for gate in gates {
+            if let Some(answered) =
+                s.inbox
+                    .inbox
+                    .settle(&gate, "No longer needed: the run ended", None)
+            {
+                closed_gates.push(answered.id);
+            }
+        }
+        if !closed_gates.is_empty() {
+            s.inbox.sync_inbox_selection_and_drafts();
+        }
         if finishes_queue_item
             && let Some(issue) = issue
             && let Some(queue) = s.queues.work_queues.get_mut(&saved.project_name)
@@ -1151,7 +1225,7 @@ fn end_held_run(
                 s.core.preferences.advanced.keep_worktrees_on_failure,
             );
     });
-    close_notifications(closed.into_iter().collect());
+    close_notifications(closed.into_iter().chain(closed_gates).collect());
     log::info!(
         target: "bruk::workflow",
         "workflow.run.held_ended run_id={run_id} run_number={} outcome={outcome:?} worktree_goes={worktree_goes}",
@@ -1235,6 +1309,17 @@ mod tests {
     use factory_types::AgentProviderId;
 
     use super::*;
+
+    /// A gate's id names its run and its step (BRUK-175): `gate-<run id>-<step index>`.
+    #[test]
+    fn a_gate_id_names_its_run() {
+        assert!(is_gate_of("gate-run-7-3", "run-7"));
+        assert!(!is_gate_of("gate-run-7-3", "run-"));
+        assert!(!is_gate_of("gate-run-70-3", "run-7"));
+        assert!(!is_gate_of("gate-run-7-", "run-7"));
+        assert!(!is_gate_of("gate-run-7-x", "run-7"));
+        assert!(!is_gate_of("held-run-7", "run-7"));
+    }
 
     #[test]
     fn a_run_held_for_a_sign_in_that_cant_work_says_why() {

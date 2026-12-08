@@ -1606,6 +1606,48 @@ fn inspector_steps_section(workflow: &WorkflowOverviewEntry) -> impl IntoElement
                 }
                 list = list.child(branch_block);
             }
+            // A parallel block (BRUK-175): each lane's id over its steps, which run at once.
+            WorkflowStepGroup::Parallel { title, lanes } => {
+                let mut parallel_block = view().gap(px(4.0)).child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.5))
+                        .bg(palette::card_selected_bg())
+                        .child(icons::parallel_lanes(palette::text_muted()))
+                        .child(
+                            text(title.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary()),
+                        )
+                        .child(
+                            text("Parallel")
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::text_muted()),
+                        ),
+                );
+                for lane in lanes {
+                    parallel_block = parallel_block.child(
+                        text(lane.label.clone())
+                            .pl(px(16.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_muted()),
+                    );
+                    for child_step in &lane.steps {
+                        parallel_block = parallel_block.child(step_row(child_step, true));
+                    }
+                }
+                list = list.child(parallel_block);
+            }
         }
     }
 

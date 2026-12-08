@@ -5,6 +5,7 @@
 pub mod bruk_home;
 pub mod inbox;
 pub mod mcp;
+pub mod parallel_steps;
 pub mod preferences;
 pub mod project_settings;
 pub mod sandbox_policy;
@@ -24,6 +25,7 @@ pub use inbox::{
     QuestionDetail, QuestionOption, ReviewDetail, ReviewFileStat, RunHeldDetail,
     SecretProblemDetail, WaitingRulesConfig,
 };
+pub use parallel_steps::{DEFAULT_PARALLEL_STEPS, MAX_PARALLEL_STEPS, parallel_steps_at_once};
 pub use preferences::{
     AdvancedSettings, AgentAccount, AgentModuleCheck, AgentModuleSettings, AppPreferences,
     AppearanceMode, AppearanceSettings, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY,

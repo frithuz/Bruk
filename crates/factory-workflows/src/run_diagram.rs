@@ -1,10 +1,12 @@
 //! A run's path over its workflow's diagram (BRUK-168): the step of the run each step of the
 //! diagram shows, and the attempts each loop has started, worked out from the run's steps as its
 //! events left them. A step the run skipped, in a case of a branch it didn't take (BRUK-173),
-//! shows as skipped. A run's view is rebuilt from the same events after Bruk restarts, so its
-//! path is too.
+//! shows as skipped. The steps of a parallel block's lanes run at once (BRUK-175), so a step of
+//! one lane coming after a step of another says nothing about attempts. A run's view is rebuilt
+//! from the same events after Bruk restarts, so its path is too.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::{BlockKind, DiagramBlock, DiagramItem};
 use crate::node_path::NodePath;
@@ -152,10 +154,12 @@ impl Placer<'_> {
 /// one that ran last. The steps of a loop inside it can come again in one attempt; the steps of a
 /// composite or a branch's case inside it count as where they are in it, and a step's or block's
 /// `on_failure:` steps as right after it. A step a branch skipped counts as where the branch is,
-/// which skips them all before its case's steps run (BRUK-173).
+/// which skips them all before its case's steps run (BRUK-173). The steps of different lanes of a
+/// parallel block come in no order (BRUK-175): one is neither before nor after another.
 fn split_attempts(row: &[DiagramItem], body: &[usize], steps: &[RunStepDetail]) -> Vec<Vec<usize>> {
     let mut attempts: Vec<Vec<usize>> = Vec::new();
-    let mut last: Option<Vec<usize>> = None;
+    let mut last: Option<Vec<Place>> = None;
+    let mut seen: BTreeSet<&NodePath> = BTreeSet::new();
     for &index in body {
         let step = &steps[index];
         let (at, skipped) = match (&step.skipped_by, step.status) {
@@ -168,33 +172,68 @@ fn split_attempts(row: &[DiagramItem], body: &[usize], steps: &[RunStepDetail]) 
         let repeats = repeats || skipped;
         let again = match &last {
             None => true,
-            Some(last) => place < *last || (place == *last && !repeats),
+            Some(last) => {
+                compare(&place, last) == Some(Ordering::Less)
+                    || (!repeats && (place == *last || seen.contains(at)))
+            }
         };
         if again {
             attempts.push(Vec::new());
+            seen.clear();
         }
         if let Some(attempt) = attempts.last_mut() {
             attempt.push(index);
         }
+        seen.insert(at);
         last = Some(place);
     }
     attempts
 }
 
+/// One level of where a step is among a loop's steps ([`place_in`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Its place among the items or the rows there.
+    At(usize),
+    /// The lane of a parallel block it is in, which comes neither before nor after another.
+    Lane(usize),
+}
+
+/// How `a` and `b` come, level by level; `None` when they're in different lanes of a parallel
+/// block, which come in no order.
+fn compare(a: &[Place], b: &[Place]) -> Option<Ordering> {
+    for (a, b) in a.iter().zip(b) {
+        match (a, b) {
+            (Place::At(a), Place::At(b)) if a != b => return Some(a.cmp(b)),
+            (Place::Lane(a), Place::Lane(b)) if a != b => return None,
+            _ => {}
+        }
+    }
+    Some(a.len().cmp(&b.len()))
+}
+
 /// Where the step (or the branch) at `path` is among `items`: its place at each level down to it,
 /// and whether it can come again there, being in a loop inside them. `None` when it isn't among
 /// them.
-fn place_in(items: &[DiagramItem], path: &NodePath) -> Option<(Vec<usize>, bool)> {
+fn place_in(items: &[DiagramItem], path: &NodePath) -> Option<(Vec<Place>, bool)> {
     items.iter().enumerate().find_map(|(at, item)| {
         let own = match item {
-            DiagramItem::Step(step) => (step.path == *path).then(|| (vec![at], false)),
-            DiagramItem::Block(block) if block.path == *path => Some((vec![at], false)),
+            DiagramItem::Step(step) => (step.path == *path).then(|| (vec![Place::At(at)], false)),
+            DiagramItem::Block(block) if block.path == *path => Some((vec![Place::At(at)], false)),
             DiagramItem::Block(block) if path.is_within(&block.path) => match block.kind {
-                BlockKind::Loop { .. } => Some((vec![at], true)),
-                BlockKind::Composite { .. } | BlockKind::Branch { .. } => {
+                BlockKind::Loop { .. } => Some((vec![Place::At(at)], true)),
+                BlockKind::Composite { .. }
+                | BlockKind::Branch { .. }
+                | BlockKind::Parallel { .. } => {
+                    let lanes = matches!(block.kind, BlockKind::Parallel { .. });
                     block.rows.iter().enumerate().find_map(|(row, items)| {
                         let (inner, repeats) = place_in(items, path)?;
-                        let mut place = vec![at, row];
+                        let row = if lanes {
+                            Place::Lane(row)
+                        } else {
+                            Place::At(row)
+                        };
+                        let mut place = vec![Place::At(at), row];
                         place.extend(inner);
                         Some((place, repeats))
                     })
@@ -209,7 +248,7 @@ fn place_in(items: &[DiagramItem], path: &NodePath) -> Option<(Vec<usize>, bool)
                 DiagramItem::Step(_) => 0,
                 DiagramItem::Block(block) => block.rows.len(),
             };
-            let mut place = vec![at, after];
+            let mut place = vec![Place::At(at), Place::At(after)];
             place.extend(inner);
             Some((place, repeats))
         })

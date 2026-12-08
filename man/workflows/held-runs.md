@@ -151,6 +151,21 @@ it was), then **Retry Step** runs the step again, as the same step of the run vi
 the steps before it gave; Bruk doesn't check that you put the checkout back. **Stop Run** ends it, as it would any
 run. Restart Fresh isn't offered.
 
+## Parallel blocks
+
+A run whose steps run at once in a parallel block's lanes (see
+[Parallel blocks](../projects/definitions.md#parallel-blocks)) is held with all of them. Once
+something holds the run (a step that timed out, found its agent signed out or moved its checkout,
+say), no new step starts: the steps running finish the step they're on, and then the run is held,
+keeping where each lane was, a lane that had already ended included. A gate waiting for you is held
+at once and stays open, with its Inbox item: an answer you give it while the run is held is kept,
+and the gate takes it when the run goes on, without asking again. A gate you didn't answer asks
+again then, in the same Inbox item; after Bruk restarts, it asks again in a new one. A step waiting
+for you before its agent's session opens (a server it needs didn't start, or the session didn't
+open in time) is held at once too, and starts again when the run goes on. **Resume** or
+**Retry Step** goes on with every lane at once, and **Stop Run** ends the run and its gates' Inbox
+items.
+
 ## Agent settings changes
 
 Every session treats its project as trusted, so the agent loads the repository's own settings,

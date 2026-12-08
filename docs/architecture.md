@@ -170,9 +170,34 @@ the position (`RunPosition::failures`) while its steps run and says why in the t
 out of a handler, `then: fail` sends it on outwards, and a handler step's own failure goes on with
 both named. A failure that comes out of a composite or loop in an attempt is a failed step of the
 attempt, and a failure no handler took ends the run with it. Stop and holds never come here. It has
-its own tests, which run no step. The runner (`GraphRun` in `lib.rs`)
-starts each step it gives through the step code (`steps/`), one position at a time for now
-(branches and lanes come later), and sets the run's status through `end_status`.
+its own tests, which run no step.
+
+A parallel block (BRUK-175) compiles to a fork and a join at the block's path: the fork's edges
+start each lane's first step, and a lane that ends parks as a position at the block's path with its
+`lane_end` (`ok`, `failed` or `stopped`). `scheduler::settle` reads the parked positions: under
+`join: all` with `cancel`, one failed lane stops the others, and under `join: first`, one ok lane
+does; it drops the waiting starts of stopped lanes, and joins a block once every lane has ended,
+merging the lanes' outputs and giving the block's `status` and `lanes`, then goes on or fails at
+the join. It has no state of its own, so a held run's parked positions resume as they were.
+
+The runner (`GraphRun` in `lib.rs`) starts each step it gives through the step code (`steps/`), on
+a thread of its own inside `std::thread::scope`, up to the run's `parallel_steps` (the workflow's
+`max_parallel_steps`, else the project's, else Preferences'); an approval gate takes no slot, and
+waiting starts go in node order, which is lane order. Each running step gets a fork of the run's
+`StepEnv` (secrets cache, redactor and usage), absorbed back when it ends, and its own
+`RunControlHandle` (`for_step`), whose stop and cancel tokens chain to the run's, so a stopped
+lane's step stops alone. Gates are kept by id (`ControlShared::gates`), steering can go to one
+step (`push_steering_to`), and the secrets cache is cleared only once every running step is a gate.
+The first ending wins by rank (Stopped, Failed, Held, Succeeded): a failure stops every running
+step; a hold starts no new step and saves every position once the running steps end, gate answers given meanwhile going in `RunResume::gate_answers`. Shell and
+module steps that say they don't write open a `ReadOnlyWindow` over the workspace
+(`factory_modules::check_read_only`) that every step starting while it's open joins; it's checked
+once none of them runs (a step waiting for a person at its own gate doesn't count), failing the
+last to end with what changed and every step's name, or holding the run as Frozen when `HEAD`
+moved. A hold calls `hold_step` on every running step: a wait for a person (an approval gate, an
+agent step's start gate) ends at once with `HeldAtGate`, and the step is a position again. Until lanes get worktrees (BRUK-176), `writing_lanes` refuses a workflow whose lanes
+write. The run's status goes through `end_status`, and its view settles on what its steps do
+(`WorkflowRunViewData::settle_status`).
 
 Before each step, the run holds for an agent or model that can't be reached only when a step it
 will definitely reach uses it (`definite_agent_steps`): those on the straight-through walk from
@@ -184,8 +209,8 @@ Step go on from them once `scheduler::resume` finds the workflow still has each 
 same blocks; a run held by a Bruk that walked workflows saved none and can't go on.
 
 A graph draws as a `WorkflowDiagram` (`WorkflowGraph::diagram`, BRUK-168): its steps in order, and
-each loop and composite a block of its steps in rows (one row for now; lanes and cases will stack
-theirs), a loop's block with its attempts and when one passes, and each step and block with its
+each loop and composite a block of its steps in a row, a branch a row for each case and a parallel
+block one for each lane, drawn side by side, a loop's block with its attempts and when one passes, and each step and block with its
 `on_failure:` handler (`DiagramHandler`): its steps, and whether the run goes on after them.
 The runner sends the diagram with `RunStarted` and the run's view keeps it, so a run draws as its
 workflow was when it started, after a restart too; a run saved before has none, and its view lists

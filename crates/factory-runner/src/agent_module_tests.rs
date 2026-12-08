@@ -397,6 +397,7 @@ fn module_request(
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
             has_triggers: false,
+            max_parallel_steps: None,
         },
         catalog: BrukCatalog::builtin_only(),
         inputs: BTreeMap::new(),
@@ -426,6 +427,7 @@ fn module_request(
         subagents: crate::SubagentSettings::default(),
         step_timeout: None,
         test_hooks: crate::TestHooks::default(),
+        parallel_steps: 4,
     }
 }
 
@@ -1308,6 +1310,85 @@ fn a_session_a_server_keeps_from_starting_waits_then_starts_without_it() {
     assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
 }
 
+/// An agent step waiting for you before its session opens, as a server it needs didn't start, is
+/// held at once when a step beside it in a parallel block holds the run (BRUK-175): it doesn't fail,
+/// and starts again, as the same step, once the run goes on.
+#[test]
+fn a_step_waiting_to_start_beside_a_step_that_holds_the_run_is_held_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"broken":{"command":"nope"}}}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "mcp"]);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Reviewed."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let check: Arc<OpenCheck> = Arc::new(|request: &SessionStartRequest| {
+        request
+            .mcp_servers
+            .iter()
+            .any(|server| server.name == "broken")
+            .then(|| AgentError::McpServerFailed {
+                server_name: "broken".into(),
+                message: "MCP load failed for broken".into(),
+                blocks_session: true,
+            })
+    });
+    let (host, _rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let lane = |id: &str, step: WorkflowNodeDef| factory_workflows::definitions::LaneDef {
+        id: id.to_owned(),
+        steps: vec![step],
+    };
+    let moves = WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+        id: "lint".to_owned(),
+        name: "Lint".to_owned(),
+        command: "sleep 0.5; git checkout -q -b moved".to_owned(),
+        env: BTreeMap::new(),
+        on_failure: None,
+        writes: Some(false),
+    });
+    let block = WorkflowNodeDef::Parallel(factory_workflows::definitions::ParallelNodeDef {
+        id: "checks".to_owned(),
+        name: "Checks".to_owned(),
+        join: factory_workflows::JoinMode::All,
+        on_lane_failure: None,
+        lanes: vec![
+            // A read-only step gets only the servers it names.
+            lane("review", agent_step("review", None, "Review", &["broken"])),
+            lane("lint", moves),
+        ],
+        on_failure: None,
+    });
+    let mut req = module_request(&repo, vec![block], temp.path().join("rt"), modules(&host));
+    req.default_sandbox = ProjectSandboxMode::ReadOnly;
+    let events = run_with(req, |_, _| {});
+
+    assert_eq!(blocked(&events), [(0, vec!["broken".to_owned()])]);
+    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            RunnerEvent::StepFinished { node_path, status: RunStepStatus::Failed, .. }
+                if node_path.to_string() == "checks/review/review"
+        )),
+        "the waiting step was held, not failed"
+    );
+    let resume = held(&events).resume.expect("the held run can go on");
+    let review = resume
+        .positions
+        .iter()
+        .find(|position| position.node.to_string() == "checks/review/review")
+        .expect("the waiting step is a position the run goes on from");
+    assert_eq!(review.step_index, Some(0));
+}
+
 #[test]
 fn a_step_whose_servers_fail_starts_again_without_the_one_chosen() {
     let temp = tempfile::tempdir().unwrap();
@@ -2166,6 +2247,7 @@ fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
                             .to_owned(),
                         env: BTreeMap::new(),
                         on_failure: None,
+                        writes: None,
                     }),
                 ],
                 on_failure: None,
@@ -2678,6 +2760,7 @@ fn shell(id: &str, command: &str) -> WorkflowNodeDef {
         command: command.to_owned(),
         env: BTreeMap::new(),
         on_failure: None,
+        writes: None,
     })
 }
 
@@ -3374,6 +3457,9 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
             ..LoopAttempt::default()
         }],
         failures: Vec::new(),
+        step_index: None,
+        last_output: String::new(),
+        lane_end: None,
     };
     let only_in_a_loop = RunPosition {
         node: path("only"),
@@ -3415,6 +3501,7 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
             elapsed_ms: 0,
             held_at_step: None,
             pending_settings: None,
+            gate_answers: BTreeMap::new(),
         });
         let events = run_with(req, |_, _| {});
         let (status, error, _, _) = run_finished(&events);

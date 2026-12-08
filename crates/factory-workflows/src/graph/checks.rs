@@ -2,11 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use factory_types::ProjectSandboxMode;
 use thiserror::Error;
 
 use super::outputs::StepOutputProblem;
-use super::{EdgeTarget, GraphEdge, NodeId, RunEnd, WorkflowGraph};
-use crate::definitions::{CatalogError, DiagnosticSeverity};
+use super::{EdgeKind, EdgeTarget, GraphEdge, NodeId, NodeKind, RegionKind, RunEnd, WorkflowGraph};
+use crate::definitions::{
+    BrukCatalog, CatalogError, DiagnosticSeverity, JoinMode, ModuleStepDef, WorkflowNodeDef,
+};
 
 /// Something wrong with a workflow's (or a composite's) shape. Those of
 /// [`DiagnosticSeverity::Error`] keep a run of it from starting ([`WorkflowGraph::refusal`]); the
@@ -61,6 +64,86 @@ pub enum GraphProblem {
     /// A step output read where it gives nothing, or may give nothing.
     #[error(transparent)]
     Output(StepOutputProblem),
+    /// An `open_pull_request` step in a parallel block's lane (BRUK-175), where the lanes' work
+    /// isn't together yet.
+    #[error(
+        "step '{name}' opens a pull request inside parallel block '{block}': open it after the block, once its lanes are done"
+    )]
+    PullRequestInLane {
+        /// The step of the workflow's own it is, or is in.
+        step: String,
+        /// Its name.
+        name: String,
+        /// The name of the parallel block.
+        block: String,
+    },
+    /// A step in a parallel block's lane that changes the run's files (BRUK-175): for now a lane's
+    /// steps share the run's files, so they may only read them.
+    #[error("step '{name}' in parallel block '{block}' {}", writer.phrase())]
+    WritingLane {
+        /// The step of the workflow's own it is, or is in.
+        step: String,
+        /// Its name.
+        name: String,
+        /// The name of the parallel block.
+        block: String,
+        writer: LaneWriter,
+    },
+}
+
+/// How a step changes the run's files (BRUK-175), which a parallel block's lanes can't do yet:
+/// each of a block's lanes works in the run's files beside the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneWriter {
+    /// A shell command that doesn't say `writes: false`.
+    Command,
+    /// An agent step whose agent works in this sandbox, which isn't read-only.
+    Agent(ProjectSandboxMode),
+    /// A module step whose step type says it writes.
+    StepType,
+}
+
+impl LaneWriter {
+    /// What [`GraphProblem::WritingLane`] says of it.
+    fn phrase(self) -> String {
+        match self {
+            Self::Command => "may change the run's files, and lanes can only read them for now: if the command doesn't change them, say `writes: false`".to_owned(),
+            Self::Agent(sandbox) => format!(
+                "runs an agent with the sandbox {}, and lanes can only read the run's files for now: give it a read-only agent",
+                sandbox.label()
+            ),
+            Self::StepType => "is of a type that changes the run's files, and lanes can only read them for now".to_owned(),
+        }
+    }
+}
+
+/// How `step` changes the run's files, if it does (BRUK-175): a shell command unless it says
+/// `writes: false`; an agent step whose agent's sandbox isn't read-only, `default_sandbox` for one
+/// whose definition doesn't say (`None` when that isn't known, when such a step isn't taken to);
+/// a module step whose type `module_writes` says writes, given its `uses` (`None` for a type it
+/// doesn't know, which isn't taken to). Other steps don't change them.
+pub fn lane_writer(
+    step: &WorkflowNodeDef,
+    catalog: &BrukCatalog,
+    default_sandbox: Option<ProjectSandboxMode>,
+    module_writes: &dyn Fn(&ModuleStepDef) -> Option<bool>,
+) -> Option<LaneWriter> {
+    match step {
+        WorkflowNodeDef::ShellCommand(shell) => shell.writes().then_some(LaneWriter::Command),
+        WorkflowNodeDef::AgentTask(agent) => {
+            let own = agent
+                .agent
+                .as_deref()
+                .and_then(|reference| catalog.resolve_agent(reference).ok())
+                .and_then(|resolved| resolved.sandbox);
+            let sandbox = own.or(default_sandbox)?;
+            (sandbox != ProjectSandboxMode::ReadOnly).then_some(LaneWriter::Agent(sandbox))
+        }
+        WorkflowNodeDef::ModuleStep(module) => {
+            module_writes(module)?.then_some(LaneWriter::StepType)
+        }
+        _ => None,
+    }
 }
 
 impl GraphProblem {
@@ -68,10 +151,11 @@ impl GraphProblem {
         match self {
             Self::CompositeCycle { .. }
             | Self::InvalidStepId { .. }
-            | Self::DuplicateStepId { .. } => DiagnosticSeverity::Error,
-            Self::Unreachable { .. } | Self::ThenInLoop { .. } | Self::Output(_) => {
-                DiagnosticSeverity::Warning
-            }
+            | Self::DuplicateStepId { .. }
+            | Self::PullRequestInLane { .. }
+            | Self::WritingLane { .. } => DiagnosticSeverity::Error,
+            Self::Output(problem) => problem.severity(),
+            Self::Unreachable { .. } | Self::ThenInLoop { .. } => DiagnosticSeverity::Warning,
         }
     }
 
@@ -88,7 +172,9 @@ impl GraphProblem {
             | Self::InvalidStepId { step, .. }
             | Self::DuplicateStepId { step, .. }
             | Self::Unreachable { step, .. }
-            | Self::ThenInLoop { step, .. } => Some(step),
+            | Self::ThenInLoop { step, .. }
+            | Self::PullRequestInLane { step, .. }
+            | Self::WritingLane { step, .. } => Some(step),
             Self::Output(_) => None,
         }
     }
@@ -131,29 +217,121 @@ impl WorkflowGraph {
     }
 
     /// [`Self::reach`] from `starts` rather than where a run starts, `starts` included.
+    ///
+    /// A parallel block's join goes on once the block is done as its `join` says (BRUK-175):
+    /// under `all`, once every lane can end done, and fails once one can fail; under `first`, once
+    /// one can end done, and fails once every one can fail. From inside a block's lane, without
+    /// going through its fork, its other lanes are taken to end either way.
     pub(super) fn reach_from(
         &self,
         starts: Vec<NodeId>,
         skip: impl Fn(NodeId, &GraphEdge) -> bool,
     ) -> (BTreeSet<NodeId>, bool) {
+        /// Which of a block's lanes can end done, and which can fail, as far as a run reaches.
+        #[derive(Default)]
+        struct LaneEnds {
+            done: BTreeSet<usize>,
+            failed: BTreeSet<usize>,
+        }
+
         let mut reached = BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut succeeds = false;
-        let mut ahead = starts;
-        while let Some(node) = ahead.pop() {
-            if !reached.insert(node) {
+        let mut lane_ends: BTreeMap<NodeId, LaneEnds> = BTreeMap::new();
+        // Each node with the ways out of it a run takes: all of them, or a join's ways on
+        // (`Some(false)`) or its failure edges (`Some(true)`).
+        let mut ahead: Vec<(NodeId, Option<bool>)> =
+            starts.into_iter().map(|node| (node, None)).collect();
+        while let Some((node, only)) = ahead.pop() {
+            if !seen.insert((node, only)) {
                 continue;
             }
+            reached.insert(node);
             for edge in self.edges_from(node) {
                 if skip(node, edge) {
                     continue;
                 }
+                if let Some(failing) = only
+                    && (edge.kind == EdgeKind::Failure) != failing
+                {
+                    continue;
+                }
                 match edge.to {
-                    EdgeTarget::Node(next) => ahead.push(next),
+                    EdgeTarget::Node(next) => ahead.push((next, None)),
                     EdgeTarget::End(RunEnd::Succeeded) => succeeds = true,
                     EdgeTarget::End(RunEnd::Failed) => {}
+                    EdgeTarget::LaneEnd { join, failed } => {
+                        let NodeKind::Join(block) = self.node(join).kind else {
+                            continue;
+                        };
+                        let RegionKind::Parallel { def, fork, .. } = &self.region(block).kind
+                        else {
+                            continue;
+                        };
+                        let lane = match edge.kind {
+                            EdgeKind::Fork(lane) => Some(lane),
+                            _ => self.lane_of(node, block),
+                        };
+                        let ends = lane_ends.entry(join).or_default();
+                        if let Some(lane) = lane {
+                            if failed {
+                                ends.failed.insert(lane);
+                            } else {
+                                ends.done.insert(lane);
+                            }
+                        }
+                        let lanes = def.lanes.len();
+                        let (goes_on, fails) = if !reached.contains(fork) {
+                            (!ends.done.is_empty(), !ends.failed.is_empty())
+                        } else if def.join == JoinMode::All {
+                            (ends.done.len() == lanes, !ends.failed.is_empty())
+                        } else {
+                            (!ends.done.is_empty(), ends.failed.len() == lanes)
+                        };
+                        if goes_on {
+                            ahead.push((join, Some(false)));
+                        }
+                        if fails {
+                            ahead.push((join, Some(true)));
+                        }
+                    }
                 }
             }
         }
         (reached, succeeds)
+    }
+
+    /// The steps in parallel blocks' lanes that change the run's files, as `writer` tells of each
+    /// (see [`lane_writer`]), as the problems that keep a run from starting (BRUK-175), in the
+    /// order the workflow lists them. A workflow's graph has those of the steps the workflow tells
+    /// of among its own problems; a host that knows more (the project's sandbox, the step types of
+    /// the modules that are on) asks for the rest.
+    pub fn lane_writers(
+        &self,
+        writer: impl Fn(&WorkflowNodeDef) -> Option<LaneWriter>,
+    ) -> Vec<GraphProblem> {
+        let mut found = Vec::new();
+        for (id, step) in self.lane_steps() {
+            let Some(writer) = writer(step) else {
+                continue;
+            };
+            let node = self.node(id);
+            let Some((block, _)) = self.lanes_around(id).pop() else {
+                continue;
+            };
+            let problem = GraphProblem::WritingLane {
+                step: self
+                    .own_step_around(node.region)
+                    .unwrap_or(step.id())
+                    .to_owned(),
+                name: step.name().to_owned(),
+                block: self.handled_name(super::Handles::Region(block)).to_owned(),
+                writer,
+            };
+            if !found.contains(&problem) {
+                found.push(problem);
+            }
+        }
+        found
     }
 }

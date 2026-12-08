@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 use factory_workflows::{
     AgentModels, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, ClaudeBrukDenials, ClaudeRepositoryHooks,
-    DefinitionOrigin, EditorSelection, StepTypeKind, ValidationReport, WorkflowEditorDocument,
+    DefinitionOrigin, EditorSelection, JoinMode, LaneFailure, StepTypeKind, ValidationReport,
+    WorkflowEditorDocument,
 };
 use nsh_core::prelude::*;
 
@@ -606,6 +607,56 @@ pub fn set_workflow_editor_branch_case_any(branch_id: &str, index: usize, any: b
 
 pub fn toggle_workflow_editor_branch_else(branch_id: &str) {
     change_workflow_editor(|doc| doc.toggle_branch_else(branch_id));
+}
+
+/// Adds a step of `kind` to the lane of place `lane` (from 0) of the parallel block `block_id`
+/// (BRUK-175). A shell step added there says it doesn't change the run's files.
+pub fn add_workflow_editor_parallel_step(block_id: &str, lane: usize, kind: StepTypeKind) {
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                workflow_editors().update(|editors| {
+                    let doc = editors.ensure_workflow_editor_mut(core);
+                    if doc.add_parallel_step(block_id, lane, kind).is_some() {
+                        editors.workflow_editor_inspector_visible = true;
+                        editors.workflow_editor_validation = None;
+                        shell.status_message =
+                            Some(format!("Added '{}' step to the lane", kind.title()));
+                    }
+                })
+            })
+        })
+    });
+}
+
+pub fn set_workflow_editor_parallel_name(block_id: &str, name: &str) {
+    change_workflow_editor(|doc| doc.set_parallel_name(block_id, name));
+}
+
+pub fn set_workflow_editor_parallel_join(block_id: &str, join: JoinMode) {
+    change_workflow_editor(|doc| doc.set_parallel_join(block_id, join));
+}
+
+pub fn set_workflow_editor_parallel_lane_failure(block_id: &str, on_lane_failure: LaneFailure) {
+    change_workflow_editor(|doc| doc.set_parallel_lane_failure(block_id, on_lane_failure));
+}
+
+pub fn add_workflow_editor_parallel_lane(block_id: &str) {
+    change_workflow_editor(|doc| doc.add_parallel_lane(block_id));
+}
+
+pub fn remove_workflow_editor_parallel_lane(block_id: &str, index: usize) {
+    change_workflow_editor(|doc| doc.remove_parallel_lane(block_id, index));
+}
+
+pub fn set_workflow_editor_parallel_lane_id(block_id: &str, index: usize, id: &str) {
+    change_workflow_editor(|doc| doc.set_parallel_lane_id(block_id, index, id));
+}
+
+/// Says whether the shell step `step_id` changes the run's files (BRUK-175): a step that doesn't
+/// saves as `writes: false`, and can run in a parallel block's lane.
+pub fn set_workflow_editor_step_read_only(step_id: &str, read_only: bool) {
+    change_workflow_editor(|doc| doc.set_step_read_only(step_id, read_only));
 }
 
 pub fn add_workflow_editor_branch_condition(branch_id: &str, index: usize) {

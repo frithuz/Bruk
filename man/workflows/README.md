@@ -42,7 +42,9 @@ is a box around its steps that says how many attempts it has ("Up to 5 attempts"
 attempt of the step you selected; the numbered buttons beside it pick another attempt, selecting
 the selected step's run in it, or else its first step. A composite step is a box around its steps
 too. A branch is a box with a row for each of its cases, each saying when the branch takes it, and
-one for its `else:` (see [Branches](#branches)). A step or box with an `on_failure:` (see
+one for its `else:` (see [Branches](#branches)). A parallel block is a box with its lanes side by
+side, which says when it's done ("Parallel · joins on all lanes"); each lane shows its id, how many
+of its steps are running, and its steps (see [Parallel blocks](#parallel-blocks)). A step or box with an `on_failure:` (see
 [When a step fails](../projects/definitions.md#when-a-step-fails)) has it under it: its steps, as
 the run went through them, and whether the run then goes on or the failure goes on ("If out of
 attempts" for a loop, "If it fails" otherwise). The diagram scrolls sideways when it's long, and a
@@ -74,10 +76,41 @@ of it to read, how to compare and with what; **+ Add case** adds one, and **Run 
 case holds** gives it an `else:`. A branch inside a loop or another branch shows as one step, and is
 edited in the workflow file.
 
+## Parallel blocks
+
+A parallel block runs its lanes at once, each lane's steps in order, and the run goes on after it
+once it's done: once every lane is (`join: all`), or once one succeeds (`join: first`), when Bruk
+stops the others (see [Parallel blocks](../projects/definitions.md#parallel-blocks)). Under
+`join: all`, a lane that fails stops the others at once, or lets them finish first with
+`on_lane_failure: wait`, and then fails the block. How many steps run at once is the workflow's
+`max_parallel_steps`, else Project Settings › Agents & limits › **Steps at once**, else Settings ›
+General › **Steps at once** (4 unless you change it); more wait their turn, in the order the
+workflow lists them, and an approval gate waiting for you doesn't count. For now a lane only reads
+the run's files: Validate reports a step in a lane that may change them.
+
+While several steps run, the run shows **Running · 3 steps**; it shows **Needs approval** or
+**Paused** only once no step runs beside the gate or step that waits. Each gate has its own Inbox
+item. Steering goes to one step: with several running, the composer asks which, and the note goes
+to the one you pick. **Stop** ends every lane. Once a gate is the only step waiting, Bruk clears
+the run's secrets from memory, as it does for a gate on its own; while other steps run beside it,
+they keep theirs.
+
+The steps after the block read what it gives: its `status`, its `lanes` as text to read (a line for
+each lane, `lint: ok, no files changed`, with its last output under it), and for each lane
+`lanes.<lane>.status` and `.output`; a branch or a loop's exit conditions can test
+`lanes.<lane>.status`. A module reading the run sees which lane each step runs in, and which steps
+run at once.
+
+In the workflow editor, a parallel block is a box with its lanes side by side, each with its id,
+its steps and **+ Add step**. Selecting the box opens its inspector: its name, when it's done
+(**Every lane succeeds** or **One lane succeeds**), under the first what a lane that fails does to
+the others, and its lanes' ids; **+ Add lane** adds one. A shell step's inspector has **Doesn't
+change files (writes: false)**, which a shell step in a lane needs.
+
 ## When a step fails
 
 A failed step fails the run, unless an `on_failure:` takes the failure: the step's own, or that of
-a composite or loop around it. Its steps run, and then the run goes on after what failed
+a composite, loop, branch or parallel block around it. Its steps run, and then the run goes on after what failed
 (`then: continue`) or the failure goes on outwards (`then: fail`), to the next `on_failure:` or
 the run's end. Inside a loop, a failed step doesn't stop the attempt, and the loop's exit conditions
 judge it; a loop that runs out of attempts fails. A step that fails in a branch's case fails the

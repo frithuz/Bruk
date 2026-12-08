@@ -80,20 +80,26 @@ fn nodes_require_agent(
 }
 
 /// Decides the gate `gate_id` and forgets it. The runner ignores a decision for a gate its run
-/// isn't waiting at.
+/// isn't waiting at. A gate of a run held while it waited (BRUK-175) keeps the decision for when
+/// the run goes on.
 pub(crate) fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) {
     let gate = runner_registry()
         .lock()
         .ok()
         .and_then(|mut reg| reg.gates_by_id.remove(gate_id));
-    if let Some(gate) = gate
-        && !gate.control.resolve_gate(gate_id, decision)
-    {
-        log::info!(
-            target: "bruk::workflow",
-            "workflow.run.gate_decision_ignored run_id={} gate_id={gate_id}",
-            gate.run_id
-        );
+    match gate {
+        Some(gate) => {
+            if !gate.control.resolve_gate(gate_id, decision) {
+                log::info!(
+                    target: "bruk::workflow",
+                    "workflow.run.gate_decision_ignored run_id={} gate_id={gate_id}",
+                    gate.run_id
+                );
+            }
+        }
+        None => {
+            crate::runs::hold::keep_held_gate_answer(gate_id, &decision);
+        }
     }
 }
 
@@ -565,6 +571,7 @@ fn run_request(
     let inputs = start.inputs(&source_name);
     let runtime_root = core.home.as_ref().map(|home| home.run_dir(&run_id));
     let step_timeout = settings.step_timeout();
+    let workflow_parallel_steps = workflow.max_parallel_steps;
     let request = WorkflowRunRequest {
         run_id,
         run_number,
@@ -612,6 +619,12 @@ fn run_request(
             ..SubagentSettings::default()
         },
         step_timeout: Some(step_timeout),
+        // How many steps run at once in its parallel blocks' lanes (BRUK-175).
+        parallel_steps: factory_config::parallel_steps_at_once(
+            workflow_parallel_steps,
+            settings.max_parallel_steps,
+            core.preferences.general.max_parallel_steps,
+        ) as usize,
     };
     request
         .access
@@ -1079,6 +1092,9 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                     }
                     let req = gate.attention_request(&proj_name, &wf_name, run_number);
                     inbox().update(|s| {
+                        // A gate that waits again as its held run goes on (BRUK-175) has kept
+                        // its item.
+                        s.inbox.pending.retain(|pending| pending.id != req.id);
                         s.inbox.pending.insert(0, req);
                         if s.inbox_selected_id.is_none() {
                             s.inbox_selected_id = s.inbox.default_selected_id();

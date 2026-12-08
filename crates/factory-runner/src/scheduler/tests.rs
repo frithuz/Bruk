@@ -1193,3 +1193,436 @@ fn a_branchs_conditions_read_a_steps_own_outputs() {
     cond.expected = "small".to_owned();
     assert!(!condition_holds(&cond, &outputs));
 }
+
+// Parallel blocks (BRUK-175).
+
+/// A run of a graph with parallel blocks as the runner keeps it: the steps waiting to start, those
+/// running, the lanes that ended, and what the scheduler said.
+struct Lanes<'g> {
+    graph: &'g WorkflowGraph,
+    waiting: Vec<Start>,
+    running: Vec<Start>,
+    ended: Vec<RunPosition>,
+    end: Option<Result<(), String>>,
+    /// The steps the runner was told to stop, by path.
+    stop: Vec<String>,
+    notices: Vec<String>,
+}
+
+impl<'g> Lanes<'g> {
+    fn new(graph: &'g WorkflowGraph) -> Self {
+        let mut lanes = Self {
+            graph,
+            waiting: Vec::new(),
+            running: Vec::new(),
+            ended: Vec::new(),
+            end: None,
+            stop: Vec::new(),
+            notices: Vec::new(),
+        };
+        lanes.take(start(graph, inputs(&[])));
+        lanes
+    }
+
+    /// Takes where the run goes on, as the runner does, and settles its parallel blocks.
+    fn take(&mut self, schedule: Schedule) {
+        let Schedule {
+            start,
+            ended,
+            end,
+            notices,
+            ..
+        } = schedule;
+        self.end_with(end);
+        self.notices.extend(notices);
+        self.waiting.extend(start);
+        self.ended.extend(ended);
+        self.settle();
+    }
+
+    fn end_with(&mut self, end: Option<Ending>) {
+        if let Some(end) = end {
+            assert!(self.end.is_none(), "the run ended twice");
+            self.end = Some(match end {
+                Ending::Succeeded => Ok(()),
+                Ending::Failed(error) => Err(error.to_string()),
+            });
+        }
+    }
+
+    fn settle(&mut self) {
+        let running: Vec<NodeId> = self.running.iter().map(|start| start.node).collect();
+        let settled = settle(self.graph, &mut self.ended, &mut self.waiting, &running);
+        for node in settled.stop {
+            self.stop.push(self.graph.node(node).path.to_string());
+        }
+        for joined in settled.joined {
+            assert!(joined.start.is_empty() && joined.ended.is_empty());
+            self.notices.extend(joined.notices);
+            self.end_with(joined.end);
+        }
+    }
+
+    /// Starts every step waiting to start: their paths, in the order they start.
+    fn start_all(&mut self) -> Vec<String> {
+        let started: Vec<String> = self
+            .waiting
+            .iter()
+            .map(|start| start.position.node.to_string())
+            .collect();
+        self.running.append(&mut self.waiting);
+        started
+    }
+
+    /// The steps waiting to start, by path.
+    fn waiting(&self) -> Vec<String> {
+        self.waiting
+            .iter()
+            .map(|start| start.position.node.to_string())
+            .collect()
+    }
+
+    /// The running step at `path` ends as `end` says.
+    fn end_step(&mut self, path: &str, end: StepEnd) {
+        let at = self
+            .running
+            .iter()
+            .position(|start| start.position.node.to_string() == path)
+            .unwrap_or_else(|| panic!("{path} runs"));
+        let Start { node, position } = self.running.remove(at);
+        if in_stopped_lane(self.graph, &self.ended, node) {
+            self.settle();
+            return;
+        }
+        self.take(advance(self.graph, position, end));
+    }
+
+    /// The running step at `path` runs to its end, giving `output`.
+    fn done(&mut self, path: &str, output: &str) {
+        let id = path.rsplit('/').next().unwrap();
+        self.end_step(
+            path,
+            StepEnd::Done {
+                capture: StepOutputCapture {
+                    exit_code: 0,
+                    stdout: output.to_owned(),
+                    stderr: String::new(),
+                    output: output.to_owned(),
+                },
+                outputs: step_outputs(id, 0, output, "", output),
+            },
+        );
+    }
+
+    /// The running step at `path` fails with `reason`.
+    fn fail(&mut self, path: &str, reason: &str) {
+        self.end_step(
+            path,
+            StepEnd::Failed(RunnerError::Process(reason.to_owned())),
+        );
+    }
+
+    /// What the step waiting to start at `path` renders `<key>` with.
+    fn reads(&self, path: &str, key: &str) -> String {
+        let start = self
+            .waiting
+            .iter()
+            .find(|start| start.position.node.to_string() == path)
+            .unwrap_or_else(|| panic!("{path} waits to start"));
+        start
+            .position
+            .scope()
+            .step_outputs
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The lanes that ended, as `<block>:<lane>=<status>`.
+    fn ended(&self) -> Vec<String> {
+        self.ended
+            .iter()
+            .map(|position| {
+                let end = position.lane_end.as_ref().unwrap();
+                format!("{}:{}={}", position.node, end.lane, end.status.as_str())
+            })
+            .collect()
+    }
+}
+
+/// A workflow whose parallel block `checks` (`block`, its settings) has the lanes `lint` (one
+/// step) and `test` (two), and `ship` after it.
+fn checks(block: &str) -> String {
+    format!(
+        "id: wf
+name: Wf
+steps:
+  - {{ kind: shell_command, id: build, name: Build, command: make }}
+  - kind: parallel
+    id: checks
+    name: Checks
+{block}
+    lanes:
+      - id: lint
+        steps:
+          - {{ kind: shell_command, id: lint, name: Lint, command: lint, writes: false }}
+      - id: test
+        steps:
+          - {{ kind: shell_command, id: unit, name: Unit, command: unit, writes: false }}
+          - {{ kind: shell_command, id: e2e, name: E2e, command: e2e, writes: false }}
+  - {{ kind: shell_command, id: ship, name: Ship, command: ship }}
+"
+    )
+}
+
+/// A parallel block's fork starts the first step of every lane, in the order the block lists them.
+/// A lane that is done waits at the join; once every lane is, the run goes on after the block,
+/// reading what every lane's steps gave and what the block gives.
+#[test]
+fn a_parallel_block_runs_its_lanes_at_once_and_goes_on_once_all_are_done() {
+    let graph = compile(&checks(""), &[]);
+    let mut run = Lanes::new(&graph);
+    assert_eq!(run.start_all(), ["build"]);
+    run.done("build", "built");
+    assert_eq!(run.start_all(), ["checks/lint/lint", "checks/test/unit"]);
+
+    run.done("checks/lint/lint", "lint clean");
+    assert_eq!(run.ended(), ["checks:lint=ok"]);
+    assert!(run.waiting.is_empty());
+    run.done("checks/test/unit", "12 passed");
+    assert_eq!(run.waiting(), ["checks/test/e2e"]);
+    assert_eq!(run.start_all(), ["checks/test/e2e"]);
+    run.done("checks/test/e2e", "3 passed\nall green");
+
+    assert!(run.ended.is_empty());
+    assert_eq!(run.waiting(), ["ship"]);
+    assert_eq!(run.reads("ship", "build.output"), "built");
+    assert_eq!(run.reads("ship", "lint.output"), "lint clean");
+    assert_eq!(run.reads("ship", "e2e.output"), "3 passed\nall green");
+    assert_eq!(run.reads("ship", "checks.status"), "ok");
+    assert_eq!(run.reads("ship", "checks.lanes.lint.status"), "ok");
+    assert_eq!(
+        run.reads("ship", "checks.lanes.test.output"),
+        "3 passed\nall green"
+    );
+    assert_eq!(run.reads("ship", "checks.lanes.test.changes"), "");
+    assert_eq!(
+        run.reads("ship", "checks.lanes"),
+        "lint: ok, no files changed\n  lint clean\ntest: ok, no files changed\n  3 passed\n  all green"
+    );
+    run.start_all();
+    run.done("ship", "shipped");
+    assert_eq!(run.end, Some(Ok(())));
+    assert!(run.stop.is_empty());
+}
+
+/// Under `join: all` a lane that fails stops the others at once (`on_lane_failure: cancel`, the
+/// default): their steps waiting to start don't, and their running steps are stopped. Once none
+/// runs, the block fails.
+#[test]
+fn a_failing_lane_stops_the_others_and_fails_the_block() {
+    let graph = compile(&checks(""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.start_all();
+    run.done("build", "built");
+    run.start_all();
+    run.fail("checks/lint/lint", "2 problems");
+    assert_eq!(run.stop, ["checks/test/unit"]);
+    assert_eq!(run.end, None);
+    // Stopped, the step's end is done with: its lane is stopped, and the block fails.
+    run.done("checks/test/unit", "12 passed");
+    assert!(run.waiting.is_empty());
+    assert_eq!(
+        run.end,
+        Some(Err(
+            "lane 'lint' of parallel block 'Checks' failed: 2 problems".to_owned()
+        ))
+    );
+
+    // A lane's step waiting to start doesn't, once another lane failed.
+    let mut run = Lanes::new(&graph);
+    run.start_all();
+    run.done("build", "built");
+    run.start_all();
+    run.done("checks/test/unit", "12 passed");
+    assert_eq!(run.waiting(), ["checks/test/e2e"]);
+    run.fail("checks/lint/lint", "2 problems");
+    assert!(run.waiting.is_empty());
+    assert!(run.stop.is_empty());
+    assert!(run.end.as_ref().is_some_and(Result::is_err));
+}
+
+/// With `on_lane_failure: wait` the other lanes finish first; the block fails all the same, and
+/// its `on_failure:` steps read how each lane ended.
+#[test]
+fn with_wait_the_other_lanes_finish_before_the_block_fails() {
+    let graph = compile(
+        &checks(
+            "    on_lane_failure: wait
+    on_failure:
+      steps:
+        - { kind: shell_command, id: report, name: Report, command: report }",
+        ),
+        &[],
+    );
+    let mut run = Lanes::new(&graph);
+    run.start_all();
+    run.done("build", "built");
+    run.start_all();
+    run.fail("checks/lint/lint", "2 problems");
+    assert!(run.stop.is_empty());
+    run.done("checks/test/unit", "12 passed");
+    run.start_all();
+    run.done("checks/test/e2e", "3 passed");
+    assert_eq!(run.end, None);
+    assert_eq!(run.waiting(), ["report"]);
+    assert_eq!(run.reads("report", "checks.status"), "failed");
+    assert_eq!(run.reads("report", "checks.lanes.lint.status"), "failed");
+    assert_eq!(run.reads("report", "checks.lanes.test.status"), "ok");
+    assert_eq!(
+        run.reads("report", "checks.lanes"),
+        "lint: failed, no files changed: 2 problems\ntest: ok, no files changed\n  3 passed"
+    );
+    assert!(
+        run.notices
+            .iter()
+            .any(|notice| notice
+                .contains("ane 'lint' of parallel block 'Checks' failed: 2 problems")),
+        "{:?}",
+        run.notices
+    );
+}
+
+/// Under `join: first` the first lane to succeed stops the others, and the block goes on; it
+/// fails only once every lane has failed.
+#[test]
+fn under_first_the_first_lane_to_succeed_wins() {
+    let graph = compile(&checks("    join: first"), &[]);
+    let mut run = Lanes::new(&graph);
+    run.start_all();
+    run.done("build", "built");
+    run.start_all();
+    run.done("checks/test/unit", "12 passed");
+    run.start_all();
+    run.done("checks/lint/lint", "lint clean");
+    assert_eq!(run.stop, ["checks/test/e2e"]);
+    run.fail("checks/test/e2e", "stopped by Bruk");
+    assert_eq!(run.waiting(), ["ship"]);
+    assert_eq!(run.reads("ship", "checks.status"), "ok");
+    assert_eq!(run.reads("ship", "checks.lanes.test.status"), "stopped");
+    assert_eq!(
+        run.reads("ship", "checks.lanes"),
+        "lint: ok, no files changed\n  lint clean\ntest: stopped, no files changed"
+    );
+
+    let mut run = Lanes::new(&graph);
+    run.start_all();
+    run.done("build", "built");
+    run.start_all();
+    run.fail("checks/lint/lint", "2 problems");
+    assert!(run.stop.is_empty());
+    run.fail("checks/test/unit", "1 failed");
+    assert_eq!(
+        run.end,
+        Some(Err(
+            "every lane of parallel block 'Checks' failed: 'lint': 2 problems; 'test': 1 failed"
+                .to_owned()
+        ))
+    );
+}
+
+/// A lane with no steps is done at once; blocks nest in lanes, and a block in a loop is a step of
+/// its attempts, whose exit conditions read how its lanes ended.
+#[test]
+fn blocks_nest_and_a_block_in_a_loop_is_one_of_its_attempts_steps() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: tries
+    name: Tries
+    max_attempts: 3
+    exit_conditions:
+      - { step: outer, field: lanes.inner.status, operator: equals, expected: ok }
+    steps:
+      - kind: parallel
+        id: outer
+        name: Outer
+        lanes:
+          - id: idle
+            steps: []
+          - id: inner
+            steps:
+              - kind: parallel
+                id: deep
+                name: Deep
+                lanes:
+                  - id: a
+                    steps:
+                      - { kind: shell_command, id: a, name: A, command: a, writes: false }
+                  - id: b
+                    steps:
+                      - { kind: shell_command, id: b, name: B, command: b, writes: false }
+              - { kind: shell_command, id: after, name: After, command: after, writes: false }
+",
+        &[],
+    );
+    let mut run = Lanes::new(&graph);
+    assert_eq!(run.ended(), ["tries/outer:idle=ok"]);
+    assert_eq!(
+        run.start_all(),
+        ["tries/outer/inner/deep/a/a", "tries/outer/inner/deep/b/b"]
+    );
+    run.done("tries/outer/inner/deep/a/a", "a");
+    run.fail("tries/outer/inner/deep/b/b", "b broke");
+    // The deep block failed, so the inner lane did, and the outer block, and the attempt with it.
+    assert_eq!(run.end, None);
+    assert_eq!(
+        run.start_all(),
+        ["tries/outer/inner/deep/a/a", "tries/outer/inner/deep/b/b"]
+    );
+    run.done("tries/outer/inner/deep/a/a", "a");
+    run.done("tries/outer/inner/deep/b/b", "b");
+    assert_eq!(run.start_all(), ["tries/outer/inner/after"]);
+    run.done("tries/outer/inner/after", "after");
+    assert_eq!(run.end, Some(Ok(())));
+}
+
+/// A held run's lanes that had ended wait at their block's join again when it goes on.
+#[test]
+fn a_held_run_goes_on_with_the_lanes_that_had_ended() {
+    let graph = compile(&checks(""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.start_all();
+    run.done("build", "built");
+    run.start_all();
+    run.done("checks/lint/lint", "lint clean");
+    let mut saved: Vec<RunPosition> = run.ended.clone();
+    saved.extend(run.running.iter().map(|start| start.position.clone()));
+
+    let resumed = resume(&graph, saved).unwrap();
+    assert_eq!(resumed.ended.len(), 1);
+    assert_eq!(resumed.start.len(), 1);
+    let mut run = Lanes::new(&graph);
+    run.waiting.clear();
+    run.running.clear();
+    run.take(resumed);
+    assert_eq!(run.ended(), ["checks:lint=ok"]);
+    assert_eq!(run.start_all(), ["checks/test/unit"]);
+    run.done("checks/test/unit", "12 passed");
+    run.start_all();
+    run.done("checks/test/e2e", "3 passed");
+    assert_eq!(run.waiting(), ["ship"]);
+    assert_eq!(run.reads("ship", "lint.output"), "lint clean");
+
+    // A lane its workflow no longer has can't go on.
+    let mut gone = run.waiting[0].position.clone();
+    gone.node = "checks".parse().unwrap();
+    gone.lane_end = Some(LaneEnd {
+        lane: "docs".to_owned(),
+        status: LaneStatus::Ok,
+        error: String::new(),
+    });
+    assert!(resume(&graph, vec![gone]).is_err());
+}

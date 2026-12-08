@@ -235,6 +235,15 @@ impl AgentModules {
         )))
     }
 
+    /// Whether the step type `uses` names changes the run's files, as its module's descriptor says
+    /// (BRUK-175): `None` while the host isn't up, or when no module that is on provides it.
+    pub fn step_type_writes(&self, uses: &str) -> Option<bool> {
+        match self.host.state() {
+            HostState::Ready(host) => host.step_type(uses).map(|info| info.descriptor.writes),
+            _ => None,
+        }
+    }
+
     /// The host whose modules provide the step type `uses` names (`step.type`), or why there is
     /// none, for a workflow's module steps. Waits while the host starts, as
     /// [`AgentModules::wait_for_host`] does. A step type needs no agent added.

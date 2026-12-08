@@ -156,6 +156,12 @@ pub enum CatalogError {
     /// A branch's case ids can't be told apart (BRUK-173): see [`invalid_branch_cases`].
     #[error("branch '{step}' {reason}")]
     InvalidBranchCase { step: String, reason: String },
+    /// A parallel block's lanes or settings can't be run as written (BRUK-175): see
+    /// [`invalid_parallel_blocks`].
+    #[error("parallel block '{step}' {reason}")]
+    InvalidParallel { step: String, reason: String },
+    #[error("max_parallel_steps must be a whole number from 1 to 16, not {0}")]
+    ParallelStepsAtOnce(String),
 }
 
 /// Which layer supplied a definition.
@@ -948,6 +954,98 @@ impl BranchNodeDef {
     }
 }
 
+/// When a parallel block is done (BRUK-175): once every lane has finished (`all`), or once one
+/// lane succeeds (`first`), when Bruk stops the others.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinMode {
+    /// Done once every lane has finished; it fails when a lane fails.
+    #[default]
+    All,
+    /// Done once one lane succeeds, when Bruk stops the others; it fails when every lane fails.
+    First,
+}
+
+impl JoinMode {
+    /// How a workflow writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::First => "first",
+        }
+    }
+}
+
+/// What a parallel block under `join: all` does with its other lanes once one fails (BRUK-175).
+/// Either way the block fails.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneFailure {
+    /// Bruk stops the other lanes at once.
+    #[default]
+    Cancel,
+    /// The other lanes finish first, and their results are there for the block's `on_failure:`
+    /// and the run view.
+    Wait,
+}
+
+impl LaneFailure {
+    /// How a workflow writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Wait => "wait",
+        }
+    }
+}
+
+/// One of a parallel block's lanes (BRUK-175): its id, unique within its block, and the steps it
+/// runs, one after another, while the block's other lanes run theirs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneDef {
+    /// What `{{ steps.<block>.lanes.<lane>.status }}` and the like name it by, and its place in the
+    /// paths of its steps (`checks/lint-lane/lint`). It's checked as a branch's case ids are
+    /// ([`invalid_parallel_blocks`]).
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub steps: Vec<WorkflowNodeDef>,
+}
+
+/// A parallel block (BRUK-175): it runs its `lanes` at once, each its own steps one after another,
+/// and is done as its `join` says. Under `join: all`, `on_lane_failure` says whether a lane that
+/// fails stops the others at once or lets them finish. Lanes don't read each other's steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParallelNodeDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub join: JoinMode,
+    /// Only under `join: all`, where unset is [`LaneFailure::Cancel`]; Validate refuses it under
+    /// any other `join`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_lane_failure: Option<LaneFailure>,
+    #[serde(default)]
+    pub lanes: Vec<LaneDef>,
+    /// What runs once it fails, and how the run goes on after that (BRUK-170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<FailureHandlerDef>,
+}
+
+impl ParallelNodeDef {
+    /// What a lane that fails does to the others under `join: all`.
+    pub fn lane_failure(&self) -> LaneFailure {
+        self.on_lane_failure.unwrap_or_default()
+    }
+
+    /// The place (from 0) of its lane `id`.
+    pub fn lane_index(&self, id: &str) -> Option<usize> {
+        self.lanes.iter().position(|lane| lane.id == id)
+    }
+}
+
 /// How a run goes on once an `on_failure:` handler's steps are done (BRUK-170).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1078,9 +1176,21 @@ pub struct ShellCommandStepDef {
     pub command: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// `false` says the command doesn't change the run's files (BRUK-175), so it can run in a
+    /// parallel block's read-only lane. Bruk checks after it runs: what it changed is put back and
+    /// the step fails, naming the files. Unset, it may change them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<bool>,
     /// What runs once it fails, and how the run goes on after that (BRUK-170).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<FailureHandlerDef>,
+}
+
+impl ShellCommandStepDef {
+    /// Whether it may change the run's files: unless it says `writes: false`.
+    pub fn writes(&self) -> bool {
+        self.writes != Some(false)
+    }
 }
 
 /// Human review / approval gate that suspends the run and posts to Inbox.
@@ -1259,6 +1369,8 @@ pub enum WorkflowNodeDef {
     ModuleStep(ModuleStepDef),
     /// Runs the steps of the first of its cases that holds (BRUK-173).
     Branch(BranchNodeDef),
+    /// Runs its lanes at once (BRUK-175).
+    Parallel(ParallelNodeDef),
 }
 
 impl WorkflowNodeDef {
@@ -1275,6 +1387,7 @@ impl WorkflowNodeDef {
             Self::Fail(s) => &s.id,
             Self::ModuleStep(s) => &s.id,
             Self::Branch(b) => &b.id,
+            Self::Parallel(p) => &p.id,
         }
     }
 
@@ -1291,6 +1404,7 @@ impl WorkflowNodeDef {
             Self::Fail(s) => &s.name,
             Self::ModuleStep(s) => &s.name,
             Self::Branch(b) => &b.name,
+            Self::Parallel(p) => &p.name,
         }
     }
 
@@ -1309,6 +1423,7 @@ impl WorkflowNodeDef {
             Self::OpenPullRequest(_) => StepKind::OpenPullRequest,
             Self::Fail(_) => StepKind::Fail,
             Self::Branch(_) => StepKind::Branch,
+            Self::Parallel(_) => StepKind::Parallel,
             Self::ModuleStep(step) => {
                 let (module, step_type) = step.step_type()?;
                 StepKind::module(module, step_type)
@@ -1335,6 +1450,7 @@ impl WorkflowNodeDef {
             Self::Fail(s) => &mut s.on_failure,
             Self::ModuleStep(s) => &mut s.on_failure,
             Self::Branch(b) => &mut b.on_failure,
+            Self::Parallel(p) => &mut p.on_failure,
         }
     }
 
@@ -1351,12 +1467,13 @@ impl WorkflowNodeDef {
             Self::Fail(s) => &s.on_failure,
             Self::ModuleStep(s) => &s.on_failure,
             Self::Branch(b) => &b.on_failure,
+            Self::Parallel(p) => &p.on_failure,
         }
     }
 
-    /// The lists of steps inside it, as a block: a loop's steps, or each of a branch's cases' and
-    /// its `else:` (BRUK-173). None for a step, and not its `on_failure:` steps, which are beside
-    /// it.
+    /// The lists of steps inside it, as a block: a loop's steps, each of a branch's cases' and its
+    /// `else:` (BRUK-173), or each of a parallel block's lanes' (BRUK-175). None for a step, and not
+    /// its `on_failure:` steps, which are beside it.
     pub fn inner_step_lists(&self) -> Vec<&[WorkflowNodeDef]> {
         match self {
             Self::Loop(lp) => vec![lp.steps.as_slice()],
@@ -1366,12 +1483,23 @@ impl WorkflowNodeDef {
                 .map(|case| case.steps.as_slice())
                 .chain(branch.else_steps.as_deref())
                 .collect(),
+            Self::Parallel(block) => block
+                .lanes
+                .iter()
+                .map(|lane| lane.steps.as_slice())
+                .collect(),
             _ => Vec::new(),
         }
     }
 
-    /// The lists of steps it holds itself, in the order they come: a loop's steps, or each of a
-    /// branch's cases' and its `else:` (BRUK-173), then its `on_failure:` steps. A composite
+    /// Whether it is a block, whose steps are inside it: a loop, a branch or a parallel block.
+    pub fn is_block(&self) -> bool {
+        matches!(self, Self::Loop(_) | Self::Branch(_) | Self::Parallel(_))
+    }
+
+    /// The lists of steps it holds itself, in the order they come: a loop's steps, each of a
+    /// branch's cases' and its `else:` (BRUK-173), or each of a parallel block's lanes'
+    /// (BRUK-175), then its `on_failure:` steps. A composite
     /// step's steps are its composite's, which the catalog has.
     pub fn step_lists(&self) -> Vec<&[WorkflowNodeDef]> {
         let mut lists = self.inner_step_lists();
@@ -1464,6 +1592,7 @@ impl CompositeDef {
         check_module_steps(&parsed.nodes)?;
         check_gate_choices(&parsed.nodes)?;
         check_branch_cases(&parsed.nodes)?;
+        check_parallel_blocks(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
         }
@@ -1496,6 +1625,11 @@ pub struct WorkflowDef {
     /// Preferences' (`max_concurrent_subagents`); `None` leaves it to them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_subagents: Option<u32>,
+    /// How many of a run's steps run at once, in its parallel blocks' lanes (BRUK-175), over the
+    /// project's setting and Preferences' (`max_parallel_steps`, from 1 to 16); `None` leaves it
+    /// to them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_parallel_steps: Option<u32>,
     /// Whether its file has `triggers:`, from before a workflow ran only from its inputs: it's
     /// read and does nothing, Validate says so, and saving the workflow leaves it out.
     #[serde(skip)]
@@ -1524,6 +1658,8 @@ struct WorkflowFile {
     steps: Vec<WorkflowNodeDef>,
     #[serde(default, deserialize_with = "deserialize_subagents_at_once")]
     max_concurrent_subagents: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_parallel_steps_at_once")]
+    max_parallel_steps: Option<u32>,
     /// From before the project's MCP file became the only MCP source; still read, and ignored.
     #[serde(default, rename = "mcp_sources")]
     _mcp_sources: IgnoredAny,
@@ -1539,6 +1675,7 @@ impl From<WorkflowFile> for WorkflowDef {
             inputs: file.inputs,
             nodes: file.steps,
             max_concurrent_subagents: file.max_concurrent_subagents,
+            max_parallel_steps: file.max_parallel_steps,
             has_triggers: file.triggers.is_some(),
             origin: DefinitionOrigin::default(),
         }
@@ -1568,11 +1705,13 @@ impl WorkflowDef {
         }
         validate_identifier(&parsed.id)?;
         check_subagents_at_once(parsed.max_concurrent_subagents)?;
+        check_parallel_steps_at_once(parsed.max_parallel_steps)?;
         check_step_ids(&parsed.nodes)?;
         check_workflow_shell_steps(&parsed)?;
         check_module_steps(&parsed.nodes)?;
         check_gate_choices(&parsed.nodes)?;
         check_branch_cases(&parsed.nodes)?;
+        check_parallel_blocks(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
         }
@@ -1632,14 +1771,14 @@ impl WorkflowDef {
         found
     }
 
-    /// Counts executable leaf steps (expanding loop steps and each of a branch's cases' steps,
-    /// counting composites as 1 top-level step).
+    /// Counts executable leaf steps (expanding loop steps, each of a branch's cases' steps and
+    /// each of a parallel block's lanes' steps, counting composites as 1 top-level step).
     pub fn step_count(&self) -> usize {
         self.nodes
             .iter()
             .map(|node| match node {
                 WorkflowNodeDef::Loop(lp) => lp.steps.len().max(1),
-                WorkflowNodeDef::Branch(_) => node
+                WorkflowNodeDef::Branch(_) | WorkflowNodeDef::Parallel(_) => node
                     .inner_step_lists()
                     .iter()
                     .map(|steps| steps.len())
@@ -3187,7 +3326,9 @@ impl BrukCatalog {
                     );
                     visited.remove(&canonical);
                 }
-                WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Branch(_) => {
+                WorkflowNodeDef::Loop(_)
+                | WorkflowNodeDef::Branch(_)
+                | WorkflowNodeDef::Parallel(_) => {
                     for list in node.inner_step_lists() {
                         self.push_used_definition_problems(list, within, visited, problems);
                     }
@@ -3524,6 +3665,18 @@ impl BrukCatalog {
                         self.validate_nodes(subject, list, visited_composites, diagnostics);
                     }
                 }
+                WorkflowNodeDef::Parallel(block) => {
+                    if block.lanes.is_empty() {
+                        diagnostics.push(CatalogDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            subject: format!("{subject}::{}", block.id),
+                            message: "Parallel block must have at least one lane.".to_owned(),
+                        });
+                    }
+                    for list in node.inner_step_lists() {
+                        self.validate_nodes(subject, list, visited_composites, diagnostics);
+                    }
+                }
                 // Which modules are on is the host's to know; `uses` was checked when the file
                 // loaded, and the runner says which module a missing step type needs.
                 WorkflowNodeDef::ApprovalGate(_)
@@ -3549,11 +3702,13 @@ impl BrukCatalog {
         validate_identifier(&workflow.id)?;
         // A file the catalog would refuse to load isn't written.
         check_subagents_at_once(workflow.max_concurrent_subagents)?;
+        check_parallel_steps_at_once(workflow.max_parallel_steps)?;
         check_step_ids(&workflow.nodes)?;
         check_workflow_shell_steps(workflow)?;
         check_module_steps(&workflow.nodes)?;
         check_gate_choices(&workflow.nodes)?;
         check_branch_cases(&workflow.nodes)?;
+        check_parallel_blocks(&workflow.nodes)?;
         let dir = project_workflows_dir(project_root.as_ref());
         fs::create_dir_all(&dir).map_err(|source| CatalogError::WriteFile {
             path: dir.clone(),
@@ -3806,6 +3961,66 @@ fn check_branch_cases(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
     }
 }
 
+/// What's wrong with the parallel blocks in `nodes`, inside other blocks and `on_failure:`
+/// handlers too (BRUK-175), as `(step id, why)`, in order: `on_lane_failure` under a `join` other
+/// than `all`, a lane with no id, a lane whose id isn't an identifier by
+/// [`validate_identifier`]'s rule, and an id two of one block's lanes share. A lane's id needs only
+/// be unique within its block, as a branch's case ids are.
+pub fn invalid_parallel_blocks(nodes: &[WorkflowNodeDef]) -> Vec<(&str, String)> {
+    fn walk<'a>(nodes: &'a [WorkflowNodeDef], invalid: &mut Vec<(&'a str, String)>) {
+        for node in nodes {
+            if let WorkflowNodeDef::Parallel(block) = node {
+                if block.join != JoinMode::All && block.on_lane_failure.is_some() {
+                    invalid.push((
+                        &block.id,
+                        format!(
+                            "sets `on_lane_failure`, which only `join: all` has: with `join: {}` leave it out",
+                            block.join.as_str()
+                        ),
+                    ));
+                }
+                let mut seen = BTreeSet::new();
+                for (index, lane) in block.lanes.iter().enumerate() {
+                    let id = lane.id.as_str();
+                    let reason = if id.trim().is_empty() {
+                        format!(
+                            "has a lane with no id (lane {}): give each lane one",
+                            index + 1
+                        )
+                    } else if validate_identifier(id).is_err() {
+                        format!(
+                            "has a lane whose id '{id}' isn't lowercase letters, digits, '-' or '_'"
+                        )
+                    } else if !seen.insert(id.to_owned()) {
+                        format!("has more than one lane with the id '{id}'")
+                    } else {
+                        continue;
+                    };
+                    invalid.push((&block.id, reason));
+                }
+            }
+            for list in node.step_lists() {
+                walk(list, invalid);
+            }
+        }
+    }
+    let mut invalid = Vec::new();
+    walk(nodes, &mut invalid);
+    invalid
+}
+
+/// Refuses a workflow or composite with a parallel block that can't run as written (see
+/// [`invalid_parallel_blocks`]).
+fn check_parallel_blocks(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
+    match invalid_parallel_blocks(nodes).into_iter().next() {
+        Some((step, reason)) => Err(CatalogError::InvalidParallel {
+            step: step.to_owned(),
+            reason,
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Refuses a composite whose shell steps, read on their own, can't run safely: a command that
 /// takes untrusted text, or an `env:` name the shell can't read.
 fn check_shell_steps(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
@@ -3928,6 +4143,7 @@ pub(crate) fn node_templates(node: &WorkflowNodeDef) -> Vec<&str> {
         }
         WorkflowNodeDef::Loop(_)
         | WorkflowNodeDef::Branch(_)
+        | WorkflowNodeDef::Parallel(_)
         | WorkflowNodeDef::SetIssueStatus(_) => {}
     }
     texts
@@ -4304,6 +4520,79 @@ where
     }
 
     deserializer.deserialize_option(SubagentsAtOnce)
+}
+
+/// Refuses a workflow's `max_parallel_steps` outside 1 to 16 (BRUK-175). A file's is checked as
+/// the file is read ([`WorkflowDef::parse_yaml`]), as `max_concurrent_subagents` is.
+fn check_parallel_steps_at_once(limit: Option<u32>) -> Result<(), CatalogError> {
+    match limit {
+        Some(limit) if !(1..=16).contains(&limit) => {
+            Err(CatalogError::ParallelStepsAtOnce(limit.to_string()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Reads a workflow's `max_parallel_steps`, refusing anything but a whole number (`-1`, `2.5`,
+/// `"two"`) with a message saying so, as [`deserialize_subagents_at_once`] does; one outside 1 to
+/// 16 is refused where a file is read ([`check_parallel_steps_at_once`]).
+fn deserialize_parallel_steps_at_once<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct ParallelStepsAtOnce;
+
+    fn refuse<E: serde::de::Error>(value: impl fmt::Display) -> E {
+        E::custom(CatalogError::ParallelStepsAtOnce(value.to_string()))
+    }
+
+    impl<'de> serde::de::Visitor<'de> for ParallelStepsAtOnce {
+        type Value = Option<u32>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a whole number from 1 to 16")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            u32::try_from(value).map(Some).map_err(|_| refuse(value))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            match u64::try_from(value) {
+                Ok(value) => self.visit_u64(value),
+                Err(_) => Err(refuse(value)),
+            }
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            Err(refuse(value))
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+            Err(refuse(value))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Err(refuse(format_args!("'{value}'")))
+        }
+    }
+
+    deserializer.deserialize_option(ParallelStepsAtOnce)
 }
 
 fn merge_additive_scalar<T: PartialEq + std::fmt::Debug>(
@@ -5023,6 +5312,7 @@ mod tests {
                     command: "cargo clippy --workspace --all-targets -- -D warnings".to_owned(),
                     env: BTreeMap::new(),
                     on_failure: None,
+                    writes: None,
                 }),
                 WorkflowNodeDef::AgentTask(AgentTaskStepDef {
                     id: "review".to_owned(),
@@ -5041,6 +5331,7 @@ mod tests {
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
             has_triggers: false,
+            max_parallel_steps: None,
         };
 
         let saved_path = BrukCatalog::save_project_workflow(&project, &wf).unwrap();
@@ -5955,10 +6246,12 @@ steps:
                 command: "echo {{ steps.plan.output }}".to_owned(),
                 env: BTreeMap::new(),
                 on_failure: None,
+                writes: None,
             })],
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
             has_triggers: false,
+            max_parallel_steps: None,
         };
 
         let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
@@ -6080,11 +6373,13 @@ steps:
                 name: "Run".to_owned(),
                 command: "true".to_owned(),
                 env: BTreeMap::new(),
+                writes: None,
                 on_failure: None,
             })],
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
             has_triggers: false,
+            max_parallel_steps: None,
         };
 
         let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
@@ -6668,6 +6963,7 @@ steps:
             max_concurrent_subagents: Some(0),
             origin: DefinitionOrigin::BuiltIn,
             has_triggers: false,
+            max_parallel_steps: None,
         };
 
         let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);

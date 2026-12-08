@@ -3994,6 +3994,7 @@ mod tests {
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
                 has_triggers: false,
+                max_parallel_steps: None,
             },
             before_step: HeldStep {
                 index: 0,

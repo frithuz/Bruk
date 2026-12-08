@@ -5,6 +5,7 @@ use crate::definitions::{
     BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BRUK_WORKFLOWS_SUBDIR, BrukCatalog,
     DiagnosticSeverity, WorkflowDef,
 };
+use crate::graph::checks::lane_writer;
 
 /// A project with the workflow `yaml` (its id `wf`) and the composites `composites` (by file
 /// name), loaded with Bruk's built-in definitions.
@@ -57,6 +58,11 @@ fn edges(graph: &WorkflowGraph) -> Vec<String> {
                 EdgeTarget::Node(to) => graph.node(to).path.to_string(),
                 EdgeTarget::End(RunEnd::Succeeded) => "end:ok".to_owned(),
                 EdgeTarget::End(RunEnd::Failed) => "end:failed".to_owned(),
+                EdgeTarget::LaneEnd { join, failed } => format!(
+                    "{}:{}",
+                    graph.node(join).path,
+                    if failed { "lane-failed" } else { "lane-done" }
+                ),
             };
             format!("{} -{:?}-> {to}", graph.node(edge.from).path, edge.kind)
         })
@@ -157,6 +163,8 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loops_and_composite() {
                     RegionKind::Handler { .. } => "handler",
                     RegionKind::Branch { .. } => "branch",
                     RegionKind::Case { .. } => "case",
+                    RegionKind::Parallel { .. } => "parallel",
+                    RegionKind::Lane { .. } => "lane",
                 },
             )
         })
@@ -1129,6 +1137,17 @@ fn draw(items: &[DiagramItem]) -> Vec<String> {
                             .collect::<Vec<_>>()
                             .join(" | ")
                     ),
+                    BlockKind::Parallel { lanes, .. } => format!(
+                        "[parallel {} when {}: {}",
+                        block.path,
+                        block.kind.joins_when().unwrap_or_default(),
+                        lanes
+                            .iter()
+                            .zip(&rows)
+                            .map(|(lane, row)| format!("{}: {row}", lane.id))
+                            .collect::<Vec<_>>()
+                            .join(" || ")
+                    ),
                 };
                 if let Some(handler) = &block.on_failure {
                     drawn.push_str(&format!(
@@ -1605,5 +1624,346 @@ fn a_branch_draws_its_cases_as_rows() {
             "[branch route: big when steps.size.stdout ~ big && steps.size.status = ok: route/split, route/merge | case-2 when steps.size.exit_code = 2:  | else when otherwise: route/note]",
             "ship",
         ]
+    );
+}
+
+/// The workflow the parallel block tests compile (BRUK-175): a block of three lanes, one of two
+/// steps, one of an agent step and one of none, between two steps.
+const PARALLEL: &str = "id: wf
+name: Wf
+steps:
+  - { kind: shell_command, id: plan, name: Plan, command: plan }
+  - kind: parallel
+    id: checks
+    name: Checks
+    lanes:
+      - id: lint
+        steps:
+          - { kind: shell_command, id: lint, name: Lint, command: lint, writes: false }
+          - { kind: shell_command, id: fmt, name: Fmt, command: fmt, writes: false }
+      - id: review
+        steps:
+          - { kind: agent_task, id: review, name: Review }
+      - id: idle
+        steps: []
+  - { kind: shell_command, id: ship, name: Ship, command: ship }
+";
+
+/// A parallel block compiles into its fork, which leads to each lane's first step, each lane's
+/// steps in a region at `<block>/<lane>`, and its join, which each lane ends at, done or failed. A
+/// run plans every lane's steps, and the steps after the block.
+#[test]
+fn a_parallel_block_compiles_into_its_fork_its_lanes_and_its_join() {
+    let graph = compile(PARALLEL, &[]);
+    assert_eq!(graph.problems(), []);
+    assert_eq!(
+        edges(&graph),
+        [
+            "plan -Next-> checks",
+            "plan -Failure-> end:failed",
+            "checks -Fork(0)-> checks/lint/lint",
+            "checks -Fork(1)-> checks/review/review",
+            "checks -Fork(2)-> checks:lane-done",
+            "checks/lint/lint -Next-> checks/lint/fmt",
+            "checks/lint/lint -Failure-> checks:lane-failed",
+            "checks/lint/fmt -Next-> checks:lane-done",
+            "checks/lint/fmt -Failure-> checks:lane-failed",
+            "checks/review/review -Next-> checks:lane-done",
+            "checks/review/review -Failure-> checks:lane-failed",
+            "checks -Next-> ship",
+            "checks -Failure-> end:failed",
+            "ship -Next-> end:ok",
+            "ship -Failure-> end:failed",
+        ]
+    );
+    assert_eq!(
+        planned(&graph),
+        [
+            "plan",
+            "checks/lint/lint",
+            "checks/lint/fmt",
+            "checks/review/review",
+            "ship"
+        ]
+    );
+    let at = |path: &str| graph.node_at(&path.parse().unwrap()).unwrap();
+    let from = |path: &str| paths(&graph, graph.walk_from(at(path)));
+    assert_eq!(
+        from("checks/lint/fmt"),
+        ["checks/lint/fmt", "checks", "ship"]
+    );
+    let NodeKind::Fork(block) = graph.node(at("checks")).kind else {
+        panic!("a parallel block's fork is at its path");
+    };
+    let (fork, join) = graph.fork_and_join(block).unwrap();
+    assert_eq!(fork, at("checks"));
+    assert!(matches!(graph.node(join).kind, NodeKind::Join(of) if of == block));
+    let lane = graph.lane_region(block, 1).unwrap();
+    assert_eq!(graph.region(lane).path.to_string(), "checks/review");
+    assert_eq!(graph.lane_of(at("checks/review/review"), block), Some(1));
+    assert_eq!(graph.lane_of(at("ship"), block), None);
+    assert_eq!(
+        paths(&graph, graph.lane_steps().map(|(id, _)| id)),
+        [
+            "checks/lint/lint",
+            "checks/lint/fmt",
+            "checks/review/review"
+        ]
+    );
+}
+
+/// Under `join: all`, a block goes on only once every lane can end done: one that always fails
+/// keeps the steps after it from running. Under `join: first`, one lane is enough.
+#[test]
+fn a_join_goes_on_as_its_block_says_it_is_done() {
+    let workflow = |join: &str| {
+        format!(
+            "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: race
+    name: Race
+    join: {join}
+    lanes:
+      - id: quick
+        steps:
+          - {{ kind: fail, id: give_up, name: Give up, message: Too slow }}
+      - id: slow
+        steps:
+          - {{ kind: agent_task, id: think, name: Think }}
+  - {{ kind: agent_task, id: after, name: After }}
+"
+        )
+    };
+    assert_eq!(
+        messages(&compile(&workflow("all"), &[])),
+        ["step 'After' never runs: nothing in the workflow leads to it"]
+    );
+    assert_eq!(
+        messages(&compile(&workflow("first"), &[])),
+        Vec::<String>::new()
+    );
+}
+
+/// A step in a lane can't read a step of another lane of its block, which runs beside it: that
+/// keeps the workflow from running. After a block under `join: all` every lane's steps have run;
+/// under `join: first`, Bruk may have stopped the lane before its step ran, which is a warning.
+/// The block gives its `status`, its `lanes`, and each lane's fields.
+#[test]
+fn lanes_dont_read_each_other_and_a_first_block_may_have_stopped_a_lane() {
+    let workflow = |join: &str| {
+        format!(
+            "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: checks
+    name: Checks
+    join: {join}
+    lanes:
+      - id: lint
+        steps:
+          - {{ kind: shell_command, id: lint, name: Lint, command: lint, writes: false }}
+      - id: review
+        steps:
+          - {{ kind: agent_task, id: review, name: Review, prompt: 'Lint said {{{{ steps.lint.stdout }}}}' }}
+  - kind: agent_task
+    id: after
+    name: After
+    prompt: '{{{{ steps.review.output }}}} {{{{ steps.checks.status }}}} {{{{ steps.checks.lanes }}}} {{{{ steps.checks.lanes.lint.status }}}} {{{{ steps.checks.lanes.nope.status }}}}'
+"
+        )
+    };
+    let all = compile(&workflow("all"), &[]);
+    assert_eq!(
+        messages(&all),
+        [
+            "step 'Review' reads '{{ steps.lint.stdout }}', but step 'Lint' is in another lane of parallel block 'Checks': lanes run at once and don't read each other",
+            "step 'After' reads '{{ steps.checks.lanes.nope.status }}', which step 'Checks' doesn't give: it gives status, lanes, lanes.lint.status, lanes.lint.output, lanes.lint.changes, lanes.lint.diff, lanes.review.status, lanes.review.output, lanes.review.changes and lanes.review.diff",
+        ]
+    );
+    assert!(all.refusal().is_some_and(|problem| matches!(
+        problem,
+        GraphProblem::Output(StepOutputProblem::OtherLane { .. })
+    )));
+    let first = compile(&workflow("first"), &[]);
+    assert!(messages(&first).contains(
+        &"step 'After' reads '{{ steps.review.output }}' where it may be missing: step 'Review' is in a lane of parallel block 'Checks', which stops its other lanes once one succeeds".to_owned()
+    ));
+}
+
+/// A step that changes the run's files, or opens a pull request, can't be in a lane for now: a
+/// shell command that doesn't say `writes: false` keeps the workflow from running, and so does an
+/// agent step whose agent's sandbox writes, once its host says the project's does.
+#[test]
+fn steps_that_write_or_open_a_pull_request_keep_a_lane_from_running() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: work
+    name: Work
+    lanes:
+      - id: build
+        steps:
+          - { kind: shell_command, id: build, name: Build, command: make }
+      - id: ship
+        steps:
+          - { kind: open_pull_request, id: pr, name: Open PR, title: Ship }
+      - id: think
+        steps:
+          - { kind: agent_task, id: think, name: Think }
+",
+        &[],
+    );
+    assert_eq!(
+        messages(&graph),
+        [
+            "step 'Build' in parallel block 'Work' may change the run's files, and lanes can only read them for now: if the command doesn't change them, say `writes: false`",
+            "step 'Open PR' opens a pull request inside parallel block 'Work': open it after the block, once its lanes are done",
+        ]
+    );
+    assert!(graph.refusal().is_some());
+    let catalog = BrukCatalog::builtin_only();
+    let writers = graph.lane_writers(|step| {
+        lane_writer(
+            step,
+            &catalog,
+            Some(factory_types::ProjectSandboxMode::WorkspaceWrite),
+            &|_| None,
+        )
+    });
+    assert_eq!(
+        writers.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [
+            "step 'Build' in parallel block 'Work' may change the run's files, and lanes can only read them for now: if the command doesn't change them, say `writes: false`",
+            "step 'Think' in parallel block 'Work' runs an agent with the sandbox Workspace write, and lanes can only read the run's files for now: give it a read-only agent",
+        ]
+    );
+    let read_only = graph.lane_writers(|step| {
+        lane_writer(
+            step,
+            &catalog,
+            Some(factory_types::ProjectSandboxMode::ReadOnly),
+            &|_| None,
+        )
+    });
+    assert_eq!(read_only.len(), 1);
+}
+
+/// Directly in a loop, a parallel block is a step of the attempt as a whole: its lanes' steps are
+/// the lanes', and the attempt goes on after the block whether it failed or not.
+#[test]
+fn a_parallel_block_in_a_loop_is_a_step_of_its_attempts() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    max_attempts: 3
+    steps:
+      - kind: parallel
+        id: checks
+        name: Checks
+        lanes:
+          - id: one
+            steps:
+              - { kind: shell_command, id: test, name: Test, command: test, writes: false }
+          - id: two
+            steps:
+              - { kind: agent_task, id: look, name: Look }
+      - { kind: shell_command, id: patch, name: Patch, command: patch }
+",
+        &[],
+    );
+    assert_eq!(graph.problems(), []);
+    let at = |path: &str| graph.node_at(&path.parse().unwrap()).unwrap();
+    assert_eq!(graph.attempt_loop(at("fix/checks/one/test")), None);
+    assert!(graph.attempt_loop(at("fix/patch")).is_some());
+    let joins: Vec<String> = edges(&graph)
+        .into_iter()
+        .filter(|edge| {
+            edge.starts_with("fix/checks -Next") || edge.starts_with("fix/checks -Failure")
+        })
+        .collect();
+    assert_eq!(
+        joins,
+        [
+            "fix/checks -Next-> fix/patch",
+            "fix/checks -Failure-> fix/patch"
+        ]
+    );
+}
+
+/// A parallel block draws as a block with a row for each lane, side by side, saying when it's
+/// done.
+#[test]
+fn a_parallel_block_draws_its_lanes_as_rows() {
+    let graph = compile(PARALLEL, &[]);
+    assert_eq!(
+        draw(&graph.diagram().items),
+        [
+            "plan",
+            "[parallel checks when all lanes: lint: checks/lint/lint, checks/lint/fmt || review: checks/review/review || idle: ]",
+            "ship",
+        ]
+    );
+}
+
+/// A parallel block's settings are checked as its file is read: `on_lane_failure` only under
+/// `join: all`, and lane ids as a branch's case ids are, unique within their block only.
+#[test]
+fn a_parallel_blocks_lanes_and_settings_are_checked_as_its_file_is_read() {
+    let parse = |yaml: &str| {
+        WorkflowDef::parse_yaml(
+            "wf",
+            yaml,
+            crate::definitions::DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    };
+    let block = |settings: &str, lanes: &[&str]| {
+        let lanes: String = lanes
+            .iter()
+            .map(|id| format!("      - id: {id}\n        steps: []\n"))
+            .collect();
+        format!(
+            "id: wf\nname: Wf\nsteps:\n  - kind: parallel\n    id: block\n    name: Block\n{settings}    lanes:\n{lanes}"
+        )
+    };
+    assert_eq!(parse(&block("", &["a", "b"])), Ok(()));
+    assert_eq!(
+        parse(&block("    join: all\n    on_lane_failure: wait\n", &["a"])),
+        Ok(())
+    );
+    assert_eq!(
+        parse(&block("    join: first\n    on_lane_failure: wait\n", &["a"])),
+        Err("parallel block 'block' sets `on_lane_failure`, which only `join: all` has: with `join: first` leave it out".to_owned())
+    );
+    assert_eq!(
+        parse(&block("", &["a", "a"])),
+        Err("parallel block 'block' has more than one lane with the id 'a'".to_owned())
+    );
+    assert_eq!(
+        parse(&block("", &["'Has Space'"])),
+        Err("parallel block 'block' has a lane whose id 'Has Space' isn't lowercase letters, digits, '-' or '_'".to_owned())
+    );
+    assert_eq!(
+        parse(&block("", &["''"])),
+        Err("parallel block 'block' has a lane with no id (lane 1): give each lane one".to_owned())
+    );
+    assert_eq!(
+        parse(&format!("max_parallel_steps: 17\n{}", block("", &["a"]))),
+        Err("max_parallel_steps must be a whole number from 1 to 16, not 17".to_owned())
+    );
+    assert_eq!(
+        parse(&format!("max_parallel_steps: 2\n{}", block("", &["a"]))),
+        Ok(())
     );
 }

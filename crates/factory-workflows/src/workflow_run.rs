@@ -1182,6 +1182,10 @@ impl WorkflowRunViewData {
             // Between a loop's attempts, while it waits before the next (BRUK-144).
             RunExecutionState::Running => match &self.loop_wait {
                 Some(waiting) => waiting.clone(),
+                // Several steps at once, in parallel blocks' lanes (BRUK-175).
+                None if self.running_steps() > 1 => {
+                    format!("Running · {} steps", self.running_steps())
+                }
                 None => format!("Running · step {step_num} of {total}"),
             },
             RunExecutionState::Paused => format!("Paused · step {step_num} of {total}"),
@@ -1291,6 +1295,52 @@ impl WorkflowRunViewData {
         )
     }
 
+    /// How many of the run's steps run now: several at once in a parallel block's lanes
+    /// (BRUK-175).
+    pub fn running_steps(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|step| step.status == RunStepStatus::Running)
+            .count()
+    }
+
+    /// What the run's status says (BRUK-175): its state's label, and while several of its steps
+    /// run at once, how many (`Running · 3 steps`).
+    pub fn status_label(&self) -> String {
+        let label = self.execution_state.label();
+        match self.running_steps() {
+            running if running > 1 && self.execution_state == RunExecutionState::Running => {
+                format!("{label} \u{b7} {running} steps")
+            }
+            _ => label.to_owned(),
+        }
+    }
+
+    /// Settles the run's status on what its steps do (BRUK-175): running while any of them runs;
+    /// once none does, waiting for approval while one waits for a person, or paused while one
+    /// waits for someone before its session opens. A run that isn't live keeps its status.
+    pub fn settle_status(&mut self) {
+        if !matches!(
+            self.execution_state,
+            RunExecutionState::Running
+                | RunExecutionState::Paused
+                | RunExecutionState::NeedsApproval
+        ) {
+            return;
+        }
+        let waiting = |status: RunStepStatus| self.steps.iter().any(|step| step.status == status);
+        let event = if self.running_steps() > 0 {
+            RunStatusEvent::StepStarted
+        } else if waiting(RunStepStatus::NeedsApproval) {
+            RunStatusEvent::ApprovalRequested
+        } else if waiting(RunStepStatus::Paused) {
+            RunStatusEvent::Paused
+        } else {
+            return;
+        };
+        let _ = self.change_status(event);
+    }
+
     /// Toggles pause/resume for a running workflow.
     pub fn toggle_pause(&mut self) -> bool {
         let (event, step_status) = if self.execution_state == RunExecutionState::Paused {
@@ -1392,6 +1442,34 @@ mod tests {
     use factory_module_api::steps::StepKind;
 
     use super::*;
+
+    /// With several steps running at once (BRUK-175), the run shows Running and how many; it
+    /// shows Needs approval only once no step runs beside the gate.
+    #[test]
+    fn a_run_shows_running_while_any_step_runs_and_how_many() {
+        let step = |status| RunStepDetail {
+            status,
+            ..RunStepDetail::default()
+        };
+        let mut run = WorkflowRunViewData::empty("api", "Checks");
+        run.execution_state = RunExecutionState::Running;
+        run.steps = vec![
+            step(RunStepStatus::Running),
+            step(RunStepStatus::Running),
+            step(RunStepStatus::NeedsApproval),
+        ];
+        run.settle_status();
+        assert_eq!(run.execution_state, RunExecutionState::Running);
+        assert_eq!(run.status_label(), "Running · 2 steps");
+        assert_eq!(run.status_pill_label(), "Running · 2 steps");
+
+        run.steps[0].status = RunStepStatus::Done;
+        run.settle_status();
+        assert_eq!(run.status_label(), "Running");
+        run.steps[1].status = RunStepStatus::Done;
+        run.settle_status();
+        assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
+    }
 
     /// A step's subagent runs, with their own entries, are saved with its transcript and read back
     /// as they were; stopping the run settles those that didn't say how they ended (BRUK-113).

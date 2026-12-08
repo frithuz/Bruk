@@ -213,6 +213,7 @@ fn shell_with_env(id: &str, command: &str, env: &[(&str, &str)]) -> WorkflowNode
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect(),
         on_failure: None,
+        writes: None,
     })
 }
 
@@ -239,6 +240,7 @@ fn request(
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
             has_triggers: false,
+            max_parallel_steps: None,
         },
         catalog: BrukCatalog::builtin_only(),
         inputs: BTreeMap::new(),
@@ -269,6 +271,7 @@ fn request(
         subagents: crate::SubagentSettings::default(),
         step_timeout: None,
         test_hooks: crate::TestHooks::default(),
+        parallel_steps: 4,
     }
 }
 

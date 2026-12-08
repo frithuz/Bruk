@@ -3003,6 +3003,24 @@ fn agents_and_limits_tab() -> impl IntoElement {
                 ))
                 .child(card_divider())
                 .child(setting_row(
+                    "Steps at once",
+                    "How many steps of a run run at the same time in its parallel blocks' lanes in this project; more wait their turn, in the order the workflow lists them. An approval gate waiting for you doesn't count. Default follows Settings, and stepping below 1 goes back to it. A workflow can set its own.",
+                    stepper_control(
+                        match settings.max_parallel_steps {
+                            Some(limit) => limit.to_string(),
+                            None => format!(
+                                "Default ({})",
+                                store::preferences().general.max_parallel_steps
+                            ),
+                        },
+                        "Decrease project steps at once",
+                        "Increase project steps at once",
+                        || store::step_project_max_parallel_steps(-1),
+                        || store::step_project_max_parallel_steps(1),
+                    ),
+                ))
+                .child(card_divider())
+                .child(setting_row(
                     "Step timeout",
                     "Stop an agent step or chat reply once its agent and subagents have sent nothing for this long. Time spent waiting for your answer to a question doesn't count. A stopped step holds its run as Timed out, to retry the step or stop the run.",
                     stepper_control(

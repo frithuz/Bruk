@@ -667,6 +667,7 @@ fn agent_check_stops_at_a_composite_that_uses_itself() {
         max_concurrent_subagents: None,
         origin: Default::default(),
         has_triggers: false,
+        max_parallel_steps: None,
     };
     assert!(!workflow_requires_agent(&workflow, &catalog));
 }
@@ -2053,6 +2054,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
                 has_triggers: false,
+                max_parallel_steps: None,
             },
             before_step: HeldStep {
                 index: 0,
@@ -2183,6 +2185,7 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
                 has_triggers: false,
+                max_parallel_steps: None,
             },
             before_step: HeldStep {
                 index: 1,
@@ -2318,6 +2321,7 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
                 has_triggers: false,
+                max_parallel_steps: None,
             },
             before_step: HeldStep {
                 index: 1,
@@ -2453,6 +2457,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
                 has_triggers: false,
+                max_parallel_steps: None,
             },
             before_step: HeldStep {
                 index: 1,
@@ -2478,6 +2483,9 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                     scopes: vec![Default::default()],
                     loops: Vec::new(),
                     failures: Vec::new(),
+                    step_index: None,
+                    last_output: String::new(),
+                    lane_end: None,
                 }],
                 next_step_index: 1,
                 total_tokens: 120,
@@ -2492,6 +2500,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                     agent: "Claude".to_owned(),
                     change: change.clone(),
                 }),
+                gate_answers: BTreeMap::new(),
             }),
             quiet_secs: None,
             quiet_subagents: Vec::new(),

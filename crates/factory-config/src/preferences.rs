@@ -176,10 +176,18 @@ pub struct GeneralSettings {
     /// project says otherwise (see [`crate::subagents`]).
     #[serde(default = "default_subagents_at_once")]
     pub max_concurrent_subagents: u32,
+    /// How many steps of a run run at once in its parallel blocks' lanes, unless its workflow or
+    /// project says otherwise (see [`crate::parallel_steps`], BRUK-175).
+    #[serde(default = "default_parallel_steps")]
+    pub max_parallel_steps: u32,
 }
 
 fn default_subagents_at_once() -> u32 {
     crate::DEFAULT_SUBAGENTS_AT_ONCE
+}
+
+fn default_parallel_steps() -> u32 {
+    crate::DEFAULT_PARALLEL_STEPS
 }
 
 impl Default for GeneralSettings {
@@ -192,6 +200,7 @@ impl Default for GeneralSettings {
             notify_on_run_failure: true,
             auto_check_updates: true,
             max_concurrent_subagents: crate::DEFAULT_SUBAGENTS_AT_ONCE,
+            max_parallel_steps: crate::DEFAULT_PARALLEL_STEPS,
         }
     }
 }

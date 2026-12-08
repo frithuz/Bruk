@@ -460,6 +460,25 @@ pub fn step_max_concurrent_subagents(delta: i32) {
     });
 }
 
+/// Moves how many steps of a run run at once in its parallel blocks' lanes, by default, within
+/// `1..=MAX_PARALLEL_STEPS` (BRUK-175).
+pub fn step_max_parallel_steps(delta: i32) {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    let general = &mut core.preferences.general;
+                    general.max_parallel_steps = (i64::from(general.max_parallel_steps)
+                        + i64::from(delta))
+                    .clamp(1, i64::from(factory_config::MAX_PARALLEL_STEPS))
+                        as u32;
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
+}
+
 /// Restores default preferences. Outside Demo Mode, the secrets only preferences referred to (the
 /// 1Password service account token, command managers' auth variables) are deleted with their
 /// Keychain items on a worker thread, and so are the secrets each agent's module keeps for it

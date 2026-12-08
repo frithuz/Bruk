@@ -19,8 +19,8 @@ use factory_module_api::{
     commands::RunState,
     services::{
         DiffFile, DiffSnapshot, MAX_DIFF_BYTES, MAX_STEP_OUTPUT_BYTES, ProjectSnapshot,
-        RunSnapshot, StepBinding, StepOutput, StepOutputEntry, StepOutputName, StepSnapshot,
-        StepState, WorkspaceReadService,
+        RunSnapshot, StepBinding, StepLane, StepOutput, StepOutputEntry, StepOutputName,
+        StepSnapshot, StepState, WorkspaceReadService,
     },
 };
 use factory_workflows::{
@@ -226,7 +226,7 @@ fn non_empty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-fn step_snapshot(index: usize, step: &RunStepDetail) -> StepSnapshot {
+fn step_snapshot(index: usize, step: &RunStepDetail, run: &WorkflowRunViewData) -> StepSnapshot {
     let mut snapshot = StepSnapshot::new(index + 1, step.title.clone(), step_state(step.status));
     if let Some(id) = non_empty(&step.step_id) {
         snapshot = snapshot.with_id(id);
@@ -252,6 +252,10 @@ fn step_snapshot(index: usize, step: &RunStepDetail) -> StepSnapshot {
     for output in &step.outputs {
         snapshot = snapshot.with_output(StepOutputName::new(output.name.clone(), output.pending));
     }
+    // The lane of a parallel block it runs in (BRUK-175).
+    if let Some((block, lane)) = run.diagram.lane_of(&step.node_path) {
+        snapshot = snapshot.with_lane(StepLane::new(block.to_string(), lane));
+    }
     snapshot
 }
 
@@ -276,7 +280,11 @@ fn run_snapshot(run: &WorkflowRunViewData) -> RunSnapshot {
         snapshot = snapshot.with_current_step(run.active_step_index.min(run.steps.len() - 1) + 1);
     }
     for (index, step) in run.steps.iter().enumerate() {
-        snapshot = snapshot.with_step(step_snapshot(index, step));
+        // Several at once in parallel blocks' lanes (BRUK-175).
+        if step.status == RunStepStatus::Running {
+            snapshot = snapshot.with_running_step(index + 1);
+        }
+        snapshot = snapshot.with_step(step_snapshot(index, step, run));
     }
     snapshot
 }
@@ -425,9 +433,11 @@ impl WorkspaceReadService for WindowSnapshot {
 
     fn selected_step(&self) -> Result<Option<StepSnapshot>, ModuleError> {
         let (run, selected) = self.with(|shown| (shown.run.clone(), shown.selected_step));
-        Ok(run
-            .zip(selected)
-            .and_then(|(run, index)| run.steps.get(index).map(|step| step_snapshot(index, step))))
+        Ok(run.zip(selected).and_then(|(run, index)| {
+            run.steps
+                .get(index)
+                .map(|step| step_snapshot(index, step, &run))
+        }))
     }
 
     fn step_output(&self, step: usize) -> Result<Option<StepOutput>, ModuleError> {
@@ -632,6 +642,69 @@ mod tests {
         assert_eq!(
             window.selected_step().unwrap().unwrap().state,
             StepState::Skipped
+        );
+    }
+
+    /// Steps in a parallel block's lanes (BRUK-175) say which lane, and the run which of its steps
+    /// run at once.
+    #[test]
+    fn steps_in_lanes_say_their_lane_and_the_run_which_run_at_once() {
+        use factory_workflows::graph::{
+            BlockKind, DiagramBlock, DiagramItem, DiagramLane, DiagramStep, WorkflowDiagram,
+        };
+        let path = |text: &str| text.parse::<factory_workflows::NodePath>().unwrap();
+        let mut run = run();
+        run.steps[0].node_path = path("plan");
+        run.steps[0].status = RunStepStatus::Running;
+        run.steps[1].node_path = path("checks/lint/lint");
+        run.steps[1].status = RunStepStatus::Running;
+        let step = |at: &str| {
+            DiagramItem::Step(DiagramStep {
+                path: path(at),
+                title: at.into(),
+                step_kind: "shell_command".into(),
+                actor_badge: "Shell".into(),
+                on_failure: None,
+            })
+        };
+        run.diagram = WorkflowDiagram {
+            items: vec![
+                step("plan"),
+                DiagramItem::Block(DiagramBlock {
+                    path: path("checks"),
+                    title: "Checks".into(),
+                    kind: BlockKind::Parallel {
+                        join: factory_workflows::JoinMode::All,
+                        on_lane_failure: None,
+                        lanes: vec![
+                            DiagramLane { id: "lint".into() },
+                            DiagramLane { id: "test".into() },
+                        ],
+                    },
+                    rows: vec![
+                        vec![step("checks/lint/lint")],
+                        vec![step("checks/test/test")],
+                    ],
+                    on_failure: None,
+                }),
+            ],
+        };
+        let window = WindowSnapshot::default();
+        window.set(Shown {
+            project: None,
+            run: Some(Arc::new(run)),
+            selected_step: Some(1),
+        });
+        let snapshot = window.active_run().unwrap().unwrap();
+        assert_eq!(snapshot.running_steps, [1, 2]);
+        assert_eq!(snapshot.steps[0].lane, None);
+        assert_eq!(
+            snapshot.steps[1].lane,
+            Some(StepLane::new("checks", "lint"))
+        );
+        assert_eq!(
+            window.selected_step().unwrap().unwrap().lane,
+            Some(StepLane::new("checks", "lint"))
         );
     }
 

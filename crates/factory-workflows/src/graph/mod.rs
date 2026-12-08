@@ -18,8 +18,11 @@
 //! its failure goes: the first step of the nearest handler outwards, on in the attempt of the loop
 //! it is directly in, or the run's failed end. A branch (BRUK-173) is a region with a region for
 //! each of its cases: its check comes first, with a case edge to each case's first step and an else
-//! edge to its `else:`, or to what comes after it. Parallel lanes bring the edges and regions they
-//! need (fork, join, merge conflict and choice edges, parallel regions).
+//! edge to its `else:`, or to what comes after it. A parallel block (BRUK-175) is a region with a
+//! region for each of its lanes: its fork comes first, with a fork edge to each lane's first step,
+//! and its join last, which each lane leads to once it's done or has failed, and which goes on after
+//! the block or along its failure edge, as its `join` says. Lanes that write bring the edges they
+//! need later (merge conflict and choice edges).
 
 mod checks;
 mod compile;
@@ -31,18 +34,19 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::definitions::{
-    BranchNodeDef, CompositeDef, CompositeStepDef, LoopNodeDef, WorkflowNodeDef,
+    BranchNodeDef, CompositeDef, CompositeStepDef, LoopNodeDef, ParallelNodeDef, WorkflowNodeDef,
 };
 use crate::node_path::NodePath;
 
 pub use crate::definitions::HandlerThen;
-pub use checks::GraphProblem;
+pub use checks::{GraphProblem, LaneWriter, lane_writer};
 pub use diagram::{
-    BlockKind, DiagramBlock, DiagramCase, DiagramHandler, DiagramItem, DiagramStep,
+    BlockKind, DiagramBlock, DiagramCase, DiagramHandler, DiagramItem, DiagramLane, DiagramStep,
     WorkflowDiagram, case_when_text, step_actor_badge,
 };
 pub use outputs::{
-    BRANCH_CASE_OUTPUT, GATE_CHOICE_OUTPUT, STATUS_OUTPUT, STEP_OUTPUTS, StepOutputProblem,
+    BRANCH_CASE_OUTPUT, GATE_CHOICE_OUTPUT, LANE_FIELDS, LANES_OUTPUT, STATUS_OUTPUT, STEP_OUTPUTS,
+    StepOutputProblem,
 };
 
 /// A node's place in its graph.
@@ -67,16 +71,17 @@ impl RegionId {
     }
 }
 
-/// One node of a workflow's graph: a step, the point where a loop judges an attempt, or the point
-/// where a branch picks its case.
+/// One node of a workflow's graph: a step, the point where a loop judges an attempt, the point
+/// where a branch picks its case, or where a parallel block starts its lanes or is done with them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphNode {
-    /// Where it is in the workflow. A loop's check is at the loop's own path, and a branch's at the
-    /// branch's.
+    /// Where it is in the workflow. A loop's check is at the loop's own path, a branch's at the
+    /// branch's, and a parallel block's fork and join at the block's (where [`WorkflowGraph::node_at`]
+    /// finds its fork).
     pub path: NodePath,
     pub kind: NodeKind,
-    /// The innermost loop, composite, `on_failure:` handler, branch or case it is in; `None` at
-    /// the workflow's top level.
+    /// The innermost loop, composite, `on_failure:` handler, branch, case, parallel block or lane
+    /// it is in; `None` at the workflow's top level.
     pub region: Option<RegionId>,
     /// The composite whose template scope it renders in, what its `inputs.` and `steps.` read;
     /// `None` for the workflow's own.
@@ -88,7 +93,10 @@ impl GraphNode {
     pub fn step(&self) -> Option<&WorkflowNodeDef> {
         match &self.kind {
             NodeKind::Step(step) => Some(step),
-            NodeKind::LoopCheck(_) | NodeKind::BranchCheck(_) => None,
+            NodeKind::LoopCheck(_)
+            | NodeKind::BranchCheck(_)
+            | NodeKind::Fork(_)
+            | NodeKind::Join(_) => None,
         }
     }
 }
@@ -106,6 +114,13 @@ pub enum NodeKind {
     /// steps: the first whose conditions hold, or else its `else:`. Its `Case` and `Else` edges
     /// say where each leads.
     BranchCheck(RegionId),
+    /// Where the parallel block of this region starts its lanes (BRUK-175), before any of their
+    /// steps: its `Fork` edges lead to each lane's first step, all of which start.
+    Fork(RegionId),
+    /// Where the parallel block of this region is done with its lanes (BRUK-175): each lane leads
+    /// here once its steps are done, or once one of them has failed, along its failure edge. It goes
+    /// on after the block, or along its own failure edge, as the block's `join` says.
+    Join(RegionId),
 }
 
 /// A way a run goes on from a node.
@@ -122,6 +137,35 @@ pub enum EdgeTarget {
     Node(NodeId),
     /// The run ends there, as it says.
     End(RunEnd),
+    /// The lane it is in ends there (BRUK-175), at the join of its parallel block: it is done, or
+    /// it has `failed`. The join goes on once its block's `join` says the block is done.
+    LaneEnd {
+        join: NodeId,
+        failed: bool,
+    },
+}
+
+impl EdgeTarget {
+    /// The node it leads to: a lane's end leads to its block's join.
+    pub fn node(self) -> Option<NodeId> {
+        match self {
+            Self::Node(node) | Self::LaneEnd { join: node, .. } => Some(node),
+            Self::End(_) => None,
+        }
+    }
+
+    /// The node a run going on along it comes to: as [`Self::node`], but not a lane's end once the
+    /// lane has failed.
+    pub fn way_on(self) -> Option<NodeId> {
+        match self {
+            Self::Node(node)
+            | Self::LaneEnd {
+                join: node,
+                failed: false,
+            } => Some(node),
+            Self::End(_) | Self::LaneEnd { failed: true, .. } => None,
+        }
+    }
 }
 
 /// How a run ends at an edge's end.
@@ -157,6 +201,9 @@ pub enum EdgeKind {
     /// From a branch's check to the first step of its `else:`, once none of its cases holds; to
     /// what comes after the branch, with no `else:` or none with steps.
     Else,
+    /// From a parallel block's fork to the first step of its lane of this place (from 0), which
+    /// starts beside the others (BRUK-175); to its join, for a lane with no steps.
+    Fork(usize),
 }
 
 impl EdgeKind {
@@ -164,7 +211,8 @@ impl EdgeKind {
     /// approved and every loop passing at once.
     pub fn is_straight_through(self) -> bool {
         match self {
-            Self::Next | Self::LoopExit | Self::Approve => true,
+            // Every lane of a parallel block starts.
+            Self::Next | Self::LoopExit | Self::Approve | Self::Fork(_) => true,
             // Which case a branch takes isn't known before it does.
             Self::Failure | Self::LoopBack | Self::Case(_) | Self::Else => false,
         }
@@ -210,6 +258,18 @@ pub enum RegionKind {
     /// place (from 0), or its `else:` for `None`. Its steps are skipped when the branch takes
     /// another.
     Case { case: Option<usize> },
+    /// A parallel block (BRUK-175): how it finishes, as its step says, with its lanes' steps and its
+    /// `on_failure:` taken out (they are the nodes of its lane regions and of its handler's), and
+    /// the nodes where it starts its lanes and is done with them. Its lane regions are in it, and its
+    /// fork and join directly in it.
+    Parallel {
+        def: ParallelNodeDef,
+        fork: NodeId,
+        join: NodeId,
+    },
+    /// One of the lanes of the parallel block it is in, its parent: the lane of this place (from
+    /// 0), at the path `<block>/<lane id>`, which its steps' paths are under.
+    Lane { lane: usize },
 }
 
 /// What an `on_failure:` handler is on.
@@ -217,7 +277,7 @@ pub enum RegionKind {
 pub enum Handles {
     /// A step.
     Node(NodeId),
-    /// A loop, composite or branch.
+    /// A loop, composite, branch or parallel block.
     Region(RegionId),
 }
 
@@ -295,8 +355,8 @@ impl WorkflowGraph {
     }
 
     /// The nodes a run that goes straight through visits ([`EdgeKind::is_straight_through`]),
-    /// in the order the workflow lists them: each step on the way, each loop's steps once, and no
-    /// `on_failure:` handler. A branch's check is on the way, but not its cases' steps, as which
+    /// in the order the workflow lists them: each step on the way, each loop's steps once, each
+    /// lane of a parallel block, and no `on_failure:` handler. A branch's check is on the way, but not its cases' steps, as which
     /// case it takes isn't known before it does: what comes after the branch is.
     pub fn walk(&self) -> Vec<NodeId> {
         self.entry
@@ -323,7 +383,7 @@ impl WorkflowGraph {
                 continue;
             }
             for edge in self.edges_from(node) {
-                if let (true, EdgeTarget::Node(next)) = (edge.kind.is_straight_through(), edge.to) {
+                if let (true, Some(next)) = (edge.kind.is_straight_through(), edge.to.way_on()) {
                     ahead.push(next);
                 }
             }
@@ -347,7 +407,7 @@ impl WorkflowGraph {
             for edge in self.edges_from(node) {
                 let follows = edge.kind.is_straight_through()
                     || matches!(edge.kind, EdgeKind::Case(_) | EdgeKind::Else);
-                if let (true, EdgeTarget::Node(next)) = (follows, edge.to) {
+                if let (true, Some(next)) = (follows, edge.to.way_on()) {
                     if self.is_in(next, branch) {
                         ahead.push(next);
                     } else {
@@ -430,7 +490,12 @@ impl WorkflowGraph {
             match region.kind {
                 RegionKind::Loop { .. } => return Some(id),
                 RegionKind::Branch { .. } | RegionKind::Case { .. } => at = region.parent,
-                RegionKind::Composite { .. } | RegionKind::Handler { .. } => return None,
+                // A lane's steps are the lane's: a failure among them fails the lane, and the
+                // block is a step of the attempt as a whole (BRUK-175).
+                RegionKind::Composite { .. }
+                | RegionKind::Handler { .. }
+                | RegionKind::Parallel { .. }
+                | RegionKind::Lane { .. } => return None,
             }
         }
         None
@@ -452,9 +517,79 @@ impl WorkflowGraph {
                 RegionKind::Loop { def, .. } => &def.name,
                 RegionKind::Composite { step, .. } => &step.name,
                 RegionKind::Branch { def, .. } => &def.name,
-                RegionKind::Handler { .. } | RegionKind::Case { .. } => "",
+                RegionKind::Parallel { def, .. } => &def.name,
+                RegionKind::Handler { .. } | RegionKind::Case { .. } | RegionKind::Lane { .. } => {
+                    ""
+                }
             },
         }
+    }
+
+    /// The region of the lane of place `lane` (from 0) of the parallel block of `block`
+    /// (BRUK-175); `None` when it has no such lane.
+    pub fn lane_region(&self, block: RegionId, lane: usize) -> Option<RegionId> {
+        self.regions
+            .iter()
+            .position(|region| {
+                region.parent == Some(block)
+                    && matches!(region.kind, RegionKind::Lane { lane: of } if of == lane)
+            })
+            .map(RegionId)
+    }
+
+    /// The parallel blocks `node` is in a lane of, outermost first, each with the place (from 0)
+    /// of the lane it is in (BRUK-175). A block's fork and join are in the block, not in a lane.
+    pub fn lanes_around(&self, node: NodeId) -> Vec<(RegionId, usize)> {
+        self.lanes_of_region(self.node(node).region)
+    }
+
+    /// The lane of the parallel block of `block` that `node` is in, if it is in one of them.
+    pub fn lane_of(&self, node: NodeId, block: RegionId) -> Option<usize> {
+        self.lanes_around(node)
+            .into_iter()
+            .find(|(of, _)| *of == block)
+            .map(|(_, lane)| lane)
+    }
+
+    /// The parallel block of `region`, as its step has it, less its lanes' steps and its
+    /// `on_failure:`; `None` for any other region.
+    pub fn parallel_def(&self, region: RegionId) -> Option<&ParallelNodeDef> {
+        match &self.region(region).kind {
+            RegionKind::Parallel { def, .. } => Some(def),
+            _ => None,
+        }
+    }
+
+    /// The fork and the join of the parallel block of `region`; `None` for any other region.
+    pub fn fork_and_join(&self, region: RegionId) -> Option<(NodeId, NodeId)> {
+        match self.region(region).kind {
+            RegionKind::Parallel { fork, join, .. } => Some((fork, join)),
+            _ => None,
+        }
+    }
+
+    /// The parallel blocks the region `region` is in a lane of, outermost first, each with the
+    /// place (from 0) of the lane it is in, `region` itself included when it is a lane.
+    pub fn lanes_of_region(&self, region: Option<RegionId>) -> Vec<(RegionId, usize)> {
+        let mut lanes = Vec::new();
+        let mut at = region;
+        while let Some(id) = at {
+            let region = self.region(id);
+            if let (RegionKind::Lane { lane }, Some(block)) = (&region.kind, region.parent) {
+                lanes.push((block, *lane));
+            }
+            at = region.parent;
+        }
+        lanes.reverse();
+        lanes
+    }
+
+    /// The steps in parallel blocks' lanes (at any depth), in the order the workflow lists them.
+    pub fn lane_steps(&self) -> impl Iterator<Item = (NodeId, &WorkflowNodeDef)> {
+        self.nodes.iter().enumerate().filter_map(|(index, node)| {
+            let step = node.step()?;
+            (!self.lanes_of_region(node.region).is_empty()).then_some((NodeId(index), step))
+        })
     }
 
     /// The steps a run plans to run, as its run view lists them before it starts: those of
