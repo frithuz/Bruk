@@ -317,6 +317,34 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
 }
 
 #[test]
+fn preferences_opens_centred_on_the_main_window_and_escape_closes_it() {
+    // Preferences is a window of its own rather than a dialog attached to the main window
+    // (BRUK-205), and still opens over the middle of it and closes on Escape.
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    app.press_key("mod+,").unwrap();
+    app.wait_for("No agents yet").unwrap();
+
+    let main = app.window_state("main").unwrap().unwrap().bounds;
+    let prefs = app.window_state("preferences").unwrap().unwrap().bounds;
+    let centre = |b: nsh_core::geometry::Bounds<nsh_core::geometry::Points>| {
+        (
+            b.origin.x.0 + b.size.width.0 / 2.0,
+            b.origin.y.0 + b.size.height.0 / 2.0,
+        )
+    };
+    let (main_x, main_y) = centre(main);
+    let (prefs_x, prefs_y) = centre(prefs);
+    assert!(
+        (main_x - prefs_x).abs() < 1.0 && (main_y - prefs_y).abs() < 1.0,
+        "Preferences at {prefs:?} isn't centred on the main window at {main:?}"
+    );
+
+    app.press_key("escape").unwrap();
+    assert!(app.window_state("preferences").unwrap().is_none());
+}
+
+#[test]
 fn application_menu_shortcuts_navigate_views_and_toggle_sidebar() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");

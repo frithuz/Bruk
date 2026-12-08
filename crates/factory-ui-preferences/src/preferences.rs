@@ -43,6 +43,10 @@ enum MachinePrefsEditor {
 }
 
 /// Declarative secondary macOS window hosting application Preferences.
+///
+/// A normal window rather than a dialog: nsh attaches a dialog to its parent as an AppKit child
+/// window, which moves whenever the main window moves (BRUK-205). Preferences gets a dialog's
+/// attributes directly instead, and its parent only centres it on the main window as it opens.
 pub fn preferences_window() -> impl IntoElement {
     let mut title_bar = TitleBarOptions::default();
     title_bar.style = TitleBarStyle::Hidden;
@@ -53,10 +57,13 @@ pub fn preferences_window() -> impl IntoElement {
     attrs.resizable = Some(true);
     attrs.min_size = Some(Some(Size::new(px(760.0), px(620.0))));
     attrs.close_on_escape = Some(true);
+    attrs.minimizable = Some(false);
+    attrs.maximizable = Some(false);
+    attrs.taskbar = Some(false);
 
     window()
         .id("preferences")
-        .kind(WindowKind::Dialog)
+        .kind(WindowKind::Normal)
         .parent("main")
         .default_size(Size::new(px(860.0), px(740.0)))
         .default_position(WindowPosition::ParentCenter)
