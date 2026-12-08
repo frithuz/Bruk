@@ -82,8 +82,9 @@ edited in the workflow file.
 ## Parallel blocks
 
 A parallel block runs its lanes at once, each lane's steps in order, and the run goes on after it
-once it's done: once every lane is (`join: all`), or once one succeeds (`join: first`), when Bruk
-stops the others (see [Parallel blocks](../projects/definitions.md#parallel-blocks)). Under
+once it's done: once every lane is (`join: all`), once one succeeds (`join: first`), when Bruk
+stops the others, or once every lane is and its `pick:` steps have chosen one (`join: pick`; see
+[Parallel blocks](../projects/definitions.md#parallel-blocks) and [Picking a lane](#picking-a-lane)). Under
 `join: all`, a lane that fails stops the others at once, or lets them finish first with
 `on_lane_failure: wait`, and then fails the block. How many steps run at once is the workflow's
 `max_parallel_steps`, else Project Settings › Agents & limits › **Steps at once**, else Settings ›
@@ -93,7 +94,8 @@ workflow lists them, and an approval gate waiting for you doesn't count.
 A lane with a step that may change the run's files works in a copy of them of its own, in the run's
 folder, so lanes don't step on each other's changes. Once the block is done, what each lane changed
 comes into the run's files: every lane's, in the order the block lists them, under `join: all`,
-and only the winner's under `join: first`. A block that fails brings none in. Lanes whose changes
+only the winner's under `join: first`, and only the picked lane's under `join: pick`. A block that
+fails brings none in. Lanes whose changes
 conflict run the block's `on_merge_conflict:` steps (see [When lanes conflict](#when-lanes-conflict)),
 or without them hold the run as **Merge conflict** until you keep one lane's version or resolve
 them yourself (see [Held runs](held-runs.md#merge-conflicts)), and Validate warns about a block
@@ -113,19 +115,21 @@ they keep theirs.
 The steps after the block read what it gives: its `status`, its `lanes` as text to read (a line for
 each lane, `claude: ok, 3 files changed (+120 −14): src/app.ts, src/db.ts, tests/db.test.ts`, with
 its last output under it), and for each lane `lanes.<lane>.status`, `.output`, `.changes` (what
-it changed, as in that line) and `.diff` (its whole diff), and `conflicts` and `conflicts.files`
-(see [When lanes conflict](#when-lanes-conflict)); a branch or a loop's exit conditions can
+it changed, as in that line) and `.diff` (its whole diff), `conflicts` and `conflicts.files`
+(see [When lanes conflict](#when-lanes-conflict)), and under `join: pick` `picked` (see
+[Picking a lane](#picking-a-lane)); a branch or a loop's exit conditions can
 test `lanes.<lane>.status`. The Diff tab shows what each lane changed under its own heading, and
 keeps it after the lane's copy has gone. A module reading the run sees which lane each step runs in,
 and which steps run at once.
 
 In the workflow editor, a parallel block is a box with its lanes side by side, each with its id,
 its steps and **+ Add step**. Selecting the box opens its inspector: its name, when it's done
-(**Every lane succeeds** or **One lane succeeds**), under the first what a lane that fails does to
-the others, and its lanes' ids; **+ Add lane** adds one. A shell step's inspector has **Doesn't
-change files (writes: false)**, which a shell step in a lane needs. Its `on_merge_conflict:`
-steps show under the box (**On merge conflict**), as the workflow file has them; they are edited
-there.
+(**Every lane succeeds**, **One lane succeeds** or **A step picks one lane**), under the first what
+a lane that fails does to the others, and its lanes' ids; **+ Add lane** adds one. A shell step's
+inspector has **Doesn't change files (writes: false)**, which a shell step in a lane needs. Its
+`pick:` steps (**Pick**) and `on_merge_conflict:` steps (**On merge conflict**) show under the box,
+as the workflow file has them; they are edited there. The run view draws them inside the block,
+under its lanes.
 
 ### When lanes conflict
 
@@ -192,6 +196,55 @@ run is held as **Merge conflict**, where they keep a lane's version or resolve i
 
 A shell step can resolve them too, reading `conflicts.files` through its `env`, as any step's
 output (`FILES: "{{ steps.checks.conflicts.files }}"`, then `"$FILES"`).
+
+### Picking a lane
+
+A `join: pick` block runs every lane to its end and keeps the changes of only one of them: its
+`pick:` steps choose which, once every lane has finished (see
+[Parallel blocks](../projects/definitions.md#parallel-blocks)). Run two agents at the same task in
+two lanes, say, and keep the better result. The `pick:` steps run in the run's files as they were
+when the block started, since no lane's changes have come in yet, and read what the block gives:
+`{{ steps.<block>.lanes }}`, and each lane's `status`, `output`, `changes` and `diff`. The last of
+them names the lane; only that lane's changes come in, and the steps after the block read its id as
+`{{ steps.<block>.picked }}`. Only a lane that succeeded can be picked: when every lane fails, the
+block fails without its `pick:` steps running, and a pick that names no lane that succeeded fails
+the block, as does a `pick:` step that fails; its `on_failure:` takes that, or the failure goes on
+outwards. The lanes not picked bring nothing in, and their copies stay until the run ends.
+
+A person picks, at an approval gate with `choices: lanes`. In the Inbox and the run view it offers
+**Keep <lane>** for each lane that succeeded, with the files that lane changed and how many lines
+each gained and lost; the Diff tab shows each lane's whole diff under its own heading.
+
+```yaml
+    join: pick
+    pick:
+      - kind: approval_gate
+        id: choose
+        name: Choose a fix
+        prompt: "Which lane's changes should the run keep? {{ steps.attempts.lanes }}"
+        choices: lanes
+```
+
+An agent picks: an agent step whose reply, trimmed, is a lane's id. A shell step can pick the same
+way, by what it prints.
+
+```yaml
+    join: pick
+    pick:
+      - kind: agent_task
+        id: judge
+        name: Judge the fixes
+        prompt: |
+          Two lanes fixed the same bug. Reply with only the id of the better fix: claude or codex.
+          claude: {{ steps.attempts.lanes.claude.diff }}
+          codex: {{ steps.attempts.lanes.codex.diff }}
+```
+
+Validate refuses a `join: pick` block without `pick:` steps, or whose last `pick:` step is neither
+an approval gate with `choices: lanes` nor an agent or shell step, and a gate with `choices: lanes`
+outside a block's `pick:` steps. It warns about `pick:` steps under another `join`, which never
+run, and about a step after the block, or in its `pick:` steps, that reads what a step in one of its
+lanes gave, which may be missing: read the block's `lanes.<lane>` fields instead.
 
 ## When a step fails
 

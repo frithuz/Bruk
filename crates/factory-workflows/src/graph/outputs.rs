@@ -52,6 +52,10 @@ pub const LANES_OUTPUT: &str = "lanes";
 /// `steps.<block>.conflicts.files`, the files' bare paths, one to a line, for shell steps.
 pub const CONFLICTS_OUTPUT: &str = "conflicts";
 
+/// What a `join: pick` parallel block gives besides the rest (BRUK-178): `steps.<block>.picked`, the
+/// id of the lane its `pick:` steps named, whose changes it kept.
+pub const PICKED_OUTPUT: &str = "picked";
+
 /// What a parallel block gives of each of its lanes (BRUK-175), as
 /// `steps.<block>.lanes.<lane>.<field>`: how it ended (`ok`, `failed` or `stopped`), its last
 /// step's output, and the files it changed and how (empty while lanes only read).
@@ -163,6 +167,24 @@ pub enum StepOutputProblem {
         "{reader} reads '{{{{ {expression} }}}}' where it may be missing: step '{step}' is in a lane of parallel block '{block}', which stops its other lanes once one succeeds"
     )]
     MayBeStopped {
+        /// What reads it: `step '<name>'`, a branch's conditions, or a composite's
+        /// `output '<name>'`.
+        reader: String,
+        /// The expression, as written.
+        expression: String,
+        /// The name of the step it names.
+        step: String,
+        /// The name of the parallel block.
+        block: String,
+    },
+    /// A `{{ steps.<id>.<name> }}` read after a parallel block under `join: pick`, or in its
+    /// `pick:` steps, whose step is in one of its lanes (BRUK-178): the block goes on once any lane
+    /// succeeds, so that one may have failed before its step ran, and it keeps only the lane its
+    /// pick names.
+    #[error(
+        "{reader} reads '{{{{ {expression} }}}}' where it may be missing: step '{step}' is in a lane of parallel block '{block}', which goes on once any lane succeeds and keeps only the lane it picks"
+    )]
+    MayNotBeKept {
         /// What reads it: `step '<name>'`, a branch's conditions, or a composite's
         /// `output '<name>'`.
         reader: String,
@@ -300,8 +322,8 @@ impl GiverDef<'_> {
 }
 
 /// What a parallel block gives (BRUK-175): [`STATUS_OUTPUT`], [`LANES_OUTPUT`],
-/// [`CONFLICTS_OUTPUT`] and `conflicts.files` (BRUK-177), and `lanes.<lane>.<field>` of each of
-/// [`LANE_FIELDS`] for each of its lanes.
+/// [`CONFLICTS_OUTPUT`] and `conflicts.files` (BRUK-177), [`PICKED_OUTPUT`] under `join: pick`
+/// (BRUK-178), and `lanes.<lane>.<field>` of each of [`LANE_FIELDS`] for each of its lanes.
 fn parallel_gives(block: &ParallelNodeDef) -> Vec<String> {
     let mut gives = vec![
         STATUS_OUTPUT.to_owned(),
@@ -309,6 +331,9 @@ fn parallel_gives(block: &ParallelNodeDef) -> Vec<String> {
         CONFLICTS_OUTPUT.to_owned(),
         format!("{CONFLICTS_OUTPUT}.files"),
     ];
+    if block.join == JoinMode::Pick {
+        gives.push(PICKED_OUTPUT.to_owned());
+    }
     for lane in &block.lanes {
         for field in LANE_FIELDS {
             gives.push(format!("{LANES_OUTPUT}.{}.{field}", lane.id));
@@ -586,6 +611,18 @@ impl WorkflowGraph {
                                     step: def.name().to_owned(),
                                     branch: self.handled_name(Handles::Region(branch)).to_owned(),
                                 },
+                                (None, Some(block))
+                                    if self
+                                        .parallel_def(block)
+                                        .is_some_and(|def| def.join == JoinMode::Pick) =>
+                                {
+                                    StepOutputProblem::MayNotBeKept {
+                                        reader: reader.to_owned(),
+                                        expression: expression.to_owned(),
+                                        step: def.name().to_owned(),
+                                        block: self.handled_name(Handles::Region(block)).to_owned(),
+                                    }
+                                }
                                 (None, Some(block)) => StepOutputProblem::MayBeStopped {
                                     reader: reader.to_owned(),
                                     expression: expression.to_owned(),
@@ -645,7 +682,8 @@ impl WorkflowGraph {
                 RegionKind::Handler { .. }
                 | RegionKind::Case { .. }
                 | RegionKind::Lane { .. }
-                | RegionKind::ConflictHandler => {
+                | RegionKind::ConflictHandler
+                | RegionKind::PickHandler => {
                     unreachable!("a handler, a case or a lane gives nothing itself")
                 }
             },
@@ -758,17 +796,24 @@ impl WorkflowGraph {
 
     /// The parallel block under `join: first` (the innermost, if several) `giver` is in a lane of
     /// and a run reading at `at` is outside of (BRUK-175): once another lane succeeds, Bruk stops
-    /// the one `giver` is in.
+    /// the one `giver` is in. Or one under `join: pick` (BRUK-178) that a run reading at `at` is in
+    /// none of the lanes of (after it, or in its `pick:` steps): it goes on once any lane
+    /// succeeds, and keeps only the lane it picks.
     fn stopped_before(&self, giver: Giver, at: ReadAt) -> Option<RegionId> {
         self.giver_lanes(giver)
             .into_iter()
             .rev()
             .map(|(block, _)| block)
-            .find(|&block| {
-                self.parallel_def(block)
-                    .is_some_and(|def| def.join == JoinMode::First)
-                    && !matches!(at, ReadAt::Node(node) if self.is_in(node, block))
-            })
+            .find(
+                |&block| match self.parallel_def(block).map(|def| def.join) {
+                    Some(JoinMode::First) => {
+                        !matches!(at, ReadAt::Node(node) if self.is_in(node, block))
+                    }
+                    Some(JoinMode::Pick) => !matches!(at, ReadAt::Node(node)
+                    if self.lanes_around(node).iter().any(|&(of, _)| of == block)),
+                    Some(JoinMode::All) | None => false,
+                },
+            )
     }
 
     /// Whether `giver` has always given its outputs by the time a run reads at `at`: every way a

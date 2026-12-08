@@ -1104,6 +1104,7 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
             SpineItem::Parallel {
                 block,
                 lanes,
+                pick,
                 on_merge_conflict,
                 on_failure,
             } => {
@@ -1111,6 +1112,9 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
                 spine = spine
                     .child(vertical_connector(18.0))
                     .child(parallel_container_card(doc, block, lanes, is_selected));
+                if !pick.is_empty() {
+                    spine = spine.child(pick_card(block, pick));
+                }
                 if !on_merge_conflict.is_empty() {
                     spine = spine.child(on_merge_conflict_card(block, on_merge_conflict));
                 }
@@ -1148,16 +1152,29 @@ fn on_failure_card(owner: &str, handler: &DiagramHandler) -> impl IntoElement {
     )
 }
 
+/// The `pick:` steps of the parallel block `block`, under it (BRUK-178): the steps that choose the
+/// lane it keeps once its lanes are done, and how the run goes on after them. Under another `join`
+/// than `pick` the card says they never run. The editor shows them as the workflow file has them;
+/// they are edited there.
+fn pick_card(block: &EditorParallelBlock, steps: &[DiagramItem]) -> impl IntoElement {
+    let then = match block.join {
+        JoinMode::Pick => "Then only the lane they named keeps its changes, and the run goes on.",
+        JoinMode::All | JoinMode::First => "They never run: only `join: pick` runs them.",
+    };
+    handler_card(&format!("wfe-pick-{}", block.id), "Pick", steps, then)
+}
+
 /// The `on_merge_conflict:` handler of the parallel block `block`, under it (BRUK-177): the steps
 /// that run once its lanes' changes conflict as it joins them, and how the run goes on after them.
-/// Under `join: first` nothing conflicts, and the card says they never run. The editor shows it as
-/// the workflow file has it; it is edited there.
+/// Under `join: first` and `join: pick` nothing conflicts, and the card says they never run. The
+/// editor shows it as the workflow file has it; it is edited there.
 fn on_merge_conflict_card(block: &EditorParallelBlock, steps: &[DiagramItem]) -> impl IntoElement {
     let then = match block.join {
         JoinMode::All => {
             "Then the run goes on once no conflict is left, and waits for you while one is."
         }
         JoinMode::First => "They never run: only the first lane's changes come in.",
+        JoinMode::Pick => "They never run: only the picked lane's changes come in.",
     };
     handler_card(
         &format!("wfe-on-merge-conflict-{}", block.id),
@@ -2616,6 +2633,11 @@ fn parallel_inspector(block_id: &str) -> impl IntoElement {
             JoinMode::First,
             "One lane succeeds",
             "Bruk stops the other lanes; the block fails only once every lane has.",
+        ),
+        (
+            JoinMode::Pick,
+            "A step picks one lane",
+            "Every lane runs; then the block's pick steps, in the workflow file, choose the one whose changes it keeps.",
         ),
     ] {
         let id_check = block_id.to_owned();

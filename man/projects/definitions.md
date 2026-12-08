@@ -161,7 +161,8 @@ bring in `{{ inputs.<name> }}` and what an earlier step gave:
 its composite's `outputs` instead (see [Composites](#composites)), a `module_step` also the
 outputs its type declares, an `approval_gate` also `choice` (see [Approval gates](#approval-gates)),
 a `branch` only `case` (see [Branches](#branches)), a `parallel` block `status`, `lanes`,
-`conflicts` and `conflicts.files` (see [Parallel blocks](#parallel-blocks)), and a `loop` or
+`conflicts` and `conflicts.files`, and `picked` under `join: pick` (see
+[Parallel blocks](#parallel-blocks)), and a `loop` or
 `set_issue_status` step gives nothing. An expression
 that names nothing becomes empty, and Validate warns about a `steps.<id>.<name>` that names no
 step the workflow runs itself (one inside a composite doesn't count) or an output that step
@@ -184,7 +185,7 @@ workflow that runs it.
 | `composite` | `uses`, `with` | Runs a composite, with `with` as its inputs. |
 | `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes` | Runs `steps` again (see below). |
 | `branch` | `cases`, `else` | Runs the steps of the first case whose conditions hold, or `else`'s (see [Branches](#branches)). |
-| `parallel` | `lanes`, `join`, `on_lane_failure`, `on_merge_conflict` | Runs its lanes' steps at once (see [Parallel blocks](#parallel-blocks)). |
+| `parallel` | `lanes`, `join`, `on_lane_failure`, `pick`, `on_merge_conflict` | Runs its lanes' steps at once (see [Parallel blocks](#parallel-blocks)). |
 | `comment_on_issue` | `body` | Comments on the run's issue. |
 | `set_issue_status` | `add_labels`, `remove_labels`, `status` | Changes the run's issue's labels, and its state in the tracker's own words (GitHub: `open`, `closed` or `not_planned`). |
 | `open_pull_request` | `title`, `body`, `draft` | Opens a pull request from the run's branch, titled with the workflow's name and run number when `title` is empty; `draft` goes over Project Settings' **Open pull requests as drafts by default**. Its output is the pull request's address. |
@@ -232,7 +233,10 @@ note with their answer. Unless it says otherwise, it offers **Approve** and **Re
       - { id: myself, label: I'll resolve it }
 ```
 
-A gate whose choices have an id that isn't one, the same id twice or no label doesn't load. **Stop
+A gate whose choices have an id that isn't one, the same id twice or no label doesn't load. In a
+parallel block's `pick:` steps, `choices: lanes` offers **Keep <lane>** for each of the block's
+lanes that succeeded instead, by the lane's id, each with the files it changed (see
+[Parallel blocks](#parallel-blocks)); Validate refuses it anywhere else. **Stop
 Run** is always offered too. Once answered, a gate gives `choice` (`approve`, `request_changes` or
 the id of the choice picked), `output` (the note, empty without one), and `exit_code` (1 for
 Request Changes, 0 otherwise); the steps after it read them as `{{ steps.<id>.choice }}` and so on,
@@ -310,11 +314,12 @@ it once it's done:
           - { kind: agent_task, id: review, name: Review, agent: reviewer, prompt: Review the change }
 ```
 
-`join` says when it's done: `all` (unless set) once every lane is, and `first` once one lane
-succeeds, when Bruk stops the others. Under `all`, a lane that fails fails the block, and
-`on_lane_failure` says what happens to the other lanes then: `cancel` (unless set) stops them at
-once, and `wait` lets them finish first. Under `first`, the block fails only once every lane has,
-and a block that sets `on_lane_failure` doesn't load. A lane's `id` follows the rule for a case's
+`join` says when it's done: `all` (unless set) once every lane is, `first` once one lane
+succeeds, when Bruk stops the others, and `pick` once every lane is and its `pick:` steps have
+chosen the one lane whose changes it keeps (see below). Under `all`, a lane that fails fails the
+block, and `on_lane_failure` says what happens to the other lanes then: `cancel` (unless set)
+stops them at once, and `wait` lets them finish first. Under `first` and `pick`, the block fails
+only once every lane has, and a block that sets `on_lane_failure` doesn't load. A lane's `id` follows the rule for a case's
 and needs only be unique in its block; a block with no lanes, a lane without an id or two lanes with
 the same id don't load. Blocks nest anywhere: in a loop, a case, a composite or another block's
 lane.
@@ -332,7 +337,8 @@ run's files of its own: a worktree of the run's repository in the run's folder
 changes and files git doesn't track included. On a Mac whose disk can clone files, the copy costs
 no space until a file changes. When the block is done, what the lanes it keeps changed comes into
 the run's files, in the order the block lists them: every lane's under `join: all`, once every lane
-succeeded, and only the winner's under `join: first`; a block that fails brings in none. Nothing
+succeeded, only the winner's under `join: first`, and only the picked lane's under `join: pick`,
+once its `pick:` steps have picked it; a block that fails brings in none. Nothing
 is committed, and the run's branch and git index stay as they were. Lanes whose changes conflict
 go to the block's `on_merge_conflict:` steps (see below), or without them hold the run as **Merge
 conflict** (see [Held runs](../workflows/held-runs.md#merge-conflicts)), and Validate warns about a
@@ -354,14 +360,17 @@ for each lane (`lint: ok, no files changed`, or `claude: ok, 3 files changed (+1
 src/db.ts, tests/db.test.ts`), with its last output under it. It gives `conflicts`, a line for each
 file its lanes' changes conflicted in with the lanes that changed it (`src/app.ts (lint, test)`),
 and `conflicts.files`, those files' paths alone, one to a line, for a shell step to read; both are
-empty when nothing conflicted. For each lane it gives `lanes.<lane>.status` (`ok`, `failed` or
+empty when nothing conflicted. Under `join: pick` it gives `picked`, the id of the lane its
+`pick:` steps picked. For each lane it gives `lanes.<lane>.status` (`ok`, `failed` or
 `stopped`) and `lanes.<lane>.output`, its last step's output, as well as `.changes`, what it
 changed as in that line (the first ten files, then how many more), and `.diff`, its whole diff
 from where the block started. A loop's
 `exit_conditions` and a branch's conditions can test `lanes.<lane>.status`. The steps after the
 block also read its lanes' steps, but a step in a lane can't read one in another lane of its block,
 which runs at the same time: Validate reports it. It warns about a step after a `first` block that
-reads a step of one of its lanes, which may have been stopped.
+reads a step of one of its lanes, which may have been stopped, and about a step after a `pick`
+block, or in its `pick:` steps, that does, as that lane may have failed first and isn't kept
+unless it's picked: read the block's `lanes.<lane>` fields instead.
 
 A step that fails in a lane fails its lane, unless an `on_failure:` inside the lane takes the
 failure; the block then fails as `join` says, and its own `on_failure:` takes that (see below). A run
@@ -397,9 +406,48 @@ whose `status` is then `failed`: its `on_failure:` takes the failure, or it goes
 run's error naming both ("parallel block 'Checks' had a merge conflict, and its on_merge_conflict
 step 'Resolve the conflict' failed: …"). They are steps of the workflow, so their ids are unique
 among its steps, and a step with the id of one of the block's lanes doesn't load. Under
-`join: first` only the winner's changes come in, so nothing conflicts, and Validate warns that they
-never run. See [When lanes conflict](../workflows/README.md#when-lanes-conflict) for ways to use
-them.
+`join: first` only the winner's changes come in, and under `join: pick` only the picked lane's, so
+nothing conflicts, and Validate warns that they never run. See
+[When lanes conflict](../workflows/README.md#when-lanes-conflict) for ways to use them.
+
+`pick:` lists the steps of a `join: pick` block that choose the lane whose changes it keeps, once
+every lane has finished and one of them succeeded:
+
+```yaml
+  - kind: parallel
+    id: attempts
+    name: Two attempts
+    join: pick
+    lanes:
+      - id: claude
+        steps:
+          - { kind: agent_task, id: claude_fix, name: Fix (Claude), provider: claude, prompt: Fix the bug }
+      - id: codex
+        steps:
+          - { kind: agent_task, id: codex_fix, name: Fix (Codex), provider: codex, prompt: Fix the bug }
+    pick:
+      - kind: approval_gate
+        id: choose
+        name: Choose a fix
+        prompt: "Which fix should the run keep? {{ steps.attempts.lanes }}"
+        choices: lanes
+```
+
+They run one after another in the run's files as they were when the block started, as no lane's
+changes have come in yet, and read what the block gives: its `lanes`, and each lane's `status`,
+`output`, `changes` and `diff`. The last of them names the lane: an approval gate with
+`choices: lanes` by the choice a person picks, or an agent or shell step by its output, its reply
+or what it printed, trimmed, which is to be a lane's id. Only the changes of the lane it names come
+in, and the block gives its id as `picked` and `status` `ok`; the other lanes bring nothing in, and
+their copies stay until the run ends. Only a lane that succeeded can be picked: a name that isn't
+one fails the block, whose `status` is then `failed`, as does a `pick:` step that fails, and when
+every lane fails, the block fails without them running; its `on_failure:` takes the failure, or it
+goes on outwards. When the `pick:` steps changed the run's files themselves in ways that conflict
+with the picked lane's changes, the run is held as **Merge conflict**. They are steps of the
+workflow, so their ids are unique among its steps, and a step with the id of one of the block's
+lanes doesn't load. Validate refuses a `pick` block without them, or whose last one can't name a
+lane, and warns that they never run under another `join`. See
+[Picking a lane](../workflows/README.md#picking-a-lane) for ways to use them.
 
 ### When a step fails
 

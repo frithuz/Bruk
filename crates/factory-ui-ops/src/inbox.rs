@@ -1547,42 +1547,11 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
 
     let mut files_list = view().gap(px(6.0));
     for file in &detail.files {
-        files_list = files_list.child(
-            view()
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(7.0))
-                .bg(palette::subtle_surface_bg())
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(file.path.clone())
-                        .app_class("font-mono")
-                        .text_size(px(12.0))
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(format!("+{}", file.additions))
-                                .app_class("font-mono")
-                                .text_size(px(11.5))
-                                .tabular_nums()
-                                .text_color(palette::diff_add_text()),
-                        )
-                        .child(
-                            text(format!("-{}", file.deletions))
-                                .app_class("font-mono")
-                                .text_size(px(11.5))
-                                .tabular_nums()
-                                .text_color(palette::diff_del_text()),
-                        ),
-                ),
-        );
+        files_list = files_list.child(review_file_row(
+            &file.path,
+            u64::from(file.additions),
+            u64::from(file.deletions),
+        ));
     }
 
     let summary_card = view()
@@ -1666,6 +1635,41 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
     } else {
         "(sent with your choice, optional)"
     };
+    // A gate that offers a parallel block's lanes (BRUK-178) shows what each would keep.
+    let lane_choices = detail
+        .choices
+        .iter()
+        .any(|choice| !choice.files.is_empty())
+        .then(|| {
+            let mut lanes = view().gap(px(12.0));
+            for choice in &detail.choices {
+                let mut files = view()
+                    .test_id(&format!("inbox-gate-choice-files-{}", choice.id))
+                    .gap(px(6.0))
+                    .child(
+                        text(choice.label.clone())
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_primary()),
+                    );
+                if choice.files.is_empty() {
+                    files = files.child(
+                        text("No files changed")
+                            .text_size(px(12.0))
+                            .text_color(palette::text_muted()),
+                    );
+                }
+                for file in &choice.files {
+                    files = files.child(review_file_row(
+                        &file.path,
+                        file.additions as u64,
+                        file.deletions as u64,
+                    ));
+                }
+                lanes = lanes.child(files);
+            }
+            lanes
+        });
 
     let actions = view()
         .flex_row()
@@ -1698,12 +1702,51 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
     view()
         .gap(px(16.0))
         .child(summary_card)
+        .child(lane_choices)
         .child(actions)
         .child(note_to_agent_section(
             note_label,
             &req.note_placeholder,
             note_draft,
         ))
+}
+
+/// A file a review shows: its path, and how many lines it gained and lost.
+fn review_file_row(path: &str, additions: u64, deletions: u64) -> impl IntoElement + use<> {
+    view()
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(7.0))
+        .bg(palette::subtle_surface_bg())
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            text(path.to_owned())
+                .app_class("font-mono")
+                .text_size(px(12.0))
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(format!("+{additions}"))
+                        .app_class("font-mono")
+                        .text_size(px(11.5))
+                        .tabular_nums()
+                        .text_color(palette::diff_add_text()),
+                )
+                .child(
+                    text(format!("-{deletions}"))
+                        .app_class("font-mono")
+                        .text_size(px(11.5))
+                        .tabular_nums()
+                        .text_color(palette::diff_del_text()),
+                ),
+        )
 }
 
 /// A button that answers a review: the main one filled, the others outlined.

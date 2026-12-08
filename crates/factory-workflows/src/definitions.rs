@@ -954,8 +954,9 @@ impl BranchNodeDef {
     }
 }
 
-/// When a parallel block is done (BRUK-175): once every lane has finished (`all`), or once one
-/// lane succeeds (`first`), when Bruk stops the others.
+/// When a parallel block is done (BRUK-175): once every lane has finished (`all`), once one
+/// lane succeeds (`first`), when Bruk stops the others, or once every lane has finished and its
+/// `pick:` steps chose one (`pick`, BRUK-178).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JoinMode {
@@ -964,6 +965,10 @@ pub enum JoinMode {
     All,
     /// Done once one lane succeeds, when Bruk stops the others; it fails when every lane fails.
     First,
+    /// Done once every lane has finished and its `pick:` steps named one of those that succeeded,
+    /// whose changes alone it keeps (BRUK-178); it fails when every lane fails, or when the pick
+    /// names no lane that succeeded.
+    Pick,
 }
 
 impl JoinMode {
@@ -972,6 +977,7 @@ impl JoinMode {
         match self {
             Self::All => "all",
             Self::First => "first",
+            Self::Pick => "pick",
         }
     }
 }
@@ -1029,6 +1035,14 @@ pub struct ParallelNodeDef {
     pub on_lane_failure: Option<LaneFailure>,
     #[serde(default)]
     pub lanes: Vec<LaneDef>,
+    /// What runs once every lane has finished, under `join: pick` (BRUK-178), when one of them
+    /// succeeded: steps that choose the lane whose changes the block keeps, reading
+    /// `{{ steps.<block>.lanes }}` and each lane's fields. The last of them names it: an approval
+    /// gate written `choices: lanes` by the choice a person picks, or an agent or shell step by its
+    /// output, trimmed ([`Self::pick_output`]). They work in the directory the block works in, which
+    /// no lane changed. Validate warns about them under any other `join`, where they never run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pick: Vec<WorkflowNodeDef>,
     /// What runs once its lanes' changes conflict as its join brings them in (BRUK-177), under
     /// `join: all`: steps that resolve the conflicts, or have a person or an agent do so, in the
     /// directory the changes went into, conflict markers included. Once they're done, the run goes
@@ -1051,6 +1065,15 @@ impl ParallelNodeDef {
     /// The place (from 0) of its lane `id`.
     pub fn lane_index(&self, id: &str) -> Option<usize> {
         self.lanes.iter().position(|lane| lane.id == id)
+    }
+
+    /// What names the lane its `pick:` steps keep (BRUK-178), as `<step>.<field>`: the `choice`
+    /// of the last of them when it's an approval gate written `choices: lanes`, or the `output`
+    /// of an agent or shell step, its reply or what it printed, read trimmed. `None` when it has
+    /// no `pick:` steps, or they end with another step, which can't name a lane (Validate refuses
+    /// both under `join: pick`).
+    pub fn pick_output(&self) -> Option<String> {
+        self.pick.last()?.lane_output()
     }
 }
 
@@ -1215,12 +1238,106 @@ pub struct ApprovalGateStepDef {
     pub prompt: String,
     /// Its own choices, offered in place of Approve and Request Changes; none offers those two.
     /// Each choice's id is an identifier no other of its choices has, and each has a label
-    /// ([`invalid_gate_choices`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub choices: Vec<GateChoice>,
+    /// ([`invalid_gate_choices`]). Written `choices: lanes` in a parallel block's `pick:` steps
+    /// (BRUK-178), it offers one for each of the block's lanes that succeeded instead.
+    #[serde(default, skip_serializing_if = "GateChoices::is_none")]
+    pub choices: GateChoices,
     /// What runs once it fails, and how the run goes on after that (BRUK-170).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<FailureHandlerDef>,
+}
+
+/// What an approval gate offers in place of Approve and Request Changes: its own choices
+/// (BRUK-171), none for a gate that offers those two, or, written `choices: lanes` in a parallel
+/// block's `pick:` steps (BRUK-178), one for each of the block's lanes that succeeded, which Bruk
+/// works out as the gate opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateChoices {
+    /// The gate's own, as the workflow lists them.
+    Listed(Vec<GateChoice>),
+    /// One for each lane that succeeded of the parallel block whose `pick:` steps the gate is in.
+    Lanes,
+}
+
+/// How a workflow writes [`GateChoices::Lanes`].
+pub const LANES_CHOICES: &str = "lanes";
+
+impl Default for GateChoices {
+    fn default() -> Self {
+        Self::Listed(Vec::new())
+    }
+}
+
+impl From<Vec<GateChoice>> for GateChoices {
+    fn from(choices: Vec<GateChoice>) -> Self {
+        Self::Listed(choices)
+    }
+}
+
+impl GateChoices {
+    /// The gate's own choices; none for one written `choices: lanes`, whose come from its block.
+    pub fn listed(&self) -> &[GateChoice] {
+        match self {
+            Self::Listed(choices) => choices,
+            Self::Lanes => &[],
+        }
+    }
+
+    /// Whether it is written `choices: lanes`.
+    pub fn is_lanes(&self) -> bool {
+        matches!(self, Self::Lanes)
+    }
+
+    /// Whether the gate offers Approve and Request Changes: it lists no choices of its own.
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::Listed(choices) if choices.is_empty())
+    }
+}
+
+impl Serialize for GateChoices {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Listed(choices) => choices.serialize(serializer),
+            Self::Lanes => serializer.serialize_str(LANES_CHOICES),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GateChoices {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChoicesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ChoicesVisitor {
+            type Value = GateChoices;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a list of `{ id, label }` choices, or `lanes`")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                Vec::<GateChoice>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(GateChoices::Listed)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value == LANES_CHOICES {
+                    return Ok(GateChoices::Lanes);
+                }
+                Err(E::custom(format!(
+                    "`choices: {value}` isn't a list of `{{ id, label }}` choices, or `lanes` (a parallel block's lanes, in its `pick:` steps)"
+                )))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(GateChoices::default())
+            }
+        }
+
+        deserializer.deserialize_any(ChoicesVisitor)
+    }
 }
 
 /// Invocation of a reusable composite subgraph.
@@ -1515,15 +1632,33 @@ impl WorkflowNodeDef {
         lists
     }
 
+    /// What names a lane, as `<step>.<field>`, when it is the last of a parallel block's `pick:`
+    /// steps (BRUK-178): an approval gate written `choices: lanes` by its `choice`, an agent or
+    /// shell step by its `output`, read trimmed; `None` for any other step, which can't.
+    pub fn lane_output(&self) -> Option<String> {
+        match self {
+            Self::ApprovalGate(gate) if gate.choices.is_lanes() => {
+                Some(format!("{}.{}", gate.id, crate::graph::GATE_CHOICE_OUTPUT))
+            }
+            Self::AgentTask(AgentTaskStepDef { id, .. })
+            | Self::ShellCommand(ShellCommandStepDef { id, .. }) => Some(format!("{id}.output")),
+            _ => None,
+        }
+    }
+
     /// The lists of steps that run only once something happens to it, in the order they come: a
-    /// parallel block's `on_merge_conflict:` steps (BRUK-177), once its lanes' changes conflict,
-    /// then its `on_failure:` steps, once it fails. They render in the template scope it is in.
+    /// parallel block's `pick:` steps (BRUK-178), once its lanes are done, its
+    /// `on_merge_conflict:` steps (BRUK-177), once its lanes' changes conflict, then its
+    /// `on_failure:` steps, once it fails. They render in the template scope it is in.
     pub fn handler_step_lists(&self) -> Vec<&[WorkflowNodeDef]> {
         let mut lists = Vec::new();
-        if let Self::Parallel(block) = self
-            && !block.on_merge_conflict.is_empty()
-        {
-            lists.push(block.on_merge_conflict.as_slice());
+        if let Self::Parallel(block) = self {
+            if !block.pick.is_empty() {
+                lists.push(block.pick.as_slice());
+            }
+            if !block.on_merge_conflict.is_empty() {
+                lists.push(block.on_merge_conflict.as_slice());
+            }
         }
         if let Some(handler) = self.on_failure() {
             lists.push(handler.steps.as_slice());
@@ -3886,25 +4021,32 @@ fn check_module_steps(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
 
 /// What's wrong with the `choices:` of the approval gates in `nodes`, inside loops and
 /// `on_failure:` handlers too (BRUK-171), as `(step id, why)`, in order: a choice whose id isn't
-/// an identifier by [`validate_identifier`]'s rule, an id two of one gate's choices share, and a
-/// choice with no label to show.
+/// an identifier by [`validate_identifier`]'s rule, an id two of one gate's choices share, a
+/// choice with no label to show, and one with `files`, which Bruk fills in itself for a lane's
+/// choice (BRUK-178).
 pub fn invalid_gate_choices(nodes: &[WorkflowNodeDef]) -> Vec<(&str, String)> {
     fn walk<'a>(nodes: &'a [WorkflowNodeDef], invalid: &mut Vec<(&'a str, String)>) {
         for node in nodes {
             if let WorkflowNodeDef::ApprovalGate(gate) = node {
-                for (index, choice) in gate.choices.iter().enumerate() {
+                let choices = gate.choices.listed();
+                for (index, choice) in choices.iter().enumerate() {
                     let reason = if validate_identifier(&choice.id).is_err() {
                         format!(
                             "has a choice whose id '{}' isn't lowercase letters, digits, '-' or '_'",
                             choice.id
                         )
-                    } else if gate.choices[..index]
+                    } else if choices[..index]
                         .iter()
                         .any(|earlier| earlier.id == choice.id)
                     {
                         format!("has more than one choice with the id '{}'", choice.id)
                     } else if choice.label.trim().is_empty() {
                         format!("has a choice '{}' with no label", choice.id)
+                    } else if !choice.files.is_empty() {
+                        format!(
+                            "has a choice '{}' with `files`, which Bruk fills in itself for a lane's choice",
+                            choice.id
+                        )
                     } else {
                         continue;
                     };
@@ -3986,9 +4128,9 @@ fn check_branch_cases(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
 /// What's wrong with the parallel blocks in `nodes`, inside other blocks and `on_failure:`
 /// handlers too (BRUK-175), as `(step id, why)`, in order: `on_lane_failure` under a `join` other
 /// than `all`, a lane with no id, a lane whose id isn't an identifier by
-/// [`validate_identifier`]'s rule, an id two of one block's lanes share, and an `on_merge_conflict:`
-/// step with a lane's id (BRUK-177), whose path would be the lane's. A lane's id needs only be
-/// unique within its block, as a branch's case ids are.
+/// [`validate_identifier`]'s rule, an id two of one block's lanes share, and a `pick:` (BRUK-178)
+/// or `on_merge_conflict:` step (BRUK-177) with a lane's id, whose path would be the lane's. A
+/// lane's id needs only be unique within its block, as a branch's case ids are.
 pub fn invalid_parallel_blocks(nodes: &[WorkflowNodeDef]) -> Vec<(&str, String)> {
     fn walk<'a>(nodes: &'a [WorkflowNodeDef], invalid: &mut Vec<(&'a str, String)>) {
         for node in nodes {
@@ -4021,15 +4163,21 @@ pub fn invalid_parallel_blocks(nodes: &[WorkflowNodeDef]) -> Vec<(&str, String)>
                     };
                     invalid.push((&block.id, reason));
                 }
-                for step in &block.on_merge_conflict {
-                    let id = step.id();
-                    if block.lane_index(id).is_some() {
-                        invalid.push((
-                            &block.id,
-                            format!(
-                                "has an `on_merge_conflict:` step with the id '{id}', which one of its lanes has too: give the step another"
-                            ),
-                        ));
+                let handlers = [
+                    ("a `pick:`", &block.pick),
+                    ("an `on_merge_conflict:`", &block.on_merge_conflict),
+                ];
+                for (key, steps) in handlers {
+                    for step in steps {
+                        let id = step.id();
+                        if block.lane_index(id).is_some() {
+                            invalid.push((
+                                &block.id,
+                                format!(
+                                    "has {key} step with the id '{id}', which one of its lanes has too: give the step another"
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -6054,15 +6202,17 @@ mod tests {
             panic!("expected a gate, got {:?}", workflow.nodes[0]);
         };
         assert_eq!(
-            gate.choices,
+            gate.choices.listed(),
             [
                 GateChoice {
                     id: "agent".to_owned(),
                     label: "Send to an agent".to_owned(),
+                    files: Vec::new(),
                 },
                 GateChoice {
                     id: "myself".to_owned(),
                     label: "I'll resolve it".to_owned(),
+                    files: Vec::new(),
                 },
             ]
         );
@@ -6084,6 +6234,10 @@ mod tests {
             (
                 "[{ id: again, label: ' ' }]",
                 "has a choice 'again' with no label",
+            ),
+            (
+                "[{ id: again, label: Again, files: [{ path: a.ts }] }]",
+                "has a choice 'again' with `files`, which Bruk fills in itself for a lane's choice",
             ),
         ] {
             let raw = format!(
@@ -6109,6 +6263,37 @@ mod tests {
             WorkflowDef::parse_yaml("wf", unlabelled, DefinitionOrigin::BuiltIn, "wf.yaml"),
             Err(CatalogError::YamlParse { .. })
         ));
+    }
+
+    /// A gate written `choices: lanes` (BRUK-178) loads as one that offers its block's lanes, and
+    /// is written back the same way; any other word in place of the list doesn't load.
+    #[test]
+    fn an_approval_gate_can_offer_its_blocks_lanes() {
+        let raw = "id: wf\nname: Wf\nsteps:\n  - { kind: approval_gate, id: choose, name: Choose, choices: lanes }\n";
+        let workflow =
+            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        let WorkflowNodeDef::ApprovalGate(gate) = &workflow.nodes[0] else {
+            panic!("expected a gate, got {:?}", workflow.nodes[0]);
+        };
+        assert_eq!(gate.choices, GateChoices::Lanes);
+        assert!(gate.choices.is_lanes() && gate.choices.listed().is_empty());
+        let yaml = workflow.to_yaml().unwrap();
+        assert!(yaml.contains("choices: lanes"), "{yaml}");
+        let reparsed =
+            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        assert_eq!(reparsed, workflow);
+
+        let other = raw.replace("choices: lanes", "choices: branches");
+        let refused = WorkflowDef::parse_yaml("wf", &other, DefinitionOrigin::BuiltIn, "wf.yaml");
+        assert!(
+            matches!(&refused, Err(CatalogError::YamlParse { .. })),
+            "{refused:?}"
+        );
+        assert!(
+            refused.unwrap_err().to_string().contains(
+                "`choices: branches` isn't a list of `{ id, label }` choices, or `lanes`"
+            ),
+        );
     }
 
     /// A branch's cases load with their ids, conditions (all of them, or `any:`) and steps, and

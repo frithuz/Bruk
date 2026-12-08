@@ -36,15 +36,18 @@ use factory_types::{
     ProjectSandboxMode, ProviderLabel, SubagentEnd, SubagentStatus,
 };
 use factory_workflows::{
-    definitions::{BrukCatalog, LoopNodeDef, WorkflowDef, WorkflowNodeDef},
+    definitions::{
+        ApprovalGateStepDef, BrukCatalog, GateChoices, JoinMode, LoopNodeDef, WorkflowDef,
+        WorkflowNodeDef,
+    },
     graph::{
-        GraphProblem, NodeId, NodeKind, RegionId, RegionKind, WorkflowDiagram, WorkflowGraph,
-        lane_writer, step_actor_badge,
+        GraphProblem, LANES_OUTPUT, NodeId, NodeKind, RegionId, RegionKind, WorkflowDiagram,
+        WorkflowGraph, lane_writer, step_actor_badge,
     },
     node_path::NodePath,
     run_hold::{
-        AgentStepRef, GateAnswer, HeldStep, LaneCopy, MergeConflict, RunPosition, RunResume,
-        StepAgent, StepAgentDefaults, StepSettingsChange, definite_agent_steps,
+        AgentStepRef, GateAnswer, HeldStep, LaneCopy, LaneStatus, MergeConflict, RunPosition,
+        RunResume, StepAgent, StepAgentDefaults, StepSettingsChange, definite_agent_steps,
         definite_agent_steps_from_start,
     },
     run_status::{RunHold, RunStatusEvent},
@@ -70,7 +73,7 @@ mod steps;
 pub use git::collect_git_diffs;
 use git::{RunDiffBase, run_git};
 pub use lanes::{conflicts_left, keep_lane_version, remove_lane_copies};
-use scheduler::{AttemptStart, Ending, LaneMerge, Schedule, Skip, Start, StepEnd};
+use scheduler::{AttemptStart, Ending, LaneMerge, Picked, Schedule, Skip, Start, StepEnd};
 use steps::{LaneScope, RunUsageTotals, Step, StepEnv, StepInput, StepOutput, StepResult};
 
 pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, PromptSettled};
@@ -2223,7 +2226,8 @@ impl<'a> GraphRun<'a> {
     /// it starts next (each in a writing lane with its lane's copy of the run's files, BRUK-176)
     /// and the lanes that ended, then settles the run's parallel blocks. The joins it came back to
     /// from `on_merge_conflict:` steps (BRUK-177) go on after their blocks once no conflict is
-    /// left, or hold the run.
+    /// left, or hold the run; those it came back to from `pick:` steps (BRUK-178) bring the lane
+    /// they named in, and go on after their blocks.
     fn take(&mut self, schedule: Schedule) {
         let Schedule {
             attempts,
@@ -2233,6 +2237,7 @@ impl<'a> GraphRun<'a> {
             skipped,
             ended,
             checked,
+            picked,
         } = schedule;
         self.on_the_way(attempts, notices, skipped, end, &start);
         self.give_copies(&mut start);
@@ -2241,6 +2246,9 @@ impl<'a> GraphRun<'a> {
         self.settle();
         for position in checked {
             self.go_past_conflict(position);
+        }
+        for pick in picked {
+            self.keep_picked(pick);
         }
     }
 
@@ -2312,6 +2320,7 @@ impl<'a> GraphRun<'a> {
             }
         }
         let mut checked = Vec::new();
+        let mut picked = Vec::new();
         for joined in settled.joined {
             let Schedule {
                 attempts,
@@ -2319,10 +2328,12 @@ impl<'a> GraphRun<'a> {
                 skipped,
                 end,
                 checked: done,
+                picked: chosen,
                 ..
             } = joined;
             self.on_the_way(attempts, notices, skipped, end, &[]);
             checked.extend(done);
+            picked.extend(chosen);
         }
         for position in settled.held {
             if let Some(conflict) = position.conflict.clone() {
@@ -2331,6 +2342,9 @@ impl<'a> GraphRun<'a> {
         }
         for position in checked {
             self.go_past_conflict(position);
+        }
+        for pick in picked {
+            self.keep_picked(pick);
         }
     }
 
@@ -2437,9 +2451,21 @@ impl<'a> GraphRun<'a> {
                 start: copy.start.clone(),
             });
         }
+        // A gate in a `join: pick` block's `pick:` steps written `choices: lanes` offers the
+        // block's lanes that succeeded (BRUK-178).
+        let lane_gate = match step {
+            WorkflowNodeDef::ApprovalGate(gate) if gate.choices.is_lanes() => {
+                Some(WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
+                    choices: GateChoices::Listed(self.lane_choices(&position)),
+                    ..gate.clone()
+                }))
+            }
+            _ => None,
+        };
         let template = position.scope().clone();
         let done_tx = done_tx.clone();
         scope.spawn(move || {
+            let step = lane_gate.as_ref().unwrap_or(step);
             let input = StepInput {
                 index,
                 path,
@@ -2740,6 +2766,36 @@ impl<'a> GraphRun<'a> {
         }
     }
 
+    /// The choices a gate written `choices: lanes` offers at `position`, in the `pick:` steps of
+    /// the innermost `join: pick` parallel block it is in (BRUK-178): one for each of the block's
+    /// lanes that succeeded, in lane order, by the lane's id, labelled `Keep <lane>`, with the files
+    /// it changed, as its `diff` has them, each with how many lines it gained and lost.
+    fn lane_choices(&self, position: &RunPosition) -> Vec<GateChoice> {
+        let Some(pick) = position.picking.last() else {
+            return Vec::new();
+        };
+        let block = pick.block.id().unwrap_or_default();
+        let outputs = &position.scope().step_outputs;
+        pick.lanes
+            .iter()
+            .map(|lane| {
+                let diff = outputs
+                    .get(&format!("{block}.{LANES_OUTPUT}.{lane}.diff"))
+                    .map_or("", String::as_str);
+                let mut files: Vec<DiffFileChange> = parse_unified_diff(diff)
+                    .iter()
+                    .map(DiffFileChange::without_contents)
+                    .collect();
+                self.env.redactor.redact_diffs(&mut files);
+                GateChoice {
+                    id: lane.clone(),
+                    label: format!("Keep {lane}"),
+                    files,
+                }
+            })
+            .collect()
+    }
+
     /// The directory the step at `position` works in: the copy of the innermost writing lane it is
     /// in (BRUK-176), else the run's.
     fn dir_of(&self, position: &RunPosition) -> PathBuf {
@@ -2888,6 +2944,9 @@ impl<'a> GraphRun<'a> {
     /// order, and lets their copies go. A kept lane's change to the agents' settings that nobody
     /// has kept or undone comes along, to hold the run before its next agent step after the
     /// block; a lane that isn't kept brings nothing in, and its copy stays until the run ends.
+    /// Under `join: pick` (BRUK-178) no lane is kept yet: the lanes that succeeded keep their copies
+    /// and their changes to the agents' settings until the block's `pick:` steps name one
+    /// ([`Self::keep_picked`]).
     fn merge_lanes(&mut self, block: RegionId, lanes: &[RunPosition], kept: &[usize]) -> LaneMerge {
         let graph = self.graph;
         let mut merge = LaneMerge::default();
@@ -2998,10 +3057,18 @@ impl<'a> GraphRun<'a> {
         );
         drop(keeps);
         let merged_in = merge.error.is_none();
+        let picks = def.join == JoinMode::Pick;
         for (at, entry) in taken.into_iter().enumerate() {
             let Some((copy, _, _)) = entry else {
                 continue;
             };
+            let succeeded = lanes[at]
+                .lane_end
+                .as_ref()
+                .is_some_and(|end| end.status == LaneStatus::Ok);
+            if picks && succeeded {
+                continue;
+            }
             let change = self.pending_settings.remove(&copy.dir);
             if merged_in && kept.contains(&at) {
                 if let Some(mut change) = change {
@@ -3013,6 +3080,75 @@ impl<'a> GraphRun<'a> {
             }
         }
         merge
+    }
+
+    /// Brings in the changes of the lane a `join: pick` parallel block's `pick:` steps named
+    /// (BRUK-178), at the block's join (`position`): merges what it changed in its copy into the
+    /// directory the block works in and lets its copy go, its change to the agents' settings that
+    /// nobody has kept or undone coming along, as a kept lane's does. A lane that changed nothing
+    /// brings nothing. The other lanes bring nothing in: their changes to the agents' settings go,
+    /// and their copies stay until the run ends. Then the run goes on after the block
+    /// ([`scheduler::past_pick`]), fails it when the changes couldn't be brought in, or is held
+    /// there when they conflict with what the `pick:` steps changed.
+    fn keep_picked(&mut self, picked: Picked) {
+        let Picked {
+            mut position,
+            pick,
+            lane,
+        } = picked;
+        let parent = self.dir_of(&position);
+        let block_name = self.block_name(&pick.block);
+        let mut conflict = None;
+        let mut error = None;
+        for copy in &pick.copies {
+            if copy.lane != lane {
+                self.pending_settings.remove(&copy.dir);
+                continue;
+            }
+            let merged = lanes::tree_of(&copy.dir, &self.scratch(&copy.dir, "index"), &copy.links)
+                .and_then(|tree| {
+                    let changes = lanes::changes_between(&copy.dir, &copy.start, &tree)?;
+                    let kept = lanes::KeptLane {
+                        lane: &copy.lane,
+                        tree: &tree,
+                        paths: &changes.paths,
+                    };
+                    lanes::merge_into(
+                        &parent,
+                        &copy.start,
+                        &[kept],
+                        &block_name,
+                        &self.scratch(&parent, "merge-index"),
+                        &self.runtime_root.join("merge-files"),
+                    )
+                });
+            let change = self.pending_settings.remove(&copy.dir);
+            match merged {
+                Ok(found) => {
+                    conflict = found;
+                    if let Some(mut change) = change {
+                        change.dir = (parent != self.env.working_dir).then(|| parent.clone());
+                        self.keep_settings_change(change, parent.clone());
+                    }
+                    lanes::remove_copy(&copy.dir);
+                    self.left_copies.retain(|dir| *dir != copy.dir);
+                }
+                Err(err) => error = Some(err),
+            }
+        }
+        log::info!(
+            "workflow.lane.picked run_id={} block={} lane={lane} conflict={} error={:?}",
+            self.env.request.run_id,
+            pick.block,
+            conflict.is_some(),
+            error,
+        );
+        if let Some(conflict) = conflict {
+            position.conflict = Some(conflict.clone());
+            self.hold_at_conflict(position, conflict);
+            return;
+        }
+        self.take(scheduler::past_pick(self.graph, position, error));
     }
 
     /// Goes on from the join of a parallel block a held run was held at for a merge conflict
@@ -3538,7 +3674,8 @@ fn loop_max_attempts(graph: &WorkflowGraph, region: RegionId) -> u32 {
         | RegionKind::Case { .. }
         | RegionKind::Parallel { .. }
         | RegionKind::Lane { .. }
-        | RegionKind::ConflictHandler => 1,
+        | RegionKind::ConflictHandler
+        | RegionKind::PickHandler => 1,
     }
 }
 
@@ -4522,6 +4659,7 @@ mod tests {
                             actor_badge: "Claude".to_owned(),
                             on_failure: None,
                         })]],
+                        pick: Vec::new(),
                         on_merge_conflict: Vec::new(),
                         on_failure: Some(DiagramHandler {
                             steps: Vec::new(),
@@ -4977,7 +5115,7 @@ mod tests {
                 branch_name: "bruk/fix".to_owned(),
                 base_branch: "main".to_owned(),
                 diff_summary: Vec::new(),
-                choices: Vec::new(),
+                choices: Default::default(),
             },
             RunnerEvent::RunResumed {
                 step_index: 1,
@@ -5221,10 +5359,12 @@ mod tests {
             GateChoice {
                 id: "again".to_owned(),
                 label: "Another round".to_owned(),
+                files: Vec::new(),
             },
             GateChoice {
                 id: "done".to_owned(),
                 label: "Done".to_owned(),
+                files: Vec::new(),
             },
         ];
         let req = tool_only_request(
@@ -5250,7 +5390,7 @@ mod tests {
                             id: "decide".to_owned(),
                             name: "Decide".to_owned(),
                             prompt: "Another round?".to_owned(),
-                            choices: choices.clone(),
+                            choices: choices.clone().into(),
                             on_failure: None,
                         }),
                     ],
@@ -5358,7 +5498,7 @@ mod tests {
                             id: "review".to_owned(),
                             name: "Review".to_owned(),
                             prompt: "Review the diff.".to_owned(),
-                            choices: Vec::new(),
+                            choices: Default::default(),
                             on_failure: None,
                         }),
                     ],
@@ -5925,7 +6065,7 @@ mod tests {
                     id: "review".to_owned(),
                     name: "Review".to_owned(),
                     prompt: "Go on?".to_owned(),
-                    choices: Vec::new(),
+                    choices: Default::default(),
                     on_failure: None,
                 }),
                 shell_step(

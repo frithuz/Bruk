@@ -83,6 +83,7 @@ fn run_approval_gate(
     let answered = env.control.open_gate_offering(
         &gate_id,
         step.choices
+            .listed()
             .iter()
             .map(|choice| choice.id.clone())
             .collect(),
@@ -97,7 +98,7 @@ fn run_approval_gate(
             branch_name: env.branch_name.to_owned(),
             base_branch: env.request.default_branch.clone(),
             diff_summary,
-            choices: step.choices.clone(),
+            choices: step.choices.listed().to_vec(),
         });
     }
 
@@ -169,6 +170,7 @@ fn run_approval_gate(
             let note = given_note(note);
             let label = step
                 .choices
+                .listed()
                 .iter()
                 .find(|choice| choice.id == id)
                 .map_or(id.as_str(), |choice| choice.label.as_str());

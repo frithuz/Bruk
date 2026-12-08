@@ -13,11 +13,11 @@ use crate::{
     definitions::{
         AgentDef, AgentModels, AgentTaskStepDef, ApprovalGateStepDef, BranchCaseDef, BranchNodeDef,
         BrukCatalog, CaseWhen, CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef,
-        ConditionDef, DefinitionOrigin, DiagnosticSeverity, ELSE_CASE, FailStepDef, JoinMode,
-        LaneDef, LaneFailure, LoopNodeDef, ModuleStepDef, OpenPullRequestStepDef, ParallelNodeDef,
-        ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef, SubagentProblem,
-        TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef, invalid_branch_cases,
-        invalid_module_steps, invalid_parallel_blocks, invalid_step_ids,
+        ConditionDef, DefinitionOrigin, DiagnosticSeverity, ELSE_CASE, FailStepDef, GateChoices,
+        JoinMode, LaneDef, LaneFailure, LoopNodeDef, ModuleStepDef, OpenPullRequestStepDef,
+        ParallelNodeDef, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef,
+        SubagentProblem, TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
+        invalid_branch_cases, invalid_module_steps, invalid_parallel_blocks, invalid_step_ids,
     },
     graph::{BlockKind, DiagramHandler, DiagramItem, GraphProblem, WorkflowDiagram, WorkflowGraph},
     shell_safety::{ShellStepProblem, workflow_shell_step_problems},
@@ -552,6 +552,7 @@ impl EditorParallelBlock {
             (JoinMode::All, Some(LaneFailure::Wait)) => "all lanes, each to its end",
             (JoinMode::All, _) => "all lanes",
             (JoinMode::First, _) => "first lane to succeed",
+            (JoinMode::Pick, _) => "the lane it picks",
         }
     }
 }
@@ -611,6 +612,10 @@ pub enum SpineItem<'d> {
         /// Each lane's steps, in the order its block draws them, each with its `on_failure:`
         /// handler.
         lanes: Vec<Vec<(&'d EditorStep, Option<DiagramHandler>)>>,
+        /// What chooses the lane it keeps once its lanes are done, under `join: pick` (`pick:`,
+        /// BRUK-178), as the diagram draws it; none without `pick:` steps. The editor shows them
+        /// as the workflow file has them; they are edited there.
+        pick: Vec<DiagramItem>,
         /// What runs once its lanes' changes conflict (`on_merge_conflict:`, BRUK-177), as the
         /// diagram draws it; none without a handler. The editor shows it as the workflow file has
         /// it; it is edited there.
@@ -1245,6 +1250,7 @@ impl WorkflowEditorDocument {
                                     .collect()
                             })
                             .collect(),
+                        pick: diagram_block.pick.clone(),
                         on_merge_conflict: diagram_block.on_merge_conflict.clone(),
                         on_failure: diagram_block.on_failure.clone(),
                     });
@@ -1629,8 +1635,9 @@ impl WorkflowEditorDocument {
         }
     }
 
-    /// Sets when the parallel block is done. Under `join: first`, a lane that fails doesn't stop
-    /// the others, so what it says for that goes.
+    /// Sets when the parallel block is done. Under `join: first` and `join: pick`, a lane that
+    /// fails doesn't stop the others, so what it says for that goes. Its `pick:` steps (BRUK-178),
+    /// which the file has, stay either way.
     pub fn set_parallel_join(&mut self, block_id: &str, join: JoinMode) {
         if let Some(block) = self.find_parallel_mut(block_id)
             && block.join != join
@@ -3272,7 +3279,7 @@ fn rename_workflow_node(node: &mut WorkflowNodeDef, name: &str) {
 /// Converts an editor node back into a workflow node, starting from the node with the same id in
 /// the workflow the document was opened from: an untouched node is written back as it was, and
 /// an edited one keeps the settings the editor doesn't show, its `on_failure:` and a parallel
-/// block's `on_merge_conflict:` (BRUK-177) among them.
+/// block's `pick:` (BRUK-178) and `on_merge_conflict:` (BRUK-177) among them.
 fn merge_editor_node(node: &EditorNode, loaded: &LoadedWorkflow) -> WorkflowNodeDef {
     let id = editor_node_id(node);
     let original = loaded
@@ -3316,6 +3323,7 @@ fn merge_editor_node(node: &EditorNode, loaded: &LoadedWorkflow) -> WorkflowNode
                 unreachable!("an editor parallel block converts to a parallel block");
             };
             merged.on_failure.clone_from(&source_block.on_failure);
+            merged.pick.clone_from(&source_block.pick);
             merged
                 .on_merge_conflict
                 .clone_from(&source_block.on_merge_conflict);
@@ -3449,6 +3457,7 @@ fn editor_node_to_workflow_node(node: &EditorNode) -> WorkflowNodeDef {
                         .collect(),
                 })
                 .collect(),
+            pick: Vec::new(),
             on_merge_conflict: Vec::new(),
             on_failure: None,
         }),
@@ -3517,7 +3526,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             id: step.id.clone(),
             name: step.name.clone(),
             prompt: step.detail.clone(),
-            choices: Vec::new(),
+            choices: GateChoices::default(),
             on_failure: None,
         }),
         StepTypeKind::CommentOnIssue => WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
@@ -3614,6 +3623,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
                 id: "lane-1".to_owned(),
                 steps: Vec::new(),
             }],
+            pick: Vec::new(),
             on_merge_conflict: Vec::new(),
             on_failure: None,
         }),
@@ -3812,17 +3822,19 @@ mod tests {
             factory_types::GateChoice {
                 id: "agent".to_owned(),
                 label: "Send to an agent".to_owned(),
+                files: Vec::new(),
             },
             factory_types::GateChoice {
                 id: "myself".to_owned(),
                 label: "I'll resolve it".to_owned(),
+                files: Vec::new(),
             },
         ];
         let original = shell_workflow(vec![WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
             id: "decide".to_owned(),
             name: "Decide".to_owned(),
             prompt: "What now?".to_owned(),
-            choices: choices.clone(),
+            choices: choices.clone().into(),
             on_failure: None,
         })]);
         let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
@@ -3833,7 +3845,7 @@ mod tests {
             panic!("decide should stay a gate");
         };
         assert_eq!(gate.prompt, "The lanes conflict. What now?");
-        assert_eq!(gate.choices, choices);
+        assert_eq!(gate.choices.listed(), choices);
     }
 
     const BRANCHING: &str = "id: wf
@@ -3988,6 +4000,69 @@ steps:
         };
         assert_eq!(block.name, "All checks");
         assert_eq!(block.on_merge_conflict, was.on_merge_conflict);
+    }
+
+    /// A `join: pick` parallel block's `pick:` steps (BRUK-178) show under it on the editor's
+    /// spine, as the workflow's diagram draws them, and its card says it joins on the lane it
+    /// picks. The editor doesn't edit them, so editing the block keeps them, its `join` too.
+    #[test]
+    fn a_parallel_blocks_pick_steps_show_under_it_and_are_kept() {
+        let catalog = BrukCatalog::builtin_only();
+        let original = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: attempts
+    name: Attempts
+    join: pick
+    lanes:
+      - id: one
+        steps:
+          - { kind: agent_task, id: one, name: One }
+      - id: two
+        steps:
+          - { kind: agent_task, id: two, name: Two }
+    pick:
+      - { kind: agent_task, id: judge, name: Judge, prompt: 'Which? {{ steps.attempts.lanes }}' }
+      - { kind: approval_gate, id: choose, name: Choose, choices: lanes }
+",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .unwrap();
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        assert_eq!(doc.to_workflow_def(), original);
+        let shown: Vec<(String, Vec<String>)> = doc
+            .spine()
+            .iter()
+            .map(|item| match item {
+                SpineItem::Parallel { block, pick, .. } => (
+                    block.joins_when().to_owned(),
+                    pick.iter().map(|item| item.path().to_string()).collect(),
+                ),
+                _ => (String::new(), Vec::new()),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [(
+                "the lane it picks".to_owned(),
+                vec!["attempts/judge".to_owned(), "attempts/choose".to_owned()]
+            )]
+        );
+
+        doc.set_parallel_name("attempts", "Two attempts");
+        let saved = doc.to_workflow_def();
+        let (WorkflowNodeDef::Parallel(block), WorkflowNodeDef::Parallel(was)) =
+            (&saved.nodes[0], &original.nodes[0])
+        else {
+            panic!("attempts should stay a parallel block");
+        };
+        assert_eq!(block.name, "Two attempts");
+        assert_eq!(block.join, JoinMode::Pick);
+        assert_eq!(block.pick, was.pick);
     }
 
     /// A branch added from the palette starts on what the step before it gave; its cases, their

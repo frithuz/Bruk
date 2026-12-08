@@ -1365,6 +1365,7 @@ fn a_step_waiting_to_start_beside_a_step_that_holds_the_run_is_held_at_once() {
             lane("review", agent_step("review", None, "Review", &["broken"])),
             lane("lint", moves),
         ],
+        pick: Vec::new(),
         on_merge_conflict: Vec::new(),
         on_failure: None,
     });
@@ -2258,7 +2259,7 @@ fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
                 id: "review".to_owned(),
                 name: "Review gate".to_owned(),
                 prompt: "Approve the verified diff".to_owned(),
-                choices: Vec::new(),
+                choices: Default::default(),
                 on_failure: None,
             }),
         ],
@@ -2441,7 +2442,7 @@ fn an_agent_step_keeps_a_secrets_old_value_redacted_after_it_changes_during_an_a
                 id: "review".to_owned(),
                 name: "Review".to_owned(),
                 prompt: "Go on?".to_owned(),
-                choices: Vec::new(),
+                choices: Default::default(),
                 on_failure: None,
             }),
             agent_step("show", None, "Show the key", &[]),
@@ -2771,7 +2772,7 @@ fn gate(id: &str) -> WorkflowNodeDef {
         id: id.to_owned(),
         name: format!("Gate {id}"),
         prompt: "Go on?".to_owned(),
-        choices: Vec::new(),
+        choices: Default::default(),
         on_failure: None,
     })
 }
@@ -3465,6 +3466,7 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
         copies: Vec::new(),
         conflict: None,
         resolving: Vec::new(),
+        picking: Vec::new(),
     };
     let only_in_a_loop = RunPosition {
         node: path("only"),
@@ -4486,6 +4488,7 @@ fn parallel(id: &str, lanes: Vec<(&str, Vec<WorkflowNodeDef>)>) -> WorkflowNodeD
                 steps,
             })
             .collect(),
+        pick: Vec::new(),
         on_merge_conflict: Vec::new(),
         on_failure: None,
     })
@@ -4684,6 +4687,69 @@ fn an_agent_in_on_merge_conflict_resolves_the_conflict_and_the_run_goes_on() {
         fs::read_to_string(repo.join("after.txt")).unwrap(),
         "hello\nfrom both\n"
     );
+    assert!(lane_copies_in(&runtime_root).is_empty());
+}
+
+/// A judging agent in a `join: pick` block's `pick:` steps (BRUK-178) reads what each lane changed
+/// and names the lane to keep in its reply, which is trimmed: only that lane's changes come into the
+/// run's directory, and the steps after the block read it as `picked`.
+#[test]
+fn an_agent_picks_a_lane_and_only_its_changes_come_in() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("two\n"));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let runtime_root = temp.path().join("rt");
+    let WorkflowNodeDef::Parallel(mut block) = parallel(
+        "attempts",
+        vec![
+            (
+                "one",
+                vec![shell("one", "printf 'hello\\none\\n' > README.md")],
+            ),
+            (
+                "two",
+                vec![shell(
+                    "two",
+                    "printf 'hello\\ntwo\\n' > README.md; echo two > two.txt",
+                )],
+            ),
+        ],
+    ) else {
+        unreachable!("a parallel block")
+    };
+    block.join = factory_workflows::JoinMode::Pick;
+    block.pick = vec![agent_step(
+        "judge",
+        None,
+        "Keep one of these: {{ steps.attempts.lanes }}",
+        &[],
+    )];
+    let nodes = vec![
+        WorkflowNodeDef::Parallel(block),
+        agent_step("after", None, "Picked {{ steps.attempts.picked }}", &[]),
+    ];
+    let req = module_request(&repo, nodes, runtime_root.clone(), modules(&host));
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    let prompts = rec.prompt_texts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(
+        prompts[0].contains("one: ok, 1 file changed (+1 \u{2212}0): README.md")
+            && prompts[0].contains("two: ok, 2 files changed"),
+        "{prompts:?}"
+    );
+    assert_eq!(prompts[1], "Picked two");
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        "hello\ntwo\n"
+    );
+    assert_eq!(fs::read_to_string(repo.join("two.txt")).unwrap(), "two\n");
     assert!(lane_copies_in(&runtime_root).is_empty());
 }
 

@@ -6,7 +6,8 @@
 use std::collections::BTreeSet;
 
 use factory_types::{
-    DiffFileChange, DiffLineKind, ProviderLabel, SubagentStatus, SubagentWait, format_cost_micros,
+    DiffFileChange, DiffLineKind, GateChoice, ProviderLabel, SubagentStatus, SubagentWait,
+    format_cost_micros,
 };
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_workflows::{
@@ -608,7 +609,8 @@ fn unstarted_step_card(step: &DiagramStep) -> impl IntoElement {
 
 /// A block of the diagram: what it is and, for a loop, the attempt it shows with a pick of the
 /// others; its steps, a row each set of them stacked; when a loop's attempt passes; for a parallel
-/// block, what runs once its lanes' changes conflict (BRUK-177); and what runs once it fails.
+/// block, what picks the lane it keeps (BRUK-178) and what runs once its lanes' changes conflict
+/// (BRUK-177); and what runs once it fails.
 fn diagram_block(
     run: &WorkflowRunViewData,
     block: &DiagramBlock,
@@ -765,6 +767,14 @@ fn diagram_block(
                         .text_color(palette::text_secondary()),
                 ),
         );
+    }
+    if !block.pick.is_empty() {
+        frame = frame.child(view().mx(px(12.0)).mb(px(12.0)).child(pick_handler(
+            run,
+            block,
+            path,
+            selected_idx,
+        )));
     }
     if !block.on_merge_conflict.is_empty() {
         frame = frame.child(view().mx(px(12.0)).mb(px(12.0)).child(conflict_handler(
@@ -991,6 +1001,50 @@ fn failure_handler(
     )
 }
 
+/// What picks the lane the parallel block `block` keeps once its lanes are done (its `pick:`,
+/// BRUK-178), and how the run goes on from there: with only that lane's changes, after the block.
+fn pick_handler(
+    run: &WorkflowRunViewData,
+    block: &DiagramBlock,
+    path: &RunPath,
+    selected_idx: usize,
+) -> impl IntoElement {
+    let then = match block.kind {
+        BlockKind::Parallel {
+            join: JoinMode::Pick,
+            ..
+        } => "Then only the lane they named keeps its changes, and the run goes on.",
+        _ => "They never run: only `join: pick` runs them.",
+    };
+    view()
+        .test_id(&format!("wf-diagram-pick-handler-{}", block.path))
+        .p(px(10.0))
+        .gap(px(8.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icons::check(palette::text_secondary()))
+                .child(
+                    text("Then pick a lane")
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_secondary()),
+                ),
+        )
+        .child(diagram_row(run, &block.pick, path, selected_idx))
+        .child(
+            text(then)
+                .text_size(px(11.0))
+                .text_color(palette::text_muted()),
+        )
+}
+
 /// What runs once the lanes of the parallel block `block` changed files in ways that conflict
 /// (its `on_merge_conflict:`, BRUK-177), and how the run goes on from there: after the block once
 /// no conflict is left, or held for a person while one is.
@@ -1005,6 +1059,10 @@ fn conflict_handler(
             join: JoinMode::First,
             ..
         } => "They never run: only the first lane's changes come in.",
+        BlockKind::Parallel {
+            join: JoinMode::Pick,
+            ..
+        } => "They never run: only the picked lane's changes come in.",
         _ => "Then the run goes on once no conflict is left, and waits for you while one is.",
     };
     view()
@@ -1561,6 +1619,16 @@ fn output_tab_view(
             }
         }
         stream_col = stream_col.child(answers);
+        // A gate that offers a parallel block's lanes (BRUK-178) shows what each would keep.
+        if step
+            .gate_choices
+            .iter()
+            .any(|choice| !choice.files.is_empty())
+        {
+            for choice in &step.gate_choices {
+                stream_col = stream_col.child(gate_choice_files(choice));
+            }
+        }
     }
 
     stack = stack.child(
@@ -1597,6 +1665,57 @@ fn output_tab_view(
 /// step can do. When its agent couldn't start MCP servers the step needs, it can start again
 /// without each of them, or without all of them; when the session didn't open in time, it can try
 /// again. Either way the run can be stopped.
+/// What one of a gate's choices keeps, for a gate that offers a parallel block's lanes (BRUK-178):
+/// the choice's label over the files its lane changed, each with how many lines it gained and lost.
+fn gate_choice_files(choice: &GateChoice) -> impl IntoElement + use<> {
+    let mut files = view()
+        .test_id(&format!("wf-gate-choice-files-{}", choice.id))
+        .gap(px(4.0))
+        .pt(px(4.0))
+        .child(
+            text(choice.label.clone())
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        );
+    if choice.files.is_empty() {
+        files = files.child(
+            text("No files changed")
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        );
+    }
+    for file in &choice.files {
+        files = files.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(file.path.clone())
+                        .app_class("font-mono")
+                        .text_size(px(11.5))
+                        .text_color(palette::text_secondary()),
+                )
+                .child(
+                    text(format!("+{}", file.additions))
+                        .app_class("font-mono")
+                        .text_size(px(11.0))
+                        .tabular_nums()
+                        .text_color(palette::diff_add_text()),
+                )
+                .child(
+                    text(format!("-{}", file.deletions))
+                        .app_class("font-mono")
+                        .text_size(px(11.0))
+                        .tabular_nums()
+                        .text_color(palette::diff_del_text()),
+                ),
+        );
+    }
+    files
+}
+
 /// A button under a review gate the run waits at that answers it.
 fn gate_answer_button(
     test_id: &str,

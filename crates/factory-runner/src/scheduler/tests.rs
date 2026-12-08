@@ -1217,6 +1217,9 @@ struct Lanes<'g> {
     /// The joins the run came back to once their `on_merge_conflict:` steps were done (BRUK-177),
     /// for the runner to check.
     checked: Vec<RunPosition>,
+    /// The joins the run came back to once their `pick:` steps were done (BRUK-178), with the
+    /// lane they named, for the runner to bring in.
+    picked: Vec<Picked>,
 }
 
 impl<'g> Lanes<'g> {
@@ -1233,6 +1236,7 @@ impl<'g> Lanes<'g> {
             kept: Vec::new(),
             held: Vec::new(),
             checked: Vec::new(),
+            picked: Vec::new(),
         };
         lanes.take(start(graph, inputs(&[])));
         lanes
@@ -1246,6 +1250,7 @@ impl<'g> Lanes<'g> {
             end,
             notices,
             checked,
+            picked,
             ..
         } = schedule;
         self.end_with(end);
@@ -1253,6 +1258,7 @@ impl<'g> Lanes<'g> {
         self.waiting.extend(start);
         self.ended.extend(ended);
         self.checked.extend(checked);
+        self.picked.extend(picked);
         self.settle();
     }
 
@@ -1295,6 +1301,7 @@ impl<'g> Lanes<'g> {
             self.notices.extend(joined.notices);
             self.end_with(joined.end);
             self.checked.extend(joined.checked);
+            self.picked.extend(joined.picked);
         }
         self.held.extend(settled.held);
     }
@@ -1859,6 +1866,243 @@ fn a_run_held_in_on_merge_conflict_steps_goes_on_with_its_conflict() {
         ..held
     };
     assert!(resume(&graph, vec![lost]).is_err());
+}
+
+/// [`checks`] under `join: pick` (BRUK-178), its `pick:` steps `pick` (as the workflow file has
+/// them), and `more`, the block's settings besides them.
+fn checks_picking(pick: &str, more: &str) -> String {
+    checks(&format!("    join: pick\n    pick:\n{pick}{more}"))
+}
+
+/// A `pick:` step: an agent that judges the lanes and names one.
+const JUDGE: &str = "      - { kind: agent_task, id: judge, name: Judge, prompt: 'Pick one of {{ steps.checks.lanes }}' }\n";
+
+/// A `join: pick` block (BRUK-178) keeps no lane's changes as its lanes join: every lane runs to
+/// its end, and its `pick:` steps run, reading what the block gives, with the lanes that succeeded
+/// in the run's position. Once a judging agent names one (its reply trimmed), the run comes back to
+/// the join with it, for the runner to bring in, and the block gives it as `picked`; then the run
+/// goes on after the block.
+#[test]
+fn a_pick_blocks_pick_steps_choose_the_lane_it_keeps() {
+    let graph = compile(&checks_picking(JUDGE, ""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.merge = Box::new(|_, _, _| changed_a_file());
+    run_to_the_join(&mut run);
+    assert_eq!(run.kept, [Vec::<String>::new()]);
+    assert!(run.stop.is_empty() && run.held.is_empty());
+    assert_eq!(run.waiting(), ["checks/judge"]);
+    assert_eq!(run.reads("checks/judge", "checks.status"), "ok");
+    assert_eq!(run.reads("checks/judge", "checks.picked"), "");
+    assert_eq!(
+        run.reads("checks/judge", "checks.lanes.lint.diff"),
+        "diff --git a/a.ts b/a.ts\n"
+    );
+    assert!(
+        run.notices.contains(
+            &"Parallel block 'Checks' is done with its lanes, so its pick steps choose the one it keeps: 'lint' or 'test'."
+                .to_owned()
+        ),
+        "{:?}",
+        run.notices
+    );
+    let position = &run.waiting[0].position;
+    assert_eq!(
+        position.picking,
+        [LanePick {
+            block: "checks".parse().unwrap(),
+            lanes: vec!["lint".to_owned(), "test".to_owned()],
+            copies: Vec::new(),
+        }]
+    );
+    assert!(position.copies.is_empty());
+
+    run.start_all();
+    run.done("checks/judge", "  test\n");
+    assert!(run.waiting.is_empty() && run.held.is_empty());
+    assert_eq!(run.end, None);
+    let [picked] = run.picked.as_slice() else {
+        panic!("back at one join: {:?}", run.picked);
+    };
+    assert_eq!(picked.lane, "test");
+    assert_eq!(picked.pick.lanes, ["lint", "test"]);
+    assert_eq!(picked.position.node.to_string(), "checks");
+    assert!(picked.position.picking.is_empty());
+    assert_eq!(
+        picked.position.scope().step_outputs["checks.picked"],
+        "test"
+    );
+    assert!(
+        run.notices
+            .contains(&"Parallel block 'Checks' keeps lane 'test'.".to_owned()),
+        "{:?}",
+        run.notices
+    );
+
+    let past = past_pick(&graph, picked.position.clone(), None);
+    let [start] = past.start.as_slice() else {
+        panic!("it goes on after the block: {:?}", past.start);
+    };
+    assert_eq!(start.position.node.to_string(), "ship");
+    let outputs = &start.position.scope().step_outputs;
+    assert_eq!(outputs["checks.status"], "ok");
+    assert_eq!(outputs["checks.picked"], "test");
+    assert_eq!(outputs["judge.output"], "  test\n");
+}
+
+/// A gate written `choices: lanes` picks by the choice a person makes, its `choice` (BRUK-178).
+#[test]
+fn a_gate_offering_the_lanes_picks_by_its_choice() {
+    let graph = compile(
+        &checks_picking(
+            "      - { kind: approval_gate, id: choose, name: Choose, choices: lanes }\n",
+            "",
+        ),
+        &[],
+    );
+    let mut run = Lanes::new(&graph);
+    run_to_the_join(&mut run);
+    assert_eq!(run.waiting(), ["checks/choose"]);
+    run.start_all();
+    let mut outputs = step_outputs("choose", 0, "", "", "");
+    outputs.insert("choose.choice".to_owned(), "lint".to_owned());
+    run.end_step(
+        "checks/choose",
+        StepEnd::Done {
+            capture: StepOutputCapture::default(),
+            outputs,
+        },
+    );
+    let [picked] = run.picked.as_slice() else {
+        panic!("back at one join: {:?}", run.picked);
+    };
+    assert_eq!(picked.lane, "lint");
+}
+
+/// The `pick:` steps choose only between the lanes that succeeded (BRUK-178): a lane that fails
+/// doesn't stop the others, and isn't offered. Naming no lane that succeeded fails the block, as
+/// does a `pick:` step that fails; once every lane fails, the block fails without them running.
+#[test]
+fn a_pick_that_names_no_lane_that_succeeded_fails_the_block() {
+    let graph = compile(&checks_picking(JUDGE, ""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.start_all();
+    run.done("build", "built");
+    run.start_all();
+    run.fail("checks/lint/lint", "2 problems");
+    assert!(run.stop.is_empty());
+    run.done("checks/test/unit", "12 passed");
+    run.start_all();
+    run.done("checks/test/e2e", "3 passed");
+    assert_eq!(run.waiting(), ["checks/judge"]);
+    assert_eq!(
+        run.reads("checks/judge", "checks.lanes.lint.status"),
+        "failed"
+    );
+    assert_eq!(run.waiting[0].position.picking[0].lanes, ["test"]);
+    run.start_all();
+    run.done("checks/judge", "lint");
+    assert!(run.picked.is_empty() && run.waiting.is_empty());
+    assert_eq!(
+        run.end,
+        Some(Err(
+            "parallel block 'Checks' couldn't pick a lane: its pick steps named 'lint', which isn't 'test'"
+                .to_owned()
+        ))
+    );
+
+    // Its `on_failure:` takes it, reading `status` `failed`.
+    let graph = compile(
+        &checks_picking(
+            JUDGE,
+            "    on_failure:
+      steps:
+        - { kind: shell_command, id: report, name: Report, command: report }
+      then: continue
+",
+        ),
+        &[],
+    );
+    let mut run = Lanes::new(&graph);
+    run_to_the_join(&mut run);
+    run.start_all();
+    run.done(
+        "checks/judge",
+        "Both are good, but the first one is cleaner.\nlint",
+    );
+    assert_eq!(run.waiting(), ["report"]);
+    assert_eq!(run.reads("report", "checks.status"), "failed");
+    assert_eq!(
+        run.waiting[0].position.failures,
+        [HandledFailure {
+            step: "Checks".to_owned(),
+            error: "parallel block 'Checks' couldn't pick a lane: its pick steps named 'Both are good, but the first one is cleaner.…', which isn't 'lint' or 'test'".to_owned(),
+        }]
+    );
+
+    let mut run = Lanes::new(&graph);
+    run_to_the_join(&mut run);
+    run.start_all();
+    run.fail("checks/judge", "the agent gave up");
+    assert_eq!(run.waiting(), ["report"]);
+    assert_eq!(run.reads("report", "checks.status"), "failed");
+    let position = &run.waiting[0].position;
+    assert!(position.picking.is_empty());
+    assert_eq!(
+        position.failures[0].error,
+        "parallel block 'Checks' couldn't pick a lane: its pick step 'Judge' failed: the agent gave up"
+    );
+
+    let graph = compile(&checks_picking(JUDGE, ""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.start_all();
+    run.done("build", "built");
+    run.start_all();
+    run.fail("checks/lint/lint", "2 problems");
+    run.fail("checks/test/unit", "1 failed");
+    assert!(run.waiting.is_empty());
+    assert_eq!(
+        run.end,
+        Some(Err(
+            "every lane of parallel block 'Checks' failed: 'lint': 2 problems; 'test': 1 failed"
+                .to_owned()
+        ))
+    );
+}
+
+/// A run held in a block's `pick:` steps goes on from there with the lanes they choose between; a
+/// position there without them was saved for another workflow. Once the runner couldn't bring the
+/// picked lane's changes in, the block fails, saying why.
+#[test]
+fn a_run_held_in_pick_steps_goes_on_with_its_lanes() {
+    let graph = compile(&checks_picking(JUDGE, ""), &[]);
+    let mut run = Lanes::new(&graph);
+    run_to_the_join(&mut run);
+    let held = run.waiting[0].position.clone();
+    let resumed = resume(&graph, vec![held.clone()]).expect("it goes on");
+    let (path, position) = at(&resumed);
+    assert_eq!(path, "checks/judge");
+    assert_eq!(position.picking.len(), 1);
+    let lost = RunPosition {
+        picking: Vec::new(),
+        ..held
+    };
+    assert!(resume(&graph, vec![lost]).is_err());
+
+    run.start_all();
+    run.done("checks/judge", "lint");
+    let picked = run.picked.pop().expect("back at the join");
+    let failed = past_pick(
+        &graph,
+        picked.position,
+        Some("no space left on device".to_owned()),
+    );
+    assert_eq!(
+        ending(&failed),
+        Err(
+            "parallel block 'Checks' couldn't bring in the changes of the lane it picked: no space left on device"
+                .to_owned()
+        )
+    );
 }
 
 /// A block whose lanes' changes couldn't be brought in fails, saying why.

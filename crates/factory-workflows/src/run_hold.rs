@@ -169,7 +169,8 @@ pub fn agent_steps(
 
 /// Calls `visit` with each agent step `nodes` could run, in the order they come: the steps of the
 /// composites they use, as `catalog` has them, of their loops, of each case of their branches,
-/// of each lane of their parallel blocks and their `on_merge_conflict:` handlers (BRUK-177), and
+/// of each lane of their parallel blocks, their `pick:` steps (BRUK-178) and their
+/// `on_merge_conflict:` handlers (BRUK-177), and
 /// of each `on_failure:` handler, after what it handles. A composite that uses itself isn't looked into again.
 pub fn visit_agent_steps(
     nodes: &[WorkflowNodeDef],
@@ -465,6 +466,26 @@ pub struct RunPosition {
     /// again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolving: Vec<MergeConflict>,
+    /// The `join: pick` parallel blocks whose `pick:` steps it is in (BRUK-178), outermost first,
+    /// each with the lanes they may name: once its steps are done, the run keeps the lane they
+    /// named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picking: Vec<LanePick>,
+}
+
+/// What a `join: pick` parallel block's `pick:` steps choose between (BRUK-178), once its lanes
+/// are done: the lanes that succeeded, each with the copy of the run's files it worked in, if it
+/// changed them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanePick {
+    /// The parallel block's path.
+    pub block: NodePath,
+    /// The lanes that succeeded, by id, in lane order: those the pick may name.
+    pub lanes: Vec<String>,
+    /// The copies of those of them that changed the run's files (BRUK-176), in lane order: the
+    /// changes of the lane the pick names are merged into the directory the block works in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<LaneCopy>,
 }
 
 /// The copy of the run's files a writing lane of a parallel block works in (BRUK-176): a worktree
@@ -966,6 +987,7 @@ steps:
                     }],
                     conflict: None,
                     resolving: Vec::new(),
+                    picking: Vec::new(),
                 }],
                 next_step_index: 3,
                 total_tokens: 120,

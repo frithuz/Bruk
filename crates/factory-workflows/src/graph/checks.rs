@@ -102,6 +102,55 @@ pub enum GraphProblem {
         /// Its `join`, as the workflow writes it.
         join: String,
     },
+    /// A parallel block under `join: pick` with no `pick:` steps (BRUK-178): nothing chooses the
+    /// lane it keeps.
+    #[error(
+        "parallel block '{name}' has `join: pick` but no `pick:` steps to choose the lane it keeps"
+    )]
+    PickWithoutSteps {
+        /// The step of the workflow's own it is, or is in.
+        step: String,
+        /// The block's name.
+        name: String,
+    },
+    /// A parallel block under `join: pick` whose `pick:` steps end with one that can't name a lane
+    /// (BRUK-178): only an approval gate written `choices: lanes`, or an agent or shell step whose
+    /// output is a lane's id, can.
+    #[error(
+        "parallel block '{name}' ends its `pick:` steps with '{last}', which can't name a lane: end them with an approval gate with `choices: lanes`, or an agent or shell step whose output is a lane's id"
+    )]
+    PickNamesNoLane {
+        /// The step of the workflow's own it is, or is in.
+        step: String,
+        /// The block's name.
+        name: String,
+        /// The name of its last `pick:` step.
+        last: String,
+    },
+    /// An approval gate written `choices: lanes` outside a parallel block's `pick:` steps
+    /// (BRUK-178), where there are no lanes to offer.
+    #[error(
+        "approval gate '{name}' offers `choices: lanes`, which only a parallel block's `pick:` steps have to offer: give it choices of its own"
+    )]
+    LaneChoicesOutsidePick {
+        /// The step of the workflow's own it is, or is in.
+        step: String,
+        /// The gate's name.
+        name: String,
+    },
+    /// A parallel block with `pick:` steps under a `join` other than `pick` (BRUK-178): they never
+    /// run.
+    #[error(
+        "parallel block '{name}' has `pick:` steps, which never run: only `join: pick` runs them, not `join: {join}`"
+    )]
+    UnusedPick {
+        /// The step of the workflow's own it is, or is in.
+        step: String,
+        /// The block's name.
+        name: String,
+        /// Its `join`, as the workflow writes it.
+        join: String,
+    },
 }
 
 /// How a step changes the run's files (BRUK-175), which makes the lane it is in one that works in
@@ -151,12 +200,16 @@ impl GraphProblem {
             Self::CompositeCycle { .. }
             | Self::InvalidStepId { .. }
             | Self::DuplicateStepId { .. }
-            | Self::PullRequestInLane { .. } => DiagnosticSeverity::Error,
+            | Self::PullRequestInLane { .. }
+            | Self::PickWithoutSteps { .. }
+            | Self::PickNamesNoLane { .. }
+            | Self::LaneChoicesOutsidePick { .. } => DiagnosticSeverity::Error,
             Self::Output(problem) => problem.severity(),
             Self::Unreachable { .. }
             | Self::ThenInLoop { .. }
             | Self::MayConflict { .. }
-            | Self::UnusedConflictHandler { .. } => DiagnosticSeverity::Warning,
+            | Self::UnusedConflictHandler { .. }
+            | Self::UnusedPick { .. } => DiagnosticSeverity::Warning,
         }
     }
 
@@ -176,7 +229,11 @@ impl GraphProblem {
             | Self::ThenInLoop { step, .. }
             | Self::PullRequestInLane { step, .. }
             | Self::MayConflict { step, .. }
-            | Self::UnusedConflictHandler { step, .. } => Some(step),
+            | Self::UnusedConflictHandler { step, .. }
+            | Self::PickWithoutSteps { step, .. }
+            | Self::PickNamesNoLane { step, .. }
+            | Self::LaneChoicesOutsidePick { step, .. }
+            | Self::UnusedPick { step, .. } => Some(step),
             Self::Output(_) => None,
         }
     }
@@ -186,14 +243,15 @@ impl WorkflowGraph {
     /// The steps of its own template scope nothing leads to from where a run starts, with why each
     /// never runs: what `why` says for it, or that nothing leads to it. A composite's own graph
     /// says which of its steps never run. The `on_merge_conflict:` steps of a block that can't
-    /// conflict aren't among them: [`GraphProblem::UnusedConflictHandler`] says so once.
+    /// conflict aren't among them: [`GraphProblem::UnusedConflictHandler`] says so once; nor are
+    /// the `pick:` steps of a block under another `join` than `pick` ([`GraphProblem::UnusedPick`]).
     pub(super) fn never_run(&self, why: &BTreeMap<NodeId, String>) -> Vec<GraphProblem> {
         let (reached, _) = self.reach(|_, _| false);
         self.nodes
             .iter()
             .enumerate()
             .filter(|(index, node)| node.scope.is_none() && !reached.contains(&NodeId(*index)))
-            .filter(|(index, _)| !self.in_unused_conflict_handler(NodeId(*index)))
+            .filter(|(index, _)| !self.in_unused_handler(NodeId(*index)))
             .filter_map(|(index, node)| {
                 let step = node.step()?;
                 Some(GraphProblem::Unreachable {
@@ -212,15 +270,19 @@ impl WorkflowGraph {
     }
 
     /// Whether `node` is in the `on_merge_conflict:` handler of a parallel block under a `join`
-    /// other than `all` (BRUK-177), whose lanes' changes never conflict.
-    fn in_unused_conflict_handler(&self, node: NodeId) -> bool {
+    /// other than `all` (BRUK-177), whose lanes' changes never conflict, or in the `pick:` steps
+    /// of one under a `join` other than `pick` (BRUK-178).
+    fn in_unused_handler(&self, node: NodeId) -> bool {
         self.regions_around(node).into_iter().any(|region| {
-            matches!(self.region(region).kind, RegionKind::ConflictHandler)
-                && self
-                    .region(region)
-                    .parent
-                    .and_then(|block| self.parallel_def(block))
-                    .is_some_and(|def| def.join != JoinMode::All)
+            let used = match self.region(region).kind {
+                RegionKind::ConflictHandler => JoinMode::All,
+                RegionKind::PickHandler => JoinMode::Pick,
+                _ => return false,
+            };
+            self.region(region)
+                .parent
+                .and_then(|block| self.parallel_def(block))
+                .is_some_and(|def| def.join != used)
         })
     }
 
@@ -236,9 +298,11 @@ impl WorkflowGraph {
     /// [`Self::reach`] from `starts` rather than where a run starts, `starts` included.
     ///
     /// A parallel block's join goes on once the block is done as its `join` says (BRUK-175):
-    /// under `all`, once every lane can end done, and fails once one can fail; under `first`, once
-    /// one can end done, and fails once every one can fail. From inside a block's lane, without
-    /// going through its fork, its other lanes are taken to end either way.
+    /// under `all`, once every lane can end done, and fails once one can fail; under `first` and
+    /// `pick`, once one can end done, and fails once every one can fail. From inside a block's lane,
+    /// without going through its fork, its other lanes are taken to end either way. A `join: pick`
+    /// block's join goes on from its lanes only to its `pick:` steps (BRUK-178), and after the
+    /// block only once they're done and lead back to it.
     pub(super) fn reach_from(
         &self,
         starts: Vec<NodeId>,
@@ -270,6 +334,14 @@ impl WorkflowGraph {
                 }
                 if let Some(failing) = only
                     && (edge.kind == EdgeKind::Failure) != failing
+                {
+                    continue;
+                }
+                if only == Some(false)
+                    && edge.kind == EdgeKind::Next
+                    && self
+                        .edges_from(node)
+                        .any(|edge| edge.kind == EdgeKind::Pick)
                 {
                     continue;
                 }

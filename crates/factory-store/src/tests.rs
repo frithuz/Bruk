@@ -585,6 +585,7 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
     let choices = vec![factory_types::GateChoice {
         id: "agent".to_owned(),
         label: "Send to an agent".to_owned(),
+        files: Vec::new(),
     }];
     let gate = ReviewGate::from_event(&RunnerEvent::ApprovalRequested {
         gate_id: "gate-run-1-4".to_owned(),
@@ -603,6 +604,37 @@ fn an_approval_gate_waits_in_the_inbox_as_a_review() {
         panic!("{:?}", gate.body);
     };
     assert_eq!(detail.choices, choices);
+
+    // A gate offering a parallel block's lanes (BRUK-178) shows the files each lane changed.
+    let lanes = vec![factory_types::GateChoice {
+        id: "one".to_owned(),
+        label: "Keep one".to_owned(),
+        files: vec![factory_types::DiffFileChange {
+            path: "app.ts".to_owned(),
+            additions: 1,
+            deletions: 1,
+            ..factory_types::DiffFileChange::default()
+        }],
+    }];
+    let gate = ReviewGate::from_event(&RunnerEvent::ApprovalRequested {
+        gate_id: "gate-run-1-5".to_owned(),
+        step_index: 5,
+        node_path: factory_workflows::NodePath::new()
+            .child("attempts")
+            .child("choose"),
+        step_title: "Choose".to_owned(),
+        prompt: "Which?".to_owned(),
+        branch_name: "agent/fix".to_owned(),
+        base_branch: "main".to_owned(),
+        diff_summary: Vec::new(),
+        choices: lanes.clone(),
+    })
+    .unwrap()
+    .attention_request("api", "Fix issue", 5);
+    let AttentionRequestBody::Review(detail) = &gate.body else {
+        panic!("{:?}", gate.body);
+    };
+    assert_eq!(detail.choices, lanes);
     assert!(
         ReviewGate::from_event(&RunnerEvent::StepResumed {
             step_index: 0,
@@ -2492,6 +2524,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                     copies: Vec::new(),
                     conflict: None,
                     resolving: Vec::new(),
+                    picking: Vec::new(),
                 }],
                 next_step_index: 1,
                 total_tokens: 120,

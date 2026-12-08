@@ -187,6 +187,7 @@ impl<'c> Compiler<'c> {
         if let Some(block) = self.lane_block() {
             self.check_lane_step(step, block);
         }
+        self.check_lane_choices(step);
         if self.scope.is_none() {
             self.graph.readers.push(Reader::Step(id));
         }
@@ -405,16 +406,20 @@ impl<'c> Compiler<'c> {
     /// once its steps are done (along their ways on) or once one of them fails (along its failure
     /// edge): a failure in a lane is the lane's, for the join to judge. A lane with no steps leads to
     /// the join at once. The block goes on from its join, or fails from there, as its `join` says;
-    /// directly in a loop, the attempt goes on after it either way. Its `on_merge_conflict:` steps
-    /// (BRUK-177) come last, in a region of their own at the block's path, which the join's merge
-    /// conflict edge leads to under `join: all`; once they're done they lead back to the join, and a
-    /// failure among them is the block's.
+    /// directly in a loop, the attempt goes on after it either way. Its `pick:` steps (BRUK-178)
+    /// come after its join, in a region of their own at the block's path, which the join's pick
+    /// edge leads to under `join: pick`; once they're done they lead back to the join, and a
+    /// failure among them is the block's. Its `on_merge_conflict:` steps (BRUK-177) come last, in a
+    /// region of their own at the block's path too, which the join's merge conflict edge leads to
+    /// under `join: all`; once they're done they lead back to the join, and a failure among them is
+    /// the block's.
     fn parallel_block(&mut self, block: &ParallelNodeDef) -> (Fragment, Handles) {
         self.check_id(&block.id);
         let mut shape = block.clone();
         for lane in &mut shape.lanes {
             lane.steps.clear();
         }
+        shape.pick.clear();
         shape.on_merge_conflict.clear();
         shape.on_failure = None;
         let region = self.add_region(
@@ -468,6 +473,7 @@ impl<'c> Compiler<'c> {
         // What the block gives, it gives once its lanes are done.
         self.add_giver(&block.id, Giver::Node(join));
         let mut failures = vec![(join, EdgeKind::Failure)];
+        failures.extend(self.pick_handler(block, region, join));
         if !block.on_merge_conflict.is_empty() {
             failures.extend(self.conflict_handler(block, region, join));
         }
@@ -481,6 +487,61 @@ impl<'c> Compiler<'c> {
             failures,
         };
         (fragment, Handles::Region(region))
+    }
+
+    /// The `pick:` steps of the parallel block `block`, of `region` and with its join at `join`
+    /// (BRUK-178), in a region of their own in the block, at its path: under `join: pick` the join's
+    /// pick edge leads to the first of them, and once they're done they lead back to the join. A
+    /// `join: pick` block without them, or whose last can't name a lane ([`ParallelNodeDef::pick_output`]),
+    /// is refused; under any other `join` nothing leads to them, and that's a warning. It gives the
+    /// ways their failures leave them, which are the block's.
+    fn pick_handler(
+        &mut self,
+        block: &ParallelNodeDef,
+        region: RegionId,
+        join: NodeId,
+    ) -> Vec<(NodeId, EdgeKind)> {
+        let step = self.own_step(&block.id);
+        if block.pick.is_empty() {
+            if block.join == JoinMode::Pick {
+                let problem = GraphProblem::PickWithoutSteps {
+                    step,
+                    name: block.name.clone(),
+                };
+                self.problem(problem);
+            }
+            return Vec::new();
+        }
+        let handler = self.add_region(self.path.clone(), RegionKind::PickHandler);
+        self.region = Some(handler);
+        let steps = self.list(&block.pick, false);
+        self.region = Some(region);
+        match (block.join, steps.first) {
+            (JoinMode::Pick, Some(first)) => {
+                self.edge(join, EdgeTarget::Node(first), EdgeKind::Pick);
+                if block.pick_output().is_none()
+                    && let Some(last) = block.pick.last()
+                {
+                    let problem = GraphProblem::PickNamesNoLane {
+                        step: step.clone(),
+                        name: block.name.clone(),
+                        last: last.name().to_owned(),
+                    };
+                    self.problem(problem);
+                }
+            }
+            (JoinMode::Pick, None) => {}
+            (join_mode, _) => {
+                let problem = GraphProblem::UnusedPick {
+                    step,
+                    name: block.name.clone(),
+                    join: join_mode.as_str().to_owned(),
+                };
+                self.problem(problem);
+            }
+        }
+        self.connect(steps.exits, EdgeTarget::Node(join));
+        steps.failures
     }
 
     /// The `on_merge_conflict:` steps of the parallel block `block`, of `region` and with its join
@@ -608,6 +669,29 @@ impl<'c> Compiler<'c> {
             };
             self.problem(problem);
         }
+    }
+
+    /// Checks `step`: an approval gate written `choices: lanes` (BRUK-178) offers the lanes of the
+    /// parallel block whose `pick:` steps it is in, so it can't be anywhere else.
+    fn check_lane_choices(&mut self, step: &WorkflowNodeDef) {
+        let WorkflowNodeDef::ApprovalGate(gate) = step else {
+            return;
+        };
+        if !gate.choices.is_lanes() {
+            return;
+        }
+        let mut at = self.region;
+        while let Some(region) = at {
+            if matches!(self.graph.region(region).kind, RegionKind::PickHandler) {
+                return;
+            }
+            at = self.graph.region(region).parent;
+        }
+        let problem = GraphProblem::LaneChoicesOutsidePick {
+            step: self.own_step(&gate.id),
+            name: gate.name.clone(),
+        };
+        self.problem(problem);
     }
 
     /// Notes the parallel block `block`, of `region`, whose lanes' changes can conflict at its

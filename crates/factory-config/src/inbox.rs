@@ -1434,10 +1434,12 @@ mod tests {
             GateChoice {
                 id: "agent".to_owned(),
                 label: "Send to an agent".to_owned(),
+                files: Vec::new(),
             },
             GateChoice {
                 id: "myself".to_owned(),
                 label: "I'll resolve it".to_owned(),
+                files: Vec::new(),
             },
         ];
 

@@ -100,7 +100,9 @@ impl Placer<'_> {
     }
 
     fn block(&mut self, block: &DiagramBlock, body: &[usize]) {
-        // A parallel block's `on_merge_conflict:` steps (BRUK-177) are inside it, under its lanes.
+        // A parallel block's `pick:` (BRUK-178) and `on_merge_conflict:` steps (BRUK-177) are
+        // inside it, under its lanes.
+        self.place(&block.pick, body);
         self.place(&block.on_merge_conflict, body);
         // A loop in a case the run didn't take never starts: its steps show as skipped.
         let started = body.iter().any(|&index| {
@@ -202,8 +204,8 @@ enum Place {
 }
 
 /// How `a` and `b` come, level by level; `None` when they're in different lanes of a parallel
-/// block, which come in no order. What comes after a block's lanes (its `on_merge_conflict:` or
-/// `on_failure:` steps) comes after each of them.
+/// block, which come in no order. What comes after a block's lanes (its `pick:`,
+/// `on_merge_conflict:` or `on_failure:` steps) comes after each of them.
 fn compare(a: &[Place], b: &[Place]) -> Option<Ordering> {
     for (a, b) in a.iter().zip(b) {
         match (a, b) {
@@ -242,12 +244,23 @@ fn place_in(items: &[DiagramItem], path: &NodePath) -> Option<(Vec<Place>, bool)
                         place.extend(inner);
                         Some((place, repeats))
                     });
-                    // A parallel block's `on_merge_conflict:` steps come after its lanes.
+                    // A parallel block's `pick:` steps come after its lanes, and its
+                    // `on_merge_conflict:` steps after those.
                     in_rows.or_else(|| {
-                        let (inner, repeats) = place_in(&block.on_merge_conflict, path)?;
-                        let mut place = vec![Place::At(at), Place::At(block.rows.len())];
-                        place.extend(inner);
-                        Some((place, repeats))
+                        let after_rows = block.rows.len();
+                        let handlers = [
+                            (&block.pick, after_rows),
+                            (
+                                &block.on_merge_conflict,
+                                after_rows + usize::from(!block.pick.is_empty()),
+                            ),
+                        ];
+                        handlers.into_iter().find_map(|(steps, after)| {
+                            let (inner, repeats) = place_in(steps, path)?;
+                            let mut place = vec![Place::At(at), Place::At(after)];
+                            place.extend(inner);
+                            Some((place, repeats))
+                        })
                     })
                 }
             },
@@ -255,11 +268,14 @@ fn place_in(items: &[DiagramItem], path: &NodePath) -> Option<(Vec<Place>, bool)
         };
         own.or_else(|| {
             let (inner, repeats) = place_in(&item.on_failure()?.steps, path)?;
-            // After the step, or after the block's rows and its `on_merge_conflict:` steps.
+            // After the step, or after the block's rows and its `pick:` and `on_merge_conflict:`
+            // steps.
             let after = match item {
                 DiagramItem::Step(_) => 0,
                 DiagramItem::Block(block) => {
-                    block.rows.len() + usize::from(!block.on_merge_conflict.is_empty())
+                    block.rows.len()
+                        + usize::from(!block.pick.is_empty())
+                        + usize::from(!block.on_merge_conflict.is_empty())
                 }
             };
             let mut place = vec![Place::At(at), Place::At(after)];
@@ -656,6 +672,70 @@ steps:
                 ("fix/checks/one/one", Some(3)),
                 ("fix/checks/two/two", Some(4)),
                 ("fix/checks/resolve", None),
+            ]
+        );
+    }
+
+    /// A `join: pick` block's `pick:` steps (BRUK-178) are inside it, after its lanes: in a loop,
+    /// they're part of the attempt whose lanes they chose between.
+    #[test]
+    fn a_blocks_pick_steps_show_in_the_attempt_whose_lanes_they_chose_between() {
+        let run = run_of(
+            "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    steps:
+      - kind: parallel
+        id: attempts
+        name: Attempts
+        join: pick
+        lanes:
+          - id: one
+            steps:
+              - { kind: agent_task, id: one, name: One }
+          - id: two
+            steps:
+              - { kind: agent_task, id: two, name: Two }
+        pick:
+          - { kind: approval_gate, id: choose, name: Choose, choices: lanes }
+      - { kind: shell_command, id: test, name: Test, command: make test }
+",
+            &[
+                ("fix/attempts/two/two", Done),
+                ("fix/attempts/one/one", Done),
+                ("fix/attempts/choose", Done),
+                ("fix/test", Failed),
+                ("fix/attempts/one/one", Running),
+            ],
+        );
+        let paths = [
+            "fix/attempts/one/one",
+            "fix/attempts/two/two",
+            "fix/attempts/choose",
+            "fix/test",
+        ];
+        let first = run.path_over_diagram(3);
+        assert_eq!(
+            shows(&first, &paths),
+            [
+                ("fix/attempts/one/one", Some(1)),
+                ("fix/attempts/two/two", Some(0)),
+                ("fix/attempts/choose", Some(2)),
+                ("fix/test", Some(3)),
+            ]
+        );
+        let latest = run.path_over_diagram(4);
+        assert_eq!(latest.attempts(&path("fix")).unwrap().shown, 1);
+        assert_eq!(
+            shows(&latest, &paths),
+            [
+                ("fix/attempts/one/one", Some(4)),
+                ("fix/attempts/two/two", None),
+                ("fix/attempts/choose", None),
+                ("fix/test", None),
             ]
         );
     }

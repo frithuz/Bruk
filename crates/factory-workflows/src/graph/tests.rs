@@ -166,6 +166,7 @@ fn the_fix_issue_workflow_compiles_into_its_steps_loops_and_composite() {
                     RegionKind::Parallel { .. } => "parallel",
                     RegionKind::Lane { .. } => "lane",
                     RegionKind::ConflictHandler => "conflict handler",
+                    RegionKind::PickHandler => "pick handler",
                 },
             )
         })
@@ -1151,6 +1152,9 @@ fn draw(items: &[DiagramItem]) -> Vec<String> {
                             .join(" || ")
                     ),
                 };
+                if !block.pick.is_empty() {
+                    drawn.push_str(&format!("; pick {}", draw(&block.pick).join(", ")));
+                }
                 if !block.on_merge_conflict.is_empty() {
                     drawn.push_str(&format!(
                         "; on merge conflict {}",
@@ -1998,6 +2002,246 @@ fn on_merge_conflict_under_first_is_a_warning() {
         !edges(&graph)
             .iter()
             .any(|edge| edge.contains("MergeConflict"))
+    );
+}
+
+/// A parallel block whose lanes `one` and `two` both change files (BRUK-178), under `join`, with
+/// `pick` as its `pick:` steps, as the workflow file has them, and `after` the step after it.
+fn picking_block(join: &str, pick: &str, after: &str) -> String {
+    format!(
+        "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: attempts
+    name: Attempts
+    join: {join}
+    lanes:
+      - id: one
+        steps:
+          - {{ kind: shell_command, id: one, name: One, command: one }}
+      - id: two
+        steps:
+          - {{ kind: shell_command, id: two, name: Two, command: two }}
+{pick}    on_failure:
+      steps:
+        - {{ kind: shell_command, id: report, name: Report, command: report }}
+  - {{ kind: agent_task, id: ship, name: Ship, prompt: '{after}' }}
+"
+    )
+}
+
+/// `pick:` steps that read what the block gives, and end with a gate offering its lanes.
+const PICK_STEPS: &str = "    pick:
+      - kind: agent_task
+        id: judge
+        name: Judge
+        prompt: 'Which of {{ steps.attempts.lanes }} is better? {{ steps.attempts.lanes.one.diff }} {{ steps.attempts.lanes.two.status }}'
+      - { kind: approval_gate, id: choose, name: Choose, choices: lanes }
+";
+
+/// A `join: pick` block's `pick:` steps (BRUK-178) are a region of their own in the block, on the
+/// straight way through: its join leads to the first of them once its lanes are done, and the last
+/// leads back to it, from where the run goes on after the block; a failure of one of them is the
+/// block's, which its `on_failure:` takes. They read what the block gives, as the steps after it
+/// do, `picked` among it; and the block's writing lanes aren't noted as conflicting, as only one
+/// lane's changes come in. The diagram draws them in the block, under its lanes.
+#[test]
+fn pick_steps_follow_the_join_and_lead_back_to_it() {
+    let graph = compile(
+        &picking_block("pick", PICK_STEPS, "Ship {{ steps.attempts.picked }}"),
+        &[],
+    );
+    assert_eq!(messages(&graph), Vec::<String>::new());
+    let drawn = edges(&graph);
+    for edge in [
+        "attempts -Pick-> attempts/judge",
+        "attempts/judge -Next-> attempts/choose",
+        "attempts/choose -Approve-> attempts",
+        "attempts/judge -Failure-> report",
+        "attempts/choose -Failure-> report",
+        "attempts -Next-> ship",
+        "attempts -Failure-> report",
+    ] {
+        assert!(drawn.contains(&edge.to_owned()), "{edge}: {drawn:#?}");
+    }
+    let judge = graph.node_at(&"attempts/judge".parse().unwrap()).unwrap();
+    let region = graph.node(judge).region.unwrap();
+    assert_eq!(graph.region(region).kind, RegionKind::PickHandler);
+    assert_eq!(graph.region(region).path.to_string(), "attempts");
+    let block = graph.region(region).parent.unwrap();
+    assert!(matches!(
+        graph.region(block).kind,
+        RegionKind::Parallel { .. }
+    ));
+    assert_eq!(graph.pick_handler_of(block), Some(region));
+    assert_eq!(graph.conflict_handler_of(block), None);
+    // A run going straight through runs them: a pick always happens.
+    let planned = planned(&graph);
+    for step in ["attempts/judge", "attempts/choose", "ship"] {
+        assert!(planned.contains(&step.to_owned()), "{step}: {planned:?}");
+    }
+    assert_eq!(
+        draw(&graph.diagram().items),
+        [
+            "[parallel attempts when the lane it picks: one: attempts/one/one || two: attempts/two/two; pick attempts/judge, attempts/choose; on failure report then Fail]",
+            "ship",
+        ]
+    );
+}
+
+/// What keeps a `join: pick` block from running (BRUK-178): no `pick:` steps, or ones that end
+/// with a step that can't name a lane, and a gate offering `choices: lanes` outside them. Under
+/// another `join` its `pick:` steps never run, which is a warning, and the only one about them;
+/// nor does the block give `picked` there.
+#[test]
+fn pick_steps_that_cant_pick_are_refused() {
+    let without = compile(&picking_block("pick", "", "Ship"), &[]);
+    assert_eq!(
+        messages(&without),
+        [
+            "parallel block 'Attempts' has `join: pick` but no `pick:` steps to choose the lane it keeps"
+        ]
+    );
+    assert!(matches!(
+        without.refusal(),
+        Some(GraphProblem::PickWithoutSteps { .. })
+    ));
+
+    let unnamed = "    pick:\n      - { kind: approval_gate, id: choose, name: Choose }\n";
+    let unnamed = compile(&picking_block("pick", unnamed, "Ship"), &[]);
+    assert_eq!(
+        messages(&unnamed),
+        [
+            "parallel block 'Attempts' ends its `pick:` steps with 'Choose', which can't name a lane: end them with an approval gate with `choices: lanes`, or an agent or shell step whose output is a lane's id"
+        ]
+    );
+    assert!(matches!(
+        unnamed.refusal(),
+        Some(GraphProblem::PickNamesNoLane { .. })
+    ));
+
+    let outside = compile(
+        "id: wf\nname: Wf\nsteps:\n  - { kind: approval_gate, id: decide, name: Decide, choices: lanes }\n",
+        &[],
+    );
+    assert_eq!(
+        messages(&outside),
+        [
+            "approval gate 'Decide' offers `choices: lanes`, which only a parallel block's `pick:` steps have to offer: give it choices of its own"
+        ]
+    );
+    assert!(outside.refusal().is_some());
+
+    let first = compile(
+        &picking_block("first", PICK_STEPS, "Ship {{ steps.attempts.picked }}"),
+        &[],
+    );
+    let said = messages(&first);
+    assert!(
+        said.contains(&"parallel block 'Attempts' has `pick:` steps, which never run: only `join: pick` runs them, not `join: first`".to_owned()),
+        "{said:#?}"
+    );
+    assert!(
+        said.iter().any(|message| message.starts_with(
+            "step 'Ship' reads '{{ steps.attempts.picked }}', which step 'Attempts' doesn't give"
+        )),
+        "{said:#?}"
+    );
+    assert!(
+        !said.iter().any(|message| message.contains("never runs")),
+        "{said:#?}"
+    );
+    assert!(!edges(&first).iter().any(|edge| edge.contains("Pick")));
+}
+
+/// After a `join: pick` block, and in its `pick:` steps, what a lane's step gave may be missing
+/// (BRUK-178): the block goes on once any lane succeeds, and keeps only the lane it picks. Its
+/// `lanes` fields are what to read instead.
+#[test]
+fn a_pick_block_may_not_keep_a_lane() {
+    let pick = "    pick:\n      - { kind: agent_task, id: judge, name: Judge, prompt: 'One said {{ steps.one.output }}' }\n";
+    let graph = compile(
+        &picking_block("pick", pick, "Ship {{ steps.two.output }}"),
+        &[],
+    );
+    assert_eq!(
+        messages(&graph),
+        [
+            "step 'Judge' reads '{{ steps.one.output }}' where it may be missing: step 'One' is in a lane of parallel block 'Attempts', which goes on once any lane succeeds and keeps only the lane it picks",
+            "step 'Ship' reads '{{ steps.two.output }}' where it may be missing: step 'Two' is in a lane of parallel block 'Attempts', which goes on once any lane succeeds and keeps only the lane it picks",
+        ]
+    );
+    assert!(graph.refusal().is_none());
+}
+
+/// A parallel block's `pick:` steps (BRUK-178) are read from its file and written back with it,
+/// after its lanes; a block without them writes none, and none may have a lane's id.
+#[test]
+fn a_parallel_blocks_pick_steps_are_read_and_written_back() {
+    let yaml = picking_block("pick", PICK_STEPS, "Ship");
+    let workflow = WorkflowDef::parse_yaml(
+        "wf",
+        &yaml,
+        crate::definitions::DefinitionOrigin::BuiltIn,
+        "wf.yaml",
+    )
+    .unwrap();
+    let crate::definitions::WorkflowNodeDef::Parallel(block) = &workflow.nodes[0] else {
+        panic!("a parallel block");
+    };
+    assert_eq!(block.join, crate::definitions::JoinMode::Pick);
+    let ids: Vec<&str> = block.pick.iter().map(|step| step.id()).collect();
+    assert_eq!(ids, ["judge", "choose"]);
+    assert_eq!(block.pick_output().as_deref(), Some("choose.choice"));
+    let written = workflow.to_yaml().unwrap();
+    assert_eq!(written.matches("pick:").count(), 1, "{written}");
+    assert!(written.contains("join: pick"), "{written}");
+    assert!(
+        written.find("lanes:").unwrap() < written.find("pick:").unwrap(),
+        "{written}"
+    );
+    let reparsed = WorkflowDef::parse_yaml(
+        "wf",
+        &written,
+        crate::definitions::DefinitionOrigin::BuiltIn,
+        "wf.yaml",
+    )
+    .unwrap();
+    assert_eq!(reparsed, workflow);
+
+    let judged = picking_block(
+        "pick",
+        "    pick:\n      - { kind: agent_task, id: judge, name: Judge }\n",
+        "Ship",
+    );
+    let workflow = WorkflowDef::parse_yaml(
+        "wf",
+        &judged,
+        crate::definitions::DefinitionOrigin::BuiltIn,
+        "wf.yaml",
+    )
+    .unwrap();
+    let crate::definitions::WorkflowNodeDef::Parallel(block) = &workflow.nodes[0] else {
+        panic!("a parallel block");
+    };
+    assert_eq!(block.pick_output().as_deref(), Some("judge.output"));
+
+    let same_id = picking_block(
+        "pick",
+        "    pick:\n      - { kind: agent_task, id: one, name: Judge }\n",
+        "Ship",
+    );
+    assert_eq!(
+        WorkflowDef::parse_yaml(
+            "wf",
+            &same_id,
+            crate::definitions::DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string()),
+        Err("parallel block 'attempts' has a `pick:` step with the id 'one', which one of its lanes has too: give the step another".to_owned())
     );
 }
 

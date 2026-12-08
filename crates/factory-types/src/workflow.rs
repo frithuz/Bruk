@@ -274,6 +274,12 @@ impl<'de> Deserialize<'de> for ExitField {
 pub struct GateChoice {
     pub id: String,
     pub label: String,
+    /// For a choice of a parallel block's lane, which a gate written `choices: lanes` offers
+    /// (BRUK-178): the files the lane changed, each with how many lines it gained and lost but
+    /// not what changed in it, which the Inbox and the run view show under the choice. Bruk fills
+    /// it in; a workflow that writes it doesn't load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<DiffFileChange>,
 }
 
 /// Comparison operator for a loop exit condition.

@@ -3589,6 +3589,122 @@ steps:
     );
 }
 
+/// A gate in a `join: pick` block's `pick:` steps written `choices: lanes` (BRUK-178) offers
+/// Keep <lane> for each lane, with the files that lane changed, in the run view and in the Inbox;
+/// picking one there keeps only that lane's changes in the run's files.
+#[test]
+fn a_gate_offers_a_pick_blocks_lanes_with_the_files_each_changed() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("runner-repo");
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/bruk/workflows/two-tries.yaml"),
+        "id: two-tries
+name: Two Tries
+description: Tries twice and keeps one
+steps:
+  - kind: parallel
+    id: tries
+    name: Tries
+    join: pick
+    lanes:
+      - id: first
+        steps:
+          - { kind: shell_command, id: first, name: First, command: \"echo first > first.txt\" }
+      - id: second
+        steps:
+          - { kind: shell_command, id: second, name: Second, command: \"echo second > second.txt\" }
+    pick:
+      - kind: approval_gate
+        id: choose
+        name: Choose a try
+        prompt: Which try should the run keep?
+        choices: lanes
+  - kind: shell_command
+    id: after
+    name: After
+    command: \"test -f second.txt && test ! -f first.txt\"
+",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "init"]);
+
+    let mut app = start_with_db(db_path.clone());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "runner-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'runner-repo'").unwrap();
+
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("Two Tries").unwrap();
+    app.press("id:wfo-row-two-tries").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
+
+    // The run view offers each lane, with the files it changed, in place of Approve.
+    app.wait_for("id:wf-gate-choice-first").unwrap();
+    assert!(app.screen().matches("id:wf-gate-choice-second").unwrap());
+    assert!(!app.screen().matches("id:wf-approve-gate-btn").unwrap());
+    assert!(
+        app.screen()
+            .matches("id:wf-gate-choice-files-first")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches("id:wf-gate-choice-files-second")
+            .unwrap()
+    );
+    assert!(app.screen().shows("Keep second"));
+    assert!(app.screen().shows("first.txt"));
+
+    // So does the gate's Inbox item; picking a lane there keeps only its changes.
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for("id:inbox-gate-choice-second").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:inbox-gate-choice-files-second")
+            .unwrap()
+    );
+    assert!(app.screen().shows("second.txt"));
+    assert!(!app.screen().matches("id:inbox-approve-review").unwrap());
+    app.press("id:inbox-gate-choice-second").unwrap();
+
+    let runs = saved_runs_once(&mut app, &db_path, "the run to finish", |runs| {
+        !runs.is_empty()
+    });
+    assert_eq!(runs.len(), 1, "the run finished");
+    assert_eq!(
+        runs[0].status,
+        factory_core::RunExecutionState::Succeeded,
+        "{}",
+        runs[0].summary
+    );
+}
+
 #[test]
 fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     let temp = TempDir::new().unwrap();

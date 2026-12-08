@@ -24,7 +24,10 @@
 //! the block or along its failure edge, as its `join` says. A block's `on_merge_conflict:`
 //! handler (BRUK-177) is a region in the block, after its join: a merge conflict edge leads from the
 //! join to its first step, for when the lanes' changes conflict, and its last steps lead back to the
-//! join, where the run checks whether any conflict is left.
+//! join, where the run checks whether any conflict is left. A `join: pick` block's `pick:` steps
+//! (BRUK-178) are a region in the block too, after its join and before its `on_merge_conflict:`: a
+//! pick edge leads from the join to their first step once its lanes are done, and their last steps
+//! lead back to the join, which keeps the lane they named and goes on after the block.
 
 mod checks;
 mod compile;
@@ -48,7 +51,7 @@ pub use diagram::{
 };
 pub use outputs::{
     BRANCH_CASE_OUTPUT, CONFLICTS_OUTPUT, GATE_CHOICE_OUTPUT, LANE_FIELDS, LANES_OUTPUT,
-    STATUS_OUTPUT, STEP_OUTPUTS, StepOutputProblem,
+    PICKED_OUTPUT, STATUS_OUTPUT, STEP_OUTPUTS, StepOutputProblem,
 };
 
 /// A node's place in its graph.
@@ -123,7 +126,9 @@ pub enum NodeKind {
     /// here once its steps are done, or once one of them has failed, along its failure edge. It goes
     /// on after the block, or along its own failure edge, as the block's `join` says, or along its
     /// merge conflict edge to the block's `on_merge_conflict:` handler (BRUK-177), whose last steps
-    /// lead back here once they're done.
+    /// lead back here once they're done. Under `join: pick` (BRUK-178), its lanes done, it goes on
+    /// along its pick edge to the block's `pick:` steps, whose last steps lead back here, and from
+    /// here then after the block, or along its failure edge when they named no lane that succeeded.
     Join(RegionId),
 }
 
@@ -212,6 +217,10 @@ pub enum EdgeKind {
     /// its lanes' changes conflict as the join brings them in (BRUK-177). Only a block under
     /// `join: all` with a handler has one.
     MergeConflict,
+    /// From a parallel block's join to the first step of its `pick:` steps, once its lanes are
+    /// done and one of them succeeded (BRUK-178). Only a block under `join: pick` with `pick:`
+    /// steps has one; its join goes on after the block only once they're done.
+    Pick,
 }
 
 impl EdgeKind {
@@ -219,8 +228,9 @@ impl EdgeKind {
     /// approved and every loop passing at once.
     pub fn is_straight_through(self) -> bool {
         match self {
-            // Every lane of a parallel block starts.
-            Self::Next | Self::LoopExit | Self::Approve | Self::Fork(_) => true,
+            // Every lane of a parallel block starts, and a `join: pick` block's `pick:` steps run
+            // once they're done.
+            Self::Next | Self::LoopExit | Self::Approve | Self::Fork(_) | Self::Pick => true,
             // Which case a branch takes isn't known before it does, and lanes' changes conflict
             // only now and then.
             Self::Failure | Self::LoopBack | Self::Case(_) | Self::Else | Self::MergeConflict => {
@@ -287,6 +297,13 @@ pub enum RegionKind {
     /// the directory the lanes' changes went into. Once they're done, the run comes back to the
     /// block's join; one of them that fails fails the block.
     ConflictHandler,
+    /// The `pick:` steps of the parallel block it is in, its parent (BRUK-178): the steps that run
+    /// once the block's lanes are done, under `join: pick`, at the block's path, which their paths
+    /// are under (`attempts/choose`). They render in the scope around the block, with what it
+    /// gives, and work in the directory it works in. Once they're done, the run comes back to the
+    /// block's join, which keeps the lane the last of them named; one of them that fails fails the
+    /// block.
+    PickHandler,
 }
 
 /// What an `on_failure:` handler is on.
@@ -516,7 +533,8 @@ impl WorkflowGraph {
                 | RegionKind::Handler { .. }
                 | RegionKind::Parallel { .. }
                 | RegionKind::Lane { .. }
-                | RegionKind::ConflictHandler => return None,
+                | RegionKind::ConflictHandler
+                | RegionKind::PickHandler => return None,
             }
         }
         None
@@ -542,7 +560,8 @@ impl WorkflowGraph {
                 RegionKind::Handler { .. }
                 | RegionKind::Case { .. }
                 | RegionKind::Lane { .. }
-                | RegionKind::ConflictHandler => "",
+                | RegionKind::ConflictHandler
+                | RegionKind::PickHandler => "",
             },
         }
     }
@@ -554,6 +573,17 @@ impl WorkflowGraph {
             .iter()
             .position(|region| {
                 region.parent == Some(block) && matches!(region.kind, RegionKind::ConflictHandler)
+            })
+            .map(RegionId)
+    }
+
+    /// The region of the `pick:` steps of the parallel block of `block` (BRUK-178); `None` when it
+    /// has none.
+    pub fn pick_handler_of(&self, block: RegionId) -> Option<RegionId> {
+        self.regions
+            .iter()
+            .position(|region| {
+                region.parent == Some(block) && matches!(region.kind, RegionKind::PickHandler)
             })
             .map(RegionId)
     }

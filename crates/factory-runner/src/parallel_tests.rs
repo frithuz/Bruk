@@ -860,6 +860,168 @@ fn a_failing_on_merge_conflict_step_fails_the_run() {
     assert!(!project.marked("ship"));
 }
 
+/// Two lanes that each change `app.ts` their own way and a third that fails, under `join: pick`
+/// (BRUK-178), with `pick` as the block's `pick:` steps (YAML lines, indented under it), and `ship`
+/// after it, which marks what the block gave and the files it finds.
+fn picking_lanes(marks: &Path, pick: &str) -> String {
+    let marks = marks.display();
+    format!(
+        "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: attempts
+    name: Attempts
+    join: pick
+    lanes:
+      - id: one
+        steps:
+          - {{ kind: shell_command, id: one, name: One, command: \"printf 'export const a = 1;\\\\n' > app.ts; echo one > one.txt\" }}
+      - id: two
+        steps:
+          - {{ kind: shell_command, id: two, name: Two, command: \"printf 'export const a = 2;\\\\n' > app.ts\" }}
+      - id: broken
+        steps:
+          - {{ kind: shell_command, id: broken, name: Broken, command: \"echo broken > broken.txt; exit 1\" }}
+    pick:
+{pick}  - kind: shell_command
+    id: ship
+    name: Ship
+    command: \"printf '%s|%s' \\\"$STATUS\\\" \\\"$PICKED\\\" > '{marks}/ship'\"
+    env:
+      STATUS: \"{{{{ steps.attempts.status }}}}\"
+      PICKED: \"{{{{ steps.attempts.picked }}}}\"
+"
+    )
+}
+
+/// A person picks between the lanes that succeeded at a gate written `choices: lanes` (BRUK-178),
+/// which offers each with the files it changed; the lane that failed isn't offered. Nothing comes
+/// into the run's worktree until they pick, and then only the picked lane's changes do, though the
+/// other lane changed the same file. The step after the block reads what was picked.
+#[test]
+fn a_person_picks_a_lane_and_only_its_changes_come_in() {
+    let project = Project::new(|marks| {
+        picking_lanes(
+            marks,
+            "      - { kind: approval_gate, id: choose, name: Choose, prompt: \"Which? {{ steps.attempts.lanes }}\", choices: lanes }\n",
+        )
+    });
+    let worktree = worktree_of(&project);
+    let mut offered = Vec::new();
+    let mut asked = String::new();
+    let events = run_with(project.request.clone(), |control, event| {
+        if let RunnerEvent::ApprovalRequested {
+            gate_id,
+            node_path,
+            prompt,
+            choices,
+            ..
+        } = event
+        {
+            assert_eq!(node_path.to_string(), "attempts/choose");
+            assert_eq!(
+                fs::read_to_string(worktree.join("app.ts")).unwrap(),
+                "export {};\n"
+            );
+            assert!(!worktree.join("one.txt").exists());
+            offered = choices.clone();
+            asked = prompt.clone();
+            assert!(control.resolve_gate(
+                gate_id,
+                GateDecision::Choice {
+                    id: "one".to_owned(),
+                    note: None,
+                },
+            ));
+        }
+    });
+    assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+    assert!(asked.contains("broken: failed"), "{asked}");
+    // Each choice as `<id> (<label>): <path> +<added> -<removed>, …`.
+    let offered: Vec<String> = offered
+        .iter()
+        .map(|choice| {
+            assert!(choice.files.iter().all(|file| file.lines.is_empty()));
+            let files: Vec<String> = choice
+                .files
+                .iter()
+                .map(|file| format!("{} +{} -{}", file.path, file.additions, file.deletions))
+                .collect();
+            format!("{} ({}): {}", choice.id, choice.label, files.join(", "))
+        })
+        .collect();
+    assert_eq!(
+        offered,
+        [
+            "one (Keep one): app.ts +1 -1, one.txt +1 -0",
+            "two (Keep two): app.ts +1 -1",
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("app.ts")).unwrap(),
+        "export const a = 1;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("one.txt")).unwrap(),
+        "one\n"
+    );
+    assert!(!worktree.join("broken.txt").exists());
+    assert_eq!(
+        fs::read_to_string(project.marks.join("ship")).unwrap(),
+        "ok|one"
+    );
+    assert!(lane_copies(&project.request).is_empty());
+    // Nothing was committed, and the worktree's index is as it was.
+    assert_eq!(git(&worktree, &["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(git(&worktree, &["diff", "--cached", "--name-only"]), "");
+}
+
+/// A shell step can pick too, by what it prints (BRUK-178). One that names no lane that succeeded
+/// fails the run, and no lane's changes come in.
+#[test]
+fn a_step_that_names_no_lane_that_succeeded_fails_the_run() {
+    for named in ["two", "broken"] {
+        let project = Project::new(|marks| {
+            picking_lanes(
+                marks,
+                &format!(
+                    "      - {{ kind: shell_command, id: judge, name: Judge, writes: false, command: \"echo ' {named} '\" }}\n"
+                ),
+            )
+        });
+        let worktree = worktree_of(&project);
+        let events = run_with(project.request.clone(), |_, _| {});
+        let (status, error) = finished(&events);
+        if named == "two" {
+            assert_eq!((status, error), (RunExecutionState::Succeeded, None));
+            assert_eq!(
+                fs::read_to_string(worktree.join("app.ts")).unwrap(),
+                "export const a = 2;\n"
+            );
+            assert!(!worktree.join("one.txt").exists());
+            assert_eq!(
+                fs::read_to_string(project.marks.join("ship")).unwrap(),
+                "ok|two"
+            );
+            continue;
+        }
+        assert_eq!(status, RunExecutionState::Failed);
+        let error = error.unwrap();
+        assert!(
+            error.contains(
+                "parallel block 'Attempts' couldn't pick a lane: its pick steps named 'broken', which isn't 'one' or 'two'"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.join("app.ts")).unwrap(),
+            "export {};\n"
+        );
+        assert!(!project.marked("ship"));
+    }
+}
+
 /// Under `join: first`, only the winner's changes come in; the lane it stopped keeps its copy until
 /// the run ends, which goes once it succeeded.
 #[test]

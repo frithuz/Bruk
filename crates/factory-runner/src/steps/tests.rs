@@ -225,7 +225,7 @@ fn an_approval_gate_runs_on_its_own_and_gives_back_the_note_it_was_approved_with
         id: "review".to_owned(),
         name: "Review".to_owned(),
         prompt: "Ship {{ inputs.name }}?".to_owned(),
-        choices: Vec::new(),
+        choices: Default::default(),
         on_failure: None,
     };
     let mut asked = Vec::new();
@@ -284,17 +284,19 @@ fn an_approval_gate_with_choices_takes_only_its_own_and_gives_back_the_one_picke
         GateChoice {
             id: "agent".to_owned(),
             label: "Send to an agent".to_owned(),
+            files: Vec::new(),
         },
         GateChoice {
             id: "myself".to_owned(),
             label: "I'll resolve it".to_owned(),
+            files: Vec::new(),
         },
     ];
     let gate = ApprovalGateStepDef {
         id: "decide".to_owned(),
         name: "Decide".to_owned(),
         prompt: "What now?".to_owned(),
-        choices: choices.clone(),
+        choices: choices.clone().into(),
         on_failure: None,
     };
     let mut offered = Vec::new();
@@ -360,7 +362,7 @@ fn request_changes_fails_a_gate_with_its_note_and_in_a_loop_gives_its_choice() {
         id: "review".to_owned(),
         name: "Review".to_owned(),
         prompt: "Ship it?".to_owned(),
-        choices: Vec::new(),
+        choices: Default::default(),
         on_failure: None,
     };
     let request_changes = |control: &RunControlHandle, event: &RunnerEvent| {

@@ -24,15 +24,15 @@ pub use definitions::{
     BRUK_SKILLS_SUBDIR, BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BranchCaseDef, BranchNodeDef,
     BrukCatalog, BrukManifest, CaseWhen, CatalogDiagnostic, CatalogError, CommentOnIssueStepDef,
     CompositeDef, CompositeStepDef, ConditionDef, DefinitionOrigin, DefinitionRef,
-    DiagnosticSeverity, ELSE_CASE, FailStepDef, FailureHandlerDef, ISSUE_INPUT_FIELDS,
-    ISSUE_INPUT_TYPE, InputParamDef, JoinMode, LaneDef, LaneFailure, LoadedModuleInfo, LoopNodeDef,
-    ModuleDecl, ModuleDefinitions, ModuleSource, ModuleStepDef, OpenPullRequestStepDef,
-    PROJECT_NAMESPACE, ParallelNodeDef, RUN_TITLE_INPUT, ResolvedAgent, SetIssueStatusStepDef,
-    ShellCommandStepDef, SkillDef, SubagentProblem, TRIGGERS_DO_NOTHING, UndeclaredInput,
-    UnloadedDefinition, UnloadedKind, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
-    check_step_ids, invalid_branch_cases, invalid_gate_choices, invalid_module_steps,
-    invalid_parallel_blocks, invalid_step_ids, issue_problem, sync_project_workflows_from_catalog,
-    validate_identifier,
+    DiagnosticSeverity, ELSE_CASE, FailStepDef, FailureHandlerDef, GateChoices, ISSUE_INPUT_FIELDS,
+    ISSUE_INPUT_TYPE, InputParamDef, JoinMode, LANES_CHOICES, LaneDef, LaneFailure,
+    LoadedModuleInfo, LoopNodeDef, ModuleDecl, ModuleDefinitions, ModuleSource, ModuleStepDef,
+    OpenPullRequestStepDef, PROJECT_NAMESPACE, ParallelNodeDef, RUN_TITLE_INPUT, ResolvedAgent,
+    SetIssueStatusStepDef, ShellCommandStepDef, SkillDef, SubagentProblem, TRIGGERS_DO_NOTHING,
+    UndeclaredInput, UnloadedDefinition, UnloadedKind, WorkflowDef, WorkflowInputSpec,
+    WorkflowNodeDef, check_step_ids, invalid_branch_cases, invalid_gate_choices,
+    invalid_module_steps, invalid_parallel_blocks, invalid_step_ids, issue_problem,
+    sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use graph::{
@@ -48,9 +48,9 @@ pub use repository_hooks::{ClaudeRepositoryHooks, claude_hook_warning};
 pub use run_diagram::{LoopAttempts, RunPath};
 pub use run_hold::{
     AgentStepRef, ConflictFile, ConflictLane, GateAnswer, HandledFailure, HeldRunRecord, HeldStep,
-    LaneCopy, LaneEnd, LaneStatus, LoopAttempt, LoopStepCapture, MergeConflict, RunPosition,
-    RunResume, StepAgent, StepAgentDefaults, StepSettingsChange, agent_steps, case_agent_steps,
-    definite_agent_steps, definite_agent_steps_from_start, visit_agent_steps,
+    LaneCopy, LaneEnd, LanePick, LaneStatus, LoopAttempt, LoopStepCapture, MergeConflict,
+    RunPosition, RunResume, StepAgent, StepAgentDefaults, StepSettingsChange, agent_steps,
+    case_agent_steps, definite_agent_steps, definite_agent_steps_from_start, visit_agent_steps,
 };
 pub use run_status::{RunHold, RunStatusEvent, RunStatusRefused};
 pub use shell_safety::{
