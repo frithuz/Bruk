@@ -77,22 +77,22 @@ pub enum GraphProblem {
         /// The name of the parallel block.
         block: String,
     },
-    /// A step in a parallel block's lane that changes the run's files (BRUK-175): for now a lane's
-    /// steps share the run's files, so they may only read them.
-    #[error("step '{name}' in parallel block '{block}' {}", writer.phrase())]
-    WritingLane {
+    /// A parallel block under `join: all` with more than one lane that changes the run's files
+    /// (BRUK-176), whose changes can conflict as its join applies them, and nothing to resolve a
+    /// conflict but a person: the run is held for them.
+    #[error(
+        "parallel block '{name}' has more than one lane that changes files. Conflicts here will wait for you."
+    )]
+    MayConflict {
         /// The step of the workflow's own it is, or is in.
         step: String,
-        /// Its name.
+        /// The block's name.
         name: String,
-        /// The name of the parallel block.
-        block: String,
-        writer: LaneWriter,
     },
 }
 
-/// How a step changes the run's files (BRUK-175), which a parallel block's lanes can't do yet:
-/// each of a block's lanes works in the run's files beside the others.
+/// How a step changes the run's files (BRUK-175), which makes the lane it is in one that works in
+/// a copy of them (BRUK-176).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneWriter {
     /// A shell command that doesn't say `writes: false`.
@@ -101,20 +101,6 @@ pub enum LaneWriter {
     Agent(ProjectSandboxMode),
     /// A module step whose step type says it writes.
     StepType,
-}
-
-impl LaneWriter {
-    /// What [`GraphProblem::WritingLane`] says of it.
-    fn phrase(self) -> String {
-        match self {
-            Self::Command => "may change the run's files, and lanes can only read them for now: if the command doesn't change them, say `writes: false`".to_owned(),
-            Self::Agent(sandbox) => format!(
-                "runs an agent with the sandbox {}, and lanes can only read the run's files for now: give it a read-only agent",
-                sandbox.label()
-            ),
-            Self::StepType => "is of a type that changes the run's files, and lanes can only read them for now".to_owned(),
-        }
-    }
 }
 
 /// How `step` changes the run's files, if it does (BRUK-175): a shell command unless it says
@@ -152,10 +138,11 @@ impl GraphProblem {
             Self::CompositeCycle { .. }
             | Self::InvalidStepId { .. }
             | Self::DuplicateStepId { .. }
-            | Self::PullRequestInLane { .. }
-            | Self::WritingLane { .. } => DiagnosticSeverity::Error,
+            | Self::PullRequestInLane { .. } => DiagnosticSeverity::Error,
             Self::Output(problem) => problem.severity(),
-            Self::Unreachable { .. } | Self::ThenInLoop { .. } => DiagnosticSeverity::Warning,
+            Self::Unreachable { .. } | Self::ThenInLoop { .. } | Self::MayConflict { .. } => {
+                DiagnosticSeverity::Warning
+            }
         }
     }
 
@@ -174,7 +161,7 @@ impl GraphProblem {
             | Self::Unreachable { step, .. }
             | Self::ThenInLoop { step, .. }
             | Self::PullRequestInLane { step, .. }
-            | Self::WritingLane { step, .. } => Some(step),
+            | Self::MayConflict { step, .. } => Some(step),
             Self::Output(_) => None,
         }
     }
@@ -301,37 +288,17 @@ impl WorkflowGraph {
         (reached, succeeds)
     }
 
-    /// The steps in parallel blocks' lanes that change the run's files, as `writer` tells of each
-    /// (see [`lane_writer`]), as the problems that keep a run from starting (BRUK-175), in the
-    /// order the workflow lists them. A workflow's graph has those of the steps the workflow tells
-    /// of among its own problems; a host that knows more (the project's sandbox, the step types of
-    /// the modules that are on) asks for the rest.
-    pub fn lane_writers(
+    /// The lanes of parallel blocks that change the run's files (BRUK-176), each by its block and
+    /// its place (from 0): those with a step that `writer` tells changes them (see
+    /// [`lane_writer`]), at any depth, and so each lane around a lane that does. Each works in a
+    /// copy of the files its block works in, merged back at the block's join.
+    pub fn writing_lanes(
         &self,
         writer: impl Fn(&WorkflowNodeDef) -> Option<LaneWriter>,
-    ) -> Vec<GraphProblem> {
-        let mut found = Vec::new();
-        for (id, step) in self.lane_steps() {
-            let Some(writer) = writer(step) else {
-                continue;
-            };
-            let node = self.node(id);
-            let Some((block, _)) = self.lanes_around(id).pop() else {
-                continue;
-            };
-            let problem = GraphProblem::WritingLane {
-                step: self
-                    .own_step_around(node.region)
-                    .unwrap_or(step.id())
-                    .to_owned(),
-                name: step.name().to_owned(),
-                block: self.handled_name(super::Handles::Region(block)).to_owned(),
-                writer,
-            };
-            if !found.contains(&problem) {
-                found.push(problem);
-            }
-        }
-        found
+    ) -> BTreeSet<(super::RegionId, usize)> {
+        self.lane_steps()
+            .filter(|(_, step)| writer(step).is_some())
+            .flat_map(|(id, _)| self.lanes_around(id))
+            .collect()
     }
 }

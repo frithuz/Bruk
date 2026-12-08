@@ -62,6 +62,10 @@ pub enum RunExecutionState {
     /// the agents' settings, hooks or rules (BRUK-154): it goes on once someone keeps the change or
     /// puts those files back (Keep or Undo).
     SettingsChanged,
+    /// Held at a parallel block's join, as [`Self::Frozen`] is, because its lanes' changes conflict
+    /// (BRUK-176): the files hold conflict markers, and it goes on after the block once none is
+    /// left (Keep <lane>'s version, or resolving them and Resume).
+    MergeConflict,
 }
 
 impl RunExecutionState {
@@ -74,7 +78,11 @@ impl RunExecutionState {
     pub fn is_held(self) -> bool {
         matches!(
             self,
-            Self::Frozen | Self::NeedsSignIn | Self::TimedOut | Self::SettingsChanged
+            Self::Frozen
+                | Self::NeedsSignIn
+                | Self::TimedOut
+                | Self::SettingsChanged
+                | Self::MergeConflict
         )
     }
 
@@ -91,6 +99,7 @@ impl RunExecutionState {
             Self::NeedsSignIn => "Needs sign-in",
             Self::TimedOut => "Timed out",
             Self::SettingsChanged => "Agent settings changed",
+            Self::MergeConflict => "Merge conflict",
         }
     }
 }
@@ -349,6 +358,50 @@ impl RunStepDetail {
 
 pub use factory_types::{DiffFileChange, DiffLine, DiffLineKind};
 
+/// What a writing lane of a parallel block changed in its copy of the run's files (BRUK-176), from
+/// where its block started, as the Diff tab shows it beside the run's own changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaneDiff {
+    /// The parallel block's place in the workflow.
+    pub block: NodePath,
+    /// The block's name.
+    pub block_name: String,
+    /// The lane's id.
+    pub lane: String,
+    pub diffs: Vec<DiffFileChange>,
+}
+
+impl WorkflowRunViewData {
+    /// Puts `diffs`, what lane `lane` of the parallel block at `block` (named `block_name`) has
+    /// changed so far, in place of what it had changed before (BRUK-176).
+    pub fn set_lane_diff(
+        &mut self,
+        block: &NodePath,
+        block_name: &str,
+        lane: &str,
+        diffs: Vec<DiffFileChange>,
+    ) {
+        match self
+            .lane_diffs
+            .iter_mut()
+            .find(|shown| &shown.block == block && shown.lane == lane)
+        {
+            Some(shown) => {
+                shown.diffs = diffs;
+                shown.block_name = block_name.to_owned();
+            }
+            None if !diffs.is_empty() => self.lane_diffs.push(LaneDiff {
+                block: block.clone(),
+                block_name: block_name.to_owned(),
+                lane: lane.to_owned(),
+                diffs,
+            }),
+            None => {}
+        }
+    }
+}
+
 /// What a run has used: its tokens, and what its steps' agents and services reported it cost, for
 /// the run's Run usage card and footer. Bruk keeps no price list, so a step whose agent reports only
 /// tokens (Codex, Antigravity) adds its tokens and nothing to the cost, and the cost then covers
@@ -489,6 +542,10 @@ pub struct WorkflowRunViewData {
     /// saved, whose view shows its steps in a row.
     pub diagram: WorkflowDiagram,
     pub diffs: Vec<DiffFileChange>,
+    /// What each writing lane of the run's parallel blocks changed in its copy of the run's files
+    /// (BRUK-176), from where its block started, in the order they first changed something. Kept
+    /// once a lane's copy has gone.
+    pub lane_diffs: Vec<LaneDiff>,
     /// Saved as `budget_guard` while Bruk had spending limits.
     #[serde(alias = "budget_guard")]
     pub usage: RunUsage,
@@ -521,6 +578,7 @@ impl WorkflowRunViewData {
             steps: Vec::new(),
             diagram: WorkflowDiagram::default(),
             diffs: Vec::new(),
+            lane_diffs: Vec::new(),
             usage: RunUsage::default(),
         }
     }
@@ -1067,6 +1125,7 @@ impl WorkflowRunViewData {
             // Drawn as its steps in a row, as a run an older Bruk saved is.
             diagram: WorkflowDiagram::default(),
             diffs,
+            lane_diffs: Vec::new(),
             usage: RunUsage {
                 tokens: 101_400,
                 spent_micros: 840_000,
@@ -1221,6 +1280,9 @@ impl WorkflowRunViewData {
             RunExecutionState::SettingsChanged => {
                 format!("Agent settings changed · before step {step_num} of {total}")
             }
+            RunExecutionState::MergeConflict => {
+                format!("Merge conflict · step {step_num} of {total}")
+            }
         }
     }
 
@@ -1260,13 +1322,15 @@ impl WorkflowRunViewData {
             RunExecutionState::Frozen
             | RunExecutionState::NeedsSignIn
             | RunExecutionState::TimedOut
-            | RunExecutionState::SettingsChanged => {
+            | RunExecutionState::SettingsChanged
+            | RunExecutionState::MergeConflict => {
                 let state = match self.execution_state {
                     RunExecutionState::Frozen => "frozen",
                     RunExecutionState::TimedOut => "timed out",
                     RunExecutionState::SettingsChanged => {
                         "waits for you to keep or undo a settings change"
                     }
+                    RunExecutionState::MergeConflict => "waits for you to resolve a merge conflict",
                     _ => "needs sign-in",
                 };
                 // A run held before it started has no worktree or branch yet.
@@ -1603,8 +1667,45 @@ mod tests {
             RunExecutionState::SettingsChanged.label(),
             "Agent settings changed"
         );
+
+        // Held at a parallel block's join for a merge conflict (BRUK-176).
+        run.execution_state = RunExecutionState::MergeConflict;
+        assert!(run.execution_state.is_held());
+        assert_eq!(run.status_pill_label(), "Merge conflict · step 3 of 5");
+        assert_eq!(
+            run.footer_summary(),
+            format!(
+                "Run #42 waits for you to resolve a merge conflict in worktree {} on agent/fix",
+                run.worktree_name
+            )
+        );
+        assert_eq!(RunExecutionState::MergeConflict.label(), "Merge conflict");
         assert!(run.stop());
         assert_eq!(run.execution_state, RunExecutionState::Stopped);
+    }
+
+    /// Each lane's diff takes the place of what it showed before, in the order lanes first changed
+    /// something, and a lane that changed nothing shows nothing (BRUK-176).
+    #[test]
+    fn each_lanes_diff_takes_the_place_of_its_last() {
+        let mut run = WorkflowRunViewData::starting("repo", "Fix", 1);
+        let block: NodePath = "checks".parse().unwrap();
+        let file = |path: &str| DiffFileChange {
+            path: path.to_owned(),
+            ..DiffFileChange::default()
+        };
+        run.set_lane_diff(&block, "Checks", "lint", Vec::new());
+        assert!(run.lane_diffs.is_empty());
+        run.set_lane_diff(&block, "Checks", "test", vec![file("a.ts")]);
+        run.set_lane_diff(&block, "Checks", "lint", vec![file("b.ts")]);
+        run.set_lane_diff(&block, "Checks", "test", vec![file("a.ts"), file("c.ts")]);
+        let shown: Vec<(&str, usize)> = run
+            .lane_diffs
+            .iter()
+            .map(|lane| (lane.lane.as_str(), lane.diffs.len()))
+            .collect();
+        assert_eq!(shown, [("test", 2), ("lint", 1)]);
+        assert_eq!(run.lane_diffs[0].block_name, "Checks");
     }
 
     #[test]

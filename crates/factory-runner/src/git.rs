@@ -207,7 +207,7 @@ fn snapshot_working_tree(working_dir: &Path, scratch_index: &Path) -> Result<Str
 
 /// Copies the repository's index to `scratch_index`, so that git given the copy doesn't read
 /// unchanged files again. A repository with no index yet leaves the copy empty.
-fn seed_scratch_index(working_dir: &Path, scratch_index: &Path) -> Result<(), String> {
+pub(crate) fn seed_scratch_index(working_dir: &Path, scratch_index: &Path) -> Result<(), String> {
     let _ = fs::remove_file(scratch_index);
     let index = working_dir.join(run_diff_git(
         working_dir,
@@ -223,7 +223,7 @@ fn seed_scratch_index(working_dir: &Path, scratch_index: &Path) -> Result<(), St
 /// `git` with `args` in `dir`, for taking a run's diff: without a terminal, without the locks
 /// git can do without (so an agent's own git commands never find the index locked), and given
 /// the scratch index at `index` in place of the repository's own when there is one.
-fn diff_git_command(dir: &Path, args: &[&str], index: Option<&Path>) -> ChildCommand {
+pub(crate) fn diff_git_command(dir: &Path, args: &[&str], index: Option<&Path>) -> ChildCommand {
     let command = git_command(dir, args).env("GIT_OPTIONAL_LOCKS", "0");
     match index {
         Some(index) => command.env(

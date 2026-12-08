@@ -7,7 +7,9 @@ found its agent signed out (see
 as **Frozen** at a read-only step that moved its checkout (see
 [Read-only steps that move their checkout](#read-only-steps-that-move-their-checkout)). It waits
 as **Agent settings changed** before an agent step when an earlier step changed the agents'
-settings, hooks or rules (see [Agent settings changes](#agent-settings-changes)).
+settings, hooks or rules (see [Agent settings changes](#agent-settings-changes)), and as
+**Merge conflict** at the end of a parallel block whose lanes changed files in ways that conflict
+(see [Merge conflicts](#merge-conflicts)).
 
 A workflow run stops before its next step, rather than failing when it gets there, as soon as a
 step it will definitely reach uses an agent or model that can't be reached: every step on its way
@@ -207,6 +209,43 @@ settings holds the run at that step as usual, and Retry Step holds it again for 
 it runs the step again. A run whose last agent step changed the settings finishes as usual: no
 later step of it loads them, and that step's transcript names the files. So does a run that fails
 or is stopped after a step changed them.
+
+In a parallel block's lane that changes files, a step works in the lane's own copy of the run's
+files (see [Parallel blocks](../projects/definitions.md#parallel-blocks)), and Bruk checks the
+agents' settings there. A change holds that lane before its own next agent step: the other lanes
+finish the step they're on, and then the run is held, naming the lane ("Claude changed the agents'
+settings in step 'Implement' of lane 'api'"). Keep and Undo act on that lane's copy. A change nobody
+kept or undid comes into the run's files with the rest of what the lane changed when the block ends,
+and holds the run before its next agent step after the block, naming the lane, as above. A change
+you already kept isn't asked about again, and a lane whose changes don't come in (it failed, or
+another lane won under `join: first`) brings nothing in.
+
+## Merge conflicts
+
+When a parallel block's lanes that change files are done, Bruk brings in what each one changed, in
+the order the block lists them (see [Parallel blocks](../projects/definitions.md#parallel-blocks)).
+When two of them changed the same lines of a file, or one deleted a file another changed, the
+changes conflict, and the run is held at the end of the block as **Merge conflict**. Everything
+that doesn't conflict is already in the run's files, and each file that does holds git's conflict
+markers, named for the lanes (`<<<<<<< lint`, `>>>>>>> test`). The steps after the block don't run
+yet. The run keeps its finished steps, their outputs, its worktree and what it has spent, saved with
+its record, so it is still there after Bruk restarts. The run view names the files and the lanes
+that changed each one ("The lanes of parallel block 'Checks' changed src/app.ts (lint, test) in ways
+that conflict"), and so does its Inbox item ("Run #12 has a merge conflict"), which opens it.
+
+It doesn't go on by itself:
+
+- **Keep <lane>'s version**, one for each lane that changed a file that conflicts, puts that
+  lane's version of each of those files it changed in place of the markers (or deletes the file,
+  when the lane deleted it), then goes on.
+- **Resume** goes on once you've resolved the conflicts yourself, in the run's worktree (or the
+  project's checkout, for a run without one) with your editor or git. A file that still holds
+  conflict markers holds the run again, naming the files left.
+- **Stop Run** ends it, leaving the files as they are.
+
+Either way, the run goes on after the block, which gives `status` `ok`; Restart Fresh isn't
+offered. Validate warns about a block under `join: all` with more than one lane that changes
+files: "Conflicts here will wait for you."
 
 ## Held-back workflows
 

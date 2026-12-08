@@ -272,6 +272,7 @@ fn request(
         step_timeout: None,
         test_hooks: crate::TestHooks::default(),
         parallel_steps: 4,
+        keep_failed_lane_copies: false,
     }
 }
 

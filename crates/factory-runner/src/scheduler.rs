@@ -40,7 +40,10 @@ use factory_workflows::{
         LANES_OUTPUT, NodeId, NodeKind, RegionId, RegionKind, RunEnd, STATUS_OUTPUT, WorkflowGraph,
     },
     node_path::NodePath,
-    run_hold::{HandledFailure, LaneEnd, LaneStatus, LoopAttempt, LoopStepCapture, RunPosition},
+    run_hold::{
+        HandledFailure, LaneEnd, LaneStatus, LoopAttempt, LoopStepCapture, MergeConflict,
+        RunPosition,
+    },
     step_context::TemplateContext,
 };
 
@@ -66,7 +69,7 @@ pub(crate) enum StepEnd {
 }
 
 /// Where a run goes on from, as the scheduler gives it.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Schedule {
     /// The loop attempts that begin on the way, in order, each a loop's second or later: before
     /// each, the runner waits as its loop says and discards what the attempt before changed.
@@ -175,6 +178,8 @@ pub(crate) fn start(graph: &WorkflowGraph, template: TemplateContext) -> Schedul
         step_index: None,
         last_output: String::new(),
         lane_end: None,
+        copies: Vec::new(),
+        conflict: None,
     };
     let mover = Mover::new(graph, position);
     match graph.entry() {
@@ -341,11 +346,38 @@ pub(crate) struct Settled {
     /// does. The steps it starts are among the run's steps waiting to start already, and the lanes
     /// it ends among those that ended.
     pub(crate) joined: Vec<Schedule>,
+    /// The joins of the blocks whose kept lanes' changes conflicted (BRUK-176), each a position
+    /// with its conflict ([`RunPosition::conflict`]): the run is held there, and goes on after the
+    /// block once no conflict is left ([`past_conflict`]).
+    pub(crate) held: Vec<RunPosition>,
 }
+
+/// What the runner did with the changes of a parallel block's lanes as they joined (BRUK-176), for
+/// [`settle`] to give with the block.
+#[derive(Debug, Default)]
+pub(crate) struct LaneMerge {
+    /// What each lane changed, in lane order, as `lanes.<lane>.changes` says it: `no files
+    /// changed` for a lane that only read. Missing for a lane, it says that.
+    pub(crate) changes: Vec<String>,
+    /// Each lane's whole diff from where the block started, in lane order: empty for a lane that
+    /// changed nothing.
+    pub(crate) diffs: Vec<String>,
+    /// The kept lanes' changes conflict: the run is held at the block's join.
+    pub(crate) conflict: Option<MergeConflict>,
+    /// Bringing the kept lanes' changes in failed: the block fails, saying why.
+    pub(crate) error: Option<String>,
+}
+
+/// What brings the changes of a block's lanes in as they join (BRUK-176): given the block, its
+/// lanes' ends (in the order the block lists them) and the places of the lanes whose changes it
+/// keeps, it says what each lane changed and how bringing them in went.
+pub(crate) type Merge<'m> = dyn FnMut(RegionId, &[RunPosition], &[usize]) -> LaneMerge + 'm;
 
 /// Settles the run's parallel blocks once lanes of them ended (BRUK-175). `ended` holds the lanes
 /// that ended, each waiting at its block's join, `waiting` the steps the run starts next, and
-/// `running` the steps that run.
+/// `running` the steps that run. `merge` brings in the changes of a block's kept lanes as it
+/// joins (BRUK-176): under `join: all` every lane's, once every lane succeeded; under `join:
+/// first` the lane that succeeded first; none from a block that failed.
 ///
 /// A lane another lane's end stops (under `on_lane_failure: cancel` one failed, under `join:
 /// first` one succeeded) starts no more steps: those waiting are dropped, and the lanes of the
@@ -358,6 +390,7 @@ pub(crate) fn settle(
     ended: &mut Vec<RunPosition>,
     waiting: &mut Vec<Start>,
     running: &[NodeId],
+    merge: &mut Merge<'_>,
 ) -> Settled {
     let mut settled = Settled::default();
     loop {
@@ -416,22 +449,95 @@ pub(crate) fn settle(
                 .all(|lane| lane_end_of(graph, ended, block, lane).is_some())
         });
         if let Some(block) = ready {
+            let kept = kept_lanes(graph, ended, block);
             let lanes: Vec<RunPosition> = (0..parallel_def(graph, block).lanes.len())
                 .map(|lane| {
                     let at = lane_end_of(graph, ended, block, lane).expect("every lane has ended");
                     ended.remove(at)
                 })
                 .collect();
-            let mut schedule = join(graph, block, lanes);
-            waiting.append(&mut schedule.start);
-            ended.append(&mut schedule.ended);
-            settled.joined.push(schedule);
+            let merged = merge(block, &lanes, &kept);
+            match join(graph, block, lanes, merged) {
+                Joined::On(mut schedule) => {
+                    waiting.append(&mut schedule.start);
+                    ended.append(&mut schedule.ended);
+                    settled.joined.push(schedule);
+                }
+                Joined::Held(position) => settled.held.push(position),
+            }
             changed = true;
         }
         if !changed {
             return settled;
         }
     }
+}
+
+/// The places of the lanes of the block of `block` whose changes its join keeps (BRUK-176), all of
+/// whose lanes have ended (`ended`, in the order they ended): under `join: all`, every lane, once
+/// every lane succeeded; under `join: first`, the lane that succeeded first; else none.
+fn kept_lanes(graph: &WorkflowGraph, ended: &[RunPosition], block: RegionId) -> Vec<usize> {
+    let def = parallel_def(graph, block);
+    let ends = lane_ends(graph, ended, block);
+    let ok = |position: &RunPosition| {
+        position
+            .lane_end
+            .as_ref()
+            .is_some_and(|end| end.status == LaneStatus::Ok)
+    };
+    match def.join {
+        JoinMode::All if ends.iter().all(|(_, position)| ok(position)) => {
+            (0..def.lanes.len()).collect()
+        }
+        JoinMode::All => Vec::new(),
+        JoinMode::First => ends
+            .iter()
+            .find(|(_, position)| ok(position))
+            .map(|(lane, _)| vec![*lane])
+            .unwrap_or_default(),
+    }
+}
+
+/// Where the run goes on from the join of a parallel block it was held at (`position`), as the
+/// block's lanes' changes conflicted (BRUK-176), once no conflict is left: after the block, which
+/// gives `status` `ok` now.
+pub(crate) fn past_conflict(graph: &WorkflowGraph, mut position: RunPosition) -> Schedule {
+    let block = graph
+        .node_at(&position.node)
+        .and_then(|node| match graph.node(node).kind {
+            NodeKind::Fork(block) | NodeKind::Join(block) => Some(block),
+            _ => None,
+        });
+    let Some((block, (_, join))) =
+        block.and_then(|block| Some((block, graph.fork_and_join(block)?)))
+    else {
+        let error = RunnerError::Resume(format!(
+            "it was held at '{}', a parallel block its workflow no longer has",
+            position.node
+        ));
+        return Mover::new(graph, position).end(Ending::Failed(error));
+    };
+    let id = &parallel_def(graph, block).id;
+    position.conflict = None;
+    position
+        .scope_mut()
+        .step_outputs
+        .insert(format!("{id}.{STATUS_OUTPUT}"), "ok".to_owned());
+    position.node = graph.node(join).path.clone();
+    let next = graph
+        .edges_from(join)
+        .find(|edge| edge.kind == EdgeKind::Next)
+        .map_or(EdgeTarget::End(RunEnd::Succeeded), |edge| edge.to);
+    Mover::new(graph, position).go(Some(join), next)
+}
+
+/// How a parallel block's lanes joined.
+enum Joined {
+    /// Into one position, which goes on as the schedule says.
+    On(Schedule),
+    /// Into one position held at the block's join, as the kept lanes' changes conflicted
+    /// (BRUK-176).
+    Held(RunPosition),
 }
 
 /// Whether `node` is in a lane of a parallel block that another lane's end stops (BRUK-175), given
@@ -532,11 +638,19 @@ fn stops_lanes(def: &ParallelNodeDef, ends: &[(usize, &RunPosition)]) -> bool {
 
 /// Joins the lanes of the parallel block of `block`, which have all ended (`lanes`, in the
 /// order the block lists them), into one position (BRUK-175). It renders with what every lane's
-/// steps gave, and the block gives `status`, `lanes` (a line for each lane, with what its last
-/// step gave beneath it), and each lane's `status`, `output`, `changes` and `diff`. A block
-/// whose lanes all succeeded under `join: all`, or one did under `join: first`, goes on after
-/// itself; any other fails.
-fn join(graph: &WorkflowGraph, block: RegionId, lanes: Vec<RunPosition>) -> Schedule {
+/// steps gave, and the block gives `status`, `lanes` (a line for each lane, with what it changed
+/// and what its last step gave beneath it), and each lane's `status`, `output`, `changes` and
+/// `diff`, as `merged` says what the lanes changed (BRUK-176). A block whose lanes all succeeded
+/// under `join: all`, or one did under `join: first`, goes on after itself, or is held at its
+/// join when its kept lanes' changes conflict (its `status` `merge_conflict`); any other fails,
+/// as does one whose lanes' changes couldn't be brought in. The position leaves the block's
+/// lanes' copies behind.
+fn join(
+    graph: &WorkflowGraph,
+    block: RegionId,
+    lanes: Vec<RunPosition>,
+    merged: LaneMerge,
+) -> Joined {
     let def = parallel_def(graph, block);
     let (_, join) = graph
         .fork_and_join(block)
@@ -553,6 +667,8 @@ fn join(graph: &WorkflowGraph, block: RegionId, lanes: Vec<RunPosition>) -> Sche
         .or(lanes.first())
         .cloned()
         .expect("a parallel block has at least one lane");
+    let block_path = &graph.region(block).path;
+    base.copies.retain(|copy| &copy.block != block_path);
     for position in &lanes {
         if let Some(scope) = position.scopes.last() {
             base.scope_mut().step_outputs.extend(
@@ -567,13 +683,17 @@ fn join(graph: &WorkflowGraph, block: RegionId, lanes: Vec<RunPosition>) -> Sche
     let mut text = Vec::new();
     let mut failed = Vec::new();
     let outputs = &mut base.scope_mut().step_outputs;
-    for (lane, position) in def.lanes.iter().zip(&lanes) {
+    for (at, (lane, position)) in def.lanes.iter().zip(&lanes).enumerate() {
         let status = status(position);
         let error = position
             .lane_end
             .as_ref()
             .map_or("", |end| end.error.as_str());
-        let mut line = format!("{}: {}, no files changed", lane.id, status.as_str());
+        let changes = merged
+            .changes
+            .get(at)
+            .map_or(crate::lanes::NO_CHANGES, String::as_str);
+        let mut line = format!("{}: {}, {changes}", lane.id, status.as_str());
         if status == LaneStatus::Failed {
             failed.push((lane.id.as_str(), error));
             if !error.is_empty() {
@@ -593,9 +713,11 @@ fn join(graph: &WorkflowGraph, block: RegionId, lanes: Vec<RunPosition>) -> Sche
         let field = |name: &str| format!("{id}.{LANES_OUTPUT}.{}.{name}", lane.id);
         outputs.insert(field("status"), status.as_str().to_owned());
         outputs.insert(field("output"), position.last_output.clone());
-        // What a lane changed comes with lanes that may change the run's files (BRUK-176).
-        outputs.insert(field("changes"), String::new());
-        outputs.insert(field("diff"), String::new());
+        outputs.insert(field("changes"), changes.to_owned());
+        outputs.insert(
+            field("diff"),
+            merged.diffs.get(at).cloned().unwrap_or_default(),
+        );
     }
     let ok = match def.join {
         JoinMode::All => lanes
@@ -606,25 +728,46 @@ fn join(graph: &WorkflowGraph, block: RegionId, lanes: Vec<RunPosition>) -> Sche
             .any(|position| status(position) == LaneStatus::Ok),
     };
     let text = text.join("\n");
-    outputs.insert(
-        format!("{id}.{STATUS_OUTPUT}"),
-        if ok { "ok" } else { "failed" }.to_owned(),
-    );
+    let status = match (ok, &merged) {
+        (true, LaneMerge { error: Some(_), .. }) | (false, _) => "failed",
+        (
+            true,
+            LaneMerge {
+                conflict: Some(_), ..
+            },
+        ) => "merge_conflict",
+        (true, _) => "ok",
+    };
+    outputs.insert(format!("{id}.{STATUS_OUTPUT}"), status.to_owned());
     outputs.insert(format!("{id}.{LANES_OUTPUT}"), text.clone());
     base.node = graph.node(join).path.clone();
     base.lane_end = None;
     base.step_index = None;
     base.last_output = text;
+    if ok && let Some(error) = merged.error {
+        let message = format!(
+            "parallel block '{}' couldn't bring its lanes' changes in: {error}",
+            def.name
+        );
+        let mover = Mover::new(graph, base);
+        return Joined::On(
+            mover.fail(join, Failure::new(&def.name, RunnerError::Handled(message))),
+        );
+    }
+    if ok && let Some(conflict) = merged.conflict {
+        base.conflict = Some(conflict);
+        return Joined::Held(base);
+    }
     let mover = Mover::new(graph, base);
     if ok {
         let next = graph
             .edges_from(join)
             .find(|edge| edge.kind == EdgeKind::Next)
             .map_or(EdgeTarget::End(RunEnd::Succeeded), |edge| edge.to);
-        return mover.go(Some(join), next);
+        return Joined::On(mover.go(Some(join), next));
     }
     let message = lanes_failure(def, &failed);
-    mover.fail(join, Failure::new(&def.name, RunnerError::Handled(message)))
+    Joined::On(mover.fail(join, Failure::new(&def.name, RunnerError::Handled(message))))
 }
 
 /// Why the parallel block `def` failed, its lanes `failed` having failed, each with its error:

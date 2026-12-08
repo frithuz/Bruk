@@ -214,6 +214,46 @@ pub(crate) fn add_detached_worktree_then(
     add_worktree(repo, path, commit, None, registered).map(drop)
 }
 
+/// Registers a worktree of `repo` at `path`, detached at `commit`, holding the repository's lock,
+/// without checking it out or running any of the repository's hooks: for a copy whose files the
+/// caller puts in itself, a parallel block's writing lane's (BRUK-176), which nobody keeps.
+pub fn register_detached_worktree(repo: &Path, path: &Path, commit: &str) -> Result<(), String> {
+    let common_dir = git_common_dir(repo)?;
+    let path_arg = path.to_string_lossy().into_owned();
+    let mut args = NO_HOOKS.to_vec();
+    args.extend([
+        "worktree",
+        "add",
+        "--quiet",
+        "--no-checkout",
+        "--detach",
+        &path_arg,
+        commit,
+    ]);
+    with_worktree_lock(&common_dir, || locked_git(repo, &args, GIT_TIMEOUT)).map(drop)
+}
+
+/// Removes Bruk's own scratch worktree at `path`, changes and all (BRUK-176): with
+/// `git worktree remove --force` holding its repository's lock, or, should that fail, by deleting
+/// its folder and pruning. A folder whose repository git can't find is just deleted, and one
+/// that's gone already is left at that.
+pub fn remove_scratch_worktree(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    match git_common_dir(path) {
+        Ok(common_dir) => remove_half_made(&common_dir, &common_dir, path),
+        Err(_) => {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+    if path.exists() {
+        Err(format!("couldn't remove {}", path.display()))
+    } else {
+        Ok(())
+    }
+}
+
 /// The hooks a throwaway copy runs: none.
 const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 

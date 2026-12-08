@@ -214,7 +214,7 @@ fn run_module_step(
                 .push(line);
         }
     };
-    let request = StepRunRequest::new(step.id.clone(), env.working_dir)
+    let request = StepRunRequest::new(step.id.clone(), env.working_dir.clone())
         .with_run_id(env.request.run_id.clone())
         .with_step_name(step.name.clone())
         .with_inputs(with)

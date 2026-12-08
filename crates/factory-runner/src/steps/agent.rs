@@ -1104,7 +1104,7 @@ fn session_request(
     };
     let mut request = SessionRequest::new(
         provider_id.clone(),
-        env.working_dir,
+        env.working_dir.clone(),
         sandbox_mode(bundle.sandbox),
     )
     .with_isolated_worktree(env.is_isolated_worktree)
@@ -1577,7 +1577,7 @@ fn run_agent_step(
 
     // The project's MCP file, read from the run's working directory for every step, so the
     // branch's servers apply (including edits an earlier step made to the file).
-    let project_mcp = load_project_mcp(env.working_dir);
+    let project_mcp = load_project_mcp(&env.working_dir);
 
     // The agent's environment: plain project variables and "Agent and steps" secrets. The
     // step's MCP servers get their `${VAR}`s from it too.
@@ -1954,7 +1954,7 @@ fn run_through_module(
     // step loads before someone keeps the change or puts those files back (BRUK-154). Its
     // subagents never run in a wider mode than it, and what they change counts as its own.
     let settings_before = (sandbox_mode(bundle.sandbox) != SandboxMode::ReadOnly)
-        .then(|| AgentSettingsSnapshot::take(env.working_dir));
+        .then(|| AgentSettingsSnapshot::take(&env.working_dir));
 
     let mut resolved = resolved;
     let mut used = StepUsage::default();
@@ -2322,6 +2322,9 @@ fn note_settings_change(
         step: step.name.clone(),
         agent: label,
         change,
+        // The runner names the lane, when the step ran in one's copy (BRUK-176).
+        lane: None,
+        dir: None,
     }
 }
 
@@ -2399,6 +2402,7 @@ fn time_out_step(
         signed_out: false,
         moved: None,
         settings_changed: false,
+        merge_conflict: None,
     }))
 }
 
@@ -2455,6 +2459,7 @@ fn hold_before_session(
         signed_out: false,
         moved: None,
         settings_changed: false,
+        merge_conflict: None,
     }))
 }
 
@@ -2541,6 +2546,7 @@ fn hold_moved_step(
         signed_out: false,
         moved: Some(moved),
         settings_changed: false,
+        merge_conflict: None,
     }))
 }
 
@@ -2639,6 +2645,7 @@ fn sign_in_step(
         signed_out: true,
         moved: None,
         settings_changed: false,
+        merge_conflict: None,
     }))
 }
 

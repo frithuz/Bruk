@@ -7,7 +7,9 @@
 //! uncommitted changes or submodules, and always through `git worktree remove`. A branch is
 //! deleted only when its commits are merged into the base branch, pushed, or in another branch.
 //! A run that is still going, such as one waiting at an approval gate, is left alone, and so is
-//! a run that worked in the project's checkout.
+//! a run that worked in the project's checkout. The copies a run's parallel blocks' writing lanes
+//! worked in (BRUK-176) aren't a run's worktree: they're Bruk's scratch copies, and go with an old
+//! run folder whatever they hold.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,7 +27,7 @@ use factory_chat::{
 use factory_modules::worktrees::{
     self, GIT_TIMEOUT, GIT_WORKTREE_REMOVE_TIMEOUT, git_common_dir, locked_git,
 };
-use factory_runner::RUN_WORKTREE_DIR;
+use factory_runner::{LANE_COPY_PREFIX, RUN_WORKTREE_DIR, remove_lane_copies};
 use factory_workflows::RunExecutionState;
 
 /// Whether a run that ended with `status` gives up its worktree: one that succeeded when the
@@ -39,15 +41,16 @@ pub(crate) fn run_worktree_goes(
     match status {
         RunExecutionState::Succeeded => clean_up_after_success,
         RunExecutionState::Failed | RunExecutionState::Stopped => !keep_failed,
-        // A run held before a step (BRUK-105, BRUK-154), or at one that timed out (BRUK-116),
-        // keeps its worktree to go on in.
+        // A run held before a step (BRUK-105, BRUK-154), at one that timed out (BRUK-116), or for
+        // a merge conflict (BRUK-176) keeps its worktree to go on in.
         RunExecutionState::Running
         | RunExecutionState::Paused
         | RunExecutionState::NeedsApproval
         | RunExecutionState::Frozen
         | RunExecutionState::NeedsSignIn
         | RunExecutionState::TimedOut
-        | RunExecutionState::SettingsChanged => false,
+        | RunExecutionState::SettingsChanged
+        | RunExecutionState::MergeConflict => false,
     }
 }
 
@@ -397,6 +400,7 @@ pub(crate) fn sweep_run_folders(
             Ok(())
         };
         match cleared.and_then(|()| {
+            remove_lane_copies(&lane_copies_in(&run_dir));
             fs::remove_dir_all(&run_dir).map_err(|err| format!("couldn't delete it: {err}"))
         }) {
             Ok(()) => {
@@ -407,6 +411,24 @@ pub(crate) fn sweep_run_folders(
         }
     }
     report
+}
+
+/// The copies of the run's files that the parallel blocks' writing lanes of the run whose folder
+/// is `run_dir` worked in, still there (BRUK-176). They're Bruk's own scratch copies, so they go
+/// with the folder whatever they hold, and as worktrees, so their repository forgets them.
+fn lane_copies_in(run_dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(run_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(LANE_COPY_PREFIX))
+        })
+        .filter(|path| fs::symlink_metadata(path.join(".git")).is_ok_and(|meta| meta.is_file()))
+        .collect()
 }
 
 /// Removes an old run folder's worktree, or says why it stays.
@@ -921,6 +943,21 @@ mod tests {
         // Bruk quit during this one, so the database has no record of its branch.
         let interrupted = run_checkout(&runs, &repo, "run-interrupted");
         let foreign = run_checkout(&runs, &other_repo, "run-foreign");
+        // The copies writing lanes worked in (BRUK-176) go whatever they hold, in a run's own
+        // worktree or the project's checkout.
+        let lane_copies = [
+            runs.join("run-committed/lane-checks-lint"),
+            runs.join("run-plain/lane-checks-fmt"),
+        ];
+        for copy in &lane_copies {
+            factory_modules::worktrees::register_detached_worktree(
+                &repo,
+                copy,
+                &git_ok(&repo, &["rev-parse", "HEAD"]),
+            )
+            .unwrap();
+            fs::write(copy.join("draft.txt"), "draft\n").unwrap();
+        }
         fs::write(runs.join("notes.txt"), "not a run\n").unwrap();
 
         let sweep_at = |now: SystemTime| {
@@ -970,6 +1007,9 @@ mod tests {
         }
         assert!(!registered(&repo, &committed.worktree));
         assert!(!registered(&repo, &interrupted.worktree));
+        for copy in &lane_copies {
+            assert!(!registered(&repo, copy), "{}", copy.display());
+        }
         assert!(
             branch_exists(&repo, &committed.branch),
             "its commits are only there"

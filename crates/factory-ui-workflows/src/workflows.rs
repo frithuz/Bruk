@@ -1775,7 +1775,8 @@ fn recent_run_row(workflow_name: &str, run: &WorkflowRecentRun) -> impl IntoElem
         RecentRunStatus::Frozen
         | RecentRunStatus::NeedsSignIn
         | RecentRunStatus::TimedOut
-        | RecentRunStatus::SettingsChanged => palette::pill_warning_text(),
+        | RecentRunStatus::SettingsChanged
+        | RecentRunStatus::MergeConflict => palette::pill_warning_text(),
     };
 
     button()

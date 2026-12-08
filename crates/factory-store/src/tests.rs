@@ -2075,6 +2075,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
             signed_out: false,
             moved: None,
             settings_changed: false,
+            merge_conflict: None,
             inputs: BTreeMap::new(),
         }),
     )
@@ -2206,6 +2207,7 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
             signed_out: false,
             moved: None,
             settings_changed: false,
+            merge_conflict: None,
             inputs: BTreeMap::new(),
         }),
     )
@@ -2342,6 +2344,7 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
             signed_out: false,
             moved: Some("checked out `fix` in place of `main`".to_owned()),
             settings_changed: false,
+            merge_conflict: None,
             inputs: BTreeMap::new(),
         }),
     )
@@ -2486,6 +2489,8 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                     step_index: None,
                     last_output: String::new(),
                     lane_end: None,
+                    copies: Vec::new(),
+                    conflict: None,
                 }],
                 next_step_index: 1,
                 total_tokens: 120,
@@ -2499,14 +2504,19 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                     step: "Implement".to_owned(),
                     agent: "Claude".to_owned(),
                     change: change.clone(),
+                    lane: None,
+                    dir: None,
                 }),
                 gate_answers: BTreeMap::new(),
+                other_settings: Vec::new(),
+                lane_copies: Vec::new(),
             }),
             quiet_secs: None,
             quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
             settings_changed: true,
+            merge_conflict: None,
             inputs: BTreeMap::new(),
         }),
     )
@@ -2577,6 +2587,162 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
     assert!(
         kept.settle_settings(true).is_err(),
         "nothing waits any more"
+    );
+
+    // One made in a writing lane's copy (BRUK-176) is undone there, not in the checkout.
+    let copy = temp.path().join("lane-checks-fix");
+    std::fs::create_dir_all(copy.join(".claude")).unwrap();
+    std::fs::write(
+        copy.join(".claude/settings.json"),
+        "{\"hooks\": {\"Stop\": []}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        checkout.join(".claude/settings.json"),
+        "{\"hooks\": {\"Stop\": []}}\n",
+    )
+    .unwrap();
+    let mut in_lane = run.clone();
+    let pending = in_lane
+        .record
+        .resume
+        .as_mut()
+        .and_then(|resume| resume.pending_settings.as_mut())
+        .unwrap();
+    pending.lane = Some("fix".to_owned());
+    pending.dir = Some(copy.clone());
+    in_lane.settle_settings(true).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(copy.join(".claude/settings.json")).unwrap(),
+        "{}
+"
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join(".claude/settings.json")).unwrap(),
+        "{\"hooks\": {\"Stop\": []}}\n"
+    );
+}
+
+/// A run held for a merge conflict at the end of a parallel block (BRUK-176) stays held across a
+/// restart: its Inbox item and banner name the files and the lanes, and it offers Keep <lane>'s
+/// version for each lane that changed one of them, and Resume for once people have resolved the
+/// conflict themselves, never Restart Fresh.
+#[test]
+fn a_run_held_for_a_merge_conflict_offers_each_lanes_version_and_resume() {
+    use factory_workflows::{ConflictFile, ConflictLane, HeldRunRecord, HeldStep, MergeConflict};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let checkout = temp.path().join("web");
+    let conflict = MergeConflict {
+        block: "Checks".to_owned(),
+        dir: checkout.clone(),
+        files: vec![ConflictFile {
+            path: "src/app.ts".to_owned(),
+            lanes: vec!["lint".to_owned(), "test".to_owned()],
+        }],
+        lanes: ["lint", "test", "docs"]
+            .into_iter()
+            .map(|lane| ConflictLane {
+                lane: lane.to_owned(),
+                tree: format!("tree-of-{lane}"),
+            })
+            .collect(),
+    };
+    let mut view = WorkflowRunViewData::empty("web", "Fix issue");
+    view.run_number = 7;
+    view.execution_state = RunExecutionState::MergeConflict;
+    let summary = format!("Merge conflict: {}", conflict.cause());
+    db.save_workflow_run(&PersistedWorkflowRun {
+        id: "run-conflict".to_owned(),
+        project_id: project.id,
+        project_name: "web".to_owned(),
+        workflow_id: "fix-issue".to_owned(),
+        workflow_name: "Fix issue".to_owned(),
+        run_number: 7,
+        status: RunExecutionState::MergeConflict,
+        provider: "Claude".to_owned(),
+        issue_number: None,
+        branch_name: String::new(),
+        total_tokens: 0,
+        total_cost_micros: 0,
+        duration_ms: 1_000,
+        summary: summary.clone(),
+        view,
+        started_at: 10,
+        finished_at: Some(10),
+    })
+    .unwrap();
+    db.save_workflow_run_hold(
+        "run-conflict",
+        Some(&HeldRunRecord {
+            task: "Fix the login page".to_owned(),
+            issue_number: None,
+            workflow: WorkflowDef {
+                id: "fix-issue".to_owned(),
+                name: "Fix issue".to_owned(),
+                description: String::new(),
+                draft: false,
+                inputs: BTreeMap::new(),
+                nodes: Vec::new(),
+                max_concurrent_subagents: None,
+                origin: DefinitionOrigin::BuiltIn,
+                has_triggers: false,
+                max_parallel_steps: None,
+            },
+            before_step: HeldStep {
+                index: 3,
+                title: "Checks".to_owned(),
+                path: factory_workflows::NodePath::new().child("checks"),
+            },
+            ahead: Vec::new(),
+            resume: None,
+            quiet_secs: None,
+            quiet_subagents: Vec::new(),
+            signed_out: false,
+            moved: None,
+            settings_changed: false,
+            merge_conflict: Some(conflict.clone()),
+            inputs: BTreeMap::new(),
+        }),
+    )
+    .unwrap();
+    drop(db);
+
+    let s = state_for(&db_path);
+    let run = s.held.runs.get("run-conflict").cloned().expect("held");
+    let item = s
+        .inbox
+        .inbox
+        .pending
+        .iter()
+        .find(|req| req.id == "run-held:run-conflict")
+        .expect("its Inbox item is filed");
+    assert_eq!(item.inbox_title, "Run #7 has a merge conflict");
+    assert_eq!(item.status_pill, "Merge conflict");
+    assert_eq!(item.why_text, summary);
+    assert_eq!(
+        item.timeout_footer,
+        "Clears once the conflict is resolved and the run goes on, or it's stopped."
+    );
+
+    let banner = run.banner(&s.core);
+    assert_eq!(banner.state, RunExecutionState::MergeConflict);
+    assert!(banner.can_resume);
+    assert!(!banner.offers_restart_fresh);
+    assert!(!banner.retries_step);
+    assert!(!banner.offers_keep_or_undo);
+    assert_eq!(banner.keep_lane_versions, ["lint", "test"]);
+    assert_eq!(
+        banner.message,
+        format!(
+            "The lanes of parallel block 'Checks' changed src/app.ts (lint, test) in ways that conflict. Keep one lane's version of the files it changed, or resolve the conflicts yourself in {}, then Resume: the run goes on after the block.",
+            checkout.display()
+        )
     );
 }
 

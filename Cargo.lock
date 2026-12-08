@@ -1749,6 +1749,7 @@ dependencies = [
  "factory-secrets",
  "factory-types",
  "factory-workflows",
+ "libc",
  "log",
  "secrecy",
  "serde",

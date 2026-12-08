@@ -1184,7 +1184,7 @@ impl ProjectDatabase {
                  summary = excluded.summary,
                  view_json = excluded.view_json,
                  finished_at = excluded.finished_at,
-                 hold_json = CASE WHEN excluded.status IN (?22, ?23, ?24, ?25)
+                 hold_json = CASE WHEN excluded.status IN (?22, ?23, ?24, ?25, ?26)
                      THEN workflow_runs.hold_json ELSE NULL END",
             params![
                 run.id,
@@ -1214,6 +1214,7 @@ impl ProjectDatabase {
                 serde_json::to_string(&RunExecutionState::NeedsSignIn)?,
                 serde_json::to_string(&RunExecutionState::TimedOut)?,
                 serde_json::to_string(&RunExecutionState::SettingsChanged)?,
+                serde_json::to_string(&RunExecutionState::MergeConflict)?,
             ],
         )?;
         Ok(())
@@ -4015,6 +4016,7 @@ mod tests {
             signed_out: false,
             moved: None,
             settings_changed: false,
+            merge_conflict: None,
             inputs: BTreeMap::new(),
         };
         let finished = PersistedWorkflowRun {
@@ -4035,6 +4037,17 @@ mod tests {
         assert_eq!(held[0].0, frozen);
         assert_eq!(held[0].1.task, hold.task);
         assert_eq!(held[0].1.ahead, hold.ahead);
+
+        // Held again, for a merge conflict at the end of a parallel block (BRUK-176), it keeps it
+        // across a restart too.
+        let conflicted = PersistedWorkflowRun {
+            status: RunExecutionState::MergeConflict,
+            ..frozen.clone()
+        };
+        db.save_workflow_run(&conflicted).unwrap();
+        let held = db.list_held_workflow_runs().unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0, conflicted);
 
         // It goes on, and ends: it no longer keeps anything.
         let succeeded = PersistedWorkflowRun {

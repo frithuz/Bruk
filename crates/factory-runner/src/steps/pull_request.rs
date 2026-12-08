@@ -156,7 +156,7 @@ fn create_pull_request(
         resolve_gh_binary(env.request.path_env.as_deref()).map_err(|err| err.to_string())?;
     let branch = push_run_branch_for_pr(env, title)?;
     let mut command = ChildCommand::new(gh_bin)
-        .current_dir(env.working_dir)
+        .current_dir(&env.working_dir)
         .env("GH_PROMPT_DISABLED", "1")
         .args([
             "pr", "create", "--head", &branch, "--title", title, "--body", body,
@@ -191,7 +191,7 @@ fn create_pull_request(
 /// the review gate approved) are committed first; the user's own checkout is never committed to.
 /// Stopping the run ends whichever `git` call is running.
 fn push_run_branch_for_pr(env: &StepEnv<'_>, title: &str) -> Result<String, String> {
-    let dir = env.working_dir;
+    let dir = env.working_dir.as_path();
     let stop = env.control.agent_cancel();
     let git = |args: &[&str]| git_output(git_command(dir, args).run_with_cancel(stop), args);
     let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?;

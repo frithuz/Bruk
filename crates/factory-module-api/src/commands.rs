@@ -357,10 +357,13 @@ pub enum RunState {
     /// hooks or rules; it goes on once someone keeps the change or puts those files back. Since
     /// API 0.3.
     SettingsChanged,
+    /// Stopped at the end of a parallel block because what its lanes changed conflicts; it goes on
+    /// once someone resolves the conflict, or keeps one lane's version. Since API 0.4.
+    MergeConflict,
 }
 
 impl RunState {
-    pub const ALL: [RunState; 10] = [
+    pub const ALL: [RunState; 11] = [
         RunState::Running,
         RunState::Paused,
         RunState::NeedsApproval,
@@ -371,6 +374,7 @@ impl RunState {
         RunState::NeedsSignIn,
         RunState::TimedOut,
         RunState::SettingsChanged,
+        RunState::MergeConflict,
     ];
 
     /// The state's name in a [`When`] (`"needs_approval"`).
@@ -386,6 +390,7 @@ impl RunState {
             RunState::NeedsSignIn => "needs_sign_in",
             RunState::TimedOut => "timed_out",
             RunState::SettingsChanged => "settings_changed",
+            RunState::MergeConflict => "merge_conflict",
         }
     }
 }
@@ -651,8 +656,8 @@ impl When {
     ///   `"project_settings"`, `"register_project"`, `"chat"`, `"workspace"`), and `run_state`,
     ///   where the run it shows is (one of [`RunState::as_str`]: `"running"`, `"paused"`,
     ///   `"needs_approval"`, `"succeeded"`, `"failed"`, `"stopped"`, `"frozen"`,
-    ///   `"needs_sign_in"`, `"timed_out"`, `"settings_changed"`; without a run, no
-    ///   `run_state == …` holds);
+    ///   `"needs_sign_in"`, `"timed_out"`, `"settings_changed"`, `"merge_conflict"`; without a
+    ///   run, no `run_state == …` holds);
     /// - joined with `!`, `&&` and `||` (in that order of precedence), and parentheses.
     ///
     /// `has_selected_project && (view == "work_queue" || view == "workflows")`. A name Bruk doesn't

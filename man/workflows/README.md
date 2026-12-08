@@ -85,8 +85,19 @@ stops the others (see [Parallel blocks](../projects/definitions.md#parallel-bloc
 `on_lane_failure: wait`, and then fails the block. How many steps run at once is the workflow's
 `max_parallel_steps`, else Project Settings › Agents & limits › **Steps at once**, else Settings ›
 General › **Steps at once** (4 unless you change it); more wait their turn, in the order the
-workflow lists them, and an approval gate waiting for you doesn't count. For now a lane only reads
-the run's files: Validate reports a step in a lane that may change them.
+workflow lists them, and an approval gate waiting for you doesn't count.
+
+A lane with a step that may change the run's files works in a copy of them of its own, in the run's
+folder, so lanes don't step on each other's changes. Once the block is done, what each lane changed
+comes into the run's files: every lane's, in the order the block lists them, under `join: all`,
+and only the winner's under `join: first`. A block that fails brings none in. Lanes whose changes
+conflict hold the run as **Merge conflict** until you keep one lane's version or resolve them
+yourself (see [Held runs](held-runs.md#merge-conflicts)), and Validate warns about a block where
+that can happen. Lanes that change files need git: a run outside a git repository, or in a folder
+inside one rather than at its top, fails at such a block, before it starts, saying why. A kept
+lane's copy goes once its changes are in; the others stay until the run ends, and then go when it
+succeeded, and stay after a failed or stopped run when Settings › Advanced › **Keep failed git
+worktrees** is on. Cleaning up old run folders removes them whatever they hold.
 
 While several steps run, the run shows **Running · 3 steps**; it shows **Needs approval** or
 **Paused** only once no step runs beside the gate or step that waits. Each gate has its own Inbox
@@ -96,10 +107,12 @@ the run's secrets from memory, as it does for a gate on its own; while other ste
 they keep theirs.
 
 The steps after the block read what it gives: its `status`, its `lanes` as text to read (a line for
-each lane, `lint: ok, no files changed`, with its last output under it), and for each lane
-`lanes.<lane>.status` and `.output`; a branch or a loop's exit conditions can test
-`lanes.<lane>.status`. A module reading the run sees which lane each step runs in, and which steps
-run at once.
+each lane, `claude: ok, 3 files changed (+120 −14): src/app.ts, src/db.ts, tests/db.test.ts`, with
+its last output under it), and for each lane `lanes.<lane>.status`, `.output`, `.changes` (what
+it changed, as in that line) and `.diff` (its whole diff); a branch or a loop's exit conditions can
+test `lanes.<lane>.status`. The Diff tab shows what each lane changed under its own heading, and
+keeps it after the lane's copy has gone. A module reading the run sees which lane each step runs in,
+and which steps run at once.
 
 In the workflow editor, a parallel block is a box with its lanes side by side, each with its id,
 its steps and **+ Add step**. Selecting the box opens its inspector: its name, when it's done

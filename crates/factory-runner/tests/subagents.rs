@@ -444,6 +444,7 @@ impl Fixture {
             },
             step_timeout: None,
             parallel_steps: 4,
+            keep_failed_lane_copies: false,
         }
     }
 

@@ -625,6 +625,9 @@ fn run_request(
             settings.max_parallel_steps,
             core.preferences.general.max_parallel_steps,
         ) as usize,
+        // A failed or stopped run keeps its writing lanes' copies as it keeps its worktree
+        // (BRUK-176).
+        keep_failed_lane_copies: core.preferences.advanced.keep_worktrees_on_failure,
     };
     request
         .access
@@ -1184,6 +1187,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     signed_out: report.signed_out,
                                     moved: report.moved,
                                     settings_changed: report.settings_changed,
+                                    merge_conflict: report.merge_conflict,
                                 },
                             });
                         if record_is_ours

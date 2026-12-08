@@ -215,12 +215,13 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
         RunExecutionState::Failed | RunExecutionState::Stopped => {
             (palette::status_error_bg(), palette::destructive_text())
         }
-        // Held before a step (BRUK-105, BRUK-154) or at one that timed out (BRUK-116), as
-        // visibly either way.
+        // Held before a step (BRUK-105, BRUK-154), at one that timed out (BRUK-116), or for a
+        // merge conflict (BRUK-176), as visibly either way.
         RunExecutionState::Frozen
         | RunExecutionState::NeedsSignIn
         | RunExecutionState::TimedOut
-        | RunExecutionState::SettingsChanged => {
+        | RunExecutionState::SettingsChanged
+        | RunExecutionState::MergeConflict => {
             (palette::pill_warning_bg(), palette::pill_warning_text())
         }
     };
@@ -234,7 +235,8 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
         | RunExecutionState::Frozen
         | RunExecutionState::NeedsSignIn
         | RunExecutionState::TimedOut
-        | RunExecutionState::SettingsChanged => icons::alert_circle(pill_fg).into_element(),
+        | RunExecutionState::SettingsChanged
+        | RunExecutionState::MergeConflict => icons::alert_circle(pill_fg).into_element(),
         RunExecutionState::Stopped => icons::stop_square(pill_fg).into_element(),
     };
 
@@ -285,12 +287,23 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
 /// Settings › Modules, or the agent's page), Resume once everything it needs is reachable (Retry
 /// Step for a run that timed out), Restart Fresh unless an agent needs signing in or the run timed
 /// out, and Stop Run. A run held for a change to the agents' settings (BRUK-154) shows how each file
-/// changed and offers Keep and Undo in place of Resume.
+/// changed and offers Keep and Undo in place of Resume. One held for a merge conflict (BRUK-176)
+/// names the files and lanes, and offers Keep <lane>'s version for each lane that changed one, and
+/// Resume for once people have resolved it themselves.
 fn held_run_banner(
     banner: store::HeldRunBanner,
     collapsed_settings_files: Signal<BTreeSet<String>>,
 ) -> impl IntoElement {
     let mut actions = view().flex_row().items_center().gap(px(8.0));
+    for lane in &banner.keep_lane_versions {
+        let run_id = banner.run_id.clone();
+        let kept = lane.clone();
+        actions = actions.child(held_banner_button(
+            &format!("wf-held-keep-lane-{lane}"),
+            format!("Keep {lane}'s version"),
+            move || store::keep_held_run_lane_version(&run_id, &kept),
+        ));
+    }
     if banner.offers_keep_or_undo {
         let run_id = banner.run_id.clone();
         actions = actions.child(
@@ -2194,7 +2207,7 @@ fn diff_tab_view(
             .child(right_meta),
     );
 
-    if run.diffs.is_empty() {
+    if run.diffs.is_empty() && run.lane_diffs.is_empty() {
         list = list.child(
             view()
                 .p(px(20.0))
@@ -2211,6 +2224,29 @@ fn diff_tab_view(
         );
     } else {
         for file in &run.diffs {
+            let is_collapsed = collapsed.contains(&file.path);
+            list = list.child(diff_file_card(file, is_collapsed, collapsed_files));
+        }
+    }
+
+    // What each writing lane of a parallel block changed in its copy (BRUK-176), kept after the
+    // copy has gone.
+    for lane in &run.lane_diffs {
+        let files = lane.diffs.len();
+        list = list.child(
+            text(format!(
+                "Lane '{}' of '{}' · {files} file{} changed",
+                lane.lane,
+                lane.block_name,
+                if files == 1 { "" } else { "s" }
+            ))
+            .test_id(&format!("wf-run-diff-lane-{}-{}", lane.block, lane.lane))
+            .pt(px(6.0))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::text_secondary()),
+        );
+        for file in &lane.diffs {
             let is_collapsed = collapsed.contains(&file.path);
             list = list.child(diff_file_card(file, is_collapsed, collapsed_files));
         }

@@ -280,6 +280,11 @@ pub struct HeldRunRecord {
     /// or Undo).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settings_changed: bool,
+    /// For a run held at a parallel block's join because its lanes' changes conflict (BRUK-176):
+    /// the files and the lanes. Going on (Resume) checks the files again; Keep <lane>'s version
+    /// puts that lane's version of each file it changed in place first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_conflict: Option<MergeConflict>,
 }
 
 impl HeldRunRecord {
@@ -298,15 +303,37 @@ pub struct StepSettingsChange {
     /// Its agent, as people read it (`Claude`).
     pub agent: String,
     pub change: AgentSettingsChange,
+    /// The lane of a parallel block the step ran in, when it ran in a writing lane's copy of the
+    /// run's files (BRUK-176), by its id: the change holds that lane before its own next agent step,
+    /// and once the block's join brings the lane's changes in, the run before its next one after
+    /// the block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    /// Where the changed files are, when that isn't the run's working directory: the copy of the
+    /// writing lane the step ran in (BRUK-176), which Keep and Undo act on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
 }
 
 impl StepSettingsChange {
-    /// What holds the run for it: `"Claude changed the agents' settings in step 'Implement'"`.
+    /// What holds the run for it: `"Claude changed the agents' settings in step 'Implement'"`,
+    /// or in a lane, `"… in step 'Implement' of lane 'claude'"`.
     pub fn cause(&self) -> String {
-        format!(
-            "{} changed the agents' settings in step '{}'",
-            self.agent, self.step
-        )
+        match &self.lane {
+            Some(lane) => format!(
+                "{} changed the agents' settings in step '{}' of lane '{lane}'",
+                self.agent, self.step
+            ),
+            None => format!(
+                "{} changed the agents' settings in step '{}'",
+                self.agent, self.step
+            ),
+        }
+    }
+
+    /// Where the changed files are: [`Self::dir`], or else `working_dir`, the run's.
+    pub fn dir_or<'p>(&'p self, working_dir: &'p std::path::Path) -> &'p std::path::Path {
+        self.dir.as_deref().unwrap_or(working_dir)
     }
 }
 
@@ -357,6 +384,17 @@ pub struct RunResume {
     /// (BRUK-175), by gate id: each gate takes its own as it opens again once the run goes on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gate_answers: BTreeMap<String, GateAnswer>,
+    /// The changes to the agents' settings that writing lanes' steps made in their copies of the
+    /// run's files (BRUK-176) besides [`Self::pending_settings`], each with its lane and copy:
+    /// each holds its lane before the lane's own next agent step once the run goes on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_settings: Vec<StepSettingsChange>,
+    /// The copies of the run's files its writing lanes worked in that are still there (BRUK-176):
+    /// those of lanes whose changes weren't kept (failed, stopped, or in a block that failed), and
+    /// those of the lanes it goes on in. They stay until the run ends, and then go as the run's
+    /// worktree would.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lane_copies: Vec<PathBuf>,
 }
 
 /// An answer given at an approval gate while its run was held there (BRUK-175), kept for the
@@ -410,6 +448,126 @@ pub struct RunPosition {
     /// It waits there for the block's join.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane_end: Option<LaneEnd>,
+    /// The copies of the run's files of the writing lanes it is in (BRUK-176), outermost first: its
+    /// steps work in the last, or in the run's working directory when there's none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<LaneCopy>,
+    /// At a parallel block's join (the block's path), once its lanes' changes conflicted
+    /// (BRUK-176): the run is held there, and goes on after the block once no conflict is left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<MergeConflict>,
+}
+
+/// The copy of the run's files a writing lane of a parallel block works in (BRUK-176): a worktree
+/// of the run's repository of its own, detached at the run's `HEAD` with an index of its own, in
+/// the run's folder, holding what the directory the block works in held when the block started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneCopy {
+    /// The parallel block's path.
+    pub block: NodePath,
+    /// The lane's id.
+    pub lane: String,
+    /// Where the copy is.
+    pub dir: PathBuf,
+    /// A git tree of the directory the block works in, as it was when the block started: what the
+    /// lane's changes are taken against, and merged onto.
+    pub start: String,
+    /// Checked out rather than cloned, on a disk that can't clone: it has the block's files and the
+    /// ignored files, but not the ignored folders (build caches).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked_out: bool,
+    /// The symbolic links pointed again in the copy, for a run in the project's checkout: relative
+    /// links that leave the checkout, each with its path in the copy and the target it had, which
+    /// the lane's changes keep.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<(String, String)>,
+}
+
+/// What a parallel block's join left to resolve (BRUK-176): its kept lanes' changes conflict in
+/// some files, which hold conflict markers naming the lanes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeConflict {
+    /// The block's name, as the workflow has it.
+    pub block: String,
+    /// The directory the lanes' changes went into: the run's working directory, or the copy of
+    /// the lane the block is in.
+    pub dir: PathBuf,
+    /// The files that conflict, in the order git listed them, each with the lanes that changed it.
+    pub files: Vec<ConflictFile>,
+    /// The kept lanes, in lane order, each with a git tree of its files as it ended.
+    pub lanes: Vec<ConflictLane>,
+}
+
+/// A file a parallel block's lanes changed in ways that conflict (BRUK-176).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictFile {
+    /// From the top of the directory the block works in.
+    pub path: String,
+    /// The lanes that changed it, by id, in lane order.
+    pub lanes: Vec<String>,
+}
+
+/// A kept lane of a block whose join conflicted (BRUK-176).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictLane {
+    /// Its id.
+    pub lane: String,
+    /// A git tree of its files as it ended.
+    pub tree: String,
+}
+
+impl MergeConflict {
+    /// A line for each file, naming the lanes that changed it, as `src/app.ts (lint-lane,
+    /// tests-lane)`.
+    pub fn lines(&self) -> String {
+        self.files
+            .iter()
+            .map(|file| format!("{} ({})", file.path, file.lanes.join(", ")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// What `steps.<block>.conflicts.files` gives: the files' paths, one to a line.
+    pub fn paths(&self) -> String {
+        self.files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The lanes that changed a file that conflicts, in lane order: those Keep <lane>'s version
+    /// is offered for.
+    pub fn lanes_in_conflict(&self) -> Vec<&str> {
+        self.lanes
+            .iter()
+            .map(|lane| lane.lane.as_str())
+            .filter(|lane| {
+                self.files
+                    .iter()
+                    .any(|file| file.lanes.iter().any(|of| of == lane))
+            })
+            .collect()
+    }
+
+    /// What holds the run for it: `"the lanes of parallel block 'Checks' changed src/app.ts (lint,
+    /// test) in ways that conflict"`.
+    pub fn cause(&self) -> String {
+        let files: Vec<String> = self
+            .files
+            .iter()
+            .map(|file| format!("{} ({})", file.path, file.lanes.join(", ")))
+            .collect();
+        let files = match files.as_slice() {
+            [] => "files".to_owned(),
+            [one] => one.clone(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        };
+        format!(
+            "the lanes of parallel block '{}' changed {files} in ways that conflict",
+            self.block
+        )
+    }
 }
 
 /// How a lane of a parallel block ended (BRUK-175), as it waits at its block's join.
@@ -789,6 +947,15 @@ steps:
                     step_index: None,
                     last_output: String::new(),
                     lane_end: None,
+                    copies: vec![LaneCopy {
+                        block: "fix/checks".parse().unwrap(),
+                        lane: "claude".to_owned(),
+                        dir: PathBuf::from("/tmp/run/lane-checks-claude"),
+                        start: "4b825dc".to_owned(),
+                        checked_out: false,
+                        links: Vec::new(),
+                    }],
+                    conflict: None,
                 }],
                 next_step_index: 3,
                 total_tokens: 120,
@@ -811,14 +978,36 @@ steps:
                             diff: factory_types::DiffFileChange::default(),
                         }],
                     },
+                    lane: None,
+                    dir: None,
                 }),
                 gate_answers: BTreeMap::new(),
+                other_settings: Vec::new(),
+                lane_copies: vec![PathBuf::from("/tmp/run/lane-checks-codex")],
             }),
             quiet_secs: Some(1_800),
             quiet_subagents: vec!["Reviewer (reviewer-1)".to_owned()],
             signed_out: true,
             moved: Some("checked out `fix` in place of `main`".to_owned()),
             settings_changed: true,
+            merge_conflict: Some(MergeConflict {
+                block: "Checks".to_owned(),
+                dir: PathBuf::from("/tmp/run/worktree"),
+                files: vec![ConflictFile {
+                    path: "src/app.ts".to_owned(),
+                    lanes: vec!["claude".to_owned(), "codex".to_owned()],
+                }],
+                lanes: vec![
+                    ConflictLane {
+                        lane: "claude".to_owned(),
+                        tree: "aaa".to_owned(),
+                    },
+                    ConflictLane {
+                        lane: "codex".to_owned(),
+                        tree: "bbb".to_owned(),
+                    },
+                ],
+            }),
         };
         let saved = serde_json::to_string(&record).unwrap();
         let read: HeldRunRecord = serde_json::from_str(&saved).unwrap();
@@ -894,9 +1083,61 @@ steps:
         let resume = older.resume.unwrap();
         assert!(!resume.cost_unreported);
         assert_eq!(resume.total_cost_micros, 5_000);
+        // And one saved before BRUK-176 as one with no merge conflict, no lanes' copies and no
+        // lanes' settings changes.
+        let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        older.as_object_mut().unwrap().remove("merge_conflict");
+        let resume = older["resume"].as_object_mut().unwrap();
+        resume.remove("lane_copies");
+        resume.remove("other_settings");
+        resume["positions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("copies");
+        let older = serde_json::from_value::<HeldRunRecord>(older).unwrap();
+        assert_eq!(older.merge_conflict, None);
+        let resume = older.resume.unwrap();
+        assert!(resume.lane_copies.is_empty() && resume.other_settings.is_empty());
+        assert!(resume.positions[0].copies.is_empty());
         // Where the workflow's file is isn't saved with it.
         let mut expected = record;
         expected.workflow.origin = read.workflow.origin.clone();
         assert_eq!(read, expected);
+    }
+
+    /// A merge conflict says each file with the lanes that changed it, the files alone, and which
+    /// lanes Keep <lane>'s version is offered for (BRUK-176).
+    #[test]
+    fn a_merge_conflict_names_its_files_and_lanes() {
+        let conflict = MergeConflict {
+            block: "Checks".to_owned(),
+            dir: PathBuf::from("/tmp/run/worktree"),
+            files: vec![
+                ConflictFile {
+                    path: "src/app.ts".to_owned(),
+                    lanes: vec!["lint".to_owned(), "test".to_owned()],
+                },
+                ConflictFile {
+                    path: "logo.png".to_owned(),
+                    lanes: vec!["lint".to_owned(), "test".to_owned()],
+                },
+            ],
+            lanes: ["docs", "lint", "test"]
+                .map(|lane| ConflictLane {
+                    lane: lane.to_owned(),
+                    tree: format!("tree-of-{lane}"),
+                })
+                .to_vec(),
+        };
+        assert_eq!(
+            conflict.lines(),
+            "src/app.ts (lint, test)\nlogo.png (lint, test)"
+        );
+        assert_eq!(conflict.paths(), "src/app.ts\nlogo.png");
+        assert_eq!(conflict.lanes_in_conflict(), ["lint", "test"]);
+        assert_eq!(
+            conflict.cause(),
+            "the lanes of parallel block 'Checks' changed src/app.ts (lint, test) and logo.png (lint, test) in ways that conflict"
+        );
     }
 }

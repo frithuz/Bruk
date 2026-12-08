@@ -1207,6 +1207,13 @@ struct Lanes<'g> {
     /// The steps the runner was told to stop, by path.
     stop: Vec<String>,
     notices: Vec<String>,
+    /// What brings the changes of each block's kept lanes in as it joins (BRUK-176): by default,
+    /// nothing changed.
+    merge: Box<Merge<'g>>,
+    /// The lanes each block that joined kept, by id, in the order they joined.
+    kept: Vec<Vec<String>>,
+    /// The joins the run is held at, as their lanes' changes conflicted.
+    held: Vec<RunPosition>,
 }
 
 impl<'g> Lanes<'g> {
@@ -1219,6 +1226,9 @@ impl<'g> Lanes<'g> {
             end: None,
             stop: Vec::new(),
             notices: Vec::new(),
+            merge: Box::new(|_, _, _| LaneMerge::default()),
+            kept: Vec::new(),
+            held: Vec::new(),
         };
         lanes.take(start(graph, inputs(&[])));
         lanes
@@ -1252,7 +1262,25 @@ impl<'g> Lanes<'g> {
 
     fn settle(&mut self) {
         let running: Vec<NodeId> = self.running.iter().map(|start| start.node).collect();
-        let settled = settle(self.graph, &mut self.ended, &mut self.waiting, &running);
+        let graph = self.graph;
+        let kept = &mut self.kept;
+        let merge = &mut self.merge;
+        let settled = settle(
+            graph,
+            &mut self.ended,
+            &mut self.waiting,
+            &running,
+            &mut |block, lanes, keeps| {
+                let def = graph.parallel_def(block).unwrap();
+                kept.push(
+                    keeps
+                        .iter()
+                        .map(|&lane| def.lanes[lane].id.clone())
+                        .collect(),
+                );
+                merge(block, lanes, keeps)
+            },
+        );
         for node in settled.stop {
             self.stop.push(self.graph.node(node).path.to_string());
         }
@@ -1261,6 +1289,7 @@ impl<'g> Lanes<'g> {
             self.notices.extend(joined.notices);
             self.end_with(joined.end);
         }
+        self.held.extend(settled.held);
     }
 
     /// Starts every step waiting to start: their paths, in the order they start.
@@ -1405,11 +1434,16 @@ fn a_parallel_block_runs_its_lanes_at_once_and_goes_on_once_all_are_done() {
         run.reads("ship", "checks.lanes.test.output"),
         "3 passed\nall green"
     );
-    assert_eq!(run.reads("ship", "checks.lanes.test.changes"), "");
+    assert_eq!(
+        run.reads("ship", "checks.lanes.test.changes"),
+        "no files changed"
+    );
+    assert_eq!(run.reads("ship", "checks.lanes.test.diff"), "");
     assert_eq!(
         run.reads("ship", "checks.lanes"),
         "lint: ok, no files changed\n  lint clean\ntest: ok, no files changed\n  3 passed\n  all green"
     );
+    assert_eq!(run.kept, [["lint", "test"]]);
     run.start_all();
     run.done("ship", "shipped");
     assert_eq!(run.end, Some(Ok(())));
@@ -1450,6 +1484,8 @@ fn a_failing_lane_stops_the_others_and_fails_the_block() {
     assert!(run.waiting.is_empty());
     assert!(run.stop.is_empty());
     assert!(run.end.as_ref().is_some_and(Result::is_err));
+    // A block that fails brings no lane's changes in (BRUK-176).
+    assert_eq!(run.kept, [Vec::<String>::new()]);
 }
 
 /// With `on_lane_failure: wait` the other lanes finish first; the block fails all the same, and
@@ -1514,6 +1550,8 @@ fn under_first_the_first_lane_to_succeed_wins() {
         run.reads("ship", "checks.lanes"),
         "lint: ok, no files changed\n  lint clean\ntest: stopped, no files changed"
     );
+    // Only the winner's changes come in (BRUK-176).
+    assert_eq!(run.kept, [["lint"]]);
 
     let mut run = Lanes::new(&graph);
     run.start_all();
@@ -1526,6 +1564,120 @@ fn under_first_the_first_lane_to_succeed_wins() {
         run.end,
         Some(Err(
             "every lane of parallel block 'Checks' failed: 'lint': 2 problems; 'test': 1 failed"
+                .to_owned()
+        ))
+    );
+}
+
+/// What the lanes of a block changed (BRUK-176), as the runner's merge says: the first lane
+/// changed `a.ts`, the other nothing.
+fn changed_a_file() -> LaneMerge {
+    LaneMerge {
+        changes: vec![
+            "1 file changed (+1 \u{2212}0): a.ts".to_owned(),
+            "no files changed".to_owned(),
+        ],
+        diffs: vec!["diff --git a/a.ts b/a.ts\n".to_owned(), String::new()],
+        conflict: None,
+        error: None,
+    }
+}
+
+/// Runs the block of [`checks`] to its join, every lane succeeding.
+fn run_to_the_join(run: &mut Lanes<'_>) {
+    run.start_all();
+    run.done("build", "built");
+    run.start_all();
+    run.done("checks/lint/lint", "lint clean");
+    run.done("checks/test/unit", "12 passed");
+    run.start_all();
+    run.done("checks/test/e2e", "3 passed");
+}
+
+/// What a block's lanes changed shows in what it gives (BRUK-176): each lane's `changes` and
+/// `diff`, and its line in `lanes`.
+#[test]
+fn what_a_blocks_lanes_changed_shows_in_what_it_gives() {
+    let graph = compile(&checks(""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.merge = Box::new(|_, _, _| changed_a_file());
+    run_to_the_join(&mut run);
+    assert_eq!(run.kept, [["lint", "test"]]);
+    assert_eq!(
+        run.reads("ship", "checks.lanes.lint.changes"),
+        "1 file changed (+1 \u{2212}0): a.ts"
+    );
+    assert_eq!(
+        run.reads("ship", "checks.lanes.lint.diff"),
+        "diff --git a/a.ts b/a.ts\n"
+    );
+    assert_eq!(run.reads("ship", "checks.lanes.test.diff"), "");
+    assert_eq!(
+        run.reads("ship", "checks.lanes"),
+        "lint: ok, 1 file changed (+1 \u{2212}0): a.ts\n  lint clean\ntest: ok, no files changed\n  3 passed"
+    );
+}
+
+/// Lanes whose changes conflict hold the run at the block's join, which gives `status`
+/// `merge_conflict`; once nothing conflicts any more, the run goes on after the block, which gives
+/// `ok`.
+#[test]
+fn a_conflict_holds_the_run_at_the_join_until_its_resolved() {
+    let graph = compile(&checks(""), &[]);
+    let conflict = MergeConflict {
+        block: "Checks".to_owned(),
+        dir: "/runs/1/worktree".into(),
+        files: vec![factory_workflows::ConflictFile {
+            path: "a.ts".to_owned(),
+            lanes: vec!["lint".to_owned(), "test".to_owned()],
+        }],
+        lanes: Vec::new(),
+    };
+    let mut run = Lanes::new(&graph);
+    let merged = conflict.clone();
+    run.merge = Box::new(move |_, _, _| LaneMerge {
+        conflict: Some(merged.clone()),
+        ..changed_a_file()
+    });
+    run_to_the_join(&mut run);
+    assert!(run.waiting.is_empty() && run.ended.is_empty());
+    assert_eq!(run.end, None);
+    let [held] = run.held.as_slice() else {
+        panic!("held at one join: {:?}", run.held);
+    };
+    assert_eq!(held.conflict.as_ref(), Some(&conflict));
+    assert_eq!(held.lane_end, None);
+    let status = |position: &RunPosition| position.scope().step_outputs["checks.status"].clone();
+    assert_eq!(status(held), "merge_conflict");
+
+    let past = past_conflict(&graph, held.clone());
+    let [start] = past.start.as_slice() else {
+        panic!("it goes on after the block: {:?}", past.start);
+    };
+    assert_eq!(start.position.node.to_string(), "ship");
+    assert_eq!(start.position.conflict, None);
+    assert_eq!(status(&start.position), "ok");
+    assert_eq!(
+        start.position.scope().step_outputs["checks.lanes.lint.changes"],
+        "1 file changed (+1 \u{2212}0): a.ts"
+    );
+}
+
+/// A block whose lanes' changes couldn't be brought in fails, saying why.
+#[test]
+fn a_block_whose_lanes_changes_cant_come_in_fails() {
+    let graph = compile(&checks(""), &[]);
+    let mut run = Lanes::new(&graph);
+    run.merge = Box::new(|_, _, _| LaneMerge {
+        error: Some("no space left on device".to_owned()),
+        ..changed_a_file()
+    });
+    run_to_the_join(&mut run);
+    assert!(run.waiting.is_empty());
+    assert_eq!(
+        run.end,
+        Some(Err(
+            "parallel block 'Checks' couldn't bring its lanes' changes in: no space left on device"
                 .to_owned()
         ))
     );

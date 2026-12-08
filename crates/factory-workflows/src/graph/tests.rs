@@ -1793,11 +1793,13 @@ steps:
     ));
 }
 
-/// A step that changes the run's files, or opens a pull request, can't be in a lane for now: a
-/// shell command that doesn't say `writes: false` keeps the workflow from running, and so does an
-/// agent step whose agent's sandbox writes, once its host says the project's does.
+/// A lane may change the run's files (BRUK-176): it works in a copy of them. A step that opens a
+/// pull request still can't be in a lane. The lanes that write are those with a shell command that
+/// doesn't say `writes: false`, or an agent step whose agent's sandbox writes, once its host says
+/// the project's does; under `join: all`, more than one of them can conflict, which Validate
+/// notes.
 #[test]
-fn steps_that_write_or_open_a_pull_request_keep_a_lane_from_running() {
+fn lanes_may_write_but_not_open_a_pull_request() {
     let graph = compile(
         "id: wf
 name: Wf
@@ -1821,13 +1823,18 @@ steps:
     assert_eq!(
         messages(&graph),
         [
-            "step 'Build' in parallel block 'Work' may change the run's files, and lanes can only read them for now: if the command doesn't change them, say `writes: false`",
             "step 'Open PR' opens a pull request inside parallel block 'Work': open it after the block, once its lanes are done",
         ]
     );
     assert!(graph.refusal().is_some());
     let catalog = BrukCatalog::builtin_only();
-    let writers = graph.lane_writers(|step| {
+    let block = graph
+        .regions()
+        .iter()
+        .position(|region| matches!(region.kind, RegionKind::Parallel { .. }))
+        .map(RegionId)
+        .unwrap();
+    let writers = graph.writing_lanes(|step| {
         lane_writer(
             step,
             &catalog,
@@ -1835,14 +1842,8 @@ steps:
             &|_| None,
         )
     });
-    assert_eq!(
-        writers.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        [
-            "step 'Build' in parallel block 'Work' may change the run's files, and lanes can only read them for now: if the command doesn't change them, say `writes: false`",
-            "step 'Think' in parallel block 'Work' runs an agent with the sandbox Workspace write, and lanes can only read the run's files for now: give it a read-only agent",
-        ]
-    );
-    let read_only = graph.lane_writers(|step| {
+    assert_eq!(writers, [(block, 0), (block, 2)].into());
+    let read_only = graph.writing_lanes(|step| {
         lane_writer(
             step,
             &catalog,
@@ -1850,7 +1851,52 @@ steps:
             &|_| None,
         )
     });
-    assert_eq!(read_only.len(), 1);
+    assert_eq!(read_only, [(block, 0)].into());
+}
+
+/// Under `join: all`, a block with more than one lane that writes can conflict, and Validate notes
+/// that a conflict will wait for a person; a nested block's writing lane makes the lane it is in
+/// one that writes. Under `join: first`, only one lane's changes are kept, so nothing conflicts.
+#[test]
+fn a_block_whose_lanes_may_conflict_is_noted() {
+    let workflow = |join: &str| {
+        format!(
+            "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: work
+    name: Work
+    join: {join}
+    lanes:
+      - id: build
+        steps:
+          - {{ kind: shell_command, id: build, name: Build, command: make }}
+      - id: nested
+        steps:
+          - kind: parallel
+            id: inner
+            name: Inner
+            lanes:
+              - id: docs
+                steps:
+                  - {{ kind: shell_command, id: docs, name: Docs, command: make docs }}
+              - id: lint
+                steps:
+                  - {{ kind: shell_command, id: lint, name: Lint, command: lint, writes: false }}
+"
+        )
+    };
+    let all = compile(&workflow("all"), &[]);
+    assert_eq!(
+        messages(&all),
+        [
+            "parallel block 'Work' has more than one lane that changes files. Conflicts here will wait for you."
+        ]
+    );
+    assert!(all.refusal().is_none());
+    let first = compile(&workflow("first"), &[]);
+    assert!(messages(&first).is_empty(), "{:?}", messages(&first));
 }
 
 /// Directly in a loop, a parallel block is a step of the attempt as a whole: its lanes' steps are

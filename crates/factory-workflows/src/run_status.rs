@@ -24,6 +24,8 @@ pub enum RunHold {
     TimedOut,
     /// An earlier step changed the agents' settings ([`RunExecutionState::SettingsChanged`]).
     SettingsChanged,
+    /// A parallel block's lanes' changes conflict ([`RunExecutionState::MergeConflict`]).
+    MergeConflict,
 }
 
 impl RunHold {
@@ -34,6 +36,7 @@ impl RunHold {
             Self::NeedsSignIn => RunExecutionState::NeedsSignIn,
             Self::TimedOut => RunExecutionState::TimedOut,
             Self::SettingsChanged => RunExecutionState::SettingsChanged,
+            Self::MergeConflict => RunExecutionState::MergeConflict,
         }
     }
 
@@ -44,6 +47,7 @@ impl RunHold {
             RunExecutionState::NeedsSignIn => Some(Self::NeedsSignIn),
             RunExecutionState::TimedOut => Some(Self::TimedOut),
             RunExecutionState::SettingsChanged => Some(Self::SettingsChanged),
+            RunExecutionState::MergeConflict => Some(Self::MergeConflict),
             RunExecutionState::Running
             | RunExecutionState::Paused
             | RunExecutionState::NeedsApproval
@@ -186,7 +190,7 @@ mod tests {
     use RunStatusEvent as E;
 
     /// Every state, in the order of the columns of [`expected`].
-    const STATES: [S; 10] = [
+    const STATES: [S; 11] = [
         S::Running,
         S::Paused,
         S::NeedsApproval,
@@ -197,6 +201,7 @@ mod tests {
         S::NeedsSignIn,
         S::TimedOut,
         S::SettingsChanged,
+        S::MergeConflict,
     ];
 
     /// Where `state` is in [`STATES`]. A state added to [`RunExecutionState`] doesn't build until
@@ -213,6 +218,7 @@ mod tests {
             S::NeedsSignIn => 7,
             S::TimedOut => 8,
             S::SettingsChanged => 9,
+            S::MergeConflict => 10,
         }
     }
 
@@ -226,34 +232,36 @@ mod tests {
     const SI: Option<S> = Some(S::NeedsSignIn);
     const TO: Option<S> = Some(S::TimedOut);
     const SC: Option<S> = Some(S::SettingsChanged);
+    const MC: Option<S> = Some(S::MergeConflict);
     /// Refused.
     const NO: Option<S> = None;
 
     /// What each event does to a run in each state, in the order of [`STATES`]: the state it goes
     /// to, or [`NO`] when it's refused. An event added to [`RunStatusEvent`] doesn't build until
     /// it has a row.
-    fn expected(event: E) -> [Option<S>; 10] {
+    fn expected(event: E) -> [Option<S>; 11] {
         match event {
-            // Running, Paused, NeedsApproval, Succeeded, Failed, Stopped, then the four held.
-            E::Started => [R, R, NO, NO, NO, R, R, R, R, R],
-            E::Resumed => [R, R, NO, NO, NO, NO, R, R, R, R],
-            E::StepStarted => [R, R, R, NO, NO, NO, NO, NO, NO, NO],
-            E::Paused => [P, P, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::Unpaused => [R, R, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::ApprovalRequested => [A, A, A, NO, NO, NO, NO, NO, NO, NO],
-            E::Approved => [OK, OK, OK, NO, NO, NO, NO, NO, NO, NO],
-            E::Held(RunHold::Frozen) => [FZ, FZ, FZ, NO, NO, FZ, FZ, FZ, FZ, FZ],
-            E::Held(RunHold::NeedsSignIn) => [SI, SI, SI, NO, NO, SI, SI, SI, SI, SI],
-            E::Held(RunHold::TimedOut) => [TO, TO, TO, NO, NO, TO, TO, TO, TO, TO],
-            E::Held(RunHold::SettingsChanged) => [SC, SC, SC, NO, NO, SC, SC, SC, SC, SC],
-            E::Succeeded => [OK, OK, OK, NO, NO, OK, NO, NO, NO, NO],
-            E::Failed => [F, F, F, NO, NO, F, NO, NO, NO, NO],
-            E::Stopped => [X, X, X, NO, NO, X, X, X, X, X],
+            // Running, Paused, NeedsApproval, Succeeded, Failed, Stopped, then the five held.
+            E::Started => [R, R, NO, NO, NO, R, R, R, R, R, R],
+            E::Resumed => [R, R, NO, NO, NO, NO, R, R, R, R, R],
+            E::StepStarted => [R, R, R, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Paused => [P, P, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Unpaused => [R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::ApprovalRequested => [A, A, A, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Approved => [OK, OK, OK, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Held(RunHold::Frozen) => [FZ, FZ, FZ, NO, NO, FZ, FZ, FZ, FZ, FZ, FZ],
+            E::Held(RunHold::NeedsSignIn) => [SI, SI, SI, NO, NO, SI, SI, SI, SI, SI, SI],
+            E::Held(RunHold::TimedOut) => [TO, TO, TO, NO, NO, TO, TO, TO, TO, TO, TO],
+            E::Held(RunHold::SettingsChanged) => [SC, SC, SC, NO, NO, SC, SC, SC, SC, SC, SC],
+            E::Held(RunHold::MergeConflict) => [MC, MC, MC, NO, NO, MC, MC, MC, MC, MC, MC],
+            E::Succeeded => [OK, OK, OK, NO, NO, OK, NO, NO, NO, NO, NO],
+            E::Failed => [F, F, F, NO, NO, F, NO, NO, NO, NO, NO],
+            E::Stopped => [X, X, X, NO, NO, X, X, X, X, X, X],
         }
     }
 
     /// Every event, each hold included.
-    const EVENTS: [E; 14] = [
+    const EVENTS: [E; 15] = [
         E::Started,
         E::Resumed,
         E::StepStarted,
@@ -265,6 +273,7 @@ mod tests {
         E::Held(RunHold::NeedsSignIn),
         E::Held(RunHold::TimedOut),
         E::Held(RunHold::SettingsChanged),
+        E::Held(RunHold::MergeConflict),
         E::Succeeded,
         E::Failed,
         E::Stopped,
@@ -363,6 +372,7 @@ mod tests {
                 S::NeedsSignIn,
                 S::TimedOut,
                 S::SettingsChanged,
+                S::MergeConflict,
             ] {
                 let event = RunStatusEvent::ended_as(end).unwrap();
                 assert_eq!(state.after(event), Ok(end), "{state:?} ended as {end:?}");

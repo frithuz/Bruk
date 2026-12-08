@@ -107,7 +107,8 @@ impl RunOutcomeDot {
             | State::Frozen
             | State::NeedsSignIn
             | State::TimedOut
-            | State::SettingsChanged => Self::RunningOrWaiting,
+            | State::SettingsChanged
+            | State::MergeConflict => Self::RunningOrWaiting,
         }
     }
 }
@@ -137,6 +138,8 @@ pub enum RecentRunStatus {
     TimedOut,
     /// Stopped before an agent step, as an earlier step changed the agents' settings (BRUK-154).
     SettingsChanged,
+    /// Held at a parallel block's join, as its lanes' changes conflict (BRUK-176).
+    MergeConflict,
 }
 
 impl RecentRunStatus {
@@ -150,6 +153,7 @@ impl RecentRunStatus {
             Self::NeedsSignIn => "Needs sign-in",
             Self::TimedOut => "Timed out",
             Self::SettingsChanged => "Agent settings changed",
+            Self::MergeConflict => "Merge conflict",
         }
     }
 
@@ -165,6 +169,7 @@ impl RecentRunStatus {
             State::NeedsSignIn => Self::NeedsSignIn,
             State::TimedOut => Self::TimedOut,
             State::SettingsChanged => Self::SettingsChanged,
+            State::MergeConflict => Self::MergeConflict,
         }
     }
 }

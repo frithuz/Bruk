@@ -11,8 +11,8 @@ use super::{
     NodeKind, Region, RegionId, RegionKind, RunEnd, WorkflowGraph,
 };
 use crate::definitions::{
-    BranchNodeDef, BrukCatalog, CompositeDef, CompositeStepDef, FailureHandlerDef, LoopNodeDef,
-    ParallelNodeDef, WorkflowDef, WorkflowNodeDef, validate_identifier,
+    BranchNodeDef, BrukCatalog, CompositeDef, CompositeStepDef, FailureHandlerDef, JoinMode,
+    LoopNodeDef, ParallelNodeDef, WorkflowDef, WorkflowNodeDef, validate_identifier,
 };
 use crate::node_path::NodePath;
 
@@ -465,6 +465,7 @@ impl<'c> Compiler<'c> {
         self.add_giver(&block.id, Giver::Node(join));
         self.path.pop();
         self.region = outer;
+        self.check_conflicts(block, region);
 
         let fragment = Fragment {
             first: Some(fork),
@@ -555,28 +556,37 @@ impl<'c> Compiler<'c> {
     }
 
     /// Checks `step`, in a lane of the parallel block of `block` (BRUK-175): it can't open a pull
-    /// request there, and can't change the run's files, as far as the workflow tells. Whether an
-    /// agent step whose agent doesn't say its sandbox writes, or a module step does, its host
-    /// checks ([`WorkflowGraph::lane_writers`]).
+    /// request there, where the lanes' work isn't together yet.
     fn check_lane_step(&mut self, step: &WorkflowNodeDef, block: RegionId) {
-        let block = self.graph.handled_name(Handles::Region(block)).to_owned();
-        let problem = if let WorkflowNodeDef::OpenPullRequest(_) = step {
-            GraphProblem::PullRequestInLane {
+        if let WorkflowNodeDef::OpenPullRequest(_) = step {
+            let block = self.graph.handled_name(Handles::Region(block)).to_owned();
+            let problem = GraphProblem::PullRequestInLane {
                 step: self.own_step(step.id()),
                 name: step.name().to_owned(),
                 block,
-            }
-        } else if let Some(writer) = lane_writer(step, self.catalog, None, &|_| None) {
-            GraphProblem::WritingLane {
-                step: self.own_step(step.id()),
-                name: step.name().to_owned(),
-                block,
-                writer,
-            }
-        } else {
+            };
+            self.problem(problem);
+        }
+    }
+
+    /// Notes the parallel block `block`, of `region`, whose lanes' changes can conflict at its
+    /// join (BRUK-176): under `join: all`, more than one of its lanes changes the run's files, as
+    /// far as the workflow tells, and a conflict waits for a person.
+    fn check_conflicts(&mut self, block: &ParallelNodeDef, region: RegionId) {
+        if block.join != JoinMode::All {
             return;
-        };
-        self.problem(problem);
+        }
+        let writing = self
+            .graph
+            .writing_lanes(|step| lane_writer(step, self.catalog, None, &|_| None));
+        let lanes = writing.iter().filter(|(of, _)| *of == region).count();
+        if lanes > 1 {
+            let problem = GraphProblem::MayConflict {
+                step: self.own_step(&block.id),
+                name: block.name.clone(),
+            };
+            self.problem(problem);
+        }
     }
 
     /// Checks the id of a step or block: an identifier, and the only one of its template scope

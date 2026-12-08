@@ -115,7 +115,7 @@ fn run_shell_step(
     let mut command = ChildCommand::new("/bin/sh")
         .arg("-c")
         .arg(&rendered_cmd)
-        .current_dir(env.working_dir)
+        .current_dir(&env.working_dir)
         .new_session();
     for key in &shell_env_remove {
         command = command.env_remove(key);

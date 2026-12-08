@@ -428,6 +428,7 @@ fn module_request(
         step_timeout: None,
         test_hooks: crate::TestHooks::default(),
         parallel_steps: 4,
+        keep_failed_lane_copies: false,
     }
 }
 
@@ -3460,6 +3461,8 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
         step_index: None,
         last_output: String::new(),
         lane_end: None,
+        copies: Vec::new(),
+        conflict: None,
     };
     let only_in_a_loop = RunPosition {
         node: path("only"),
@@ -3502,6 +3505,8 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
             held_at_step: None,
             pending_settings: None,
             gate_answers: BTreeMap::new(),
+            other_settings: Vec::new(),
+            lane_copies: Vec::new(),
         });
         let events = run_with(req, |_, _| {});
         let (status, error, _, _) = run_finished(&events);
@@ -4463,6 +4468,166 @@ fn a_run_held_for_a_settings_change_goes_on_once_its_kept_or_undone() {
             assert_eq!(settings, "{\"hooks\": {}}");
         }
     }
+}
+
+/// A parallel block whose lanes are `lanes`, each its steps, all under `join: all`.
+fn parallel(id: &str, lanes: Vec<(&str, Vec<WorkflowNodeDef>)>) -> WorkflowNodeDef {
+    WorkflowNodeDef::Parallel(factory_workflows::definitions::ParallelNodeDef {
+        id: id.to_owned(),
+        name: format!("Block {id}"),
+        join: factory_workflows::JoinMode::All,
+        on_lane_failure: None,
+        lanes: lanes
+            .into_iter()
+            .map(|(id, steps)| factory_workflows::definitions::LaneDef {
+                id: id.to_owned(),
+                steps,
+            })
+            .collect(),
+        on_failure: None,
+    })
+}
+
+/// The copies of the run's files its writing lanes worked in that are still in `runtime_root`.
+fn lane_copies_in(runtime_root: &Path) -> Vec<String> {
+    let mut copies: Vec<String> = fs::read_dir(runtime_root)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("lane-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    copies.sort();
+    copies
+}
+
+/// A step in a writing lane that changes the agents' settings in its lane's copy holds that lane
+/// before its own next agent step, naming the lane: the other lane finishes, and the run is held.
+/// Keep and Undo act on the lane's copy, and once the run goes on, the join brings in what the lane
+/// left, without asking about a kept change again.
+#[test]
+fn a_settings_change_in_a_writing_lane_holds_its_lane_and_acts_on_its_copy() {
+    for undo in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let script = writes_once(".claude/settings.json", "{\"hooks\": {}}", WritesBy::Edit);
+        let (host, rec) = fake_host(temp.path(), caps(), script);
+        let runtime_root = temp.path().join("rt");
+        let nodes = || {
+            vec![parallel(
+                "checks",
+                vec![
+                    (
+                        "a",
+                        vec![
+                            agent_step("change", None, "Change things", &[]),
+                            agent_step("next", None, "Carry on", &[]),
+                        ],
+                    ),
+                    ("b", vec![shell("other", "echo other > other.txt")]),
+                ],
+            )]
+        };
+        let req = module_request(&repo, nodes(), runtime_root.clone(), modules(&host));
+        let events = run_with(req, |_, _| {});
+        let (status, error, _, _) = run_finished(&events);
+        assert_eq!(status, RunExecutionState::SettingsChanged, "{error:?}");
+        let report = held(&events);
+        assert_eq!(report.before.path.to_string(), "checks/a/next");
+        assert_eq!(
+            report.hold.cause,
+            "Claude changed the agents' settings in step 'Step change' of lane 'a'"
+        );
+        assert_eq!(rec.prompt_texts(), ["Change things"]);
+        let mut resume = report.resume.expect("it can go on");
+        let pending = resume
+            .pending_settings
+            .take()
+            .expect("the change is pending");
+        assert_eq!(pending.lane.as_deref(), Some("a"));
+        let copy = pending
+            .dir
+            .clone()
+            .expect("the change is in the lane's copy");
+        assert!(copy.ends_with("lane-checks-a"), "{}", copy.display());
+        assert_eq!(pending.dir_or(&repo), copy.as_path());
+        assert!(copy.join(".claude/settings.json").exists());
+        assert!(!repo.join(".claude/settings.json").exists());
+        assert!(!repo.join("other.txt").exists());
+        if undo {
+            pending.change.undo(pending.dir_or(&repo)).unwrap();
+            assert!(!copy.join(".claude/settings.json").exists());
+        }
+
+        let mut req = module_request(&repo, nodes(), runtime_root.clone(), modules(&host));
+        req.resume = Some(resume);
+        let events = run_with(req, |_, _| {});
+        let (status, error, _, _) = run_finished(&events);
+        assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+        assert_eq!(rec.prompt_texts(), ["Change things", "Carry on"]);
+        assert_eq!(
+            fs::read_to_string(repo.join("other.txt")).unwrap(),
+            "other\n"
+        );
+        assert_eq!(repo.join(".claude/settings.json").exists(), !undo);
+        assert!(lane_copies_in(&runtime_root).is_empty());
+    }
+}
+
+/// A change to the agents' settings a lane made that nobody kept or undid comes in at the join,
+/// and holds the run before its next agent step after the block, naming the lane.
+#[test]
+fn a_settings_change_the_join_brings_in_holds_the_run_before_the_next_agent_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script = writes_once(".claude/settings.json", "{\"hooks\": {}}", WritesBy::Edit);
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let runtime_root = temp.path().join("rt");
+    let nodes = || {
+        vec![
+            parallel(
+                "checks",
+                vec![
+                    ("a", vec![agent_step("change", None, "Change things", &[])]),
+                    ("b", vec![shell("other", "echo other > other.txt")]),
+                ],
+            ),
+            agent_step("after", None, "After", &[]),
+        ]
+    };
+    let req = module_request(&repo, nodes(), runtime_root.clone(), modules(&host));
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::SettingsChanged, "{error:?}");
+    let report = held(&events);
+    assert_eq!(report.before.path.to_string(), "after");
+    assert_eq!(
+        report.hold.cause,
+        "Claude changed the agents' settings in step 'Step change' of lane 'a'"
+    );
+    assert!(repo.join(".claude/settings.json").exists());
+    assert!(repo.join("other.txt").exists());
+    assert!(lane_copies_in(&runtime_root).is_empty());
+    let mut resume = report.resume.expect("it can go on");
+    let pending = resume
+        .pending_settings
+        .take()
+        .expect("the change is pending");
+    assert_eq!(pending.lane.as_deref(), Some("a"));
+    assert_eq!(pending.dir, None, "it's in the run's directory now");
+    pending.change.undo(&repo).unwrap();
+
+    let mut req = module_request(&repo, nodes(), runtime_root, modules(&host));
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(rec.prompt_texts(), ["Change things", "After"]);
+    assert!(!repo.join(".claude/settings.json").exists());
 }
 
 /// A step that changes nothing in the agents' settings, whatever else it changes, holds nothing,

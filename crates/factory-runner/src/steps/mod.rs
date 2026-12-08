@@ -7,7 +7,7 @@
 //! reach when the step holds the run at itself, and keeps what the step gave for the steps after
 //! it.
 
-use std::{collections::BTreeMap, path::Path, sync::mpsc};
+use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -48,8 +48,11 @@ pub(crate) struct StepEnv<'a> {
     pub(crate) control: RunControlHandle,
     /// Where the steps' events go.
     pub(crate) tx: &'a mpsc::Sender<RunnerEvent>,
-    /// The run's own worktree, or the project's checkout.
-    pub(crate) working_dir: &'a Path,
+    /// The run's own worktree, or the project's checkout; for a step in a writing lane of a
+    /// parallel block, its lane's copy of it (BRUK-176).
+    pub(crate) working_dir: PathBuf,
+    /// The writing lane whose copy the step works in, if it does (BRUK-176).
+    pub(crate) lane: Option<LaneScope>,
     pub(crate) branch_name: &'a str,
     pub(crate) is_isolated_worktree: bool,
     /// What the run's diff is taken against: where its working directory stood when it started.
@@ -79,7 +82,8 @@ impl<'a> StepEnv<'a> {
             request: self.request,
             control,
             tx: self.tx,
-            working_dir: self.working_dir,
+            working_dir: self.working_dir.clone(),
+            lane: self.lane.clone(),
             branch_name: self.branch_name,
             is_isolated_worktree: self.is_isolated_worktree,
             diff_base: self.diff_base.clone(),
@@ -143,6 +147,20 @@ impl<'a> StepEnv<'a> {
             );
         }
     }
+}
+
+/// The writing lane of a parallel block whose copy of the run's files a step works in (BRUK-176):
+/// what the step changes there is the lane's, which its live diff shows.
+#[derive(Debug, Clone)]
+pub(crate) struct LaneScope {
+    /// The block's place in the workflow.
+    pub(crate) block: NodePath,
+    /// The block's name.
+    pub(crate) block_name: String,
+    /// The lane's id.
+    pub(crate) lane: String,
+    /// A git tree of the directory the block works in, as it was when the block started.
+    pub(crate) start: String,
 }
 
 /// What a step runs as besides its definition, as the runner gives it from where the run is in its
@@ -311,9 +329,27 @@ pub(crate) fn current_git_info(env: &StepEnv<'_>) -> StepGitInfo {
     }
 }
 
-/// Sends what the run has changed so far, redacted, when it has changed anything.
+/// Sends what the run has changed so far, redacted, when it has changed anything; for a step in a
+/// writing lane, what its lane has changed in its copy since the block started (BRUK-176).
 pub(crate) fn emit_live_diffs(env: &StepEnv<'_>) {
-    let mut diffs = env.diff_base.collect(env.working_dir);
+    if let Some(lane) = &env.lane {
+        let mut diffs = crate::git::collect_git_diffs(
+            &env.working_dir,
+            &lane.start,
+            &env.diff_base.scratch_index,
+        );
+        env.redactor.redact_diffs(&mut diffs);
+        if !diffs.is_empty() {
+            let _ = env.tx.send(RunnerEvent::LaneDiffUpdated {
+                block: lane.block.clone(),
+                block_name: lane.block_name.clone(),
+                lane: lane.lane.clone(),
+                diffs,
+            });
+        }
+        return;
+    }
+    let mut diffs = env.diff_base.collect(&env.working_dir);
     env.redactor.redact_diffs(&mut diffs);
     if !diffs.is_empty() {
         let _ = env.tx.send(RunnerEvent::DiffUpdated { diffs });

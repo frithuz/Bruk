@@ -195,8 +195,13 @@ module steps that say they don't write open a `ReadOnlyWindow` over the workspac
 once none of them runs (a step waiting for a person at its own gate doesn't count), failing the
 last to end with what changed and every step's name, or holding the run as Frozen when `HEAD`
 moved. A hold calls `hold_step` on every running step: a wait for a person (an approval gate, an
-agent step's start gate) ends at once with `HeldAtGate`, and the step is a position again. Until lanes get worktrees (BRUK-176), `writing_lanes` refuses a workflow whose lanes
-write. The run's status goes through `end_status`, and its view settles on what its steps do
+agent step's start gate) ends at once with `HeldAtGate`, and the step is a position again. A
+writing lane (`WorkflowGraph::writing_lanes`) gets a copy of the directory its block works in as
+its first step starts (`lanes.rs`: a detached, unchecked-out worktree filled by `clonefile(2)`,
+or checked out from the block's starting tree), its steps work there (`StepEnv::working_dir`,
+`StepEnv::lane`), and `scheduler::settle` asks the runner to merge the kept lanes at the join
+(`git merge-tree` on commits of the lanes' trees, applied with a two-way `read-tree` in a scratch
+index). A conflict holds the run at the join (`RunPosition::conflict`, `RunExecutionState::MergeConflict`). The run's status goes through `end_status`, and its view settles on what its steps do
 (`WorkflowRunViewData::settle_status`).
 
 Before each step, the run holds for an agent or model that can't be reached only when a step it

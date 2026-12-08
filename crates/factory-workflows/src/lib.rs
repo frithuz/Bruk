@@ -47,10 +47,10 @@ pub use repository_deny_rules::{ClaudeBrukDenials, claude_bruk_denial_warning};
 pub use repository_hooks::{ClaudeRepositoryHooks, claude_hook_warning};
 pub use run_diagram::{LoopAttempts, RunPath};
 pub use run_hold::{
-    AgentStepRef, GateAnswer, HandledFailure, HeldRunRecord, HeldStep, LaneEnd, LaneStatus,
-    LoopAttempt, LoopStepCapture, RunPosition, RunResume, StepAgent, StepAgentDefaults,
-    StepSettingsChange, agent_steps, case_agent_steps, definite_agent_steps,
-    definite_agent_steps_from_start, visit_agent_steps,
+    AgentStepRef, ConflictFile, ConflictLane, GateAnswer, HandledFailure, HeldRunRecord, HeldStep,
+    LaneCopy, LaneEnd, LaneStatus, LoopAttempt, LoopStepCapture, MergeConflict, RunPosition,
+    RunResume, StepAgent, StepAgentDefaults, StepSettingsChange, agent_steps, case_agent_steps,
+    definite_agent_steps, definite_agent_steps_from_start, visit_agent_steps,
 };
 pub use run_status::{RunHold, RunStatusEvent, RunStatusRefused};
 pub use shell_safety::{
@@ -68,10 +68,10 @@ pub use workflow_editor::{
     StepTypeKind, ValidationReport, WorkflowEditorDocument, inputs_summary,
 };
 pub use workflow_run::{
-    AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, RunDetailTab, RunExecutionState,
-    RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo, StepIoBinding,
-    StepOutputChip, StepProgressInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
-    ToolStatusTone, WorkflowRunError, WorkflowRunViewData,
+    AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, LaneDiff, RunDetailTab,
+    RunExecutionState, RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo,
+    StepIoBinding, StepOutputChip, StepProgressInfo, StepTranscriptEntry, TerminalBadgeTone,
+    TerminalLine, ToolStatusTone, WorkflowRunError, WorkflowRunViewData,
 };
 pub use workflows_overview::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, WorkflowCasePreview, WorkflowNowTone,

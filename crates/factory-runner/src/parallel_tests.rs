@@ -11,7 +11,7 @@ use std::{
 
 use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
 use factory_workflows::run_hold::{GateAnswer, RunResume};
-use factory_workflows::workflow_run::{RunExecutionState, RunStepStatus};
+use factory_workflows::workflow_run::{RunExecutionState, RunStepStatus, WorkflowRunViewData};
 
 use super::*;
 use crate::tests::tool_only_request;
@@ -373,10 +373,361 @@ steps:
     assert!(!project.marked("ship"));
 }
 
-/// A block with a lane that writes is refused before any step runs, until lanes get their own
-/// worktrees.
+/// The copies of the run's files the run's writing lanes worked in that are still in its folder
+/// (BRUK-176).
+fn lane_copies(request: &WorkflowRunRequest) -> Vec<String> {
+    let root = request.runtime_root.as_ref().unwrap();
+    let mut copies: Vec<String> = fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_dir())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("lane-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    copies.sort();
+    copies
+}
+
+/// What the run's held report says, once it's held.
+fn held_report(events: &[RunnerEvent]) -> RunHoldReport {
+    events
+        .iter()
+        .find_map(|event| match event {
+            RunnerEvent::RunHeld { report } => Some((**report).clone()),
+            _ => None,
+        })
+        .expect("the run was held")
+}
+
+/// What each lane of the run changed, as the Diff tab shows it: the paths, by lane id.
+fn lane_diffs(events: &[RunnerEvent]) -> Vec<(String, Vec<String>)> {
+    let mut view = WorkflowRunViewData::starting("repo", "Wf", 1);
+    for event in events {
+        apply_runner_event_to_view_data(&mut view, event);
+    }
+    let mut lanes: Vec<(String, Vec<String>)> = view
+        .lane_diffs
+        .iter()
+        .map(|lane| {
+            (
+                lane.lane.clone(),
+                lane.diffs.iter().map(|diff| diff.path.clone()).collect(),
+            )
+        })
+        .collect();
+    lanes.sort();
+    lanes
+}
+
+/// Two lanes that write, each in a copy of its own: what each changes comes into the run's
+/// directory at the join, in lane order.
+fn two_writing_lanes(marks: &Path) -> String {
+    let marks = marks.display();
+    format!(
+        "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: checks
+    name: Checks
+    lanes:
+      - id: docs
+        steps:
+          - {{ kind: shell_command, id: docs, name: Docs, command: \"pwd > '{marks}/docs.pwd'; printf 'hello\\\\n' > docs.md\" }}
+      - id: fmt
+        steps:
+          - {{ kind: shell_command, id: fmt, name: Fmt, command: \"pwd > '{marks}/fmt.pwd'; printf 'export {{ a }};\\\\n' > app.ts\" }}
+  - kind: shell_command
+    id: ship
+    name: Ship
+    command: printf '%s|%s|%s' \"$STATUS\" \"$CHANGES\" \"$LANES\"
+    env:
+      STATUS: \"{{{{ steps.checks.status }}}}\"
+      CHANGES: \"{{{{ steps.checks.lanes.docs.changes }}}}\"
+      LANES: \"{{{{ steps.checks.lanes }}}}\"
+"
+    )
+}
+
+/// Two writing lanes each work in a copy of their own, and what each changed comes into the
+/// run's worktree at the join: the step after the block finds both, and reads what each changed.
+/// The Diff tab shows each lane's changes, and the kept lanes' copies are gone.
 #[test]
-fn a_block_with_a_writing_lane_is_refused_before_any_step() {
+fn two_writing_lanes_merge_into_the_runs_worktree() {
+    let project = Project::new(two_writing_lanes);
+    let events = run_with(project.request.clone(), |_, _| {});
+    assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+    let worktree = project
+        .request
+        .runtime_root
+        .clone()
+        .unwrap()
+        .join("worktree");
+    assert_eq!(
+        fs::read_to_string(worktree.join("docs.md")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("app.ts")).unwrap(),
+        "export { a };\n"
+    );
+    // Each lane ran in a copy of its own, not in the run's worktree.
+    let docs_dir = fs::read_to_string(project.marks.join("docs.pwd")).unwrap();
+    let fmt_dir = fs::read_to_string(project.marks.join("fmt.pwd")).unwrap();
+    assert!(docs_dir.trim().ends_with("lane-checks-docs"), "{docs_dir}");
+    assert!(fmt_dir.trim().ends_with("lane-checks-fmt"), "{fmt_dir}");
+    let shipped = printed(&events, "ship");
+    assert!(
+        shipped.starts_with("ok|1 file changed (+1 \u{2212}0): docs.md|"),
+        "{shipped}"
+    );
+    assert!(
+        shipped.contains("fmt: ok, 1 file changed (+1 \u{2212}1): app.ts"),
+        "{shipped}"
+    );
+    assert_eq!(
+        lane_diffs(&events),
+        [
+            ("docs".to_owned(), vec!["docs.md".to_owned()]),
+            ("fmt".to_owned(), vec!["app.ts".to_owned()]),
+        ]
+    );
+    assert!(lane_copies(&project.request).is_empty());
+    // Nothing was committed, and the worktree's index is as it was.
+    assert_eq!(git(&worktree, &["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(git(&worktree, &["diff", "--cached", "--name-only"]), "");
+}
+
+/// A run in the project's checkout merges its writing lanes' changes into the checkout, leaving
+/// its index and branch alone, and the user's uncommitted work in it as it was.
+#[test]
+fn writing_lanes_merge_into_the_projects_checkout() {
+    let project = Project::new(two_writing_lanes);
+    fs::write(project.repo.join("notes.txt"), "mine\n").unwrap();
+    let mut request = project.request.clone();
+    request.use_isolated_worktrees = false;
+    let events = run_with(request.clone(), |_, _| {});
+    assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+    let repo = &project.repo;
+    assert_eq!(fs::read_to_string(repo.join("docs.md")).unwrap(), "hello\n");
+    assert_eq!(
+        fs::read_to_string(repo.join("app.ts")).unwrap(),
+        "export { a };\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("notes.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(git(repo, &["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(git(repo, &["branch", "--show-current"]), "main");
+    assert_eq!(git(repo, &["diff", "--cached", "--name-only"]), "");
+    assert!(lane_copies(&request).is_empty());
+}
+
+/// Two lanes that change the same line of the same file.
+fn conflicting_lanes(marks: &Path) -> String {
+    let marks = marks.display();
+    format!(
+        "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: checks
+    name: Checks
+    lanes:
+      - id: one
+        steps:
+          - {{ kind: shell_command, id: one, name: One, command: \"printf 'export const a = 1;\\\\n' > app.ts\" }}
+      - id: two
+        steps:
+          - {{ kind: shell_command, id: two, name: Two, command: \"printf 'export const a = 2;\\\\n' > app.ts\" }}
+  - kind: shell_command
+    id: ship
+    name: Ship
+    command: \"printf '%s' \\\"$STATUS\\\" > '{marks}/ship'\"
+    env:
+      STATUS: \"{{{{ steps.checks.status }}}}\"
+"
+    )
+}
+
+/// Runs the conflicting lanes to their hold: the report, and the run's worktree.
+fn held_at_a_conflict(project: &Project) -> (RunHoldReport, PathBuf) {
+    let events = run_with(project.request.clone(), |_, _| {});
+    let (status, error) = finished(&events);
+    assert_eq!(status, RunExecutionState::MergeConflict, "{error:?}");
+    let report = held_report(&events);
+    let worktree = project
+        .request
+        .runtime_root
+        .clone()
+        .unwrap()
+        .join("worktree");
+    (report, worktree)
+}
+
+/// Goes on with the run `report` holds.
+fn resume_from(project: &Project, report: &RunHoldReport) -> Vec<RunnerEvent> {
+    let mut request = project.request.clone();
+    request.resume = report.resume.clone();
+    run_with(request, |_, _| {})
+}
+
+/// Lanes whose changes conflict hold the run as a merge conflict at the block's join: the file
+/// holds conflict markers naming the lanes, the report names the files and lanes, and the step
+/// after the block doesn't run. Resume with the markers still there holds it again; once a person
+/// resolves them, Resume goes on after the block, which gives `ok`.
+#[test]
+fn a_conflict_holds_the_run_until_its_resolved_and_resumed() {
+    let project = Project::new(conflicting_lanes);
+    let (report, worktree) = held_at_a_conflict(&project);
+    assert_eq!(report.state(), RunExecutionState::MergeConflict);
+    let conflict = report.merge_conflict.clone().expect("the conflict");
+    assert_eq!(conflict.block, "Checks");
+    assert_eq!(conflict.lines(), "app.ts (one, two)");
+    assert_eq!(
+        report.hold.cause,
+        "the lanes of parallel block 'Checks' changed app.ts (one, two) in ways that conflict"
+    );
+    let app = fs::read_to_string(worktree.join("app.ts")).unwrap();
+    assert!(app.contains("<<<<<<< one\n"), "{app}");
+    assert!(app.contains(">>>>>>> two\n"), "{app}");
+    assert!(!project.marked("ship"));
+    assert!(lane_copies(&project.request).is_empty());
+
+    // Resume with the markers still there holds it again.
+    let events = resume_from(&project, &report);
+    assert_eq!(finished(&events).0, RunExecutionState::MergeConflict);
+    assert!(!project.marked("ship"));
+    let report = held_report(&events);
+
+    // Once a person resolves them, it goes on.
+    fs::write(worktree.join("app.ts"), "export const a = 3;\n").unwrap();
+    let events = resume_from(&project, &report);
+    assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+    assert_eq!(
+        fs::read_to_string(project.marks.join("ship")).unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("app.ts")).unwrap(),
+        "export const a = 3;\n"
+    );
+}
+
+/// Keep <lane>'s version puts that lane's version of each file it changed in place of the
+/// markers, and Resume goes on after the block.
+#[test]
+fn keeping_a_lanes_version_resolves_the_conflict() {
+    let project = Project::new(conflicting_lanes);
+    let (report, worktree) = held_at_a_conflict(&project);
+    let conflict = report.merge_conflict.clone().unwrap();
+    assert!(keep_lane_version(&conflict, "nope").is_err());
+    assert_eq!(keep_lane_version(&conflict, "two").unwrap(), ["app.ts"]);
+    assert_eq!(
+        fs::read_to_string(worktree.join("app.ts")).unwrap(),
+        "export const a = 2;\n"
+    );
+    assert!(conflicts_left(&conflict).is_empty());
+    let events = resume_from(&project, &report);
+    assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+    assert!(project.marked("ship"));
+}
+
+/// Under `join: first`, only the winner's changes come in; the lane it stopped keeps its copy until
+/// the run ends, which goes once it succeeded.
+#[test]
+fn under_first_only_the_winners_changes_come_in() {
+    let project = Project::new(|marks| {
+        let marks = marks.display();
+        format!(
+            "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: mirrors
+    name: Mirrors
+    join: first
+    lanes:
+      - id: slow
+        steps:
+          - {{ kind: shell_command, id: slow, name: Slow, command: \"echo slow > slow.txt; sleep 5\" }}
+      - id: fast
+        steps:
+          - {{ kind: shell_command, id: fast, name: Fast, command: \"sleep 0.3; echo fast > fast.txt\" }}
+  - {{ kind: shell_command, id: ship, name: Ship, command: \"ls > '{marks}/ship'\" }}
+"
+        )
+    });
+    let events = run_with(project.request.clone(), |_, _| {});
+    assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
+    let listed = fs::read_to_string(project.marks.join("ship")).unwrap();
+    assert!(listed.contains("fast.txt"), "{listed}");
+    assert!(!listed.contains("slow.txt"), "{listed}");
+    assert!(lane_copies(&project.request).is_empty());
+}
+
+/// A block that fails brings no lane's changes in, and its lanes' copies stay until the run ends:
+/// then they go, unless failed runs keep them (Keep failed git worktrees).
+#[test]
+fn a_failed_block_brings_nothing_in_and_its_copies_stay_as_asked() {
+    let yaml = |_: &Path| {
+        "id: wf
+name: Wf
+steps:
+  - kind: parallel
+    id: checks
+    name: Checks
+    on_lane_failure: wait
+    lanes:
+      - id: good
+        steps:
+          - { kind: shell_command, id: good, name: Good, command: \"echo good > good.txt\" }
+      - id: bad
+        steps:
+          - { kind: shell_command, id: bad, name: Bad, command: \"sleep 0.2; echo bad > bad.txt; exit 1\" }
+"
+        .to_owned()
+    };
+    for keep in [false, true] {
+        let project = Project::new(yaml);
+        let mut request = project.request.clone();
+        request.keep_failed_lane_copies = keep;
+        let events = run_with(request.clone(), |_, _| {});
+        let (status, error) = finished(&events);
+        assert_eq!(status, RunExecutionState::Failed);
+        assert!(
+            error
+                .unwrap()
+                .contains("lane 'bad' of parallel block 'Checks' failed"),
+            "keep={keep}"
+        );
+        let worktree = request.runtime_root.clone().unwrap().join("worktree");
+        assert!(!worktree.join("good.txt").exists() && !worktree.join("bad.txt").exists());
+        if keep {
+            assert_eq!(
+                lane_copies(&request),
+                ["lane-checks-bad", "lane-checks-good"]
+            );
+            let kept = request
+                .runtime_root
+                .clone()
+                .unwrap()
+                .join("lane-checks-good");
+            assert_eq!(fs::read_to_string(kept.join("good.txt")).unwrap(), "good\n");
+        } else {
+            assert!(lane_copies(&request).is_empty(), "keep={keep}");
+        }
+    }
+}
+
+/// A run outside git fails at a block with writing lanes, before any of its steps start, saying
+/// why; the steps before it run.
+#[test]
+fn without_git_a_block_with_writing_lanes_fails_before_it_starts() {
     let project = Project::new(|marks| {
         let marks = marks.display();
         format!(
@@ -390,19 +741,25 @@ steps:
     lanes:
       - id: lint
         steps:
-          - {{ kind: shell_command, id: lint, name: Lint, command: \"true\" }}
+          - {{ kind: shell_command, id: lint, name: Lint, command: \"touch '{marks}/lint'\" }}
 "
         )
     });
-    let events = run_with(project.request.clone(), |_, _| {});
+    let plain = project.marks.parent().unwrap().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let mut request = project.request.clone();
+    request.project_root = plain;
+    request.use_isolated_worktrees = false;
+    let events = run_with(request, |_, _| {});
     let (status, error) = finished(&events);
     assert_eq!(status, RunExecutionState::Failed);
     let error = error.unwrap();
     assert!(
-        error.contains("step 'Lint' in parallel block 'Checks' may change the run's files"),
+        error.contains("parallel block 'Checks' has lanes that change files"),
         "{error}"
     );
-    assert!(!project.marked("build"));
+    assert!(error.contains("isn't in a git repository"), "{error}");
+    assert!(project.marked("build") && !project.marked("lint"));
 }
 
 /// An approval gate waiting for a person takes no slot: with one step at once, the other lane's

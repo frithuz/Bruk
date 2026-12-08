@@ -43,7 +43,15 @@
 //! next agent step: its banner names the step and the files and shows how they changed, its Inbox
 //! item says so, and it offers Keep, which goes on with the change, Undo, which puts those files
 //! back as they were before that step and then goes on, and Stop Run, which leaves them as they
-//! are. Keep and Undo are offered once nothing else holds it.
+//! are. Keep and Undo are offered once nothing else holds it. A change a step made in the copy a
+//! parallel block's writing lane works in names the lane, and Keep and Undo act on that copy
+//! (BRUK-176).
+//!
+//! And a run whose parallel block's lanes changed files in ways that conflict, at the block's end
+//! (BRUK-176): its banner names the files and the lanes, and offers Keep <lane>'s version for each
+//! lane that changed one, which puts that lane's version of the files it changed in place, then
+//! goes on; Resume, once people have resolved the conflicts themselves; and Stop Run. Resume with
+//! conflict markers still in a file holds it again, for the files that still have them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -66,6 +74,7 @@ use crate::agent_pages::{refresh_agent_module_status, settle_kept_sign_out};
 use crate::chats::access::{ChatLock, ChatLockAction, FrozenChat, SignInNeeded};
 use crate::inbox::setup::{close_notifications, post_mcp_notifications};
 use crate::inbox::{Inbox, inbox};
+use crate::jobs::spawn_blocking_task;
 use crate::project_settings::project_settings;
 use crate::runs::cleanup::{RunCheckout, run_worktree_goes};
 use crate::runs::history;
@@ -126,7 +135,9 @@ impl HeldRun {
 
     /// Where it is held: before its step, or at it, which going on runs again (Retry Step).
     fn held_at(&self) -> HeldAt {
-        if self.timed_out() {
+        if self.record.merge_conflict.is_some() {
+            HeldAt::MergeConflict
+        } else if self.timed_out() {
             HeldAt::TimedOut
         } else if self.record.signed_out {
             HeldAt::SignedOut
@@ -148,7 +159,9 @@ impl HeldRun {
         let resume = run.record.resume.as_mut();
         let Some((pending, working_dir)) = resume.and_then(|resume| {
             let pending = resume.pending_settings.take()?;
-            Some((pending, resume.working_dir.clone()))
+            // One made in a writing lane's copy is undone there (BRUK-176).
+            let dir = pending.dir_or(&resume.working_dir).to_path_buf();
+            Some((pending, dir))
         }) else {
             return Err(format!(
                 "Run #{} has no change to the agents' settings to keep or undo",
@@ -181,6 +194,26 @@ impl HeldRun {
         let started = self.record.resume.is_some();
         let held_at = self.held_at();
         let retries_step = held_at.retries_step();
+        // A merge conflict waits for people whatever else does: once it's resolved, the run holds
+        // again before a step that can't run.
+        if let Some(conflict) = &self.record.merge_conflict {
+            return HeldRunBanner {
+                run_id: self.saved.id.clone(),
+                state: self.saved.status,
+                message: conflict_message(conflict),
+                action: None,
+                can_resume: true,
+                offers_restart_fresh: false,
+                retries_step: false,
+                settings_diffs: Vec::new(),
+                offers_keep_or_undo: false,
+                keep_lane_versions: conflict
+                    .lanes_in_conflict()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            };
+        }
         match self.locked_step(core) {
             None if let Some(quiet_secs) = self.record.quiet_secs => HeldRunBanner {
                 run_id: self.saved.id.clone(),
@@ -199,6 +232,7 @@ impl HeldRun {
                 retries_step: true,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
+                keep_lane_versions: Vec::new(),
             },
             None if let Some(moved) = &self.record.moved => HeldRunBanner {
                 run_id: self.saved.id.clone(),
@@ -213,6 +247,7 @@ impl HeldRun {
                 retries_step: true,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
+                keep_lane_versions: Vec::new(),
             },
             None if held_at == HeldAt::SignedOut => HeldRunBanner {
                 run_id: self.saved.id.clone(),
@@ -226,6 +261,7 @@ impl HeldRun {
                 retries_step: true,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
+                keep_lane_versions: Vec::new(),
             },
             None if held_at == HeldAt::SettingsChanged => HeldRunBanner {
                 run_id: self.saved.id.clone(),
@@ -242,6 +278,7 @@ impl HeldRun {
                     .map(|pending| pending.change.diffs())
                     .unwrap_or_default(),
                 offers_keep_or_undo: true,
+                keep_lane_versions: Vec::new(),
             },
             None => HeldRunBanner {
                 run_id: self.saved.id.clone(),
@@ -260,6 +297,7 @@ impl HeldRun {
                 retries_step: false,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
+                keep_lane_versions: Vec::new(),
             },
             // A sign-out a step or chat found that the agent's check can't verify stands until
             // people try again, which Retry Step (or Resume) is (BRUK-157).
@@ -274,6 +312,7 @@ impl HeldRun {
                     retries_step,
                     settings_diffs: Vec::new(),
                     offers_keep_or_undo: false,
+                    keep_lane_versions: Vec::new(),
                 }
             }
             Some((step, lock)) => HeldRunBanner {
@@ -290,6 +329,7 @@ impl HeldRun {
                 retries_step,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
+                keep_lane_versions: Vec::new(),
             },
         }
     }
@@ -312,6 +352,7 @@ impl HeldRun {
             HeldAt::SettingsChanged => {
                 format!("Run #{} changed the agents' settings", run.run_number)
             }
+            HeldAt::MergeConflict => format!("Run #{} has a merge conflict", run.run_number),
             HeldAt::Before => format!("Run #{} is {}", run.run_number, state.to_lowercase()),
         };
         let why = run.summary.clone();
@@ -340,6 +381,10 @@ impl HeldRun {
             timeout_footer: match self.held_at() {
                 HeldAt::SettingsChanged => {
                     "Clears once you keep or undo the change, or stop the run.".to_owned()
+                }
+                HeldAt::MergeConflict => {
+                    "Clears once the conflict is resolved and the run goes on, or it's stopped."
+                        .to_owned()
                 }
                 held_at if held_at.retries_step() => {
                     "Clears once the step is retried or the run is stopped.".to_owned()
@@ -370,13 +415,31 @@ enum HeldAt {
     /// Before its step, an agent step, as an earlier step changed the agents' settings, hooks or
     /// rules (BRUK-154).
     SettingsChanged,
+    /// At the end of a parallel block, whose lanes changed files in ways that conflict (BRUK-176).
+    MergeConflict,
 }
 
 impl HeldAt {
     /// Whether going on runs its step again (Retry Step), rather than going on before it.
     fn retries_step(self) -> bool {
-        !matches!(self, Self::Before | Self::SettingsChanged)
+        !matches!(
+            self,
+            Self::Before | Self::SettingsChanged | Self::MergeConflict
+        )
     }
+}
+
+/// What a run held for `conflict` says: the files and the lanes, and what each way out does.
+fn conflict_message(conflict: &factory_workflows::MergeConflict) -> String {
+    let cause = conflict.cause();
+    let mut chars = cause.chars();
+    let cause = chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    });
+    format!(
+        "{cause}. Keep one lane's version of the files it changed, or resolve the conflicts yourself in {}, then Resume: the run goes on after the block.",
+        conflict.dir.display()
+    )
 }
 
 /// What a run held before step `before` for a change to the agents' settings says, naming the
@@ -509,6 +572,9 @@ pub struct HeldRunBanner {
     /// Keep and Undo are offered in place of Resume: the run waits for a change to the agents'
     /// settings, and nothing else holds it.
     pub offers_keep_or_undo: bool,
+    /// For a run held for a merge conflict (BRUK-176): the lanes whose versions of the files that
+    /// conflict it offers to keep (Keep <lane>'s version), by id, in lane order.
+    pub keep_lane_versions: Vec<String>,
 }
 
 /// The runs held before a step, by run id.
@@ -926,8 +992,12 @@ pub fn resume_held_run(run_id: &str) {
         return;
     }
     run.try_kept_sign_outs_again();
+    // One held for a merge conflict goes on once people resolved it (BRUK-176): a step after the
+    // block that can't run holds it again, before that step.
     let locked = core().with_untracked(|core| run.locked_step(core));
-    if let Some((step, lock)) = locked {
+    if held_at != HeldAt::MergeConflict
+        && let Some((step, lock)) = locked
+    {
         let message = held_message(&run.record.before_step.title, &step.title, &lock, held_at);
         shell().update(|shell| shell.status_message = Some(message));
         return;
@@ -945,6 +1015,12 @@ pub fn resume_held_run(run_id: &str) {
     } else {
         ("Resumed", format!("Resumed run #{run_number}"))
     };
+    go_on_with(run, run_id, outcome, status);
+}
+
+/// Goes on with held run `run` (`run_id`): its Inbox item settles as `outcome`, and the window
+/// says `status`; or says why it couldn't.
+fn go_on_with(run: HeldRun, run_id: &str, outcome: &str, status: String) {
     match resume_run(run) {
         Ok(()) => {
             let mut closed = None;
@@ -963,6 +1039,46 @@ pub fn resume_held_run(run_id: &str) {
             shell().update(|shell| shell.status_message = Some(err));
         }
     }
+}
+
+/// Puts lane `lane`'s version of each file it changed that conflicts in place of what the merge
+/// left there, in held run `run_id`, held for a merge conflict at the end of a parallel block, then
+/// goes on with the run (BRUK-176): Keep <lane>'s version. Files that lane didn't change that
+/// still conflict hold it again.
+pub fn keep_held_run_lane_version(run_id: &str, lane: &str) {
+    let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
+        return;
+    };
+    let Some(conflict) = run.record.merge_conflict.as_ref() else {
+        return;
+    };
+    let run_number = run.saved.run_number;
+    match factory_runner::keep_lane_version(conflict, lane) {
+        Ok(files) => log::info!(
+            target: "bruk::workflow",
+            "workflow.run.lane_version_kept run_id={run_id} run_number={run_number} lane={lane} files={}",
+            files.len()
+        ),
+        Err(err) => {
+            log::warn!(
+                target: "bruk::workflow",
+                "workflow.run.lane_version_failed run_id={run_id} lane={lane} err={err}"
+            );
+            shell().update(|shell| {
+                shell.status_message = Some(format!(
+                    "Run #{run_number} couldn't keep {lane}'s version: {err}"
+                ));
+            });
+            return;
+        }
+    }
+    run.try_kept_sign_outs_again();
+    go_on_with(
+        run,
+        run_id,
+        &format!("Kept {lane}'s version"),
+        format!("Kept {lane}'s version and resumed run #{run_number}"),
+    );
 }
 
 /// Goes on with held run `run_id`, held for what a step changed in the agents' settings, hooks or
@@ -1160,6 +1276,7 @@ fn end_held_run(
     let mut closed = None;
     let mut closed_gates = Vec::new();
     let mut worktree_goes = false;
+    let mut keep_failed = true;
     update_app_state(|s| {
         if let Some(db) = s.core.db.as_ref() {
             history::save(db, &run_id, saved.project_id, vec![end]);
@@ -1215,6 +1332,7 @@ fn end_held_run(
         );
         s.dashboard.refresh_dashboard_dataset(s.core, s.chats);
         s.shell.status_message = Some(summary.clone());
+        keep_failed = s.core.preferences.advanced.keep_worktrees_on_failure;
         worktree_goes = may_clean_up
             && run_worktree_goes(
                 RunExecutionState::Stopped,
@@ -1237,6 +1355,17 @@ fn end_held_run(
         }
         // The stopped run starts the next queued issue that can start (BRUK-141).
         crate::work_queue::start_matching_work(&saved.project_name, issue);
+    }
+    // The copies its parallel blocks' writing lanes worked in (BRUK-176) go as a stopped run's
+    // do: unless failed runs keep theirs.
+    let copies = held_lane_copies(&run.record);
+    if may_clean_up && !keep_failed && !copies.is_empty() {
+        Owner::detached().run(|| {
+            spawn(async move {
+                let _ =
+                    spawn_blocking_task(move || factory_runner::remove_lane_copies(&copies)).await;
+            });
+        });
     }
     let checkout = run
         .record
@@ -1274,6 +1403,25 @@ fn end_held_run(
             });
         }
     }
+}
+
+/// The copies of its files a held run's parallel blocks' writing lanes worked in that it keeps
+/// (BRUK-176): those it kept as it was held, and those of the lanes it goes on in.
+fn held_lane_copies(record: &HeldRunRecord) -> Vec<std::path::PathBuf> {
+    let Some(resume) = record.resume.as_ref() else {
+        return Vec::new();
+    };
+    let mut copies = resume.lane_copies.clone();
+    for copy in resume
+        .positions
+        .iter()
+        .flat_map(|position| &position.copies)
+    {
+        if !copies.contains(&copy.dir) {
+            copies.push(copy.dir.clone());
+        }
+    }
+    copies
 }
 
 /// Keeps every run still going told which agents and models can't run a step now, as Bruk's

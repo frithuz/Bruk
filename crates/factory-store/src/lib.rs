@@ -236,8 +236,8 @@ pub use runs::held_back::{
 };
 pub use runs::hold::{
     HeldRunBanner, active_held_run_banner, held_runs_for_project, held_runs_for_workflow,
-    keep_held_run_settings, open_held_run, restart_held_run_fresh, resume_held_run, stop_held_run,
-    undo_held_run_settings, watch_run_access,
+    keep_held_run_lane_version, keep_held_run_settings, open_held_run, restart_held_run_fresh,
+    resume_held_run, stop_held_run, undo_held_run_settings, watch_run_access,
 };
 pub use runs::view::{
     RunStartGate, StartGateReason, active_run_start_gate, active_workflow_run,

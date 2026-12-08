@@ -203,6 +203,7 @@ fn run_state(state: RunExecutionState) -> RunState {
         RunExecutionState::NeedsSignIn => RunState::NeedsSignIn,
         RunExecutionState::TimedOut => RunState::TimedOut,
         RunExecutionState::SettingsChanged => RunState::SettingsChanged,
+        RunExecutionState::MergeConflict => RunState::MergeConflict,
     }
 }
 

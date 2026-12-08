@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -38,13 +38,14 @@ use factory_types::{
 use factory_workflows::{
     definitions::{BrukCatalog, LoopNodeDef, WorkflowDef, WorkflowNodeDef},
     graph::{
-        GraphProblem, NodeId, RegionId, RegionKind, WorkflowDiagram, WorkflowGraph, lane_writer,
-        step_actor_badge,
+        GraphProblem, NodeId, NodeKind, RegionId, RegionKind, WorkflowDiagram, WorkflowGraph,
+        lane_writer, step_actor_badge,
     },
     node_path::NodePath,
     run_hold::{
-        AgentStepRef, GateAnswer, HeldStep, RunPosition, RunResume, StepAgent, StepAgentDefaults,
-        StepSettingsChange, definite_agent_steps, definite_agent_steps_from_start,
+        AgentStepRef, GateAnswer, HeldStep, LaneCopy, MergeConflict, RunPosition, RunResume,
+        StepAgent, StepAgentDefaults, StepSettingsChange, definite_agent_steps,
+        definite_agent_steps_from_start,
     },
     run_status::{RunHold, RunStatusEvent},
     shell_safety::workflow_shell_step_problems,
@@ -58,6 +59,7 @@ use factory_workflows::{
 #[cfg(test)]
 mod agent_module_tests;
 mod git;
+mod lanes;
 #[cfg(test)]
 mod module_step_tests;
 #[cfg(test)]
@@ -67,8 +69,9 @@ mod steps;
 
 pub use git::collect_git_diffs;
 use git::{RunDiffBase, run_git};
-use scheduler::{AttemptStart, Ending, Schedule, Skip, Start, StepEnd};
-use steps::{RunUsageTotals, Step, StepEnv, StepInput, StepOutput, StepResult};
+pub use lanes::{conflicts_left, keep_lane_version, remove_lane_copies};
+use scheduler::{AttemptStart, Ending, LaneMerge, Schedule, Skip, Start, StepEnd};
+use steps::{LaneScope, RunUsageTotals, Step, StepEnv, StepInput, StepOutput, StepResult};
 
 pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, PromptSettled};
 
@@ -79,6 +82,10 @@ const RUN_DIFF_INDEX_FILE: &str = "diff-index";
 /// The folder of a run's runtime directory (`runs/<run_id>`) its isolated worktree is checked
 /// out in.
 pub const RUN_WORKTREE_DIR: &str = "worktree";
+
+/// What the names of the folders of a run's runtime directory its parallel blocks' writing lanes
+/// work in start with (`lane-<block>-<lane>`, BRUK-176).
+pub const LANE_COPY_PREFIX: &str = "lane-";
 
 /// Errors produced by workflow runner setup or execution.
 #[derive(Debug, Error)]
@@ -231,12 +238,20 @@ pub struct RunHeldAt {
     /// agents' settings, hooks or rules (BRUK-154), which the run's resume keeps
     /// ([`RunResume::pending_settings`]) until someone keeps the change or puts those files back.
     pub settings_changed: bool,
+    /// Set when the run is held at the join of the parallel block `before` names, as its lanes'
+    /// changes conflict (BRUK-176): the files and the lanes.
+    pub merge_conflict: Option<MergeConflict>,
 }
 
 impl RunHeldAt {
     /// How a run held here is held.
     pub fn held_as(&self) -> RunHold {
-        held_as(&self.hold, self.quiet, self.settings_changed)
+        held_as(
+            &self.hold,
+            self.quiet,
+            self.settings_changed,
+            self.merge_conflict.is_some(),
+        )
     }
 
     /// The state a run held here takes.
@@ -287,6 +302,10 @@ pub struct RunHoldReport {
     /// Set when the run stopped before the agent step `before` because an earlier step changed the
     /// agents' settings, hooks or rules (BRUK-154): `resume` has the change.
     pub settings_changed: bool,
+    /// Set when the run is held at the join of the parallel block `before` names, as its lanes'
+    /// changes conflict (BRUK-176): the files and the lanes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_conflict: Option<MergeConflict>,
     /// Where it goes on from; `None` when it stopped before it started.
     pub resume: Option<RunResume>,
 }
@@ -294,7 +313,12 @@ pub struct RunHoldReport {
 impl RunHoldReport {
     /// How the run is held.
     pub fn held_as(&self) -> RunHold {
-        held_as(&self.hold, self.quiet, self.settings_changed)
+        held_as(
+            &self.hold,
+            self.quiet,
+            self.settings_changed,
+            self.merge_conflict.is_some(),
+        )
     }
 
     /// The state the run is held in.
@@ -303,11 +327,19 @@ impl RunHoldReport {
     }
 }
 
-/// Timed out when the step went quiet, waiting for its settings change to be kept or undone when
-/// an earlier step changed the agents' settings, and otherwise as the agent hold says.
-fn held_as(hold: &AgentHold, quiet: Option<Duration>, settings_changed: bool) -> RunHold {
+/// Timed out when the step went quiet, a merge conflict when a parallel block's lanes' changes
+/// conflict, waiting for its settings change to be kept or undone when an earlier step changed the
+/// agents' settings, and otherwise as the agent hold says.
+fn held_as(
+    hold: &AgentHold,
+    quiet: Option<Duration>,
+    settings_changed: bool,
+    merge_conflict: bool,
+) -> RunHold {
     if quiet.is_some() {
         RunHold::TimedOut
+    } else if merge_conflict {
+        RunHold::MergeConflict
     } else if settings_changed {
         RunHold::SettingsChanged
     } else {
@@ -380,6 +412,10 @@ pub struct WorkflowRunRequest {
     /// How many steps run at once at most (BRUK-175), besides the approval gates waiting for a
     /// person: the workflow's `max_parallel_steps`, else the project's, else Preferences'.
     pub parallel_steps: usize,
+    /// Whether the copies of the run's files that parallel blocks' writing lanes worked in, and
+    /// whose changes weren't kept, stay once the run fails or is stopped (BRUK-176): Settings ›
+    /// Advanced › Keep failed git worktrees. Once it succeeds, they go.
+    pub keep_failed_lane_copies: bool,
     /// What this crate's tests change about how the run waits ([`TestHooks`]).
     #[cfg(test)]
     pub(crate) test_hooks: TestHooks,
@@ -1250,6 +1286,18 @@ pub enum RunnerEvent {
     DiffUpdated {
         diffs: Vec<DiffFileChange>,
     },
+    /// What a writing lane of a parallel block has changed in its copy of the run's files so far,
+    /// from where its block started (BRUK-176), in place of what it had changed before; once the
+    /// block joins, what it changed in the end.
+    LaneDiffUpdated {
+        /// The block's place in the workflow.
+        block: NodePath,
+        /// Its name.
+        block_name: String,
+        /// The lane's id.
+        lane: String,
+        diffs: Vec<DiffFileChange>,
+    },
     ApprovalRequested {
         gate_id: String,
         step_index: usize,
@@ -1328,17 +1376,30 @@ impl RunnerEvent {
             Self::RunStarted { .. }
             | Self::McpServersReady { .. }
             | Self::DiffUpdated { .. }
+            | Self::LaneDiffUpdated { .. }
             | Self::RunFinished { .. } => None,
         }
     }
 
     /// The event as a run's history keeps it (BRUK-165): whole, transcripts and subagents'
-    /// transcripts included, but for a [`RunnerEvent::DiffUpdated`], whose files keep their paths
-    /// and how many lines each gained and lost, without what changed in them. The run's saved view
-    /// keeps its latest diff, which its worktree and diff base can always give again.
+    /// transcripts included, but for a [`RunnerEvent::DiffUpdated`] or
+    /// [`RunnerEvent::LaneDiffUpdated`], whose files keep their paths and how many lines each
+    /// gained and lost, without what changed in them. The run's saved view keeps its latest diff,
+    /// which its worktree and diff base can always give again, and each lane's.
     pub fn for_history(&self) -> Cow<'_, Self> {
         match self {
             Self::DiffUpdated { diffs } => Cow::Owned(Self::DiffUpdated {
+                diffs: diffs.iter().map(DiffFileChange::without_contents).collect(),
+            }),
+            Self::LaneDiffUpdated {
+                block,
+                block_name,
+                lane,
+                diffs,
+            } => Cow::Owned(Self::LaneDiffUpdated {
+                block: block.clone(),
+                block_name: block_name.clone(),
+                lane: lane.clone(),
                 diffs: diffs.iter().map(DiffFileChange::without_contents).collect(),
             }),
             _ => Cow::Borrowed(self),
@@ -1420,8 +1481,6 @@ pub fn execute_workflow_blocking(
     // from where it stopped works in the checkout it had.
     let checkout = if let Some(problem) = graph.refusal() {
         Err(RunnerError::InvalidWorkflow(problem.clone()))
-    } else if let Some(problem) = writing_lanes(&request, &graph).into_iter().next() {
-        Err(RunnerError::InvalidWorkflow(problem))
     } else if let Some(problem) =
         workflow_shell_step_problems(&request.workflow, Some(&request.catalog))
             .into_iter()
@@ -1510,12 +1569,20 @@ pub fn execute_workflow_blocking(
             control.keep_gate_decision(gate_id, GateDecision::from(answer));
         }
     }
+    // The changes to the agents' settings nobody has kept or undone yet, each where its files are
+    // (BRUK-154, BRUK-176).
+    let pending_settings: BTreeMap<PathBuf, StepSettingsChange> = resume
+        .iter()
+        .flat_map(|resume| resume.pending_settings.iter().chain(&resume.other_settings))
+        .map(|change| (change.dir_or(&working_dir).to_path_buf(), change.clone()))
+        .collect();
     let mut run = GraphRun {
         env: StepEnv {
             request: &request,
             control: control.clone(),
             tx: &tx,
-            working_dir: &working_dir,
+            working_dir: working_dir.clone(),
+            lane: None,
             branch_name: &branch_name,
             is_isolated_worktree,
             diff_base,
@@ -1533,30 +1600,52 @@ pub fn execute_workflow_blocking(
                 }),
         },
         graph: &graph,
+        runtime_root: runtime_root.clone(),
+        writing: writing_lanes(&request, &graph),
         positions: Vec::new(),
         next_step_index: resume.as_ref().map_or(0, |r| r.next_step_index),
-        pending_settings: resume.as_ref().and_then(|r| r.pending_settings.clone()),
+        pending_settings,
+        settings_hold: None,
         last_step: None,
         waiting: Vec::new(),
         ended: Vec::new(),
         running: Vec::new(),
         held: Vec::new(),
         ending: None,
-        window: None,
+        windows: BTreeMap::new(),
+        left_copies: resume
+            .as_ref()
+            .map(|r| r.lane_copies.clone())
+            .unwrap_or_default(),
     };
 
     // Start-of-run AST secret preflight (`9): resolve all required workflow secrets in one batch
     // before step 1 begins. Then the scheduler runs the graph, from its first step, or for a run
     // that goes on, from the positions it was held at, rendering with what its steps gave before.
+    // A run held at a parallel block's join for a merge conflict (BRUK-176) goes on from there once
+    // no conflict is left.
     let result = checkout
         .and_then(|_| preflight_workflow_secrets(&mut run.env))
         .and_then(|()| match resume.as_ref() {
             Some(resume) => {
-                scheduler::resume(&graph, resume.positions.clone()).map_err(RunnerError::Resume)
+                let (conflicts, positions): (Vec<RunPosition>, Vec<RunPosition>) = resume
+                    .positions
+                    .iter()
+                    .cloned()
+                    .partition(|position| position.conflict.is_some());
+                let schedule = if positions.is_empty() && !conflicts.is_empty() {
+                    Ok(Schedule::default())
+                } else {
+                    scheduler::resume(&graph, positions).map_err(RunnerError::Resume)
+                };
+                schedule.map(|schedule| (schedule, conflicts))
             }
-            None => Ok(scheduler::start(&graph, starting_template(&request))),
+            None => Ok((
+                scheduler::start(&graph, starting_template(&request)),
+                Vec::new(),
+            )),
         })
-        .and_then(|schedule| run.run(schedule));
+        .and_then(|(schedule, conflicts)| run.run(schedule, conflicts));
     let steps_executed = run.next_step_index;
     let RunUsageTotals {
         tokens: total_tokens,
@@ -1601,6 +1690,23 @@ pub fn execute_workflow_blocking(
         }
     };
     let status = end_status(&request, end);
+    // The copies of the lanes whose changes weren't kept stay until the run ends (BRUK-176): then
+    // they go once it succeeded, and once it failed or was stopped unless Settings › Advanced ›
+    // Keep failed git worktrees keeps them. A held run keeps them to go on with.
+    let copies = run.copies_left();
+    let copies_go = match status {
+        RunExecutionState::Succeeded => true,
+        RunExecutionState::Failed | RunExecutionState::Stopped => !request.keep_failed_lane_copies,
+        _ => false,
+    };
+    if copies_go && !copies.is_empty() {
+        log::info!(
+            "workflow.lane.copies_removed run_id={} count={}",
+            request.run_id,
+            copies.len()
+        );
+        lanes::remove_lane_copies(&copies);
+    }
 
     match (&status, &error) {
         (RunExecutionState::Failed, Some(err)) => log::error!(
@@ -1635,6 +1741,7 @@ pub fn execute_workflow_blocking(
             signed_out,
             moved,
             settings_changed,
+            merge_conflict,
         } = *at;
         log::info!(
             "workflow.run.held run_id={} state={status:?} before_step={} blocked_step={:?} provider={} model={:?}",
@@ -1644,6 +1751,7 @@ pub fn execute_workflow_blocking(
             blocked.agent.provider.as_str(),
             blocked.agent.model,
         );
+        let (pending_settings, other_settings) = run.settings_to_keep();
         let resume = RunResume {
             working_dir: working_dir.clone(),
             branch_name: branch_name.clone(),
@@ -1659,9 +1767,11 @@ pub fn execute_workflow_blocking(
             cost_unreported,
             elapsed_ms: total_duration_ms,
             held_at_step,
-            pending_settings: run.pending_settings.clone(),
+            pending_settings,
             // Those a gate didn't take yet, as it never opened again before this hold.
             gate_answers: control.kept_gate_answers(),
+            other_settings,
+            lane_copies: std::mem::take(&mut run.left_copies),
         };
         let _ = tx.send(RunnerEvent::RunHeld {
             report: Box::new(RunHoldReport {
@@ -1674,6 +1784,7 @@ pub fn execute_workflow_blocking(
                 signed_out,
                 moved,
                 settings_changed,
+                merge_conflict,
                 resume: Some(resume),
             }),
         });
@@ -1737,6 +1848,7 @@ fn hold_before_start(
         signed_out: false,
         moved: None,
         settings_changed: false,
+        merge_conflict: None,
     }))
 }
 
@@ -1780,6 +1892,7 @@ fn finish_held_before_start(
             signed_out: false,
             moved: None,
             settings_changed: false,
+            merge_conflict: None,
             resume: None,
         }),
     });
@@ -1840,6 +1953,11 @@ fn end_status(request: &WorkflowRunRequest, end: RunStatusEvent) -> RunExecution
 /// step 'Review': Antigravity checked out commit 1a2b3c4 in place of main in a read-only step"`
 /// (where the branch's name is in backticks).
 fn held_summary(held: &RunHeldAt) -> String {
+    // "Merge conflict: the lanes of parallel block 'Checks' changed src/app.ts (lint, test) in
+    // ways that conflict" (BRUK-176).
+    if held.merge_conflict.is_some() {
+        return format!("{}: {}", held.state().label(), held.hold.cause);
+    }
     let place = if held.step_status().is_some() {
         "at"
     } else {
@@ -1917,15 +2035,24 @@ struct GraphRun<'a> {
     env: StepEnv<'a>,
     /// The graph the run's workflow compiled into.
     graph: &'a WorkflowGraph,
+    /// The run's folder, where its writing lanes' copies of its files go (BRUK-176).
+    runtime_root: PathBuf,
+    /// The lanes of the graph's parallel blocks that change the run's files (BRUK-176), each by
+    /// its block and its place: each works in a copy of the files its block works in.
+    writing: BTreeSet<(RegionId, usize)>,
     /// Where a held run is held, to go on from: the steps that held it and the gates that waited
     /// as it was held, each to run again as the same step, then the steps it starts next, then the
     /// lanes that ended.
     positions: Vec<RunPosition>,
     /// The number the next step the run starts takes.
     next_step_index: usize,
-    /// What an agent step changed in the agents' settings that nobody has kept or put back yet
-    /// (BRUK-154): the run stops before its next agent step while there is one.
-    pending_settings: Option<StepSettingsChange>,
+    /// What agent steps changed in the agents' settings that nobody has kept or put back yet
+    /// (BRUK-154), by the directory the changed files are in: the run's, or a writing lane's copy
+    /// (BRUK-176). The run stops before the next agent step that works there, or in a copy of
+    /// it, while there is one.
+    pending_settings: BTreeMap<PathBuf, StepSettingsChange>,
+    /// The directory whose change to the agents' settings holds the run, once one does.
+    settings_hold: Option<PathBuf>,
     /// The number and place in the workflow of the step that ended last, or else started last,
     /// for what the run says as it goes on from it, in that step's transcript: with several steps
     /// running at once (BRUK-175), the one whose end the run goes on from.
@@ -1940,8 +2067,13 @@ struct GraphRun<'a> {
     held: Vec<RunPosition>,
     /// How the run ends once no step runs, once it is ending.
     ending: Option<RunEnding>,
-    /// What the steps that say they don't change the run's files are checked against.
-    window: Option<ReadOnlyWindow>,
+    /// What the steps that say they don't change the run's files are checked against, by the
+    /// directory they work in: the run's, or a writing lane's copy (BRUK-176).
+    windows: BTreeMap<PathBuf, ReadOnlyWindow>,
+    /// The copies of the run's files its writing lanes worked in that are still there (BRUK-176):
+    /// a kept lane's goes once its changes are merged, and the others stay until the run ends,
+    /// stopped lanes' among them.
+    left_copies: Vec<PathBuf>,
 }
 
 /// A step that runs, on a thread of its own (BRUK-175).
@@ -1952,6 +2084,8 @@ struct Running {
     /// An approval gate: waiting for a person, it takes no slot, and a hold coming doesn't wait
     /// for it.
     gate: bool,
+    /// The directory it works in: the run's, or the copy of the writing lane it is in (BRUK-176).
+    dir: PathBuf,
 }
 
 /// What a step's thread gives back once its step has ended.
@@ -2001,10 +2135,15 @@ struct ReadOnlyWindow {
 impl<'a> GraphRun<'a> {
     /// Runs the run's steps from `schedule` on, as the scheduler gives them, each on a thread of
     /// its own, until the run ends, stops or is held. A held run keeps the positions it is held at.
-    fn run(&mut self, schedule: Schedule) -> Result<(), RunnerError> {
+    /// `conflicts` are the joins of parallel blocks a held run was held at for a merge conflict
+    /// (BRUK-176): each goes on after its block once no conflict is left, or holds the run again.
+    fn run(&mut self, schedule: Schedule, conflicts: Vec<RunPosition>) -> Result<(), RunnerError> {
         std::thread::scope(|scope| {
             let (done_tx, done_rx) = mpsc::channel::<Finished<'a>>();
             self.take(schedule);
+            for position in conflicts {
+                self.go_past_conflict(position);
+            }
             loop {
                 if self.env.control.is_stopped() {
                     self.end_as(RunEnding::Stopped);
@@ -2081,36 +2220,51 @@ impl<'a> GraphRun<'a> {
     }
 
     /// Takes where the run goes on, as the scheduler gives it: what it does on the way, the steps
-    /// it starts next and the lanes that ended, then settles the run's parallel blocks.
+    /// it starts next (each in a writing lane with its lane's copy of the run's files, BRUK-176)
+    /// and the lanes that ended, then settles the run's parallel blocks.
     fn take(&mut self, schedule: Schedule) {
         let Schedule {
             attempts,
-            start,
+            mut start,
             end,
             notices,
             skipped,
             ended,
         } = schedule;
-        self.on_the_way(attempts, notices, skipped, end);
+        self.on_the_way(attempts, notices, skipped, end, &start);
+        self.give_copies(&mut start);
         self.waiting.extend(start);
         self.ended.extend(ended);
         self.settle();
     }
 
-    /// Does what the run does on its way somewhere: says `notices`, begins loop attempts, says
-    /// which steps it skipped, and ends as `end` says, if it does.
+    /// Does what the run does on its way somewhere: says `notices`, begins loop attempts (in the
+    /// directory the steps of `start` in them work in), says which steps it skipped, and ends as
+    /// `end` says, if it does.
     fn on_the_way(
         &mut self,
         attempts: Vec<AttemptStart>,
         notices: Vec<String>,
         skipped: Vec<Skip>,
         end: Option<Ending>,
+        start: &[Start],
     ) {
         for notice in notices {
             self.notice_in_last_step(self.env.redactor.redact(&notice));
         }
         for attempt in attempts {
-            if let Err(error) = self.begin_attempt(attempt) {
+            let dir = start
+                .iter()
+                .find(|start| {
+                    self.graph
+                        .regions_around(start.node)
+                        .contains(&attempt.region)
+                })
+                .map_or_else(
+                    || self.env.working_dir.clone(),
+                    |start| self.dir_of(&start.position),
+                );
+            if let Err(error) = self.begin_attempt(attempt, &dir) {
                 self.end_with(error);
             }
         }
@@ -2128,7 +2282,18 @@ impl<'a> GraphRun<'a> {
     /// another lane's end stops, and goes on from each block whose lanes have all ended.
     fn settle(&mut self) {
         let running: Vec<NodeId> = self.running.iter().map(|step| step.node).collect();
-        let settled = scheduler::settle(self.graph, &mut self.ended, &mut self.waiting, &running);
+        let graph = self.graph;
+        let mut ended = std::mem::take(&mut self.ended);
+        let mut waiting = std::mem::take(&mut self.waiting);
+        let settled = scheduler::settle(
+            graph,
+            &mut ended,
+            &mut waiting,
+            &running,
+            &mut |block, lanes, kept| self.merge_lanes(block, lanes, kept),
+        );
+        self.ended = ended;
+        self.waiting = waiting;
         for node in settled.stop {
             for step in self.running.iter().filter(|step| step.node == node) {
                 log::info!(
@@ -2148,7 +2313,12 @@ impl<'a> GraphRun<'a> {
                 end,
                 ..
             } = joined;
-            self.on_the_way(attempts, notices, skipped, end);
+            self.on_the_way(attempts, notices, skipped, end, &[]);
+        }
+        for position in settled.held {
+            if let Some(conflict) = position.conflict.clone() {
+                self.hold_at_conflict(position, conflict);
+            }
         }
     }
 
@@ -2214,10 +2384,12 @@ impl<'a> GraphRun<'a> {
             }
             _ => {}
         }
-        if let Err(error) = self
-            .hold_before_step(node, step)
-            .and_then(|()| self.hold_for_settings(node, step))
-        {
+        if let Err(error) = self.hold_before_step(node, step) {
+            self.waiting.push(Start { node, position });
+            self.end_with(error);
+            return;
+        }
+        if let Err(error) = self.hold_for_settings(node, step, &position) {
             self.waiting.push(Start { node, position });
             self.end_with(error);
             return;
@@ -2236,10 +2408,23 @@ impl<'a> GraphRun<'a> {
             None => (None, None),
         };
         let gate = matches!(step, WorkflowNodeDef::ApprovalGate(_));
+        let dir = self.dir_of(&position);
         if !gate {
-            self.open_window(step, index);
+            self.open_window(step, index, &dir);
         }
         let mut env = self.env.fork(self.env.control.for_step(index));
+        // A step in a writing lane works in its lane's copy, and its live diff is the lane's
+        // (BRUK-176).
+        if let Some(copy) = position.copies.last() {
+            env.working_dir = copy.dir.clone();
+            env.diff_base.scratch_index = self.scratch(&copy.dir, "diff-index");
+            env.lane = Some(LaneScope {
+                block: copy.block.clone(),
+                block_name: self.block_name(&copy.block),
+                lane: copy.lane.clone(),
+                start: copy.start.clone(),
+            });
+        }
         let template = position.scope().clone();
         let done_tx = done_tx.clone();
         scope.spawn(move || {
@@ -2260,6 +2445,7 @@ impl<'a> GraphRun<'a> {
             node,
             position,
             gate,
+            dir,
         });
         self.clear_secrets_at_gates();
     }
@@ -2277,7 +2463,10 @@ impl<'a> GraphRun<'a> {
             .position(|step| step.index == index)
             .expect("a step that ended was running");
         let Running {
-            node, mut position, ..
+            node,
+            mut position,
+            dir,
+            ..
         } = self.running.remove(at);
         self.env.absorb(env);
         let StepResult {
@@ -2291,10 +2480,16 @@ impl<'a> GraphRun<'a> {
                 std::panic::resume_unwind(panic);
             }
         };
-        if let Some(change) = settings_change {
-            self.keep_settings_change(change);
+        if let Some(mut change) = settings_change {
+            // One made in a writing lane's copy names the lane, and its Keep and Undo act there
+            // (BRUK-176).
+            if let Some(copy) = position.copies.last() {
+                change.lane = Some(copy.lane.clone());
+                change.dir = Some(copy.dir.clone());
+            }
+            self.keep_settings_change(change, dir.clone());
         }
-        let outcome = self.close_window(index, node, outcome);
+        let outcome = self.close_window(index, node, &dir, outcome);
         // What the run says as it goes on from here goes in this step's transcript.
         self.last_step = Some((index, self.graph.node(node).path.clone()));
         let done_with = matches!(self.ending, Some(RunEnding::Failed(_) | RunEnding::Stopped))
@@ -2358,11 +2553,12 @@ impl<'a> GraphRun<'a> {
         }
     }
 
-    /// Opens the run's read-only check as `step`, numbered `index`, starts, if it says it doesn't
-    /// change the run's files and none is open; takes the step into the one that is open.
-    fn open_window(&mut self, step: &WorkflowNodeDef, index: usize) {
+    /// Opens the read-only check of `dir`, the directory `step`, numbered `index`, works in, as
+    /// the step starts, if it says it doesn't change the run's files and none is open there; takes
+    /// the step into the one that is open. Each writing lane's copy has its own (BRUK-176).
+    fn open_window(&mut self, step: &WorkflowNodeDef, index: usize, dir: &Path) {
         let shell = matches!(step, WorkflowNodeDef::ShellCommand(_));
-        if let Some(window) = &mut self.window {
+        if let Some(window) = self.windows.get_mut(dir) {
             window.steps.push((index, step.name().to_owned(), shell));
             window.running.push(index);
             return;
@@ -2370,10 +2566,14 @@ impl<'a> GraphRun<'a> {
         if !self.says_it_doesnt_write(step) {
             return;
         }
-        let snapshot = factory_modules::workspace_snapshot(self.env.working_dir).ok();
+        let snapshot = factory_modules::workspace_snapshot(dir).ok();
         let mut steps = Vec::new();
         let mut running = Vec::new();
-        for other in self.running.iter().filter(|other| !other.gate) {
+        for other in self
+            .running
+            .iter()
+            .filter(|other| !other.gate && other.dir == dir)
+        {
             if let Some(other_step) = self.graph.node(other.node).step() {
                 steps.push((
                     other.index,
@@ -2385,11 +2585,14 @@ impl<'a> GraphRun<'a> {
         }
         steps.push((index, step.name().to_owned(), shell));
         running.push(index);
-        self.window = Some(ReadOnlyWindow {
-            snapshot,
-            steps,
-            running,
-        });
+        self.windows.insert(
+            dir.to_path_buf(),
+            ReadOnlyWindow {
+                snapshot,
+                steps,
+                running,
+            },
+        );
     }
 
     /// Whether `step` says it doesn't change the run's files: a shell step with `writes: false`,
@@ -2412,9 +2615,10 @@ impl<'a> GraphRun<'a> {
         &mut self,
         index: usize,
         node: NodeId,
+        dir: &Path,
         outcome: Result<StepOutput, RunnerError>,
     ) -> Result<StepOutput, RunnerError> {
-        let Some(window) = &mut self.window else {
+        let Some(window) = self.windows.get_mut(dir) else {
             return outcome;
         };
         window.running.retain(|&running| running != index);
@@ -2434,7 +2638,7 @@ impl<'a> GraphRun<'a> {
         if !window.running.is_empty() {
             return outcome;
         }
-        let Some(window) = self.window.take() else {
+        let Some(window) = self.windows.remove(dir) else {
             return outcome;
         };
         let Some(snapshot) = window.snapshot else {
@@ -2507,6 +2711,7 @@ impl<'a> GraphRun<'a> {
                 signed_out: false,
                 moved: Some(moved),
                 settings_changed: false,
+                merge_conflict: None,
             })));
         }
         match outcome {
@@ -2521,6 +2726,387 @@ impl<'a> GraphRun<'a> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// The directory the step at `position` works in: the copy of the innermost writing lane it is
+    /// in (BRUK-176), else the run's.
+    fn dir_of(&self, position: &RunPosition) -> PathBuf {
+        position
+            .copies
+            .last()
+            .map_or_else(|| self.env.working_dir.clone(), |copy| copy.dir.clone())
+    }
+
+    /// Where the run keeps the scratch file `what` (`diff-index`) for the directory `dir`, in its
+    /// folder.
+    fn scratch(&self, dir: &Path, what: &str) -> PathBuf {
+        let name = dir
+            .file_name()
+            .map_or_else(|| "run".into(), |name| name.to_string_lossy());
+        self.runtime_root.join(format!("{name}.{what}"))
+    }
+
+    /// The name of the parallel block at `block`, as the workflow has it.
+    fn block_name(&self, block: &NodePath) -> String {
+        self.graph
+            .node_at(block)
+            .and_then(|node| match self.graph.node(node).kind {
+                NodeKind::Fork(region) | NodeKind::Join(region) => self.graph.parallel_def(region),
+                _ => None,
+            })
+            .map_or_else(|| block.to_string(), |def| def.name.clone())
+    }
+
+    /// Where the copy for lane `lane` of the parallel block `block` (by id) goes, in the run's
+    /// folder beside its worktree: `lane-<block>-<lane>`, or `-2`, `-3`, … after it once that's
+    /// taken by a copy the run keeps.
+    fn copy_dir(&self, block: &str, lane: &str) -> PathBuf {
+        let wanted = format!("{LANE_COPY_PREFIX}{block}-{lane}");
+        std::iter::once(wanted.clone())
+            .chain((2..).map(|n| format!("{wanted}-{n}")))
+            .map(|name| self.runtime_root.join(name))
+            .find(|dir| !dir.exists())
+            .expect("some name is free")
+    }
+
+    /// Gives each step of `start` in a writing lane of a parallel block the lane's copy of the
+    /// run's files, when its position has none yet (BRUK-176): made of the directory the block
+    /// works in, as it starts. The lanes of a block start together, from one tree of it, and the
+    /// steps of the lanes of a block inside a writing lane share that lane's copy. A block whose
+    /// lanes can't get theirs (outside git, say) fails the run before any of its steps start,
+    /// saying why.
+    fn give_copies(&mut self, start: &mut Vec<Start>) {
+        let graph = self.graph;
+        let mut made: Vec<(PathBuf, LaneCopy)> = Vec::new();
+        let mut trees: BTreeMap<(NodePath, PathBuf), String> = BTreeMap::new();
+        let mut failed = None;
+        'starts: for item in start.iter_mut() {
+            for (block, lane) in graph.lanes_around(item.node) {
+                if !self.writing.contains(&(block, lane)) {
+                    continue;
+                }
+                let Some(def) = graph.parallel_def(block) else {
+                    continue;
+                };
+                let Some(lane_id) = def.lanes.get(lane).map(|lane| lane.id.clone()) else {
+                    continue;
+                };
+                let block_path = graph.region(block).path.clone();
+                let has = |copy: &LaneCopy| copy.block == block_path && copy.lane == lane_id;
+                if item.position.copies.iter().any(has) {
+                    continue;
+                }
+                let parent = self.dir_of(&item.position);
+                if let Some((_, copy)) = made.iter().find(|(of, copy)| *of == parent && has(copy)) {
+                    item.position.copies.push(copy.clone());
+                    continue;
+                }
+                let key = (block_path.clone(), parent.clone());
+                let tree = match trees.get(&key) {
+                    Some(tree) => tree.clone(),
+                    None => {
+                        let taken = match lanes::needs_git(&parent) {
+                            Some(why) => Err(format!(
+                                "parallel block '{}' has lanes that change files, which each work in a copy of the run's files, and that takes git: {why}",
+                                def.name
+                            )),
+                            None => lanes::tree_of(&parent, &self.scratch(&parent, "start-index"), &[])
+                                .map_err(|err| format!(
+                                    "parallel block '{}' couldn't take the run's files as they are for its lanes: {err}",
+                                    def.name
+                                )),
+                        };
+                        match taken {
+                            Ok(tree) => {
+                                trees.insert(key, tree.clone());
+                                tree
+                            }
+                            Err(reason) => {
+                                failed = Some((block, reason));
+                                break 'starts;
+                            }
+                        }
+                    }
+                };
+                let at = self.copy_dir(&def.id, &lane_id);
+                let scratch = self.scratch(&at, "index");
+                match lanes::make_copy(&parent, &at, &tree, &block_path, &lane_id, &scratch) {
+                    Ok(copy) => {
+                        log::info!(
+                            "workflow.lane.copy_made run_id={} block={block_path} lane={lane_id} dir={} checked_out={} links={}",
+                            self.env.request.run_id,
+                            copy.dir.display(),
+                            copy.checked_out,
+                            copy.links.len(),
+                        );
+                        if !self.left_copies.contains(&copy.dir) {
+                            self.left_copies.push(copy.dir.clone());
+                        }
+                        made.push((parent, copy.clone()));
+                        item.position.copies.push(copy);
+                    }
+                    Err(err) => {
+                        failed = Some((
+                            block,
+                            format!(
+                                "couldn't make a copy of the run's files for lane '{lane_id}' of parallel block '{}': {err}",
+                                def.name
+                            ),
+                        ));
+                        break 'starts;
+                    }
+                }
+            }
+        }
+        if let Some((block, reason)) = failed {
+            log::warn!(
+                "workflow.lane.copy_failed run_id={} block={} reason={reason}",
+                self.env.request.run_id,
+                graph.region(block).path,
+            );
+            start.retain(|item| graph.lane_of(item.node, block).is_none());
+            self.end_with(RunnerError::Process(reason));
+        }
+    }
+
+    /// Brings in the changes of the lanes of the parallel block of `block` that its join keeps
+    /// (`kept`, by place), its lanes having ended (`lanes`, in lane order), as [`scheduler::settle`]
+    /// asks (BRUK-176): takes what each writing lane changed in its copy, which the Diff tab keeps
+    /// showing, merges the kept lanes' changes into the directory the block works in, in lane
+    /// order, and lets their copies go. A kept lane's change to the agents' settings that nobody
+    /// has kept or undone comes along, to hold the run before its next agent step after the
+    /// block; a lane that isn't kept brings nothing in, and its copy stays until the run ends.
+    fn merge_lanes(&mut self, block: RegionId, lanes: &[RunPosition], kept: &[usize]) -> LaneMerge {
+        let graph = self.graph;
+        let mut merge = LaneMerge::default();
+        let Some(def) = graph.parallel_def(block) else {
+            return merge;
+        };
+        let block_path = graph.region(block).path.clone();
+        let parent = lanes
+            .first()
+            .and_then(|position| {
+                position
+                    .copies
+                    .iter()
+                    .rfind(|copy| copy.block != block_path)
+                    .map(|copy| copy.dir.clone())
+            })
+            .unwrap_or_else(|| self.env.working_dir.clone());
+        let mut taken = Vec::new();
+        for (at, (lane, position)) in def.lanes.iter().zip(lanes).enumerate() {
+            let copy = position
+                .copies
+                .last()
+                .filter(|copy| copy.block == block_path)
+                .cloned();
+            let Some(copy) = copy else {
+                merge.changes.push(lanes::NO_CHANGES.to_owned());
+                merge.diffs.push(String::new());
+                taken.push(None);
+                continue;
+            };
+            let changes = lanes::tree_of(&copy.dir, &self.scratch(&copy.dir, "index"), &copy.links)
+                .and_then(|tree| {
+                    lanes::changes_between(&copy.dir, &copy.start, &tree)
+                        .map(|changes| (tree, changes))
+                });
+            match changes {
+                Ok((tree, changes)) => {
+                    let mut files = changes.files.clone();
+                    self.env.redactor.redact_diffs(&mut files);
+                    let _ = self.env.tx.send(RunnerEvent::LaneDiffUpdated {
+                        block: block_path.clone(),
+                        block_name: def.name.clone(),
+                        lane: lane.id.clone(),
+                        diffs: files,
+                    });
+                    merge.changes.push(changes.summary.clone());
+                    merge.diffs.push(changes.diff.clone());
+                    taken.push(Some((copy, tree, changes)));
+                }
+                Err(err) => {
+                    log::warn!(
+                        "workflow.lane.changes_failed run_id={} block={block_path} lane={} err={err}",
+                        self.env.request.run_id,
+                        lane.id,
+                    );
+                    if kept.contains(&at) {
+                        merge.error.get_or_insert(format!(
+                            "couldn't take what lane '{}' changed: {err}",
+                            lane.id
+                        ));
+                    }
+                    merge.changes.push(lanes::NO_CHANGES.to_owned());
+                    merge.diffs.push(String::new());
+                    self.pending_settings.remove(&copy.dir);
+                    taken.push(None);
+                }
+            }
+        }
+        let keeps: Vec<lanes::KeptLane<'_>> = kept
+            .iter()
+            .filter_map(|&at| {
+                let (copy, tree, changes) = taken.get(at)?.as_ref()?;
+                Some(lanes::KeptLane {
+                    lane: &copy.lane,
+                    tree,
+                    paths: &changes.paths,
+                })
+            })
+            .collect();
+        let start = kept.iter().find_map(|&at| {
+            taken
+                .get(at)?
+                .as_ref()
+                .map(|(copy, _, _)| copy.start.clone())
+        });
+        if merge.error.is_none()
+            && let Some(start) = start
+        {
+            let merged = lanes::merge_into(
+                &parent,
+                &start,
+                &keeps,
+                &def.name,
+                &self.scratch(&parent, "merge-index"),
+                &self.runtime_root.join("merge-files"),
+            );
+            match merged {
+                Ok(conflict) => merge.conflict = conflict,
+                Err(err) => merge.error = Some(err),
+            }
+        }
+        log::info!(
+            "workflow.lane.joined run_id={} block={block_path} kept={:?} conflict={} error={:?}",
+            self.env.request.run_id,
+            keeps.iter().map(|lane| lane.lane).collect::<Vec<_>>(),
+            merge.conflict.is_some(),
+            merge.error,
+        );
+        drop(keeps);
+        let merged_in = merge.error.is_none();
+        for (at, entry) in taken.into_iter().enumerate() {
+            let Some((copy, _, _)) = entry else {
+                continue;
+            };
+            let change = self.pending_settings.remove(&copy.dir);
+            if merged_in && kept.contains(&at) {
+                if let Some(mut change) = change {
+                    change.dir = (parent != self.env.working_dir).then(|| parent.clone());
+                    self.keep_settings_change(change, parent.clone());
+                }
+                lanes::remove_copy(&copy.dir);
+                self.left_copies.retain(|dir| *dir != copy.dir);
+            }
+        }
+        merge
+    }
+
+    /// Goes on from the join of a parallel block a held run was held at for a merge conflict
+    /// (BRUK-176): after the block, once no file holds conflict markers any more; else the run is
+    /// held there again, for the files that still do.
+    fn go_past_conflict(&mut self, mut position: RunPosition) {
+        let Some(conflict) = position.conflict.as_mut() else {
+            return;
+        };
+        let left = lanes::conflicts_left(conflict);
+        log::info!(
+            "workflow.lane.conflict_checked run_id={} block={:?} left={}",
+            self.env.request.run_id,
+            conflict.block,
+            left.len(),
+        );
+        if left.is_empty() {
+            self.take(scheduler::past_conflict(self.graph, position));
+            return;
+        }
+        conflict.files = left;
+        let conflict = conflict.clone();
+        self.hold_at_conflict(position, conflict);
+    }
+
+    /// Holds the run at the join of a parallel block (`position`), as its lanes' changes conflict
+    /// (BRUK-176), as a merge conflict: the steps that run finish the step they're on.
+    fn hold_at_conflict(&mut self, position: RunPosition, conflict: MergeConflict) {
+        let graph = self.graph;
+        let block = graph
+            .node_at(&position.node)
+            .and_then(|node| match graph.node(node).kind {
+                NodeKind::Fork(block) | NodeKind::Join(block) => Some(block),
+                _ => None,
+            });
+        let (step_id, ahead) = match block
+            .and_then(|block| Some((graph.parallel_def(block)?, graph.fork_and_join(block)?)))
+        {
+            Some((def, (_, join))) => (
+                def.id.clone(),
+                definite_agent_steps(graph, join, agent_defaults(self.env.request)),
+            ),
+            None => (String::new(), Vec::new()),
+        };
+        let cause = conflict.cause();
+        log::info!(
+            "workflow.run.merge_conflict run_id={} block={:?} files={:?}",
+            self.env.request.run_id,
+            conflict.block,
+            conflict.paths(),
+        );
+        self.notice_in_last_step(format!(
+            "{}{}: the run waits for you.",
+            cause[..1].to_uppercase(),
+            &cause[1..]
+        ));
+        let held = RunHeldAt {
+            before: HeldStep {
+                index: self.next_step_index,
+                title: conflict.block.clone(),
+                path: position.node.clone(),
+            },
+            blocked: AgentStepRef {
+                step_id,
+                title: conflict.block.clone(),
+                agent: StepAgent {
+                    provider: self.env.request.default_provider.clone(),
+                    model: None,
+                },
+            },
+            hold: AgentHold {
+                needs_sign_in: false,
+                cause,
+            },
+            ahead,
+            quiet: None,
+            quiet_subagents: Vec::new(),
+            signed_out: false,
+            moved: None,
+            settings_changed: false,
+            merge_conflict: Some(conflict),
+        };
+        self.held.push(position);
+        self.end_as(RunEnding::Held(Box::new(held)));
+    }
+
+    /// The copies of the run's files its writing lanes worked in that are still there (BRUK-176),
+    /// with those of the positions it holds, which a held run going on brings back.
+    fn copies_left(&self) -> Vec<PathBuf> {
+        let mut copies = self.left_copies.clone();
+        let positions = self
+            .waiting
+            .iter()
+            .map(|start| &start.position)
+            .chain(self.running.iter().map(|step| &step.position))
+            .chain(&self.ended)
+            .chain(&self.held)
+            .chain(&self.positions);
+        for position in positions {
+            for copy in &position.copies {
+                if !copies.contains(&copy.dir) {
+                    copies.push(copy.dir.clone());
+                }
+            }
+        }
+        copies
     }
 
     /// The agent steps the run will definitely reach from `node` on, `node`'s own included.
@@ -2572,15 +3158,30 @@ impl<'a> GraphRun<'a> {
             signed_out: false,
             moved: None,
             settings_changed: false,
+            merge_conflict: None,
         })))
     }
 
-    /// Stops the run before agent step `step`, at `node`, while what an earlier step changed in the
-    /// agents' settings, hooks or rules waits for someone to keep it or put those files back
-    /// (BRUK-154), so no later session loads it before a person has agreed to it. Steps of other
-    /// kinds run.
-    fn hold_for_settings(&self, node: NodeId, step: &WorkflowNodeDef) -> Result<(), RunnerError> {
-        let (WorkflowNodeDef::AgentTask(step), Some(pending)) = (step, &self.pending_settings)
+    /// Stops the run before agent step `step`, at `node` and `position`, while what an earlier
+    /// step changed in the agents' settings, hooks or rules where it works waits for someone to
+    /// keep it or put those files back (BRUK-154), so no later session loads it before a person has
+    /// agreed to it: a change in the run's directory, or in the copy of a writing lane it is in,
+    /// which its own copy has too (BRUK-176). Steps of other kinds run, as do agent steps of other
+    /// lanes. The run keeps the directory whose change holds it.
+    fn hold_for_settings(
+        &mut self,
+        node: NodeId,
+        step: &WorkflowNodeDef,
+        position: &RunPosition,
+    ) -> Result<(), RunnerError> {
+        let WorkflowNodeDef::AgentTask(step) = step else {
+            return Ok(());
+        };
+        let dirs = std::iter::once(&self.env.working_dir)
+            .chain(position.copies.iter().map(|copy| &copy.dir));
+        let Some((dir, cause)) = dirs
+            .filter_map(|dir| Some((dir.clone(), self.pending_settings.get(dir)?.cause())))
+            .next_back()
         else {
             return Ok(());
         };
@@ -2595,7 +3196,7 @@ impl<'a> GraphRun<'a> {
                     model: None,
                 },
             });
-        Err(RunnerError::Held(Box::new(RunHeldAt {
+        let held = RunnerError::Held(Box::new(RunHeldAt {
             before: HeldStep {
                 index: self.next_step_index,
                 title: step.name.clone(),
@@ -2604,7 +3205,7 @@ impl<'a> GraphRun<'a> {
             blocked,
             hold: AgentHold {
                 needs_sign_in: false,
-                cause: pending.cause(),
+                cause,
             },
             ahead: self.agent_steps_ahead(node),
             quiet: None,
@@ -2612,16 +3213,34 @@ impl<'a> GraphRun<'a> {
             signed_out: false,
             moved: None,
             settings_changed: true,
-        })))
+            merge_conflict: None,
+        }));
+        self.settings_hold = Some(dir);
+        Err(held)
     }
 
-    /// Keeps what a step changed in the agents' settings, hooks or rules with what earlier steps
-    /// changed that nobody has kept or put back yet (BRUK-154).
-    fn keep_settings_change(&mut self, change: StepSettingsChange) {
-        match &mut self.pending_settings {
-            Some(pending) => pending.change.merge(change.change, self.env.working_dir),
-            None => self.pending_settings = Some(change),
+    /// Keeps what a step changed in the agents' settings, hooks or rules in `dir` with what
+    /// earlier steps changed there that nobody has kept or put back yet (BRUK-154).
+    fn keep_settings_change(&mut self, change: StepSettingsChange, dir: PathBuf) {
+        match self.pending_settings.get_mut(&dir) {
+            Some(pending) => pending.change.merge(change.change, &dir),
+            None => {
+                self.pending_settings.insert(dir, change);
+            }
         }
+    }
+
+    /// The changes to the agents' settings nobody has kept or undone, as a held run keeps them:
+    /// the one that holds it (else the run's directory's, else any), and the others (BRUK-176).
+    fn settings_to_keep(&mut self) -> (Option<StepSettingsChange>, Vec<StepSettingsChange>) {
+        let mut pending = std::mem::take(&mut self.pending_settings);
+        let first = self
+            .settings_hold
+            .as_ref()
+            .and_then(|dir| pending.remove(dir))
+            .or_else(|| pending.remove(&self.env.working_dir))
+            .or_else(|| pending.pop_first().map(|(_, change)| change));
+        (first, pending.into_values().collect())
     }
 
     /// Says the step `skip` names is skipped, as the branch it is in took another case
@@ -2660,8 +3279,9 @@ impl<'a> GraphRun<'a> {
     }
 
     /// Begins a loop's attempt from its second, as `start` says: waits the loop's `wait_between`
-    /// first, and puts the run's worktree back for a loop that discards its attempts' changes.
-    fn begin_attempt(&self, start: AttemptStart) -> Result<(), RunnerError> {
+    /// first, and puts `dir`, where its steps work, back for a loop that discards its attempts'
+    /// changes.
+    fn begin_attempt(&self, start: AttemptStart, dir: &Path) -> Result<(), RunnerError> {
         if self.env.control.is_stopped() {
             return Err(RunnerError::Stopped);
         }
@@ -2671,7 +3291,7 @@ impl<'a> GraphRun<'a> {
         };
         self.wait_before_attempt(def, &region.path, start.attempt)?;
         if def.discard_file_changes {
-            self.discard_attempt_changes(def, start.attempt);
+            self.discard_attempt_changes(def, start.attempt, dir);
         }
         Ok(())
     }
@@ -2726,12 +3346,13 @@ impl<'a> GraphRun<'a> {
         self.env.control.wait_unless_stopped(wait)
     }
 
-    /// Puts the run's worktree back to its last commit before a loop's next attempt, for a loop
-    /// that discards file changes between attempts. A run without a worktree of its own works in
-    /// the project's checkout, where the changes may be the user's own, so nothing is discarded
-    /// there: the previous attempt's last step says so instead.
-    fn discard_attempt_changes(&self, lp: &LoopNodeDef, attempt: u32) {
-        if !self.env.is_isolated_worktree {
+    /// Puts `dir`, the run's worktree or a writing lane's copy of it (BRUK-176), back to its last
+    /// commit before a loop's next attempt, for a loop that discards file changes between
+    /// attempts. A run without a worktree of its own works in the project's checkout, where the
+    /// changes may be the user's own, so nothing is discarded there: the previous attempt's last
+    /// step says so instead. A lane's copy is Bruk's own, so it is put back either way.
+    fn discard_attempt_changes(&self, lp: &LoopNodeDef, attempt: u32, dir: &Path) {
+        if !self.env.is_isolated_worktree && dir == self.env.working_dir {
             log::warn!(
                 "workflow.loop.discard_refused run_id={} loop={} attempt={attempt} reason=not_isolated",
                 self.env.request.run_id,
@@ -2745,10 +3366,10 @@ impl<'a> GraphRun<'a> {
             ));
             return;
         }
-        if !self.env.working_dir.join(".git").exists() {
+        if !dir.join(".git").exists() {
             return;
         }
-        if let Err(err) = run_git(self.env.working_dir, &["checkout", "--", "."]) {
+        if let Err(err) = run_git(dir, &["checkout", "--", "."]) {
             log::warn!(
                 "workflow.loop.discard_failed run_id={} loop={} attempt={attempt} err={err}",
                 self.env.request.run_id,
@@ -2758,15 +3379,18 @@ impl<'a> GraphRun<'a> {
     }
 }
 
-/// The steps in `graph`'s parallel blocks' lanes that may change the run's files (BRUK-175), which
-/// lanes can't have until they can work on copies of the run's files (BRUK-176): agent steps whose
-/// sandbox isn't read-only (the project's, for an agent that doesn't set one), shell steps without
-/// `writes: false`, and module steps whose type writes.
-fn writing_lanes(request: &WorkflowRunRequest, graph: &WorkflowGraph) -> Vec<GraphProblem> {
+/// The lanes of `graph`'s parallel blocks that may change the run's files, each of which works in
+/// a copy of them (BRUK-176): those with an agent step whose sandbox isn't read-only (the
+/// project's, for an agent that doesn't set one), a shell step without `writes: false`, or a
+/// module step whose type writes, and each lane around one.
+fn writing_lanes(
+    request: &WorkflowRunRequest,
+    graph: &WorkflowGraph,
+) -> BTreeSet<(RegionId, usize)> {
     let module_writes = |step: &factory_workflows::definitions::ModuleStepDef| {
         request.agent_modules.step_type_writes(&step.uses)
     };
-    graph.lane_writers(|step| {
+    graph.writing_lanes(|step| {
         lane_writer(
             step,
             &request.catalog,
@@ -3552,6 +4176,12 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         RunnerEvent::DiffUpdated { diffs } => {
             view.diffs = diffs.clone();
         }
+        RunnerEvent::LaneDiffUpdated {
+            block,
+            block_name,
+            lane,
+            diffs,
+        } => view.set_lane_diff(block, block_name, lane, diffs.clone()),
         RunnerEvent::ApprovalRequested {
             step_index,
             prompt,
@@ -3965,6 +4595,7 @@ mod tests {
                     signed_out: false,
                     moved: None,
                     settings_changed: false,
+                    merge_conflict: None,
                     resume: None,
                 }),
             },
@@ -4164,6 +4795,7 @@ mod tests {
             signed_out: false,
             moved: None,
             settings_changed: false,
+            merge_conflict: None,
             resume: None,
         };
 
@@ -4996,6 +5628,7 @@ mod tests {
             step_timeout: None,
             test_hooks: TestHooks::default(),
             parallel_steps: 4,
+            keep_failed_lane_copies: false,
         }
     }
 

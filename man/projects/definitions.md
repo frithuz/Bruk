@@ -323,10 +323,21 @@ limits › **Steps at once**, else Settings › General › **Steps at once** (4
 from 1 to 16. Steps beyond it wait their turn and start in the order the workflow lists them. An
 approval gate waiting for a person takes no slot.
 
-For now a lane only reads the run's files, as every lane works in the same checkout: its agent
-steps run with a `read_only` sandbox (their agent's, else the project's mode), its shell steps say
-`writes: false`, and its module steps are of a type that doesn't write. Validate reports a step in
-a lane that may write, and an `open_pull_request` step in a lane, and Bruk doesn't run the workflow.
+A lane only reads the run's files when its agent steps run with a `read_only` sandbox (their
+agent's, else the project's mode), its shell steps say `writes: false`, and its module steps are of
+a type that doesn't write. A lane with any other step changes files, and works in a copy of the
+run's files of its own: a worktree of the run's repository in the run's folder
+(`lane-<block>-<lane>`), holding the files as they were when the block started, uncommitted
+changes and files git doesn't track included. On a Mac whose disk can clone files, the copy costs
+no space until a file changes. When the block is done, what the lanes it keeps changed comes into
+the run's files, in the order the block lists them: every lane's under `join: all`, once every lane
+succeeded, and only the winner's under `join: first`; a block that fails brings in none. Nothing
+is committed, and the run's branch and git index stay as they were. Lanes whose changes conflict
+hold the run as **Merge conflict** (see [Held runs](../workflows/held-runs.md#merge-conflicts)), and
+Validate warns about a `join: all` block with more than one lane that changes files. Such a block
+needs the run's folder to be the top of a git repository with at least one commit: a run without
+one fails at the block, before any of its steps start, saying why. Validate reports an
+`open_pull_request` step in a lane, and Bruk doesn't run the workflow.
 A shell step with `writes: false` is checked once it has run, in a lane or not: if it changed files,
 Bruk puts them back and the step fails ("`lint` changed `src/app.ts` though it says
 `writes: false`"). With other steps running beside it, any of which could have made the change,
@@ -335,10 +346,13 @@ and the last of them to end fails, naming them all ("`src/app.ts` changed while 
 `review` ran, though they say they don't write"). One that checked out another branch holds the
 run as Frozen (see [Held runs](../workflows/held-runs.md)).
 
-A block gives `status` (`ok` or `failed`) and `lanes`, its lanes' outcome as text to read: a line
-for each lane (`lint: ok, no files changed`), with its last output under it. For each lane it gives
-`lanes.<lane>.status` (`ok`, `failed` or `stopped`) and `lanes.<lane>.output`, its last step's
-output, as well as `.changes` and `.diff`, which stay empty while lanes don't write. A loop's
+A block gives `status` (`ok` or `failed`, and `merge_conflict` while a conflict at its end waits
+for you) and `lanes`, its lanes' outcome as text to read: a line for each lane (`lint: ok, no files
+changed`, or `claude: ok, 3 files changed (+120 −14): src/app.ts, src/db.ts, tests/db.test.ts`),
+with its last output under it. For each lane it gives `lanes.<lane>.status` (`ok`, `failed` or
+`stopped`) and `lanes.<lane>.output`, its last step's output, as well as `.changes`, what it
+changed as in that line (the first ten files, then how many more), and `.diff`, its whole diff
+from where the block started. A loop's
 `exit_conditions` and a branch's conditions can test `lanes.<lane>.status`. The steps after the
 block also read its lanes' steps, but a step in a lane can't read one in another lane of its block,
 which runs at the same time: Validate reports it. It warns about a step after a `first` block that
