@@ -1,0 +1,81 @@
+# Secrets and credentials
+
+Settings › Secrets keeps the secrets Bruk uses for you. Their values live in your Keychain, or in
+the secret manager you read them from, and never in `bruk.db` or a repository. `bruk.db` keeps
+only what Bruk needs to list them: each secret's name, its kind, its last four characters and its
+expiry date.
+
+A secret is one of two things:
+
+- **An environment secret**: an environment variable for the agent and the workflow shell steps.
+  It is either an app secret, shared with every project or with none, or a project's own secret
+  under Project Settings › Environment. MCP servers' `${NAME}`s are filled from these too.
+- **A credential**: a value Bruk reads for you, by name, and never hands to an agent or a shell
+  step. You can use a credential to sign a project in to GitHub, or pick it on a module's settings.
+
+## Credentials
+
+The **Credentials** card in Settings › Secrets lists every credential. **Add Credential** asks for:
+
+- **Kind**: **GitHub token**, **API key** or **Other**.
+- **Name**: what pickers and lists call it, e.g. *Work GitHub* or *It's a Plan*.
+- **Value**: the token or key itself. The field is masked.
+- **Expires**: an optional [expiry date](#expiry-dates).
+
+The kind shows as the row's badge. It also names the Keychain item, e.g. *Bruk: API key — It's a
+Plan*. Credentials stay sealed: no agent, chat or shell step gets one in its environment.
+
+What each kind is for:
+
+- **GitHub tokens** are what a project can sign in to GitHub with. Pick one for pull requests
+  under Project Settings › General › Pull requests, or for the
+  [GitHub Issues](issues.md#github-issues) source. A GitHub token's row lists the projects that
+  sign in with it. **Use a Token Instead...** on a project's Sign-in row saves the token you paste
+  as a GitHub token named after the project, e.g. *web GitHub token*.
+- **API keys** and **Other** credentials are for modules. A module's secret picker lists the app
+  secrets under *App secrets*, then every credential under its kind: *GitHub tokens*, *API keys*,
+  *Other credentials*. A project's GitHub sign-in lists GitHub tokens only.
+
+GitHub tokens saved before credentials had kinds became GitHub token credentials, still picked
+wherever they were. Their Keychain items take the new names the next time Bruk starts and can
+reach the Keychain.
+
+## Expiry dates
+
+When you add or update a secret or a credential, you can give it the date it expires: press **No
+expiry date** and pick the day from the calendar. **×** beside the date clears it. Secrets saved
+before dates existed have none. The date has no time of day: the secret counts as expired from the
+start of that day, in your local time.
+
+A row with a date shows it:
+
+- **Expires Mar 3, 2027**, more than 14 days away.
+- **Expires in 5 days · Mar 3, 2027**, with a warning, once it is 14 days away or less.
+- **Expired · Mar 3, 2027**, in red, from that day on.
+
+The same notices (*Expires in 5 days*, *Expired*) show beside the name in module secret pickers,
+in the project's list of saved GitHub tokens and on its Sign-in row. The date is only a reminder:
+Bruk keeps using the value until you update it, and the service decides when the value stops
+working. The date is kept in Bruk's database alone, never in the Keychain or a repository.
+
+## Updating a value
+
+Every secret and credential has **Update…** wherever it's listed: Settings › Secrets, a project's
+Environment and its Inherited from App Secrets list, and the project's Sign-in row under Project
+Settings › General › Pull requests. The field opens empty: Bruk never shows or fills in the current
+value.
+
+- A Keychain secret takes a new value, in a masked field.
+- A secret read from a secret manager takes a new reference, e.g. a new `op://Vault/Item/field`
+  path.
+- The expiry date shows as it is. Pick another day, clear it with **×**, or keep it. To change only
+  the date, leave the value empty.
+
+The secret keeps its name, so everything that uses it gets the new value the next time it reads
+it. That covers projects that sign in with a GitHub token, module settings that picked it, and
+`${NAME}` lookups. Every preview, the project's Sign-in row included, shows the new last four
+characters at once. Runs and chats that start afterwards get the new value, and an open chat reads
+it again before its next turn. Setup problems in the Inbox about that secret clear.
+
+An app secret is shared: updating it from a project's Inherited from App Secrets list changes it for
+every project it's shared with. To give one project a different value, use **Override** there.

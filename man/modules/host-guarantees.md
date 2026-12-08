@@ -16,8 +16,8 @@ modules from outside Bruk:
   thoughts. From what a module logs, posts, returns as an error, says in a command message, draws
   in a view or returns from a step, it also removes Bruk's own credentials (the `GH_TOKEN` and
   `OP_*` values in its environment, which built-in modules could read, since they run in Bruk's
-  process) and every app secret Bruk has read since it started: those from Settings › Secrets, the
-  GitHub tokens, the pull-request token and a project's secrets, each from the moment Bruk reads
+  process) and every app secret Bruk has read since it started: those from Settings › Secrets, its
+  credentials, the pull-request token and a project's secrets, each from the moment Bruk reads
   it, for whatever reason, until it quits, even once the secret changes or goes, since a module may
   already have it. Nothing is read for this: no Keychain read or 1Password unlock happens because
   of it. A stream is flushed only at its own boundary (`MessageBoundary`, `ThoughtBoundary`) and

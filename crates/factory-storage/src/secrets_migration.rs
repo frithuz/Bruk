@@ -1,7 +1,8 @@
 //! Idempotent, crash-safe migration from legacy plaintext storage into OS-native secret stores.
 //!
 //! Implements §11 of the Bruk Secret Storage specification:
-//! 1. `project_secrets` GitHub PATs -> named App `Internal { purpose: GitHubPat }`
+//! 1. `project_secrets` GitHub PATs -> named App GitHub token credentials
+//!    (`Internal { purpose: Credential { credential: GitHubToken } }`)
 //! 2. `ProjectEnvVar` with `is_secret == true` -> Project Env secret (`Exposure::AgentAndSteps`)
 //! 3. Bruk's own MCP server lists (App & Project), which no longer exist: dropped, with their
 //!    inline tokens scrubbed from transcripts
@@ -35,9 +36,9 @@ use factory_types::{ProjectId, current_unix_seconds};
 use crate::storage::{ProjectDatabase, StorageError, TwoStoreSecrets};
 
 use factory_secrets::{
-    EnvScope, Exposure, InternalPurpose, SecretKind, SecretRecord, SecretSource, SecretState,
-    compute_preview, contains_env_reference, keychain_account_key, keychain_item_label,
-    looks_like_secret_key, new_secret_id,
+    CredentialKind, EnvScope, Exposure, InternalPurpose, SecretKind, SecretRecord, SecretSource,
+    SecretState, compute_preview, contains_env_reference, keychain_account_key,
+    keychain_item_label, looks_like_secret_key, new_secret_id,
     redactor::SecretRedactor,
     sanitize_env_segment,
     store::{SecretStore, StoreStatus, write_and_verify},
@@ -272,7 +273,7 @@ pub fn migrate_plaintext_secrets(
     }
 
     // -----------------------------------------------------------------------------------------
-    // Step 1: GitHub PATs from `project_secrets` -> named App Internal { purpose: GitHubPat }
+    // Step 1: GitHub PATs from `project_secrets` -> named App GitHub token credentials
     // -----------------------------------------------------------------------------------------
     let existing_secrets = db.list_secrets()?;
     for (project_id, key, pat) in legacy_pats {
@@ -290,7 +291,9 @@ pub fn migrate_plaintext_secrets(
             .unwrap_or_else(|| format!("project-{project_id}"));
         let name = format!("GitHub PAT ({proj_name})");
         let kind = SecretKind::Internal {
-            purpose: InternalPurpose::GitHubPat,
+            purpose: InternalPurpose::Credential {
+                credential: CredentialKind::GitHubToken,
+            },
         };
         let description = format!("Migrated GitHub PAT for {proj_name}");
         let record = left_behind_row(&existing_secrets, &kind, &name, &description)
@@ -309,6 +312,7 @@ pub fn migrate_plaintext_secrets(
                 created_at: now,
                 updated_at: now,
                 last_used_at: None,
+                expires_on: None,
             });
         let secret_val = SecretString::from(pat);
         match atomic_migrate_keychain_secret(
@@ -418,6 +422,7 @@ pub fn migrate_plaintext_secrets(
                     created_at: now,
                     updated_at: now,
                     last_used_at: None,
+                    expires_on: None,
                 },
             };
             let secret_val = SecretString::from(trimmed);
@@ -1120,6 +1125,7 @@ mod tests {
                 created_at: 50,
                 updated_at: 50,
                 last_used_at: None,
+                expires_on: None,
             };
             db.insert_secret_row(&row).unwrap();
             row
@@ -1132,7 +1138,9 @@ mod tests {
         let pat_row = left_behind(
             "GitHub PAT (api)",
             SecretKind::Internal {
-                purpose: InternalPurpose::GitHubPat,
+                purpose: InternalPurpose::Credential {
+                    credential: CredentialKind::GitHubToken,
+                },
             },
             "Migrated GitHub PAT for api",
         );
@@ -1234,6 +1242,7 @@ mod tests {
             created_at: 100,
             updated_at: 100,
             last_used_at: None,
+            expires_on: None,
         };
 
         let outcome = atomic_migrate_keychain_secret(
@@ -1339,7 +1348,7 @@ mod tests {
         store.inject_next_set_error(SecretError::Locked);
         let replacement = SecretString::from("sk_replacement_failed_value_67890".to_owned());
         assert!(
-            db.replace_keychain_secret(&store, &saved.id, &replacement, None)
+            db.replace_keychain_secret(&store, &saved.id, &replacement, None, None)
                 .is_err()
         );
 

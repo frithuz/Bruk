@@ -9,7 +9,10 @@ use factory_module_api::issues::{
 use factory_types::{
     AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, ProviderLabel,
 };
-use factory_ui_common::settings_form::{SettingsForm, SettingsFormState};
+use factory_ui_common::{
+    secrets::{SecretUpdateDrafts, update_secret_button, update_secret_form},
+    settings_form::{SettingsForm, SettingsFormState},
+};
 use nsh_base::{SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
 
@@ -569,6 +572,7 @@ fn source_status_card(complete: bool) -> impl IntoElement {
 fn pull_requests_section(
     token_editor_open: Signal<bool>,
     draft_token: Signal<String>,
+    draft_token_expiry: Signal<String>,
 ) -> impl IntoElement {
     view()
         .gap(px(12.0))
@@ -583,13 +587,18 @@ fn pull_requests_section(
                 .border_color(palette::border_color())
                 .bg(palette::card_bg())
                 .overflow_hidden()
-                .child(pull_request_rows(token_editor_open, draft_token)),
+                .child(pull_request_rows(
+                    token_editor_open,
+                    draft_token,
+                    draft_token_expiry,
+                )),
         )
 }
 
 fn pull_request_rows(
     token_editor_open: Signal<bool>,
     draft_token: Signal<String>,
+    draft_token_expiry: Signal<String>,
 ) -> impl IntoElement {
     view()
         .child(
@@ -626,9 +635,19 @@ fn pull_request_rows(
                 .gap(px(10.0))
                 .child(dynamic(move || {
                     let settings = store::active_project_settings();
-                    let sign_in_summary = settings.sign_in_summary();
+                    // The token as it is now: a token updated in Settings › Secrets shows its
+                    // new last four characters here too.
+                    let (sign_in_summary, token) = store::active_project_github_sign_in();
                     let auth_mode = settings.github_auth_mode;
                     let show_token_editor = token_editor_open.get();
+                    let token_expiry = token
+                        .as_ref()
+                        .map(|token| factory_secrets::expiry_date_input(token.expires_on))
+                        .unwrap_or_default();
+                    let expiry_note = token
+                        .as_ref()
+                        .filter(|_| auth_mode == IssueSourceAuthMode::PersonalToken)
+                        .and_then(factory_ui_common::secrets::expiry_note);
 
                     view()
                         .flex_row()
@@ -647,7 +666,8 @@ fn pull_request_rows(
                                     text(sign_in_summary)
                                         .text_size(px(13.0))
                                         .text_color(palette::text_primary()),
-                                ),
+                                )
+                                .child(expiry_note.unwrap_or_else(view)),
                         )
                         .child(match auth_mode {
                             IssueSourceAuthMode::GitHubCli => secondary_button(
@@ -656,6 +676,7 @@ fn pull_request_rows(
                                 move || {
                                     store::clear_project_settings_messages();
                                     draft_token.set(String::new());
+                                    draft_token_expiry.set(token_expiry.clone());
                                     token_editor_open.set(!show_token_editor);
                                 },
                             )
@@ -665,11 +686,12 @@ fn pull_request_rows(
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(secondary_button(
-                                    "ps-replace-token-btn",
-                                    "Replace Token...",
+                                    "ps-update-token-btn",
+                                    "Update\u{2026}",
                                     move || {
                                         store::clear_project_settings_messages();
                                         draft_token.set(String::new());
+                                        draft_token_expiry.set(token_expiry.clone());
                                         token_editor_open.set(!show_token_editor);
                                     },
                                 ))
@@ -689,13 +711,16 @@ fn pull_request_rows(
                     move || {
                         let save_token = move || {
                             let raw = draft_token.get_untracked();
+                            let expiry = draft_token_expiry.get_untracked();
                             // Once the Keychain is done, the editor may be gone.
-                            store::set_project_github_token(&raw, move || {
+                            store::set_project_github_token(&raw, &expiry, move || {
                                 draft_token.try_set(String::new());
+                                draft_token_expiry.try_set(String::new());
                                 token_editor_open.try_set(false);
                             });
                         };
-                        let existing_pats = store::github_pat_secrets();
+                        let existing_pats = store::github_token_credentials();
+                        let today = factory_secrets::local_today();
                         let current_pat_id = store::active_project_settings().github_pat_id;
                         let mut editor = view().pl(px(152.0)).gap(px(8.0));
                         if !existing_pats.is_empty() {
@@ -707,7 +732,11 @@ fn pull_request_rows(
                             for pat in existing_pats {
                                 let pid = pat.id.clone();
                                 let selected = current_pat_id.as_deref() == Some(pid.as_str());
-                                let label = pat.name.clone();
+                                let expiry = pat.expiry_state(today);
+                                let label = match expiry.notice() {
+                                    Some(notice) => format!("{} \u{b7} {notice}", pat.name),
+                                    None => pat.name.clone(),
+                                };
                                 picker = picker.child(
                                     button()
                                         .test_id(&format!("ps-select-pat-{}", pat.name))
@@ -734,7 +763,11 @@ fn pull_request_rows(
                                             text(label)
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if selected {
+                                                .text_color(if expiry.is_expired() {
+                                                    palette::destructive_text()
+                                                } else if expiry.is_soon() {
+                                                    palette::pill_warning_text()
+                                                } else if selected {
                                                     palette::link_blue()
                                                 } else {
                                                     palette::text_primary()
@@ -767,8 +800,13 @@ fn pull_request_rows(
                                         .text_size(px(12.5))
                                         .text_color(palette::text_primary()),
                                 )
+                                .child(factory_ui_common::secrets::expiry_picker(
+                                    "ps-token-expiry",
+                                    draft_token_expiry,
+                                ))
                                 .child(secondary_button("ps-token-cancel", "Cancel", move || {
                                     draft_token.set(String::new());
+                                    draft_token_expiry.set(String::new());
                                     store::clear_project_settings_messages();
                                     token_editor_open.set(false);
                                 }))
@@ -1751,13 +1789,18 @@ fn update_issue_fieldset() -> impl IntoElement {
 fn general_tab() -> impl IntoElement {
     let token_editor_open = signal(false);
     let draft_token = signal(String::new());
+    let draft_token_expiry = signal(String::new());
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view()
             .flex_1()
             .px(px(26.0))
             .py(px(22.0))
             .gap(px(18.0))
-            .child(pull_requests_section(token_editor_open, draft_token))
+            .child(pull_requests_section(
+                token_editor_open,
+                draft_token,
+                draft_token_expiry,
+            ))
             .child(settings_messages_strip())
             .child(dynamic(|| {
                 let settings = store::active_project_settings();
@@ -2127,8 +2170,8 @@ fn environment_tab() -> impl IntoElement {
     let draft_value = signal(String::new());
     let draft_secret = signal(false);
     let draft_manager = signal("keychain".to_owned());
-    let replacing_secret_id: Signal<Option<String>> = signal(None);
-    let draft_replace_value = signal(String::new());
+    let draft_expiry = signal(String::new());
+    let updates = SecretUpdateDrafts::new();
 
     let (prefill_name, _prefill_scope) = store::take_secrets_prefill();
     if let Some(name) = prefill_name {
@@ -2247,10 +2290,8 @@ fn environment_tab() -> impl IntoElement {
                     for sec in &project_secrets {
                         let sec_id = sec.id.clone();
                         let sec_id_switch = sec_id.clone();
-                        let sec_id_rep = sec_id.clone();
                         let sec_id_del = sec_id.clone();
-                        let is_replacing =
-                            replacing_secret_id.get().as_deref() == Some(sec_id.as_str());
+                        let is_updating = updates.is_open_for(&sec_id);
                         let exposure = sec.env_exposure().unwrap_or_default();
                         let value_text = match &sec.source {
                             factory_types::SecretSource::Keychain => {
@@ -2326,6 +2367,10 @@ fn environment_tab() -> impl IntoElement {
                                             text(exposure.label())
                                                 .text_size(px(10.5))
                                                 .text_color(palette::text_muted()),
+                                        )
+                                        .child(
+                                            factory_ui_common::secrets::expiry_note(sec)
+                                                .unwrap_or_else(view),
                                         ),
                                 )
                                 .child(
@@ -2366,44 +2411,10 @@ fn environment_tab() -> impl IntoElement {
                                                 }
                                             },
                                         ))
-                                        .child(when(
-                                            {
-                                                let is_kc = matches!(
-                                                    sec.source,
-                                                    factory_types::SecretSource::Keychain
-                                                );
-                                                move || is_kc
-                                            },
-                                            {
-                                                let name_for_id = sec.name.clone();
-                                                let rep_id = sec_id_rep.clone();
-                                                move || {
-                                                    let rep_id = rep_id.clone();
-                                                    button()
-                                                        .test_id(&format!(
-                                                            "ps-secret-replace-{name_for_id}"
-                                                        ))
-                                                        .on_press(move || {
-                                                            draft_replace_value.set(String::new());
-                                                            replacing_secret_id
-                                                                .set(Some(rep_id.clone()));
-                                                        })
-                                                        .px(px(7.5))
-                                                        .py(px(3.0))
-                                                        .rounded(px(5.0))
-                                                        .border_1()
-                                                        .border_color(palette::border_color())
-                                                        .bg(palette::control_bg())
-                                                        .hover(|s| {
-                                                            s.bg(palette::subtle_surface_bg())
-                                                        })
-                                                        .child(
-                                                            text("Replace…")
-                                                                .text_size(px(11.0))
-                                                                .text_color(palette::text_primary()),
-                                                        )
-                                                }
-                                            },
+                                        .child(update_secret_button(
+                                            &format!("ps-secret-update-{}", sec.name),
+                                            sec,
+                                            updates,
                                         ))
                                         .child(
                                             button()
@@ -2427,53 +2438,13 @@ fn environment_tab() -> impl IntoElement {
                         if !exposure.is_delivered() {
                             sec_row = sec_row.child(factory_ui_common::secrets::not_delivered_note());
                         }
-                        if is_replacing {
-                            let save_id = sec_id.clone();
-                            sec_row = sec_row.child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        input()
-                                            .test_id("ps-secret-replace-input")
-                                            .masked(true)
-                                            .flex_1()
-                                            .value(move || draft_replace_value.get())
-                                            .on_change(move |v: &str| {
-                                                draft_replace_value.set(v.to_owned())
-                                            })
-                                            .placeholder("New secret value")
-                                            .app_class("font-mono")
-                                            .px(px(10.0))
-                                            .py(px(5.5))
-                                            .rounded(px(6.5))
-                                            .border_1()
-                                            .border_color(palette::border_color())
-                                            .bg(palette::card_inset_bg())
-                                            .text_size(px(12.0))
-                                            .text_color(palette::text_primary()),
-                                    )
-                                    .child(secondary_button(
-                                        "ps-secret-replace-cancel",
-                                        "Cancel",
-                                        move || {
-                                            draft_replace_value.set(String::new());
-                                            replacing_secret_id.set(None);
-                                        },
-                                    ))
-                                    .child(primary_button(
-                                        "ps-secret-replace-save",
-                                        "Save",
-                                        move || {
-                                            let val = draft_replace_value.get_untracked();
-                                            store::replace_secret_value(&save_id, &val, move || {
-                                                draft_replace_value.try_set(String::new());
-                                                replacing_secret_id.try_set(None);
-                                            });
-                                        },
-                                    )),
-                            );
+                        if is_updating {
+                            sec_row = sec_row.child(update_secret_form(
+                                "ps-secret-update",
+                                sec,
+                                updates,
+                                None,
+                            ));
                         }
                         vars_card = vars_card.child(card_divider()).child(sec_row);
                     }
@@ -2494,6 +2465,7 @@ fn environment_tab() -> impl IntoElement {
                                 draft_value.set(String::new());
                                 draft_secret.set(false);
                                 draft_manager.set("keychain".to_owned());
+                                draft_expiry.set(String::new());
                                 add_var_open.set(!show_add);
                             }),
                         ),
@@ -2512,18 +2484,20 @@ fn environment_tab() -> impl IntoElement {
                         let value = draft_value.get_untracked();
                         let secret = draft_secret.get_untracked();
                         let mgr = draft_manager.get_untracked();
+                        let expiry = draft_expiry.get_untracked();
                         // Once the Keychain is done, the form may be gone.
                         let saved = move || {
                             draft_key.try_set(String::new());
                             draft_value.try_set(String::new());
                             draft_secret.try_set(false);
+                            draft_expiry.try_set(String::new());
                             add_var_open.try_set(false);
                         };
                         if secret && mgr == "keychain" {
-                            store::create_project_keychain_secret(&key, &value, saved);
+                            store::create_project_keychain_secret(&key, &value, &expiry, saved);
                         } else {
                             let added = if secret {
-                                store::create_project_manager_secret(&key, &mgr, &value)
+                                store::create_project_manager_secret(&key, &mgr, &value, &expiry)
                             } else {
                                 store::add_project_env_var(&key, &value)
                             };
@@ -2606,7 +2580,22 @@ fn environment_tab() -> impl IntoElement {
                                             .text_color(palette::text_muted()),
                                         )
                                         .child(val_input),
-                                ),
+                                )
+                                .child(if is_secret {
+                                    view()
+                                        .gap(px(4.0))
+                                        .child(
+                                            text("Expiry (optional)")
+                                                .text_size(px(11.5))
+                                                .text_color(palette::text_muted()),
+                                        )
+                                        .child(factory_ui_common::secrets::expiry_picker(
+                                            "ps-env-expiry",
+                                            draft_expiry,
+                                        ))
+                                } else {
+                                    view()
+                                }),
                         );
 
                     if ws_warning {
@@ -2699,6 +2688,7 @@ fn environment_tab() -> impl IntoElement {
                                     .child(secondary_button("ps-env-cancel", "Cancel", move || {
                                         draft_key.set(String::new());
                                         draft_value.set(String::new());
+                                        draft_expiry.set(String::new());
                                         store::clear_project_settings_messages();
                                         add_var_open.set(false);
                                     }))
@@ -2716,6 +2706,7 @@ fn environment_tab() -> impl IntoElement {
                         let rec = item.record;
                         let rec_id = rec.id.clone();
                         let rec_name = rec.name.clone();
+                        let is_updating = updates.is_open_for(&rec.id);
                         let status_label = if item.overridden {
                             "Overridden by project secret"
                         } else if item.excluded {
@@ -2759,6 +2750,10 @@ fn environment_tab() -> impl IntoElement {
                                                     text(rec.source.badge_label())
                                                         .text_size(px(10.5))
                                                         .text_color(palette::text_muted()),
+                                                )
+                                                .child(
+                                                    factory_ui_common::secrets::expiry_note(&rec)
+                                                        .unwrap_or_else(view),
                                                 ),
                                         )
                                         .child(
@@ -2790,9 +2785,24 @@ fn environment_tab() -> impl IntoElement {
                                                 "Exclude"
                                             },
                                             move || store::toggle_project_exclude_app_secret(&rec_id),
+                                        ))
+                                        .child(update_secret_button(
+                                            &format!("ps-inherited-update-{}", rec.name),
+                                            &rec,
+                                            updates,
                                         )),
                                 ),
                         );
+                        if is_updating {
+                            inh_card = inh_card.child(
+                                view().px(px(16.0)).pb(px(10.0)).child(update_secret_form(
+                                    "ps-inherited-update",
+                                    &rec,
+                                    updates,
+                                    Some("It's an app secret: every project it's shared with gets the new value."),
+                                )),
+                            );
+                        }
                     }
                     body = body.child(inh_card);
                 }

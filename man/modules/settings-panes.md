@@ -68,10 +68,12 @@ finishes, the pane says so ("Test Connection: done.") or shows its error; one th
 ## Picking one of Bruk's secrets
 
 A `FieldKind::SecretPicker` field lets people pick one of the secrets Bruk keeps (Settings ›
-Secrets: the app's "Agent and steps" secrets and its GitHub tokens) from a list of their names, so
-an API key is never typed into, or shown on, the module's page. The list groups them as *App
-secrets* and *GitHub tokens*, with *Manage Secrets…* to open Settings › Secrets, and a field
-whose secret was deleted says *Secret not found*. With eight secrets or more, the list starts with
+Secrets: the app's "Agent and steps" secrets and its credentials of every kind) from a list of
+their names, so an API key is never typed into, or shown on, the module's page. The list puts the
+app's secrets under *App secrets*, then the credentials under their kind: *GitHub tokens*, *API
+keys* and *Other credentials*. Beside a name, it says when a secret expires within 14 days or has
+expired. The list ends with *Manage Secrets…* to open Settings › Secrets, and a field whose secret
+was deleted says *Secret not found*. With eight secrets or more, the list starts with
 a box that narrows it as people type a name. The field's value is the picked secret's
 reference, an opaque string; read the secret it stands for when it's needed:
 
@@ -97,4 +99,4 @@ fn invoke_setting_action(
 the value from the Keychain or the secret manager it comes from. A module only learns a reference
 when someone picks a secret on its page, so it can't reach Bruk's other secrets, and Bruk removes
 the value from everything the module logs or reports once it has been read. Don't keep the value:
-people can replace it in Settings › Secrets at any time. A secret picker can't have a default.
+people can update it in Settings › Secrets at any time, and the reference then reads the new one. A secret picker can't have a default.

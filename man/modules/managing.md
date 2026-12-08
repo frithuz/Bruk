@@ -32,8 +32,9 @@ why. The choice is kept in the Bruk folder, and the module's settings are kept e
 A module's settings pane shows under it in Settings › Modules while the module is on. Bruk saves
 each change once it fits its field and the module has checked it; what's wrong shows under the
 field. A secret picker (on a settings pane, an agent's page, an issue source's settings or a module
-step's form) lists the app's "Agent and steps" secrets and GitHub tokens by name, with **Manage
-Secrets…** to add one; the module gets the one you pick through Bruk, which removes its value from
+step's form) lists the app's "Agent and steps" secrets and its credentials by name, the credentials
+grouped by kind (GitHub tokens, API keys, other credentials), with **Manage Secrets…** to add one
+(see [Secrets and credentials](../projects/secrets.md)); the module gets the one you pick through Bruk, which removes its value from
 everything the module says from then on.
 
 ## What modules add

@@ -40,6 +40,34 @@ fn save_preferences_from_the_cli_era(db_path: &std::path::Path, added: &[AgentPr
         .unwrap();
 }
 
+/// Picks `date` with the expiry date picker whose button is `picker`, its calendar opening on the
+/// month of `opens_on`: turns to `date`'s month and presses its day, which closes the calendar.
+fn pick_expiry(
+    app: &mut nsh_testing::Headless,
+    picker: &str,
+    opens_on: chrono::NaiveDate,
+    date: chrono::NaiveDate,
+) {
+    use chrono::Datelike;
+
+    app.press(&format!("id:{picker}")).unwrap();
+    app.wait_for("label:Next month").unwrap();
+    let months =
+        (date.year() - opens_on.year()) * 12 + date.month() as i32 - opens_on.month() as i32;
+    let turn = if months < 0 {
+        "label:Previous month"
+    } else {
+        "label:Next month"
+    };
+    for _ in 0..months.abs() {
+        app.press(turn).unwrap();
+    }
+    let day = format!("label:{}", date.format("%Y-%m-%d"));
+    app.wait_for(&day).unwrap();
+    app.press(&day).unwrap();
+    app.wait_for_gone("label:Next month", WAIT).unwrap();
+}
+
 /// How many agents Project Settings › Providers lists under Available accounts.
 fn project_settings_accounts(app: &nsh_testing::Headless) -> usize {
     app.screen()
@@ -639,25 +667,309 @@ fn replacing_and_deleting_an_app_secret_finish_once_the_keychain_is_done() {
     app.wait_for_gone("id:prefs-secrets-app-name-input", WAIT)
         .unwrap();
 
-    app.press("id:prefs-secret-replace-ROTATING_TOKEN").unwrap();
-    app.wait_for("id:prefs-secret-replace-input").unwrap();
-    app.type_text("id:prefs-secret-replace-input", "second_value_22223333")
+    let id = factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .list_secrets()
+        .unwrap()[0]
+        .id
+        .clone();
+
+    // Update… opens with the value empty: Bruk never shows it. Saving nothing new is refused.
+    app.press("id:prefs-secret-update-ROTATING_TOKEN").unwrap();
+    app.wait_for("id:prefs-secret-update-input").unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text("id:prefs-secret-update-input")
+            .unwrap(),
+        Some("")
+    );
+    app.press("id:prefs-secret-update-save").unwrap();
+    app.wait_for("Enter the new value.").unwrap();
+
+    app.type_text("id:prefs-secret-update-input", "second_value_22223333")
         .unwrap();
-    app.press("id:prefs-secret-replace-save").unwrap();
-    app.wait_for("Updated 'ROTATING_TOKEN' in Keychain.")
+    app.press("id:prefs-secret-update-save").unwrap();
+    app.wait_for("Updated 'ROTATING_TOKEN'.").unwrap();
+    app.wait_for_gone("id:prefs-secret-update-input", WAIT)
         .unwrap();
-    app.wait_for_gone("id:prefs-secret-replace-input", WAIT)
-        .unwrap();
+    // The new value's last four show at once; the secret keeps its id.
+    assert!(app.screen().shows("…3333"));
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     let records = db.list_secrets().unwrap();
     assert_eq!(records.len(), 1);
+    assert_eq!(records[0].id, id);
     assert_eq!(records[0].preview.as_deref(), Some("…3333"));
+
+    // With the value left empty, Update… changes only the expiry date.
+    let today = factory_core::secrets::local_today();
+    let later = today + chrono::Days::new(40);
+    app.press("id:prefs-secret-update-ROTATING_TOKEN").unwrap();
+    app.wait_for("id:prefs-secret-update-expiry").unwrap();
+    assert!(app.screen().shows("No expiry date"));
+    pick_expiry(&mut app, "prefs-secret-update-expiry", today, later);
+    app.wait_for(&format!(
+        "Expires {}",
+        factory_core::secrets::format_expiry_date(later)
+    ))
+    .unwrap();
+    app.press("id:prefs-secret-update-save").unwrap();
+    app.wait_for("Updated the expiry date of 'ROTATING_TOKEN'.")
+        .unwrap();
+    app.wait_for(&format!(
+        "Expires {}",
+        factory_core::secrets::format_expiry_date(later)
+    ))
+    .unwrap();
+    let record = db.get_secret(&id).unwrap().unwrap();
+    assert_eq!(record.expires_on, Some(later));
+    assert_eq!(record.preview.as_deref(), Some("…3333"));
 
     app.press("id:prefs-secret-delete-ROTATING_TOKEN").unwrap();
     app.wait_for("Deleted secret 'ROTATING_TOKEN'.").unwrap();
     assert!(db.list_secrets().unwrap().is_empty());
     // Its Keychain item went too, so nothing is left for the next launch to sweep.
     assert!(db.list_tombstones().unwrap().is_empty());
+}
+
+/// Credentials of every kind, from Settings › Secrets: each kind is the row's badge, an expiry
+/// date shows how soon it comes, a project's GitHub sign-in offers only GitHub tokens, and
+/// updating a token's value in place shows its new last four on the project's Sign-in row too
+/// (BRUK-203).
+#[test]
+fn credentials_of_any_kind_show_when_they_expire_and_take_new_values_in_place() {
+    use factory_core::secrets::{CredentialKind, format_expiry_date};
+    use nsh_core::PasteEvent;
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("bruk.db");
+    let repo = temp.path().join("token-demo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let today = factory_core::secrets::local_today();
+    let in_five_days = today + chrono::Days::new(5);
+    let yesterday = today - chrono::Days::new(1);
+    let next_year = today + chrono::Days::new(365);
+
+    let mut app = start_with_db(db_path.clone());
+    app.press("role:button[Register Project]").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "token-demo").unwrap();
+    app.type_text("text:Repository path", &repo.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'token-demo'").unwrap();
+
+    // A GitHub token that expires in five days, then an API key that expired yesterday.
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-secrets").unwrap();
+    app.press("id:prefs-tab-secrets").unwrap();
+    app.wait_for("No credentials saved yet.").unwrap();
+    app.press("id:prefs-secrets-add-credential-btn").unwrap();
+    app.wait_for("id:prefs-secrets-credential-name-input")
+        .unwrap();
+    app.type_text("id:prefs-secrets-credential-name-input", "Work GitHub")
+        .unwrap();
+    app.paste(
+        "id:prefs-secrets-credential-value-input",
+        &PasteEvent::new("ghp_first_value_1111"),
+    )
+    .unwrap();
+    pick_expiry(
+        &mut app,
+        "prefs-secrets-credential-expiry",
+        today,
+        in_five_days,
+    );
+    app.press("id:prefs-secrets-credential-save").unwrap();
+    app.wait_for("Saved GitHub token 'Work GitHub' in Keychain.")
+        .unwrap();
+    app.wait_for_gone("id:prefs-secrets-credential-name-input", WAIT)
+        .unwrap();
+    assert!(app.screen().shows(&format!(
+        "Expires in 5 days \u{b7} {}",
+        format_expiry_date(in_five_days)
+    )));
+    assert!(app.screen().shows("No project signs in with it yet"));
+
+    app.press("id:prefs-secrets-add-credential-btn").unwrap();
+    app.wait_for("id:prefs-secrets-credential-name-input")
+        .unwrap();
+    app.press("id:prefs-secrets-credential-kind-api_key")
+        .unwrap();
+    app.type_text("id:prefs-secrets-credential-name-input", "Plan key")
+        .unwrap();
+    app.paste(
+        "id:prefs-secrets-credential-value-input",
+        &PasteEvent::new("plan_key_aaaa9999"),
+    )
+    .unwrap();
+    // A date already past can be picked too: the key shows as expired.
+    pick_expiry(
+        &mut app,
+        "prefs-secrets-credential-expiry",
+        today,
+        yesterday,
+    );
+    app.press("id:prefs-secrets-credential-save").unwrap();
+    app.wait_for("Saved API key 'Plan key' in Keychain.")
+        .unwrap();
+    app.wait_for(&format!("Expired \u{b7} {}", format_expiry_date(yesterday)))
+        .unwrap();
+    assert!(app.screen().shows("API key"));
+    assert!(app.screen().shows("GitHub token"));
+    assert!(!app.screen().shows("ghp_first_value_1111"));
+    assert!(!app.screen().shows("plan_key_aaaa9999"));
+
+    // The kinds and dates are kept in Bruk's database.
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let saved = db.list_secrets().unwrap();
+    let token = saved.iter().find(|s| s.name == "Work GitHub").unwrap();
+    let token_id = token.id.clone();
+    assert_eq!(token.credential_kind(), Some(CredentialKind::GitHubToken));
+    assert_eq!(token.expires_on, Some(in_five_days));
+    let plan_key = saved.iter().find(|s| s.name == "Plan key").unwrap();
+    assert_eq!(plan_key.credential_kind(), Some(CredentialKind::ApiKey));
+    assert_eq!(plan_key.expires_on, Some(yesterday));
+
+    // The project's GitHub sign-in offers the GitHub token, saying it expires soon, and not the
+    // API key.
+    app.press_window_close("preferences").unwrap();
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("token-demo · Issues & intake").unwrap();
+    app.press("id:ps-tab-general").unwrap();
+    app.wait_for("id:ps-use-token-btn").unwrap();
+    app.press("id:ps-use-token-btn").unwrap();
+    app.wait_for("id:ps-select-pat-Work GitHub").unwrap();
+    assert!(app.screen().shows("Work GitHub \u{b7} Expires in 5 days"));
+    assert!(!app.screen().matches("id:ps-select-pat-Plan key").unwrap());
+    app.press("id:ps-select-pat-Work GitHub").unwrap();
+    app.wait_for("Personal access token \u{b7} Work GitHub (…1111)")
+        .unwrap();
+
+    // Update the token in Settings › Secrets: a new value and a new expiry date, the id kept.
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-secrets").unwrap();
+    app.press("id:prefs-tab-secrets").unwrap();
+    app.wait_for("Used by: token-demo").unwrap();
+    app.press("id:prefs-credential-update-Work GitHub").unwrap();
+    app.wait_for("id:prefs-credential-update-input").unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text("id:prefs-credential-update-input")
+            .unwrap(),
+        Some("")
+    );
+    // The expiry date shows as it is; × clears it, and the calendar then opens on this month.
+    assert!(
+        app.screen()
+            .shows(&format!("Expires {}", format_expiry_date(in_five_days)))
+    );
+    app.paste(
+        "id:prefs-credential-update-input",
+        &PasteEvent::new("ghp_second_value_2222"),
+    )
+    .unwrap();
+    app.press("id:prefs-credential-update-expiry-clear")
+        .unwrap();
+    app.wait_for("No expiry date").unwrap();
+    pick_expiry(&mut app, "prefs-credential-update-expiry", today, next_year);
+    app.press("id:prefs-credential-update-save").unwrap();
+    app.wait_for("Updated 'Work GitHub'.").unwrap();
+    app.wait_for_gone("id:prefs-credential-update-input", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("…2222"));
+    assert!(
+        app.screen()
+            .shows(&format!("Expires {}", format_expiry_date(next_year)))
+    );
+    let token = db.get_secret(&token_id).unwrap().unwrap();
+    assert_eq!(token.name, "Work GitHub");
+    assert_eq!(token.preview.as_deref(), Some("…2222"));
+    assert_eq!(token.expires_on, Some(next_year));
+
+    // The project signs in with the same token, and its Sign-in row shows the new last four.
+    app.press_window_close("preferences").unwrap();
+    app.wait_for("Personal access token \u{b7} Work GitHub (…2222)")
+        .unwrap();
+    assert!(!app.screen().shows("Expires in 5 days"));
+}
+
+/// A secret read from a secret manager takes a new reference in place: Update… opens with the
+/// field empty, and the secret keeps its id and name (BRUK-203).
+#[test]
+fn a_manager_secret_takes_a_new_reference_in_place() {
+    use factory_core::{
+        AppPreferences, CommandManagerConfig, EnvScope, Exposure, SecretKind, SecretRecord,
+        SecretSource, Sharing,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("bruk.db");
+    let deploy_key = {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let mut prefs = AppPreferences::empty();
+        prefs.secrets.command_managers.push(CommandManagerConfig {
+            id: "bws".to_owned(),
+            name: "Bitwarden".to_owned(),
+            program: "bws".to_owned(),
+            args: vec!["secret".to_owned(), "get".to_owned(), "{ref}".to_owned()],
+            timeout_secs: 30,
+            auth_env: Default::default(),
+            not_found_pattern: None,
+            enabled: true,
+        });
+        db.save_preferences(&prefs).unwrap();
+        let deploy_key = SecretRecord::new_manager_ref(
+            "DEPLOY_KEY",
+            SecretKind::Env {
+                scope: EnvScope::App {
+                    shared_with: Sharing::AllProjects,
+                },
+                exposure: Exposure::AgentAndSteps,
+            },
+            "bws",
+            "old-reference-0001",
+            100,
+        );
+        db.insert_secret_row(&deploy_key).unwrap();
+        deploy_key.id
+    };
+
+    let mut app = start_with_db(db_path.clone());
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-secrets").unwrap();
+    app.press("id:prefs-tab-secrets").unwrap();
+    app.wait_for("old-reference-0001").unwrap();
+    app.press("id:prefs-secret-update-DEPLOY_KEY").unwrap();
+    app.wait_for("id:prefs-secret-update-input").unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text("id:prefs-secret-update-input")
+            .unwrap(),
+        Some("")
+    );
+    app.press("id:prefs-secret-update-save").unwrap();
+    app.wait_for("Enter the new reference.").unwrap();
+    app.type_text("id:prefs-secret-update-input", "new-reference-0002")
+        .unwrap();
+    app.press("id:prefs-secret-update-save").unwrap();
+    app.wait_for("Updated 'DEPLOY_KEY'.").unwrap();
+    app.wait_for("new-reference-0002").unwrap();
+    assert!(!app.screen().shows("old-reference-0001"));
+
+    let record = factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .get_secret(&deploy_key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.name, "DEPLOY_KEY");
+    assert_eq!(
+        record.source,
+        SecretSource::Manager {
+            manager: "bws".to_owned(),
+            reference: "new-reference-0002".to_owned(),
+        }
+    );
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::{
     sync::Mutex,
 };
 
+use chrono::NaiveDate;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -21,9 +22,9 @@ use factory_config::{
 };
 use factory_github::work_queue::ProjectWorkQueue;
 use factory_secrets::{
-    EnvScope, SecretId, SecretKind, SecretRecord, SecretSource, SecretState,
-    SecretsMetadataSnapshot, Sharing, compute_preview, keychain_account_key, keychain_item_label,
-    new_db_instance_id,
+    CredentialKind, EnvScope, InternalPurpose, SecretId, SecretKind, SecretRecord, SecretSource,
+    SecretState, SecretsMetadataSnapshot, Sharing, compute_preview, keychain_account_key,
+    keychain_item_label, new_db_instance_id,
     redactor::SecretRedactor,
     store::{SecretStore, write_and_verify},
     validate_secret_value,
@@ -133,6 +134,13 @@ const SECRET_STORE_INSTANCE_ID_KEY: &str = "secret_store_instance_id";
 /// `InternalPurpose` of the OpenRouter API keys Bruk saved before OpenRouter was removed.
 const RETIRED_OPENROUTER_PURPOSE: &str = "open_router_key";
 const SECRET_STORE_LAST_PATH_KEY: &str = "secret_store_last_path";
+/// The secrets whose Keychain items are to be relabelled once the Keychain can be reached, as a
+/// JSON list of ids: those whose label changed while Bruk opened the database
+/// ([`TwoStoreSecrets::relabel_pending_keychain_items`]).
+const KEYCHAIN_RELABEL_PENDING_KEY: &str = "keychain_relabel_pending";
+/// `InternalPurpose` of the GitHub personal access tokens Bruk saved before credentials had
+/// kinds, which schema version 9 made credentials of the GitHub token kind.
+const LEGACY_GITHUB_PAT_PURPOSE: &str = "git_hub_pat";
 
 /// One step in the history of the schema. A database's `PRAGMA user_version` is the number of
 /// steps it has had.
@@ -149,6 +157,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_held_runs_where_they_stopped,
     ProjectDatabase::keep_unreported_costs_in_columns,
     ProjectDatabase::keep_each_runs_events,
+    ProjectDatabase::keep_credentials_of_any_kind,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -730,6 +739,56 @@ impl ProjectDatabase {
              );
              CREATE INDEX IF NOT EXISTS run_events_by_project ON run_events (project_id);",
         )?;
+        Ok(())
+    }
+
+    /// Schema version 9: the GitHub personal access tokens saved before credentials had kinds
+    /// (`git_hub_pat`) become credentials of the GitHub token kind (BRUK-203), keeping their ids,
+    /// so the projects and module settings that picked them keep them. Their Keychain items are
+    /// queued to be relabelled ("Bruk: GitHub token — name") once the Keychain can be reached
+    /// ([`TwoStoreSecrets::relabel_pending_keychain_items`]), since opening the database doesn't
+    /// reach it. A row that doesn't read as JSON is left as it is.
+    fn keep_credentials_of_any_kind(&self) -> Result<(), StorageError> {
+        let github_token = serde_json::to_value(InternalPurpose::Credential {
+            credential: CredentialKind::GitHubToken,
+        })?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, detail_json FROM secrets WHERE kind = 'internal'")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut relabel = Vec::new();
+        for (id, raw) in rows {
+            let Ok(mut detail) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(purpose) = detail.pointer_mut("/kind/purpose") else {
+                continue;
+            };
+            if purpose.get("purpose").and_then(serde_json::Value::as_str)
+                != Some(LEGACY_GITHUB_PAT_PURPOSE)
+            {
+                continue;
+            }
+            *purpose = github_token.clone();
+            self.conn.execute(
+                "UPDATE secrets SET detail_json = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&detail)?],
+            )?;
+            if detail
+                .pointer("/source/source")
+                .and_then(serde_json::Value::as_str)
+                == Some("keychain")
+            {
+                relabel.push(id);
+            }
+        }
+        if !relabel.is_empty() {
+            log::info!("db.github_pats_became_credentials count={}", relabel.len());
+            self.queue_keychain_relabels(&relabel)?;
+        }
         Ok(())
     }
 
@@ -1697,6 +1756,40 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// The secrets whose Keychain items are waiting to be relabelled.
+    pub fn pending_keychain_relabels(&self) -> Result<Vec<SecretId>, StorageError> {
+        Ok(self
+            .get_app_setting_raw(KEYCHAIN_RELABEL_PENDING_KEY)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default())
+    }
+
+    /// Adds secrets to those whose Keychain items are to be relabelled.
+    fn queue_keychain_relabels(&self, ids: &[SecretId]) -> Result<(), StorageError> {
+        let mut pending = self.pending_keychain_relabels()?;
+        for id in ids {
+            if !pending.contains(id) {
+                pending.push(id.clone());
+            }
+        }
+        self.save_keychain_relabels(&pending)
+    }
+
+    /// Keeps `pending` as the secrets whose Keychain items are to be relabelled.
+    fn save_keychain_relabels(&self, pending: &[SecretId]) -> Result<(), StorageError> {
+        if pending.is_empty() {
+            self.conn.execute(
+                "DELETE FROM app_settings WHERE key = ?1",
+                params![KEYCHAIN_RELABEL_PENDING_KEY],
+            )?;
+            return Ok(());
+        }
+        self.set_app_setting_raw(
+            KEYCHAIN_RELABEL_PENDING_KEY,
+            &serde_json::to_string(pending)?,
+        )
+    }
+
     /// Returns this database's unique Keychain namespace UUID (`secret_store_instance_id`),
     /// minting and persisting a new UUID v4 on first access.
     pub fn ensure_db_instance_id(&self) -> Result<String, StorageError> {
@@ -1904,6 +1997,52 @@ impl ProjectDatabase {
         record.preview = None;
         record.validate().map_err(StorageError::Secret)?;
         self.insert_secret_row(&record)?;
+        Ok(record)
+    }
+
+    /// Points a secret read from a secret manager at another reference in the same manager (an
+    /// `op://` path, say), with `expires_on` as its expiry date. It keeps its id and name, so the
+    /// projects and module settings that picked it, and `${NAME}` lookups, read the new reference
+    /// from their next use. The reference is checked as a new one is.
+    pub fn update_manager_reference(
+        &self,
+        id: &str,
+        reference: &str,
+        expires_on: Option<NaiveDate>,
+    ) -> Result<SecretRecord, StorageError> {
+        let mut record = self
+            .get_secret(id)?
+            .ok_or_else(|| StorageError::Secret(format!("secret '{id}' not found")))?;
+        let SecretSource::Manager {
+            reference: current, ..
+        } = &mut record.source
+        else {
+            return Err(StorageError::Secret(format!(
+                "'{}' isn't read from a secret manager",
+                record.name
+            )));
+        };
+        *current = reference.trim().to_owned();
+        record.state = SecretState::Ready;
+        record.preview = None;
+        record.expires_on = expires_on;
+        record.updated_at = current_unix_seconds();
+        self.update_secret_row(&record)?;
+        Ok(record)
+    }
+
+    /// Changes only a secret's expiry date, leaving its value or reference as it is.
+    pub fn set_secret_expiry(
+        &self,
+        id: &str,
+        expires_on: Option<NaiveDate>,
+    ) -> Result<SecretRecord, StorageError> {
+        let mut record = self
+            .get_secret(id)?
+            .ok_or_else(|| StorageError::Secret(format!("secret '{id}' not found")))?;
+        record.expires_on = expires_on;
+        record.updated_at = current_unix_seconds();
+        self.update_secret_row(&record)?;
         Ok(record)
     }
 
@@ -2399,11 +2538,15 @@ pub trait TwoStoreSecrets {
     /// `needs_value`. If the user cancels or Keychain fails, the existing secret stays intact. A
     /// secret deleted while its new value was written has the item deleted again, and the
     /// replace fails.
+    ///
+    /// The secret keeps its id and name, so whatever picked it gets the new value from its next
+    /// read, and takes `expires_on` as its expiry date.
     fn replace_keychain_secret(
         &self,
         store: &dyn SecretStore,
         id: &str,
         new_value: &SecretString,
+        expires_on: Option<NaiveDate>,
         project_name: Option<&str>,
     ) -> Result<SecretRecord, StorageError> {
         validate_secret_value(new_value.expose_secret()).map_err(StorageError::Secret)?;
@@ -2430,6 +2573,7 @@ pub trait TwoStoreSecrets {
             record.source = SecretSource::Keychain;
             record.state = SecretState::Ready;
             record.preview = preview;
+            record.expires_on = expires_on;
             record.updated_at = current_unix_seconds();
             db.update_secret_row(&record)?;
             Ok(Some(record))
@@ -2490,6 +2634,68 @@ pub trait TwoStoreSecrets {
             delete_tombstoned_item(self, store, id, &account_key);
         }
         Ok(deleted)
+    }
+
+    /// Relabels the Keychain items of the secrets queued while the Keychain couldn't be reached
+    /// (schema version 9's GitHub tokens, whose items were labelled "GitHub PAT"), naming each as
+    /// its record now says. Skipped, like the tombstone sweep, while the store is unavailable,
+    /// when it's a memory store (unless `allow_memory`) and while a database path change waits
+    /// to be confirmed. A secret since deleted, or no longer in the Keychain, leaves the queue; an
+    /// item the Keychain won't relabel stays queued for the next launch. Returns how many items
+    /// were relabelled.
+    fn relabel_pending_keychain_items(
+        &self,
+        store: &dyn SecretStore,
+        allow_memory: bool,
+    ) -> Result<usize, StorageError> {
+        let pending = self.sqlite_step(|db| db.pending_keychain_relabels())?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        if !store.status().is_available() || (!allow_memory && store.is_memory()) {
+            return Ok(0);
+        }
+        if self
+            .sqlite_step(|db| db.check_database_path_change())?
+            .is_some()
+        {
+            return Ok(0);
+        }
+        let mut done = Vec::new();
+        let mut relabelled = 0usize;
+        for id in &pending {
+            let found = self.sqlite_step(|db| match db.get_secret(id)? {
+                Some(record) if matches!(record.source, SecretSource::Keychain) => {
+                    Ok(Some((record, db.ensure_db_instance_id()?)))
+                }
+                _ => Ok(None),
+            })?;
+            let Some((record, instance_id)) = found else {
+                done.push(id.clone());
+                continue;
+            };
+            let account_key = keychain_account_key(&instance_id, &record.id);
+            match store.update_label(&account_key, &keychain_item_label(&record, None)) {
+                Ok(()) => {
+                    done.push(id.clone());
+                    relabelled += 1;
+                }
+                Err(err) => log::warn!("db.relabel_keychain_item_failed secret_id={id} err={err}"),
+            }
+        }
+        self.sqlite_step(|db| {
+            let left: Vec<SecretId> = db
+                .pending_keychain_relabels()?
+                .into_iter()
+                .filter(|id| !done.contains(id))
+                .collect();
+            db.save_keychain_relabels(&left)
+        })?;
+        log::info!(
+            "db.relabel_keychain_items total={} relabelled={relabelled}",
+            pending.len()
+        );
+        Ok(relabelled)
     }
 
     /// Launch sweep retrying outstanding tombstones (§5).
@@ -2603,8 +2809,12 @@ fn scrub_copied_database(path: &Path) -> Result<(), StorageError> {
     conn.execute_batch("PRAGMA secure_delete = ON")?;
     if table_exists(&conn, "app_settings")? {
         conn.execute(
-            "DELETE FROM app_settings WHERE key IN (?1, ?2)",
-            params![SECRET_STORE_INSTANCE_ID_KEY, SECRET_STORE_LAST_PATH_KEY],
+            "DELETE FROM app_settings WHERE key IN (?1, ?2, ?3)",
+            params![
+                SECRET_STORE_INSTANCE_ID_KEY,
+                SECRET_STORE_LAST_PATH_KEY,
+                KEYCHAIN_RELABEL_PENDING_KEY
+            ],
         )?;
     }
     if table_exists(&conn, "secret_tombstones")? {
@@ -2636,6 +2846,9 @@ struct SecretDetailJson {
     description: String,
     #[serde(default)]
     preview: Option<String>,
+    /// The day the value stops working, as `"2027-03-03"`; left out when there's none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_on: Option<String>,
 }
 
 impl SecretDetailJson {
@@ -2645,6 +2858,9 @@ impl SecretDetailJson {
             source: record.source.clone(),
             description: record.description.clone(),
             preview: record.preview.clone(),
+            expires_on: record
+                .expires_on
+                .map(|date| factory_secrets::expiry_date_input(Some(date))),
         }
     }
 }
@@ -2679,6 +2895,10 @@ fn map_secret_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecretRecord> {
         created_at,
         updated_at,
         last_used_at,
+        expires_on: detail
+            .expires_on
+            .as_deref()
+            .and_then(|raw| factory_secrets::parse_expiry_date(raw).ok().flatten()),
     })
 }
 
@@ -3143,7 +3363,7 @@ mod tests {
 
     #[test]
     fn opening_drops_openrouter_secrets_and_tombstones_their_keychain_items() {
-        use factory_secrets::{InternalPurpose, MemoryStore};
+        use factory_secrets::{CredentialKind, InternalPurpose, MemoryStore};
 
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("bruk.db");
@@ -3154,7 +3374,9 @@ mod tests {
             let pat = SecretRecord::new_keychain(
                 "Work PAT",
                 SecretKind::Internal {
-                    purpose: InternalPurpose::GitHubPat,
+                    purpose: InternalPurpose::Credential {
+                        credential: CredentialKind::GitHubToken,
+                    },
                 },
                 100,
             );
@@ -3208,6 +3430,284 @@ mod tests {
         );
         assert_eq!(reopened.sweep_secret_tombstones(&store, true).unwrap(), 1);
         assert!(store.is_empty());
+    }
+
+    /// GitHub personal access tokens saved before credentials had kinds load as credentials of the
+    /// GitHub token kind, with their ids unchanged, so whatever picked them keeps them; their
+    /// Keychain items are relabelled once the Keychain can be reached, and only once (BRUK-203).
+    #[test]
+    fn github_pats_saved_before_credentials_had_kinds_become_github_tokens_with_their_ids() {
+        use factory_secrets::MemoryStore;
+
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        let store = MemoryStore::new();
+        let github_token = SecretKind::Internal {
+            purpose: InternalPurpose::Credential {
+                credential: CredentialKind::GitHubToken,
+            },
+        };
+        let (in_keychain, in_manager, account_key) = {
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            let instance_id = db.ensure_db_instance_id().unwrap();
+            let mut in_keychain = SecretRecord::new_keychain("Work PAT", github_token.clone(), 100);
+            in_keychain.preview = Some("…abcd".to_owned());
+            db.insert_secret_row(&in_keychain).unwrap();
+            let in_manager = SecretRecord::new_manager_ref(
+                "Team PAT",
+                github_token.clone(),
+                "1password",
+                "op://Team/GitHub/token",
+                100,
+            );
+            db.insert_secret_row(&in_manager).unwrap();
+            let account_key = keychain_account_key(&instance_id, &in_keychain.id);
+            store
+                .set(
+                    &account_key,
+                    "Bruk: GitHub PAT — Work PAT",
+                    &SecretString::from("ghp_work_token_abcd"),
+                )
+                .unwrap();
+            // The rows as a Bruk at schema version 8 saved them.
+            let rewritten = db
+                .conn
+                .execute(
+                    "UPDATE secrets SET detail_json = replace(detail_json, ?1, ?2)",
+                    params![
+                        r#"{"purpose":"credential","credential":"github_token"}"#,
+                        r#"{"purpose":"git_hub_pat"}"#
+                    ],
+                )
+                .unwrap();
+            assert_eq!(rewritten, 2);
+            db.conn.pragma_update(None, "user_version", 8).unwrap();
+            (in_keychain, in_manager, account_key)
+        };
+
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_MIGRATIONS.len() as i64);
+        let loaded = db.list_secrets().unwrap();
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|s| (s.id.as_str(), s.name.as_str(), s.credential_kind()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    in_manager.id.as_str(),
+                    "Team PAT",
+                    Some(CredentialKind::GitHubToken)
+                ),
+                (
+                    in_keychain.id.as_str(),
+                    "Work PAT",
+                    Some(CredentialKind::GitHubToken)
+                ),
+            ]
+        );
+        let work = db.get_secret(&in_keychain.id).unwrap().unwrap();
+        assert_eq!(work.preview.as_deref(), Some("…abcd"));
+        assert_eq!(work.source, SecretSource::Keychain);
+        assert!(work.is_pickable());
+        // Only the Keychain item needs relabelling.
+        assert_eq!(
+            db.pending_keychain_relabels().unwrap(),
+            vec![in_keychain.id.clone()]
+        );
+        assert_eq!(db.relabel_pending_keychain_items(&store, true).unwrap(), 1);
+        assert_eq!(
+            store.label_of(&account_key).as_deref(),
+            Some("Bruk: GitHub token — Work PAT")
+        );
+        assert!(db.pending_keychain_relabels().unwrap().is_empty());
+        assert_eq!(db.relabel_pending_keychain_items(&store, true).unwrap(), 0);
+        drop(db);
+
+        // The step doesn't run again.
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        assert!(db.pending_keychain_relabels().unwrap().is_empty());
+        assert_eq!(db.list_secrets().unwrap().len(), 2);
+    }
+
+    /// A Keychain the relabelling can't reach keeps the secrets queued for the next launch.
+    #[test]
+    fn keychain_items_wait_to_be_relabelled_until_the_keychain_can_be_reached() {
+        use factory_secrets::{MemoryStore, StoreStatus};
+
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let record = SecretRecord::new_keychain(
+            "Work PAT",
+            SecretKind::Internal {
+                purpose: InternalPurpose::Credential {
+                    credential: CredentialKind::GitHubToken,
+                },
+            },
+            100,
+        );
+        db.insert_secret_row(&record).unwrap();
+        db.queue_keychain_relabels(std::slice::from_ref(&record.id))
+            .unwrap();
+        let store = MemoryStore::new();
+        store.set_status(StoreStatus::Locked);
+        assert_eq!(db.relabel_pending_keychain_items(&store, true).unwrap(), 0);
+        assert_eq!(
+            db.pending_keychain_relabels().unwrap(),
+            vec![record.id.clone()]
+        );
+        // Nor does a memory store stand in for the Keychain, unless asked.
+        store.set_status(StoreStatus::Available);
+        assert_eq!(db.relabel_pending_keychain_items(&store, false).unwrap(), 0);
+        assert_eq!(db.relabel_pending_keychain_items(&store, true).unwrap(), 1);
+        assert!(db.pending_keychain_relabels().unwrap().is_empty());
+    }
+
+    /// An expiry date is kept with the rest of the record, in the database only: it survives a
+    /// restart, and an update can set or clear it (BRUK-203).
+    #[test]
+    fn expiry_dates_are_kept_with_the_record_and_survive_reopening() {
+        use factory_secrets::MemoryStore;
+
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        let store = MemoryStore::new();
+        let march = NaiveDate::from_ymd_opt(2027, 3, 3).unwrap();
+        let june = NaiveDate::from_ymd_opt(2027, 6, 30).unwrap();
+        let (dated, undated, managed) = {
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            let dated = db
+                .create_keychain_secret(
+                    &store,
+                    app_env_secret("DATED_TOKEN").with_expiry(Some(march)),
+                    &SecretString::from("dated-value-0000"),
+                    None,
+                )
+                .unwrap();
+            let undated = db
+                .create_keychain_secret(
+                    &store,
+                    app_env_secret("UNDATED_TOKEN"),
+                    &SecretString::from("undated-value-0000"),
+                    None,
+                )
+                .unwrap();
+            let managed = db
+                .create_manager_secret(
+                    SecretRecord::new_manager_ref(
+                        "LINEAR_TOKEN",
+                        app_env_secret("LINEAR_TOKEN").kind,
+                        "1password",
+                        "op://Eng/Linear/token",
+                        100,
+                    )
+                    .with_expiry(Some(june)),
+                )
+                .unwrap();
+            (dated, undated, managed)
+        };
+
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let expiry = |id: &str| db.get_secret(id).unwrap().unwrap().expires_on;
+        assert_eq!(expiry(&dated.id), Some(march));
+        assert_eq!(expiry(&undated.id), None);
+        assert_eq!(expiry(&managed.id), Some(june));
+        let raw: String = db
+            .conn
+            .query_row(
+                "SELECT detail_json FROM secrets WHERE id = ?1",
+                params![dated.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(raw.contains(r#""expires_on":"2027-03-03""#), "{raw}");
+        // The Keychain item holds the value alone.
+        let account_key = keychain_account_key(&db.ensure_db_instance_id().unwrap(), &dated.id);
+        assert!(!store.label_of(&account_key).unwrap().contains("2027"));
+
+        // A new value comes with the expiry date it's given.
+        let renewed = db
+            .replace_keychain_secret(
+                &store,
+                &dated.id,
+                &SecretString::from("renewed-value-1111"),
+                Some(june),
+                None,
+            )
+            .unwrap();
+        assert_eq!(renewed.expires_on, Some(june));
+        assert_eq!(renewed.preview.as_deref(), Some("…1111"));
+        assert_eq!(
+            db.set_secret_expiry(&dated.id, None).unwrap().expires_on,
+            None
+        );
+        assert_eq!(expiry(&dated.id), None);
+        assert_eq!(
+            db.get_secret(&dated.id)
+                .unwrap()
+                .unwrap()
+                .preview
+                .as_deref(),
+            Some("…1111")
+        );
+    }
+
+    /// Updating a secret read from a secret manager edits its reference in place: its id and
+    /// name stay, and the new reference is checked as a new one is (BRUK-203).
+    #[test]
+    fn a_manager_secret_takes_a_new_reference_and_keeps_its_id() {
+        use factory_secrets::MemoryStore;
+
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let june = NaiveDate::from_ymd_opt(2027, 6, 30).unwrap();
+        let managed = db
+            .create_manager_secret(SecretRecord::new_manager_ref(
+                "LINEAR_TOKEN",
+                app_env_secret("LINEAR_TOKEN").kind,
+                "1password",
+                "op://Eng/Linear/token",
+                100,
+            ))
+            .unwrap();
+
+        let updated = db
+            .update_manager_reference(&managed.id, " op://Eng/Linear/rotated ", Some(june))
+            .unwrap();
+        assert_eq!(updated.id, managed.id);
+        assert_eq!(updated.name, "LINEAR_TOKEN");
+        assert_eq!(
+            updated.source,
+            SecretSource::Manager {
+                manager: "1password".to_owned(),
+                reference: "op://Eng/Linear/rotated".to_owned(),
+            }
+        );
+        assert_eq!(updated.expires_on, Some(june));
+        assert_eq!(db.get_secret(&managed.id).unwrap().unwrap(), updated);
+
+        // A reference 1Password can't read is refused, and the secret is left as it was.
+        assert!(
+            db.update_manager_reference(&managed.id, "Eng/Linear/token", None)
+                .is_err()
+        );
+        assert_eq!(db.get_secret(&managed.id).unwrap().unwrap(), updated);
+
+        // A Keychain secret has no reference to update.
+        let store = MemoryStore::new();
+        let in_keychain = db
+            .create_keychain_secret(
+                &store,
+                app_env_secret("API_TOKEN"),
+                &SecretString::from("keychain-value-0000"),
+                None,
+            )
+            .unwrap();
+        let err = db
+            .update_manager_reference(&in_keychain.id, "op://Eng/API/token", None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("isn't read from a secret manager"),
+            "{err}"
+        );
     }
 
     /// What [`LockProbeStore`] runs just before its next write.
@@ -3353,6 +3853,7 @@ mod tests {
                 &created.id,
                 &SecretString::from("second-value-5678"),
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(replaced.preview.as_deref(), Some("…5678"));
@@ -3432,6 +3933,7 @@ mod tests {
                 &store,
                 &saved.id,
                 &SecretString::from("next-value-5678"),
+                None,
                 None,
             )
             .unwrap_err();

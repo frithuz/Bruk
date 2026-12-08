@@ -18,7 +18,7 @@ use factory_module_api::settings::{
 };
 pub use factory_modules::ModuleInfo;
 use factory_modules::{HostError, HostState, HostWaitError, ModuleHost};
-use factory_secrets::{InternalPurpose, SecretKind};
+use factory_secrets::{CredentialKind, NaiveDate, SecretRecord, local_today};
 use factory_types::ProviderLabel;
 use nsh_core::prelude::*;
 use serde_json::Value;
@@ -526,26 +526,44 @@ pub fn run_module_setting_action(module: &str, action_id: &str) {
 }
 
 /// The secrets a module's secret picker offers on Settings › Modules: the app's "Agent and
-/// steps" secrets and its GitHub tokens, by id (the reference the field keeps), named as
-/// Settings › Secrets names them. Never their values.
+/// steps" secrets and its credentials of every kind, by id (the reference the field keeps), named
+/// as Settings › Secrets names them. Never their values.
 pub fn pickable_secrets() -> Vec<SelectChoice> {
-    secrets().with(|s| {
-        s.secrets
-            .iter()
-            .filter(|record| record.is_pickable() && record.project_id().is_none())
-            .map(|record| {
-                let (group, kind) = match &record.kind {
-                    SecretKind::Internal {
-                        purpose: InternalPurpose::GitHubPat,
-                    } => ("GitHub tokens", "GitHub token"),
-                    _ => ("App secrets", "App secret"),
-                };
-                SelectChoice::new(record.id.clone(), record.name.clone())
-                    .with_description(format!("{kind} \u{b7} {}", record.display_preview()))
-                    .with_group(group)
-            })
-            .collect()
-    })
+    secrets().with(|s| secret_picker_choices(&s.secrets, local_today()))
+}
+
+/// What a secret picker offers of `records` on `today`: the app's "Agent and steps" secrets
+/// under *App secrets*, then the credentials under their kind's heading (*GitHub tokens*, *API
+/// keys*, *Other credentials*), each group by name. Beside each name, what it is, its preview and
+/// whether it expires soon or has expired.
+pub(crate) fn secret_picker_choices(
+    records: &[SecretRecord],
+    today: NaiveDate,
+) -> Vec<SelectChoice> {
+    let mut pickable: Vec<(Option<CredentialKind>, &SecretRecord)> = records
+        .iter()
+        .filter(|record| record.is_pickable() && record.project_id().is_none())
+        .map(|record| (record.credential_kind(), record))
+        .collect();
+    pickable.sort_by_cached_key(|(kind, record)| (*kind, record.name.to_lowercase()));
+    pickable
+        .into_iter()
+        .map(|(kind, record)| {
+            let (group, what) = match kind {
+                Some(kind) => (kind.group_label(), kind.label()),
+                None => ("App secrets", "App secret"),
+            };
+            let mut description = Vec::new();
+            if let Some(notice) = record.expiry_state(today).notice() {
+                description.push(notice);
+            }
+            description.push(what.to_owned());
+            description.push(record.display_preview());
+            SelectChoice::new(record.id.clone(), record.name.clone())
+                .with_description(description.join(" \u{b7} "))
+                .with_group(group)
+        })
+        .collect()
 }
 
 /// Bruk's secrets, as the module host reads the ones people picked for modules: through the
@@ -566,6 +584,99 @@ impl factory_modules::PickedSecrets for PickedFromBruk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pickers list the app's "Agent and steps" secrets, then every credential under its kind's
+    /// heading, each group by name, and say beside a name when it expires soon or has expired.
+    /// Project secrets, secrets Bruk no longer delivers and manager auth tokens aren't offered
+    /// (BRUK-203).
+    #[test]
+    fn pickers_group_credentials_by_kind_after_the_app_secrets() {
+        use factory_secrets::{EnvScope, Exposure, InternalPurpose, SecretKind, Sharing};
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let app = |name: &str, exposure: Exposure| {
+            SecretRecord::new_keychain(
+                name,
+                SecretKind::Env {
+                    scope: EnvScope::App {
+                        shared_with: Sharing::AllProjects,
+                    },
+                    exposure,
+                },
+                0,
+            )
+        };
+        let credential = |name: &str, credential: CredentialKind| {
+            SecretRecord::new_keychain(
+                name,
+                SecretKind::Internal {
+                    purpose: InternalPurpose::Credential { credential },
+                },
+                0,
+            )
+        };
+        let mut plan_key = credential("It's a Plan", CredentialKind::ApiKey);
+        plan_key.preview = Some("…k3y9".to_owned());
+        let records = vec![
+            credential("Webhook signing", CredentialKind::Other),
+            plan_key.with_expiry(NaiveDate::from_ymd_opt(2026, 12, 12)),
+            credential("Work GitHub", CredentialKind::GitHubToken)
+                .with_expiry(NaiveDate::from_ymd_opt(2026, 12, 1)),
+            credential("Bot GitHub", CredentialKind::GitHubToken)
+                .with_expiry(NaiveDate::from_ymd_opt(2027, 6, 30)),
+            app("SHARED_TOKEN", Exposure::AgentAndSteps),
+            app("OLD_MCP_TOKEN", Exposure::RemovedMcpOnly),
+            SecretRecord::new_keychain(
+                "PROJECT_TOKEN",
+                SecretKind::Env {
+                    scope: EnvScope::Project(1),
+                    exposure: Exposure::AgentAndSteps,
+                },
+                0,
+            ),
+            SecretRecord::new_keychain(
+                "Bitwarden",
+                SecretKind::Internal {
+                    purpose: InternalPurpose::ManagerAuth {
+                        manager: "bws".to_owned(),
+                    },
+                },
+                0,
+            ),
+        ];
+
+        let choices = secret_picker_choices(&records, today);
+        let shown: Vec<(&str, &str, &str)> = choices
+            .iter()
+            .map(|c| {
+                (
+                    c.group.as_deref().unwrap(),
+                    c.label.as_str(),
+                    c.description.as_deref().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("App secrets", "SHARED_TOKEN", "App secret · ••••••••"),
+                ("GitHub tokens", "Bot GitHub", "GitHub token · ••••••••"),
+                (
+                    "GitHub tokens",
+                    "Work GitHub",
+                    "Expired · GitHub token · ••••••••"
+                ),
+                (
+                    "API keys",
+                    "It's a Plan",
+                    "Expires in 4 days · API key · …k3y9"
+                ),
+                ("Other credentials", "Webhook signing", "Other · ••••••••"),
+            ]
+        );
+        // Each choice keeps the secret's id, the reference the field saves.
+        assert_eq!(choices[3].value, records[1].id);
+    }
 
     #[test]
     fn errors_read_as_sentences() {

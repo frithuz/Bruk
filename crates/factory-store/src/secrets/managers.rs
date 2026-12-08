@@ -106,7 +106,10 @@ pub fn set_one_password_service_account_token(raw_token: &str, on_saved: impl Fn
                 .service_account_secret_id
                 .clone()
             {
-                Some(id) => KeychainTarget::Replace(id),
+                Some(id) => KeychainTarget::Replace {
+                    id,
+                    expires_on: None,
+                },
                 None => KeychainTarget::Create(SecretRecord::new_keychain(
                     "1Password Service Account Token",
                     SecretKind::Internal {

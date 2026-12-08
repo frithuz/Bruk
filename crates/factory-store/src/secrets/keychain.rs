@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use factory_secrets::{SecretId, SecretRecord, SecretStore};
+use factory_secrets::{NaiveDate, SecretId, SecretRecord, SecretStore};
 use factory_storage::{ProjectDatabase, StorageError, TwoStoreSecrets};
 use secrecy::SecretString;
 
@@ -53,12 +53,20 @@ fn tombstone_sweep_job() -> Option<KeychainJob> {
 
 /// Deletes the Keychain items of deleted secrets, locking the database only between Keychain
 /// calls, so a slow Keychain or one waiting on the user at a prompt never keeps the app from it.
+///
+/// Then relabels the Keychain items whose names changed while the Keychain couldn't be reached
+/// (the GitHub tokens saved as "GitHub PAT" before credentials had kinds), the same way.
 pub(crate) fn sweep_tombstones(db: &Mutex<ProjectDatabase>, store: &dyn SecretStore) -> usize {
-    db.sweep_secret_tombstones(store, false)
+    let swept = db
+        .sweep_secret_tombstones(store, false)
         .unwrap_or_else(|err| {
             log::warn!(target: "bruk::secrets", "secrets.sweep_tombstones_failed err={err}");
             0
-        })
+        });
+    if let Err(err) = db.relabel_pending_keychain_items(store, false) {
+        log::warn!(target: "bruk::secrets", "secrets.relabel_keychain_items_failed err={err}");
+    }
+    swept
 }
 
 /// Runs a Keychain save on a worker thread with [`run_in_background`], so a slow Keychain or one
@@ -91,9 +99,13 @@ pub(crate) fn run_keychain_save<T: Send + 'static, E: std::fmt::Display + Send +
     });
 }
 
-/// A Keychain secret to save a value in: an existing one, or a new one.
+/// A Keychain secret to save a value in: an existing one, which takes `expires_on` as its expiry
+/// date, or a new one.
 pub(crate) enum KeychainTarget {
-    Replace(SecretId),
+    Replace {
+        id: SecretId,
+        expires_on: Option<NaiveDate>,
+    },
     Create(SecretRecord),
 }
 
@@ -106,7 +118,9 @@ impl KeychainTarget {
         project_name: Option<&str>,
     ) -> Result<SecretRecord, StorageError> {
         match self {
-            Self::Replace(id) => db.replace_keychain_secret(store, &id, value, project_name),
+            Self::Replace { id, expires_on } => {
+                db.replace_keychain_secret(store, &id, value, expires_on, project_name)
+            }
             Self::Create(record) => db.create_keychain_secret(store, record, value, project_name),
         }
     }

@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use factory_config::{PreferencesTab, ProjectSettingsTab};
 use factory_secrets::{
-    EnvScope, HandledSecrets, InternalPurpose, MemoryStore, ONE_PASSWORD_MANAGER_ID, SecretFix,
-    SecretId, SecretKind, SecretRecord, SecretResolver, SecretState, SecretStore,
-    SecretsMetadataSnapshot, Sharing, StoreStatus,
+    EnvScope, HandledSecrets, MemoryStore, ONE_PASSWORD_MANAGER_ID, SecretFix, SecretId,
+    SecretKind, SecretRecord, SecretResolver, SecretState, SecretStore, SecretsMetadataSnapshot,
+    Sharing, StoreStatus,
 };
 use factory_storage::ProjectDatabase;
 use nsh_core::prelude::*;
@@ -255,24 +255,59 @@ pub fn app_env_secrets() -> Vec<SecretRecord> {
     })
 }
 
-pub fn github_pat_secrets() -> Vec<SecretRecord> {
+/// The credentials people added in Settings › Secrets, of every kind: GitHub tokens first, then
+/// API keys and the others, each kind by name.
+pub fn credentials() -> Vec<SecretRecord> {
+    secrets().with(|s| {
+        let mut credentials: Vec<SecretRecord> = s
+            .secrets
+            .iter()
+            .filter(|r| r.credential_kind().is_some())
+            .cloned()
+            .collect();
+        credentials.sort_by_cached_key(|r| (r.credential_kind(), r.name.to_lowercase()));
+        credentials
+    })
+}
+
+/// The credentials of the GitHub token kind, which a project can sign in to GitHub with.
+pub fn github_token_credentials() -> Vec<SecretRecord> {
     secrets().with(|s| {
         s.secrets
             .iter()
-            .filter(|r| {
-                matches!(
-                    r.kind,
-                    SecretKind::Internal {
-                        purpose: InternalPurpose::GitHubPat
-                    }
-                )
-            })
+            .filter(|r| r.is_github_token())
             .cloned()
             .collect()
     })
 }
 
-pub fn projects_using_github_pat(secret_id: &str) -> Vec<String> {
+/// The selected project's GitHub sign-in as its Sign-in row says it: a GitHub token's name and
+/// preview as the token is now, not as it was when the project picked it, with the token itself.
+pub fn active_project_github_sign_in() -> (String, Option<SecretRecord>) {
+    project_settings().with(|settings_state| {
+        core().with(|core| {
+            secrets().with(|secrets| {
+                let settings = settings_state.active_project_settings_clone(core);
+                let token = settings
+                    .github_pat_id
+                    .as_deref()
+                    .and_then(|id| secrets.secrets.iter().find(|r| r.id == id))
+                    .cloned();
+                let summary = match &token {
+                    Some(token) => settings.sign_in_summary_with_pat(
+                        Some(&token.name),
+                        Some(&token.display_preview()),
+                    ),
+                    None => settings.sign_in_summary(),
+                };
+                (summary, token)
+            })
+        })
+    })
+}
+
+/// The projects signed in to GitHub with the token `secret_id`.
+pub fn projects_using_github_token(secret_id: &str) -> Vec<String> {
     project_settings().with(|s| {
         s.project_settings
             .values()

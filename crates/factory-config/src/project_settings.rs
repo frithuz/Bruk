@@ -209,7 +209,8 @@ pub struct ProjectSettings {
     /// Legacy preview field kept for backward-compat deserialization; replaced by `github_pat_id`.
     #[serde(default)]
     pub github_token_last4: Option<String>,
-    /// Reusable named App-level GitHub PAT (`Internal { purpose: GitHubPat }`) selected for this project.
+    /// The app's GitHub token credential (`Internal { purpose: Credential { credential: GitHubToken } }`)
+    /// this project signs in with.
     #[serde(default)]
     pub github_pat_id: Option<SecretId>,
     pub source_connected: bool,

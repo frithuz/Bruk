@@ -1125,7 +1125,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        InternalPurpose, Sharing,
+        CredentialKind, InternalPurpose, Sharing,
         managers::{ManagerStatus, SecretManager},
         store::MemoryStore,
     };
@@ -1148,6 +1148,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             last_used_at: None,
+            expires_on: None,
         }
     }
 
@@ -1224,7 +1225,9 @@ mod tests {
                     id: "int-pat".to_owned(),
                     name: "INTERNAL_SECRET".to_owned(),
                     kind: SecretKind::Internal {
-                        purpose: InternalPurpose::GitHubPat,
+                        purpose: InternalPurpose::Credential {
+                            credential: CredentialKind::GitHubToken,
+                        },
                     },
                     source: SecretSource::Keychain,
                     state: SecretState::Ready,
@@ -1233,6 +1236,7 @@ mod tests {
                     created_at: 0,
                     updated_at: 0,
                     last_used_at: None,
+                    expires_on: None,
                 },
             ],
             project_plain_env: BTreeMap::new(),
@@ -1488,6 +1492,7 @@ mod tests {
                 created_at: 0,
                 updated_at: 0,
                 last_used_at: None,
+                expires_on: None,
             }],
             ..Default::default()
         };
@@ -1821,7 +1826,12 @@ mod tests {
                     Exposure::AgentAndSteps,
                     SecretState::Ready,
                 ),
-                internal("pat", InternalPurpose::GitHubPat),
+                internal(
+                    "pat",
+                    InternalPurpose::Credential {
+                        credential: CredentialKind::GitHubToken,
+                    },
+                ),
                 internal(
                     "op-auth",
                     InternalPurpose::ManagerAuth {
@@ -1980,7 +1990,9 @@ mod tests {
                 from_1password("op-other", "OTHER_TOKEN", 2, "op://Eng/Other/token"),
                 SecretRecord {
                     kind: SecretKind::Internal {
-                        purpose: InternalPurpose::GitHubPat,
+                        purpose: InternalPurpose::Credential {
+                            credential: CredentialKind::GitHubToken,
+                        },
                     },
                     ..make_env_record(
                         "pat",

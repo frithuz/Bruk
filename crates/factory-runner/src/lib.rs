@@ -376,7 +376,7 @@ pub struct WorkflowRunRequest {
     pub github_auth: Option<GitHubAuth>,
     /// GitHub sign-in mode (used with `github_pat_secret_id` for off-UI-thread PAT resolution).
     pub github_auth_mode: IssueSourceAuthMode,
-    /// Optional `Internal { purpose: GitHubPat }` secret id resolved on the runner thread.
+    /// Optional GitHub token credential's secret id, resolved on the runner thread.
     pub github_pat_secret_id: Option<SecretId>,
     /// Optional off-UI-thread secret resolver for Env & Internal secrets.
     pub secret_resolver: Option<Arc<SecretResolver>>,
@@ -5845,6 +5845,7 @@ mod tests {
                 created_at: 0,
                 updated_at: 0,
                 last_used_at: None,
+                expires_on: None,
             }],
             ..Default::default()
         };

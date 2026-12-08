@@ -3,6 +3,7 @@
 //! Names (e.g. `${LINEAR_TOKEN}`) are the repository contract; bindings to OS keychains or
 //! external managers live strictly in local user state and never enter git.
 
+pub mod expiry;
 pub mod handled;
 pub mod managers;
 pub mod redactor;
@@ -15,6 +16,11 @@ use factory_types::ProjectId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use chrono::NaiveDate;
+pub use expiry::{
+    EXPIRES_SOON_DAYS, ExpiryState, expiry_date_input, format_expiry_date, local_today,
+    parse_expiry_date,
+};
 pub use handled::HandledSecrets;
 pub use managers::{
     BUILT_IN_COMMAND_MANAGER_PRESETS, CancellationToken, CommandManagerPreset,
@@ -33,8 +39,9 @@ pub use store::{
 };
 
 pub use factory_types::{
-    EnvScope, Exposure, InternalPurpose, ManagerId, ONE_PASSWORD_MANAGER_ID, SecretFailure,
-    SecretFix, SecretId, SecretKind, SecretProblem, SecretSource, SecretState, Sharing,
+    CredentialKind, EnvScope, Exposure, InternalPurpose, ManagerId, ONE_PASSWORD_MANAGER_ID,
+    SecretFailure, SecretFix, SecretId, SecretKind, SecretProblem, SecretSource, SecretState,
+    Sharing,
 };
 
 /// Generates a new random UUID v4 [`SecretId`].
@@ -72,7 +79,9 @@ pub fn keychain_item_label(record: &SecretRecord, project_name: Option<&str>) ->
             None => format!("Bruk: {}", record.name),
         },
         SecretKind::Internal { purpose } => match purpose {
-            InternalPurpose::GitHubPat => format!("Bruk: GitHub PAT — {}", record.name),
+            InternalPurpose::Credential { credential } => {
+                format!("Bruk: {} — {}", credential.label(), record.name)
+            }
             InternalPurpose::ManagerAuth { .. } => format!("Bruk: Manager Auth — {}", record.name),
             InternalPurpose::ProviderSpawnEnv => format!("Bruk: Provider Env — {}", record.name),
         },
@@ -97,6 +106,14 @@ pub struct SecretRecord {
     pub updated_at: i64,
     #[serde(default)]
     pub last_used_at: Option<i64>,
+    /// The day its value stops working, as people recorded it: it counts as expired from the
+    /// start of that day, local time. Kept with the rest of the record, never in the Keychain.
+    #[serde(
+        default,
+        with = "expiry::serde_date",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_on: Option<NaiveDate>,
 }
 
 impl SecretRecord {
@@ -113,6 +130,7 @@ impl SecretRecord {
             created_at: now,
             updated_at: now,
             last_used_at: None,
+            expires_on: None,
         }
     }
 
@@ -138,7 +156,19 @@ impl SecretRecord {
             created_at: now,
             updated_at: now,
             last_used_at: None,
+            expires_on: None,
         }
+    }
+
+    /// The same record with `expires_on` as its expiry date.
+    pub fn with_expiry(mut self, expires_on: Option<NaiveDate>) -> Self {
+        self.expires_on = expires_on;
+        self
+    }
+
+    /// Where this secret stands against its expiry date on `today`.
+    pub fn expiry_state(&self, today: NaiveDate) -> ExpiryState {
+        ExpiryState::of(self.expires_on, today)
     }
 
     /// Returns the masked display preview (`"…a1b2"` when available, else `"••••••••"`).
@@ -195,13 +225,28 @@ impl SecretRecord {
         matches!(self.kind, SecretKind::Internal { .. })
     }
 
+    /// The kind of credential this is, when it's one people added in Settings › Secrets.
+    pub fn credential_kind(&self) -> Option<CredentialKind> {
+        match self.kind {
+            SecretKind::Internal {
+                purpose: InternalPurpose::Credential { credential },
+            } => Some(credential),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a credential of the GitHub token kind, which a project can sign in with.
+    pub fn is_github_token(&self) -> bool {
+        self.credential_kind() == Some(CredentialKind::GitHubToken)
+    }
+
     /// Whether people can pick this secret for a module's settings (a secret picker field): an
-    /// "Agent and steps" Env secret, or a GitHub token. Secret manager credentials and other
-    /// sealed secrets never reach a module, nor do secrets Bruk no longer delivers.
+    /// "Agent and steps" Env secret, or a credential of any kind. Secret manager credentials and
+    /// other sealed secrets never reach a module, nor do secrets Bruk no longer delivers.
     pub fn is_pickable(&self) -> bool {
         match &self.kind {
             SecretKind::Env { exposure, .. } => exposure.is_delivered(),
-            SecretKind::Internal { purpose } => matches!(purpose, InternalPurpose::GitHubPat),
+            SecretKind::Internal { .. } => self.credential_kind().is_some(),
         }
     }
 
@@ -650,8 +695,82 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             last_used_at: None,
+            expires_on: None,
         };
         assert!(record.validate().is_err());
+    }
+
+    /// A credential's kind names its Keychain item and lets modules' secret pickers offer it;
+    /// manager auth tokens stay out of pickers (BRUK-203).
+    #[test]
+    fn credentials_of_every_kind_are_labelled_by_kind_and_pickable() {
+        for (kind, label) in [
+            (CredentialKind::GitHubToken, "Bruk: GitHub token — Work"),
+            (CredentialKind::ApiKey, "Bruk: API key — Work"),
+            (CredentialKind::Other, "Bruk: Other — Work"),
+        ] {
+            let record = SecretRecord::new_keychain(
+                "Work",
+                SecretKind::Internal {
+                    purpose: InternalPurpose::Credential { credential: kind },
+                },
+                0,
+            );
+            assert_eq!(keychain_item_label(&record, None), label);
+            assert_eq!(record.credential_kind(), Some(kind));
+            assert_eq!(
+                record.is_github_token(),
+                kind == CredentialKind::GitHubToken
+            );
+            assert!(record.is_pickable() && record.is_internal());
+            assert_eq!(record.env_exposure(), None);
+        }
+        let manager_token = SecretRecord::new_keychain(
+            "Bitwarden",
+            SecretKind::Internal {
+                purpose: InternalPurpose::ManagerAuth {
+                    manager: "bws".to_owned(),
+                },
+            },
+            0,
+        );
+        assert!(!manager_token.is_pickable());
+        assert_eq!(manager_token.credential_kind(), None);
+    }
+
+    /// Credentials are saved with their kind, and records with an expiry date keep it as a
+    /// date alone; records saved before either still load.
+    #[test]
+    fn credential_kinds_and_expiry_dates_round_trip_through_json() {
+        let kind = SecretKind::Internal {
+            purpose: InternalPurpose::Credential {
+                credential: CredentialKind::ApiKey,
+            },
+        };
+        let json = serde_json::to_string(&kind).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"internal","purpose":{"purpose":"credential","credential":"api_key"}}"#
+        );
+        assert_eq!(serde_json::from_str::<SecretKind>(&json).unwrap(), kind);
+
+        let record = SecretRecord::new_keychain("Work", kind, 0)
+            .with_expiry(chrono::NaiveDate::from_ymd_opt(2027, 3, 3));
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["expires_on"], "2027-03-03");
+        let back: SecretRecord = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back, record);
+
+        let mut undated = json;
+        undated.as_object_mut().unwrap().remove("expires_on");
+        let back: SecretRecord = serde_json::from_value(undated).unwrap();
+        assert_eq!(back.expires_on, None);
+        assert!(
+            serde_json::to_value(&back)
+                .unwrap()
+                .get("expires_on")
+                .is_none()
+        );
     }
 
     #[test]

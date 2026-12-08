@@ -1707,6 +1707,42 @@ mod its_a_plan {
             .to_string()
     }
 
+    /// Adds the credential `name`, an API key holding `value`, on Settings › Secrets, which shows,
+    /// and returns its id, which secret pickers know it by.
+    fn add_api_key_credential(
+        app: &mut Headless,
+        db_path: &Path,
+        name: &str,
+        value: &str,
+    ) -> String {
+        app.press("id:prefs-secrets-add-credential-btn").unwrap();
+        app.wait_for("id:prefs-secrets-credential-name-input")
+            .unwrap();
+        app.press("id:prefs-secrets-credential-kind-api_key")
+            .unwrap();
+        app.type_text("id:prefs-secrets-credential-name-input", name)
+            .unwrap();
+        app.paste(
+            "id:prefs-secrets-credential-value-input",
+            &nsh_core::PasteEvent::new(value),
+        )
+        .unwrap();
+        app.press("id:prefs-secrets-credential-save").unwrap();
+        app.wait_for(&format!("Saved API key '{name}' in Keychain."))
+            .unwrap();
+        app.wait_for_gone("id:prefs-secrets-credential-name-input", WAIT)
+            .unwrap();
+        ProjectDatabase::open(db_path)
+            .unwrap()
+            .list_secrets()
+            .unwrap()
+            .into_iter()
+            .find(|secret| secret.name == name)
+            .unwrap()
+            .id
+            .to_string()
+    }
+
     /// Whether any text on screen starts with `start`.
     fn shows_starting(app: &mut Headless, start: &str) -> bool {
         app.screen()
@@ -1756,12 +1792,13 @@ mod its_a_plan {
         };
         let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
 
-        // An API key for every project and one for this project, in Settings › Secrets.
+        // An API key for every project, a credential of the API key kind, and one for this
+        // project, an app secret, in Settings › Secrets.
         app.press_key("mod+,").unwrap();
         app.wait_for("id:prefs-tab-secrets").unwrap();
         app.press("id:prefs-tab-secrets").unwrap();
         app.wait_for("id:prefs-secrets-store-status").unwrap();
-        let pane_key = add_app_secret(&mut app, &db_path, "PLAN_KEY", PANE_KEY);
+        let pane_key = add_api_key_credential(&mut app, &db_path, "It's a Plan", PANE_KEY);
         let project_key = add_app_secret(&mut app, &db_path, "WEB_PLAN_KEY", PROJECT_KEY);
         app.press_window_close("preferences").unwrap();
 
@@ -1830,6 +1867,9 @@ mod its_a_plan {
         let pick_pane_key =
             format!("id:prefs-module-bruk-itsaplan-setting-api_key-option-{pane_key}");
         app.wait_for(&pick_pane_key).unwrap();
+        // The picker offers the app secrets, then the credentials under their kind.
+        assert!(app.screen().shows("App secrets"));
+        assert!(app.screen().shows("API keys"));
         app.press(&pick_pane_key).unwrap();
         settle_background_jobs(&mut app);
         app.press("id:prefs-module-bruk-itsaplan-setting-action-test_connection")

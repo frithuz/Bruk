@@ -105,14 +105,59 @@ impl Exposure {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "purpose", rename_all = "snake_case")]
 pub enum InternalPurpose {
-    /// Reusable named App-level GitHub PAT, selectable per project.
-    GitHubPat,
+    /// A credential people add in Settings › Secrets, of the kind they say: a GitHub token a
+    /// project can sign in with, or one a module's secret picker can offer. Saved as
+    /// `git_hub_pat` before credentials had kinds; schema version 9 made those GitHub tokens.
+    Credential { credential: CredentialKind },
     /// Auth token for 1Password Service Account or a Command Manager (MUST be Keychain-backed).
     ManagerAuth { manager: ManagerId },
     /// Secret that backed a Claude or Codex CLI spawn-settings env var. Nothing reads these any
     /// more (the spawn settings went with the CLI drivers); kept so records saved before still
     /// load.
     ProviderSpawnEnv,
+}
+
+/// The kind of a credential: what its row is badged, what its Keychain item is called and the
+/// group it's listed under in secret pickers. A project's GitHub sign-in offers only GitHub tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    #[serde(rename = "github_token")]
+    GitHubToken,
+    ApiKey,
+    Other,
+}
+
+impl CredentialKind {
+    /// Every kind, in the order they're offered and listed.
+    pub const ALL: [Self; 3] = [Self::GitHubToken, Self::ApiKey, Self::Other];
+
+    /// One credential of this kind: its row's badge and its Keychain item's name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GitHubToken => "GitHub token",
+            Self::ApiKey => "API key",
+            Self::Other => "Other",
+        }
+    }
+
+    /// The heading secret pickers list credentials of this kind under.
+    pub fn group_label(self) -> &'static str {
+        match self {
+            Self::GitHubToken => "GitHub tokens",
+            Self::ApiKey => "API keys",
+            Self::Other => "Other credentials",
+        }
+    }
+
+    /// The kind's id in test ids and saved records (`github_token`, `api_key`, `other`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::GitHubToken => "github_token",
+            Self::ApiKey => "api_key",
+            Self::Other => "other",
+        }
+    }
 }
 
 /// Where a secret's value lives.

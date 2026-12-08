@@ -10,7 +10,9 @@ use factory_config::{
 };
 use factory_github::{IntakeRule, ProjectWorkQueue};
 use factory_module_api::issues::IssueFilterClause;
-use factory_secrets::{InternalPurpose, SecretKind, SecretRecord};
+use factory_secrets::{
+    CredentialKind, InternalPurpose, SecretKind, SecretRecord, parse_expiry_date,
+};
 use factory_types::{
     AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, current_unix_seconds,
 };
@@ -19,6 +21,7 @@ use nsh_core::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::McpServerError;
+use crate::secrets::edit::refresh_github_token_previews;
 use crate::secrets::keychain::{KeychainTarget, run_keychain_save};
 use crate::secrets::secrets;
 use crate::shell::{ActiveView, shell};
@@ -261,10 +264,22 @@ pub fn set_project_fallback_workflow(workflow: &str) {
     });
 }
 
-/// Saves a GitHub personal access token for the selected project. Outside Demo Mode it goes in
-/// the Keychain on a worker thread, and the project uses it once it's saved; `on_saved` runs
-/// then.
-pub fn set_project_github_token(raw_token: &str, on_saved: impl FnOnce() + 'static) {
+/// Saves a GitHub token for the selected project, with the expiry date typed in `expiry`
+/// (`YYYY-MM-DD`, or empty for none). The project's own token is updated in place, keeping its
+/// id, so every project signed in with it gets the new value; without one, a GitHub token
+/// credential is added for it. Outside Demo Mode it goes in the Keychain on a worker thread, and
+/// the project uses it once it's saved; `on_saved` runs then.
+pub fn set_project_github_token(raw_token: &str, expiry: &str, on_saved: impl FnOnce() + 'static) {
+    let expires_on = match parse_expiry_date(expiry) {
+        Ok(expires_on) => expires_on,
+        Err(err) => {
+            project_settings().update(|s| {
+                s.project_settings_feedback = None;
+                s.project_settings_error = Some(err);
+            });
+            return;
+        }
+    };
     let mut job = None;
     let mut saved_now = false;
     batch(|| {
@@ -297,24 +312,20 @@ pub fn set_project_github_token(raw_token: &str, on_saved: impl FnOnce() + 'stat
                         return;
                     };
                     let target = match checked.github_pat_id.clone() {
-                        Some(pat_id) => KeychainTarget::Replace(pat_id),
+                        Some(pat_id) => KeychainTarget::Replace {
+                            id: pat_id,
+                            expires_on,
+                        },
                         None => {
                             let base_name = if project_name.trim().is_empty() {
-                                "GitHub PAT".to_owned()
+                                "GitHub token".to_owned()
                             } else {
-                                format!("{project_name} GitHub PAT")
+                                format!("{project_name} GitHub token")
                             };
                             let existing_names: BTreeSet<String> = secrets
                                 .secrets
                                 .iter()
-                                .filter(|r| {
-                                    matches!(
-                                        r.kind,
-                                        SecretKind::Internal {
-                                            purpose: InternalPurpose::GitHubPat
-                                        }
-                                    )
-                                })
+                                .filter(|r| r.is_github_token())
                                 .map(|r| r.name.to_ascii_lowercase())
                                 .collect();
                             let mut name = base_name.clone();
@@ -323,13 +334,18 @@ pub fn set_project_github_token(raw_token: &str, on_saved: impl FnOnce() + 'stat
                                 name = format!("{base_name} ({n})");
                                 n += 1;
                             }
-                            KeychainTarget::Create(SecretRecord::new_keychain(
-                                name,
-                                SecretKind::Internal {
-                                    purpose: InternalPurpose::GitHubPat,
-                                },
-                                current_unix_seconds(),
-                            ))
+                            KeychainTarget::Create(
+                                SecretRecord::new_keychain(
+                                    name,
+                                    SecretKind::Internal {
+                                        purpose: InternalPurpose::Credential {
+                                            credential: CredentialKind::GitHubToken,
+                                        },
+                                    },
+                                    current_unix_seconds(),
+                                )
+                                .with_expiry(expires_on),
+                            )
                         }
                     };
                     job = Some((db, Arc::clone(&secrets.secret_store), target, project_name));
@@ -352,6 +368,7 @@ pub fn set_project_github_token(raw_token: &str, on_saved: impl FnOnce() + 'stat
         move |s, res| match res {
             Ok(rec) => {
                 s.secrets.refresh_secrets_state(s.core);
+                refresh_github_token_previews(s, &rec);
                 // A project removed meanwhile keeps nothing; the token stays saved for others.
                 let Some(settings) = s.settings.project_settings.get_mut(&project_name) else {
                     return false;

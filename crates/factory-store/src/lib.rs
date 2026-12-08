@@ -249,10 +249,10 @@ pub use runs::view::{
     workflow_run_selected_step, workflow_run_tab,
 };
 pub use secrets::edit::{
-    create_app_keychain_secret, create_app_manager_secret, create_github_pat_secret,
+    create_app_keychain_secret, create_app_manager_secret, create_credential,
     create_project_keychain_secret, create_project_manager_secret, delete_secret_by_id,
-    replace_secret_value, switch_secret_to_agent_and_steps, toggle_project_exclude_app_secret,
-    update_app_secret_sharing,
+    switch_secret_to_agent_and_steps, toggle_project_exclude_app_secret, update_app_secret_sharing,
+    update_secret,
 };
 pub use secrets::managers::{
     available_secret_managers, remove_command_manager, set_one_password_auth_mode,
@@ -262,10 +262,11 @@ pub use secrets::managers::{
 };
 pub use secrets::{
     InheritedAppSecretView, NeededMcpVarStatus, NeededMcpVarView, active_project_env_secrets,
-    active_project_inherited_app_secrets, active_project_needed_mcp_vars, app_env_secrets,
-    apply_secret_fix, clear_secrets_messages, db_path_change_pending, github_pat_secrets,
-    legacy_db_files_found, projects_using_github_pat, secrets_error, secrets_feedback,
-    secrets_store_status, secrets_test_in_progress, secrets_test_result, take_secrets_prefill,
+    active_project_github_sign_in, active_project_inherited_app_secrets,
+    active_project_needed_mcp_vars, app_env_secrets, apply_secret_fix, clear_secrets_messages,
+    credentials, db_path_change_pending, github_token_credentials, legacy_db_files_found,
+    projects_using_github_token, secrets_error, secrets_feedback, secrets_store_status,
+    secrets_test_in_progress, secrets_test_result, take_secrets_prefill,
     var_resolves_to_inherited_app_secret,
 };
 pub use shell::{

@@ -113,8 +113,8 @@ Its settings, per project under Project Settings › Issues & intake, are:
 
 - **Repository**, filled in from the project's `origin`.
 - **Sign in with**: **GitHub CLI (gh)**, your own `gh`, found on your login shell's `PATH` and run
-  with its prompts off, or a **Personal access token** picked from the GitHub tokens in
-  Settings › Secrets and sent to `api.github.com`, with no `gh` needed. The token needs read and
+  with its prompts off, or a **Personal access token** picked from the GitHub token
+  [credentials](secrets.md#credentials) in Settings › Secrets and sent to `api.github.com`, with no `gh` needed. The token needs read and
   write access to the repository's issues.
 
 A sync lists the repository's open issues, oldest first, or searches them when the project has
@@ -140,7 +140,8 @@ Project, then Show completed issues for.
   runs on a server of its own, so there's no default: name yours on the pane or on the project's
   page.
 - **API key**: a personal key, made in It's a Plan under Account settings › API keys and added in
-  Settings › Secrets as an app secret, which the field then picks. It acts with its owner's
+  Settings › Secrets with **Add Credential** as an API key, which the field then picks from its
+  *API keys*. It acts with its owner's
   permissions, so its owner needs to read and edit the project's work items, and to create labels
   for `agent-working` in a project that hasn't got it. Bruk sends it to the server that's set and
   nowhere else.

@@ -1765,6 +1765,7 @@ version = "0.0.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
+ "chrono",
  "core-foundation",
  "dbus-secret-service-keyring-store",
  "factory-module-api",

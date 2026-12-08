@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use factory_secrets::{EnvScope, Exposure, InternalPurpose, SecretKind, SecretRecord, Sharing};
+use factory_secrets::{
+    CredentialKind, EnvScope, Exposure, InternalPurpose, NaiveDate, SecretKind, SecretRecord,
+    SecretSource, Sharing, parse_expiry_date,
+};
 use factory_storage::TwoStoreSecrets;
 use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
@@ -14,17 +17,22 @@ use crate::jobs::{flatten_worker_result, run_in_background};
 use crate::project_settings::project_settings;
 use crate::secrets::keychain::run_keychain_save;
 use crate::secrets::secrets;
-use crate::state::core;
+use crate::state::{AppStateMut, core, update_app_state};
 
-/// Saves an app secret ("Agent and steps") in the Keychain on a worker thread, then runs
-/// `on_saved` once it's saved.
+/// Saves an app secret ("Agent and steps") in the Keychain on a worker thread, with the expiry
+/// date typed in `expiry` (`YYYY-MM-DD`, or empty for none), then runs `on_saved` once it's
+/// saved.
 pub fn create_app_keychain_secret(
     name: &str,
     raw_value: &str,
     sharing: Sharing,
+    expiry: &str,
     on_saved: impl FnOnce() + 'static,
 ) {
     let trimmed = name.trim().to_owned();
+    let Some(expires_on) = app_expiry(expiry) else {
+        return;
+    };
     let mut job = None;
     core().with_untracked(|core| {
         secrets().update(|secrets| {
@@ -46,7 +54,8 @@ pub fn create_app_keychain_secret(
                     exposure: Exposure::AgentAndSteps,
                 },
                 current_unix_seconds(),
-            );
+            )
+            .with_expiry(expires_on);
             job = Some((db, Arc::clone(&secrets.secret_store), record));
         })
     });
@@ -92,13 +101,18 @@ pub fn create_app_keychain_secret(
     );
 }
 
-/// Saves an app secret ("Agent and steps") that reads its value from a secret manager.
+/// Saves an app secret ("Agent and steps") that reads its value from a secret manager, with the
+/// expiry date typed in `expiry`.
 pub fn create_app_manager_secret(
     name: &str,
     manager_id: &str,
     reference: &str,
     sharing: Sharing,
+    expiry: &str,
 ) -> bool {
+    let Some(expires_on) = app_expiry(expiry) else {
+        return false;
+    };
     let mut ok = false;
     batch(|| {
         core().with_untracked(|core| {
@@ -120,7 +134,8 @@ pub fn create_app_manager_secret(
                         manager_id.trim(),
                         reference.trim(),
                         current_unix_seconds(),
-                    );
+                    )
+                    .with_expiry(expires_on);
                     let Some(db_arc) = core.db.as_ref() else {
                         secrets.secrets_error = Some("Database unavailable.".to_owned());
                         return;
@@ -160,13 +175,17 @@ pub fn create_app_manager_secret(
 }
 
 /// Saves a secret ("Agent and steps") of the selected project in the Keychain on a worker
-/// thread, then runs `on_saved` once it's saved.
+/// thread, with the expiry date typed in `expiry`, then runs `on_saved` once it's saved.
 pub fn create_project_keychain_secret(
     name: &str,
     raw_value: &str,
+    expiry: &str,
     on_saved: impl FnOnce() + 'static,
 ) {
     let trimmed = name.trim().to_owned();
+    let Some(expires_on) = project_expiry(expiry) else {
+        return;
+    };
     let mut job = None;
     core().with_untracked(|core| {
         project_settings().update(|settings| {
@@ -193,7 +212,8 @@ pub fn create_project_keychain_secret(
                         exposure: Exposure::AgentAndSteps,
                     },
                     current_unix_seconds(),
-                );
+                )
+                .with_expiry(expires_on);
                 job = Some((db, Arc::clone(&secrets.secret_store), record, pid, pname));
             })
         })
@@ -242,8 +262,16 @@ pub fn create_project_keychain_secret(
 }
 
 /// Saves a secret ("Agent and steps") of the selected project that reads its value from a
-/// secret manager.
-pub fn create_project_manager_secret(name: &str, manager_id: &str, reference: &str) -> bool {
+/// secret manager, with the expiry date typed in `expiry`.
+pub fn create_project_manager_secret(
+    name: &str,
+    manager_id: &str,
+    reference: &str,
+    expiry: &str,
+) -> bool {
+    let Some(expires_on) = project_expiry(expiry) else {
+        return false;
+    };
     let mut ok = false;
     batch(|| {
         core().with_untracked(|core| {
@@ -270,7 +298,8 @@ pub fn create_project_manager_secret(name: &str, manager_id: &str, reference: &s
                             manager_id.trim(),
                             reference.trim(),
                             current_unix_seconds(),
-                        );
+                        )
+                        .with_expiry(expires_on);
                         let Some(db_arc) = core.db.as_ref() else {
                             settings.project_settings_error =
                                 Some("Database unavailable.".to_owned());
@@ -312,16 +341,26 @@ pub fn create_project_manager_secret(name: &str, manager_id: &str, reference: &s
     ok
 }
 
-/// Saves a named GitHub personal access token in the Keychain on a worker thread, then runs
-/// `on_saved` once it's saved.
-pub fn create_github_pat_secret(name: &str, raw_token: &str, on_saved: impl FnOnce() + 'static) {
+/// Saves a credential of `kind` in the Keychain on a worker thread, with the expiry date typed
+/// in `expiry`, then runs `on_saved` once it's saved. Credentials stay sealed: Bruk and modules
+/// reach them by id, and no agent or shell step gets them.
+pub fn create_credential(
+    name: &str,
+    kind: CredentialKind,
+    raw_value: &str,
+    expiry: &str,
+    on_saved: impl FnOnce() + 'static,
+) {
     let trimmed = name.trim().to_owned();
+    let Some(expires_on) = app_expiry(expiry) else {
+        return;
+    };
     let mut job = None;
     core().with_untracked(|core| {
         secrets().update(|secrets| {
             if core.demo_mode {
                 secrets.secrets_error =
-                    Some("Disable Demo Mode to save real GitHub tokens.".to_owned());
+                    Some("Disable Demo Mode to save real credentials.".to_owned());
                 return;
             }
             let Some(db) = core.db.clone() else {
@@ -331,25 +370,37 @@ pub fn create_github_pat_secret(name: &str, raw_token: &str, on_saved: impl FnOn
             let record = SecretRecord::new_keychain(
                 trimmed.as_str(),
                 SecretKind::Internal {
-                    purpose: InternalPurpose::GitHubPat,
+                    purpose: InternalPurpose::Credential { credential: kind },
                 },
                 current_unix_seconds(),
-            );
+            )
+            .with_expiry(expires_on);
             job = Some((db, Arc::clone(&secrets.secret_store), record));
         })
     });
     let Some((db, store, record)) = job else {
         return;
     };
-    let secret = SecretString::from(raw_token.trim().to_owned());
+    let secret = SecretString::from(raw_value.trim().to_owned());
     run_keychain_save(
-        format!("github-pat:{}", trimmed.to_ascii_lowercase()),
+        format!("credential:{}", trimmed.to_ascii_lowercase()),
         move || db.create_keychain_secret(store.as_ref(), record, &secret, None),
-        |s, res| match res {
+        move |s, res| match res {
             Ok(saved) => {
+                log::info!(
+                    target: "bruk::secrets",
+                    "secrets.created id={} name={:?} credential={} source=keychain",
+                    saved.id,
+                    saved.name,
+                    kind.id()
+                );
                 s.secrets.secrets_error = None;
+                let what = match kind {
+                    CredentialKind::Other => "credential",
+                    kind => kind.label(),
+                };
                 s.secrets.secrets_feedback =
-                    Some(format!("Saved GitHub PAT '{}' in Keychain.", saved.name));
+                    Some(format!("Saved {what} '{}' in Keychain.", saved.name));
                 s.secrets.refresh_secrets_state(s.core);
                 true
             }
@@ -363,64 +414,225 @@ pub fn create_github_pat_secret(name: &str, raw_token: &str, on_saved: impl FnOn
     );
 }
 
-/// Replaces a Keychain secret's value on a worker thread, then runs `on_saved` once it's saved.
-pub fn replace_secret_value(id: &str, new_value: &str, on_saved: impl FnOnce() + 'static) {
+/// Updates a secret where it's listed, keeping its id and name, so every project and module
+/// setting that picked it, and every `${NAME}` lookup, gets the new value from its next use. A
+/// Keychain secret takes `new_value` as its value, on a worker thread; one read from a secret
+/// manager takes it as its reference. Either takes the expiry date typed in `expiry`. With
+/// `new_value` empty, only the expiry date changes. Runs `on_saved` once it's saved.
+///
+/// The resolver's snapshot is replaced, which bumps the secrets generation, so runs and chats
+/// that start afterwards read the new value and an open chat drops its cached copy. Inbox setup
+/// problems about the secret clear, and the projects signed in with it show its new preview.
+pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnOnce() + 'static) {
+    let expires_on = match parse_expiry_date(expiry) {
+        Ok(expires_on) => expires_on,
+        Err(err) => {
+            update_failed(err);
+            return;
+        }
+    };
     let id = id.to_owned();
     let mut job = None;
     core().with_untracked(|core| {
-        secrets().update(|secrets| {
+        secrets().with_untracked(|secrets| {
             if core.demo_mode {
-                secrets.secrets_error =
-                    Some("Disable Demo Mode to modify Keychain secrets.".to_owned());
+                job = Some(Err("Disable Demo Mode to change real secrets.".to_owned()));
                 return;
             }
             let Some(db) = core.db.clone() else {
-                secrets.secrets_error = Some("Database unavailable.".to_owned());
+                job = Some(Err("Database unavailable.".to_owned()));
                 return;
             };
-            let proj_name = secrets
-                .secrets
-                .iter()
-                .find(|r| r.id == id)
-                .and_then(|r| r.project_id())
+            let Some(record) = secrets.secrets.iter().find(|r| r.id == id).cloned() else {
+                job = Some(Err(format!("secret '{id}' not found")));
+                return;
+            };
+            let proj_name = record
+                .project_id()
                 .and_then(|pid| core.factory.project(pid))
                 .map(|p| p.name.clone());
-            job = Some((db, Arc::clone(&secrets.secret_store), proj_name));
+            job = Some(Ok((
+                db,
+                Arc::clone(&secrets.secret_store),
+                record,
+                proj_name,
+            )));
         })
     });
-    let Some((db, store, proj_name)) = job else {
-        return;
+    let (db, store, record, proj_name) = match job {
+        Some(Ok(job)) => job,
+        Some(Err(err)) => {
+            update_failed(err);
+            return;
+        }
+        None => return,
     };
-    let secret = SecretString::from(new_value.to_owned());
-    let save = format!("replace-secret:{id}");
-    run_keychain_save(
-        save,
-        move || db.replace_keychain_secret(store.as_ref(), &id, &secret, proj_name.as_deref()),
-        |s, res| match res {
-            Ok(saved) => {
+
+    let new_value = new_value.to_owned();
+    if new_value.trim().is_empty() {
+        if expires_on == record.expires_on {
+            update_failed(match record.source {
+                SecretSource::Keychain => "Enter the new value.".to_owned(),
+                SecretSource::Manager { .. } => "Enter the new reference.".to_owned(),
+            });
+            return;
+        }
+        let res = db
+            .lock()
+            .map_err(|_| "Could not lock database.".to_owned())
+            .and_then(|db| {
+                db.set_secret_expiry(&record.id, expires_on)
+                    .map_err(|err| err.to_string())
+            });
+        if finish_update(res, false) {
+            on_saved();
+        }
+        return;
+    }
+    match record.source {
+        SecretSource::Keychain => {
+            let secret = SecretString::from(new_value);
+            let save = format!("update-secret:{id}");
+            run_keychain_save(
+                save,
+                move || {
+                    db.replace_keychain_secret(
+                        store.as_ref(),
+                        &id,
+                        &secret,
+                        expires_on,
+                        proj_name.as_deref(),
+                    )
+                },
+                |s, res| apply_update(s, res, true),
+                on_saved,
+            );
+        }
+        SecretSource::Manager { .. } => {
+            let res = db
+                .lock()
+                .map_err(|_| "Could not lock database.".to_owned())
+                .and_then(|db| {
+                    db.update_manager_reference(&record.id, &new_value, expires_on)
+                        .map_err(|err| err.to_string())
+                });
+            if finish_update(res, true) {
+                on_saved();
+            }
+        }
+    }
+}
+
+/// Applies a secret's update on the UI thread, as [`apply_update`] does.
+fn finish_update(res: Result<SecretRecord, String>, new_value: bool) -> bool {
+    let mut ok = false;
+    update_app_state(|s| ok = apply_update(s, res, new_value));
+    ok
+}
+
+/// Says a secret's update is saved, or why not, on both the Secrets page and Project Settings. A
+/// new value or reference (`new_value`) clears the Inbox setup problems about the secret and
+/// refreshes the preview of the projects signed in with it.
+fn apply_update(
+    s: &mut AppStateMut<'_>,
+    res: Result<SecretRecord, String>,
+    new_value: bool,
+) -> bool {
+    match res {
+        Ok(saved) => {
+            log::info!(
+                target: "bruk::secrets",
+                "secrets.updated id={} name={:?} value={new_value} expires_on={:?}",
+                saved.id,
+                saved.name,
+                saved.expires_on
+            );
+            if new_value {
                 let cleared = s
                     .inbox
                     .inbox
                     .clear_secret_problems(|p| p.secret_id.as_deref() == Some(&saved.id));
                 close_notifications(cleared);
                 s.inbox.sync_inbox_selection_and_drafts();
-                s.secrets.secrets_error = None;
-                s.secrets.secrets_feedback = Some(format!("Updated '{}' in Keychain.", saved.name));
-                s.settings.project_settings_error = None;
-                s.settings.project_settings_feedback =
-                    Some(format!("Updated '{}' in Keychain.", saved.name));
-                s.secrets.refresh_secrets_state(s.core);
-                true
+                refresh_github_token_previews(s, &saved);
             }
-            Err(err) => {
-                s.secrets.secrets_feedback = None;
-                s.secrets.secrets_error = Some(err.clone());
-                s.settings.project_settings_error = Some(err);
-                false
-            }
-        },
-        on_saved,
-    );
+            let feedback = if new_value {
+                format!("Updated '{}'.", saved.name)
+            } else {
+                format!("Updated the expiry date of '{}'.", saved.name)
+            };
+            s.secrets.secrets_error = None;
+            s.secrets.secrets_feedback = Some(feedback.clone());
+            s.settings.project_settings_error = None;
+            s.settings.project_settings_feedback = Some(feedback);
+            s.secrets.refresh_secrets_state(s.core);
+            true
+        }
+        Err(err) => {
+            log::warn!(target: "bruk::secrets", "secrets.update_failed err={err}");
+            s.secrets.secrets_feedback = None;
+            s.secrets.secrets_error = Some(err.clone());
+            s.settings.project_settings_feedback = None;
+            s.settings.project_settings_error = Some(err);
+            false
+        }
+    }
+}
+
+/// Says why a secret couldn't be updated, on both the Secrets page and Project Settings.
+fn update_failed(err: String) {
+    finish_update(Err(err), false);
+}
+
+/// Keeps the last four characters each project signed in with `saved` copies in step with its
+/// new value.
+pub(crate) fn refresh_github_token_previews(s: &mut AppStateMut<'_>, saved: &SecretRecord) {
+    if !saved.is_github_token() {
+        return;
+    }
+    let last4 = saved
+        .preview
+        .as_deref()
+        .map(|p| p.trim_start_matches('…').to_owned());
+    let projects: Vec<String> = s
+        .settings
+        .project_settings
+        .iter()
+        .filter(|(_, ps)| ps.github_pat_id.as_deref() == Some(saved.id.as_str()))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in projects {
+        if let Some(ps) = s.settings.project_settings.get_mut(&name) {
+            ps.github_token_last4 = last4.clone();
+        }
+        s.settings.persist_project_settings_by_name(s.core, &name);
+    }
+}
+
+/// Reads an expiry date typed for an app secret or credential, saying on the Secrets page why it
+/// isn't one; `None` then.
+fn app_expiry(expiry: &str) -> Option<Option<NaiveDate>> {
+    parse_expiry_date(expiry)
+        .map_err(|err| {
+            secrets().update(|s| {
+                s.secrets_feedback = None;
+                s.secrets_error = Some(err);
+            })
+        })
+        .ok()
+}
+
+/// Reads an expiry date typed for a project secret, saying in Project Settings why it isn't one;
+/// `None` then.
+fn project_expiry(expiry: &str) -> Option<Option<NaiveDate>> {
+    parse_expiry_date(expiry)
+        .map_err(|err| {
+            project_settings().update(|s| {
+                s.project_settings_feedback = None;
+                s.project_settings_error = Some(err);
+            })
+        })
+        .ok()
 }
 
 /// Switches a secret saved as "MCP servers only" (no longer delivered) to "Agent and steps", so
