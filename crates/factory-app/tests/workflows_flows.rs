@@ -2405,6 +2405,94 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     assert!(app.screen().enabled("id:wq-inspector-start-now").unwrap());
 }
 
+/// A Needs setup issue's Blocked by message too long for one line wraps onto more lines inside the
+/// Work Queue inspector, so none of it runs past the sidebar's edge, and its label stays on one
+/// line; a short value still sits on one line at the right (BRUK-201). Its project has a name of
+/// its own: runs going are known across the tests that run at once.
+#[cfg(unix)]
+#[test]
+fn a_long_blocked_by_message_wraps_inside_the_work_queue_inspector() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let repo_dir = github_repo_dir(temp.path(), "wrap-api");
+    let search = temp.path().join("search.json");
+    std::fs::write(&search, issue_search_json("wrap-api", &[501])).unwrap();
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            search.display()
+        ),
+    );
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("wrap-api", &repo_dir, "main", "")
+            .unwrap();
+        let mut settings = synced_intake_settings("wrap-api", &repo_dir);
+        // Its issues go to a workflow it doesn't have, so one that starts is held in Needs setup.
+        settings.set_fallback_workflow("Triage");
+        settings.auto_start_matching_work = false;
+        db.save_project_settings(project.id, &settings).unwrap();
+    }
+
+    let mut app = start_with_db_and_path_env(db_path, bin_dir.as_os_str().to_owned());
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("wrap-api · GitHub Issues · acme/wrap-api")
+        .unwrap();
+    app.wait_for("id:wq-card-501").unwrap();
+    app.press("id:wq-card-501").unwrap();
+    app.press("id:wq-inspector-start-now").unwrap();
+    let message = "Needs setup: Could not resolve workflow 'Triage' for 'wrap-api'";
+    let in_inspector = |selector: &str| format!("id:wq-inspector-panel >> {selector}");
+    app.wait_for(&in_inspector(&format!("text:{message}")))
+        .unwrap();
+
+    let screen = app.screen();
+    let nodes = screen.layout_nodes();
+    // Where layout put the one view `selector` names, as (left, top, right, bottom).
+    let edges = |selector: &str| {
+        let id = screen.id(selector).unwrap();
+        let bounds = nodes.iter().find(|node| node.id == id).unwrap().bounds;
+        let (left, top) = (bounds.origin.x.0, bounds.origin.y.0);
+        (
+            left,
+            top,
+            left + bounds.size.width.0,
+            top + bounds.size.height.0,
+        )
+    };
+    let panel = edges("id:wq-inspector-panel");
+    let blocked_label = edges(&in_inspector("text:Blocked by"));
+    let blocked = edges(&in_inspector(&format!("text:{message}")));
+    let workflow_label = edges(&in_inspector("text:Workflow"));
+    let workflow = edges(&in_inspector("text:Triage"));
+    let line = workflow.3 - workflow.1;
+    assert!(line > 0.0, "{workflow:?}");
+
+    // The whole message is inside the sidebar, beside its label, over more lines than one.
+    assert!(
+        blocked.0 >= blocked_label.2 && blocked.2 <= panel.2,
+        "message {blocked:?}, label {blocked_label:?}, sidebar {panel:?}"
+    );
+    assert!(
+        blocked.3 - blocked.1 >= 2.0 * line,
+        "message {blocked:?}, one line {line}"
+    );
+    // The labels keep to one line, as the short value does, which sits at the right edge the
+    // message wraps at.
+    assert_eq!(blocked_label.3 - blocked_label.1, line);
+    assert_eq!(workflow_label.3 - workflow_label.1, line);
+    assert!(
+        workflow.0 > workflow_label.2,
+        "{workflow:?} {workflow_label:?}"
+    );
+    assert_eq!(workflow.2, blocked.2);
+}
+
 /// A git repository named `name` in `dir` whose origin is `acme/<name>` on GitHub.
 #[cfg(unix)]
 fn github_repo_dir(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
