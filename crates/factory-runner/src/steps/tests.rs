@@ -58,6 +58,7 @@ pub(crate) fn run_alone(
                 lane: None,
                 branch_name: &request.default_branch,
                 is_isolated_worktree: false,
+                shared_working_dir: false,
                 diff_base: RunDiffBase::default(),
                 secrets_cache: RunSecretsCache::new(),
                 redactor: SecretRedactor::empty(),

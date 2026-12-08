@@ -4172,6 +4172,120 @@ fn a_read_only_step_without_a_worktree_works_in_a_copy_and_undoes_nothing() {
     assert_eq!(String::from_utf8_lossy(&listed.stdout).lines().count(), 1);
 }
 
+/// The runner's read-only window must catch the shell's write, and only that write, even
+/// when an agent that doesn't enforce read-only finishes its turn after the shell.
+#[test]
+fn a_parallel_read_only_agents_copy_keeps_its_writes_out_of_the_shell_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (written, wait_for_write) = mpsc::channel();
+    let script: Arc<Script> = Arc::new(move |turn| {
+        fs::write(session_dir(turn).join("agent.txt"), "unasked").unwrap();
+        written.send(()).unwrap();
+        turn.wait_for_release(Duration::from_secs(20));
+        assert!(turn.rec.is_released(), "the shell did not finish");
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), read_only_unenforced(), script);
+    let check = WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+        id: "check".into(),
+        name: "Check".into(),
+        command: "test ! -e agent.txt && echo unasked > shell.txt".into(),
+        env: BTreeMap::new(),
+        writes: Some(false),
+        on_failure: None,
+    });
+    let nodes = vec![parallel(
+        "checks",
+        vec![
+            (
+                "agent",
+                vec![agent_step("review", Some("reviewer"), "Review", &[])],
+            ),
+            ("shell", vec![gate("ready"), check]),
+        ],
+    )];
+    let runtime_root = temp.path().join("rt");
+    let mut req = module_request(&repo, nodes, runtime_root.clone(), modules(&host));
+    req.use_isolated_worktrees = true;
+    let events = run_with(req, |control, event| match event {
+        RunnerEvent::ApprovalRequested { gate_id, .. } => {
+            wait_for_write
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap();
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+        RunnerEvent::StepFinished { node_path, .. } if *node_path == path("checks/shell/check") => {
+            rec.release()
+        }
+        _ => {}
+    });
+    let (status, error, ..) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    let error = error.unwrap();
+    assert!(
+        error.contains("shell.txt") && !error.contains("agent.txt"),
+        "{error}"
+    );
+    let worktree = runtime_root.join("worktree");
+    assert!(worktree.join("README.md").is_file());
+    assert!(!worktree.join("shell.txt").exists());
+    assert!(!worktree.join("agent.txt").exists());
+    let starts = lock(&rec.starts);
+    assert!(starts[0].is_isolated_worktree && starts[0].is_throwaway_copy);
+    assert!(!starts[0].working_dir.exists());
+}
+
+#[test]
+fn a_parallel_read_only_lane_copies_its_enclosing_writing_lanes_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn| {
+        let dir = session_dir(turn);
+        assert_eq!(
+            fs::read_to_string(dir.join("draft.txt")).unwrap(),
+            "draft\n"
+        );
+        fs::write(dir.join("unasked.txt"), "unasked").unwrap();
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), read_only_unenforced(), script);
+    let nested = parallel(
+        "inner",
+        vec![
+            (
+                "read",
+                vec![agent_step("review", Some("reviewer"), "Review", &[])],
+            ),
+            ("write", vec![shell("edit", "echo edited > edit.txt")]),
+        ],
+    );
+    let nodes = vec![parallel(
+        "outer",
+        vec![
+            (
+                "draft",
+                vec![shell("prepare", "echo draft > draft.txt"), nested],
+            ),
+            ("other", vec![shell("other", "true")]),
+        ],
+    )];
+    let runtime_root = temp.path().join("rt");
+    let mut req = module_request(&repo, nodes, runtime_root.clone(), modules(&host));
+    req.use_isolated_worktrees = true;
+    let events = run_with(req, |_, _| {});
+    let (status, error, ..) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    let starts = lock(&rec.starts);
+    assert!(starts[0].is_isolated_worktree && starts[0].is_throwaway_copy);
+    assert!(!starts[0].working_dir.exists());
+    let worktree = runtime_root.join("worktree");
+    assert!(worktree.join("draft.txt").is_file());
+    assert!(!worktree.join("unasked.txt").exists());
+}
+
 /// A read-only step whose agent checks out another branch in the run's worktree, which Bruk
 /// doesn't undo, holds the run at it, frozen, saying what moved, rather than going on in the wrong
 /// checkout.

@@ -55,6 +55,8 @@ pub(crate) struct StepEnv<'a> {
     pub(crate) lane: Option<LaneScope>,
     pub(crate) branch_name: &'a str,
     pub(crate) is_isolated_worktree: bool,
+    /// Other lanes may use this step's working directory at the same time.
+    pub(crate) shared_working_dir: bool,
     /// What the run's diff is taken against: where its working directory stood when it started.
     pub(crate) diff_base: RunDiffBase,
     /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
@@ -86,6 +88,7 @@ impl<'a> StepEnv<'a> {
             lane: self.lane.clone(),
             branch_name: self.branch_name,
             is_isolated_worktree: self.is_isolated_worktree,
+            shared_working_dir: self.shared_working_dir,
             diff_base: self.diff_base.clone(),
             secrets_cache: self.secrets_cache.clone(),
             redactor: self.redactor.clone(),

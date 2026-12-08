@@ -316,13 +316,14 @@ them when neither names any), less those the agent's tool lists rule out; a read
 only the servers those lists name. Bruk answers the agent's permission requests from the step's
 sandbox mode and the project's network policy (see
 [Network access and sandbox escapes](../agents/network-and-sandbox.md)). For an agent that doesn't
-keep a read-only step read-only itself (Antigravity), a step of a run without isolated worktrees
-works in a throwaway copy of the project's checkout, made as it starts and removed as it ends, so
-nothing it writes reaches the checkout (see [Antigravity](../agents/google-antigravity.md#sandbox)).
-In the run's own worktree, Bruk checks the worktree after the turn, however it ended, puts back
-what changed (commits made on top of where the step started included) and fails the step, saying
-so in its transcript; a step that checked out another branch or rewrote its branch's history holds
-the run at it instead (see [Held runs](held-runs.md#read-only-steps-that-move-their-checkout)). A step whose agent declares subagents can
+keep a read-only step read-only itself (Antigravity), a read-only step in a run without isolated
+worktrees or in a parallel read-only lane works in a throwaway copy of its folder. Bruk makes the
+copy as the step starts and removes it as the step ends, so other steps never see its writes
+(see [Antigravity](../agents/google-antigravity.md#sandbox)).
+When the step has an isolated worktree to itself, Bruk checks it after every turn. If the step
+changed files or made commits, Bruk reverts those changes, fails the step and records what
+happened in its transcript. Switching branches or rewriting branch history holds the run at that
+step (see [Held runs](held-runs.md#read-only-steps-that-move-their-checkout)). A step whose agent declares subagents can
 hand them work, each in a session of its own; the step's transcript shows what each did, and the
 step inspector what each used (see [Subagents](../agents/subagents.md)).
 

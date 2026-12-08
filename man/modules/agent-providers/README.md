@@ -44,8 +44,9 @@ A few capabilities change what Bruk does:
 - `enforces_read_only`: leave it off unless the agent itself keeps a read-only session from
   changing files. When it's off, Bruk runs a read-only session in a throwaway copy of the working
   directory when people or other sessions may work there meanwhile (a chat in the checkout, a step
-  of a run without worktrees, a subagent), saying so in `SessionStartRequest::is_throwaway_copy`,
-  and checks a read-only step in a worktree of its own afterwards and reverts what changed.
+  of a run without worktrees, a step in a parallel read-only lane, or a subagent). The module sees
+  `SessionStartRequest::is_throwaway_copy` on those sessions. When a read-only step has an
+  isolated worktree to itself, Bruk checks the worktree afterwards and reverts what changed.
 - `protected_folders` (since API 0.3): folders at the top of the working directory the agent's own
   sandbox keeps it from writing, asking first instead (Codex's `.codex`, `.agents` and `.git`).
   Bruk doesn't approve an edit, delete or move there as it would any other in the working

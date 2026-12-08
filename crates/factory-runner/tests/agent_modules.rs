@@ -552,6 +552,76 @@ fn each_agent_runs_a_step_in_each_sandbox_mode_through_its_module() {
     }
 }
 
+#[test]
+fn parallel_read_only_antigravity_sessions_each_have_a_copy_until_they_close() {
+    let agent = BuiltinAgent::Antigravity;
+    let reader_closed = Arc::new(Flag::default());
+    let fake = agent.fake().on_prompt({
+        let written = Flag::default();
+        let reader_closed = Arc::clone(&reader_closed);
+        move |turn| {
+            let file = turn.cwd().unwrap().join("unasked.txt");
+            if turn.prompt_text() == "write" {
+                fs::write(&file, "only in the writer's copy").unwrap();
+                written.set();
+                if !reader_closed.wait() || !file.is_file() {
+                    return FakeTurnEnd::failing(
+                        -32603,
+                        "the write did not survive the reader's turn",
+                    );
+                }
+            } else if !written.wait() || file.exists() {
+                return FakeTurnEnd::failing(-32603, "the reader did not get an independent copy");
+            }
+            FakeTurnEnd::end_turn()
+        }
+    });
+    let f = fixture(agent, fake);
+    let mut req = f.request(ProjectSandboxMode::ReadOnly);
+    req.use_isolated_worktrees = true;
+    let worktree = req.runtime_root.as_ref().unwrap().join("worktree");
+    let lane = |id: &str| {
+        let step =
+            json!({ "kind": "agent_task", "id": id, "name": id, "agent": "worker", "prompt": id });
+        json!({ "id": id, "steps": [step] })
+    };
+    req.workflow.nodes = serde_json::from_value(json!([{
+        "kind": "parallel", "id": "reviews", "name": "Reviews",
+        "lanes": [lane("write"), lane("read")]
+    }]))
+    .unwrap();
+
+    let events = run_with(req, |_, event| {
+        if let RunnerEvent::StepFinished { node_path, .. } = event
+            && node_path.to_string() == "reviews/read/read"
+        {
+            // The reader has closed, while the writer still has its file.
+            assert!(worktree.join("README.md").is_file());
+            assert!(!worktree.join("unasked.txt").exists());
+            assert_eq!(
+                f.module
+                    .starts()
+                    .iter()
+                    .filter(|s| s.working_dir.exists())
+                    .count(),
+                1
+            );
+            reader_closed.set();
+        }
+    });
+    let (status, error) = run_status(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    let starts = f.module.starts();
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0].working_dir, starts[1].working_dir);
+    for start in starts {
+        assert!(start.is_isolated_worktree && start.is_throwaway_copy);
+        assert_eq!(start.project_root.as_deref(), Some(f.repo.as_path()));
+        assert!(!start.working_dir.exists());
+    }
+    assert!(!worktree.join("unasked.txt").exists());
+}
+
 /// A Codex turn that ends as cancelled when the host refuses what it asks, as Codex's turns do, is
 /// prompted to carry on without it, and the step goes on.
 #[test]

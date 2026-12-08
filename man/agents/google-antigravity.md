@@ -89,10 +89,11 @@ Antigravity has no read-only mode or command sandbox. In read-only steps and cha
 edits and commands, and since not every write asks first, it keeps what Antigravity writes anyway
 from your files in one of two ways.
 
-**In a throwaway copy.** A read-only session whose folder you or other sessions may work in
-meanwhile works in a throwaway copy of that folder: a chat in your project checkout, a step of a run
-without isolated worktrees, and every read-only subagent (see
-[Subagents](subagents.md#read-only-subagents-on-antigravity)). Bruk makes the copy as the session
+**In a throwaway copy.** Bruk makes a copy for a read-only chat in your project checkout, a
+read-only step of a run without isolated worktrees, and every
+[read-only subagent](subagents.md#read-only-subagents-on-antigravity). Each Antigravity step in a
+parallel read-only lane also gets its own copy of the folder its lane shares, including when that
+folder belongs to the run or to an enclosing writing lane. Bruk makes the copy as the session
 opens, so each message of a chat gets a fresh one, with what you did since the last: a worktree at
 the commit checked out there, with your uncommitted and untracked changes copied in, and each
 checked-out submodule as a worktree of the submodule at the commit checked out there, with its
@@ -112,11 +113,11 @@ copy left behind, by a Bruk that crashed or didn't get to remove it, is removed 
 launches, with git's record of its worktree. Copies are kept in `bruk-copies` in the system's
 temporary folder.
 
-**Checked afterwards.** A read-only step in its run's own worktree, or a read-only chat in a worktree
-of its own, works there, and Bruk checks the worktree after each turn, whether the turn finished,
-failed, was stopped or timed out. It puts back what changed anyway and says so in the step's
-transcript or the chat, naming the files, and a step or turn that would have finished fails. The
-check covers:
+**Checked afterwards.** In a run with isolated worktrees, Bruk checks a read-only step after its
+turn when the step has the run's worktree or a writing lane's worktree to itself. It also checks
+a read-only chat in its own worktree. Whether the turn finished, failed, was stopped or timed out,
+Bruk puts back what changed and names the files in the step's transcript or the chat. A step or
+turn that would have finished fails. The check covers:
 
 - every file `git status` shows: changed, new, deleted and staged files, keeping any uncommitted
   work that was there before;

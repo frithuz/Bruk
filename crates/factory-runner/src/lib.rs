@@ -1588,6 +1588,7 @@ pub fn execute_workflow_blocking(
             lane: None,
             branch_name: &branch_name,
             is_isolated_worktree,
+            shared_working_dir: false,
             diff_base,
             secrets_cache: RunSecretsCache::new(),
             redactor: SecretRedactor::empty(),
@@ -2439,6 +2440,11 @@ impl<'a> GraphRun<'a> {
             self.open_window(step, index, &dir);
         }
         let mut env = self.env.fork(self.env.control.for_step(index));
+        // A read-only lane shares its parent's directory, even inside a writing lane's copy.
+        env.shared_working_dir = graph
+            .lanes_around(node)
+            .last()
+            .is_some_and(|lane| !self.writing.contains(lane));
         // A step in a writing lane works in its lane's copy, and its live diff is the lane's
         // (BRUK-176).
         if let Some(copy) = position.copies.last() {

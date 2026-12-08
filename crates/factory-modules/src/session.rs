@@ -111,6 +111,8 @@ pub struct SessionRequest {
     pub additional_dirs: Vec<PathBuf>,
     /// `working_dir` is a worktree Bruk made for this run or chat.
     pub is_isolated_worktree: bool,
+    /// Other parallel lanes may use `working_dir` while this session is open.
+    pub shared_working_dir: bool,
     pub sandbox_mode: SandboxMode,
     pub system_instructions: Option<String>,
     pub include_repo_instructions: bool,
@@ -342,6 +344,7 @@ impl SessionRequest {
             project_root: None,
             additional_dirs: Vec::new(),
             is_isolated_worktree: false,
+            shared_working_dir: false,
             sandbox_mode,
             system_instructions: None,
             include_repo_instructions: true,
@@ -402,6 +405,12 @@ impl SessionRequest {
     #[must_use]
     pub fn with_isolated_worktree(mut self, isolated: bool) -> Self {
         self.is_isolated_worktree = isolated;
+        self
+    }
+
+    #[must_use]
+    pub fn with_shared_working_dir(mut self, shared: bool) -> Self {
+        self.shared_working_dir = shared;
         self
     }
 
@@ -1926,12 +1935,13 @@ impl ModuleHost {
         workspace::prepare_agent_files(&request.working_dir, &descriptor.name, agent_files)
             .map_err(HostError::Workspace)?;
         // A read-only session on an agent that doesn't enforce read-only, where people or other
-        // sessions may work meanwhile, works in a throwaway copy: a subagent's (BRUK-122), and a
-        // chat's or step's without a worktree of its own (BRUK-150). What it does never reaches
-        // the working directory, so there's nothing to check or put back afterwards.
+        // sessions may work meanwhile, works in a throwaway copy. This includes subagents, chats
+        // and steps in the checkout, and parallel read-only lanes sharing a worktree.
         let copy = if request.sandbox_mode == SandboxMode::ReadOnly
             && !capabilities.enforces_read_only
-            && (request.subagent_id.is_some() || !request.is_isolated_worktree)
+            && (request.subagent_id.is_some()
+                || !request.is_isolated_worktree
+                || request.shared_working_dir)
         {
             let copy = self
                 .copies_dir

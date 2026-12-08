@@ -67,20 +67,21 @@ modules from outside Bruk:
   telling the agent to carry on without it, up to three times before the step fails. For agents
   that don't enforce read-only, a read-only
   session whose working directory people or other sessions may work in meanwhile opens in a
-  throwaway copy of it (below). For one in a worktree of its own
-  (`SessionRequest::is_isolated_worktree`), the host notes the repository's state when the session
-  opens, and from then on each file the session's tool calls name (the locations and diffs of `ToolCall`, `ToolCallUpdate` and `PermissionRequest`) as
-  it is when first named. After every turn, however it ended, it undoes commits made on top of
+  throwaway copy of it (below). For a session with an isolated worktree to itself, the host notes
+  the repository's state when the session opens. It also records the state of each file when a tool
+  call first names it in the locations or diffs of `ToolCall`, `ToolCallUpdate` or `PermissionRequest`.
+  After every turn, however it ended, it undoes commits made on top of
   where the session started on the branch it started on, puts back what changed (keeping any
   uncommitted work that was there before, and covering named files git ignores or outside the
   repository), and fails the step, saying what it put back in the transcript or the chat. Name
   every file a tool call writes in its locations or diffs, and send the call before the tool runs: a file no call names is only checked
   when git sees it. Another branch checked out, or the branch's history rewritten, isn't undone: the
   runner holds the run at that step. A read-only
-  session on such an agent without a worktree of its own (a chat in someone's checkout, a step of
-  a run without worktrees) and a read-only subagent's session, wherever it works, open in a
-  throwaway copy of the working directory instead: a detached worktree with the uncommitted and
-  untracked changes copied in, but not ignored files, and each checked-out submodule as a detached
+  session on such an agent opens in a throwaway copy for a chat in someone's checkout, a step of
+  a run without worktrees, a step in a parallel read-only lane, or any subagent. The runner sets
+  `SessionRequest::shared_working_dir` for the parallel lane even when the run uses an isolated
+  worktree. The copy is a detached worktree with the uncommitted and untracked changes copied in,
+  but not ignored files, and each checked-out submodule as a detached
   worktree of the submodule at its checked-out commit, with its changes, made without the network.
   Its `SessionStartRequest::working_dir` is the copy's, and `SessionStartRequest::is_throwaway_copy`
   says so: keep nothing about that folder past the session, such as an entry in a list of trusted

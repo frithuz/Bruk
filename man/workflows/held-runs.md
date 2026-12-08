@@ -136,13 +136,13 @@ signed out does.
 
 ## Read-only steps that move their checkout
 
-Antigravity doesn't keep a read-only step read-only itself, so in a run's own worktree Bruk checks
-the worktree after the step and puts back what changed, commits made on top of where the step
-started included (see [Antigravity](../agents/google-antigravity.md#sandbox)). A run without
-isolated worktrees isn't held this way: its read-only steps work in a throwaway copy of the
-checkout, which nothing they do moves. A step that checked out another branch, or
-rewrote its branch's history, made a change Bruk doesn't undo, and going on in that checkout could
-put the later steps' work on the wrong branch. So the run is held at that step as **Frozen**, the
+When a read-only Antigravity step has an isolated worktree to itself, Bruk checks the worktree
+after the step and puts back what changed, including commits made on top of where the step
+started (see [Antigravity](../agents/google-antigravity.md#sandbox)). A read-only step in a run
+without isolated worktrees or in a parallel read-only lane works in a throwaway copy, so changing
+branches there leaves the run's checkout in place. If a step checks out another branch in the
+worktree Bruk checks, or rewrites that branch's history, going on could put later steps' work on
+the wrong branch. So the run is held at that step as **Frozen**, the
 way a timed-out run is held: the step shows as failed with what it used, its transcript says what
 Bruk put back and what moved ("Antigravity checked out `fix` in place of `agent/issue-42-run-3`"), and the run
 keeps its finished steps, their outputs, its worktree and what it has spent. The run view says what

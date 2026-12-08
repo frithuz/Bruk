@@ -1108,6 +1108,7 @@ fn session_request(
         sandbox_mode(bundle.sandbox),
     )
     .with_isolated_worktree(env.is_isolated_worktree)
+    .with_shared_working_dir(env.shared_working_dir)
     .with_repo_instructions(bundle.include_repo_instructions)
     .with_mcp_servers(mcp.clone())
     .with_environment(session_environment(env.request, resolved))
