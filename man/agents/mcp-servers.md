@@ -30,13 +30,12 @@ agent's edit to the file in its worktree applies from the next step or turn.
 tools of [subagents](subagents.md). So are names whose tools agents would take for its tools:
 names that start with `bruk__` (`bruk__db`), and `bruk_`. A server with one of these names in
 the file is left out of every step and chat, even one that names it, and the step's transcript or
-the chat says to rename it. A server named `bruk` in the repository's own `.codex/config.toml`
-doesn't start either: Codex gets Bruk's own server in its place, or, in a step or chat without
-subagents, Bruk turns it off. One there with a URL fails a step or chat with subagents, saying to
-remove it, since Codex can't take it together with Bruk's own (see
-[Codex](openai-codex.md#sessions)). The agent starts Bruk's own server as a stdio server: Bruk's own app,
-run as a small relay to the Bruk you're using, which opens no window and ends with the step's or
-chat's session (`ps` shows it as `Bruk --bruk-mcp-relay`).
+the chat says to rename it. In the repository's `.codex/config.toml`, any `[mcp_servers.bruk]`
+entry stops a step or chat with subagents before Codex starts. Remove or rename the entry to
+continue. **Start Without It** applies only to project servers. In a session without subagents,
+Bruk turns the repository's `bruk` server off. The agent starts Bruk's own server as a stdio
+relay to the Bruk you're using. The relay opens no window and ends with the step's or chat's
+session (`ps` shows it as `Bruk --bruk-mcp-relay`).
 
 **Secrets.** Bruk fills `${VAR}` (or `${VAR:-default}`) from the agent's environment and
 nothing else: the project's variables and its "Agent and steps" secrets (Project Settings ›
@@ -51,6 +50,14 @@ agents get the same servers whichever file they came from; none of them reads th
 itself. The agent starts each stdio server with its command, arguments and `env`. A value in
 `command` or `args` is part of the server's command line, which other processes on the Mac can
 read (`ps` shows it), so give a stdio server its secrets through `env`.
+
+If the repository's `.codex/config.toml` also names a project server, Bruk gives Codex that
+server in `CODEX_CONFIG`. Its `env` and `http_headers` values, including secrets written
+literally in the MCP file, are then in the `codex-acp` process environment. Other processes
+running as your user can read them with `ps -E`. Bruk still accepts extra `env` keys in the
+Codex entry. It refuses `env_http_headers`, `bearer_token_env_var` and `env_vars` there because
+they read from the adapter's environment. Remove the named keys or choose **Start Without It**
+for that server. See [Codex sessions](openai-codex.md#sessions).
 
 Project Settings › Environment lists each variable the servers need under **Needed by MCP
 Servers**, with the servers that use it and where its value comes from, or **Missing** with

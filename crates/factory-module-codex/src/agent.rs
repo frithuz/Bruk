@@ -111,10 +111,7 @@ impl CodexAgent {
     /// [`Self::connect`], its sessions' event filters leaving the error codex-acp ends a turn
     /// with in `failures` ([`CodexSession`]).
     ///
-    /// For a session, it reads what the repository's own Codex config defines of its MCP servers
-    /// first, and fails, naming the server, when the repository gives one of them the other
-    /// transport ([`RepositoryServers::read`]): Codex would refuse to open the session with its own
-    /// config error.
+    /// Check the repository's MCP entries before launching Codex ([`RepositoryServers::read`]).
     fn connect_with(
         &self,
         ctx: &ModuleContext,

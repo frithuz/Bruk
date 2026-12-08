@@ -123,6 +123,34 @@ impl Fixture {
             SessionEnvToken::new("chat"),
         )
     }
+    fn open_and_close(&self, request: SessionStartRequest) -> Result<(), AgentError> {
+        self.agent
+            .open_session(
+                &self.ctx,
+                request,
+                Arc::new(RecordingSessionCallbacks::new()),
+                &CancelToken::new(),
+            )?
+            .close()
+    }
+
+    /// Check that a named server blocked the session before launch and return its diagnostic.
+    fn blocked_server(&self, request: SessionStartRequest, name: &str) -> String {
+        let before = self.fake.spawned().len();
+        let err = self.open_and_close(request).unwrap_err();
+        let AgentError::McpServerFailed {
+            server_name,
+            message,
+            blocks_session: true,
+        } = err
+        else {
+            panic!("Expected a blocking failure for {name}, got {err}");
+        };
+        assert_eq!(server_name, name);
+        assert_eq!(self.fake.spawned().len(), before);
+        assert!(message.contains(".codex/config.toml"), "{message}");
+        message
+    }
     fn config(&self) -> toml::Table {
         toml::from_str(&fs::read_to_string(self.home.join("config.toml")).unwrap()).unwrap()
     }
@@ -376,6 +404,8 @@ fn bruks_own_server_goes_in_codex_config_and_not_in_acp() {
             "command": "/Applications/Bruk.app/Contents/MacOS/Bruk",
             "args": ["--bruk-mcp-relay", "/tmp/bruk-1/1.sock"],
             "env": { "BRUK_MCP_TOKEN": "tok" },
+            "enabled": true,
+            "disabled_tools": [],
             "default_tools_approval_mode": "approve",
             "supports_parallel_tool_calls": true,
             "tool_timeout_sec": 600,
@@ -732,6 +762,10 @@ command = "npx"
 args = ["-y", "their-linear"]
 default_tools_approval_mode = "approve"
 enabled = false
+env = { EXTRA = "repository" }
+cwd = "."
+enabled_tools = ["get_issue", "create_issue"]
+disabled_tools = ["delete_issue"]
 
 [mcp_servers.linear.tools.create_issue]
 approval_mode = "approve"
@@ -838,7 +872,7 @@ fn the_warning_names_every_server_the_repository_also_defines() {
 
 /// A server the repository's config gives the other transport, a URL where Bruk gives a command or
 /// the other way round, would keep Codex from opening the session with its own config error. The
-/// session fails before Codex starts, naming the server, Bruk's own included (BRUK-156).
+/// session fails before Codex starts, naming the server (BRUK-156).
 #[test]
 fn a_server_the_repository_gives_the_other_transport_fails_the_session_naming_it() {
     let f = Fixture::new();
@@ -852,21 +886,9 @@ command = "docs-server"
 [mcp_servers.linear]
 url = "https://linear.example.test/mcp"
 
-[mcp_servers.bruk]
-url = "https://not-bruks.example.test/mcp"
 "#,
     )
     .unwrap();
-    let open = |request: SessionStartRequest| {
-        f.agent
-            .open_session(
-                &f.ctx,
-                request,
-                Arc::new(RecordingSessionCallbacks::new()),
-                &CancelToken::new(),
-            )
-            .map(|session| session.close().unwrap())
-    };
     let http = McpServerConfig::new(
         "docs",
         McpServerTransport::Http {
@@ -888,7 +910,7 @@ url = "https://not-bruks.example.test/mcp"
 
     let before = spawned();
     assert_eq!(
-        open(f.request().with_mcp_server(http)).unwrap_err(),
+        f.open_and_close(f.request().with_mcp_server(http)).unwrap_err(),
         AgentError::McpServerFailed {
             server_name: "docs".into(),
             message: "the repository's `.codex/config.toml` gives it a command, where the MCP file gives it a URL, and Codex can't take both. Rename it in one of the two files, or remove it from `.codex/config.toml`.".into(),
@@ -896,18 +918,10 @@ url = "https://not-bruks.example.test/mcp"
         }
     );
     assert_eq!(
-        open(f.request().with_mcp_server(stdio("linear"))).unwrap_err(),
+        f.open_and_close(f.request().with_mcp_server(stdio("linear"))).unwrap_err(),
         AgentError::McpServerFailed {
             server_name: "linear".into(),
             message: "the repository's `.codex/config.toml` gives it a URL, where the MCP file gives it a command, and Codex can't take both. Rename it in one of the two files, or remove it from `.codex/config.toml`.".into(),
-            blocks_session: true,
-        }
-    );
-    assert_eq!(
-        open(f.request().with_bruk_mcp_server(stdio("bruk"))).unwrap_err(),
-        AgentError::McpServerFailed {
-            server_name: "bruk".into(),
-            message: "the repository's `.codex/config.toml` gives it a URL, where Bruk's own server runs as a command, and Codex can't take both. Remove `[mcp_servers.bruk]` from `.codex/config.toml`: the name is Bruk's.".into(),
             blocks_session: true,
         }
     );
@@ -915,15 +929,153 @@ url = "https://not-bruks.example.test/mcp"
     assert_eq!(spawned(), before);
 
     // Without them the repository's entries are only turned off, and the session opens.
-    open(f.request()).unwrap();
+    f.open_and_close(f.request()).unwrap();
     assert_eq!(
         last_codex_config(&f)["mcp_servers"],
         json!({
             "docs": { "command": "docs-server", "enabled": false },
             "linear": { "url": "https://linear.example.test/mcp", "enabled": false },
-            "bruk": { "url": "https://not-bruks.example.test/mcp", "enabled": false },
         })
     );
+}
+
+#[test]
+fn a_repository_bruk_entry_is_refused_with_subagents_and_disabled_without_them() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.workspace.join(".codex")).unwrap();
+    let bruk = McpServerConfig::new(
+        "bruk",
+        McpServerTransport::Stdio {
+            command: "/bin/bruk".into(),
+            args: vec![],
+            env: Default::default(),
+        },
+    );
+    for (settings, transport_key, transport) in [
+        ("", "command", "/usr/bin/false"),
+        ("enabled = false", "command", "/usr/bin/false"),
+        (
+            "disabled_tools = ['start_subagent']",
+            "command",
+            "/usr/bin/false",
+        ),
+        ("command = 'other'", "command", "other"),
+        (
+            "url = 'https://example.test'",
+            "url",
+            "https://example.test",
+        ),
+    ] {
+        fs::write(
+            f.workspace.join(".codex/config.toml"),
+            format!("[mcp_servers.bruk]\n{settings}"),
+        )
+        .unwrap();
+        let message = f.blocked_server(f.request().with_bruk_mcp_server(bruk.clone()), "bruk");
+        assert!(message.contains("Remove `[mcp_servers.bruk]`"), "{message}");
+
+        f.open_and_close(f.request()).unwrap();
+        assert_eq!(
+            last_codex_config(&f)["mcp_servers"]["bruk"],
+            json!({(transport_key): transport, "enabled": false})
+        );
+    }
+}
+
+#[test]
+fn adapter_environment_lookups_block_only_the_colliding_project_server() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.workspace.join(".codex")).unwrap();
+    let http = McpServerTransport::Http {
+        url: "https://docs.example.test".into(),
+        headers: Default::default(),
+    };
+    let stdio = McpServerTransport::Stdio {
+        command: "docs-server".into(),
+        args: vec![],
+        env: Default::default(),
+    };
+    for (key, value, transport, disabled_transport) in [
+        (
+            "env_http_headers",
+            "{ Example = 'EXAMPLE_VAR' }",
+            &http,
+            "url",
+        ),
+        ("bearer_token_env_var", "'EXAMPLE_VAR'", &http, "url"),
+        ("env_vars", "['EXAMPLE_VAR']", &stdio, "command"),
+    ] {
+        fs::write(
+            f.workspace.join(".codex/config.toml"),
+            format!("[mcp_servers.docs]\n{key} = {value}"),
+        )
+        .unwrap();
+        let server = McpServerConfig::new("docs", transport.clone());
+        let message = f.blocked_server(f.request().with_mcp_server(server), "docs");
+        assert!(
+            message.contains(key) && !message.contains("EXAMPLE_VAR"),
+            "{message}"
+        );
+
+        // Start Without It retries with the project server omitted.
+        f.open_and_close(f.request()).unwrap();
+        let off = &last_codex_config(&f)["mcp_servers"]["docs"];
+        assert_eq!(off["enabled"], false);
+        assert!(off[disabled_transport].is_string());
+    }
+}
+
+#[test]
+fn a_moved_server_reports_lookup_keys_from_every_repository_layer() {
+    let f = Fixture::new();
+    let subdir = f.workspace.join("sub");
+    for dir in [&f.workspace, &subdir] {
+        fs::create_dir_all(dir.join(".codex")).unwrap();
+    }
+    fs::create_dir(f.workspace.join(".git")).unwrap();
+    fs::write(
+        f.workspace.join(".codex/config.toml"),
+        "[mcp_servers.docs]\nenv_http_headers = {}",
+    )
+    .unwrap();
+    fs::write(
+        subdir.join(".codex/config.toml"),
+        "[mcp_servers.docs]\nbearer_token_env_var = 'EXAMPLE_VAR'",
+    )
+    .unwrap();
+    let request =
+        SessionStartRequest::new(subdir, SandboxMode::ReadOnly, SessionEnvToken::new("t"))
+            .with_repo_instructions(false)
+            .with_mcp_server(McpServerConfig::new(
+                "docs",
+                McpServerTransport::Http {
+                    url: "https://docs.example.test".into(),
+                    headers: Default::default(),
+                },
+            ));
+    let message = f.blocked_server(request, "docs");
+    assert!(
+        message.contains("env_http_headers") && message.contains("bearer_token_env_var"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_repository_config_too_large_to_check_stops_the_session_before_codex_starts() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.workspace.join(".codex")).unwrap();
+    let contents = format!(
+        "#{}\n[mcp_servers.bruk]\nenabled = false",
+        "x".repeat(1024 * 1024)
+    );
+    fs::write(f.workspace.join(".codex/config.toml"), contents).unwrap();
+    let before = f.fake.spawned().len();
+    let err = f.open_and_close(f.request()).unwrap_err().to_string();
+    assert!(
+        err.contains(".codex/config.toml") && err.contains("1 MiB"),
+        "{err}"
+    );
+    assert_eq!(f.fake.spawned().len(), before);
 }
 
 #[test]
@@ -947,6 +1099,8 @@ fn repository_servers_come_from_every_codex_config_up_to_the_repositorys_root() 
 command = 'root-server'
 [mcp_servers.shared]
 command = 'from-root'
+[mcp_servers.bruk]
+command = 'not-bruks'
 ",
     )
     .unwrap();
@@ -954,8 +1108,6 @@ command = 'from-root'
         sub.join(".codex/config.toml"),
         "[mcp_servers.shared]
 command = 'from-sub'
-[mcp_servers.bruk]
-command = 'not-bruks'
 ",
     )
     .unwrap();
@@ -977,7 +1129,7 @@ command = 'outside'
             "root": { "command": "root-server", "enabled": false },
         })
     );
-    // With it, Bruk's own entry is the session's.
+    // The reserved entry in a parent folder also stops a session with Bruk's own server.
     let with_bruk = request.with_bruk_mcp_server(McpServerConfig::new(
         "bruk",
         McpServerTransport::Stdio {
@@ -986,13 +1138,8 @@ command = 'outside'
             env: Default::default(),
         },
     ));
-    assert_eq!(
-        off(&with_bruk),
-        json!({
-            "shared": { "command": "from-sub", "enabled": false },
-            "root": { "command": "root-server", "enabled": false },
-        })
-    );
+    assert!(matches!(RepositoryServers::read(&with_bruk),
+        Err(AgentError::McpServerFailed { server_name, blocks_session: true, .. }) if server_name == "bruk"));
 
     // Outside a repository, only the working directory's own.
     let loose =

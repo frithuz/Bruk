@@ -48,7 +48,8 @@
 //!   `session/new` without waiting for any server, so there's no wait at open for it to miss;
 //!   and an entry whose repository side gives a `url` where Bruk's gives a `command`, or the
 //!   other way round, keeps the session from opening with Codex's config error, so the module
-//!   refuses to open one first, naming the server.
+//!   refuses to open one first, naming the server. It also refuses repository entries for
+//!   Bruk's own server and adapter-environment lookups on servers moved into `CODEX_CONFIG`.
 //! - No session can keep the repository's config and rules out, read-only ones included:
 //!   `codex-acp` 2.13.0 trusts a session's folders itself, replacing whatever `projects` the
 //!   session's own settings have with its own, every folder `trusted`, so marking one
@@ -325,6 +326,8 @@ mod tests {
         let config = session_config(&with_server);
         assert_eq!(config["agents"], json!({ "enabled": false }));
         assert_eq!(config["mcp_servers"]["bruk"]["command"], "/bin/bruk");
+        assert_eq!(config["mcp_servers"]["bruk"]["enabled"], true);
+        assert_eq!(config["mcp_servers"]["bruk"]["disabled_tools"], json!([]));
         // `agents.enabled` only applies while `multi_agent_v2` is off, which isn't left to Codex.
         assert_eq!(config["features"]["multi_agent_v2"], false);
     }

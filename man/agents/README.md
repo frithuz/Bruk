@@ -164,9 +164,9 @@ the page saves as you change it. Pick a level the list offers to replace it.
   repository's own files (Claude's `.mcp.json`, Codex's `.codex/config.toml`), and none starts
   twice. On Codex, a server `.codex/config.toml` also defines keeps Bruk's settings and asks Bruk
   before every call, but Bruk can't report it if that server fails to start, which the session says
-  (see [Codex](openai-codex.md#sessions)). A step or chat whose agent declares subagents also gets Bruk's own
-  server, `bruk` (see [Subagents](subagents.md)); a server of that name in the repository's own
-  files never starts.
+  (see [Codex](openai-codex.md#sessions)). A step or chat whose agent declares subagents also gets
+  Bruk's own server, `bruk`. On Codex, any `[mcp_servers.bruk]` entry in the repository's
+  `.codex/config.toml` stops that session before it starts. See [Subagents](subagents.md).
 - **Environment.** The project's variables and its "Agent and steps" secrets are in the agent's
   environment, and so is an SSH agent socket: the project's own `SSH_AUTH_SOCK`, else the one set
   in Settings › Advanced, else the one Bruk found.

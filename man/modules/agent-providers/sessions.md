@@ -135,8 +135,8 @@ should be asked about them:
 The ACP client puts the server in `mcpServers` with the others unless the adapter's
 `bruk_mcp_server_over_acp` says not to (Codex's does). It does the same with each of the session's
 other servers unless `mcp_server_over_acp` says not to: Codex's keeps back the ones the
-repository's `.codex/config.toml` also defines, which go in `CODEX_CONFIG` instead (see the table
-below). Bruk allows every permission request for the
+repository's `.codex/config.toml` also defines, which go in `CODEX_CONFIG` (see
+[The repository's own settings and instructions](#the-repositorys-own-settings-and-instructions)). Bruk allows every permission request for the
 server, in every mode, whatever the tool lists and the step's `mcp:` list say, so a request that
 names it never reaches a person. Its tools ask
 Claude to run them side by side (`readOnlyHint`) and to load them up front
@@ -380,8 +380,27 @@ session, and what a module can't hold its agent to, a new session says in a warn
 | Agent | Trusted | Left out | Bruk's rules over the repository's |
 |---|---|---|---|
 | Claude | `settingSources: ["project", "local"]` (`sandbox::claude::PROJECT_SETTING_SOURCES`) | `settingSources: []` | `ClaudeSandbox::session_options` turns the repository's allow rules into ask rules (`ProjectSettings::ask_rules`), and `ClaudeSandbox::mode_for` keeps a session whose repository adds working folders out of `acceptEdits`; `--settings` wins over the repository's sandbox settings, and `strictMcpConfig` keeps its `.mcp.json` out. Its deny rules win over everything in `--settings`, so a session whose repository denies Bruk's own tools (`ProjectSettings::bruk_denials`) goes without Bruk's own server, and says so (`sandbox::claude::leave_out_denied_bruk_tools`). A read-only session gets `disableAllHooks: true` in `--settings`, which turns off the hooks of every settings file but leaves `claude-agent-acp`'s own SDK hooks running. Hooks that can approve tool calls or run commands (`ProjectHooks`), in a session that isn't read-only, and skills and commands with `allowed-tools`, are warned about (`sandbox::claude::repository_settings_warning`) |
-| Codex | each folder `trusted` in the private `config.toml`, `features.hooks = true` in `CODEX_CONFIG` | `untrusted`, `features.hooks = false`, `project_doc_max_bytes = 0` | `sandbox::codex::session_config` pins `approvals_reviewer = "user"`, `sandbox_workspace_write` (no network, no extra writable roots) and `features.apps` and `features.plugins` off in `CODEX_CONFIG`, which wins over the repository's `.codex/config.toml`; the mode set after every open replaces its `sandbox_mode` and `approval_policy`; its MCP servers are turned off (`enabled = false`), `bruk` too in a session without Bruk's own. A server of the session's that it also defines goes in `CODEX_CONFIG` rather than ACP `mcpServers` (an ACP entry replaces anything `CODEX_CONFIG` says for its name, while the repository's entry still merges in below it), with `enabled = true`, `default_tools_approval_mode = "prompt"` and `approval_mode = "prompt"` for each tool the repository's entry lists (`sandbox::codex::asking_mcp_server`); `codex-acp` 2.13.0 doesn't report one given that way that fails to start, which the session warns about. One the repository gives the other transport (`url` where Bruk gives a command, or `command` where Bruk gives a URL), Bruk's own included, would keep Codex from opening the session, so the module fails it first with `AgentError::McpServerFailed`, naming the server. Its rules are warned about, in every mode: `codex-acp` 2.13.0 replaces any `projects` in the session's own settings with its own, every folder `trusted`, so no session, read-only or left out, can keep the repository's config and rules out (a known gap) |
+| Codex | each folder `trusted` in the private `config.toml`, `features.hooks = true` in `CODEX_CONFIG` | `untrusted`, `features.hooks = false`, `project_doc_max_bytes = 0` | `sandbox::codex::session_config` pins `approvals_reviewer = "user"`, `sandbox_workspace_write` (network off, no extra writable roots) and both `features.apps` and `features.plugins` off. The mode set after every open replaces the repository's `sandbox_mode` and `approval_policy`. Bruk checks the repository's MCP entries before launch, as described below. Every session warns about repository rules when present. The adapter trusts the session's folders itself, so those rules can apply even in read-only sessions or when repository instructions are left out. |
 | Antigravity | each folder in `trusted` of `trusted_workspaces.json`; in a read-only session, only its working directory, in `untrusted` | in `untrusted` | Trust only decides whether the repository's hooks run; the mode, MCP servers and tool lists come from Bruk as before |
+
+**Codex MCP entries.** A session with Bruk's own server refuses any `[mcp_servers.bruk]` in the
+repository's `.codex/config.toml` before starting the adapter. The user must remove or rename the
+entry. A session without Bruk's server disables the repository's entry with `enabled = false`,
+as it does for other repository servers outside the session.
+
+When the repository also names one of the session's project servers, the module moves the server
+into `CODEX_CONFIG`. An ACP `mcpServers` entry would replace the session settings for that name.
+In `CODEX_CONFIG`, `sandbox::codex::asking_mcp_server` sets `enabled = true`, sets
+`default_tools_approval_mode = "prompt"` and sets `approval_mode = "prompt"` for every tool the
+repository lists. Other repository keys still merge, including extra `env` keys.
+Before launch the module rejects conflicting transports and repository keys that read the
+adapter's environment (`env_http_headers`, `bearer_token_env_var`, `env_vars`). A blocking
+`AgentError::McpServerFailed` names the project server so the host can offer **Start Without It**.
+
+Moving a server puts its `env` and `http_headers` values, including literals from the MCP file,
+in the `codex-acp` environment. Same-user processes can read them with `ps -E`.
+`codex-acp` 2.13.0 omits startup failure reports for those servers, so the session warns about
+that limitation.
 
 Hooks run outside the agent's sandbox and the host's permission questions, so a read-only session
 runs none of them, a subagent's following its own mode: Claude's module turns them off in its

@@ -76,23 +76,34 @@ Bruk's settings win where the repository's config would loosen a session: its `s
 `approval_policy` don't replace the session's mode, which is set once the session opens; its
 `approvals_reviewer` can't hand Codex's requests to a reviewer model; its
 `sandbox_workspace_write` can't open the network or other folders to the sandbox (see
-[Sandbox](#sandbox)); and its `[features]` can't turn apps or plugins back on. The MCP servers in
-the repository's `.codex/config.toml` are turned off, one named `bruk` included: the session gets
-the project's [MCP servers](mcp-servers.md) from Bruk, and Bruk's own server when its agent
-declares [subagents](subagents.md).
+[Sandbox](#sandbox)); and its `[features]` can't turn apps or plugins back on.
 
-A project server that `.codex/config.toml` also defines, by name, stays Bruk's: Bruk gives it to
-Codex in its own settings for the session, which the repository's entry can't loosen. Every call
-to its tools asks Bruk, whatever the entry's `default_tools_approval_mode` or a tool's
-`approval_mode` says, and the entry can't turn it off. The rest of that entry still applies, such
-as extra `env` variables or a start timeout. Codex doesn't report a server it gets that way that
-fails to start, so a session with one says that Bruk can't report it. Leave the project's servers
-out of `.codex/config.toml` to keep that. When the entry gives one of the session's servers a
-URL where Bruk gives it a command, or a command where Bruk gives it a URL, Codex can't take the
-two together, so the step or chat stops before Codex starts, naming the server and saying to
-rename it in one of the files or remove it from `.codex/config.toml`; **Start Without It** leaves
-that server out instead. An entry named `bruk` with a URL stops a step or chat with subagents the
-same way, saying to remove it.
+The session gets its project [MCP servers](mcp-servers.md) from Bruk. Bruk turns off servers
+defined only in the repository's `.codex/config.toml`, including `bruk` in sessions without
+subagents. In a step or chat with [subagents](subagents.md), **any `[mcp_servers.bruk]` entry
+stops the session before Codex starts**, even an empty table. Remove that entry, or rename it if
+you use it for another server. **Start Without It** is available only for project servers. Bruk
+checks each repository config from the working folder up to the repository root. If it can't read
+one, including a file over 1 MiB, the error names the file.
+
+When the repository's Codex config also names a project server, Bruk passes the server in
+`CODEX_CONFIG` and enables it. Bruk sets its default and per-tool approval modes to ask before
+every call. Other settings still merge, including extra `env` keys, `cwd`, tool lists and
+startup timeouts. Two conflicts stop the step or chat before Codex starts and offer
+**Start Without It** for that project server.
+
+- The files give the server different transports, a command in one and a URL in the other.
+  Rename the server in one file or remove its entry from `.codex/config.toml`.
+- The Codex entry contains `env_http_headers`, `bearer_token_env_var` or `env_vars`. These
+  read variables from the adapter process. Remove the named keys. For variables in the agent's
+  environment, use `${VAR}` in the project's MCP file.
+
+Bruk copies the project server's `env` and `http_headers` values from the MCP file into
+`CODEX_CONFIG`, including literal secrets. These stay in the `codex-acp` process environment
+for the session. Other processes running as your user can read them with `ps -E`.
+Codex also omits startup failure reports for these servers, and
+Bruk warns about that when the session opens. Keeping a project server out of
+`.codex/config.toml` lets Bruk pass it over ACP and report startup failures.
 
 What can't be held: the repository's rules (`.codex/rules`) can let Codex run commands outside
 its sandbox without asking Bruk, in read-only sessions too, which a session whose repository has

@@ -119,6 +119,15 @@ after its connection drops and before the agent starts it again, a process with 
 in, and start subagents in that session, in its mode and at its cost. A socket keeps a few
 connections at most waiting for the token, 10 s each, and closes the rest as they come.
 
+Codex merges the session's MCP settings key by key over the repository's `.codex/config.toml`.
+A session with the relay refuses any repository `[mcp_servers.bruk]` before launch. Without the
+relay, the repository's entry is disabled. A project server defined in both the MCP file and
+the repository's Codex config moves into `CODEX_CONFIG` so Bruk can set its tool approvals.
+Its `env` and `http_headers` values, including literal secrets from the MCP file, are then
+visible in the adapter's environment to same-user processes through `ps -E`. Bruk refuses
+`env_http_headers`, `bearer_token_env_var` and `env_vars` on those servers because they read
+variables from the adapter. The caller can retry without the affected project server (BRUK-209).
+
 The relay is the app's own binary in helper mode, `<binary> --bruk-mcp-relay <socket>`, so nothing
 more ships. Every build looks for that flag (`McpRelay::run_if_asked`) before it starts the app:
 under `cargo run` in `factory-desktop`'s `main`, and under `nsh run` and in the app `nsh package`
