@@ -479,8 +479,8 @@ pub fn step_max_parallel_steps(delta: i32) {
     });
 }
 
-/// Restores default preferences. Outside Demo Mode, the secrets only preferences referred to (the
-/// 1Password service account token, command managers' auth variables) are deleted with their
+/// Restores default preferences. Outside Demo Mode, the secrets only preferences referred to
+/// (command managers' auth variables) are deleted with their
 /// Keychain items on a worker thread, and so are the secrets each agent's module keeps for it
 /// (Claude's API key), since no agent is on the list any more: the message says what goes, as the
 /// modules put it. A module that is turned off, or hasn't loaded yet, deletes what it keeps once

@@ -54,7 +54,7 @@ pub struct ResolvedSecrets {
     pub failures: BTreeMap<String, SecretFailure>,
     /// Variable names that MUST be removed from spawned child environments (`env_remove`):
     /// excluded app secrets, unshared app secrets, secrets saved as "MCP servers only" (no longer
-    /// delivered), `Internal` secret names, and Bruk tool tokens (`GH_TOKEN`,
+    /// delivered), `Internal` secret names, and tool tokens no child should get (`GH_TOKEN`,
     /// `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_*`).
     pub strip_from_child_env: BTreeSet<String>,
     /// Names of the project's secrets saved as "MCP servers only", which Bruk no longer delivers
@@ -569,7 +569,7 @@ impl SecretResolver {
         let current_gen = self.generation();
         let mut out = ResolvedSecrets::default();
 
-        // Always strip Bruk's own tool tokens from child environments.
+        // Always strip the tool tokens no child should get from child environments.
         for tool_env in [
             "GH_TOKEN",
             "OP_SERVICE_ACCOUNT_TOKEN",
@@ -1458,7 +1458,7 @@ mod tests {
         }
     }
 
-    /// A resolver for project 1 with one `LINEAR_TOKEN` secret read from a scripted "1password"
+    /// A resolver for project 1 with one `LINEAR_TOKEN` secret read from a scripted "vault"
     /// manager, that manager's call counter, and the clock the resolver reads, which stands
     /// still unless moved.
     fn scripted_manager_resolver(
@@ -1469,22 +1469,22 @@ mod tests {
     ) -> (Arc<SecretResolver>, Arc<AtomicUsize>, FakeClock) {
         let calls = Arc::new(AtomicUsize::new(0));
         let mgr = Arc::new(ScriptedManager {
-            id: "1password".to_owned(),
+            id: "vault".to_owned(),
             calls: Arc::clone(&calls),
             script: Box::new(script),
         });
         let snap = SecretsMetadataSnapshot {
             db_instance_id: "db1".to_owned(),
             records: vec![SecretRecord {
-                id: "op-1".to_owned(),
+                id: "vault-1".to_owned(),
                 name: "LINEAR_TOKEN".to_owned(),
                 kind: SecretKind::Env {
                     scope: EnvScope::Project(1),
                     exposure: Exposure::AgentAndSteps,
                 },
                 source: SecretSource::Manager {
-                    manager: "1password".to_owned(),
-                    reference: "op://Eng/Linear/token".to_owned(),
+                    manager: "vault".to_owned(),
+                    reference: "secret/eng/linear".to_owned(),
                 },
                 state: SecretState::Ready,
                 description: String::new(),
@@ -1532,9 +1532,9 @@ mod tests {
         })
     }
 
-    /// Waits until `n` callers wait for the "1password" manager call under way.
+    /// Waits until `n` callers wait for the "vault" manager call under way.
     fn wait_for_waiters(resolver: &SecretResolver, n: usize) {
-        let entry = Arc::clone(&resolver.single_flight.lock().unwrap()["1password"]);
+        let entry = Arc::clone(&resolver.single_flight.lock().unwrap()["vault"]);
         let flight = entry.lock_flight();
         let (flight, waited) = entry
             .waiting
@@ -1584,7 +1584,7 @@ mod tests {
         let (resolver, calls, _clock) = scripted_manager_resolver(|call, _| {
             if call == 0 {
                 Err(SecretFailure::ManagerLocked {
-                    manager: "1password".to_owned(),
+                    manager: "vault".to_owned(),
                     detail: "locked".to_owned(),
                 })
             } else {
@@ -1833,9 +1833,9 @@ mod tests {
                     },
                 ),
                 internal(
-                    "op-auth",
+                    "vault-auth",
                     InternalPurpose::ManagerAuth {
-                        manager: crate::ONE_PASSWORD_MANAGER_ID.to_owned(),
+                        manager: "vault".to_owned(),
                     },
                 ),
             ],
@@ -1859,7 +1859,7 @@ mod tests {
         );
         assert_eq!(read("deleted").unwrap(), None);
         assert!(matches!(
-            read("op-auth"),
+            read("vault-auth"),
             Err(SecretFailure::StoreUnavailable { .. })
         ));
         assert!(matches!(
@@ -1904,7 +1904,7 @@ mod tests {
         }
     }
 
-    /// A "1password" manager that notes each reference it's asked for and answers
+    /// A "vault" manager that notes each reference it's asked for and answers
     /// `value-of-<reference>`.
     #[derive(Default)]
     struct NotingManager {
@@ -1942,7 +1942,7 @@ mod tests {
     /// Every value a resolver reads is kept in its handled secrets, under the secret's name or
     /// `internal`, until Bruk quits, even after the secret changes or goes, and other resolvers
     /// given the same keep adding to it. Nothing is read for it: a secret no one asked for is
-    /// neither read from the Keychain or 1Password nor kept (BRUK-145).
+    /// neither read from the Keychain or a secret manager nor kept (BRUK-145).
     #[test]
     fn every_value_read_is_kept_until_bruk_quits_and_nothing_is_read_for_it() {
         let store = Arc::new(CountingStore {
@@ -1962,20 +1962,19 @@ mod tests {
         let unshared = || EnvScope::App {
             shared_with: Sharing::NoProjects,
         };
-        let from_1password =
-            |id: &str, name: &str, project: ProjectId, reference: &str| SecretRecord {
-                source: SecretSource::Manager {
-                    manager: "1password".to_owned(),
-                    reference: reference.to_owned(),
-                },
-                ..make_env_record(
-                    id,
-                    name,
-                    EnvScope::Project(project),
-                    Exposure::AgentAndSteps,
-                    SecretState::Ready,
-                )
-            };
+        let from_vault = |id: &str, name: &str, project: ProjectId, reference: &str| SecretRecord {
+            source: SecretSource::Manager {
+                manager: "vault".to_owned(),
+                reference: reference.to_owned(),
+            },
+            ..make_env_record(
+                id,
+                name,
+                EnvScope::Project(project),
+                Exposure::AgentAndSteps,
+                SecretState::Ready,
+            )
+        };
         let snap = SecretsMetadataSnapshot {
             db_instance_id: "db1".to_owned(),
             records: vec![
@@ -1986,8 +1985,8 @@ mod tests {
                     Exposure::AgentAndSteps,
                     SecretState::Ready,
                 ),
-                from_1password("op-linear", "LINEAR_TOKEN", 1, "op://Eng/Linear/token"),
-                from_1password("op-other", "OTHER_TOKEN", 2, "op://Eng/Other/token"),
+                from_vault("vault-linear", "LINEAR_TOKEN", 1, "secret/eng/linear"),
+                from_vault("vault-other", "OTHER_TOKEN", 2, "secret/eng/other"),
                 SecretRecord {
                     kind: SecretKind::Internal {
                         purpose: InternalPurpose::Credential {
@@ -2024,7 +2023,7 @@ mod tests {
             SecretResolver::new(Arc::clone(&store) as Arc<dyn SecretStore>, snap.clone())
                 .with_handled_secrets(Arc::clone(&handled));
         let manager = Arc::new(NotingManager {
-            id: "1password".to_owned(),
+            id: "vault".to_owned(),
             ..Default::default()
         });
         resolver.register_custom_manager(manager.clone());
@@ -2045,7 +2044,7 @@ mod tests {
 
         assert_eq!(
             handled.redact(
-                "proj_key_0123456789 value-of-op://Eng/Linear/token ghp_pat_0123456789abcd \
+                "proj_key_0123456789 value-of-secret/eng/linear ghp_pat_0123456789abcd \
                  sk-or-picked-0123456789"
             ),
             "[secret:PROJ_KEY] [secret:LINEAR_TOKEN] [secret:internal] [secret:PICKED_KEY]"
@@ -2055,8 +2054,8 @@ mod tests {
             *store.reads.lock().unwrap(),
             ["db1:proj-key", "db1:pat", "db1:picked"]
         );
-        assert_eq!(*manager.asked.lock().unwrap(), ["op://Eng/Linear/token"]);
-        for unread in ["app_unread_0123456789", "value-of-op://Eng/Other/token"] {
+        assert_eq!(*manager.asked.lock().unwrap(), ["secret/eng/linear"]);
+        for unread in ["app_unread_0123456789", "value-of-secret/eng/other"] {
             assert_eq!(handled.redact(unread), unread);
         }
 
@@ -2128,7 +2127,7 @@ mod tests {
     }
 
     /// What a secret manager reads of its own credentials while resolving (a command manager's
-    /// variables, 1Password's service account token) is kept too.
+    /// variables) is kept too.
     #[cfg(unix)]
     #[test]
     fn what_a_secret_manager_reads_of_its_own_credentials_is_kept_too() {
@@ -2172,7 +2171,6 @@ mod tests {
                     not_found_pattern: None,
                     enabled: true,
                 }],
-                ..Default::default()
             },
             ..Default::default()
         };

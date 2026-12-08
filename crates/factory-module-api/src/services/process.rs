@@ -26,8 +26,9 @@ pub enum ProcessEnvMode {
     #[default]
     Minimal,
     /// The session's environment: the project's variables, its "Agent and steps" secrets and
-    /// `SSH_AUTH_SOCK`, resolved and injected by the host, with Bruk's own credentials
-    /// (`GH_TOKEN`, 1Password tokens and the like) removed. The module never sees the values.
+    /// `SSH_AUTH_SOCK`, resolved and injected by the host, with Bruk's own credentials and the
+    /// others no module should get (`GH_TOKEN`, 1Password tokens and the like) removed. The module
+    /// never sees the values.
     Session(SessionEnvToken),
 }
 

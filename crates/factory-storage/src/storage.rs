@@ -1988,7 +1988,7 @@ impl ProjectDatabase {
         Ok(affected > 0)
     }
 
-    /// Creates a manager-backed secret (1Password or generic Command Manager).
+    /// Creates a manager-backed secret (read from a Command Manager).
     pub fn create_manager_secret(
         &self,
         mut record: SecretRecord,
@@ -2000,8 +2000,8 @@ impl ProjectDatabase {
         Ok(record)
     }
 
-    /// Points a secret read from a secret manager at another reference in the same manager (an
-    /// `op://` path, say), with `expires_on` as its expiry date. It keeps its id and name, so the
+    /// Points a secret read from a secret manager at another reference in the same manager (another
+    /// Vault path, say), with `expires_on` as its expiry date. It keeps its id and name, so the
     /// projects and module settings that picked it, and `${NAME}` lookups, read the new reference
     /// from their next use. The reference is checked as a new one is.
     pub fn update_manager_reference(
@@ -3401,7 +3401,7 @@ mod tests {
             insert_openrouter_row(
                 "or-manager",
                 "Team",
-                r#"{"source":"manager","manager":"1password","reference":"op://Team/OpenRouter"}"#,
+                r#"{"source":"manager","manager":"vault","reference":"secret/team/openrouter"}"#,
             );
             store
                 .set(
@@ -3456,8 +3456,8 @@ mod tests {
             let in_manager = SecretRecord::new_manager_ref(
                 "Team PAT",
                 github_token.clone(),
-                "1password",
-                "op://Team/GitHub/token",
+                "vault",
+                "secret/team/github",
                 100,
             );
             db.insert_secret_row(&in_manager).unwrap();
@@ -3596,8 +3596,8 @@ mod tests {
                     SecretRecord::new_manager_ref(
                         "LINEAR_TOKEN",
                         app_env_secret("LINEAR_TOKEN").kind,
-                        "1password",
-                        "op://Eng/Linear/token",
+                        "vault",
+                        "secret/eng/linear",
                         100,
                     )
                     .with_expiry(Some(june)),
@@ -3663,30 +3663,30 @@ mod tests {
             .create_manager_secret(SecretRecord::new_manager_ref(
                 "LINEAR_TOKEN",
                 app_env_secret("LINEAR_TOKEN").kind,
-                "1password",
-                "op://Eng/Linear/token",
+                "vault",
+                "secret/eng/linear",
                 100,
             ))
             .unwrap();
 
         let updated = db
-            .update_manager_reference(&managed.id, " op://Eng/Linear/rotated ", Some(june))
+            .update_manager_reference(&managed.id, " secret/eng/linear-rotated ", Some(june))
             .unwrap();
         assert_eq!(updated.id, managed.id);
         assert_eq!(updated.name, "LINEAR_TOKEN");
         assert_eq!(
             updated.source,
             SecretSource::Manager {
-                manager: "1password".to_owned(),
-                reference: "op://Eng/Linear/rotated".to_owned(),
+                manager: "vault".to_owned(),
+                reference: "secret/eng/linear-rotated".to_owned(),
             }
         );
         assert_eq!(updated.expires_on, Some(june));
         assert_eq!(db.get_secret(&managed.id).unwrap().unwrap(), updated);
 
-        // A reference 1Password can't read is refused, and the secret is left as it was.
+        // An empty reference is refused, and the secret is left as it was.
         assert!(
-            db.update_manager_reference(&managed.id, "Eng/Linear/token", None)
+            db.update_manager_reference(&managed.id, "   ", None)
                 .is_err()
         );
         assert_eq!(db.get_secret(&managed.id).unwrap().unwrap(), updated);
@@ -3702,7 +3702,7 @@ mod tests {
             )
             .unwrap();
         let err = db
-            .update_manager_reference(&in_keychain.id, "op://Eng/API/token", None)
+            .update_manager_reference(&in_keychain.id, "secret/eng/api", None)
             .unwrap_err();
         assert!(
             err.to_string().contains("isn't read from a secret manager"),

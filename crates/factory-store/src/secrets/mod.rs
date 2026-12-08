@@ -10,9 +10,8 @@ use std::sync::Arc;
 
 use factory_config::{PreferencesTab, ProjectSettingsTab};
 use factory_secrets::{
-    EnvScope, HandledSecrets, MemoryStore, ONE_PASSWORD_MANAGER_ID, SecretFix, SecretId,
-    SecretKind, SecretRecord, SecretResolver, SecretState, SecretStore, SecretsMetadataSnapshot,
-    Sharing, StoreStatus,
+    EnvScope, HandledSecrets, MemoryStore, SecretFix, SecretId, SecretKind, SecretRecord,
+    SecretResolver, SecretState, SecretStore, SecretsMetadataSnapshot, Sharing, StoreStatus,
 };
 use factory_storage::ProjectDatabase;
 use nsh_core::prelude::*;
@@ -20,11 +19,10 @@ use nsh_core::prelude::*;
 use crate::database_move::delete_legacy_databases_now;
 use crate::preferences::open_preferences_tab;
 use crate::project_settings::{open_project_settings_tab, project_settings};
-use crate::secrets::managers::test_one_password_connection_async;
 use crate::state::{Core, core};
 use crate::work_queue::resume_queued_work_for_project;
 
-/// The secrets, the stores and resolver that hold them, and the Secrets pages' messages and tests.
+/// The secrets, the stores and resolver that hold them, and the Secrets pages' messages.
 #[derive(Clone)]
 pub(crate) struct Secrets {
     pub(crate) secret_store: Arc<dyn SecretStore>,
@@ -36,10 +34,8 @@ pub(crate) struct Secrets {
     pub(crate) legacy_database_paths: Vec<std::path::PathBuf>,
     pub(crate) secrets_feedback: Option<String>,
     pub(crate) secrets_error: Option<String>,
-    pub(crate) secrets_test_in_progress: bool,
     /// Keychain saves running on worker threads, by what they save (`run_keychain_save`).
     pub(crate) keychain_saves: BTreeSet<String>,
-    pub(crate) secrets_test_result: Option<Result<String, String>>,
     pub(crate) secrets_prefill_name: Option<String>,
     pub(crate) secrets_prefill_scope: Option<EnvScope>,
 }
@@ -62,9 +58,7 @@ impl Default for Secrets {
             legacy_database_paths: Vec::new(),
             secrets_feedback: None,
             secrets_error: None,
-            secrets_test_in_progress: false,
             keychain_saves: BTreeSet::new(),
-            secrets_test_result: None,
             secrets_prefill_name: None,
             secrets_prefill_scope: None,
         }
@@ -208,14 +202,6 @@ pub fn clear_secrets_messages() {
         s.secrets_feedback = None;
         s.secrets_error = None;
     });
-}
-
-pub fn secrets_test_in_progress() -> bool {
-    secrets().with(|s| s.secrets_test_in_progress)
-}
-
-pub fn secrets_test_result() -> Option<Result<String, String>> {
-    secrets().with(|s| s.secrets_test_result.clone())
 }
 
 pub fn db_path_change_pending() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
@@ -578,11 +564,8 @@ pub fn apply_secret_fix(project_name: Option<&str>, fix: &SecretFix) {
                 open_preferences_tab(PreferencesTab::Secrets);
             }
         }
-        SecretFix::UnlockManager(mgr_id) | SecretFix::OpenManagerSettings(mgr_id) => {
+        SecretFix::UnlockManager(_) | SecretFix::OpenManagerSettings(_) => {
             open_preferences_tab(PreferencesTab::Secrets);
-            if mgr_id == ONE_PASSWORD_MANAGER_ID {
-                test_one_password_connection_async();
-            }
         }
         SecretFix::OpenSecretsSettings => {
             open_preferences_tab(PreferencesTab::Secrets);

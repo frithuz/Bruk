@@ -63,8 +63,8 @@ impl HandledSecrets {
     }
 
     /// `store`, with every value read from it kept here (as `internal`): for the store secret
-    /// managers read their own credentials from (1Password's service account token, a command
-    /// manager's variables), which nothing else reads.
+    /// managers read their own credentials from (a command manager's variables), which nothing
+    /// else reads.
     pub fn watching(self: &Arc<Self>, store: Arc<dyn SecretStore>) -> Arc<dyn SecretStore> {
         Arc::new(Watched {
             store,

@@ -66,8 +66,8 @@ Settings › General › Pull requests. The field opens empty: Bruk never shows 
 value.
 
 - A Keychain secret takes a new value, in a masked field.
-- A secret read from a secret manager takes a new reference, e.g. a new `op://Vault/Item/field`
-  path.
+- A secret read from a secret manager takes a new reference, e.g. a new `secret/app/linear` path
+  in HashiCorp Vault.
 - The expiry date shows as it is. Pick another day, clear it with **×**, or keep it. To change only
   the date, leave the value empty.
 

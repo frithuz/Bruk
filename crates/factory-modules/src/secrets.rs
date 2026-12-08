@@ -250,7 +250,7 @@ mod tests {
         let redactors = ActiveRedactors::new();
         let picks = Picks(BTreeMap::from([
             ("id-1".to_owned(), Ok("sk-or-0123456789abcd".to_owned())),
-            ("id-2".to_owned(), Err("1Password is locked".to_owned())),
+            ("id-2".to_owned(), Err("Vault is locked".to_owned())),
         ]));
         let service = HostSecretsService::new(
             ModuleId::from_static("acme.pane"),
@@ -272,7 +272,7 @@ mod tests {
         );
         assert_eq!(service.get_picked("gone").unwrap(), None);
         let err = service.get_picked("id-2").unwrap_err();
-        assert!(err.to_string().contains("1Password is locked"), "{err}");
+        assert!(err.to_string().contains("Vault is locked"), "{err}");
         assert!(service.get_picked(" ").is_err());
 
         let without = service.with_picked(None);

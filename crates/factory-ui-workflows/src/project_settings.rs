@@ -2512,7 +2512,7 @@ fn environment_tab() -> impl IntoElement {
                         .value(move || draft_value.get())
                         .on_change(move |v: &str| draft_value.set(v.to_owned()))
                         .placeholder(if is_secret && !is_keychain {
-                            "op://Vault/Item/field or manager ref"
+                            "Secret reference"
                         } else {
                             "value"
                         })

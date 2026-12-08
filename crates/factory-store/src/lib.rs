@@ -255,10 +255,7 @@ pub use secrets::edit::{
     update_secret,
 };
 pub use secrets::managers::{
-    available_secret_managers, remove_command_manager, set_one_password_auth_mode,
-    set_one_password_binary_path, set_one_password_desktop_account, set_one_password_enabled,
-    set_one_password_service_account_token, test_one_password_connection_async,
-    test_one_password_reference_async, upsert_command_manager,
+    available_secret_managers, remove_command_manager, upsert_command_manager,
 };
 pub use secrets::{
     InheritedAppSecretView, NeededMcpVarStatus, NeededMcpVarView, active_project_env_secrets,
@@ -266,8 +263,7 @@ pub use secrets::{
     active_project_needed_mcp_vars, app_env_secrets, apply_secret_fix, clear_secrets_messages,
     credentials, db_path_change_pending, github_token_credentials, legacy_db_files_found,
     projects_using_github_token, secrets_error, secrets_feedback, secrets_store_status,
-    secrets_test_in_progress, secrets_test_result, take_secrets_prefill,
-    var_resolves_to_inherited_app_secret,
+    take_secrets_prefill, var_resolves_to_inherited_app_secret,
 };
 pub use shell::{
     ActiveView, active_view, close_menubar_popover, menubar_anchor_bounds, menubar_popover_open,

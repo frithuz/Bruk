@@ -9,11 +9,8 @@ use crate::model::ProjectId;
 /// Immutable UUID v4 identifying a secret record. Used in Keychain account keys.
 pub type SecretId = String;
 
-/// Immutable identifier for a configured external secret manager (e.g. `"1password"` or UUID).
+/// Immutable identifier for a configured external secret manager (a command manager).
 pub type ManagerId = String;
-
-/// Built-in manager identifier for 1Password (`op`).
-pub const ONE_PASSWORD_MANAGER_ID: &str = "1password";
 
 /// The project's MCP file, relative to the repository root. Antigravity reads it on its own.
 pub const AGENTS_MCP_CONFIG_PATH: &str = ".agents/mcp_config.json";
@@ -109,7 +106,7 @@ pub enum InternalPurpose {
     /// project can sign in with, or one a module's secret picker can offer. Saved as
     /// `git_hub_pat` before credentials had kinds; schema version 9 made those GitHub tokens.
     Credential { credential: CredentialKind },
-    /// Auth token for 1Password Service Account or a Command Manager (MUST be Keychain-backed).
+    /// Auth token for a Command Manager (MUST be Keychain-backed).
     ManagerAuth { manager: ManagerId },
     /// Secret that backed a Claude or Codex CLI spawn-settings env var. Nothing reads these any
     /// more (the spawn settings went with the CLI drivers); kept so records saved before still
@@ -175,13 +172,7 @@ impl SecretSource {
     pub fn badge_label(&self) -> String {
         match self {
             Self::Keychain => "Keychain".to_owned(),
-            Self::Manager { manager, .. } => {
-                if manager == ONE_PASSWORD_MANAGER_ID {
-                    "1Password".to_owned()
-                } else {
-                    manager.clone()
-                }
-            }
+            Self::Manager { manager, .. } => manager.clone(),
         }
     }
 }
@@ -242,19 +233,17 @@ impl SecretFailure {
                 }
             }
             Self::ManagerLocked { manager, detail } => {
-                let label = manager_display_name(manager);
                 if detail.is_empty() {
-                    format!("{label} is locked")
+                    format!("{manager} is locked")
                 } else {
-                    format!("{label} is locked: {detail}")
+                    format!("{manager} is locked: {detail}")
                 }
             }
             Self::ManagerAuthFailed { manager, detail } => {
-                let label = manager_display_name(manager);
                 if detail.is_empty() {
-                    format!("{label} authentication failed")
+                    format!("{manager} authentication failed")
                 } else {
-                    format!("{label} authentication failed: {detail}")
+                    format!("{manager} authentication failed: {detail}")
                 }
             }
             Self::ManagerNotInstalled { binary, .. } => format!("{binary} wasn't found"),
@@ -268,10 +257,7 @@ impl SecretFailure {
             Self::TimedOut {
                 manager,
                 timeout_secs,
-            } => {
-                let label = manager_display_name(manager);
-                format!("{label} timed out after {timeout_secs}s")
-            }
+            } => format!("{manager} timed out after {timeout_secs}s"),
             Self::Cancelled => "Secret resolution was cancelled".to_owned(),
         }
     }
@@ -323,14 +309,6 @@ impl SecretFailure {
             fix: self.fix(),
             blocking: true,
         }
-    }
-}
-
-fn manager_display_name(manager: &str) -> &str {
-    if manager == ONE_PASSWORD_MANAGER_ID {
-        "1Password"
-    } else {
-        manager
     }
 }
 

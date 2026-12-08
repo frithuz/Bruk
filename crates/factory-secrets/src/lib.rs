@@ -24,8 +24,7 @@ pub use expiry::{
 pub use handled::HandledSecrets;
 pub use managers::{
     BUILT_IN_COMMAND_MANAGER_PRESETS, CancellationToken, CommandManagerPreset,
-    CommandSecretManager, ManagerRegistry, ManagerStatus, OnePasswordManager, SecretManager,
-    validate_op_reference,
+    CommandSecretManager, ManagerRegistry, ManagerStatus, SecretManager,
 };
 pub use redactor::{Redactable, SecretRedactor, StreamingRedactor};
 pub use resolver::{
@@ -39,9 +38,8 @@ pub use store::{
 };
 
 pub use factory_types::{
-    CredentialKind, EnvScope, Exposure, InternalPurpose, ManagerId, ONE_PASSWORD_MANAGER_ID,
-    SecretFailure, SecretFix, SecretId, SecretKind, SecretProblem, SecretSource, SecretState,
-    Sharing,
+    CredentialKind, EnvScope, Exposure, InternalPurpose, ManagerId, SecretFailure, SecretFix,
+    SecretId, SecretKind, SecretProblem, SecretSource, SecretState, Sharing,
 };
 
 /// Generates a new random UUID v4 [`SecretId`].
@@ -279,9 +277,6 @@ impl SecretRecord {
             if reference.trim().is_empty() {
                 return Err("secret manager reference cannot be empty".to_owned());
             }
-            if manager == ONE_PASSWORD_MANAGER_ID {
-                validate_op_reference(reference)?;
-            }
         }
         Ok(())
     }
@@ -290,60 +285,6 @@ impl SecretRecord {
 // ---------------------------------------------------------------------------------------------
 // Secret manager configuration (persisted in AppPreferences only — never in repository files)
 // ---------------------------------------------------------------------------------------------
-
-/// Authentication mode for the built-in 1Password (`op`) manager.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OnePasswordAuthMode {
-    /// Recommended for agents & unattended runs: uses `OP_SERVICE_ACCOUNT_TOKEN` from Keychain.
-    #[default]
-    ServiceAccount,
-    /// Interactive Touch ID / desktop app integration.
-    DesktopApp,
-}
-
-impl OnePasswordAuthMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ServiceAccount => "Service account",
-            Self::DesktopApp => "Desktop app",
-        }
-    }
-}
-
-/// Configuration for the built-in 1Password CLI (`op`) secret manager.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OnePasswordConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Path to `op` CLI binary (empty uses `op` on `PATH`).
-    #[serde(default = "default_op_binary")]
-    pub binary_path: String,
-    #[serde(default)]
-    pub auth_mode: OnePasswordAuthMode,
-    /// Account shorthand used only in DesktopApp mode (NEVER passed in ServiceAccount mode).
-    #[serde(default)]
-    pub desktop_account: String,
-    /// Reference to the Keychain-backed `Internal { purpose: ManagerAuth }` service-account token.
-    #[serde(default)]
-    pub service_account_secret_id: Option<SecretId>,
-}
-
-fn default_op_binary() -> String {
-    "op".to_owned()
-}
-
-impl Default for OnePasswordConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            binary_path: default_op_binary(),
-            auth_mode: OnePasswordAuthMode::ServiceAccount,
-            desktop_account: String::new(),
-            service_account_secret_id: None,
-        }
-    }
-}
 
 /// Configuration for a user-defined generic CLI secret manager (`bws`, `vault`, `doppler`, `pass`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,9 +320,6 @@ impl CommandManagerConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.id.trim().is_empty() {
             return Err("manager id cannot be empty".to_owned());
-        }
-        if self.id == ONE_PASSWORD_MANAGER_ID {
-            return Err("manager id '1password' is reserved".to_owned());
         }
         if self.name.trim().is_empty() {
             return Err("manager name cannot be empty".to_owned());
@@ -419,16 +357,11 @@ impl CommandManagerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SecretsSettings {
     #[serde(default)]
-    pub one_password: OnePasswordConfig,
-    #[serde(default)]
     pub command_managers: Vec<CommandManagerConfig>,
 }
 
 impl SecretsSettings {
     pub fn manager_display_name(&self, manager_id: &str) -> String {
-        if manager_id == ONE_PASSWORD_MANAGER_ID {
-            return "1Password".to_owned();
-        }
         self.command_managers
             .iter()
             .find(|m| m.id == manager_id)
@@ -436,18 +369,11 @@ impl SecretsSettings {
             .unwrap_or_else(|| manager_id.to_owned())
     }
 
-    /// The secrets these settings refer to: the 1Password service account token and every
-    /// command manager's auth variables.
+    /// The secrets these settings refer to: every command manager's auth variables.
     pub fn referenced_secret_ids(&self) -> BTreeSet<SecretId> {
-        self.one_password
-            .service_account_secret_id
+        self.command_managers
             .iter()
-            .cloned()
-            .chain(
-                self.command_managers
-                    .iter()
-                    .flat_map(|manager| manager.auth_env.values().cloned()),
-            )
+            .flat_map(|manager| manager.auth_env.values().cloned())
             .collect()
     }
 }
@@ -611,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_refer_to_the_service_account_token_and_command_manager_auth_secrets() {
+    fn settings_refer_to_command_manager_auth_secrets() {
         assert!(
             SecretsSettings::default()
                 .referenced_secret_ids()
@@ -619,7 +545,6 @@ mod tests {
         );
 
         let mut settings = SecretsSettings::default();
-        settings.one_password.service_account_secret_id = Some("op-token".to_owned());
         let manager = |id: &str, auth: &[(&str, &str)]| CommandManagerConfig {
             id: id.to_owned(),
             name: id.to_owned(),
@@ -643,7 +568,7 @@ mod tests {
         ];
         assert_eq!(
             settings.referenced_secret_ids(),
-            ["bws-token", "op-token", "vault-ns", "vault-token"]
+            ["bws-token", "vault-ns", "vault-token"]
                 .map(str::to_owned)
                 .into_iter()
                 .collect::<BTreeSet<_>>()
@@ -679,15 +604,15 @@ mod tests {
     fn manager_auth_rejects_manager_source_to_prevent_cycles() {
         let record = SecretRecord {
             id: new_secret_id(),
-            name: "1Password SA".to_owned(),
+            name: "Bitwarden".to_owned(),
             kind: SecretKind::Internal {
                 purpose: InternalPurpose::ManagerAuth {
-                    manager: ONE_PASSWORD_MANAGER_ID.to_owned(),
+                    manager: "bws".to_owned(),
                 },
             },
             source: SecretSource::Manager {
-                manager: ONE_PASSWORD_MANAGER_ID.to_owned(),
-                reference: "op://Eng/SA/token".to_owned(),
+                manager: "bws".to_owned(),
+                reference: "bws-access-token".to_owned(),
             },
             state: SecretState::Ready,
             description: String::new(),
@@ -815,7 +740,7 @@ mod tests {
                 project_id: Some(7),
             },
             SecretFix::EditSecret("sec-1".to_owned()),
-            SecretFix::UnlockManager("1password".to_owned()),
+            SecretFix::UnlockManager("vault".to_owned()),
             SecretFix::OpenManagerSettings("bws".to_owned()),
             SecretFix::OpenSecretsSettings,
             SecretFix::ResumeQueuedWork { project_id: 3 },

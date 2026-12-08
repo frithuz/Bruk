@@ -109,7 +109,6 @@ pub use secrets::{
     BRUK_KEYCHAIN_SERVICE, BUILT_IN_COMMAND_MANAGER_PRESETS, CancellationToken, ChatSecretsCache,
     CommandManagerConfig, CommandManagerPreset, CommandSecretManager, EnvScope, Exposure,
     InternalPurpose, ManagerId, ManagerRegistry, ManagerStatus, MemoryStore, MigrationReport,
-    ONE_PASSWORD_MANAGER_ID, OnePasswordAuthMode, OnePasswordConfig, OnePasswordManager,
     RunSecretsCache, SecretError, SecretFailure, SecretFix, SecretId, SecretKind, SecretManager,
     SecretProblem, SecretRecord, SecretRedactor, SecretResolver, SecretSource, SecretState,
     SecretStore, SecretsMetadataSnapshot, SecretsSettings, Sharing, StoreStatus, StreamingRedactor,
@@ -117,7 +116,7 @@ pub use secrets::{
     contains_env_reference, default_secret_store, delete_legacy_database_files,
     find_legacy_database_files, has_surrounding_whitespace, is_ambient_credential_var_name,
     looks_like_secret_key, migrate_plaintext_secrets, sanitize_env_segment, validate_env_name,
-    validate_op_reference, validate_secret_value,
+    validate_secret_value,
 };
 pub use step_context::{
     StepContextBundle, StepContextError, SubagentContextSpec, TemplateContext,

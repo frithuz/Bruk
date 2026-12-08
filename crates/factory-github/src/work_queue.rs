@@ -2992,7 +2992,7 @@ mod tests {
         assert_eq!(queue.total_run_count(), 2);
 
         // A run that started and then stopped at a secret keeps its number.
-        assert!(queue.hold_item_for_setup(1, "1Password is locked"));
+        assert!(queue.hold_item_for_setup(1, "Vault is locked"));
         assert_eq!(queue.item(1).unwrap().run_number, Some(2));
     }
 

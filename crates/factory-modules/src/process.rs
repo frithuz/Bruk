@@ -32,8 +32,8 @@ use crate::{
 /// Bruk's own credentials, removed from every module process whatever it asks for.
 pub const INTERNAL_ENV_VARS: &[&str] = &["GH_TOKEN"];
 
-/// Prefixes of Bruk's own credentials (1Password's `OP_SERVICE_ACCOUNT_TOKEN` and `OP_CONNECT_*`),
-/// removed from every module process.
+/// Prefixes of credentials no module should get (1Password's `OP_SERVICE_ACCOUNT_TOKEN` and
+/// `OP_CONNECT_*`), removed from every module process.
 pub const INTERNAL_ENV_PREFIXES: &[&str] = &["OP_"];
 
 fn is_internal(name: &str) -> bool {
@@ -43,8 +43,9 @@ fn is_internal(name: &str) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
-/// A redactor for the values of Bruk's own credentials among `vars` (Bruk's environment):
-/// [`INTERNAL_ENV_VARS`] and [`INTERNAL_ENV_PREFIXES`], each under its name. No module process
+/// A redactor for the values of Bruk's own credentials, and the others no module should get, among
+/// `vars` (Bruk's environment): [`INTERNAL_ENV_VARS`] and [`INTERNAL_ENV_PREFIXES`], each under its
+/// name. No module process
 /// gets them, but built-in modules run in Bruk's process and could read them, so the host removes
 /// them from what modules say
 /// ([`ModuleHostConfig::with_app_redactor`](crate::ModuleHostConfig::with_app_redactor)).
@@ -72,8 +73,8 @@ fn host_var(name: &str) -> Option<String> {
 ///   steps" secrets.
 /// - [`ProcessSpec::env`] on top, minus [`ProcessSpec::env_remove`] and
 ///   [`ProcessSpec::env_remove_prefixes`].
-/// - Bruk's own credentials ([`INTERNAL_ENV_VARS`], [`INTERNAL_ENV_PREFIXES`]) and the session's
-///   stripped names are always removed.
+/// - Bruk's own credentials and the others no module should get ([`INTERNAL_ENV_VARS`],
+///   [`INTERNAL_ENV_PREFIXES`]) and the session's stripped names are always removed.
 /// - `HOME` is always the user's real home folder: nothing can change or remove it, because the
 ///   agents find their macOS Keychain items through it.
 pub(crate) fn child_environment(

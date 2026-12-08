@@ -1,15 +1,13 @@
 //! Secrets management UI: Settings › Secrets tab (App Env secrets, credentials of every kind,
-//! 1Password & Command secret managers) and the shared `secret_problem_banner`.
+//! command secret managers) and the shared `secret_problem_banner`.
 
 use factory_config::display_with_tilde;
 use factory_secrets::{
-    CommandManagerConfig, CredentialKind, ExpiryState, OnePasswordAuthMode, SecretRecord,
-    StoreStatus, expiry_date_input, format_expiry_date, has_surrounding_whitespace, local_today,
+    CommandManagerConfig, CredentialKind, ExpiryState, SecretRecord, StoreStatus,
+    expiry_date_input, format_expiry_date, has_surrounding_whitespace, local_today,
     parse_expiry_date,
 };
-use factory_types::{
-    Exposure, ONE_PASSWORD_MANAGER_ID, SecretProblem, SecretSource, SecretState, Sharing,
-};
+use factory_types::{Exposure, SecretProblem, SecretSource, SecretState, Sharing};
 use nsh_base::{
     CalendarEntry, CalendarItemKind, DatePickerValue, DateTime, PickedDate, button, date_picker,
     input,
@@ -116,9 +114,6 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
         expiry: signal(String::new()),
     };
 
-    let op_token_open = signal(false);
-    let draft_op_token = signal(String::new());
-
     let add_mgr_open = signal(false);
     let draft_mgr_id = signal(String::new());
     let draft_mgr_name = signal(String::new());
@@ -173,8 +168,6 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
                     ))
                     .child(secret_managers_card(
                         &prefs.secrets,
-                        op_token_open,
-                        draft_op_token,
                         add_mgr_open,
                         draft_mgr_id,
                         draft_mgr_name,
@@ -436,8 +429,6 @@ fn app_env_secrets_card(
             .on_change(move |v: &str| draft_value.set(v.to_owned()))
             .placeholder(if is_keychain {
                 "Secret value (masked)"
-            } else if selected_mgr == ONE_PASSWORD_MANAGER_ID {
-                "op://Vault/Item/field"
             } else {
                 "Secret reference"
             })
@@ -539,23 +530,6 @@ fn app_env_secrets_card(
                         move || draft_value.update(|v| *v = v.trim().to_owned()),
                     )),
             );
-        }
-
-        if selected_mgr == ONE_PASSWORD_MANAGER_ID {
-            let testing = store::secrets_test_in_progress();
-            form = form.child(view().flex_row().items_center().gap(px(8.0)).child(
-                secondary_button(
-                    "prefs-secrets-test-op-ref",
-                    if testing {
-                        "Testing…"
-                    } else {
-                        "Test Reference"
-                    },
-                    move || {
-                        store::test_one_password_reference_async(&draft_value.get_untracked());
-                    },
-                ),
-            ));
         }
 
         form = form
@@ -1066,11 +1040,8 @@ fn add_credential_form(add_open: Signal<bool>, drafts: CredentialDrafts) -> View
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn secret_managers_card(
     settings: &factory_secrets::SecretsSettings,
-    op_token_open: Signal<bool>,
-    draft_op_token: Signal<String>,
     add_mgr_open: Signal<bool>,
     draft_mgr_id: Signal<String>,
     draft_mgr_name: Signal<String>,
@@ -1078,16 +1049,9 @@ fn secret_managers_card(
     draft_mgr_args: Signal<String>,
     draft_mgr_timeout: Signal<String>,
 ) -> View {
-    let op = &settings.one_password;
-    let op_enabled = op.enabled;
-    let op_mode = op.auth_mode;
-    let has_sa_token = op.service_account_secret_id.is_some();
-    let testing = store::secrets_test_in_progress();
-    let test_result = store::secrets_test_result();
-
     let mut card = grouped_card_with_action(
         "Secret Managers",
-        "Resolve secret references on demand from 1Password (`op`) or custom CLI tools.",
+        "Resolve secret references on demand from command-line secret managers.",
         secondary_button(
             "prefs-secrets-add-mgr-btn",
             "Add Command Manager",
@@ -1103,242 +1067,15 @@ fn secret_managers_card(
         ),
     );
 
-    // 1Password section
-    let mut op_box = view()
-        .px(px(16.0))
-        .py(px(12.0))
-        .gap(px(10.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    view()
-                        .gap(px(2.0))
-                        .child(
-                            text("1Password CLI (op)")
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text("Resolves op://Vault/Item/field references via batched `op inject`.")
-                                .text_size(px(11.5))
-                                .text_color(palette::text_muted()),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(secondary_button(
-                            "prefs-secrets-op-test",
-                            if testing { "Testing…" } else { "Test Connection" },
-                            store::test_one_password_connection_async,
-                        ))
-                        .child(pill_toggle(
-                            "prefs-secrets-op-enable",
-                            if op_enabled { "Enabled" } else { "Disabled" },
-                            op_enabled,
-                            move || store::set_one_password_enabled(!op_enabled),
-                        )),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    text("Auth mode:")
-                        .text_size(px(11.5))
-                        .text_color(palette::text_muted()),
-                )
-                .child(pill_toggle(
-                    "prefs-secrets-op-mode-sa",
-                    "Service Account (Recommended)",
-                    op_mode == OnePasswordAuthMode::ServiceAccount,
-                    || store::set_one_password_auth_mode(OnePasswordAuthMode::ServiceAccount),
-                ))
-                .child(pill_toggle(
-                    "prefs-secrets-op-mode-desktop",
-                    "Desktop App",
-                    op_mode == OnePasswordAuthMode::DesktopApp,
-                    || store::set_one_password_auth_mode(OnePasswordAuthMode::DesktopApp),
-                )),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    text("op binary")
-                        .text_size(px(11.5))
-                        .text_color(palette::text_muted()),
-                )
-                .child(
-                    input()
-                        .test_id("prefs-secrets-op-binary")
-                        .flex_1()
-                        .value({
-                            let b = op.binary_path.clone();
-                            move || b.clone()
-                        })
-                        .on_change(store::set_one_password_binary_path)
-                        .placeholder("op")
-                        .app_class("font-mono")
-                        .px(px(9.0))
-                        .py(px(5.0))
-                        .rounded(px(6.5))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::card_inset_bg())
-                        .text_size(px(12.0))
-                        .text_color(palette::text_primary()),
-                ),
-        );
-
-    if op_mode == OnePasswordAuthMode::ServiceAccount {
-        op_box = op_box.child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    text(if has_sa_token {
-                        "Service account token is saved in Keychain."
-                    } else {
-                        "No service account token saved yet."
-                    })
-                    .text_size(px(11.5))
+    if settings.command_managers.is_empty() {
+        card = card.child(card_divider()).child(
+            view().px(px(16.0)).py(px(10.0)).child(
+                text("No command managers configured yet.")
+                    .text_size(px(12.0))
                     .text_color(palette::text_muted()),
-                )
-                .child(secondary_button(
-                    "prefs-secrets-op-token-btn",
-                    if has_sa_token {
-                        "Update Token…"
-                    } else {
-                        "Set Token…"
-                    },
-                    move || {
-                        draft_op_token.set(String::new());
-                        op_token_open.update(|o| *o = !*o);
-                    },
-                )),
-        );
-        if op_token_open.get() {
-            op_box = op_box.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        input()
-                            .test_id("prefs-secrets-op-token-input")
-                            .masked(true)
-                            .flex_1()
-                            .value(move || draft_op_token.get())
-                            .on_change(move |v: &str| draft_op_token.set(v.to_owned()))
-                            .placeholder("ops_...")
-                            .app_class("font-mono")
-                            .px(px(10.0))
-                            .py(px(5.5))
-                            .rounded(px(6.5))
-                            .border_1()
-                            .border_color(palette::border_color())
-                            .bg(palette::card_inset_bg())
-                            .text_size(px(12.0))
-                            .text_color(palette::text_primary()),
-                    )
-                    .child(secondary_button(
-                        "prefs-secrets-op-token-cancel",
-                        "Cancel",
-                        move || {
-                            draft_op_token.set(String::new());
-                            op_token_open.set(false);
-                        },
-                    ))
-                    .child(primary_button(
-                        "prefs-secrets-op-token-save",
-                        "Save",
-                        move || {
-                            let val = draft_op_token.get_untracked();
-                            store::set_one_password_service_account_token(&val, move || {
-                                draft_op_token.try_set(String::new());
-                                op_token_open.try_set(false);
-                            });
-                        },
-                    )),
-            );
-        }
-    } else {
-        let acct = op.desktop_account.clone();
-        op_box = op_box
-            .child(
-                view()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(6.5))
-                    .bg(palette::pill_warning_bg())
-                    .child(
-                        text("Desktop App mode requires Touch ID / interactive approval and will fail when the Mac is locked during unattended workflow runs.")
-                            .text_size(px(11.5))
-                            .text_color(palette::pill_warning_text()),
-                    ),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        text("Account shorthand (optional)")
-                            .text_size(px(11.5))
-                            .text_color(palette::text_muted()),
-                    )
-                    .child(
-                        input()
-                            .test_id("prefs-secrets-op-account")
-                            .flex_1()
-                            .value(move || acct.clone())
-                            .on_change(store::set_one_password_desktop_account)
-                            .placeholder("my.1password.com")
-                            .app_class("font-mono")
-                            .px(px(9.0))
-                            .py(px(5.0))
-                            .rounded(px(6.5))
-                            .border_1()
-                            .border_color(palette::border_color())
-                            .bg(palette::card_inset_bg())
-                            .text_size(px(12.0))
-                            .text_color(palette::text_primary()),
-                    ),
-            );
-    }
-
-    if let Some(res) = test_result {
-        let (ok, msg) = match res {
-            Ok(m) => (true, m),
-            Err(m) => (false, m),
-        };
-        op_box = op_box.child(
-            text(msg)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if ok {
-                    palette::success_text()
-                } else {
-                    palette::destructive_text()
-                }),
+            ),
         );
     }
-
-    card = card.child(card_divider()).child(op_box);
 
     // Configured Command Managers
     for mgr in &settings.command_managers {
@@ -1632,12 +1369,8 @@ pub fn update_secret_form(
             "New value".to_owned(),
             "Bruk never shows the current value. Leave the value empty to change only the expiry date.",
         ),
-        SecretSource::Manager { manager, .. } => (
-            if manager == ONE_PASSWORD_MANAGER_ID {
-                "New reference: op://Vault/Item/field".to_owned()
-            } else {
-                "New reference".to_owned()
-            },
+        SecretSource::Manager { .. } => (
+            "New reference".to_owned(),
             "Leave the reference empty to change only the expiry date.",
         ),
     };
