@@ -21,13 +21,14 @@ use factory_module_api::views::{
 };
 use factory_store::{self as store, ModuleView};
 use factory_ui_kit::{icons, palette};
-use nsh_base::{button, text_view, text_view::MarkdownOptions, text_view::TextViewLinks};
+use nsh_base::button;
 use nsh_core::{
     element::desktop::{MenuItem, popup_menu},
     prelude::*,
 };
 
 use crate::{
+    markdown::untrusted_markdown,
     module_chrome::chrome_test_id,
     settings_form::{card_divider, primary_button, secondary_button, switch},
 };
@@ -704,18 +705,7 @@ fn callout_box(callout: &Callout) -> AnyElement {
 }
 
 fn markdown_node(markdown: &Markdown) -> AnyElement {
-    let source = SharedString::from(markdown.markdown.clone());
-    text_view()
-        .markdown(move || Some(source.clone()))
-        .options(|| MarkdownOptions {
-            // A module's text: no formulas, and raw HTML shows as text.
-            math: false,
-            html: false,
-            ..MarkdownOptions::default()
-        })
-        .selectable(true)
-        .links(TextViewLinks::Open)
-        .into_element()
+    untrusted_markdown(markdown.markdown.clone()).into_element()
 }
 
 fn code_block(code: &CodeBlock) -> AnyElement {

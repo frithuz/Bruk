@@ -2493,6 +2493,168 @@ fn a_long_blocked_by_message_wraps_inside_the_work_queue_inspector() {
     assert_eq!(workflow.2, blocked.2);
 }
 
+/// An issue's description shows in the Work Queue inspector as Markdown: its heading, bold and
+/// italic text, code, list and link are drawn without their syntax, inside the sidebar, its text
+/// can be selected, and its link opens only when pressed. Raw HTML in it shows as text, and a
+/// description written as plain text is drawn as before, its lines kept (BRUK-202). Its project
+/// has a name of its own: runs going are known across the tests that run at once.
+#[cfg(unix)]
+#[test]
+fn an_issues_description_shows_as_markdown_in_the_work_queue_inspector() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let repo_dir = github_repo_dir(temp.path(), "markdown-api");
+    let guide = "https://example.com/retry-guide";
+    let markdown = format!(
+        "## Scope\n\n\
+         Retry **once** on a *transient* `503` before answering 502, as the [retry guide]({guide}) \
+         says, so callers see fewer of the failures that go away by themselves.\n\n\
+         - Keep the jittered backoff\n\
+         - Log each retry\n\n\
+         <b>Not bold</b>\n\n\
+         ```sh\ncargo test retry\n```\n"
+    );
+    let plain = "Expected: the run starts.\nActual: it waits.";
+    let search = temp.path().join("search.json");
+    std::fs::write(
+        &search,
+        issue_search_json_with_bodies("markdown-api", &[(701, &markdown), (702, plain)]),
+    )
+    .unwrap();
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            search.display()
+        ),
+    );
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("markdown-api", &repo_dir, "main", "")
+            .unwrap();
+        let mut settings = synced_intake_settings("markdown-api", &repo_dir);
+        settings.auto_start_matching_work = false;
+        db.save_project_settings(project.id, &settings).unwrap();
+    }
+
+    let mut app = start_with_db_and_path_env(db_path, bin_dir.as_os_str().to_owned());
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-701").unwrap();
+    app.press("id:wq-card-701").unwrap();
+    let in_inspector = |selector: &str| format!("id:wq-inspector-panel >> {selector}");
+    let paragraph = "Retry once on a transient 503 before answering 502, as the retry guide says, \
+                     so callers see fewer of the failures that go away by themselves.";
+    app.wait_for(&in_inspector(&format!("text:{paragraph}")))
+        .unwrap();
+
+    let screen = app.screen();
+    // Each part shows, and no text in the sidebar has Markdown's syntax.
+    for shown in [
+        "Scope",
+        "Keep the jittered backoff",
+        "Log each retry",
+        "cargo test retry",
+    ] {
+        assert!(
+            screen
+                .matches(&in_inspector(&format!("text:{shown}")))
+                .unwrap(),
+            "{shown}"
+        );
+    }
+    assert!(
+        !screen
+            .matches(&in_inspector(r"text:/##|\*\*|`|\]\(|^- /"))
+            .unwrap()
+    );
+    // Raw HTML shows as the text it is.
+    assert!(
+        screen
+            .matches(&in_inspector("text:<b>Not bold</b>"))
+            .unwrap()
+    );
+    let style = |selector: &str| screen.span_style(&in_inspector(selector)).unwrap();
+    let body = style("text:Retry");
+    assert_eq!(body.font_size.0, 12.5);
+    assert_eq!(style("text:Not bold").font_weight, body.font_weight);
+    assert!(style("text:once on a").font_weight > body.font_weight);
+    assert!(style("text:transient").italic);
+    let code = style("text:503");
+    assert!(code.font_family.is_some() && code.font_size < body.font_size);
+    // The heading stands out from the text, under the issue's title.
+    let heading = style("text:Scope");
+    let title = style("text:Issue 701");
+    assert!(heading.font_weight > body.font_weight);
+    assert!(
+        heading.font_size > body.font_size && heading.font_size < title.font_size,
+        "heading {}, text {}, title {}",
+        heading.font_size.0,
+        body.font_size.0,
+        title.font_size.0
+    );
+    // Its text can be selected.
+    assert!(
+        screen
+            .in_selectable_view(&in_inspector(&format!("text:{paragraph}")))
+            .unwrap()
+    );
+
+    // The paragraph wraps onto more lines inside the sidebar.
+    let nodes = screen.layout_nodes();
+    // Where layout put the one view `selector` names, as (left, top, right, bottom).
+    let edges = |selector: &str| {
+        let id = screen.id(selector).unwrap();
+        let bounds = nodes.iter().find(|node| node.id == id).unwrap().bounds;
+        let (left, top) = (bounds.origin.x.0, bounds.origin.y.0);
+        (
+            left,
+            top,
+            left + bounds.size.width.0,
+            top + bounds.size.height.0,
+        )
+    };
+    let panel = edges("id:wq-inspector-panel");
+    let wrapped = edges(&in_inspector(&format!("text:{paragraph}")));
+    let item = edges(&in_inspector("text:Log each retry"));
+    let line = item.3 - item.1;
+    assert!(line > 0.0, "{item:?}");
+    assert!(
+        wrapped.0 >= panel.0 && wrapped.2 <= panel.2,
+        "paragraph {wrapped:?}, sidebar {panel:?}"
+    );
+    assert!(
+        wrapped.3 - wrapped.1 >= 2.0 * line,
+        "paragraph {wrapped:?}, one line {line}"
+    );
+
+    // Its link opens in the browser only once it is pressed.
+    assert!(!screen.opened_urls().iter().any(|url| url == guide));
+    app.press(&in_inspector("text:retry guide")).unwrap();
+    app.wait_until(
+        "the retry guide opened",
+        std::time::Duration::from_secs(10),
+        |screen| screen.opened_urls().iter().any(|url| url == guide),
+    )
+    .unwrap();
+
+    // A plain-text description keeps its lines, in the inspector's own text.
+    app.press("id:wq-card-702").unwrap();
+    app.wait_for(&in_inspector(&format!("text:{plain}")))
+        .unwrap();
+    let plain_style = app
+        .screen()
+        .span_style(&in_inspector("text:Expected"))
+        .unwrap();
+    assert_eq!(plain_style.font_size.0, 12.5);
+    assert_eq!(plain_style.font_weight, 400);
+    // The font's own line height, as a text the inspector draws has.
+    assert_eq!(plain_style.line_height.0, 0.0);
+}
+
 /// A git repository named `name` in `dir` whose origin is `acme/<name>` on GitHub.
 #[cfg(unix)]
 fn github_repo_dir(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -2548,11 +2710,19 @@ fn synced_intake_settings(
 /// GitHub's issue search answering with issues `numbers` of `acme/<repo>`, labeled agent-ready.
 #[cfg(unix)]
 fn issue_search_json(repo: &str, numbers: &[u32]) -> String {
-    let items: Vec<serde_json::Value> = numbers
+    let issues: Vec<(u32, &str)> = numbers.iter().map(|number| (*number, "Do it.")).collect();
+    issue_search_json_with_bodies(repo, &issues)
+}
+
+/// GitHub's issue search answering with `issues` of `acme/<repo>`, each a number and its body,
+/// labeled agent-ready.
+#[cfg(unix)]
+fn issue_search_json_with_bodies(repo: &str, issues: &[(u32, &str)]) -> String {
+    let items: Vec<serde_json::Value> = issues
         .iter()
-        .map(|number| {
+        .map(|(number, body)| {
             serde_json::json!({
-                "number": number, "title": format!("Issue {number}"), "body": "Do it.",
+                "number": number, "title": format!("Issue {number}"), "body": body,
                 "labels": [{"name": "agent-ready"}], "user": {"login": "alice"},
                 "author_association": "MEMBER", "state": "open",
                 "html_url": format!("https://github.com/acme/{repo}/issues/{number}")

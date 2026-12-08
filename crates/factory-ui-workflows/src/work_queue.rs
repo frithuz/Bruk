@@ -5,10 +5,16 @@ use factory_config::ProjectSettingsTab;
 use factory_github::{
     ProjectWorkQueue, UnmatchedIssue, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
 };
-use nsh_base::button;
-use nsh_core::prelude::*;
+use nsh_base::{
+    button,
+    text_view::{
+        Inline, MarkdownPlugin, MarkdownPlugins, ParseContext, TextViewPart, TextViewParts, mdast,
+    },
+};
+use nsh_core::{LineHeight, prelude::*};
 
 use factory_store as store;
+use factory_ui_common::markdown::untrusted_markdown;
 use factory_ui_kit::{icons, palette};
 
 use crate::held_back::{held_back_banner, notice_banner};
@@ -1069,12 +1075,7 @@ fn inspector_content(
         .gap(px(14.0))
         // Issue heading block
         .child(heading_block)
-        // Description
-        .child(
-            text(item.description.clone())
-                .text_size(px(12.5))
-                .text_color(palette::text_secondary()),
-        );
+        .child(issue_description(&item.description));
 
     // Why it waits, when its workflow is switched off, can't take issues, or is held back from
     // new runs (BRUK-106).
@@ -1247,6 +1248,72 @@ fn inspector_content(
     }
 
     panel.child(updates)
+}
+
+/// The issue's description as Markdown (BRUK-202), as its issue source shows it, with its line
+/// breaks. Whoever can edit the issue at the source wrote it, so it is untrusted Markdown, like a
+/// module's.
+fn issue_description(description: &str) -> impl IntoElement {
+    let description = SharedString::from(description.to_owned());
+    // A region of its own, so what it provides reaches this text view and nothing else in the
+    // inspector.
+    dynamic(move || {
+        provide_context(description_parts());
+        provide_context(MarkdownPlugins::new().with(LineBreaks));
+        untrusted_markdown(description.clone())
+    })
+}
+
+/// A description's typography in the sidebar: its text is the inspector's own, as a plain
+/// description was drawn before Markdown, its headings are under the issue's title, and its code
+/// is a little smaller than its text.
+fn description_parts() -> TextViewParts {
+    TextViewParts::new()
+        .part(TextViewPart::Root, |s| {
+            s.text_size(px(12.5))
+                .line_height(LineHeight::Normal)
+                .text_color(palette::text_secondary())
+                .gap(px(10.0))
+        })
+        .part(TextViewPart::Heading, |s| {
+            s.line_height(LineHeight::Normal)
+                .letter_spacing(px(0.0))
+                .text_color(palette::text_primary())
+        })
+        .part(TextViewPart::Heading1, |s| s.text_size(px(14.0)))
+        .part(TextViewPart::Heading2, |s| s.text_size(px(13.5)))
+        .part(TextViewPart::Heading3, |s| s.text_size(px(13.0)))
+        .part(TextViewPart::Heading4, |s| s.text_size(px(12.5)))
+        .part(TextViewPart::Heading5, |s| s.text_size(px(12.5)))
+        .part(TextViewPart::Heading6, |s| s.text_size(px(12.5)))
+        .part(TextViewPart::Code, |s| s.text_size(px(11.5)))
+        .part(TextViewPart::CodeBlock, |s| {
+            s.text_size(px(11.5)).line_height(LineHeight::Multiple(1.5))
+        })
+        .part(TextViewPart::Table, |s| {
+            s.text_size(px(12.0))
+                .line_height(LineHeight::Multiple(1.45))
+        })
+        .part(TextViewPart::TableHeaderCell, |s| s.text_size(px(11.5)))
+}
+
+/// Reads a line break inside a paragraph as a line break, as GitHub shows an issue's body, where
+/// Markdown would make it a space: a description written as plain text keeps its lines.
+struct LineBreaks;
+
+impl MarkdownPlugin for LineBreaks {
+    fn name(&self) -> &str {
+        "line-breaks"
+    }
+
+    fn inline(&self, node: &mdast::Node, _cx: &mut ParseContext<'_>) -> Option<Inline> {
+        match node {
+            mdast::Node::Text(text) if text.value.contains('\n') => {
+                Some(Inline::text(text.value.clone()))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn metadata_row(

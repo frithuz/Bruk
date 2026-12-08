@@ -52,6 +52,11 @@ project's runs at once is taken, **At the next check (in 3 min)** while one is f
 press Start Now** while the project doesn't start matching work automatically, or Bruk doesn't
 check it by itself. An issue that waits for its workflow says why instead.
 
+An issue's inspector shows its description formatted as Markdown: headings, bold and italic text,
+lists, code and links, with its line breaks kept as GitHub keeps them. Its text can be selected.
+Whoever can edit the issue at its source wrote the description, so raw HTML in it shows as text, and
+a link in it opens in the browser only when you click it.
+
 ### Runs that fail in a row
 
 So that a failure that repeats (an agent's usage limit, an MCP server a workflow needs that doesn't
