@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, TryLockError, Weak},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::Duration,
 };
 
@@ -33,7 +33,14 @@ pub const GIT_WORKTREE_REMOVE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// The lock of each repository someone holds or waits for, by its canonical common git dir. An
 /// entry goes once nobody holds or waits for its lock, so that the many repositories tests make
 /// don't pile up.
-static LOCKS: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+static LOCKS: Mutex<BTreeMap<PathBuf, SharedLock>> = Mutex::new(BTreeMap::new());
+
+/// A repository's lock in [`LOCKS`], and how many [`TableEntry`]s have it: everyone who holds or
+/// waits for it.
+struct SharedLock {
+    mutex: Arc<Mutex<()>>,
+    users: usize,
+}
 
 /// The folder git keeps for the repository `dir` is in, which all of its worktrees share
 /// (`git rev-parse --git-common-dir`), made absolute and canonical: the key of the repository's
@@ -80,18 +87,16 @@ struct TableEntry {
 impl TableEntry {
     fn get(common_dir: &Path) -> Self {
         let mut table = crate::lock(&LOCKS);
-        table.retain(|_, lock| lock.strong_count() > 0);
-        let mutex = match table.get(common_dir).and_then(Weak::upgrade) {
-            Some(mutex) => mutex,
-            None => {
-                let mutex = Arc::new(Mutex::new(()));
-                table.insert(common_dir.to_path_buf(), Arc::downgrade(&mutex));
-                mutex
-            }
-        };
+        let shared = table
+            .entry(common_dir.to_path_buf())
+            .or_insert_with(|| SharedLock {
+                mutex: Arc::new(Mutex::new(())),
+                users: 0,
+            });
+        shared.users += 1;
         Self {
             common_dir: common_dir.to_path_buf(),
-            mutex,
+            mutex: Arc::clone(&shared.mutex),
         }
     }
 
@@ -111,16 +116,15 @@ impl TableEntry {
 
 impl Drop for TableEntry {
     fn drop(&mut self) {
+        // Counted out holding the table, as it was counted in, rather than by the `Arc`'s own
+        // count: this entry's `Arc` goes only once this has returned and let go of the table, so
+        // two entries going at once could each still count the other and leave the entry behind.
         let mut table = crate::lock(&LOCKS);
-        // Others only take the lock from the table while holding the table, so nobody can take
-        // it between this count and the entry going.
-        let last = Arc::strong_count(&self.mutex) == 1;
-        if last
-            && table
-                .get(&self.common_dir)
-                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(&self.mutex)))
-        {
-            table.remove(&self.common_dir);
+        if let Some(shared) = table.get_mut(&self.common_dir) {
+            shared.users -= 1;
+            if shared.users == 0 {
+                table.remove(&self.common_dir);
+            }
         }
     }
 }
