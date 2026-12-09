@@ -14,20 +14,36 @@
 //! going or held; a held one resumes or restarts fresh, or opens in the run view where what holds it
 //! needs looking at; and one waiting in the Inbox opens the Inbox on what it asks. Run › Stop and
 //! Run › Approve Step act on it too.
+//!
+//! Above them the page sums the project up (BRUK-223): what needs fixing in it (definitions that
+//! didn't load, workflows held back, an issue source that didn't sync, intake rules naming a
+//! workflow an issue can't run), how many of its runs go, wait for approval or are held, its items
+//! waiting in the Inbox, its work queue and whether intake starts its issues by itself, what it
+//! used this week as the Dashboard counts it, and its latest chats. Each follows what it's read
+//! from as it changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use factory_types::ProjectId;
-use factory_workflows::{UnloadedDefinition, WorkflowOverviewEntry};
+use factory_chat::ChatSessionSummary;
+use factory_config::{InboxFilter, InboxState, ProjectSettings};
+use factory_github::{ProjectWorkQueue, WorkQueueStage};
+use factory_storage::dashboard::COVERAGE_NOTE;
+use factory_storage::{DashboardDataset, DashboardGranularity, DashboardQuery, format_tokens};
+use factory_types::{Project, ProjectId, format_cost_cents};
+use factory_workflows::{
+    ProjectWorkflowsOverview, RunExecutionState, UnloadedDefinition, WorkflowOverviewEntry,
+};
 use nsh_core::prelude::*;
 
+use crate::chats::chat_summaries_for_project;
+use crate::dashboard::dashboard;
 use crate::inbox::inbox;
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::run_form::{entry_switched_off, reset_run_form, run_form};
 use crate::runs::held_back::{WorkflowHold, project_workflow_hold};
 use crate::runs::hold::{HeldRuns, held_runs};
 use crate::runs::project_runs::{
-    InspectedRun, ProjectRun, SavedRunSteps, SavedRuns, inspect_run, project_runs,
+    InspectedRun, ProjectRun, ProjectRunKind, SavedRunSteps, SavedRuns, inspect_run, project_runs,
 };
 use crate::runs::spawn::switched_off_message;
 use crate::runs::view::{
@@ -35,7 +51,12 @@ use crate::runs::view::{
 };
 use crate::shell::{set_status_message, shell};
 use crate::state::{Core, core};
+use crate::work_queue::{overview_intake_problem, queues};
 use crate::workflows_overview::{Workflows, workflows};
+
+/// How many of the selected project's chats its Workspace page lists, the most recently active
+/// first.
+pub(crate) const RECENT_CHATS: usize = 5;
 
 /// The project workspace: the workflow picked on it for each project, whether Run… is open, and
 /// the runs it lists and the one selected.
@@ -222,6 +243,30 @@ impl WorkspaceWorkflows {
         Some(format!(
             "{} {noun} didn't load into this project's catalog: {labels}. The Workflows page says why.",
             self.unloaded.len()
+        ))
+    }
+
+    /// What to say when some of the project's workflows are held back from new runs (BRUK-106),
+    /// naming each and what holds it: `1 workflow is held back from new runs: Fix issue
+    /// (Frozen). …`.
+    pub fn held_back_notice(&self) -> Option<String> {
+        let held: Vec<String> = self
+            .workflows
+            .iter()
+            .filter_map(|workflow| {
+                let hold = workflow.hold.as_ref()?;
+                Some(format!("{} ({})", workflow.entry.name, hold.label()))
+            })
+            .collect();
+        let noun = match held.len() {
+            0 => return None,
+            1 => "workflow is",
+            _ => "workflows are",
+        };
+        Some(format!(
+            "{} {noun} held back from new runs: {}. Select one below to see why and what gives it back.",
+            held.len(),
+            held.join(", ")
         ))
     }
 
@@ -449,4 +494,423 @@ pub fn approve_selected_workspace_run_step() {
             run.run_number
         )),
     }
+}
+
+/// How many of a project's runs need watching, as its Workspace page counts them (BRUK-223):
+/// those still going, those waiting at an approval gate, and those held before a step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceRunCounts {
+    pub running: usize,
+    pub needs_approval: usize,
+    pub held: usize,
+}
+
+impl WorkspaceRunCounts {
+    /// Counts `runs`, a project's runs as its Workspace page lists them ([`project_runs`]). One
+    /// that ended counts for nothing.
+    pub(crate) fn of(runs: &[ProjectRun]) -> Self {
+        let mut counts = Self::default();
+        for run in runs {
+            match run.kind {
+                ProjectRunKind::Held => counts.held += 1,
+                ProjectRunKind::Live if run.state == RunExecutionState::NeedsApproval => {
+                    counts.needs_approval += 1;
+                }
+                ProjectRunKind::Live if run.state.is_held() => counts.held += 1,
+                ProjectRunKind::Live if !run.state.is_terminal() => counts.running += 1,
+                ProjectRunKind::Live | ProjectRunKind::Saved => {}
+            }
+        }
+        counts
+    }
+
+    /// How many need watching in all.
+    pub fn total(&self) -> usize {
+        self.running + self.needs_approval + self.held
+    }
+
+    /// What they are: `2 running · 1 needs approval · 1 held`, leaving out what there's none of;
+    /// `Nothing running, waiting or held` when there are none.
+    pub fn detail(&self) -> String {
+        if self.total() == 0 {
+            return "Nothing running, waiting or held".to_owned();
+        }
+        [
+            (self.running, "running"),
+            (self.needs_approval, "needs approval"),
+            (self.held, "held"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+    }
+}
+
+/// An item of the selected project waiting in the Inbox, as its Workspace page lists it
+/// (BRUK-223). Pressing it opens the Inbox on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceInboxItem {
+    /// Its id, which the Inbox opens on.
+    pub id: String,
+    /// What kind of item it is: `Permission`, `Question`, `Review`, `Loop`, `Setup`.
+    pub kind: &'static str,
+    /// What it asks, as the Inbox titles it.
+    pub title: String,
+    /// Where in the project it comes from, as the Inbox's breadcrumb says it without the project:
+    /// `Fix issue › run #3`. Empty for an item of no workflow or run.
+    pub context: String,
+    /// How long it has waited: `25m`, `now`.
+    pub age: String,
+}
+
+/// The items of project `project` waiting in `inbox`, the one waiting longest first, as the
+/// Inbox lists them. None for a blank project: items of no project in particular aren't its.
+pub(crate) fn project_inbox_items(inbox: &InboxState, project: &str) -> Vec<WorkspaceInboxItem> {
+    if project.is_empty() {
+        return Vec::new();
+    }
+    inbox
+        .pending_oldest_first(InboxFilter::All)
+        .into_iter()
+        .filter(|item| item.project_name == project)
+        .map(|item| {
+            let mut context: Vec<String> = (!item.context_label.is_empty())
+                .then(|| item.context_label.clone())
+                .into_iter()
+                .collect();
+            if item.run_number > 0 {
+                context.push(format!("run #{}", item.run_number));
+            }
+            WorkspaceInboxItem {
+                id: item.id.clone(),
+                kind: item.kind.label(),
+                title: item.inbox_title.clone(),
+                context: context.join(" \u{203a} "),
+                age: item.compact_age(),
+            }
+        })
+        .collect()
+}
+
+/// Whether intake starts a project's queued issues by itself, as its Workspace page says it
+/// (BRUK-223).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceIntake {
+    /// It starts matching work by itself.
+    On,
+    /// Its queued issues wait until someone presses Start.
+    Paused,
+    /// Bruk paused it after this many of its runs failed in a row (BRUK-153).
+    PausedAfterFailures(usize),
+    /// The project is archived.
+    Archived,
+}
+
+impl WorkspaceIntake {
+    /// A project's intake, as `settings` say.
+    pub(crate) fn of(settings: &ProjectSettings) -> Self {
+        if settings.archived {
+            Self::Archived
+        } else if settings.auto_start_matching_work {
+            Self::On
+        } else {
+            settings
+                .auto_start_turned_off_after()
+                .map_or(Self::Paused, |failed| {
+                    Self::PausedAfterFailures(failed.len())
+                })
+        }
+    }
+
+    /// What the page says of it: `Automatic intake on`, `Automatic intake paused: …`.
+    pub fn label(self) -> String {
+        match self {
+            Self::On => "Automatic intake on".to_owned(),
+            Self::Paused => {
+                "Automatic intake paused: queued issues wait until you press Start".to_owned()
+            }
+            Self::PausedAfterFailures(failed) => {
+                format!("Automatic intake paused after {failed} failed runs in a row")
+            }
+            Self::Archived => "Automatic intake paused: the project is archived".to_owned(),
+        }
+    }
+}
+
+/// A project's work queue at a glance, for its Workspace page (BRUK-223). Pressing it opens the
+/// Work queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceQueue {
+    /// Issues waiting in Ready for agents.
+    pub queued: usize,
+    /// Issues whose runs go.
+    pub in_progress: usize,
+    /// Issues that need someone: a review, or setup before their run can start.
+    pub needs_you: usize,
+    /// Its issue source and repository, as the Work queue's header names them: `GitHub Issues ·
+    /// acme/api-gateway`. `None` until one is connected.
+    pub source: Option<String>,
+    pub intake: WorkspaceIntake,
+}
+
+impl WorkspaceQueue {
+    /// `queue`, the work queue of a project with `settings`.
+    pub(crate) fn of(queue: &ProjectWorkQueue, settings: &ProjectSettings) -> Self {
+        Self {
+            queued: queue.stage_count(WorkQueueStage::ReadyForAgents),
+            in_progress: queue.stage_count(WorkQueueStage::InProgress),
+            needs_you: queue.stage_count(WorkQueueStage::NeedsYou)
+                + queue.stage_count(WorkQueueStage::NeedsSetup),
+            source: (!queue.repo_slug.is_empty())
+                .then(|| format!("{} \u{b7} {}", queue.tracker_name, queue.repo_slug)),
+            intake: WorkspaceIntake::of(settings),
+        }
+    }
+
+    /// Its issues being worked on or waiting to be: queued and in progress.
+    pub fn active(&self) -> usize {
+        self.queued + self.in_progress
+    }
+
+    /// How many are where: `3 queued · 1 in progress`, and `· 2 need you` while some do.
+    pub fn counts_label(&self) -> String {
+        let mut label = format!(
+            "{} queued \u{b7} {} in progress",
+            self.queued, self.in_progress
+        );
+        match self.needs_you {
+            0 => {}
+            1 => label.push_str(" \u{b7} 1 needs you"),
+            n => label.push_str(&format!(" \u{b7} {n} need you")),
+        }
+        label
+    }
+
+    /// Where its issues come from: its issue source, or that it has none yet.
+    pub fn source_label(&self) -> String {
+        self.source
+            .clone()
+            .unwrap_or_else(|| "No issue source connected".to_owned())
+    }
+
+    /// Whether intake starts its issues by itself, once an issue source brings any in.
+    pub fn intake_label(&self) -> Option<String> {
+        self.source.as_ref().map(|_| self.intake.label())
+    }
+}
+
+/// What a project used this week, as the Dashboard counts it (BRUK-223).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceUsage {
+    /// The week's name, as the Dashboard says it: `This week`.
+    pub period_label: String,
+    /// The tokens its runs and chats used.
+    pub tokens: u64,
+    /// What its runs and chats reported costing, agents' own estimates included.
+    pub cost_cents: u64,
+    /// Some of that is an agent's own figure at list prices rather than billed.
+    pub cost_is_estimate: bool,
+    /// Some of its runs or chat turns used tokens without reporting a cost, so the cost covers
+    /// only the others.
+    pub cost_unreported: bool,
+}
+
+impl WorkspaceUsage {
+    /// What project `project` used in `dataset`'s current week, the Dashboard's dataset, which
+    /// lists `tracked`, the projects registered.
+    pub(crate) fn of(dataset: &DashboardDataset, tracked: &[Project], project: &str) -> Self {
+        // A live dataset's weeks run up to this one; the sample's to its `This week`.
+        let (_, this_week) = dataset.period_offsets(DashboardGranularity::Week);
+        let snapshot = dataset.snapshot(
+            &DashboardQuery {
+                granularity: DashboardGranularity::Week,
+                period_offset: this_week,
+                project_filter: Some(project.to_owned()),
+            },
+            tracked,
+        );
+        Self {
+            cost_is_estimate: snapshot.project_rows.iter().any(|row| row.cost_is_estimate),
+            period_label: snapshot.period_label,
+            tokens: snapshot.total_tokens,
+            cost_cents: snapshot.est_cost_cents,
+            cost_unreported: snapshot.cost_unreported,
+        }
+    }
+
+    /// The tokens used: `1.38M tokens`.
+    pub fn tokens_label(&self) -> String {
+        format!("{} tokens", format_tokens(self.tokens))
+    }
+
+    /// What they reported costing, as the Dashboard's projects say it: `Reported cost $0.84`,
+    /// `~$0.84` for an agent's own figure; `No cost reported` when what used tokens reported
+    /// none.
+    pub fn cost_label(&self) -> String {
+        if self.cost_cents == 0 && self.cost_unreported {
+            return "No cost reported".to_owned();
+        }
+        format!(
+            "Reported cost {}",
+            format_cost_cents(self.cost_cents, self.cost_is_estimate)
+        )
+    }
+
+    /// What the Dashboard notes when some of what used tokens reported no cost, so the cost covers
+    /// only the rest.
+    pub fn cost_note(&self) -> Option<&'static str> {
+        (self.cost_unreported && self.cost_cents > 0).then_some(COVERAGE_NOTE)
+    }
+}
+
+/// What needs fixing in a project, for the banners atop its Workspace page (BRUK-223).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceHealth {
+    /// Definitions that didn't load into its catalog ([`WorkspaceWorkflows::unloaded_notice`]).
+    pub unloaded: Option<String>,
+    /// Its workflows held back from new runs ([`WorkspaceWorkflows::held_back_notice`]).
+    pub held_back: Option<String>,
+    /// Why its issues didn't sync, while its last sync failed.
+    pub source_error: Option<String>,
+    /// Why intake can't send issues to workflows its rules name, while it can't.
+    pub intake_problem: Option<String>,
+}
+
+impl WorkspaceHealth {
+    /// Whether nothing needs fixing.
+    pub fn is_empty(&self) -> bool {
+        self.unloaded.is_none()
+            && self.held_back.is_none()
+            && self.source_error.is_none()
+            && self.intake_problem.is_none()
+    }
+}
+
+/// What to say when the sync with a project's issue source failed with `error`.
+fn source_error_notice(error: Option<&str>) -> Option<String> {
+    let error = error?.trim().trim_end_matches('.');
+    (!error.is_empty()).then(|| {
+        format!(
+            "Sync error: {error}. Check the issue source in Project Settings \u{203a} Issues & intake."
+        )
+    })
+}
+
+/// What to say when intake rules in `settings` (the fallback's among them) name workflows of
+/// `overview` an issue can't run, as Project Settings › Issues & intake flags them: their issues
+/// wait in the Work queue.
+fn intake_problem_notice(
+    settings: &ProjectSettings,
+    overview: &ProjectWorkflowsOverview,
+) -> Option<String> {
+    let mut named = BTreeSet::new();
+    let problems: Vec<String> = settings
+        .intake_rules
+        .iter()
+        .map(|rule| rule.workflow_name.trim())
+        .filter(|name| named.insert(*name))
+        .filter_map(|name| overview_intake_problem(overview, name))
+        .collect();
+    (!problems.is_empty()).then(|| {
+        format!(
+            "{} Issues intake sends there wait in the Work queue.",
+            problems.join(" ")
+        )
+    })
+}
+
+/// What needs fixing in the selected project, as its Workspace page's banners say it. Which of its
+/// workflows is selected there doesn't change it.
+pub(crate) fn selected_project_workspace_health(
+    core: &Core,
+    settings: &ProjectSettingsState,
+    workflows: &Workflows,
+) -> WorkspaceHealth {
+    let picker =
+        selected_project_workspace_workflows(core, settings, workflows, &Workspace::default());
+    let project = core.selected_project_name();
+    let project_settings = settings.active_project_settings_clone(core);
+    let overview = workflows.workflows_overview_for_name(core, &project);
+    WorkspaceHealth {
+        unloaded: picker.unloaded_notice(),
+        held_back: picker.held_back_notice(),
+        source_error: source_error_notice(project_settings.source_error.as_deref()),
+        intake_problem: intake_problem_notice(&project_settings, &overview),
+    }
+}
+
+/// What needs fixing in the selected project, for the banners atop its Workspace page: its
+/// definitions that didn't load, its workflows held back, a failed sync with its issue source,
+/// and intake rules naming workflows an issue can't run.
+pub fn workspace_health() -> WorkspaceHealth {
+    core().with(|core| {
+        project_settings().with(|settings| {
+            workflows()
+                .with(|workflows| selected_project_workspace_health(core, settings, workflows))
+        })
+    })
+}
+
+/// How many of the selected project's runs go, wait for approval, or are held, as its Workspace
+/// page lists them ([`workspace_runs`]).
+pub fn workspace_run_counts() -> WorkspaceRunCounts {
+    WorkspaceRunCounts::of(&workspace_runs())
+}
+
+/// The selected project's items waiting in the Inbox, the one waiting longest first.
+pub fn workspace_inbox_items() -> Vec<WorkspaceInboxItem> {
+    core().with(|core| {
+        if core.selected_project.is_none() {
+            return Vec::new();
+        }
+        inbox().with(|inbox| project_inbox_items(&inbox.inbox, &core.selected_project_name()))
+    })
+}
+
+/// The selected project's work queue at a glance: how many issues are queued, in progress or need
+/// someone, its issue source, and whether intake starts its issues by itself.
+pub fn workspace_queue() -> WorkspaceQueue {
+    core().with(|core| {
+        project_settings().with(|settings| {
+            queues().with(|queues| {
+                let project = core.selected_project_name();
+                WorkspaceQueue::of(
+                    &queues.queue_for_name(core, &project),
+                    &settings.active_project_settings_clone(core),
+                )
+            })
+        })
+    })
+}
+
+/// What the selected project used this week, its tokens and what they reported costing, as the
+/// Dashboard filtered to it counts them.
+pub fn workspace_usage() -> WorkspaceUsage {
+    core().with(|core| {
+        dashboard().with(|dashboard| {
+            let tracked: &[Project] = if core.using_sample_projects {
+                &[]
+            } else {
+                core.factory.projects()
+            };
+            WorkspaceUsage::of(
+                &dashboard.dashboard_dataset,
+                tracked,
+                &core.selected_project_name(),
+            )
+        })
+    })
+}
+
+/// The selected project's latest chats, archived ones aside, the most recently active first: at
+/// most [`RECENT_CHATS`].
+pub fn workspace_recent_chats() -> Vec<ChatSessionSummary> {
+    let Some(project_id) = core().with(|core| core.selected_project) else {
+        return Vec::new();
+    };
+    let mut chats = chat_summaries_for_project(project_id);
+    chats.truncate(RECENT_CHATS);
+    chats
 }

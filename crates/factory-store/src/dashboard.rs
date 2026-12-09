@@ -4,7 +4,7 @@ use factory_storage::{DashboardDataset, DashboardGranularity, DashboardQuery, Da
 use factory_types::Project;
 use nsh_core::prelude::*;
 
-use crate::chats::Chats;
+use crate::chats::{Chats, chats};
 use crate::state::{Core, core};
 
 /// The Dashboard's dataset and its controls.
@@ -43,6 +43,23 @@ impl Dashboard {
             turn.deleted = !chats.chat_sessions.contains_key(&turn.chat_id);
         }
         self.dashboard_dataset = DashboardDataset::from_usage(&runs, &chat_usage);
+    }
+}
+
+/// Rebuilds the Dashboard's dataset when it was built on an earlier day, whose weeks and months
+/// may no longer be the calendar's: as a page that shows this week's usage opens, as the
+/// Dashboard does (BRUK-223).
+pub(crate) fn refresh_dashboard_if_out_of_date() {
+    let out_of_date = core().with_untracked(|core| {
+        !core.demo_mode
+            && dashboard().with_untracked(|dashboard| dashboard.dashboard_dataset.is_out_of_date())
+    });
+    if out_of_date {
+        core().with_untracked(|core| {
+            chats().with_untracked(|chats| {
+                dashboard().update(|dashboard| dashboard.refresh_dashboard_dataset(core, chats));
+            })
+        });
     }
 }
 

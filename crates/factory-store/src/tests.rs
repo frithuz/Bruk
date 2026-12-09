@@ -537,6 +537,444 @@ fn run_on_the_workspace_is_for_the_workflow_selected_there() {
     assert!(!crate::workspace_run_open("ship"));
 }
 
+/// The Workspace page counts the project's runs that need watching: those going, those waiting
+/// for approval and those held, but none that ended (BRUK-223).
+#[test]
+fn the_workspace_counts_the_runs_that_need_watching() {
+    use crate::workspace::WorkspaceRunCounts;
+    use crate::{ProjectRun, ProjectRunKind};
+
+    let run = |kind: ProjectRunKind, state: RunExecutionState| ProjectRun {
+        id: format!("run-{state:?}-{kind:?}"),
+        run_number: 1,
+        workflow_id: "fix".to_owned(),
+        workflow_name: "Fix".to_owned(),
+        summary: String::new(),
+        state,
+        kind,
+        issue_number: None,
+        branch_name: String::new(),
+        started_at: 0,
+        duration_ms: None,
+        usage: Default::default(),
+    };
+    let counts = WorkspaceRunCounts::of(&[
+        run(ProjectRunKind::Live, RunExecutionState::Running),
+        run(ProjectRunKind::Live, RunExecutionState::Paused),
+        run(ProjectRunKind::Live, RunExecutionState::NeedsApproval),
+        run(ProjectRunKind::Live, RunExecutionState::Succeeded),
+        run(ProjectRunKind::Held, RunExecutionState::Frozen),
+        run(ProjectRunKind::Held, RunExecutionState::NeedsSignIn),
+        run(ProjectRunKind::Saved, RunExecutionState::Failed),
+        run(ProjectRunKind::Saved, RunExecutionState::Succeeded),
+    ]);
+    assert_eq!(
+        counts,
+        WorkspaceRunCounts {
+            running: 2,
+            needs_approval: 1,
+            held: 2,
+        }
+    );
+    assert_eq!(counts.total(), 5);
+    assert_eq!(
+        counts.detail(),
+        "2 running \u{b7} 1 needs approval \u{b7} 2 held"
+    );
+    let waiting =
+        WorkspaceRunCounts::of(&[run(ProjectRunKind::Live, RunExecutionState::NeedsApproval)]);
+    assert_eq!(waiting.detail(), "1 needs approval");
+    let none = WorkspaceRunCounts::of(&[run(ProjectRunKind::Saved, RunExecutionState::Stopped)]);
+    assert_eq!(none.total(), 0);
+    assert_eq!(none.detail(), "Nothing running, waiting or held");
+}
+
+/// The Workspace page lists the project's items waiting in the Inbox, the one waiting longest
+/// first, and none of another project's (BRUK-223).
+#[test]
+fn the_workspace_lists_the_projects_items_waiting_in_the_inbox() {
+    use crate::workspace::project_inbox_items;
+
+    let inbox = InboxState::sample();
+    let items = project_inbox_items(&inbox, "api-gateway");
+    let listed: Vec<(&str, &str, &str, &str, &str)> = items
+        .iter()
+        .map(|item| {
+            (
+                item.id.as_str(),
+                item.kind,
+                item.title.as_str(),
+                item.context.as_str(),
+                item.age.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                "req-71d0",
+                "Review",
+                "Review before the pull request",
+                "Fix issue #318 \u{203a} run #41",
+                "18m"
+            ),
+            (
+                "req-vitest",
+                "Permission",
+                "Codex wants to run a command",
+                "Dependency upgrade \u{203a} run #44",
+                "3m"
+            ),
+            (
+                "req-8f2c",
+                "Permission",
+                "Codex wants to run a command",
+                "Fix issue #331 \u{203a} run #45",
+                "now"
+            ),
+        ]
+    );
+    let mobile: Vec<String> = project_inbox_items(&inbox, "mobile-app")
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(mobile.first().map(String::as_str), Some("req-loop7"));
+    assert!(!mobile.iter().any(|id| id.starts_with("req-71d0")));
+    assert!(project_inbox_items(&inbox, "unknown").is_empty());
+    assert!(project_inbox_items(&inbox, "").is_empty());
+}
+
+/// The Workspace page sums up the project's work queue: its issues queued, in progress and
+/// needing someone, its issue source, and whether intake starts its issues by itself (BRUK-223).
+#[test]
+fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
+    use crate::workspace::{WorkspaceIntake, WorkspaceQueue};
+    use factory_config::{FailedRun, ProjectSettings};
+    use factory_github::WorkQueueItem;
+
+    let item = |number: u32, stage: WorkQueueStage| WorkQueueItem {
+        issue_number: number,
+        key: None,
+        title: format!("Issue {number}"),
+        description: String::new(),
+        label: String::new(),
+        workflow_name: "Fix issue".to_owned(),
+        matched_rule: String::new(),
+        stage,
+        run_number: None,
+        status_text: String::new(),
+        agent_provider: None,
+        issue_url: String::new(),
+        completed_at: None,
+    };
+    let mut queue = ProjectWorkQueue::empty("web");
+    let mut settings = ProjectSettings::empty("web", "/tmp/web", "main");
+
+    // A fresh project has nothing queued and no issue source, so intake isn't mentioned.
+    let fresh = WorkspaceQueue::of(&queue, &settings);
+    assert_eq!(fresh.active(), 0);
+    assert_eq!(fresh.counts_label(), "0 queued \u{b7} 0 in progress");
+    assert_eq!(fresh.source_label(), "No issue source connected");
+    assert_eq!(fresh.intake_label(), None);
+    assert_eq!(fresh.intake, WorkspaceIntake::Paused);
+
+    queue.tracker_name = "GitHub Issues".to_owned();
+    queue.repo_slug = "acme/web".to_owned();
+    queue.items = vec![
+        item(1, WorkQueueStage::ReadyForAgents),
+        item(2, WorkQueueStage::ReadyForAgents),
+        item(3, WorkQueueStage::InProgress),
+        item(4, WorkQueueStage::NeedsYou),
+        item(5, WorkQueueStage::NeedsSetup),
+        item(6, WorkQueueStage::DoneThisWeek),
+    ];
+    settings.auto_start_matching_work = true;
+    let summary = WorkspaceQueue::of(&queue, &settings);
+    assert_eq!(summary.active(), 3);
+    assert_eq!(
+        summary.counts_label(),
+        "2 queued \u{b7} 1 in progress \u{b7} 2 need you"
+    );
+    assert_eq!(summary.source_label(), "GitHub Issues \u{b7} acme/web");
+    assert_eq!(
+        summary.intake_label().as_deref(),
+        Some("Automatic intake on")
+    );
+
+    queue.items.retain(|item| item.issue_number != 5);
+    settings.auto_start_matching_work = false;
+    let summary = WorkspaceQueue::of(&queue, &settings);
+    assert_eq!(
+        summary.counts_label(),
+        "2 queued \u{b7} 1 in progress \u{b7} 1 needs you"
+    );
+    assert_eq!(
+        summary.intake_label().as_deref(),
+        Some("Automatic intake paused: queued issues wait until you press Start")
+    );
+
+    // Turned off after runs failed in a row (BRUK-153), and archived.
+    settings.auto_start_matching_work = true;
+    for run_number in [7, 8] {
+        settings.note_run_failed(FailedRun {
+            run_number,
+            workflow_name: "Fix issue".to_owned(),
+            error: "tests failed".to_owned(),
+        });
+    }
+    assert_eq!(
+        WorkspaceIntake::of(&settings),
+        WorkspaceIntake::PausedAfterFailures(2)
+    );
+    assert_eq!(
+        WorkspaceIntake::PausedAfterFailures(2).label(),
+        "Automatic intake paused after 2 failed runs in a row"
+    );
+    settings.archived = true;
+    assert_eq!(WorkspaceIntake::of(&settings), WorkspaceIntake::Archived);
+    assert_eq!(
+        WorkspaceIntake::Archived.label(),
+        "Automatic intake paused: the project is archived"
+    );
+}
+
+/// The Workspace page shows what the project used this week as the Dashboard filtered to it
+/// counts it, marking an agent's own estimate and costs some of it didn't report as the
+/// Dashboard does (BRUK-223).
+#[test]
+fn the_workspace_shows_what_the_project_used_this_week() {
+    use crate::workspace::WorkspaceUsage;
+    use factory_storage::{ChatUsageRecord, DashboardDataset, WorkflowRunSummary};
+
+    let now = factory_types::current_unix_seconds();
+    let run = |project: &str, tokens: u64, cost_micros: u64, estimate: bool| WorkflowRunSummary {
+        id: format!("run-{project}-{tokens}"),
+        project_id: 1,
+        project_name: project.to_owned(),
+        workflow_id: "fix".to_owned(),
+        workflow_name: "Fix".to_owned(),
+        run_number: 1,
+        status: RunExecutionState::Succeeded,
+        provider: "Claude".to_owned(),
+        issue_number: None,
+        branch_name: String::new(),
+        total_tokens: tokens,
+        total_cost_micros: cost_micros,
+        estimated_cost_micros: if estimate { cost_micros } else { 0 },
+        cost_is_estimate: estimate,
+        cost_unreported: false,
+        duration_ms: 60_000,
+        summary: String::new(),
+        started_at: now,
+        finished_at: Some(now),
+    };
+    let chat = ChatUsageRecord {
+        chat_id: "chat-web".to_owned(),
+        project_name: "web".to_owned(),
+        title: "Where is auth".to_owned(),
+        provider: AgentProviderId::from_static("claude"),
+        tokens: 500,
+        cost_micros: 0,
+        cost_is_estimate: false,
+        recorded_at: now,
+        deleted: false,
+        cost_unreported: true,
+    };
+    let projects = [
+        Project {
+            id: 1,
+            name: "web".to_owned(),
+            root_path: "/tmp/web".into(),
+            default_branch: "main".to_owned(),
+            description: String::new(),
+        },
+        Project {
+            id: 2,
+            name: "api".to_owned(),
+            root_path: "/tmp/api".into(),
+            default_branch: "main".to_owned(),
+            description: String::new(),
+        },
+    ];
+    let dataset = DashboardDataset::from_usage(
+        &[
+            run("web", 12_000, 840_000, true),
+            run("api", 90_000, 2_000_000, false),
+        ],
+        &[chat],
+    );
+
+    let web = WorkspaceUsage::of(&dataset, &projects, "web");
+    assert_eq!(web.period_label, "This week");
+    assert_eq!(web.tokens, 12_500);
+    assert_eq!(web.tokens_label(), "12K tokens");
+    assert_eq!(web.cost_cents, 84);
+    assert!(web.cost_is_estimate);
+    assert!(web.cost_unreported);
+    assert_eq!(web.cost_label(), "Reported cost ~$0.84");
+    assert_eq!(
+        web.cost_note(),
+        Some("Costs cover only the runs and chats whose agents reported one.")
+    );
+
+    let api = WorkspaceUsage::of(&dataset, &projects, "api");
+    assert_eq!(api.tokens, 90_000);
+    assert_eq!(api.cost_label(), "Reported cost $2.00");
+    assert_eq!(api.cost_note(), None);
+
+    // A project that used nothing this week, and one whose tokens reported no cost.
+    let fresh = WorkspaceUsage::of(&DashboardDataset::empty(), &projects, "web");
+    assert_eq!(fresh.period_label, "This week");
+    assert_eq!(fresh.tokens_label(), "0 tokens");
+    assert_eq!(fresh.cost_label(), "Reported cost $0.00");
+    assert_eq!(fresh.cost_note(), None);
+    let unpriced = WorkspaceUsage {
+        tokens: 500,
+        cost_unreported: true,
+        ..WorkspaceUsage::default()
+    };
+    assert_eq!(unpriced.cost_label(), "No cost reported");
+    assert_eq!(unpriced.cost_note(), None);
+
+    // Demo Mode's sample has its own current week.
+    let sample = WorkspaceUsage::of(&DashboardDataset::sample(), &[], "api-gateway");
+    assert_eq!(sample.period_label, "This week");
+    assert!(sample.tokens > 0);
+}
+
+/// The Workspace page's banners say what needs fixing in the project: definitions that didn't
+/// load, workflows held back, a failed sync with its issue source, and intake rules naming a
+/// workflow an issue can't run (BRUK-223).
+#[test]
+fn the_workspace_says_what_needs_fixing_in_the_project() {
+    use crate::workspace::{WorkspaceHealth, selected_project_workspace_health};
+
+    let temp = TempDir::new().unwrap();
+    let web = temp.path().join("web");
+    workspace_project(&web);
+    let mut s = state_for(&temp.path().join("factory.db"));
+    assert!(
+        s.as_mut()
+            .register_project_with_branch("web", &web.display().to_string(), "main")
+    );
+    let health =
+        |s: &AppState| selected_project_workspace_health(&s.core, &s.settings, &s.workflows);
+
+    // Bruk's built-in workflows run agents, and none is added, so they're held back.
+    let found = health(&s);
+    assert_eq!(
+        found.unloaded.as_deref(),
+        Some(
+            "1 definition didn't load into this project's catalog: .agents/bruk/workflows/nameless.yaml. The Workflows page says why."
+        )
+    );
+    assert_eq!(
+        found.held_back.as_deref(),
+        Some(
+            "2 workflows are held back from new runs: Fix issue (Frozen), Review a pull request (Frozen). Select one below to see why and what gives it back."
+        )
+    );
+    assert_eq!(found.source_error, None);
+    assert_eq!(found.intake_problem, None);
+    assert!(!found.is_empty());
+
+    // A failed sync, and intake rules sending issues to Tag, which an issue can't run, and to
+    // Fix issue, which it can.
+    let settings = s.settings.project_settings.get_mut("web").unwrap();
+    settings.apply_sync_error("GitHub said the token expired.");
+    settings.set_fallback_workflow("Tag");
+    settings
+        .intake_rules
+        .push(factory_config::ProjectIntakeRule {
+            id: 99,
+            label: Some("bug".to_owned()),
+            clauses: Vec::new(),
+            workflow_name: "Fix issue".to_owned(),
+        });
+    let found = health(&s);
+    assert_eq!(
+        found.source_error.as_deref(),
+        Some(
+            "Sync error: GitHub said the token expired. Check the issue source in Project Settings \u{203a} Issues & intake."
+        )
+    );
+    assert_eq!(
+        found.intake_problem.as_deref(),
+        Some(
+            "An issue can't run 'Tag': it has no input of type issue. Issues intake sends there wait in the Work queue."
+        )
+    );
+
+    // A project with nothing to fix has no banners.
+    assert!(WorkspaceHealth::default().is_empty());
+}
+
+/// The Workspace page lists the project's latest chats, archived ones aside, the most recently
+/// active first, each saying whether a turn of it runs (BRUK-223).
+#[test]
+fn the_workspace_lists_the_projects_latest_chats() {
+    let temp = TempDir::new().unwrap();
+    let web = temp.path().join("web");
+    let api = temp.path().join("api");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::create_dir_all(&api).unwrap();
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let state = state_for(&temp.path().join("factory.db"));
+    update_app_state(|s| {
+        s.set(state);
+        assert!(s.register_project_with_branch("api", &api.display().to_string(), "main"));
+        assert!(s.register_project_with_branch("web", &web.display().to_string(), "main"));
+    });
+    assert!(crate::workspace_recent_chats().is_empty());
+
+    update_app_state(|s| {
+        let web_id = s.core.project_id_by_name("web").unwrap();
+        let api_id = s.core.project_id_by_name("api").unwrap();
+        let chat = |id: &str, project_id: ProjectId, project: &str, at: i64| {
+            let mut chat = ChatSession::new(
+                id,
+                project_id,
+                project,
+                AgentProviderId::from_static("claude"),
+                None,
+                None,
+                ProjectSandboxMode::WorkspaceWrite,
+                at,
+            );
+            chat.title = format!("Chat {id}");
+            chat
+        };
+        for at in 1..=7 {
+            let id = format!("web-{at}");
+            s.chats
+                .chat_sessions
+                .insert(id.clone(), chat(&id, web_id, "web", at));
+        }
+        s.chats.chat_sessions.get_mut("web-6").unwrap().status = ChatSessionStatus::Running;
+        s.chats.chat_sessions.get_mut("web-7").unwrap().archived_at = Some(8);
+        s.chats
+            .chat_sessions
+            .insert("api-1".to_owned(), chat("api-1", api_id, "api", 9));
+    });
+    let chats = crate::workspace_recent_chats();
+    let listed: Vec<(&str, bool)> = chats
+        .iter()
+        .map(|chat| (chat.id.as_str(), chat.status.is_running()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("web-6", true),
+            ("web-5", false),
+            ("web-4", false),
+            ("web-3", false),
+            ("web-2", false),
+        ]
+    );
+}
+
 #[test]
 fn a_run_bruk_quits_during_is_recorded_as_stopped_with_what_it_had_done() {
     use factory_workflows::RunStepStatus;

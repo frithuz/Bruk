@@ -1,13 +1,16 @@
-//! Project workflow workspace: the project's workflows, Run… for the selected one, its runs, and
-//! the inspector of the run selected among them.
+//! Project workspace: the project at a glance (what needs fixing in it, its runs going and held,
+//! its items waiting in the Inbox, its work queue, what it used this week and its latest chats),
+//! its workflows, Run… for the selected one, its runs, and the inspector of the run selected among
+//! them.
 
+use factory_chat::ChatSessionSummary;
 use factory_types::current_unix_seconds;
 use factory_workflows::RunExecutionState;
 use nsh_base::button;
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::palette;
+use factory_ui_kit::{icons, palette};
 use factory_ui_workflows::held_back::{
     held_back_banner, held_back_pill, notice_banner, state_pill,
 };
@@ -15,6 +18,9 @@ use factory_ui_workflows::run_form::run_form_card;
 
 /// How tall the run history and inspector are, under the project's workflows.
 const RUNS_HEIGHT: f32 = 440.0;
+/// How many of the project's items waiting in the Inbox the page lists before saying how many
+/// more there are.
+const LISTED_INBOX_ITEMS: usize = 5;
 
 pub fn workflow_workspace() -> impl IntoElement {
     view()
@@ -69,6 +75,25 @@ pub fn workflow_workspace() -> impl IntoElement {
                     view()
                         .p(px(18.0))
                         .gap(px(14.0))
+                        .child(project_header_card())
+                        .child(health_banners())
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_stretch()
+                                .gap(px(14.0))
+                                .child(runs_summary_card())
+                                .child(queue_summary_card())
+                                .child(usage_summary_card()),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(14.0))
+                                .child(inbox_card())
+                                .child(recent_chats_card()),
+                        )
                         .child(workflow_selector_card())
                         .child(
                             view()
@@ -83,20 +108,26 @@ pub fn workflow_workspace() -> impl IntoElement {
         ))
 }
 
-fn workflow_selector_card() -> impl IntoElement {
+/// The project's name and checkout, with its Work queue, Workflows, Chats and Project Settings a
+/// press away (`workspace-open-work-queue`, `workspace-open-workflows`, `workspace-open-chats`,
+/// `workspace-project-settings`).
+fn project_header_card() -> impl IntoElement {
     view()
+        .test_id("workspace-header")
         .p(px(16.0))
         .rounded(px(12.0))
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::card_bg())
-        .gap(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(3.0))
                 .child(
                     text(move || {
                         store::selected_project()
@@ -108,57 +139,480 @@ fn workflow_selector_card() -> impl IntoElement {
                     .text_color(palette::text_primary()),
                 )
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            text(move || {
-                                store::selected_project()
-                                    .map(|p| p.root_path.display().to_string())
-                                    .unwrap_or_default()
-                            })
-                            .text_size(px(12.0))
-                            .text_color(palette::text_muted()),
-                        )
-                        .child(
-                            button()
-                                .test_id("workspace-project-settings")
-                                .accessibility_label("Project Settings")
-                                .on_press(store::open_project_settings)
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::control_bg())
-                                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                .active(|s| s.opacity(0.8))
-                                .child(
-                                    text("Project Settings")
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette::text_primary()),
-                                ),
-                        ),
+                    text(move || {
+                        store::selected_project()
+                            .map(|p| p.root_path.display().to_string())
+                            .unwrap_or_default()
+                    })
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted()),
                 ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.0))
+                .child(header_link(
+                    "workspace-open-work-queue",
+                    "Work queue",
+                    || {
+                        if let Some(id) = store::selected_project_id() {
+                            store::open_work_queue_for_project(id);
+                        }
+                    },
+                ))
+                .child(header_link("workspace-open-workflows", "Workflows", || {
+                    if let Some(id) = store::selected_project_id() {
+                        store::open_workflows_for_project(id);
+                    }
+                }))
+                .child(header_link("workspace-open-chats", "Chats", || {
+                    if let Some(id) = store::selected_project_id() {
+                        store::open_chats_for_project(id);
+                    }
+                }))
+                .child(header_link(
+                    "workspace-project-settings",
+                    "Project Settings",
+                    store::open_project_settings,
+                )),
+        )
+}
+
+/// A button of the project's header that opens one of its pages.
+fn header_link<F: Fn() + 'static>(
+    test_id: &str,
+    label: &str,
+    on_press: F,
+) -> impl IntoElement + use<F> {
+    button()
+        .test_id(test_id)
+        .accessibility_label(label.to_owned())
+        .on_press(on_press)
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::control_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.8))
+        .child(
+            text(label.to_owned())
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_primary()),
+        )
+}
+
+/// What needs fixing in the project, while something does: definitions that didn't load,
+/// workflows held back from new runs, a failed sync with its issue source, and intake rules naming
+/// a workflow an issue can't run (`workspace-unloaded-banner`, `workspace-held-back-banner`,
+/// `workspace-source-error-banner`, `workspace-intake-banner`).
+fn health_banners() -> impl IntoElement {
+    let health = computed(store::workspace_health);
+    when(
+        move || !health.with(store::WorkspaceHealth::is_empty),
+        move || {
+            dynamic(move || {
+                let health = health.get();
+                let mut banners = view().test_id("workspace-health").gap(px(10.0));
+                for (test_id, label, message) in [
+                    ("workspace-unloaded-banner", "Didn't load", health.unloaded),
+                    ("workspace-held-back-banner", "Held back", health.held_back),
+                    (
+                        "workspace-source-error-banner",
+                        "Issue source",
+                        health.source_error,
+                    ),
+                    ("workspace-intake-banner", "Intake", health.intake_problem),
+                ] {
+                    if let Some(message) = message {
+                        banners = banners.child(notice_banner(test_id, label, message));
+                    }
+                }
+                banners.into_element()
+            })
+        },
+    )
+}
+
+/// A card summing up one side of the project: what it is, a figure, and lines saying more.
+/// Each line's test id is `<test_id>-<suffix>`.
+fn summary_card(test_id: &str, label: String, value: String, lines: Vec<(&str, String)>) -> View {
+    let mut card = view()
+        .test_id(test_id)
+        .gap(px(5.0))
+        .child(
+            text(label)
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        )
+        .child(
+            text(value)
+                .test_id(&format!("{test_id}-value"))
+                .truncate()
+                .text_size(px(22.0))
+                .font_weight(FontWeight::BOLD)
+                .tabular_nums()
+                .text_color(palette::text_primary()),
+        );
+    for (suffix, line) in lines {
+        card = card.child(
+            text(line)
+                .test_id(&format!("{test_id}-{suffix}"))
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        );
+    }
+    card
+}
+
+/// The frame of a summary card, as the Dashboard's figures have it.
+fn summary_frame() -> View {
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(14.0))
+        .py(px(13.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+}
+
+/// How many of the project's runs go, wait for approval, or are held, as they change
+/// (`workspace-runs-summary`, its figure `-value` and `-detail`).
+fn runs_summary_card() -> impl IntoElement {
+    let counts = computed(store::workspace_run_counts);
+    summary_frame().child(dynamic(move || {
+        let counts = counts.get();
+        summary_card(
+            "workspace-runs-summary",
+            "Active & held runs".to_owned(),
+            counts.total().to_string(),
+            vec![("detail", counts.detail())],
+        )
+        .into_element()
+    }))
+}
+
+/// The project's work queue: how many issues are queued, in progress or need someone, its issue
+/// source, and whether intake starts its issues by itself. Pressing it opens the Work queue
+/// (`workspace-open-queue-summary`, holding `workspace-queue-summary` and its lines `-counts`,
+/// `-source` and `-intake`).
+fn queue_summary_card() -> impl IntoElement {
+    let queue = computed(store::workspace_queue);
+    button()
+        .test_id("workspace-open-queue-summary")
+        .accessibility_label("Open Work queue")
+        .on_press(|| {
+            if let Some(id) = store::selected_project_id() {
+                store::open_work_queue_for_project(id);
+            }
+        })
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(14.0))
+        .py(px(13.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.85))
+        .child(dynamic(move || {
+            let queue = queue.get();
+            let mut lines = vec![
+                ("counts", queue.counts_label()),
+                ("source", queue.source_label()),
+            ];
+            if let Some(intake) = queue.intake_label() {
+                lines.push(("intake", intake));
+            }
+            summary_card(
+                "workspace-queue-summary",
+                "Work queue".to_owned(),
+                queue.active().to_string(),
+                lines,
+            )
+            .into_element()
+        }))
+}
+
+/// What the project used this week, as the Dashboard counts it: its tokens, and what they
+/// reported costing, marking agents' own estimates and costs some of it didn't report as the
+/// Dashboard does (`workspace-usage-summary`, its lines `-cost` and `-note`).
+fn usage_summary_card() -> impl IntoElement {
+    let usage = computed(store::workspace_usage);
+    summary_frame().child(dynamic(move || {
+        let usage = usage.get();
+        let mut lines = vec![("cost", usage.cost_label())];
+        if let Some(note) = usage.cost_note() {
+            lines.push(("note", note.to_owned()));
+        }
+        summary_card(
+            "workspace-usage-summary",
+            format!("Usage \u{b7} {}", usage.period_label),
+            usage.tokens_label(),
+            lines,
+        )
+        .into_element()
+    }))
+}
+
+/// A card listing some of the project's things, with `title` and what's beside it.
+fn list_card(test_id: &str, title: impl IntoElement, trailing: impl IntoElement) -> View {
+    view()
+        .test_id(test_id)
+        .flex_1()
+        .min_w(px(0.0))
+        .p(px(14.0))
+        .gap(px(8.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(title)
+                .child(trailing),
+        )
+}
+
+/// The project's items waiting in the Inbox, the one waiting longest first: pressing one opens
+/// the Inbox on it, and past the first few, a button says how many more there are and opens the
+/// Inbox (`workspace-inbox`, `workspace-inbox-empty`, `workspace-inbox-more`).
+fn inbox_card() -> impl IntoElement {
+    let items = computed(store::workspace_inbox_items);
+    list_card(
+        "workspace-inbox",
+        text(move || match items.with(Vec::len) {
+            0 => "Waiting in Inbox".to_owned(),
+            count => format!("Waiting in Inbox \u{b7} {count}"),
+        })
+        .text_size(px(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette::text_primary()),
+        view(),
+    )
+    .child(dynamic(move || {
+        let items = items.get();
+        if items.is_empty() {
+            return text("Nothing from this project waits for you in the Inbox.")
+                .test_id("workspace-inbox-empty")
+                .text_size(px(12.0))
+                .text_color(palette::text_muted())
+                .into_element();
+        }
+        let mut list = view().gap(px(6.0));
+        for item in items.iter().take(LISTED_INBOX_ITEMS) {
+            list = list.child(inbox_row(item));
+        }
+        let more = items.len().saturating_sub(LISTED_INBOX_ITEMS);
+        if more > 0 {
+            list = list.child(
+                button()
+                    .test_id("workspace-inbox-more")
+                    .accessibility_label("Open Inbox")
+                    .on_press(store::open_inbox)
+                    .hover(|s| s.opacity(0.8))
+                    .active(|s| s.opacity(0.65))
+                    .child(
+                        text(format!("{more} more in the Inbox"))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::link_blue()),
+                    ),
+            );
+        }
+        list.into_element()
+    }))
+}
+
+/// One of the project's items waiting in the Inbox: what kind it is, what it asks, where it
+/// comes from and how long it has waited. Pressing it opens the Inbox on it. Its test id is
+/// `workspace-inbox-item-<id>`.
+fn inbox_row(item: &store::WorkspaceInboxItem) -> impl IntoElement + use<> {
+    let id = item.id.clone();
+    let meta = if item.context.is_empty() {
+        format!("{} \u{b7} {}", item.kind, item.age)
+    } else {
+        format!("{} \u{b7} {} \u{b7} {}", item.kind, item.context, item.age)
+    };
+    button()
+        .test_id(&format!("workspace-inbox-item-{}", item.id))
+        .accessibility_label(format!("Open in Inbox: {}", item.title))
+        .on_press(move || store::open_inbox_for_request(&id))
+        .px(px(10.0))
+        .py(px(8.0))
+        .gap(px(3.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_inset_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.85))
+        .child(
+            text(item.title.clone())
+                .truncate()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            text(meta)
+                .truncate()
+                .text_size(px(11.0))
+                .text_color(palette::workflow_now_amber()),
+        )
+}
+
+/// The project's latest chats, the most recently active first, each marked while a turn of it
+/// runs: pressing one opens it, and New chat opens a fresh one (`workspace-chats`,
+/// `workspace-chats-empty`, `workspace-new-chat`).
+fn recent_chats_card() -> impl IntoElement {
+    let chats = computed(store::workspace_recent_chats);
+    list_card(
+        "workspace-chats",
+        text("Recent chats")
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette::text_primary()),
+        button()
+            .test_id("workspace-new-chat")
+            .accessibility_label("New chat")
+            .on_press(store::start_new_chat)
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(9.0))
+            .py(px(4.5))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .active(|s| s.opacity(0.8))
+            .child(icons::plus(palette::text_secondary()))
+            .child(
+                text("New chat")
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_primary()),
+            ),
+    )
+    .child(when(
+        move || chats.with(Vec::is_empty),
+        || {
+            text("No chats yet. Start one to ask an agent about this project, or have it make a change.")
+                .test_id("workspace-chats-empty")
+                .text_size(px(12.0))
+                .text_color(palette::text_muted())
+        },
+    ))
+    .child(
+        view().gap(px(6.0)).child(each(
+            move || chats.get(),
+            |chat: &ChatSessionSummary| chat.id.clone(),
+            |chat, _| chat_row(chat),
+        )),
+    )
+}
+
+/// One of the project's latest chats: its title, its agent and what it last said, or that it's
+/// working while a turn runs. Pressing it opens it. Its test id is `workspace-chat-<id>`, its
+/// running mark's `-running` after it.
+fn chat_row(chat: ReadSignal<ChatSessionSummary>) -> impl IntoElement {
+    let id = chat.get_untracked().id;
+    let test_id = format!("workspace-chat-{id}");
+    let running_id = format!("{test_id}-running");
+    button()
+        .test_id(&test_id)
+        .accessibility_label(move || Some(SharedString::from(chat.get().title)))
+        .on_press(move || store::select_chat(&id))
+        .px(px(10.0))
+        .py(px(8.0))
+        .gap(px(3.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_inset_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.85))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(when(
+                    move || chat.with(|chat| chat.status.is_running()),
+                    move || {
+                        view()
+                            .test_id(&running_id)
+                            .child(icons::status_running(palette::link_blue()))
+                    },
+                ))
+                .child(
+                    text(move || chat.with(|chat| chat.title.clone()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                ),
+        )
+        .child(
+            text(move || {
+                chat.with(|chat| {
+                    if chat.status.is_running() {
+                        format!("{} \u{b7} working\u{2026}", chat.agent_label)
+                    } else if chat.preview.is_empty() {
+                        chat.agent_label.clone()
+                    } else {
+                        format!("{} \u{b7} {}", chat.agent_label, chat.preview)
+                    }
+                })
+            })
+            .truncate()
+            .text_size(px(11.0))
+            .text_color(palette::text_muted()),
+        )
+}
+
+/// The project's workflows, from its catalog, and Run… for the one selected.
+fn workflow_selector_card() -> impl IntoElement {
+    view()
+        .p(px(16.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .gap(px(10.0))
+        .child(
+            text("Workflows")
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
         )
         .child(dynamic(workflow_picker))
 }
 
 /// The selected project's workflows, from its catalog, each marked when it's switched off or held
-/// back, and the selected one's Run…, with notices for definitions that didn't load and for a
-/// project with nothing that can run.
+/// back, and the selected one's Run…, with a notice for a project with nothing that can run. The
+/// banners atop the page say what didn't load.
 fn workflow_picker() -> AnyElement {
     let picker = store::workspace_workflows();
     let mut body = view().gap(px(10.0));
-    if let Some(message) = picker.unloaded_notice() {
-        body = body.child(notice_banner(
-            "workspace-unloaded-banner",
-            "Didn't load",
-            message,
-        ));
-    }
     if let Some(message) = picker.nothing_to_run_notice() {
         body = body.child(notice_banner(
             "workspace-nothing-to-run-banner",

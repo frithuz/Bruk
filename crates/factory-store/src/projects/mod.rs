@@ -15,6 +15,7 @@ use factory_workflows::{
 use nsh_core::prelude::*;
 
 use crate::chats::chat_registry;
+use crate::dashboard::refresh_dashboard_if_out_of_date;
 use crate::project_settings::apply_project_settings_to_queue;
 use crate::secrets::keychain::sweep_secret_tombstones_in_background;
 use crate::shell::{
@@ -190,6 +191,7 @@ pub fn select_project(id: ProjectId) {
             })
         })
     });
+    refresh_dashboard_if_out_of_date();
 }
 
 pub fn is_project_expanded(id: ProjectId) -> bool {

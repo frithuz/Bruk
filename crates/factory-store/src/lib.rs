@@ -344,9 +344,12 @@ pub use workflows_overview::{
     workflows_search, workflows_sort,
 };
 pub use workspace::{
-    WorkspaceWorkflow, WorkspaceWorkflows, approve_selected_workspace_run_step,
+    WorkspaceHealth, WorkspaceInboxItem, WorkspaceIntake, WorkspaceQueue, WorkspaceRunCounts,
+    WorkspaceUsage, WorkspaceWorkflow, WorkspaceWorkflows, approve_selected_workspace_run_step,
     close_workspace_run_form, open_workspace_run, open_workspace_run_form, select_workspace_run,
     select_workspace_workflow, selected_workspace_run_id, stop_selected_workspace_run,
-    workspace_run_inspector, workspace_run_open, workspace_runs, workspace_workflows,
+    workspace_health, workspace_inbox_items, workspace_queue, workspace_recent_chats,
+    workspace_run_counts, workspace_run_inspector, workspace_run_open, workspace_runs,
+    workspace_usage, workspace_workflows,
 };
 pub use workspace_read::watch_window_for_module_views;

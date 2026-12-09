@@ -11,7 +11,7 @@ use nsh_core::geometry::{Bounds, Points};
 use nsh_core::prelude::*;
 
 use crate::chats::chats;
-use crate::dashboard::dashboard;
+use crate::dashboard::{dashboard, refresh_dashboard_if_out_of_date};
 use crate::home::HomeSetupDraft;
 use crate::inbox::inbox;
 use crate::projects::project_forms;
@@ -222,6 +222,7 @@ pub fn open_workspace() {
             })
         })
     });
+    refresh_dashboard_if_out_of_date();
 }
 
 /// Opens the selected project, or the first one: on the Workspace page in builds with the
@@ -327,6 +328,7 @@ pub fn open_run_history_for_project(project_id: ProjectId) {
             })
         })
     });
+    refresh_dashboard_if_out_of_date();
 }
 
 pub fn status_message() -> Option<String> {

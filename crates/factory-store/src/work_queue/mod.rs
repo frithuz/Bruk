@@ -11,6 +11,7 @@ use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueError, WorkQueueStage, WorkQueueViewMode};
 use factory_secrets::SecretFix;
 use factory_types::ProjectId;
+use factory_workflows::ProjectWorkflowsOverview;
 use nsh_core::prelude::*;
 
 use crate::inbox::inbox;
@@ -687,22 +688,35 @@ pub fn open_work_queue_issue_url(url: &str) {
 /// id), when an issue can't run it: Project Settings › Issues & intake flags the rules and
 /// fallback that name it. `None` for a workflow the project doesn't have.
 pub fn intake_workflow_problem(workflow_name: &str) -> Option<String> {
-    let workflow_name = workflow_name.trim();
-    if workflow_name.is_empty() {
+    if workflow_name.trim().is_empty() {
         return None;
     }
     core().with(|core| {
         workflows().with(|workflows| {
             let project = core.selected_project_name();
             let overview = workflows.workflows_overview_for_name(core, &project);
-            let entry = overview
-                .workflows
-                .iter()
-                .find(|entry| entry.name == workflow_name || entry.id == workflow_name)?;
-            let reason = entry.issue_problem()?;
-            Some(format!("An issue can't run '{}': {reason}.", entry.name))
+            overview_intake_problem(&overview, workflow_name)
         })
     })
+}
+
+/// Why intake can't send issues to `overview`'s workflow `workflow_name` (its name or id), when
+/// an issue can't run it ([`intake_workflow_problem`]). `None` for a workflow `overview` doesn't
+/// list.
+pub(crate) fn overview_intake_problem(
+    overview: &ProjectWorkflowsOverview,
+    workflow_name: &str,
+) -> Option<String> {
+    let workflow_name = workflow_name.trim();
+    if workflow_name.is_empty() {
+        return None;
+    }
+    let entry = overview
+        .workflows
+        .iter()
+        .find(|entry| entry.name == workflow_name || entry.id == workflow_name)?;
+    let reason = entry.issue_problem()?;
+    Some(format!("An issue can't run '{}': {reason}.", entry.name))
 }
 
 pub fn has_queued_work_issues() -> bool {

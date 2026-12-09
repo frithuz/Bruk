@@ -487,6 +487,296 @@ fn a_held_run_says_why_on_the_workspace_and_stops_there() {
     );
 }
 
+/// A fresh project's Workspace page sums it up without runs, Inbox items, an issue source, usage
+/// or chats, says its built-in workflows are held back, and opens its Work queue, Workflows,
+/// Chats, a new chat and Project Settings (BRUK-223).
+#[test]
+fn a_fresh_project_sums_up_cleanly_and_opens_its_pages_from_the_workspace() {
+    factory_flags::testing::enable(Flag::WorkspacePage);
+    let temp = TempDir::new().unwrap();
+    let payments = temp.path().join("payments");
+    project_with_workflows(
+        &payments,
+        &[(
+            "tag.yaml",
+            "id: tag\nname: Tag\ndescription: Tags a release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: echo tagged\n",
+        )],
+    );
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    register_project(&mut app, "payments", &payments);
+    app.press("role:button[Open Workspace]").unwrap();
+    app.wait_for("id:workspace-runs-summary").unwrap();
+
+    // Nothing goes, waits, is queued, was used or was asked yet.
+    assert!(
+        app.screen()
+            .matches("id:workspace-runs-summary >> text:Nothing running, waiting or held")
+            .unwrap()
+    );
+    assert!(app.screen().matches("id:workspace-inbox-empty").unwrap());
+    assert!(app.screen().shows("Waiting in Inbox"));
+    assert!(
+        app.screen()
+            .matches("id:workspace-queue-summary >> text:0 queued \u{b7} 0 in progress")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches("id:workspace-queue-summary >> text:No issue source connected")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches("id:workspace-queue-summary-intake")
+            .unwrap()
+    );
+    assert!(app.screen().shows("Usage \u{b7} This week"));
+    assert!(
+        app.screen()
+            .matches("id:workspace-usage-summary >> text:0 tokens")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches("id:workspace-usage-summary >> text:Reported cost $0.00")
+            .unwrap()
+    );
+    assert!(app.screen().matches("id:workspace-chats-empty").unwrap());
+
+    // Bruk's built-in workflows run agents, and none is added: the page says they're held back,
+    // and nothing else needs fixing.
+    assert!(
+        app.screen()
+            .matches("id:workspace-held-back-banner")
+            .unwrap()
+    );
+    assert!(app.screen().shows(
+        "2 workflows are held back from new runs: Fix issue (Frozen), Review a pull request (Frozen). Select one below to see why and what gives it back."
+    ));
+    for banner in [
+        "id:workspace-unloaded-banner",
+        "id:workspace-source-error-banner",
+        "id:workspace-intake-banner",
+    ] {
+        assert!(!app.screen().matches(banner).unwrap(), "{banner}");
+    }
+
+    // The header and the work queue's card open the Work queue.
+    app.press("id:workspace-open-work-queue").unwrap();
+    app.wait_for("id:wq-empty-state").unwrap();
+    assert!(
+        app.screen()
+            .shows("payments \u{b7} No issue source connected")
+    );
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-open-queue-summary").unwrap();
+    app.press("id:workspace-open-queue-summary").unwrap();
+    app.wait_for("id:wq-empty-state").unwrap();
+
+    // Workflows, Chats and New chat.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-open-workflows").unwrap();
+    app.press("id:workspace-open-workflows").unwrap();
+    app.wait_for("id:wfo-header-new").unwrap();
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-open-chats").unwrap();
+    app.press("id:workspace-open-chats").unwrap();
+    app.wait_for("payments \u{b7} Chats").unwrap();
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-new-chat").unwrap();
+    assert!(!app.screen().shows("payments \u{b7} Chats"));
+    app.press("id:workspace-new-chat").unwrap();
+    app.wait_for("payments \u{b7} Chats").unwrap();
+
+    // Project Settings.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-project-settings").unwrap();
+    app.press("id:workspace-project-settings").unwrap();
+    app.wait_for("id:ps-tab-workflows").unwrap();
+}
+
+/// The Workspace page follows the project as it changes: a run waiting at its gate counts as
+/// needing approval and its Inbox item is listed, which another project's page doesn't list;
+/// pressing it opens the Inbox on it, and once it's approved the page has nothing waiting
+/// (BRUK-223).
+#[test]
+fn the_workspace_follows_the_projects_runs_and_inbox_items_as_they_change() {
+    factory_flags::testing::enable(Flag::WorkspacePage);
+    let temp = TempDir::new().unwrap();
+    let payments = temp.path().join("payments");
+    project_with_workflows(
+        &payments,
+        &[(
+            "gate.yaml",
+            "id: gate\nname: Gate\ndescription: Waits for a person\nsteps:\n  - kind: approval_gate\n    id: approve\n    name: Approval\n    prompt: Ship it?\n",
+        )],
+    );
+    let ledger = temp.path().join("ledger");
+    std::fs::create_dir_all(&ledger).unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    register_project(&mut app, "payments", &payments);
+    app.press("role:button[Open Workspace]").unwrap();
+    app.wait_for("id:workspace-inbox-empty").unwrap();
+
+    run_from_workspace(&mut app, "gate", "id:wf-approve-gate-btn");
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-runs-summary >> text:1 needs approval")
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:workspace-runs-summary >> text:1")
+            .unwrap()
+    );
+    app.wait_for("role:button[Open in Inbox: Approval]")
+        .unwrap();
+    assert!(app.screen().shows("Waiting in Inbox \u{b7} 1"));
+    assert!(!app.screen().matches("id:workspace-inbox-empty").unwrap());
+
+    // Another project's page doesn't list it.
+    register_project(&mut app, "ledger", &ledger);
+    app.press("role:button[Open Workspace]").unwrap();
+    app.wait_for("id:workspace-inbox-empty").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:workspace-runs-summary >> text:Nothing running, waiting or held")
+            .unwrap()
+    );
+
+    // Back on payments, pressing it opens the Inbox on it, where it's approved.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("role:button[Open in Inbox: Approval]")
+        .unwrap();
+    app.press("role:button[Open in Inbox: Approval]").unwrap();
+    app.wait_for("id:inbox-approve-review").unwrap();
+    assert!(app.screen().shows("Ship it?"));
+    app.press("id:inbox-approve-review").unwrap();
+
+    // The run ends, and nothing waits any more.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-run-row-1 >> text:Done").unwrap();
+    app.wait_for("id:workspace-inbox-empty").unwrap();
+    app.wait_for("id:workspace-runs-summary >> text:Nothing running, waiting or held")
+        .unwrap();
+}
+
+/// The project's latest chats show on its Workspace page, and pressing one opens it (BRUK-223).
+#[test]
+fn the_projects_latest_chats_open_from_the_workspace() {
+    factory_flags::testing::enable(Flag::WorkspacePage);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    std::fs::create_dir_all(&payments).unwrap();
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("payments", &payments, "main", "")
+            .unwrap();
+        let mut chat = factory_core::ChatSession::new(
+            "chat-auth",
+            project.id,
+            "payments",
+            factory_core::AgentProviderId::from_static("claude"),
+            None,
+            None,
+            factory_core::ProjectSandboxMode::WorkspaceWrite,
+            factory_core::current_unix_seconds(),
+        );
+        chat.title = "Where is auth handled".to_owned();
+        db.save_chat_session(&chat).unwrap();
+    }
+    let mut app = start_with_db(db_path);
+
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-chat-chat-auth").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:workspace-chats >> text:Where is auth handled")
+            .unwrap()
+    );
+    assert!(!app.screen().matches("id:workspace-chats-empty").unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:workspace-chat-chat-auth-running")
+            .unwrap()
+    );
+    app.press("id:workspace-chat-chat-auth").unwrap();
+    app.wait_for("payments \u{b7} Chats").unwrap();
+    assert!(app.screen().shows("Where is auth handled"));
+}
+
+/// In Demo Mode the Workspace page sums up the sample project: its Inbox items, which open in the
+/// Inbox, its work queue and issue source, and what it used this week as the Dashboard counts it,
+/// with nothing held back (BRUK-223).
+#[test]
+fn demo_mode_sums_up_the_sample_project_on_its_workspace() {
+    use factory_storage::{DashboardDataset, DashboardGranularity, DashboardQuery, format_tokens};
+
+    factory_flags::testing::enable(Flag::WorkspacePage);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-runs-summary").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:workspace-runs-summary >> text:Nothing running, waiting or held")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches("id:workspace-queue-summary >> text:GitHub Issues \u{b7} acme/api-gateway")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches("id:workspace-queue-summary-intake")
+            .unwrap()
+    );
+    assert!(app.screen().shows("Waiting in Inbox \u{b7} 3"));
+    assert!(
+        app.screen()
+            .matches("role:button[Open in Inbox: Review before the pull request]")
+            .unwrap()
+    );
+
+    // This week's usage is the sample's, filtered to the project as the Dashboard filters it.
+    let sample = DashboardDataset::sample();
+    let (_, this_week) = sample.period_offsets(DashboardGranularity::Week);
+    let week = sample.snapshot(
+        &DashboardQuery {
+            granularity: DashboardGranularity::Week,
+            period_offset: this_week,
+            project_filter: Some("api-gateway".to_owned()),
+        },
+        &[],
+    );
+    assert!(week.total_tokens > 0);
+    assert!(app.screen().shows("Usage \u{b7} This week"));
+    assert!(
+        app.screen()
+            .matches(&format!(
+                "id:workspace-usage-summary >> text:{} tokens",
+                format_tokens(week.total_tokens)
+            ))
+            .unwrap()
+    );
+    // Demo Mode starts no real runs, so nothing is held back, and nothing else needs fixing.
+    assert!(!app.screen().matches("id:workspace-health").unwrap());
+
+    // An item opens in the Inbox, selected.
+    app.press("role:button[Open in Inbox: Review before the pull request]")
+        .unwrap();
+    app.wait_for("id:inbox-approve-review").unwrap();
+
+    // The header opens the sample's Work queue.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-open-work-queue").unwrap();
+    app.press("id:workspace-open-work-queue").unwrap();
+    app.wait_for("api-gateway \u{b7} GitHub Issues \u{b7} acme/api-gateway")
+        .unwrap();
+}
+
 /// Run › Run History (⌘Y) opens the Workspace page, which lists Demo Mode's sample workflows
 /// for the project, and Run… there starts one from its inputs as on the Workflows page.
 #[test]
