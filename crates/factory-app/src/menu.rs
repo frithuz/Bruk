@@ -423,16 +423,12 @@ fn run_menu(snapshot: &MenuSnapshot) -> MenuItem {
             .disabled(!snapshot.can_approve_step)
             .on_select(approve_active_step),
         MenuItem::new("Request Changes…").disabled(true),
+        MenuItem::separator(),
+        MenuItem::new("Run History")
+            .shortcut("mod+y")
+            .disabled(!snapshot.has_projects)
+            .on_select(open_run_history),
     ]);
-    if factory_flags::workspace_page() {
-        items.extend([
-            MenuItem::separator(),
-            MenuItem::new("Run History")
-                .shortcut("mod+y")
-                .disabled(!snapshot.has_projects)
-                .on_select(open_run_history),
-        ]);
-    }
     items.extend(from_modules_group(snapshot, ModuleMenu::Run));
     MenuItem::submenu("Run", items)
 }

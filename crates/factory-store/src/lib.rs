@@ -272,9 +272,9 @@ pub use secrets::{
 pub use shell::{
     ActiveView, active_view, close_menubar_popover, menubar_anchor_bounds, menubar_popover_open,
     open_dashboard, open_inbox, open_inbox_for_request, open_machines, open_menubar_popover,
-    open_project_workflow, open_register_project, open_run_history_for_project,
-    open_selected_project, open_work_queue, open_work_queue_for_project, open_workspace,
-    set_status_message, sidebar_visible, status_message, toggle_menubar_popover, toggle_sidebar,
+    open_project_workflow, open_register_project, open_run_history_for_project, open_work_queue,
+    open_work_queue_for_project, open_workspace, set_status_message, sidebar_visible,
+    status_message, toggle_menubar_popover, toggle_sidebar,
 };
 pub use state::{
     PathLookup, init_default, init_with_database_path, init_with_database_path_and_path_lookup,

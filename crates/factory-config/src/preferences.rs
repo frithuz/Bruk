@@ -95,7 +95,6 @@ impl DefaultLandingView {
     pub fn is_available(self) -> bool {
         match self {
             Self::Machines => factory_flags::machines(),
-            Self::Workspace => factory_flags::workspace_page(),
             _ => true,
         }
     }

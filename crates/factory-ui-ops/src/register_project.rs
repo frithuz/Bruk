@@ -51,7 +51,7 @@ pub fn register_project_view() -> impl IntoElement {
                         || !store::tracked_project_ids().is_empty(),
                         || {
                             button()
-                                .on_press(store::open_selected_project)
+                                .on_press(store::open_workspace)
                                 .px(px(12.0))
                                 .py(px(6.5))
                                 .rounded(px(8.0))
@@ -61,11 +61,7 @@ pub fn register_project_view() -> impl IntoElement {
                                 .hover(|s| s.bg(palette::subtle_surface_bg()))
                                 .active(|s| s.opacity(0.75))
                                 .child(
-                                    text(if factory_flags::workspace_page() {
-                                        "Open Workspace"
-                                    } else {
-                                        "Open Work Queue"
-                                    })
+                                    text("Open Workspace")
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette::text_primary()),

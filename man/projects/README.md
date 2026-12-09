@@ -36,3 +36,31 @@ Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
   dates, and updating a value in place.
 - [Definitions](definitions.md): the agents, skills, workflows and composites a project keeps in
   `.agents/bruk/`, and every key their files take.
+
+## A project's Workspace
+
+A project opens on its Workspace page when you click it in the sidebar, pick it in File › Open
+Recent or File › Open Project…, press **Open Workspace** on the Register Project page, or press its
+**Run history** row in the sidebar. Run › Run History (⌘Y) and the command palette's **Go to Run
+History** open the selected project's. Choose **Workspace** under Settings › General › Default
+landing view and Bruk opens on its first project's Workspace page.
+
+The page sums the project up, and each part follows the project as it changes:
+
+- Its header names the project and its checkout, with buttons for its Work queue, Workflows, Chats
+  and Project Settings.
+- Banners say what needs fixing: definitions that didn't load, workflows held back from new runs
+  (see [Held-back workflows](../workflows/held-runs.md#held-back-workflows)), a failed sync with
+  its issue source, and intake rules naming a workflow an issue can't run (see
+  [Intake](issues.md#intake)).
+- **Active & held runs** counts its runs going, waiting for approval and held. **Work queue**
+  counts its issues queued, in progress and needing you, names its issue source and says whether
+  automatic intake is on or paused; pressing it opens the Work queue. **Usage** gives this week's
+  tokens and reported cost as the Dashboard counts them (see [Costs](../costs/README.md)).
+- **Waiting in Inbox** lists its Inbox items, the one waiting longest first; pressing one opens the
+  Inbox on it.
+- **Recent chats** lists its five latest chats, marking those running; pressing one opens it, and
+  **New chat** starts one.
+
+Below them it lists the project's workflows, which start a run from **Run…**, and its runs, with an
+inspector for the one selected (see [A project's runs](../workflows/README.md#a-projects-runs)).

@@ -33,10 +33,6 @@ pub enum Flag {
     /// its inline name and description editor, which only change the overview kept in memory so
     /// far.
     WorkflowOverviewActions,
-    /// The project Workspace page, which starts and lists runs on the old in-memory engine with
-    /// dry-run steps rather than real workflow runs, and Run History, which opens it. Without it a
-    /// project opens on its Work queue.
-    WorkspacePage,
 }
 
 impl Flag {
@@ -45,7 +41,6 @@ impl Flag {
         Self::PendingSettings,
         Self::RunPause,
         Self::WorkflowOverviewActions,
-        Self::WorkspacePage,
     ];
 
     /// The Cargo feature that turns this flag on.
@@ -55,7 +50,6 @@ impl Flag {
             Self::PendingSettings => "pending-settings",
             Self::RunPause => "run-pause",
             Self::WorkflowOverviewActions => "workflow-overview-actions",
-            Self::WorkspacePage => "workspace-page",
         }
     }
 
@@ -66,7 +60,6 @@ impl Flag {
             Self::PendingSettings => cfg!(feature = "pending-settings"),
             Self::RunPause => cfg!(feature = "run-pause"),
             Self::WorkflowOverviewActions => cfg!(feature = "workflow-overview-actions"),
-            Self::WorkspacePage => cfg!(feature = "workspace-page"),
         }
     }
 
@@ -101,11 +94,6 @@ pub fn run_pause() -> bool {
 /// Whether the Workflows overview offers Import, Export, Duplicate, draft and inline edits.
 pub fn workflow_overview_actions() -> bool {
     Flag::WorkflowOverviewActions.enabled()
-}
-
-/// Whether the project Workspace page and Run History are reachable in this build.
-pub fn workspace_page() -> bool {
-    Flag::WorkspacePage.enabled()
 }
 
 /// Process-wide flag overrides, so UI tests can cover flagged functionality in default builds.
@@ -184,10 +172,6 @@ mod tests {
         assert_eq!(
             Flag::WorkflowOverviewActions.compiled_in(),
             cfg!(feature = "workflow-overview-actions")
-        );
-        assert_eq!(
-            Flag::WorkspacePage.compiled_in(),
-            cfg!(feature = "workspace-page")
         );
         for flag in Flag::ALL {
             assert_eq!(flag.enabled(), flag.compiled_in(), "{}", flag.name());

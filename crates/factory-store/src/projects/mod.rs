@@ -18,9 +18,7 @@ use crate::chats::chat_registry;
 use crate::dashboard::refresh_dashboard_if_out_of_date;
 use crate::project_settings::apply_project_settings_to_queue;
 use crate::secrets::keychain::sweep_secret_tombstones_in_background;
-use crate::shell::{
-    ActiveView, open_register_project, open_selected_project, open_work_queue_for_project, shell,
-};
+use crate::shell::{ActiveView, open_register_project, open_workspace, shell};
 use crate::state::{AppStateMut, Core, core, update_app_state};
 use crate::work_queue::queues;
 use crate::workspace::{follow_selected_project, workspace};
@@ -164,13 +162,8 @@ pub fn selected_project() -> Option<Project> {
     })
 }
 
-/// Selects project `id` and opens it: on the Workspace page in builds with the `workspace-page`
-/// flag, on its Work queue otherwise.
+/// Selects project `id` and opens it on its Workspace page.
 pub fn select_project(id: ProjectId) {
-    if !factory_flags::workspace_page() {
-        open_work_queue_for_project(id);
-        return;
-    }
     batch(|| {
         core().update(|core| {
             shell().update(|shell| {
@@ -442,7 +435,7 @@ pub fn open_or_register_project_path(path: &Path) -> bool {
     let name = unused_project_name(folder_name);
     let path_str = path.display().to_string();
     if register_project(&name, &path_str) {
-        open_selected_project();
+        open_workspace();
         true
     } else {
         open_register_project();

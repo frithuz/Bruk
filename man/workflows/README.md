@@ -14,7 +14,9 @@ given.
   workflow's inputs: a box for each text input, its default filled in and a required one marked,
   and a pick of the project's issues, those the Work Queue knows, for an input of type issue.
   **Start** waits until every required input without a default has a value. The run's title is
-  its issue's title when it has one, else the workflow's name, and its run view opens.
+  its issue's title when it has one, else the workflow's name, and its run view opens. A project's
+  Workspace page offers the same **Run…** for the workflow picked there (see
+  [A project's runs](#a-projects-runs)).
 - **Intake** runs a workflow for an issue: one with an input of type issue and no other required
   input that lacks a default (see [Intake](../projects/issues.md#intake)). **Start Now** on a
   queued issue starts its workflow with that issue.
@@ -31,6 +33,33 @@ why (see [Definitions](../projects/definitions.md)).
 - [Held runs](held-runs.md): runs that stop before a step whose agent or model can't be reached, or
   at a step that went quiet or moved its checkout, and workflows held back from new runs.
 - [Costs](../costs/README.md): what a run uses, and the costs its agents and services report.
+
+## A project's runs
+
+A project's Workspace page (see [A project's Workspace](../projects/README.md#a-projects-workspace))
+lists its workflows and its runs. The workflows are its catalog, as the Workflows page lists it:
+its own, Bruk's built-in ones and those of the modules that are on, each saying where it comes from.
+One switched off is marked **Off**, and one held back from new runs (see
+[Held-back workflows](held-runs.md#held-back-workflows)) says why; neither starts a run. The
+workflow you pick is kept for each project, and **Run…** opens its form, as on the Workflows page.
+
+**Workflow runs** lists the project's runs still going, those held before a step and its 20 latest
+saved ones, each once, newest first: its number, workflow, status and summary, when it started and
+how long it took, and the tokens and cost it used. Each row changes as its run does. Pressing one
+selects it, and the **Run inspector** beside the list shows it: how far its steps got (as Bruk saved
+them, for a run that ended), its issue and branch, why it's held and the approval gate it waits at.
+From there:
+
+- **Open Run** opens it in its run view, whether it's still going, in the background, held or
+  saved.
+- **Stop Run** stops one still going, or ends a held one where it stopped.
+- A held run offers **Resume** (**Retry Step** for one held at its step) and **Restart Fresh**, as
+  its run view does. One held for a change to the agents' settings or a merge conflict offers
+  **Review Change** or **Resolve Conflict**, which open it in its run view (see
+  [Held runs](held-runs.md)).
+- **Review in Inbox** opens the Inbox on what it waits for.
+
+Run › Stop (⇧⌘.) and Run › Approve Step (⌘↩) act on the run selected there.
 
 ## A run's view
 

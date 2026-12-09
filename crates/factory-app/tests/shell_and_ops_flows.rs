@@ -194,15 +194,9 @@ fn registers_project_in_sqlite_and_reloads_on_restart() {
     let mut reopened = start_with_db(db_path);
     reopened.wait_for("billing-api").unwrap();
     reopened.press("billing-api >> nth=0").unwrap();
-    // A project opens on its Work queue, or on its Workspace page in builds with that flag.
-    if Flag::WorkspacePage.enabled() {
-        reopened.wait_for("/workspace/billing-api").unwrap();
-        assert!(reopened.screen().shows("Fix issue"));
-    } else {
-        reopened
-            .wait_for("billing-api · No issue source connected")
-            .unwrap();
-    }
+    // A project opens on its Workspace page.
+    reopened.wait_for("/workspace/billing-api").unwrap();
+    assert!(reopened.screen().shows("Fix issue"));
 }
 
 #[test]
@@ -582,70 +576,92 @@ fn run_pause_controls_stay_hidden_without_the_run_pause_build_flag() {
     assert!(!app.screen().shows("Pause All Agents"));
 }
 
+/// Writes `.agents/bruk/workflows/tag.yaml` into `root`: Tag, one shell step that asks for nothing.
+fn project_with_a_tag_workflow(root: &std::path::Path) {
+    let workflows = root.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("tag.yaml"),
+        "id: tag\nname: Tag\ndescription: Tags a release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: echo tagged\n",
+    )
+    .unwrap();
+}
+
+/// Leaves the Workspace page for project 1's Work queue.
+fn leave_the_workspace(app: &mut nsh_testing::Headless) {
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for_gone(
+        "id:workspace-runs-summary",
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+}
+
+/// A project opens on its Workspace page from Register Project's Open Workspace, a click on it in
+/// the sidebar, its Run history row, Run › Run History (⌘Y) and the command palette's Go to Run
+/// History. Settings › General offers the Workspace as the landing view, and Bruk then opens on
+/// it, listing the project's runs.
 #[test]
-fn projects_open_on_their_work_queue_without_the_workspace_page_build_flag() {
-    // Flags are fixed per build, so there is nothing to hide when the feature is compiled in.
-    if Flag::WorkspacePage.compiled_in() {
-        return;
-    }
+fn projects_open_on_their_workspace_from_every_entry_point() {
     let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    project_with_a_tag_workflow(&payments);
 
     {
-        // A Workspace landing view saved by a build with the flag opens on the Dashboard instead
-        // (`start_with_demo_db` waits for it).
-        let db_path = temp.path().join("demo.db");
-        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
-        let mut prefs = factory_core::AppPreferences::empty();
-        prefs.general.default_landing_view = factory_core::DefaultLandingView::Workspace;
-        db.save_preferences(&prefs).unwrap();
-        drop(db);
-        let mut app = start_with_demo_db(db_path);
-        assert!(!app.screen().shows("Run inspector"));
-
-        // A project opens on its Work queue, and no project has a Run history row.
-        app.press("id:sidebar-project-1").unwrap();
-        app.wait_for("api-gateway · GitHub Issues · acme/api-gateway")
+        let mut app = start_with_db(db_path.clone());
+        app.press("role:button[Register Project]").unwrap();
+        app.wait_for("Add a project").unwrap();
+        app.press("id:register-mode-link").unwrap();
+        app.type_text("text:Project name", "payments").unwrap();
+        app.type_text("text:Repository path", &payments.display().to_string())
             .unwrap();
-        assert!(!app.screen().matches("id:sidebar-run-history-1").unwrap());
-        assert!(!app.screen().shows("Run history"));
+        app.press("role:button[Link Project]").unwrap();
+        app.wait_for("Registered project 'payments'").unwrap();
+        assert!(!app.screen().shows("Open Work Queue"));
+        app.press("role:button[Open Workspace]").unwrap();
+        app.wait_for("id:workspace-runs-summary").unwrap();
 
-        // Run › Run History (⌘Y) is gone, and the command palette doesn't offer it.
-        let _ = app.press_key("mod+y");
-        assert!(
-            app.screen()
-                .shows("api-gateway · GitHub Issues · acme/api-gateway")
-        );
-        assert!(!app.screen().shows("Run inspector"));
+        // Tag runs from the page, and its run view replaces it; a click on the project in the
+        // sidebar opens the page again, listing the run.
+        app.press("id:workspace-workflow-tag").unwrap();
+        app.press("id:workspace-run").unwrap();
+        app.wait_for("id:workspace-run-card").unwrap();
+        app.press("id:workspace-run-start").unwrap();
+        app.wait_for("Completed 'Tag' (1 step)").unwrap();
+        assert!(!app.screen().matches("id:workspace-runs-summary").unwrap());
+        app.press("id:sidebar-project-1").unwrap();
+        app.wait_for("id:workspace-run-row-1 >> text:Done").unwrap();
+
+        // Its Run history row, Run › Run History and Go to Run History open it too.
+        leave_the_workspace(&mut app);
+        app.press("id:sidebar-run-history-1").unwrap();
+        app.wait_for("id:workspace-run-row-1").unwrap();
+        leave_the_workspace(&mut app);
+        app.press_key("mod+y").unwrap();
+        app.wait_for("id:workspace-run-row-1").unwrap();
+        leave_the_workspace(&mut app);
         app.press_key("mod+k").unwrap();
         app.wait_for("id:command-palette-input").unwrap();
-        app.type_text("id:command-palette-input", "go to").unwrap();
-        app.wait_for("Go to Work Queue").unwrap();
-        assert!(!app.screen().shows("Go to Run History"));
-        app.press_key("escape").unwrap();
+        app.type_text("id:command-palette-input", "run history")
+            .unwrap();
+        app.wait_for("Go to Run History").unwrap();
+        app.press("Go to Run History").unwrap();
+        app.wait_for("id:workspace-run-row-1").unwrap();
 
-        // Preferences doesn't offer the Workspace as a landing view.
+        // Settings › General offers the Workspace as the landing view.
         app.press_key("mod+,").unwrap();
         app.wait_for("id:prefs-tab-general").unwrap();
         app.press("id:prefs-tab-general").unwrap();
         app.wait_for("Default landing view").unwrap();
-        assert!(app.screen().shows("Inbox"));
-        assert!(!app.screen().shows("Workspace"));
+        app.press("role:button[Workspace]").unwrap();
     }
 
-    // Register Project opens a project's Work queue rather than its Workspace.
-    let mut app = start_with_db(temp.path().join("fresh.db"));
-    app.press("role:button[Register Project]").unwrap();
-    app.wait_for("Add a project").unwrap();
-    app.press("id:register-mode-link").unwrap();
-    app.type_text("text:Project name", "payments").unwrap();
-    app.type_text("text:Repository path", "/workspace/payments")
-        .unwrap();
-    app.press("role:button[Link Project]").unwrap();
-    app.wait_for("Registered project 'payments'").unwrap();
-    assert!(!app.screen().shows("Open Workspace"));
-    app.press("role:button[Open Work Queue]").unwrap();
-    app.wait_for("payments · No issue source connected")
-        .unwrap();
+    // Bruk then opens on the project's Workspace page, listing the run SQLite saved.
+    let mut app = start_with_db(db_path);
+    app.wait_for("id:workspace-runs-summary").unwrap();
+    app.wait_for("id:workspace-run-row-1 >> text:Done").unwrap();
+    assert!(app.screen().matches("id:workspace-workflow-tag").unwrap());
 }
 
 #[test]

@@ -1,14 +1,10 @@
-//! Headless Native Shell UI tests for the project Workspace page and Run History, behind the
-//! `workspace-page` build flag.
-//!
-//! Build flags are process-wide, so every test in this binary turns the flag on first and tests
-//! that need it off live in the other test binaries.
+//! Headless Native Shell UI tests for the project Workspace page and Run History: real catalog
+//! workflows and runs, the project's summary and the pages it opens.
 
 mod common;
 
 use std::path::Path;
 
-use factory_flags::Flag;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
@@ -42,7 +38,6 @@ fn register_project(app: &mut nsh_testing::Headless, name: &str, root: &Path) {
 /// its inputs (BRUK-220). Switching projects lists the other project's workflows.
 #[test]
 fn lists_the_projects_catalog_and_starts_a_real_run_from_its_inputs() {
-    factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let payments = temp.path().join("payments");
@@ -213,7 +208,6 @@ fn run_from_workspace(app: &mut nsh_testing::Headless, id: &str, started: &str) 
 /// (BRUK-222).
 #[test]
 fn lists_the_projects_runs_and_opens_any_of_them() {
-    factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let payments = temp.path().join("payments");
     project_with_workflows(
@@ -286,7 +280,6 @@ fn lists_the_projects_runs_and_opens_any_of_them() {
 /// on it, and Run › Approve Step (⌘↩) approves it there (BRUK-222).
 #[test]
 fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
-    factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let payments = temp.path().join("payments");
@@ -449,7 +442,6 @@ fn save_held_run(db_path: &Path, root: &Path) {
 /// ends it where it stopped; it then shows as stopped (BRUK-222).
 #[test]
 fn a_held_run_says_why_on_the_workspace_and_stops_there() {
-    factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let payments = temp.path().join("payments");
@@ -492,7 +484,6 @@ fn a_held_run_says_why_on_the_workspace_and_stops_there() {
 /// Chats, a new chat and Project Settings (BRUK-223).
 #[test]
 fn a_fresh_project_sums_up_cleanly_and_opens_its_pages_from_the_workspace() {
-    factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let payments = temp.path().join("payments");
     project_with_workflows(
@@ -601,7 +592,6 @@ fn a_fresh_project_sums_up_cleanly_and_opens_its_pages_from_the_workspace() {
 /// (BRUK-223).
 #[test]
 fn the_workspace_follows_the_projects_runs_and_inbox_items_as_they_change() {
-    factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let payments = temp.path().join("payments");
     project_with_workflows(
@@ -662,7 +652,6 @@ fn the_workspace_follows_the_projects_runs_and_inbox_items_as_they_change() {
 /// The project's latest chats show on its Workspace page, and pressing one opens it (BRUK-223).
 #[test]
 fn the_projects_latest_chats_open_from_the_workspace() {
-    factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let payments = temp.path().join("payments");
@@ -712,7 +701,6 @@ fn the_projects_latest_chats_open_from_the_workspace() {
 fn demo_mode_sums_up_the_sample_project_on_its_workspace() {
     use factory_storage::{DashboardDataset, DashboardGranularity, DashboardQuery, format_tokens};
 
-    factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
 
@@ -781,7 +769,6 @@ fn demo_mode_sums_up_the_sample_project_on_its_workspace() {
 /// for the project, and Run… there starts one from its inputs as on the Workflows page.
 #[test]
 fn run_history_opens_the_workspace_where_a_workflow_starts_from_its_inputs() {
-    factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
 
@@ -808,7 +795,6 @@ fn run_history_opens_the_workspace_where_a_workflow_starts_from_its_inputs() {
 
 #[test]
 fn projects_open_on_the_workspace_and_preferences_offer_it_as_the_landing_view() {
-    factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
 
