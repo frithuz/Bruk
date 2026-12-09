@@ -1869,6 +1869,7 @@ dependencies = [
  "factory-types",
  "factory-ui-common",
  "factory-ui-kit",
+ "factory-ui-workflows",
  "nsh-base",
  "nsh-core",
 ]

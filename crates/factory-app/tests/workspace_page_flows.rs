@@ -6,98 +6,224 @@
 
 mod common;
 
+use std::path::Path;
+
 use factory_flags::Flag;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
 use common::*;
 
-#[test]
-fn opens_registered_project_and_runs_workflow_to_completion() {
-    factory_flags::testing::enable(Flag::WorkspacePage);
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
+/// Writes `files`, by name, into `root`'s `.agents/bruk/workflows`.
+fn project_with_workflows(root: &Path, files: &[(&str, &str)]) {
+    let workflows = root.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    for (name, yaml) in files {
+        std::fs::write(workflows.join(name), yaml).unwrap();
+    }
+}
 
-    let mut app = start_with_db(db_path);
-
-    // Open project registration, save a project, then open its workspace.
+/// Registers the repository at `root` as project `name` from the Register Project page, which
+/// the sidebar opens.
+fn register_project(app: &mut nsh_testing::Headless, name: &str, root: &Path) {
     app.press("role:button[Register Project]").unwrap();
     app.wait_for("Add a project").unwrap();
     app.press("id:register-mode-link").unwrap();
-
-    app.type_text("text:Project name", "payments").unwrap();
-    app.type_text("text:Repository path", "/workspace/payments")
+    app.type_text("text:Project name", name).unwrap();
+    app.type_text("text:Repository path", &root.display().to_string())
         .unwrap();
     app.press("role:button[Link Project]").unwrap();
-    app.wait_for("Registered project 'payments'").unwrap();
-
-    app.press("role:button[Open Workspace]").unwrap();
-    app.wait_for("Run Workflow").unwrap();
-
-    // Select the 3-step Bug Triage & Fix workflow and run it through completion.
-    app.press("Bug Triage & Fix").unwrap();
-    app.type_text(
-        "text:Describe work for the AI workflow to execute...",
-        "Fix retry backoff jitter",
-    )
-    .unwrap();
-    app.press("role:button[Run Workflow]").unwrap();
-    app.wait_for("Started run #1").unwrap();
-    app.wait_for("Run #1 · Queued (0/3)").unwrap();
-
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Running (1/3)").unwrap();
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Running (2/3)").unwrap();
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Succeeded (3/3)").unwrap();
+    app.wait_for(&format!("Registered project '{name}'"))
+        .unwrap();
 }
 
+/// The Workspace page lists the selected project's catalog, its own workflows beside Bruk's
+/// built-in ones, marks those that can't start, and starts a real run of the selected one from
+/// its inputs (BRUK-220). Switching projects lists the other project's workflows.
 #[test]
-fn run_history_opens_the_workspace_where_run_menu_shortcuts_control_its_runs() {
+fn lists_the_projects_catalog_and_starts_a_real_run_from_its_inputs() {
+    factory_flags::testing::enable(Flag::WorkspacePage);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    project_with_workflows(
+        &payments,
+        &[
+            (
+                "ship.yaml",
+                "id: ship\nname: Ship\ndescription: Ships a release\ninputs:\n  note:\n    required: true\n    description: What ships.\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo \"shipping {{ inputs.note }}\"\n",
+            ),
+            (
+                "nameless.yaml",
+                "id: nameless\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+            ),
+        ],
+    );
+    let ledger = temp.path().join("ledger");
+    project_with_workflows(
+        &ledger,
+        &[(
+            "audit.yaml",
+            "id: audit\nname: Audit\ndescription: Audits the books\nsteps:\n  - kind: shell_command\n    id: audit\n    name: Audit\n    command: echo audited\n",
+        )],
+    );
+
+    let mut app = start_with_db(db_path.clone());
+    register_project(&mut app, "payments", &payments);
+    app.press("role:button[Open Workspace]").unwrap();
+
+    // The project's own workflow is listed beside Bruk's built-in ones, which run agents and,
+    // with none added, are held back. The file that didn't load is named.
+    app.wait_for("id:workspace-workflow-ship").unwrap();
+    assert!(app.screen().shows("Ships a release"));
+    assert!(app.screen().shows("Project"));
+    assert!(app.screen().shows("Built-in"));
+    assert!(
+        app.screen()
+            .matches("id:workspace-workflow-fix-issue-held")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches("id:workspace-workflow-review-pr-held")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches("id:workspace-workflow-ship-held")
+            .unwrap()
+    );
+    assert!(!app.screen().shows("Bug Triage & Fix"));
+    assert!(
+        app.screen()
+            .matches("id:workspace-unloaded-banner")
+            .unwrap()
+    );
+    assert!(app.screen().shows(
+        "1 definition didn't load into this project's catalog: .agents/bruk/workflows/nameless.yaml. The Workflows page says why."
+    ));
+    assert!(
+        !app.screen()
+            .matches("id:workspace-nothing-to-run-banner")
+            .unwrap()
+    );
+
+    // A held-back workflow says why, and Run… waits.
+    app.press("id:workspace-workflow-fix-issue").unwrap();
+    app.wait_for("id:workspace-held-banner").unwrap();
+    assert!(!app.screen().enabled("id:workspace-run").unwrap());
+
+    // Run… for Ship asks for its note, and Start waits for it.
+    app.press("id:workspace-workflow-ship").unwrap();
+    app.wait_for_gone(
+        "id:workspace-held-banner",
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(app.screen().enabled("id:workspace-run").unwrap());
+    app.press("id:workspace-run").unwrap();
+    app.wait_for("id:workspace-run-card").unwrap();
+    assert!(app.screen().shows("note · required"));
+    assert!(app.screen().shows("What ships."));
+    assert!(app.screen().shows("Give it note to start."));
+    assert!(!app.screen().enabled("id:workspace-run-start").unwrap());
+
+    // Start runs it on the runner with the note, and its run view replaces the page.
+    app.type_text("id:workspace-run-input-note", "the release")
+        .unwrap();
+    app.press("id:workspace-run-start").unwrap();
+    app.wait_for("Completed 'Ship' (1 step)").unwrap();
+    assert!(!app.screen().matches("id:workspace-run-card").unwrap());
+    let runs = factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .list_all_workflow_runs()
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].workflow_id, "ship");
+    assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
+    let output: Vec<&str> = runs[0]
+        .view
+        .steps
+        .iter()
+        .flat_map(|step| &step.transcript)
+        .filter_map(|entry| match entry {
+            factory_core::StepTranscriptEntry::ToolCall { output_lines, .. } => Some(output_lines),
+            _ => None,
+        })
+        .flatten()
+        .map(|line| line.text.as_str())
+        .collect();
+    assert!(output.contains(&"shipping the release"), "{output:?}");
+
+    // Switched off in Project Settings › Workflows, Ship stays selected, marked Off, and Run…
+    // waits. Nothing else can run, and the page says so.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-workflow-ship").unwrap();
+    app.press("id:workspace-project-settings").unwrap();
+    app.wait_for("id:ps-tab-workflows").unwrap();
+    app.press("id:ps-tab-workflows").unwrap();
+    app.wait_for("id:ps-workflow-switch-ship").unwrap();
+    app.press("id:ps-workflow-switch-ship").unwrap();
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-workflow-ship-off").unwrap();
+    app.wait_for("id:workspace-off-banner").unwrap();
+    assert!(app.screen().shows(
+        "'Ship' is switched off. Switch it on in Project Settings \u{203a} Workflows to run it."
+    ));
+    assert!(!app.screen().enabled("id:workspace-run").unwrap());
+    assert!(
+        app.screen()
+            .matches("id:workspace-nothing-to-run-banner")
+            .unwrap()
+    );
+
+    // Another project lists its own workflows, and selects the first that can start.
+    register_project(&mut app, "ledger", &ledger);
+    app.press("role:button[Open Workspace]").unwrap();
+    app.wait_for("id:workspace-workflow-audit").unwrap();
+    assert!(app.screen().shows("Audits the books"));
+    assert!(!app.screen().matches("id:workspace-workflow-ship").unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:workspace-unloaded-banner")
+            .unwrap()
+    );
+    assert!(!app.screen().matches("id:workspace-off-banner").unwrap());
+    assert!(app.screen().enabled("id:workspace-run").unwrap());
+
+    // Back on payments, Ship is still selected.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-off-banner").unwrap();
+    assert!(!app.screen().matches("id:workspace-workflow-audit").unwrap());
+}
+
+/// Run › Run History (⌘Y) opens the Workspace page, which lists Demo Mode's sample workflows
+/// for the project, and Run… there starts one from its inputs as on the Workflows page.
+#[test]
+fn run_history_opens_the_workspace_where_a_workflow_starts_from_its_inputs() {
     factory_flags::testing::enable(Flag::WorkspacePage);
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
 
-    // Run › Run History (⌘Y) opens the project workspace.
     app.press_key("mod+y").unwrap();
     app.wait_for("Workflow runs").unwrap();
+    app.wait_for("id:workspace-workflow-fix-issue").unwrap();
+    assert!(!app.screen().shows("Feature Implementation"));
 
-    // Start the 4-step Feature Implementation workflow (ends with a Human Gate).
-    app.type_text(
-        "text:Describe work for the AI workflow to execute...",
-        "Ship menubar commands",
-    )
-    .unwrap();
-    app.press("role:button[Run Workflow]").unwrap();
-    app.wait_for("Run #1 · Queued (0/4)").unwrap();
-
-    // Advance 4 times to reach the WaitingForApproval gate.
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Running (1/4)").unwrap();
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Running (2/4)").unwrap();
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Running (3/4)").unwrap();
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Awaiting Approval (3/4)").unwrap();
-
-    // Run › Approve Step (⌘↩) approves the waiting human gate.
-    app.press_key("mod+enter").unwrap();
-    app.wait_for("Run #1 · Succeeded (4/4)").unwrap();
-
-    // Start a second run and cancel it via Run › Stop (⇧⌘.).
-    app.type_text(
-        "text:Describe work for the AI workflow to execute...",
-        "Cancelable run",
-    )
-    .unwrap();
-    app.press("role:button[Run Workflow]").unwrap();
-    app.wait_for("Run #2 · Queued (0/4)").unwrap();
-
-    app.press_key("mod+shift+.").unwrap();
-    app.wait_for("Cancelled run #2").unwrap();
-    assert!(app.screen().shows("Run #2 · Cancelled (0/4)"));
+    // Fix issue asks for its required issue: Start waits until one is picked.
+    app.press("id:workspace-workflow-fix-issue").unwrap();
+    app.press("id:workspace-run").unwrap();
+    app.wait_for("id:workspace-run-card").unwrap();
+    assert!(app.screen().shows("issue · issue · required"));
+    assert!(!app.screen().enabled("id:workspace-run-start").unwrap());
+    app.type_text("id:workspace-run-issue-search-issue", "331")
+        .unwrap();
+    app.wait_for("id:workspace-run-issue-issue-331").unwrap();
+    app.press("id:workspace-run-issue-issue-331").unwrap();
+    assert!(app.screen().enabled("id:workspace-run-start").unwrap());
+    app.press("id:workspace-run-start").unwrap();
+    app.wait_for("Started run #45 (Fix issue)").unwrap();
+    assert!(!app.screen().matches("id:workspace-run-card").unwrap());
 }
 
 #[test]

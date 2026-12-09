@@ -14,5 +14,6 @@ factory-store.workspace = true
 factory-types.workspace = true
 factory-ui-common.workspace = true
 factory-ui-kit.workspace = true
+factory-ui-workflows.workspace = true
 nsh-base.workspace = true
 nsh-core.workspace = true

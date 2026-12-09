@@ -345,6 +345,198 @@ fn a_workflow_switched_off_or_a_new_draft_starts_no_run() {
     assert!(NotStarted::SwitchedOff("Fix issue".to_owned()).item_waits());
 }
 
+/// Writes the workflows the Workspace tests use into `root`'s `.agents/bruk/workflows`: Ship,
+/// which needs a note, Tag, which needs nothing, and a file without a name, which doesn't load.
+fn workspace_project(root: &Path) {
+    let workflows_dir = root.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows_dir).unwrap();
+    std::fs::write(
+        workflows_dir.join("ship.yaml"),
+        "id: ship\nname: Ship\ndescription: Ships it\ninputs:\n  note:\n    required: true\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: \"true\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workflows_dir.join("tag.yaml"),
+        "id: tag\nname: Tag\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: \"true\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workflows_dir.join("nameless.yaml"),
+        "id: nameless\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: \"true\"\n",
+    )
+    .unwrap();
+}
+
+/// The Workspace page lists the selected project's catalog, its own workflows beside Bruk's
+/// built-in ones, each saying whether it's switched off or held back. The workflow picked is
+/// kept for each project while the project still has it; otherwise the first that can start is
+/// selected (BRUK-220).
+#[test]
+fn the_workspace_lists_the_projects_catalog_and_marks_what_cant_start() {
+    use crate::workspace::{WorkspaceWorkflows, selected_project_workspace_workflows};
+
+    let temp = TempDir::new().unwrap();
+    let web = temp.path().join("web");
+    workspace_project(&web);
+    let api = temp.path().join("api");
+    std::fs::create_dir_all(&api).unwrap();
+    let mut s = state_for(&temp.path().join("factory.db"));
+    assert!(
+        s.as_mut()
+            .register_project_with_branch("api", &api.display().to_string(), "main")
+    );
+    let api_id = s.core.selected_project;
+    assert!(
+        s.as_mut()
+            .register_project_with_branch("web", &web.display().to_string(), "main")
+    );
+    let web_id = s.core.selected_project;
+    let listed = |s: &AppState| {
+        selected_project_workspace_workflows(&s.core, &s.settings, &s.workflows, &s.workspace)
+    };
+
+    let picker = listed(&s);
+    let ids: Vec<&str> = picker
+        .workflows
+        .iter()
+        .map(|workflow| workflow.entry.id.as_str())
+        .collect();
+    assert_eq!(ids, ["fix-issue", "review-pr", "ship", "tag"]);
+    let find = |picker: &WorkspaceWorkflows, id: &str| {
+        picker
+            .workflows
+            .iter()
+            .find(|workflow| workflow.entry.id == id)
+            .cloned()
+            .unwrap()
+    };
+    let ship = find(&picker, "ship");
+    assert_eq!(ship.entry.name, "Ship");
+    assert_eq!(ship.entry.description, "Ships it");
+    assert_eq!(ship.entry.origin_badge().as_deref(), Some("Project"));
+    assert!(ship.can_start());
+    // Bruk's built-in workflows run agents, and none is added, so they're held back.
+    let fix = find(&picker, "fix-issue");
+    assert_eq!(fix.entry.origin_badge().as_deref(), Some("Built-in"));
+    assert_eq!(fix.hold.as_ref().map(|hold| hold.label()), Some("Frozen"));
+    assert!(!fix.switched_off);
+    assert!(!fix.can_start());
+    // The first that can start is selected, and the file that didn't load is named.
+    assert_eq!(picker.selected.as_deref(), Some("ship"));
+    assert_eq!(
+        picker.unloaded_notice().as_deref(),
+        Some(
+            "1 definition didn't load into this project's catalog: .agents/bruk/workflows/nameless.yaml. The Workflows page says why."
+        )
+    );
+    assert_eq!(picker.nothing_to_run_notice(), None);
+
+    // Switched off in Project Settings › Workflows, Tag says so, and stays selected once picked.
+    s.settings
+        .project_settings
+        .get_mut("web")
+        .unwrap()
+        .workflows
+        .iter_mut()
+        .find(|workflow| workflow.name == "Tag")
+        .unwrap()
+        .enabled = false;
+    s.workspace
+        .selected_workflows
+        .insert("web".to_owned(), "tag".to_owned());
+    let picker = listed(&s);
+    let tag = picker.selected_workflow().unwrap();
+    assert_eq!(tag.entry.id, "tag");
+    assert!(tag.switched_off);
+    assert_eq!(tag.hold, None);
+    assert!(!tag.can_start());
+    assert_eq!(
+        tag.switched_off_message().as_deref(),
+        Some(
+            "'Tag' is switched off. Switch it on in Project Settings \u{203a} Workflows to run it."
+        )
+    );
+
+    // Another project lists its own catalog: api has only the built-in workflows, neither of
+    // which can start, so the first is selected and the page says nothing can run.
+    s.core.selected_project = api_id;
+    let picker = listed(&s);
+    let ids: Vec<&str> = picker
+        .workflows
+        .iter()
+        .map(|workflow| workflow.entry.id.as_str())
+        .collect();
+    assert_eq!(ids, ["fix-issue", "review-pr"]);
+    assert_eq!(picker.selected.as_deref(), Some("fix-issue"));
+    assert_eq!(picker.unloaded_notice(), None);
+    assert_eq!(
+        picker.nothing_to_run_notice().as_deref(),
+        Some(
+            "None of this project's workflows can start a run now: each is switched off or held back."
+        )
+    );
+
+    // Back on web, its pick stands, until the catalog no longer has it.
+    s.core.selected_project = web_id;
+    assert_eq!(listed(&s).selected.as_deref(), Some("tag"));
+    std::fs::remove_file(web.join(".agents/bruk/workflows/tag.yaml")).unwrap();
+    s.workflows
+        .reload_catalog_for_project(&s.core, &mut s.settings, "web");
+    assert_eq!(listed(&s).selected.as_deref(), Some("ship"));
+
+    // A project without workflows says so.
+    assert_eq!(
+        WorkspaceWorkflows::default()
+            .nothing_to_run_notice()
+            .as_deref(),
+        Some("This project has no workflows. Add one on the Workflows page to run it here.")
+    );
+}
+
+/// Run… on the Workspace page is for the workflow selected there: picking another closes it, and
+/// so does opening Run… for another workflow elsewhere, which takes its form (BRUK-220).
+#[test]
+fn run_on_the_workspace_is_for_the_workflow_selected_there() {
+    let temp = TempDir::new().unwrap();
+    let web = temp.path().join("web");
+    workspace_project(&web);
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let state = state_for(&temp.path().join("factory.db"));
+    update_app_state(|s| {
+        s.set(state);
+        assert!(s.register_project_with_branch("web", &web.display().to_string(), "main"));
+    });
+
+    crate::open_workspace_run_form("tag");
+    assert!(crate::workspace_run_open("tag"));
+    assert_eq!(
+        crate::workspace_workflows().selected.as_deref(),
+        Some("tag")
+    );
+    assert_eq!(crate::run_form_missing("tag"), Vec::<String>::new());
+
+    // Picking it again keeps Run… open; picking another closes it.
+    crate::select_workspace_workflow("tag");
+    assert!(crate::workspace_run_open("tag"));
+    crate::select_workspace_workflow("ship");
+    assert_eq!(
+        crate::workspace_workflows().selected.as_deref(),
+        Some("ship")
+    );
+    assert!(!crate::workspace_run_open("ship"));
+    crate::open_workspace_run_form("ship");
+    assert_eq!(crate::run_form_missing("ship"), ["note"]);
+
+    // Run… opened on the Workflows page for another workflow takes the form.
+    crate::open_workflows_run_form("tag");
+    assert!(!crate::workspace_run_open("ship"));
+    crate::open_workspace_run_form("ship");
+    assert!(crate::workspace_run_open("ship"));
+    crate::close_workspace_run_form();
+    assert!(!crate::workspace_run_open("ship"));
+}
+
 #[test]
 fn a_run_bruk_quits_during_is_recorded_as_stopped_with_what_it_had_done() {
     use factory_workflows::RunStepStatus;

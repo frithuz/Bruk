@@ -1,10 +1,11 @@
-//! Run…: the form a run of a workflow starts from, on the Workflows page and in the workflow
-//! editor. There's one way to run a workflow: its inputs say what it needs, and it runs once
-//! they're given, by a person here or by intake for an issue. The form asks for each input: a text
-//! box for a text input, its default filled in and a required one marked, and a pick of the
-//! project's issues for an input of type `issue`. Start waits until every required input without
-//! a default has a value. The run takes its issue's title when it has one, else its workflow's
-//! name. A workflow switched off in Project Settings › Workflows starts no run.
+//! Run…: the form a run of a workflow starts from, on the Workflows page, in the workflow
+//! editor and on the Workspace page. There's one way to run a workflow: its inputs say what it
+//! needs, and it runs once they're given, by a person here or by intake for an issue. The form
+//! asks for each input: a text box for a text input, its default filled in and a required one
+//! marked, and a pick of the project's issues for an input of type `issue`. Start waits until
+//! every required input without a default has a value. The run takes its issue's title when it
+//! has one, else its workflow's name. A workflow switched off in Project Settings › Workflows
+//! starts no run.
 
 use std::collections::BTreeMap;
 
@@ -20,6 +21,7 @@ use crate::state::{Core, core};
 use crate::work_queue::queues;
 use crate::workflow_editor::workflow_editors;
 use crate::workflows_overview::workflows;
+use crate::workspace::workspace;
 
 /// How many of the project's issues the issue pick lists at once.
 const ISSUES_LISTED: usize = 8;
@@ -178,7 +180,10 @@ fn missing_inputs(inputs: &[WorkflowInputSpec], values: &BTreeMap<String, String
 
 /// Whether `entry`'s workflow is switched off in the project's `settings`: off when its switch
 /// is, or, for one the settings don't list yet, when it's a draft.
-fn entry_switched_off(settings: &ProjectSettings, entry: &WorkflowOverviewEntry) -> bool {
+pub(crate) fn entry_switched_off(
+    settings: &ProjectSettings,
+    entry: &WorkflowOverviewEntry,
+) -> bool {
     settings
         .workflow_switched_on(&entry.name)
         .map_or(entry.is_draft, |on| !on)
@@ -290,5 +295,6 @@ fn close_run_forms() {
     batch(|| {
         workflows().update(|workflows| workflows.workflows_run_open = false);
         workflow_editors().update(|editors| editors.workflow_editor_run_open = false);
+        workspace().update(|workspace| workspace.run_open = false);
     });
 }

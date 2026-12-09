@@ -341,8 +341,9 @@ pub use workflows_overview::{
     workflows_search, workflows_sort,
 };
 pub use workspace::{
-    advance_selected_run, approve_selected_run_step, cancel_selected_run, launch_run, run_by_id,
-    run_ids_for_selected_project, select_run, select_workflow, selected_run, selected_run_id,
-    selected_workflow, selected_workflow_id, workflow_by_id, workflow_ids,
+    WorkspaceWorkflow, WorkspaceWorkflows, advance_selected_run, approve_selected_run_step,
+    cancel_selected_run, close_workspace_run_form, open_workspace_run_form, run_by_id,
+    run_ids_for_selected_project, select_run, select_workspace_workflow, selected_run,
+    selected_run_id, workspace_run_open, workspace_workflows,
 };
 pub use workspace_read::watch_window_for_module_views;

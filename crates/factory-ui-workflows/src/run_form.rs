@@ -1,5 +1,5 @@
 //! Run…: the form a run of a workflow starts from, built from the workflow's inputs, on the
-//! Workflows page and in the workflow editor.
+//! Workflows page, in the workflow editor and on the project Workspace page.
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
@@ -15,7 +15,7 @@ use factory_workflows::WorkflowInputSpec;
 /// `on_cancel` closes it. Its test ids start with `prefix`: `<prefix>-run-card`,
 /// `<prefix>-run-input-<name>`, `<prefix>-run-issue-search-<name>`,
 /// `<prefix>-run-issue-<name>-<number>` and `<prefix>-run-start`.
-pub(crate) fn run_form_card(
+pub fn run_form_card(
     prefix: &'static str,
     workflow_id: &str,
     workflow_name: &str,

@@ -197,7 +197,7 @@ fn registers_project_in_sqlite_and_reloads_on_restart() {
     // A project opens on its Work queue, or on its Workspace page in builds with that flag.
     if Flag::WorkspacePage.enabled() {
         reopened.wait_for("/workspace/billing-api").unwrap();
-        assert!(reopened.screen().shows("Feature Implementation"));
+        assert!(reopened.screen().shows("Fix issue"));
     } else {
         reopened
             .wait_for("billing-api · No issue source connected")

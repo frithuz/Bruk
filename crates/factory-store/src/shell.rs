@@ -311,6 +311,10 @@ pub fn open_run_history_for_project(project_id: ProjectId) {
         core().update(|core| {
             shell().update(|shell| {
                 workspace().update(|workspace| {
+                    // Run… on the Workspace page is for the project it was opened on.
+                    if core.selected_project != Some(project_id) {
+                        workspace.run_open = false;
+                    }
                     core.selected_project = Some(project_id);
                     shell.expanded_projects.insert(project_id);
                     shell.active_view = ActiveView::Workspace;

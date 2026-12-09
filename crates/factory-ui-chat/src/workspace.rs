@@ -1,21 +1,21 @@
-//! Project workflow workspace: workflow selector, task launcher, run history, and step inspector.
+//! Project workflow workspace: the project's workflows, Run… for the selected one, run history,
+//! and step inspector.
 
-use factory_types::{RunId, RunStatus, StepRunStatus, WorkflowId};
-use nsh_base::{button, input, theme};
+use factory_types::{RunId, RunStatus, StepRunStatus};
+use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use factory_store as store;
 use factory_ui_kit::palette;
+use factory_ui_workflows::held_back::{
+    held_back_banner, held_back_pill, notice_banner, state_pill,
+};
+use factory_ui_workflows::run_form::run_form_card;
+
+/// How tall the run history and inspector are, under the project's workflows.
+const RUNS_HEIGHT: f32 = 440.0;
 
 pub fn workflow_workspace() -> impl IntoElement {
-    let task_prompt = signal(String::new());
-    let submit_run = move || {
-        let prompt = task_prompt.get_untracked();
-        if store::launch_run(&prompt) {
-            task_prompt.set(String::new());
-        }
-    };
-
     view()
         .flex_1()
         .bg(palette::canvas_bg())
@@ -63,21 +63,21 @@ pub fn workflow_workspace() -> impl IntoElement {
         ))
         .child(when(
             || store::selected_project().is_some(),
-            move || {
-                view()
-                    .flex_1()
-                    .p(px(18.0))
-                    .gap(px(14.0))
-                    .child(workflow_selector_card())
-                    .child(launch_bar(task_prompt, submit_run))
-                    .child(
-                        view()
-                            .flex_1()
-                            .flex_row()
-                            .gap(px(14.0))
-                            .child(runs_list_panel())
-                            .child(run_inspector_panel()),
-                    )
+            || {
+                scroll().flex_1().child(
+                    view()
+                        .p(px(18.0))
+                        .gap(px(14.0))
+                        .child(workflow_selector_card())
+                        .child(
+                            view()
+                                .h(px(RUNS_HEIGHT))
+                                .flex_row()
+                                .gap(px(14.0))
+                                .child(runs_list_panel())
+                                .child(run_inspector_panel()),
+                        ),
+                )
             },
         ))
 }
@@ -142,116 +142,182 @@ fn workflow_selector_card() -> impl IntoElement {
                         ),
                 ),
         )
-        .child(view().flex_row().items_center().gap(px(8.0)).child(each(
-            store::workflow_ids,
-            |id: &WorkflowId| *id,
-            |id, _| workflow_pill(id.get_untracked()),
-        )))
-        .child(
-            text(move || {
-                store::selected_workflow()
-                    .map(|w| {
-                        let steps = w
-                            .steps
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| format!("{}. {} ({})", i + 1, s.name, s.kind.label()))
-                            .collect::<Vec<_>>()
-                            .join("  →  ");
-                        format!("{} — {}", w.description, steps)
-                    })
-                    .unwrap_or_default()
-            })
-            .text_size(px(12.0))
-            .text_color(palette::text_muted()),
-        )
+        .child(dynamic(workflow_picker))
 }
 
-fn workflow_pill(id: WorkflowId) -> impl IntoElement {
-    let is_selected = move || store::selected_workflow_id() == Some(id);
-    button()
-        .on_press(move || store::select_workflow(id))
-        .px(px(11.0))
-        .py(px(6.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || {
-            if is_selected() {
-                palette::nav_active_bg()
-            } else {
-                palette::border_color()
-            }
-        })
-        .bg(move || {
-            if is_selected() {
-                palette::nav_active_bg()
-            } else {
-                palette::control_bg()
-            }
-        })
-        .active(|s| s.opacity(0.8))
-        .child(
-            text(move || {
-                store::workflow_by_id(id)
-                    .map(|w| w.name)
-                    .unwrap_or_default()
-            })
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || {
-                if is_selected() {
-                    palette::nav_active_fg()
-                } else {
-                    palette::text_primary()
-                }
-            }),
-        )
+/// The selected project's workflows, from its catalog, each marked when it's switched off or held
+/// back, and the selected one's Run…, with notices for definitions that didn't load and for a
+/// project with nothing that can run.
+fn workflow_picker() -> AnyElement {
+    let picker = store::workspace_workflows();
+    let mut body = view().gap(px(10.0));
+    if let Some(message) = picker.unloaded_notice() {
+        body = body.child(notice_banner(
+            "workspace-unloaded-banner",
+            "Didn't load",
+            message,
+        ));
+    }
+    if let Some(message) = picker.nothing_to_run_notice() {
+        body = body.child(notice_banner(
+            "workspace-nothing-to-run-banner",
+            "Nothing to run",
+            message,
+        ));
+    }
+    if !picker.workflows.is_empty() {
+        let mut list = view().flex_row().flex_wrap().items_start().gap(px(8.0));
+        for workflow in &picker.workflows {
+            let selected = picker.selected.as_deref() == Some(workflow.entry.id.as_str());
+            list = list.child(workflow_card(workflow, selected));
+        }
+        body = body.child(list);
+    }
+    if let Some(workflow) = picker.selected_workflow() {
+        body = body.child(selected_workflow_launcher(workflow));
+    }
+    body.into_element()
 }
 
-fn launch_bar(
-    task_prompt: Signal<String>,
-    submit_run: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    view()
+/// A workflow of the project's catalog: its name, where it comes from, whether it's switched off
+/// or held back, and its description. Pressing it selects it. Its test id is
+/// `workspace-workflow-<id>`, its pills' `-off` and `-held` after it.
+fn workflow_card(workflow: &store::WorkspaceWorkflow, selected: bool) -> impl IntoElement + use<> {
+    let entry = &workflow.entry;
+    let test_id = format!("workspace-workflow-{}", entry.id);
+    let mut title = view()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(6.0))
         .child(
-            input()
-                .value(move || task_prompt.get())
-                .on_change(move |value: &str| task_prompt.set(value.to_owned()))
-                .on_submit(move |_: &str| submit_run())
-                .placeholder("Describe work for the AI workflow to execute...")
-                .flex_1()
-                .px(px(12.0))
-                .py(px(8.0))
+            text(entry.name.clone())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        );
+    if let Some(badge) = entry.origin_badge() {
+        title = title.child(
+            view()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(4.5))
                 .border_1()
                 .border_color(palette::border_color())
-                .bg(palette::card_bg())
-                .rounded(px(8.0))
-                .text_color(palette::text_primary()),
-        )
-        .child(
-            button()
-                .disabled(move || {
-                    task_prompt.with(|prompt| prompt.trim().is_empty())
-                        || store::selected_project_id().is_none()
-                        || store::selected_workflow_id().is_none()
-                })
-                .on_press(submit_run)
-                .px(px(14.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
-                .bg(palette::nav_active_bg())
-                .active(|s| s.opacity(0.8))
-                .disabled_style(|s| s.opacity(0.4))
+                .bg(palette::card_inset_bg())
                 .child(
-                    text("Run Workflow")
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::nav_active_fg()),
+                    text(badge)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_secondary()),
                 ),
+        );
+    }
+    if workflow.switched_off {
+        title = title.child(state_pill(&format!("{test_id}-off"), "Off"));
+    }
+    if let Some(hold) = &workflow.hold {
+        title = title.child(held_back_pill(&format!("{test_id}-held"), hold));
+    }
+    let id = entry.id.clone();
+    button()
+        .test_id(&test_id)
+        .accessibility_label(format!("Select workflow {}", entry.name))
+        .on_press(move || store::select_workspace_workflow(&id))
+        .w(px(250.0))
+        .p(px(10.0))
+        .gap(px(4.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(if selected {
+            palette::card_selected_border()
+        } else {
+            palette::border_color()
+        })
+        .bg(if selected {
+            palette::card_selected_bg()
+        } else {
+            palette::card_inset_bg()
+        })
+        .hover(move |s| {
+            if selected {
+                s
+            } else {
+                s.bg(palette::subtle_surface_bg())
+            }
+        })
+        .active(|s| s.opacity(0.85))
+        .child(title)
+        .child(
+            text(entry.description.clone())
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
         )
+}
+
+/// The selected workflow's Run…: a button that opens the form its inputs make, which waits while
+/// the workflow is switched off or held back, saying why (`workspace-run`, `workspace-run-card`,
+/// `workspace-off-banner`, `workspace-held-banner`).
+fn selected_workflow_launcher(workflow: &store::WorkspaceWorkflow) -> impl IntoElement + use<> {
+    let entry = &workflow.entry;
+    let blocked = !workflow.can_start();
+    let run_open = store::workspace_run_open(&entry.id);
+    let run_id = entry.id.clone();
+    let mut launcher = view().gap(px(10.0)).child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                text(entry.name.clone())
+                    .flex_1()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary()),
+            )
+            .child(
+                button()
+                    .test_id("workspace-run")
+                    .accessibility_label("Run…")
+                    .disabled(blocked)
+                    .disabled_style(|s| s.opacity(0.45))
+                    .on_press(move || {
+                        if run_open {
+                            store::close_workspace_run_form();
+                        } else {
+                            store::open_workspace_run_form(&run_id);
+                        }
+                    })
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(palette::nav_active_bg())
+                    .active(|s| s.opacity(0.8))
+                    .child(
+                        text("Run…")
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::nav_active_fg()),
+                    ),
+            ),
+    );
+    if let Some(message) = workflow.switched_off_message() {
+        launcher = launcher.child(notice_banner("workspace-off-banner", "Off", message));
+    }
+    if let Some(hold) = &workflow.hold {
+        launcher = launcher.child(held_back_banner("workspace", hold, None));
+    }
+    if run_open {
+        launcher = launcher.child(run_form_card(
+            "workspace",
+            &entry.id,
+            &entry.name,
+            blocked,
+            store::close_workspace_run_form,
+        ));
+    }
+    launcher
 }
 
 fn runs_list_panel() -> impl IntoElement {
@@ -276,7 +342,7 @@ fn runs_list_panel() -> impl IntoElement {
                     .child(when(
                         || store::run_ids_for_selected_project().is_empty(),
                         || {
-                            text("No runs yet. Enter a task above and press Run Workflow.")
+                            text("No runs yet.")
                                 .text_size(px(12.0))
                                 .text_color(palette::text_muted())
                         },

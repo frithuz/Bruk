@@ -447,7 +447,6 @@ impl AppState {
 
         let factory = FactoryState::with_projects(projects);
         let selected_project = factory.projects().first().map(|project| project.id);
-        let selected_workflow = factory.workflows().first().map(|workflow| workflow.id);
         let mut expanded_projects = BTreeSet::new();
         if let Some(pid) = selected_project {
             expanded_projects.insert(pid);
@@ -774,10 +773,7 @@ impl AppState {
                 create_in_progress: false,
                 registration_error,
             },
-            workspace: Workspace {
-                selected_workflow,
-                selected_run: None,
-            },
+            workspace: Workspace::default(),
             run_views: RunViews {
                 workflow_runs_detail,
                 active_workflow_run_key,

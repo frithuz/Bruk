@@ -175,6 +175,10 @@ pub fn select_project(id: ProjectId) {
             shell().update(|shell| {
                 workspace().update(|workspace| {
                     queues().update(|queues| {
+                        // Run… on the Workspace page is for the project it was opened on.
+                        if core.selected_project != Some(id) {
+                            workspace.run_open = false;
+                        }
                         core.selected_project = Some(id);
                         shell.expanded_projects.insert(id);
                         shell.active_view = ActiveView::Workspace;
@@ -329,6 +333,7 @@ impl AppStateMut<'_> {
                 self.core.selected_project = Some(id);
                 self.shell.expanded_projects.insert(id);
                 self.workspace.selected_run = None;
+                self.workspace.run_open = false;
                 self.queues.work_queue_selected_issue = None;
                 self.workflows.workflows_selected_id = None;
                 self.queues
@@ -385,6 +390,7 @@ impl AppStateMut<'_> {
         self.queues.work_queues.remove(name);
         self.workflows.catalogs.remove(name);
         self.workflows.workflows_overviews.remove(name);
+        self.workspace.selected_workflows.remove(name);
         self.editors
             .workflow_editors
             .retain(|(project, _), _| project != name);
@@ -500,6 +506,7 @@ pub fn remove_project(id: ProjectId) {
         s.chats.chat_selected.remove(&id);
         if s.core.selected_project == Some(id) {
             s.core.selected_project = s.core.factory.projects().first().map(|p| p.id);
+            s.workspace.run_open = false;
             s.workspace.selected_run = s
                 .core
                 .selected_project

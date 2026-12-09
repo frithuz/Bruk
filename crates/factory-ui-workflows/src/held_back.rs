@@ -11,7 +11,7 @@ use factory_ui_kit::{icons, palette};
 /// agent, Settings › Modules, or the agent's page) and `note` under the message. Its parts'
 /// test ids start with `prefix`: `<prefix>-held-banner`, `<prefix>-held-state`,
 /// `<prefix>-held-message`, and `<prefix>-held-add-agent`, `-open-modules` or `-open-agent`.
-pub(crate) fn held_back_banner(
+pub fn held_back_banner(
     prefix: &str,
     hold: &store::WorkflowHold,
     note: Option<String>,
@@ -102,11 +102,7 @@ pub(crate) fn held_back_banner(
 /// than its being held back: it's switched off, or an issue can't run it. `label` names the
 /// state (`"Off"`), `message` says why and what lets it run. Its test ids are `test_id` and
 /// `<test_id>-message`.
-pub(crate) fn notice_banner(
-    test_id: &str,
-    label: &str,
-    message: String,
-) -> impl IntoElement + use<> {
+pub fn notice_banner(test_id: &str, label: &str, message: String) -> impl IntoElement + use<> {
     view()
         .test_id(test_id)
         .gap(px(7.0))
@@ -139,7 +135,7 @@ pub(crate) fn notice_banner(
 }
 
 /// A small pill naming a state a workflow is in, as [`held_back_pill`] does: `"Off"`.
-pub(crate) fn state_pill(test_id: &str, label: &str) -> impl IntoElement + use<> {
+pub fn state_pill(test_id: &str, label: &str) -> impl IntoElement + use<> {
     view()
         .test_id(test_id)
         .flex_row()
@@ -160,10 +156,7 @@ pub(crate) fn state_pill(test_id: &str, label: &str) -> impl IntoElement + use<>
 }
 
 /// A small pill naming the state a held-back workflow is in: `"Frozen"`, `"Needs sign-in"`.
-pub(crate) fn held_back_pill(
-    test_id: &str,
-    hold: &store::WorkflowHold,
-) -> impl IntoElement + use<> {
+pub fn held_back_pill(test_id: &str, hold: &store::WorkflowHold) -> impl IntoElement + use<> {
     view()
         .test_id(test_id)
         .flex_row()
