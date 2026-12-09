@@ -43,6 +43,17 @@ use nsh_updater::{
 
 mod signer;
 
+/// The hosts update checks and downloads reach when `nsh.json`'s `updater.github` names the
+/// release source, as it does for Bruk: `github.com` for `releases/latest/download/…`, and the
+/// storage GitHub redirects release assets to. Bruk's Internet Access Policy
+/// (`assets/InternetAccessPolicy.plist`) has to name each one, which `factory-app`'s
+/// `tests/internet_access_policy.rs` checks.
+pub const NETWORK_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
 /// Maximum manifest size accepted over HTTP (1 MiB, matching `nsh-core`).
 const MAX_MANIFEST_BYTES: usize = 1 << 20;
 /// Maximum detached signature size accepted over HTTP (64 KiB).
@@ -1481,6 +1492,20 @@ mod tests {
                 .as_deref()
                 .is_some_and(|msg| msg.contains("/Applications"))
         );
+    }
+
+    /// The manifest of a `github` release source is on `github.com`, the first of the hosts the
+    /// Internet Access Policy has to name for the updater.
+    #[test]
+    fn a_github_release_source_checks_a_network_host() {
+        let config = Config::parse(&shipped_config_json("0.2.0", true)).unwrap();
+        let url = config.manifest_url();
+        let host = url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap();
+        assert_eq!(host, "github.com");
+        assert!(NETWORK_HOSTS.contains(&host));
     }
 
     #[test]

@@ -319,6 +319,9 @@ jobs:
           # Drop the pre-signing ad-hoc archive created by `nsh package`; we re-archive
           # Bruk.app below after applying Assets.car, Developer ID signing, and stapling.
           rm -f .nsh/out/*.tar.gz
+          # Little Snitch reads Contents/Resources/InternetAccessPolicy.plist, which has to be in
+          # the bundle before it's signed.
+          bash scripts/add-internet-access-policy.sh ".nsh/out/Bruk.app"
           # Cargo doesn't strip release builds while Rust 1.100's rust-objcopy can't run (see
           # .cargo/config.toml), so the app's executable is stripped here, before it's signed.
           bash scripts/strip-macos-app.sh ".nsh/out/Bruk.app"
@@ -413,6 +416,8 @@ jobs:
 
           codesign --verify --deep --strict --verbose=2 -R="$requirement" ".nsh/out/Bruk.app"
           codesign --display --verbose=2 --entitlements - ".nsh/out/Bruk.app"
+          # The signature just verified covers the Internet Access Policy Little Snitch shows.
+          plutil -lint ".nsh/out/Bruk.app/Contents/Resources/InternetAccessPolicy.plist"
 
       - name: Create and sign DMG
         env:

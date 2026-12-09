@@ -72,6 +72,20 @@ packaging tasks and the release workflow strip the app's executable with Xcode's
 before it's signed, and fail if it still has debug map entries (`scripts/strip-macos-app.sh`).
 After the move, drop that setting.
 
+## Internet Access Policy
+
+`assets/InternetAccessPolicy.plist` is the Internet Access Policy Little Snitch shows for Bruk's
+connections: why Bruk makes each one and what denying it costs. The packaging tasks and the release
+workflow copy it to `Bruk.app/Contents/Resources` before the bundle is signed
+(`scripts/add-internet-access-policy.sh`). Little Snitch only reads the policy of an app with an
+Apple-issued signature, so a local build, signed ad hoc or with the self-signed "Bruk Local Dev"
+certificate, doesn't show it: check it on a prerelease or an Apple Development build.
+
+A host added to a built-in module's network capability, or to the updater's `NETWORK_HOSTS`, needs
+an entry in the policy, and a host they drop needs its entry removed. `pnpm exec cargo test -p
+factory-app --test internet_access_policy` fails until the two agree. The agents, git and gh run as
+programs of their own, so their connections aren't Bruk's and the policy doesn't list them.
+
 ## Licenses
 
 `factory-licenses`' build script makes the notices Bruk › Licenses… shows and `<binary> license`
