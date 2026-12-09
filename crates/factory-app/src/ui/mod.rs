@@ -10,7 +10,7 @@ pub(crate) use factory_ui_ops::{
 };
 pub(crate) use factory_ui_preferences::preferences;
 pub(crate) use factory_ui_workflows::{
-    project_settings, work_queue, workflow_editor, workflow_run, workflows,
+    project_settings, runs, work_queue, workflow_editor, workflow_run, workflows,
 };
 
 use factory_config::PreferencesTab;
@@ -184,6 +184,7 @@ fn header_title_block() -> impl IntoElement {
                 ActiveView::Workspace => store::selected_project()
                     .map(|p| p.name)
                     .unwrap_or_else(|| "Workspace".to_owned()),
+                ActiveView::RunHistory => "Run history".to_owned(),
             })
             .text_size(px(14.5))
             .font_weight(FontWeight::SEMIBOLD)
@@ -256,6 +257,13 @@ fn header_title_block() -> impl IntoElement {
                 ActiveView::Workspace => store::selected_project()
                     .map(|p| format!("{} · {}", p.default_branch, p.root_path.display()))
                     .unwrap_or_else(|| "Select a project to run workflows".to_owned()),
+                ActiveView::RunHistory => {
+                    if store::selected_project().is_some() {
+                        store::runs_page().header_subtitle()
+                    } else {
+                        "No project selected".to_owned()
+                    }
+                }
             })
             .text_size(px(11.5))
             .text_color(palette::text_muted()),
@@ -1498,10 +1506,17 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                 )
         })
         .child({
+            let is_run_history_active = move || {
+                store::active_view() == ActiveView::RunHistory
+                    && store::selected_project_id() == Some(id)
+            };
             let run_history_test_id = format!("sidebar-run-history-{id}");
             button()
                 .test_id(&run_history_test_id)
-                .accessibility_label("Run history")
+                .accessibility_label(move || {
+                    let name = store::project_by_id(id).map(|p| p.name).unwrap_or_default();
+                    Some(SharedString::from(format!("Run history for {name}")))
+                })
                 .on_press(move || store::open_run_history_for_project(id))
                 .rounded(px(6.5))
                 .hover(|s| s.bg(palette::sidebar_hover_bg()))
@@ -1514,27 +1529,90 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                         .gap(px(6.0))
                         .px(px(9.0))
                         .py(px(5.0))
+                        .rounded(px(6.5))
+                        .bg(move || {
+                            if is_run_history_active() {
+                                palette::nav_active_bg()
+                            } else {
+                                AdaptiveColor::TRANSPARENT
+                            }
+                        })
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(7.0))
-                                .child(icons::clock_progress(12.5, palette::text_muted()))
-                                .child(
-                                    text("Run history")
-                                        .text_size(px(12.0))
-                                        .text_color(palette::text_primary()),
-                                ),
+                                .child(icons::clock_progress(12.5, move || {
+                                    if is_run_history_active() {
+                                        palette::nav_active_fg()
+                                    } else {
+                                        palette::text_muted()
+                                    }
+                                }))
+                                .child(text("Run history").text_size(px(12.0)).text_color(
+                                    move || {
+                                        if is_run_history_active() {
+                                            palette::nav_active_fg()
+                                        } else {
+                                            palette::text_primary()
+                                        }
+                                    },
+                                )),
                         )
                         .child(
-                            text(move || {
-                                store::work_queue_for_project(id)
-                                    .total_run_count()
-                                    .to_string()
-                            })
-                            .text_size(px(11.0))
-                            .tabular_nums()
-                            .text_color(palette::text_muted()),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                // Runs held before a step (BRUK-105), as the Workflows row marks
+                                // them.
+                                .child(dynamic(move || {
+                                    let Some((state, count)) = store::held_runs_for_project(id)
+                                    else {
+                                        return view().into_element();
+                                    };
+                                    text(format!("{count} {}", state.label().to_lowercase()))
+                                        .test_id(&format!("sidebar-run-history-{id}-held"))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .tabular_nums()
+                                        .text_color(if is_run_history_active() {
+                                            palette::nav_active_fg()
+                                        } else {
+                                            palette::pill_warning_text()
+                                        })
+                                        .into_element()
+                                }))
+                                // Runs going, or waiting for approval, as the Chats row marks
+                                // chats running; else how many runs the project has had.
+                                .child(dynamic(move || {
+                                    let counts = store::run_counts_for_project(id);
+                                    if counts.running + counts.needs_approval > 0 {
+                                        return view()
+                                            .test_id(&format!("sidebar-run-history-{id}-running"))
+                                            .child(icons::status_running(
+                                                if is_run_history_active() {
+                                                    palette::nav_active_fg()
+                                                } else {
+                                                    palette::link_blue()
+                                                },
+                                            ))
+                                            .into_element();
+                                    }
+                                    text(
+                                        store::work_queue_for_project(id)
+                                            .total_run_count()
+                                            .to_string(),
+                                    )
+                                    .text_size(px(11.0))
+                                    .tabular_nums()
+                                    .text_color(if is_run_history_active() {
+                                        palette::nav_active_fg()
+                                    } else {
+                                        palette::text_muted()
+                                    })
+                                    .into_element()
+                                })),
                         ),
                 )
         })
@@ -1587,6 +1665,10 @@ fn content_pane() -> impl IntoElement {
                 .child(when(
                     || store::active_view() == ActiveView::Workspace,
                     workspace::workflow_workspace,
+                ))
+                .child(when(
+                    || store::active_view() == ActiveView::RunHistory,
+                    runs::run_history_view,
                 ))
                 .child(when(
                     || store::active_view() == ActiveView::RegisterProject,

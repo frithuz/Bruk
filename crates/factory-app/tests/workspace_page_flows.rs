@@ -764,14 +764,14 @@ fn demo_mode_sums_up_the_sample_project_on_its_workspace() {
         .unwrap();
 }
 
-/// Run › Run History (⌘Y) opens the Workspace page, which lists Demo Mode's sample workflows
-/// for the project, and Run… there starts one from its inputs as on the Workflows page.
+/// The Workspace page lists Demo Mode's sample workflows for the project, and Run… there starts
+/// one from its inputs as on the Workflows page.
 #[test]
-fn run_history_opens_the_workspace_where_a_workflow_starts_from_its_inputs() {
+fn the_workspace_starts_a_sample_workflow_from_its_inputs() {
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
 
-    app.press_key("mod+y").unwrap();
+    app.press("id:sidebar-project-1").unwrap();
     app.wait_for("Workflow runs").unwrap();
     app.wait_for("id:workspace-workflow-fix-issue").unwrap();
 
@@ -791,19 +791,28 @@ fn run_history_opens_the_workspace_where_a_workflow_starts_from_its_inputs() {
     assert!(!app.screen().matches("id:workspace-run-card").unwrap());
 }
 
+/// In Demo Mode, a project click opens its Workspace page, and its Run history row and Run › Run
+/// History (⌘Y) its Run history, where the sample project has no runs SQLite saved. The command
+/// palette offers Run History, and Preferences the Workspace as the landing view.
 #[test]
 fn projects_open_on_the_workspace_and_preferences_offer_it_as_the_landing_view() {
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
 
-    // A project click opens its Workspace page, and so does its Run history row.
     app.press("id:sidebar-project-1").unwrap();
     app.wait_for("Run inspector").unwrap();
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-empty").unwrap();
+    assert!(
+        app.screen()
+            .shows("No runs yet. Runs of this project's workflows show here as they start.")
+    );
+    assert!(!app.screen().matches("Run inspector").unwrap());
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("api-gateway · GitHub Issues · acme/api-gateway")
         .unwrap();
-    app.press("id:sidebar-run-history-1").unwrap();
-    app.wait_for("Run inspector").unwrap();
+    app.press_key("mod+y").unwrap();
+    app.wait_for("id:runs-empty").unwrap();
 
     // The command palette offers Run History.
     app.press_key("mod+k").unwrap();
@@ -818,4 +827,252 @@ fn projects_open_on_the_workspace_and_preferences_offer_it_as_the_landing_view()
     app.press("id:prefs-tab-general").unwrap();
     app.wait_for("Default landing view").unwrap();
     assert!(app.screen().shows("Workspace"));
+}
+
+/// Saves runs `numbers` of project `project`'s workflow Fix in the database at `db_path`, a minute
+/// apart: every third failed and the others done, and #12 worked on issue 12 on its own branch.
+fn save_ended_runs(
+    db_path: &Path,
+    project: &factory_types::Project,
+    numbers: std::ops::RangeInclusive<u32>,
+) {
+    let db = factory_core::ProjectDatabase::open(db_path).unwrap();
+    let day_ago = factory_core::current_unix_seconds() - 86_400;
+    for number in numbers {
+        let status = if number % 3 == 0 {
+            factory_core::RunExecutionState::Failed
+        } else {
+            factory_core::RunExecutionState::Succeeded
+        };
+        let mut view = factory_core::WorkflowRunViewData::empty(&project.name, "Fix");
+        view.run_number = number;
+        view.execution_state = status;
+        let started_at = day_ago + i64::from(number) * 60;
+        db.save_workflow_run(&factory_storage::PersistedWorkflowRun {
+            id: format!("run-fix-{number}"),
+            project_id: project.id,
+            project_name: project.name.clone(),
+            workflow_id: "fix".to_owned(),
+            workflow_name: "Fix".to_owned(),
+            run_number: number,
+            status,
+            provider: "Claude".to_owned(),
+            issue_number: (number == 12).then_some(12),
+            branch_name: if number == 12 {
+                "agent/issue-12".to_owned()
+            } else {
+                String::new()
+            },
+            total_tokens: 1_200,
+            total_cost_micros: 840_000,
+            duration_ms: 72_000,
+            summary: format!("Fixed thing {number}"),
+            view,
+            started_at,
+            finished_at: Some(started_at + 72),
+        })
+        .unwrap();
+    }
+}
+
+/// A project's Run history lists its runs 20 to a page, newest first, and moves among the pages;
+/// a run on any of them opens in the run view, and the page is kept for when the Run history
+/// opens again. Its runs narrow by status and search, it says when none is kept, and 50 to a page
+/// fit 45 runs on one (BRUK-218).
+#[test]
+fn the_run_history_pages_through_a_projects_runs_and_opens_any_of_them() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    std::fs::create_dir_all(&payments).unwrap();
+    let project = factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .register_project("payments", &payments, "main", "")
+        .unwrap();
+    save_ended_runs(&db_path, &project, 1..=45);
+    let mut app = start_with_db(db_path);
+
+    // Its Run history row opens it on the newest 20 of its 45 runs.
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("Showing 1\u{2013}20 of 45").unwrap();
+    assert!(app.screen().shows("payments \u{b7} 45 runs"));
+    assert!(
+        app.screen()
+            .matches("id:runs-row-45 >> text:Failed")
+            .unwrap()
+    );
+    assert!(app.screen().matches("id:runs-row-44 >> text:Done").unwrap());
+    assert!(app.screen().shows("Fixed thing 44"));
+    assert!(!app.screen().matches("id:runs-row-25").unwrap());
+    assert!(app.screen().matches("id:runs-pagination").unwrap());
+
+    // Next shows the next 20, and the third page the oldest 5.
+    app.press("id:runs-page-next").unwrap();
+    app.wait_for("Showing 21\u{2013}40 of 45").unwrap();
+    assert!(app.screen().matches("id:runs-row-25").unwrap());
+    assert!(!app.screen().matches("id:runs-row-45").unwrap());
+    app.press("id:runs-page-3").unwrap();
+    app.wait_for("Showing 41\u{2013}45 of 45").unwrap();
+    assert!(app.screen().matches("id:runs-row-5").unwrap());
+    assert!(!app.screen().matches("id:runs-row-6").unwrap());
+
+    // #2, on it, opens in the run view as SQLite saved it.
+    app.press("id:runs-row-2").unwrap();
+    app.wait_for("id:wf-run-state-pill").unwrap();
+    assert!(app.screen().shows("Run #2"));
+    assert!(!app.screen().matches("id:runs-page").unwrap());
+
+    // Back on the Run history, it's on the same page, and Previous goes back one.
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("Showing 41\u{2013}45 of 45").unwrap();
+    app.press("id:runs-page-previous").unwrap();
+    app.wait_for("Showing 21\u{2013}40 of 45").unwrap();
+
+    // Failed & stopped keeps every third run, from the first page, on one.
+    app.press("id:runs-filter-failed").unwrap();
+    app.wait_for("Showing 1\u{2013}15 of 15").unwrap();
+    assert!(app.screen().matches("id:runs-row-45").unwrap());
+    assert!(!app.screen().matches("id:runs-row-44").unwrap());
+    assert!(!app.screen().matches("id:runs-pagination").unwrap());
+    assert!(app.screen().matches("id:runs-clear-filters").unwrap());
+
+    // A search for issue 12 keeps its run, which says its issue and branch; it failed, so none is
+    // done.
+    app.press("id:runs-filter-all").unwrap();
+    app.type_text("id:runs-search", "#12").unwrap();
+    app.wait_for("Showing 1\u{2013}1 of 1").unwrap();
+    assert!(
+        app.screen()
+            .shows("Fix \u{b7} Issue #12 \u{b7} Branch agent/issue-12")
+    );
+    assert!(
+        app.screen()
+            .matches("id:runs-row-12 >> text:Failed")
+            .unwrap()
+    );
+    app.press("id:runs-filter-done").unwrap();
+    app.wait_for("id:runs-no-match").unwrap();
+    assert!(app.screen().shows("No runs match these filters."));
+    app.press("id:runs-no-match-clear").unwrap();
+    app.wait_for("Showing 1\u{2013}20 of 45").unwrap();
+    assert!(!app.screen().matches("id:runs-clear-filters").unwrap());
+
+    // 50 to a page fit all 45 on one.
+    app.press("id:runs-page-size").unwrap();
+    app.press("role:option[50 per page]").unwrap();
+    app.wait_for("Showing 1\u{2013}45 of 45").unwrap();
+    assert!(!app.screen().matches("id:runs-pagination").unwrap());
+}
+
+/// A project's Run history follows its runs as they go: one held before a step is listed and
+/// marked on its sidebar row, and one started is listed as running, marked on the row as well,
+/// then as done once it ends, without leaving the page. The Workspace page's All Runs opens it
+/// (BRUK-218).
+#[test]
+fn the_run_history_follows_runs_as_they_go_and_marks_held_ones() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    project_with_workflows(
+        &payments,
+        &[(
+            "slow.yaml",
+            "id: slow\nname: Slow\ndescription: Takes its time\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: sleep 3\n",
+        )],
+    );
+    save_held_run(&db_path, &payments);
+    let mut app = start_with_db(db_path);
+
+    // The held run is listed, kept among those active and marked on the sidebar row.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-runs-all").unwrap();
+    app.press("id:workspace-runs-all").unwrap();
+    app.wait_for("id:runs-row-1 >> text:Frozen").unwrap();
+    assert!(app.screen().shows("Stopped before step 'Plan'"));
+    assert!(
+        app.screen()
+            .matches("id:sidebar-run-history-1-held")
+            .unwrap()
+    );
+    app.press("id:runs-filter-active").unwrap();
+    app.wait_for("Showing 1\u{2013}1 of 1").unwrap();
+    app.press("id:runs-filter-done").unwrap();
+    app.wait_for("id:runs-no-match").unwrap();
+    app.press("id:runs-filter-all").unwrap();
+
+    // Slow, started, is listed as running and marked so on the row, then as done once it ends.
+    app.press("id:sidebar-project-1").unwrap();
+    run_from_workspace(&mut app, "slow", "Started run #2 (Slow)");
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-row-2 >> text:Running").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:sidebar-run-history-1-running")
+            .unwrap()
+    );
+    assert!(app.screen().shows("Showing 1\u{2013}2 of 2"));
+    app.wait_for_within(
+        "id:runs-row-2 >> text:Done",
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    app.wait_for_gone(
+        "id:sidebar-run-history-1-running",
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(app.screen().shows("Showing 1\u{2013}2 of 2"));
+    assert!(
+        app.screen()
+            .matches("id:runs-row-1 >> text:Frozen")
+            .unwrap()
+    );
+}
+
+/// On the Workflows page, a workflow's Recent runs each open the run pressed, an older one as well
+/// as its latest, and All Runs opens the project's Run history on that workflow's runs (BRUK-218).
+#[test]
+fn a_workflows_recent_runs_open_the_run_pressed_and_all_its_runs() {
+    let temp = TempDir::new().unwrap();
+    let payments = temp.path().join("payments");
+    project_with_workflows(
+        &payments,
+        &[(
+            "tag.yaml",
+            "id: tag\nname: Tag\ndescription: Tags a release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: echo tagged\n",
+        )],
+    );
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    register_project(&mut app, "payments", &payments);
+    app.press("role:button[Open Workspace]").unwrap();
+    app.wait_for("id:workspace-runs-empty").unwrap();
+    run_from_workspace(&mut app, "tag", "Completed 'Tag' (1 step)");
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-run-row-1 >> text:Done").unwrap();
+    run_from_workspace(&mut app, "tag", "Completed 'Tag' (1 step)");
+
+    // Tag's first run opens, though its run view showed its second.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-tag").unwrap();
+    app.press("id:wfo-row-tag").unwrap();
+    app.wait_for("id:wfo-recent-run-1").unwrap();
+    app.press("id:wfo-recent-run-1").unwrap();
+    app.wait_for("id:wf-run-state-pill").unwrap();
+    assert!(app.screen().shows("Run #1"));
+    assert!(!app.screen().shows("Run #2"));
+
+    // All Runs opens the Run history on Tag's runs.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.press("id:wfo-row-tag").unwrap();
+    app.wait_for("id:wfo-recent-runs-all").unwrap();
+    app.press("id:wfo-recent-runs-all").unwrap();
+    app.wait_for("Showing 1\u{2013}2 of 2").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:runs-workflow-select >> text:Tag")
+            .unwrap()
+    );
+    assert!(app.screen().matches("id:runs-clear-filters").unwrap());
+    assert!(app.screen().matches("id:runs-row-2").unwrap());
+    assert!(app.screen().matches("id:runs-row-1").unwrap());
 }

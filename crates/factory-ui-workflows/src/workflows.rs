@@ -1727,17 +1727,46 @@ fn meta_kv_row(label: &'static str, value: String) -> impl IntoElement {
         )
 }
 
+/// The workflow's latest runs, each opening the run pressed (`wfo-recent-run-<number>`), and
+/// All Runs, which opens the project's Run history on this workflow's runs
+/// (`wfo-recent-runs-all`; not in Demo Mode, whose sample runs aren't saved).
 fn inspector_recent_runs_section(workflow: &WorkflowOverviewEntry) -> impl IntoElement {
+    let workflow_id = workflow.id.clone();
     let mut section = view()
         .pt(px(12.0))
         .border_t_1()
         .border_color(palette::divider_color())
         .gap(px(6.5))
         .child(
-            text("Recent runs")
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_muted()),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text("Recent runs")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_muted()),
+                )
+                .child(when(
+                    || !store::demo_mode(),
+                    move || {
+                        let workflow_id = workflow_id.clone();
+                        button()
+                            .test_id("wfo-recent-runs-all")
+                            .accessibility_label("All runs of this workflow")
+                            .on_press(move || store::open_run_history_for_workflow(&workflow_id))
+                            .hover(|s| s.opacity(0.8))
+                            .active(|s| s.opacity(0.65))
+                            .child(
+                                text("All Runs")
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::link_blue()),
+                            )
+                    },
+                )),
         );
 
     if workflow.recent_runs.is_empty() {
@@ -1764,8 +1793,11 @@ fn inspector_recent_runs_section(workflow: &WorkflowOverviewEntry) -> impl IntoE
     section
 }
 
+/// One of the workflow's latest runs. Pressing it opens that run (BRUK-218); a sample run of Demo
+/// Mode, which has no id, opens the workflow's latest.
 fn recent_run_row(workflow_name: &str, run: &WorkflowRecentRun) -> impl IntoElement {
     let wf_name = workflow_name.to_owned();
+    let run_id = run.run_id.clone();
     let run_test_id = format!("wfo-recent-run-{}", run.run_number);
     let status_color = match run.status {
         RecentRunStatus::Running => palette::link_blue(),
@@ -1782,7 +1814,13 @@ fn recent_run_row(workflow_name: &str, run: &WorkflowRecentRun) -> impl IntoElem
     button()
         .test_id(&run_test_id)
         .accessibility_label(format!("Open run #{} {}", run.run_number, run.summary))
-        .on_press(move || store::open_workflow_run_from_overview(&wf_name))
+        .on_press(move || {
+            if run_id.is_empty() {
+                store::open_workflow_run_from_overview(&wf_name);
+            } else {
+                store::open_workflow_run_by_id(&run_id);
+            }
+        })
         .rounded(px(7.5))
         .border_1()
         .border_color(palette::border_color())

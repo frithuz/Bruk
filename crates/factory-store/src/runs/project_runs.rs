@@ -53,7 +53,7 @@ pub struct ProjectRun {
 
 impl ProjectRun {
     /// The run `run` of `kind`, as SQLite saved it.
-    fn saved(run: &WorkflowRunSummary, kind: ProjectRunKind) -> Self {
+    pub(crate) fn saved(run: &WorkflowRunSummary, kind: ProjectRunKind) -> Self {
         Self {
             id: run.id.clone(),
             run_number: run.run_number,
@@ -94,6 +94,26 @@ impl ProjectRun {
             duration_ms: None,
             usage: view.map_or_else(RunUsage::default, |view| view.usage.clone()),
         }
+    }
+
+    /// What it's called in a list of runs: what it says of itself, else its workflow's name.
+    pub fn title(&self) -> &str {
+        if self.summary.is_empty() {
+            &self.workflow_name
+        } else {
+            &self.summary
+        }
+    }
+
+    /// Its issue and branch, when it has either: `Issue #12 · Branch agent/issue-12`.
+    pub fn source_label(&self) -> Option<String> {
+        let parts: Vec<String> = self
+            .issue_number
+            .map(|issue| format!("Issue #{issue}"))
+            .into_iter()
+            .chain((!self.branch_name.is_empty()).then(|| format!("Branch {}", self.branch_name)))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
     }
 
     /// Its status as its badge says it: `Running`, `Paused`, `Needs approval`, what holds it
@@ -202,6 +222,39 @@ pub(crate) fn project_runs(
     if core.using_sample_projects {
         return Vec::new();
     }
+    let mut runs = live_and_held_runs(core, views, held, project_id);
+    let mut listed: BTreeSet<String> = runs.iter().map(|run| run.id.clone()).collect();
+    for run in saved {
+        if listed.insert(run.id.clone()) {
+            runs.push(ProjectRun::saved(run, ProjectRunKind::Saved));
+        }
+    }
+    sort_newest_first(&mut runs);
+    runs
+}
+
+/// Sorts `runs` newest first: by `started_at`, then `run_number`, as SQLite lists them.
+fn sort_newest_first(runs: &mut [ProjectRun]) {
+    runs.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then(b.run_number.cmp(&a.run_number))
+    });
+}
+
+/// Project `project_id`'s runs that aren't as SQLite last saved them, each once, newest first:
+/// those of this Bruk still going, as their views in `views` say, and those `held` before a step,
+/// as what holds them now says (BRUK-218). A run that went on from where it was held is listed as
+/// it goes. Demo Mode's sample projects have none.
+pub(crate) fn live_and_held_runs(
+    core: &Core,
+    views: &RunViews,
+    held: &HeldRuns,
+    project_id: ProjectId,
+) -> Vec<ProjectRun> {
+    if core.using_sample_projects {
+        return Vec::new();
+    }
     let mut runs: Vec<ProjectRun> = runner_registry()
         .lock()
         .map(|reg| {
@@ -227,16 +280,7 @@ pub(crate) fn project_runs(
             });
         }
     }
-    for run in saved {
-        if listed.insert(run.id.clone()) {
-            runs.push(ProjectRun::saved(run, ProjectRunKind::Saved));
-        }
-    }
-    runs.sort_by(|a, b| {
-        b.started_at
-            .cmp(&a.started_at)
-            .then(b.run_number.cmp(&a.run_number))
-    });
+    sort_newest_first(&mut runs);
     runs
 }
 

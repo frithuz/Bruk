@@ -587,22 +587,20 @@ fn project_with_a_tag_workflow(root: &std::path::Path) {
     .unwrap();
 }
 
-/// Leaves the Workspace page for project 1's Work queue.
-fn leave_the_workspace(app: &mut nsh_testing::Headless) {
+/// Leaves project 1's Run history for its Work queue.
+fn leave_the_run_history(app: &mut nsh_testing::Headless) {
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for_gone(
-        "id:workspace-runs-summary",
-        std::time::Duration::from_secs(10),
-    )
-    .unwrap();
+    app.wait_for_gone("id:runs-page", std::time::Duration::from_secs(10))
+        .unwrap();
 }
 
-/// A project opens on its Workspace page from Register Project's Open Workspace, a click on it in
-/// the sidebar, its Run history row, Run › Run History (⌘Y) and the command palette's Go to Run
-/// History. Settings › General offers the Workspace as the landing view, and Bruk then opens on
-/// it, listing the project's runs.
+/// A project opens on its Workspace page from Register Project's Open Workspace and a click on it
+/// in the sidebar, and on its Run history from the Workspace page's runs card, its Run history
+/// row, Run › Run History (⌘Y) and the command palette's Go to Run History (BRUK-218). Settings ›
+/// General offers the Workspace as the landing view, and Bruk then opens on it, listing the
+/// project's runs.
 #[test]
-fn projects_open_on_their_workspace_from_every_entry_point() {
+fn projects_open_on_their_workspace_and_run_history_from_every_entry_point() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let payments = temp.path().join("payments");
@@ -633,21 +631,29 @@ fn projects_open_on_their_workspace_from_every_entry_point() {
         app.press("id:sidebar-project-1").unwrap();
         app.wait_for("id:workspace-run-row-1 >> text:Done").unwrap();
 
-        // Its Run history row, Run › Run History and Go to Run History open it too.
-        leave_the_workspace(&mut app);
+        // The page's runs card opens the project's Run history, listing the run, and so do its
+        // Run history row, Run › Run History and Go to Run History.
+        app.press("id:workspace-open-runs-summary").unwrap();
+        app.wait_for("id:runs-row-1 >> text:Done").unwrap();
+        assert!(!app.screen().matches("id:workspace-runs-summary").unwrap());
+        leave_the_run_history(&mut app);
         app.press("id:sidebar-run-history-1").unwrap();
-        app.wait_for("id:workspace-run-row-1").unwrap();
-        leave_the_workspace(&mut app);
+        app.wait_for("id:runs-row-1").unwrap();
+        leave_the_run_history(&mut app);
         app.press_key("mod+y").unwrap();
-        app.wait_for("id:workspace-run-row-1").unwrap();
-        leave_the_workspace(&mut app);
+        app.wait_for("id:runs-row-1").unwrap();
+        leave_the_run_history(&mut app);
         app.press_key("mod+k").unwrap();
         app.wait_for("id:command-palette-input").unwrap();
         app.type_text("id:command-palette-input", "run history")
             .unwrap();
         app.wait_for("Go to Run History").unwrap();
         app.press("Go to Run History").unwrap();
-        app.wait_for("id:workspace-run-row-1").unwrap();
+        app.wait_for("id:runs-row-1").unwrap();
+        // The run opens from there.
+        app.press("id:runs-row-1").unwrap();
+        app.wait_for("id:wf-run-state-pill").unwrap();
+        assert!(app.screen().shows("Run #1"));
 
         // Settings › General offers the Workspace as the landing view.
         app.press_key("mod+,").unwrap();

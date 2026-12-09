@@ -6050,3 +6050,552 @@ fn the_count_of_failed_runs_survives_a_restart() {
     assert!(!web_settings(&s).auto_start_matching_work);
     assert_eq!(auto_start_off_item(&s), None);
 }
+
+/// Runs put among those still going for a test, taken out again however it ends.
+struct GoingRuns(Vec<String>);
+
+impl GoingRuns {
+    fn insert(runs: Vec<(&str, ActiveRun)>) -> Self {
+        let mut reg = runner_registry().lock().unwrap();
+        let ids = runs
+            .into_iter()
+            .map(|(id, run)| {
+                reg.active_runs.insert(id.to_owned(), run);
+                id.to_owned()
+            })
+            .collect();
+        Self(ids)
+    }
+}
+
+impl Drop for GoingRuns {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = runner_registry().lock() {
+            for id in &self.0 {
+                reg.active_runs.remove(id);
+            }
+        }
+    }
+}
+
+/// A project's Run history lists its runs going and held first, then those SQLite saved, newest
+/// first, 20 to a page, each run once and on one page alone: one SQLite saved as held that goes
+/// on now is listed as it goes. A page past the last shows the last, and 50 to a page fit on one
+/// (BRUK-218).
+#[test]
+fn the_run_history_pages_twenty_runs_at_a_time_with_runs_going_and_held_first() {
+    use crate::runs::project_runs::ProjectRunKind;
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let web = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let api = db
+        .register_project("api", temp.path().join("api"), "main", "")
+        .unwrap();
+    // #1–#45 ended, #44 as it was held; #46 is held before its step Plan.
+    for number in 1..=46u32 {
+        let status = match number {
+            44 | 46 => RunExecutionState::Frozen,
+            n if n % 3 == 0 => RunExecutionState::Failed,
+            _ => RunExecutionState::Succeeded,
+        };
+        db.save_workflow_run(&ended_fix_run(
+            &format!("run-page-{number}"),
+            &web,
+            number,
+            status,
+            i64::from(number) * 10,
+        ))
+        .unwrap();
+    }
+    db.save_workflow_run_hold("run-page-46", Some(&held_before_plan()))
+        .unwrap();
+    db.save_workflow_run(&ended_fix_run(
+        "run-page-api",
+        &api,
+        1,
+        RunExecutionState::Succeeded,
+        1_000,
+    ))
+    .unwrap();
+    drop(db);
+    let mut s = state_for(&db_path);
+    s.core.selected_project = Some(web.id);
+    s.runs_overview.open_for(web.id);
+    // #47 has just started, and #44 goes on from where it was held.
+    let _going = GoingRuns::insert(vec![
+        (
+            "run-page-47",
+            going_fix_run(s.core.db.clone(), &web, 47, 470),
+        ),
+        (
+            "run-page-44",
+            going_fix_run(s.core.db.clone(), &web, 44, 440),
+        ),
+    ]);
+    let page = |s: &AppState| {
+        s.runs_overview
+            .page(&s.core, &s.run_views, &s.held, &s.workflows)
+    };
+    let numbers = |page: &crate::RunsPage| -> Vec<u32> {
+        page.runs.iter().map(|run| run.run_number).collect()
+    };
+    let mut every: Vec<u32> = vec![47, 46, 44];
+    every.extend((1..=45).rev().filter(|number| *number != 44));
+
+    let first = page(&s);
+    assert_eq!(first.project_name, "web");
+    assert_eq!(
+        (first.page, first.page_count, first.page_size, first.total),
+        (0, 3, 20, 47)
+    );
+    assert_eq!(first.project_total, 47);
+    assert_eq!(numbers(&first), every[..20]);
+    assert_eq!(
+        first.runs[..4]
+            .iter()
+            .map(|run| (run.kind, run.status_label()))
+            .collect::<Vec<_>>(),
+        [
+            (ProjectRunKind::Live, "Running"),
+            (ProjectRunKind::Held, "Frozen"),
+            (ProjectRunKind::Live, "Running"),
+            (ProjectRunKind::Saved, "Failed"),
+        ]
+    );
+    assert_eq!(first.range_label(), "Showing 1\u{2013}20 of 47");
+    assert_eq!(first.empty_message(), None);
+    assert_eq!(first.header_subtitle(), "web \u{b7} 47 runs");
+
+    s.runs_overview.page = 1;
+    let second = page(&s);
+    assert_eq!(numbers(&second), every[20..40]);
+    assert_eq!(second.range_label(), "Showing 21\u{2013}40 of 47");
+    s.runs_overview.page = 2;
+    let third = page(&s);
+    assert_eq!(numbers(&third), every[40..]);
+    assert_eq!(third.runs.len(), 7);
+    assert_eq!(third.range_label(), "Showing 41\u{2013}47 of 47");
+    assert!(
+        third
+            .runs
+            .iter()
+            .all(|run| run.kind == ProjectRunKind::Saved)
+    );
+
+    // A page past the last shows the last.
+    s.runs_overview.page = 9;
+    let past = page(&s);
+    assert_eq!(past.page, 2);
+    assert_eq!(numbers(&past), every[40..]);
+
+    // 50 to a page fit on one.
+    s.runs_overview.page = 0;
+    s.runs_overview.page_size = 50;
+    let one = page(&s);
+    assert_eq!((one.page_count, one.runs.len()), (1, 47));
+    assert_eq!(numbers(&one), every);
+    assert_eq!(one.range_label(), "Showing 1\u{2013}47 of 47");
+
+    // Demo Mode's sample projects have no runs.
+    s.core.using_sample_projects = true;
+    let demo = page(&s);
+    assert!(demo.runs.is_empty());
+    assert_eq!((demo.total, demo.page_count), (0, 1));
+}
+
+/// A project's Run history narrows its runs by status, workflow and search, those going and held
+/// as they are now as well as those SQLite saved, and goes back to the first page as they are
+/// narrowed differently or it opens on another project. It says when the project has no runs, and
+/// when none is what the filters keep. A run saved as the page shows is read again (BRUK-218).
+#[test]
+fn the_run_history_narrows_runs_by_status_workflow_and_search() {
+    use crate::runs::overview::{RunsFilters, RunsStatusFilter};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let web = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let api = db
+        .register_project("api", temp.path().join("api"), "main", "")
+        .unwrap();
+    let release = |run: PersistedWorkflowRun| PersistedWorkflowRun {
+        workflow_id: "release".to_owned(),
+        workflow_name: "Release".to_owned(),
+        ..run
+    };
+    db.save_workflow_run(&ended_fix_run(
+        "run-narrow-1",
+        &web,
+        1,
+        RunExecutionState::Succeeded,
+        10,
+    ))
+    .unwrap();
+    db.save_workflow_run(&ended_fix_run(
+        "run-narrow-2",
+        &web,
+        2,
+        RunExecutionState::Failed,
+        20,
+    ))
+    .unwrap();
+    db.save_workflow_run(&release(ended_fix_run(
+        "run-narrow-3",
+        &web,
+        3,
+        RunExecutionState::Stopped,
+        30,
+    )))
+    .unwrap();
+    db.save_workflow_run(&PersistedWorkflowRun {
+        issue_number: Some(12),
+        branch_name: "agent/issue-12".to_owned(),
+        ..release(ended_fix_run(
+            "run-narrow-4",
+            &web,
+            4,
+            RunExecutionState::Succeeded,
+            40,
+        ))
+    })
+    .unwrap();
+    db.save_workflow_run(&ended_fix_run(
+        "run-narrow-5",
+        &web,
+        5,
+        RunExecutionState::Frozen,
+        50,
+    ))
+    .unwrap();
+    db.save_workflow_run_hold("run-narrow-5", Some(&held_before_plan()))
+        .unwrap();
+    drop(db);
+    let mut s = state_for(&db_path);
+    s.core.selected_project = Some(web.id);
+    s.runs_overview.open_for(web.id);
+    let _going = GoingRuns::insert(vec![(
+        "run-narrow-6",
+        going_fix_run(s.core.db.clone(), &web, 6, 60),
+    )]);
+    let numbers = |s: &AppState| -> (Vec<u32>, usize) {
+        let page = s
+            .runs_overview
+            .page(&s.core, &s.run_views, &s.held, &s.workflows);
+        (
+            page.runs.iter().map(|run| run.run_number).collect(),
+            page.total,
+        )
+    };
+    let narrowed = |s: &mut AppState, filters: RunsFilters| -> (Vec<u32>, usize) {
+        s.runs_overview.narrow(|set| *set = filters);
+        numbers(s)
+    };
+
+    assert_eq!(numbers(&s), (vec![6, 5, 4, 3, 2, 1], 6));
+    for (status, expected) in [
+        (RunsStatusFilter::Active, vec![6, 5]),
+        (RunsStatusFilter::Done, vec![4, 1]),
+        (RunsStatusFilter::Failed, vec![3, 2]),
+        (RunsStatusFilter::All, vec![6, 5, 4, 3, 2, 1]),
+    ] {
+        let total = expected.len();
+        assert_eq!(
+            narrowed(
+                &mut s,
+                RunsFilters {
+                    status,
+                    ..RunsFilters::default()
+                }
+            ),
+            (expected, total),
+            "{status:?}"
+        );
+    }
+    let of_release = RunsFilters {
+        workflow_id: Some("release".to_owned()),
+        ..RunsFilters::default()
+    };
+    assert_eq!(narrowed(&mut s, of_release.clone()), (vec![4, 3], 2));
+    assert_eq!(
+        narrowed(
+            &mut s,
+            RunsFilters {
+                status: RunsStatusFilter::Done,
+                ..of_release.clone()
+            }
+        ),
+        (vec![4], 1)
+    );
+    for (search, expected) in [
+        ("#12", vec![4]),
+        ("AGENT/issue", vec![4]),
+        ("#6", vec![6]),
+        ("ended frozen", vec![5]),
+        ("release", vec![4, 3]),
+    ] {
+        let total = expected.len();
+        assert_eq!(
+            narrowed(
+                &mut s,
+                RunsFilters {
+                    search: search.to_owned(),
+                    ..RunsFilters::default()
+                }
+            ),
+            (expected, total),
+            "{search:?}"
+        );
+    }
+
+    // The workflows it narrows to are its catalog's, then those of its runs the catalog lacks.
+    let page = s
+        .runs_overview
+        .page(&s.core, &s.run_views, &s.held, &s.workflows);
+    for (id, name) in [("fix", "Fix"), ("release", "Release")] {
+        assert!(
+            page.workflows
+                .iter()
+                .any(|workflow| workflow.id == id && workflow.name == name),
+            "{:?}",
+            page.workflows
+        );
+    }
+
+    // None kept: it says so, and that it isn't for want of runs.
+    let nothing = RunsFilters {
+        search: "nothing like it".to_owned(),
+        ..RunsFilters::default()
+    };
+    s.runs_overview.narrow(|set| *set = nothing.clone());
+    let none = s
+        .runs_overview
+        .page(&s.core, &s.run_views, &s.held, &s.workflows);
+    assert_eq!((none.total, none.project_total), (0, 6));
+    assert_eq!(none.empty_message(), Some("No runs match these filters."));
+    assert_eq!(none.range_label(), "No runs");
+
+    // Narrowing differently goes back to the first page; the same project keeps its filters and
+    // page, and another starts afresh.
+    s.runs_overview.page = 3;
+    s.runs_overview
+        .narrow(|set| set.status = RunsStatusFilter::Done);
+    assert_eq!(s.runs_overview.page, 0);
+    s.runs_overview.page = 2;
+    s.runs_overview.open_for(web.id);
+    assert_eq!(s.runs_overview.page, 2);
+    assert_eq!(s.runs_overview.filters.status, RunsStatusFilter::Done);
+    s.runs_overview.open_for(api.id);
+    assert_eq!(s.runs_overview.page, 0);
+    assert_eq!(s.runs_overview.filters, RunsFilters::default());
+
+    // Selected without being opened on, another project shows from the first page unnarrowed.
+    s.runs_overview.open_for(web.id);
+    s.runs_overview.narrow(|set| *set = nothing.clone());
+    s.core.selected_project = Some(api.id);
+    let on_api = s
+        .runs_overview
+        .page(&s.core, &s.run_views, &s.held, &s.workflows);
+    assert_eq!((on_api.total, on_api.project_total), (0, 0));
+    assert_eq!(on_api.filters, RunsFilters::default());
+    assert_eq!(
+        on_api.empty_message(),
+        Some("No runs yet. Runs of this project's workflows show here as they start.")
+    );
+    assert_eq!(on_api.header_subtitle(), "api \u{b7} No runs yet");
+
+    // A run of web saved as its page shows is read again; one of api, whose runs it doesn't
+    // show, reads nothing again.
+    s.core.selected_project = Some(web.id);
+    s.runs_overview.narrow(|set| *set = RunsFilters::default());
+    assert_eq!(numbers(&s).1, 6);
+    s.core
+        .db
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .save_workflow_run(&ended_fix_run(
+            "run-narrow-7",
+            &web,
+            7,
+            RunExecutionState::Succeeded,
+            70,
+        ))
+        .unwrap();
+    assert_eq!(numbers(&s).1, 6);
+    let generation = s.runs_overview.saved_generation;
+    s.runs_overview.saved_run_changed(api.id);
+    assert_eq!(s.runs_overview.saved_generation, generation);
+    s.runs_overview.saved_run_changed(web.id);
+    // Runs going and held stay ahead of saved ones, however new.
+    assert_eq!(numbers(&s), (vec![6, 5, 7, 4, 3, 2, 1], 7));
+}
+
+/// Run › Run History, the sidebar's Run history row and a workflow's All Runs open the Run history
+/// on the selected project, and any run on any page of it opens in the run view: one going in
+/// the background comes forward, and one saved long ago opens from SQLite. Opening it on the same
+/// project keeps its page; on another, it starts afresh (BRUK-218).
+#[test]
+fn the_run_history_opens_on_its_project_and_opens_any_run_on_any_page() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let web = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let api = db
+        .register_project("api", temp.path().join("api"), "main", "")
+        .unwrap();
+    for number in 1..=30u32 {
+        db.save_workflow_run(&ended_fix_run(
+            &format!("run-history-{number}"),
+            &web,
+            number,
+            RunExecutionState::Succeeded,
+            i64::from(number) * 10,
+        ))
+        .unwrap();
+    }
+    db.save_workflow_run(&ended_fix_run(
+        "run-history-api",
+        &api,
+        1,
+        RunExecutionState::Failed,
+        10,
+    ))
+    .unwrap();
+    drop(db);
+    let mut state = state_for(&db_path);
+    // #32 shows in Fix's run view, and #31, of the same workflow, goes on in the background.
+    let fix = ("web".to_owned(), "Fix".to_owned());
+    state
+        .run_views
+        .workflow_run_slots
+        .insert(fix.clone(), "run-history-32".to_owned());
+    state
+        .run_views
+        .workflow_runs_detail
+        .insert(fix.clone(), WorkflowRunViewData::starting("web", "Fix", 32));
+    state.run_views.background_run_views.insert(
+        "run-history-31".to_owned(),
+        WorkflowRunViewData::starting("web", "Fix", 31),
+    );
+    state.core.selected_project = Some(web.id);
+    let _going = GoingRuns::insert(vec![
+        (
+            "run-history-31",
+            going_fix_run(state.core.db.clone(), &web, 31, 310),
+        ),
+        (
+            "run-history-32",
+            going_fix_run(state.core.db.clone(), &web, 32, 320),
+        ),
+    ]);
+    update_app_state(|s| s.set(state));
+    let shown = || {
+        (
+            crate::active_view(),
+            crate::active_workflow_run().run_number,
+            crate::runs::view::run_views()
+                .with_untracked(|views| views.workflow_run_slots.get(&fix).cloned()),
+        )
+    };
+
+    // Run › Run History opens the selected project's: both runs going on its first page, then
+    // its saved ones, 32 in all.
+    crate::open_dashboard();
+    crate::open_run_history();
+    assert_eq!(crate::active_view(), ActiveView::RunHistory);
+    let first = crate::runs_page();
+    assert_eq!((first.total, first.page_count), (32, 2));
+    assert_eq!(
+        first.runs[..3]
+            .iter()
+            .map(|run| run.run_number)
+            .collect::<Vec<_>>(),
+        [32, 31, 30]
+    );
+    assert_eq!(crate::run_counts_for_project(web.id).running, 2);
+    assert_eq!(crate::run_counts_for_project(api.id).total(), 0);
+
+    // On its second page, #1 opens as SQLite saved it.
+    crate::set_runs_page(1);
+    let second = crate::runs_page();
+    assert_eq!(
+        second
+            .runs
+            .iter()
+            .map(|run| run.run_number)
+            .collect::<Vec<_>>(),
+        (1..=12).rev().collect::<Vec<u32>>()
+    );
+    crate::open_workflow_run_by_id(&second.runs[11].id);
+    assert_eq!(
+        shown(),
+        (ActiveView::WorkflowRun, 1, Some("run-history-1".to_owned()))
+    );
+    assert_eq!(
+        crate::active_workflow_run().execution_state,
+        RunExecutionState::Succeeded
+    );
+
+    // Back on the same project's Run history, it's still on its second page; #31, going in the
+    // background, comes forward from its first.
+    crate::open_run_history_for_project(web.id);
+    assert_eq!(crate::runs_page().page, 1);
+    crate::set_runs_page(0);
+    let going = crate::runs_page().runs[1].clone();
+    assert_eq!(going.run_number, 31);
+    crate::open_workflow_run_by_id(&going.id);
+    assert_eq!(
+        shown(),
+        (
+            ActiveView::WorkflowRun,
+            31,
+            Some("run-history-31".to_owned())
+        )
+    );
+
+    // Narrowed, it goes back to its first page; another project's starts afresh, and so does
+    // web's after it.
+    crate::open_run_history_for_project(web.id);
+    crate::set_runs_page(1);
+    crate::set_runs_status_filter(crate::RunsStatusFilter::Done);
+    let done = crate::runs_page();
+    assert_eq!((done.page, done.total), (0, 30));
+    crate::open_run_history_for_project(api.id);
+    let on_api = crate::runs_page();
+    assert_eq!(on_api.filters, crate::RunsFilters::default());
+    assert_eq!(
+        on_api
+            .runs
+            .iter()
+            .map(|run| run.run_number)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(crate::selected_project_id(), Some(api.id));
+    crate::open_run_history_for_project(web.id);
+    assert_eq!(crate::runs_page().filters, crate::RunsFilters::default());
+
+    // A workflow's All Runs opens it narrowed to that workflow, on its first page.
+    crate::set_runs_page(1);
+    crate::open_run_history_for_workflow("release");
+    let release = crate::runs_page();
+    assert_eq!(release.filters.workflow_id.as_deref(), Some("release"));
+    assert_eq!((release.page, release.total), (0, 0));
+    assert_eq!(
+        release.empty_message(),
+        Some("No runs match these filters.")
+    );
+    crate::clear_runs_filters();
+    assert_eq!(crate::runs_page().total, 32);
+}

@@ -40,10 +40,10 @@ Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
 ## A project's Workspace
 
 A project opens on its Workspace page when you click it in the sidebar, pick it in File › Open
-Recent or File › Open Project…, press **Open Workspace** on the Register Project page, or press its
-**Run history** row in the sidebar. Run › Run History (⌘Y) and the command palette's **Go to Run
-History** open the selected project's. Choose **Workspace** under Settings › General › Default
-landing view and Bruk opens on its first project's Workspace page.
+Recent or File › Open Project…, or press **Open Workspace** on the Register Project page. Choose
+**Workspace** under Settings › General › Default landing view and Bruk opens on its first project's
+Workspace page. Its **Run history** row in the sidebar opens its Run history instead, a page
+listing every run of the project (see [A project's Run history](../workflows/README.md#a-projects-run-history)).
 
 The page sums the project up, and each part follows the project as it changes:
 
@@ -53,7 +53,8 @@ The page sums the project up, and each part follows the project as it changes:
   (see [Held-back workflows](../workflows/held-runs.md#held-back-workflows)), a failed sync with
   its issue source, and intake rules naming a workflow an issue can't run (see
   [Intake](issues.md#intake)).
-- **Active & held runs** counts its runs going, waiting for approval and held. **Work queue**
+- **Active & held runs** counts its runs going, waiting for approval and held; pressing it opens
+  the project's Run history. **Work queue**
   counts its issues queued, in progress and needing you, names its issue source and says whether
   automatic intake is on or paused; pressing it opens the Work queue. **Usage** gives this week's
   tokens and reported cost as the Dashboard counts them (see [Costs](../costs/README.md)).
@@ -63,4 +64,5 @@ The page sums the project up, and each part follows the project as it changes:
   **New chat** starts one.
 
 Below them it lists the project's workflows, which start a run from **Run…**, and its runs, with an
-inspector for the one selected (see [A project's runs](../workflows/README.md#a-projects-runs)).
+inspector for the one selected and **All Runs**, which opens its Run history (see
+[A project's runs](../workflows/README.md#a-projects-runs)).

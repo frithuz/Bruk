@@ -207,6 +207,7 @@ pub fn command_context() -> CommandContext {
         ActiveView::WorkflowRun => View::WorkflowRun,
         ActiveView::ProjectSettings => View::ProjectSettings,
         ActiveView::Workspace => View::Workspace,
+        ActiveView::RunHistory => View::RunHistory,
         ActiveView::RegisterProject => View::RegisterProject,
         ActiveView::Chat => View::Chat,
     };

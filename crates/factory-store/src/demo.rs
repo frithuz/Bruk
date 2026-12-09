@@ -172,6 +172,7 @@ pub fn set_demo_mode(enabled: bool) {
             | ActiveView::Workflows
             | ActiveView::ProjectSettings
             | ActiveView::Workspace
+            | ActiveView::RunHistory
                 if has_projects =>
             {
                 prev_active_view

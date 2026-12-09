@@ -15,6 +15,7 @@ use crate::dashboard::{dashboard, refresh_dashboard_if_out_of_date};
 use crate::home::HomeSetupDraft;
 use crate::inbox::inbox;
 use crate::projects::project_forms;
+use crate::runs::overview::runs_overview;
 use crate::runs::view::run_views;
 use crate::state::core;
 use crate::work_queue::queues;
@@ -51,6 +52,8 @@ pub enum ActiveView {
     WorkflowRun,
     ProjectSettings,
     Workspace,
+    /// A project's Run history: every run of it, a page at a time (BRUK-218).
+    RunHistory,
     RegisterProject,
     Chat,
 }
@@ -289,26 +292,34 @@ pub fn open_project_workflow(project_id: ProjectId, workflow_name: &str) {
     crate::runs::hold::recheck_shown_held_run_agents();
 }
 
-/// Opens the Workspace page on project `project_id`, where its runs are listed: its Run history.
+/// Opens the Run history page on project `project_id` (BRUK-218): every run of it, a page at a
+/// time. It shows what it showed for the project it was last opened on, and starts from the first
+/// page with nothing narrowed for another.
 pub fn open_run_history_for_project(project_id: ProjectId) {
     batch(|| {
         core().update(|core| {
             shell().update(|shell| {
-                workspace().update(|workspace| {
-                    // Run… on the Workspace page is for the project it was opened on.
-                    if core.selected_project != Some(project_id) {
-                        workspace.run_open = false;
-                    }
+                runs_overview().update(|overview| {
                     core.selected_project = Some(project_id);
                     shell.expanded_projects.insert(project_id);
-                    shell.active_view = ActiveView::Workspace;
-                    follow_selected_project(core, workspace);
+                    shell.active_view = ActiveView::RunHistory;
+                    overview.open_for(project_id);
                     shell.status_message = None;
                 })
             })
         })
     });
-    refresh_dashboard_if_out_of_date();
+}
+
+/// Run › Run History (⌘Y): opens the Run history page on the selected project, or the first one.
+pub fn open_run_history() {
+    let project_id = core().with_untracked(|core| {
+        core.selected_project
+            .or_else(|| core.factory.projects().first().map(|p| p.id))
+    });
+    if let Some(project_id) = project_id {
+        open_run_history_for_project(project_id);
+    }
 }
 
 pub fn status_message() -> Option<String> {

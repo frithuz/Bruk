@@ -296,11 +296,13 @@ pub enum View {
     Chat,
     /// A project's runs and workflows.
     Workspace,
+    /// A project's Run history: every run of it, a page at a time. Since API 0.4.
+    RunHistory,
 }
 
 impl View {
     /// Every page, in the order Bruk lists them.
-    pub const ALL: [View; 11] = [
+    pub const ALL: [View; 12] = [
         View::Dashboard,
         View::Inbox,
         View::Machines,
@@ -312,6 +314,7 @@ impl View {
         View::RegisterProject,
         View::Chat,
         View::Workspace,
+        View::RunHistory,
     ];
 
     /// The page's name in a [`When`] (`"workflow_run"`).
@@ -328,6 +331,7 @@ impl View {
             View::RegisterProject => "register_project",
             View::Chat => "chat",
             View::Workspace => "workspace",
+            View::RunHistory => "run_history",
         }
     }
 }
@@ -653,8 +657,8 @@ impl When {
     /// - facts with a value, compared with `==` or `!=` to a quoted name: `view`, the page the
     ///   window shows (one of [`View::as_str`]: `"dashboard"`, `"inbox"`, `"machines"`,
     ///   `"work_queue"`, `"workflows"`, `"workflow_editor"`, `"workflow_run"`,
-    ///   `"project_settings"`, `"register_project"`, `"chat"`, `"workspace"`), and `run_state`,
-    ///   where the run it shows is (one of [`RunState::as_str`]: `"running"`, `"paused"`,
+    ///   `"project_settings"`, `"register_project"`, `"chat"`, `"workspace"`, `"run_history"`), and
+    ///   `run_state`, where the run it shows is (one of [`RunState::as_str`]: `"running"`, `"paused"`,
     ///   `"needs_approval"`, `"succeeded"`, `"failed"`, `"stopped"`, `"frozen"`,
     ///   `"needs_sign_in"`, `"timed_out"`, `"settings_changed"`, `"merge_conflict"`; without a
     ///   run, no `run_state == …` holds);

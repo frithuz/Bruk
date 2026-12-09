@@ -5,7 +5,6 @@
 
 use factory_chat::ChatSessionSummary;
 use factory_types::current_unix_seconds;
-use factory_workflows::RunExecutionState;
 use nsh_base::button;
 use nsh_core::prelude::*;
 
@@ -15,6 +14,7 @@ use factory_ui_workflows::held_back::{
     held_back_banner, held_back_pill, notice_banner, state_pill,
 };
 use factory_ui_workflows::run_form::run_form_card;
+use factory_ui_workflows::runs::run_status_color;
 
 /// How tall the run history and inspector are, under the project's workflows.
 const RUNS_HEIGHT: f32 = 440.0;
@@ -285,20 +285,42 @@ fn summary_frame() -> View {
         .bg(palette::card_bg())
 }
 
-/// How many of the project's runs go, wait for approval, or are held, as they change
-/// (`workspace-runs-summary`, its figure `-value` and `-detail`).
+/// How many of the project's runs go, wait for approval, or are held, as they change. Pressing it
+/// opens the project's Run history (`workspace-open-runs-summary`, holding
+/// `workspace-runs-summary`, its figure `-value` and `-detail`).
 fn runs_summary_card() -> impl IntoElement {
     let counts = computed(store::workspace_run_counts);
-    summary_frame().child(dynamic(move || {
-        let counts = counts.get();
-        summary_card(
-            "workspace-runs-summary",
-            "Active & held runs".to_owned(),
-            counts.total().to_string(),
-            vec![("detail", counts.detail())],
-        )
-        .into_element()
-    }))
+    button()
+        .test_id("workspace-open-runs-summary")
+        .accessibility_label("Open Run history")
+        .on_press(open_run_history)
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(14.0))
+        .py(px(13.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.85))
+        .child(dynamic(move || {
+            let counts = counts.get();
+            summary_card(
+                "workspace-runs-summary",
+                "Active & held runs".to_owned(),
+                counts.total().to_string(),
+                vec![("detail", counts.detail())],
+            )
+            .into_element()
+        }))
+}
+
+/// Opens the selected project's Run history.
+fn open_run_history() {
+    if let Some(id) = store::selected_project_id() {
+        store::open_run_history_for_project(id);
+    }
 }
 
 /// The project's work queue: how many issues are queued, in progress or need someone, its issue
@@ -776,7 +798,8 @@ fn selected_workflow_launcher(workflow: &store::WorkspaceWorkflow) -> impl IntoE
 }
 
 /// The selected project's runs: those still going, those held before a step and its latest saved
-/// ones, newest first, each changing as its run does (`workspace-runs`, `workspace-runs-empty`).
+/// ones, newest first, each changing as its run does, and All Runs, which opens the project's Run
+/// history (`workspace-runs`, `workspace-runs-empty`, `workspace-runs-all`).
 fn runs_list_panel() -> impl IntoElement {
     let runs = computed(store::workspace_runs);
     view()
@@ -789,10 +812,31 @@ fn runs_list_panel() -> impl IntoElement {
         .p(px(14.0))
         .gap(px(10.0))
         .child(
-            text("Workflow runs")
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::text_primary()),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text("Workflow runs")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    button()
+                        .test_id("workspace-runs-all")
+                        .accessibility_label("All runs")
+                        .on_press(open_run_history)
+                        .hover(|s| s.opacity(0.8))
+                        .active(|s| s.opacity(0.65))
+                        .child(
+                            text("All Runs")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::link_blue()),
+                        ),
+                ),
         )
         .child(
             scroll().flex_1().child(
@@ -876,7 +920,7 @@ fn run_row(run: ReadSignal<store::ProjectRun>) -> impl IntoElement {
                         .flex_shrink_0()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || run.with(|run| status_color(run.state))),
+                        .text_color(move || run.with(|run| run_status_color(run.state))),
                 ),
         )
         .child(when(
@@ -901,21 +945,6 @@ fn run_row(run: ReadSignal<store::ProjectRun>) -> impl IntoElement {
             .tabular_nums()
             .text_color(palette::text_muted()),
         )
-}
-
-/// The color a run's status says itself in, as among a workflow's recent runs.
-fn status_color(state: RunExecutionState) -> AdaptiveColor {
-    match state {
-        RunExecutionState::Running | RunExecutionState::Paused => palette::link_blue(),
-        RunExecutionState::NeedsApproval => palette::workflow_now_amber(),
-        RunExecutionState::Succeeded => palette::success_text(),
-        RunExecutionState::Failed | RunExecutionState::Stopped => palette::destructive_text(),
-        RunExecutionState::Frozen
-        | RunExecutionState::NeedsSignIn
-        | RunExecutionState::TimedOut
-        | RunExecutionState::SettingsChanged
-        | RunExecutionState::MergeConflict => palette::pill_warning_text(),
-    }
 }
 
 /// The run selected among the project's runs (BRUK-222): its number, workflow and status, what it
@@ -981,7 +1010,7 @@ fn inspected_run(inspected: &store::InspectedRun) -> impl IntoElement + use<> {
                     .flex_shrink_0()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(status_color(run.state)),
+                    .text_color(run_status_color(run.state)),
             ),
     );
     if !run.summary.is_empty() {
@@ -993,17 +1022,8 @@ fn inspected_run(inspected: &store::InspectedRun) -> impl IntoElement + use<> {
                 .text_color(palette::text_secondary()),
         );
     }
-    let source: Vec<String> = run
-        .issue_number
-        .map(|issue| format!("Issue #{issue}"))
-        .into_iter()
-        .chain((!run.branch_name.is_empty()).then(|| format!("Branch {}", run.branch_name)))
-        .collect();
-    if !source.is_empty() {
-        body = body.child(inspector_line(
-            "workspace-inspector-source",
-            source.join(" \u{b7} "),
-        ));
+    if let Some(source) = run.source_label() {
+        body = body.child(inspector_line("workspace-inspector-source", source));
     }
     body = body.child(inspector_line(
         "workspace-inspector-timing",

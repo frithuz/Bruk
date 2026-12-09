@@ -36,6 +36,7 @@ use crate::preferences::{PreferencesWindow, default_selected_provider_id};
 use crate::project_settings::{ProjectSettingsState, apply_project_settings_to_queue};
 use crate::projects::ProjectForms;
 use crate::runs::hold::{HeldRuns, file_held_run_items};
+use crate::runs::overview::RunsOverview;
 use crate::runs::registry::runner_registry;
 use crate::runs::view::RunViews;
 use crate::secrets::Secrets;
@@ -684,6 +685,7 @@ impl AppState {
                     entry.last_run_order = entry.last_run_order.min(run.run_number);
                     if entry.recent_runs.len() < 5 {
                         entry.recent_runs.push(WorkflowRecentRun {
+                            run_id: run.id.clone(),
                             run_number: run.run_number,
                             summary: run.summary.clone(),
                             status: RecentRunStatus::of(run.status),
@@ -774,6 +776,7 @@ impl AppState {
                 registration_error,
             },
             workspace: Workspace::default(),
+            runs_overview: RunsOverview::default(),
             run_views: RunViews {
                 workflow_runs_detail,
                 active_workflow_run_key,

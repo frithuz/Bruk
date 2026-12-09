@@ -625,8 +625,9 @@ fn reveal_selected_project_in_finder() {
     });
 }
 
+/// Run › Run History (⌘Y): the selected project's Run history, or the first project's.
 pub(crate) fn open_run_history() {
-    store::open_workspace();
+    store::open_run_history();
     main_window().focus();
 }
 

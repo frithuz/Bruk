@@ -24,6 +24,7 @@ use crate::preferences::{PreferencesWindow, preferences_window};
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::projects::{ProjectForms, project_forms};
 use crate::runs::hold::{HeldRuns, held_runs};
+use crate::runs::overview::{RunsOverview, runs_overview};
 use crate::runs::sweep_old_run_folders_async;
 use crate::runs::view::{RunViews, run_views};
 use crate::secrets::keychain::sweep_secret_tombstones_async;
@@ -86,6 +87,7 @@ pub(crate) struct AppState {
     pub(crate) shell: Shell,
     pub(crate) forms: ProjectForms,
     pub(crate) workspace: Workspace,
+    pub(crate) runs_overview: RunsOverview,
     pub(crate) run_views: RunViews,
     pub(crate) chats: Chats,
     pub(crate) queues: Queues,
@@ -109,6 +111,7 @@ impl AppState {
             shell: &mut self.shell,
             forms: &mut self.forms,
             workspace: &mut self.workspace,
+            runs_overview: &mut self.runs_overview,
             run_views: &mut self.run_views,
             chats: &mut self.chats,
             queues: &mut self.queues,
@@ -146,6 +149,7 @@ pub(crate) struct AppStateMut<'a> {
     pub(crate) shell: &'a mut Shell,
     pub(crate) forms: &'a mut ProjectForms,
     pub(crate) workspace: &'a mut Workspace,
+    pub(crate) runs_overview: &'a mut RunsOverview,
     pub(crate) run_views: &'a mut RunViews,
     pub(crate) chats: &'a mut Chats,
     pub(crate) queues: &'a mut Queues,
@@ -167,6 +171,7 @@ impl AppStateMut<'_> {
         *self.shell = next.shell;
         *self.forms = next.forms;
         *self.workspace = next.workspace;
+        *self.runs_overview = next.runs_overview;
         *self.run_views = next.run_views;
         *self.chats = next.chats;
         *self.queues = next.queues;
@@ -207,6 +212,7 @@ pub(crate) fn update_app_state(f: impl FnOnce(&mut AppStateMut<'_>)) {
             shell = shell(),
             forms = project_forms(),
             workspace = workspace(),
+            runs_overview = runs_overview(),
             run_views = run_views(),
             chats = chats(),
             queues = queues(),
@@ -230,6 +236,7 @@ fn set_app_state(loaded: AppState) {
         shell().set(loaded.shell);
         project_forms().set(loaded.forms);
         workspace().set(loaded.workspace);
+        runs_overview().set(loaded.runs_overview);
         run_views().set(loaded.run_views);
         chats().set(loaded.chats);
         queues().set(loaded.queues);

@@ -44,7 +44,8 @@ One switched off is marked **Off**, and one held back from new runs (see
 workflow you pick is kept for each project, and **Run…** opens its form, as on the Workflows page.
 
 **Workflow runs** lists the project's runs still going, those held before a step and its 20 latest
-saved ones, each once, newest first: its number, workflow, status and summary, when it started and
+saved ones, each once, newest first (**All Runs** opens the project's Run history, which lists
+every one; see [A project's Run history](#a-projects-run-history)): its number, workflow, status and summary, when it started and
 how long it took, and the tokens and cost it used. Each row changes as its run does. Pressing one
 selects it, and the **Run inspector** beside the list shows it: how far its steps got (as Bruk saved
 them, for a run that ended), its issue and branch, why it's held and the approval gate it waits at.
@@ -60,6 +61,44 @@ From there:
 - **Review in Inbox** opens the Inbox on what it waits for.
 
 Run › Stop (⇧⌘.) and Run › Approve Step (⌘↩) act on the run selected there.
+
+## A project's Run history
+
+A project's Run history lists every run of the project, each once: those still going, those held
+before a step, and every one Bruk saved. Its **Run history** row in the sidebar opens it, and so do:
+
+- Run › Run History (⌘Y) and the command palette's **Go to Run History**, for the selected project
+  (the first one, while none is selected);
+- the Workspace page's **Active & held runs** and its **All Runs** (see
+  [A project's Workspace](../projects/README.md#a-projects-workspace));
+- **All Runs** under a workflow's **Recent runs** on the Workflows page, which opens it on that
+  workflow's runs.
+
+The sidebar row says how many of the project's runs are held, as the Workflows row does, and shows
+a spinner while one goes or waits for approval; otherwise it counts the project's runs.
+
+Runs going and held come first, then the saved ones, newest first. Each row gives the run's number
+and summary (its workflow's name, without one), its workflow, issue and branch, its status, when it
+started and how long it took, and the tokens and cost it used, an estimate or an unreported cost
+marked as the run view's footer marks it (see [Costs](../costs/README.md)). Rows change as their
+runs do, a run joining the list as it starts. Pressing a row opens that run in its run view,
+whether it's still going, in the background, held or saved; on the Workflows page, pressing one of
+a workflow's **Recent runs** opens that run too.
+
+The page shows 20 runs at a time. **Previous**, **Next** and the page numbers move among the pages,
+and the line above the runs says which are shown ("Showing 21–40 of 64"). The menu beside it shows
+50 or 100 at a time instead. The runs narrow:
+
+- by status: **All**, **Active & held** (going, paused, waiting for approval or held), **Done**,
+  or **Failed & stopped**;
+- by workflow: those of the project's catalog, and any other its runs ran;
+- by a search through run and issue numbers (`12` or `#12`), summaries, workflow names and
+  branches.
+
+The page says when the project has no runs yet, and when none is what the filters keep; **Clear
+Filters** shows every run again. Narrowing the runs differently starts again from the first page,
+and so does opening another project's Run history, unnarrowed. The page you were on, and how the
+runs were narrowed, are kept while you open a run and come back.
 
 ## A run's view
 

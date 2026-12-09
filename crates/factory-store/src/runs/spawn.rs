@@ -1201,6 +1201,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         }
                         s.dashboard.refresh_dashboard_dataset(s.core, s.chats);
                         s.workspace.saved_run_changed(s.core, project_id);
+                        s.runs_overview.saved_run_changed(project_id);
 
                         if let Some(overview) = s.workflows.workflows_overviews.get_mut(&proj_name)
                             && let Some(entry) = overview.workflow_mut(&wf_id)
@@ -1216,6 +1217,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         s.workflows.note_recent_run(
                             &proj_name,
                             &wf_id,
+                            &run_id,
                             run_number,
                             RecentRunStatus::of(status),
                             summary,

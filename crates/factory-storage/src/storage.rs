@@ -9,7 +9,8 @@ use std::{
 };
 
 use chrono::NaiveDate;
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params, params_from_iter};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -137,6 +138,124 @@ pub struct WorkflowRunSummaryPage {
     pub runs: Vec<WorkflowRunSummary>,
     /// How many runs the project has saved in all, on every page.
     pub total: usize,
+}
+
+/// What a project's runs are narrowed to as they're listed a page at a time
+/// ([`ProjectDatabase::list_matching_workflow_run_summaries_for_project`]), as its Run history
+/// page filters them (BRUK-218). The default keeps every run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowRunFilter {
+    /// Only runs in one of these states; runs in any state while it's empty.
+    pub statuses: Vec<RunExecutionState>,
+    /// Only runs of the workflow with this id.
+    pub workflow_id: Option<String>,
+    /// Only runs it finds, as [`run_matches_search`] says; every run while it's blank.
+    pub search: String,
+    /// Leave these runs out: those listed from somewhere else, as runs still going and runs held
+    /// before a step are, from what they are now rather than what SQLite last saved.
+    pub exclude_ids: Vec<String>,
+}
+
+impl WorkflowRunFilter {
+    /// Whether it keeps every run.
+    pub fn keeps_all(&self) -> bool {
+        self.statuses.is_empty()
+            && self.workflow_id.is_none()
+            && self.search.trim().is_empty()
+            && self.exclude_ids.is_empty()
+    }
+
+    /// The `WHERE` clause that keeps project `project_id`'s runs it keeps, and its parameters.
+    /// Each condition only narrows the rows `workflow_runs_by_project` reads in order, so a page
+    /// comes from that index rather than a sort.
+    fn where_clause(&self, project_id: ProjectId) -> Result<(String, Vec<SqlValue>), StorageError> {
+        let mut clause = "project_id = ?".to_owned();
+        let mut values = vec![SqlValue::Integer(project_id as i64)];
+        if !self.statuses.is_empty() {
+            clause.push_str(&format!(
+                " AND status IN ({})",
+                placeholders(self.statuses.len())
+            ));
+            for status in &self.statuses {
+                values.push(SqlValue::Text(serde_json::to_string(status)?));
+            }
+        }
+        if let Some(workflow_id) = &self.workflow_id {
+            clause.push_str(" AND workflow_id = ?");
+            values.push(SqlValue::Text(workflow_id.clone()));
+        }
+        let search = self.search.trim();
+        if !search.is_empty() {
+            let pattern = format!("%{}%", escape_like(search));
+            clause.push_str(
+                " AND (summary LIKE ? ESCAPE '\\' OR workflow_name LIKE ? ESCAPE '\\'
+                       OR branch_name LIKE ? ESCAPE '\\'",
+            );
+            for _ in 0..3 {
+                values.push(SqlValue::Text(pattern.clone()));
+            }
+            if let Some(number) = search_number(search) {
+                clause.push_str(" OR run_number = ? OR issue_number = ?");
+                values.push(SqlValue::Integer(i64::from(number)));
+                values.push(SqlValue::Integer(i64::from(number)));
+            }
+            clause.push(')');
+        }
+        if !self.exclude_ids.is_empty() {
+            clause.push_str(&format!(
+                " AND id NOT IN ({})",
+                placeholders(self.exclude_ids.len())
+            ));
+            values.extend(self.exclude_ids.iter().cloned().map(SqlValue::Text));
+        }
+        Ok((clause, values))
+    }
+}
+
+/// Whether `search` finds a run, as [`WorkflowRunFilter::search`] finds the runs SQLite saved:
+/// its summary, workflow name or branch holds it, ignoring the case of ASCII letters as SQLite's
+/// `LIKE` does; or it's a number, with or without a `#` before it, that is the run's number or
+/// its issue's. A blank search finds every run.
+pub fn run_matches_search(
+    search: &str,
+    run_number: u32,
+    issue_number: Option<u32>,
+    summary: &str,
+    workflow_name: &str,
+    branch_name: &str,
+) -> bool {
+    let search = search.trim();
+    if search.is_empty() {
+        return true;
+    }
+    let needle = search.to_ascii_lowercase();
+    [summary, workflow_name, branch_name]
+        .iter()
+        .any(|text| text.to_ascii_lowercase().contains(&needle))
+        || search_number(search)
+            .is_some_and(|number| number == run_number || Some(number) == issue_number)
+}
+
+/// The run or issue number a search names, as `12` or `#12` does.
+fn search_number(search: &str) -> Option<u32> {
+    search.trim().trim_start_matches('#').trim().parse().ok()
+}
+
+/// `text` for a `LIKE ... ESCAPE '\'` pattern: its `%`, `_` and `\` match only themselves.
+fn escape_like(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// `count` SQL parameters, comma-separated: `?, ?, ?`.
+fn placeholders(count: usize) -> String {
+    vec!["?"; count].join(", ")
 }
 
 /// The columns a [`WorkflowRunSummary`] is read from, in the order
@@ -1388,24 +1507,44 @@ impl ProjectDatabase {
         limit: usize,
         offset: usize,
     ) -> Result<WorkflowRunSummaryPage, StorageError> {
+        self.list_matching_workflow_run_summaries_for_project(
+            project_id,
+            &WorkflowRunFilter::default(),
+            limit,
+            offset,
+        )
+    }
+
+    /// Loads one page of the runs of project `project_id` that `filter` keeps, newest first,
+    /// without their views: at most `limit` of them, after the first `offset`, with how many it
+    /// keeps in all (BRUK-218). Read in that order through `workflow_runs_by_project`, which the
+    /// filter's conditions only narrow, not a sort of every run.
+    pub fn list_matching_workflow_run_summaries_for_project(
+        &self,
+        project_id: ProjectId,
+        filter: &WorkflowRunFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<WorkflowRunSummaryPage, StorageError> {
+        let (clause, values) = filter.where_clause(project_id)?;
         let total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM workflow_runs WHERE project_id = ?1",
-            params![project_id as i64],
+            &format!("SELECT COUNT(*) FROM workflow_runs WHERE {clause}"),
+            params_from_iter(values.iter()),
             |row| row.get(0),
         )?;
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {WORKFLOW_RUN_SUMMARY_COLUMNS}
              FROM workflow_runs
-             WHERE project_id = ?1
+             WHERE {clause}
              ORDER BY started_at DESC, run_number DESC
-             LIMIT ?2 OFFSET ?3"
+             LIMIT ? OFFSET ?"
         ))?;
+        let paging = [
+            SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+            SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)),
+        ];
         let rows = stmt.query_map(
-            params![
-                project_id as i64,
-                i64::try_from(limit).unwrap_or(i64::MAX),
-                i64::try_from(offset).unwrap_or(i64::MAX)
-            ],
+            params_from_iter(values.iter().chain(paging.iter())),
             map_workflow_run_summary_row,
         )?;
         let mut runs = Vec::new();
@@ -1416,6 +1555,29 @@ impl ProjectDatabase {
             runs,
             total: usize::try_from(total).unwrap_or(0),
         })
+    }
+
+    /// The workflows project `project_id` has saved runs of, as (id, name) by name: each named as
+    /// its latest run names it, for a workflow renamed since or gone from the catalog.
+    pub fn list_workflows_with_runs_for_project(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT workflow_id, workflow_name, MAX(started_at)
+             FROM workflow_runs
+             WHERE project_id = ?1
+             GROUP BY workflow_id
+             ORDER BY workflow_name COLLATE NOCASE, workflow_id",
+        )?;
+        let rows = stmt.query_map(params![project_id as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Loads run `run_id`'s record, its view with it, to open a run that ended; `None` when
@@ -4605,6 +4767,245 @@ mod tests {
         );
         assert!(plan.contains("workflow_runs_by_project"), "{plan}");
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    /// A project's runs come a page at a time narrowed by status, workflow and search, leaving out
+    /// runs listed from elsewhere, with how many it keeps in all, still read through the project's
+    /// index rather than a sort (BRUK-218). The search finds what `run_matches_search` finds.
+    #[test]
+    fn a_projects_runs_list_a_page_at_a_time_narrowed_by_status_workflow_and_search() {
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let api = db.register_project("api", "/work/api", "main", "").unwrap();
+        let web = db.register_project("web", "/work/web", "main", "").unwrap();
+        let runs = [
+            // (id, number, workflow, status, issue, branch, summary)
+            (
+                "api-1",
+                1,
+                ("fix-issue", "Fix issue"),
+                RunExecutionState::Succeeded,
+                Some(12),
+                "agent/issue-12",
+                "Issue #12 · Login loops",
+            ),
+            (
+                "api-2",
+                2,
+                ("fix-issue", "Fix issue"),
+                RunExecutionState::Failed,
+                Some(30),
+                "agent/issue-30",
+                "Issue #30 · 100% CPU_usage",
+            ),
+            (
+                "api-3",
+                3,
+                ("release", "Release prep"),
+                RunExecutionState::Stopped,
+                None,
+                "",
+                "Stopped by you",
+            ),
+            (
+                "api-4",
+                4,
+                ("release", "Release prep"),
+                RunExecutionState::Frozen,
+                None,
+                "release/4",
+                "Stopped before step 'Tag'",
+            ),
+            (
+                "api-5",
+                5,
+                ("fix-issue", "Fix issue"),
+                RunExecutionState::Succeeded,
+                Some(3),
+                "agent/issue-3",
+                "Issue #3 · Header casing",
+            ),
+        ];
+        for (id, run_number, (workflow_id, workflow_name), status, issue, branch, summary) in runs {
+            db.save_workflow_run(&PersistedWorkflowRun {
+                run_number,
+                workflow_id: workflow_id.to_owned(),
+                workflow_name: workflow_name.to_owned(),
+                status,
+                issue_number: issue,
+                branch_name: branch.to_owned(),
+                summary: summary.to_owned(),
+                started_at: i64::from(run_number) * 10,
+                ..run_record(id, &api)
+            })
+            .unwrap();
+        }
+        db.save_workflow_run(&PersistedWorkflowRun {
+            summary: "Issue #12 · Login loops".to_owned(),
+            ..run_record("web-1", &web)
+        })
+        .unwrap();
+        let ids = |filter: &WorkflowRunFilter, limit, offset| -> (Vec<String>, usize) {
+            let page = db
+                .list_matching_workflow_run_summaries_for_project(api.id, filter, limit, offset)
+                .unwrap();
+            (
+                page.runs.into_iter().map(|run| run.id).collect(),
+                page.total,
+            )
+        };
+        let filter = |statuses: &[RunExecutionState], workflow: Option<&str>, search: &str| {
+            WorkflowRunFilter {
+                statuses: statuses.to_vec(),
+                workflow_id: workflow.map(str::to_owned),
+                search: search.to_owned(),
+                exclude_ids: Vec::new(),
+            }
+        };
+
+        // The default keeps every run, as the unfiltered page does.
+        assert!(WorkflowRunFilter::default().keeps_all());
+        assert_eq!(
+            ids(&WorkflowRunFilter::default(), 20, 0),
+            (
+                vec!["api-5", "api-4", "api-3", "api-2", "api-1"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                5
+            )
+        );
+
+        // By status, a page at a time, each with the total kept.
+        let ended_badly = filter(
+            &[RunExecutionState::Failed, RunExecutionState::Stopped],
+            None,
+            "",
+        );
+        assert!(!ended_badly.keeps_all());
+        assert_eq!(ids(&ended_badly, 1, 0), (vec!["api-3".to_owned()], 2));
+        assert_eq!(ids(&ended_badly, 1, 1), (vec!["api-2".to_owned()], 2));
+        assert_eq!(ids(&ended_badly, 1, 2), (Vec::new(), 2));
+        assert_eq!(
+            ids(&filter(&[RunExecutionState::Succeeded], None, ""), 20, 0).0,
+            ["api-5", "api-1"]
+        );
+
+        // By workflow, and by both.
+        assert_eq!(
+            ids(&filter(&[], Some("release"), ""), 20, 0).0,
+            ["api-4", "api-3"]
+        );
+        assert_eq!(
+            ids(
+                &filter(&[RunExecutionState::Succeeded], Some("fix-issue"), ""),
+                20,
+                0
+            )
+            .0,
+            ["api-5", "api-1"]
+        );
+        assert_eq!(
+            ids(
+                &filter(&[RunExecutionState::Succeeded], Some("gone"), ""),
+                20,
+                0
+            ),
+            (Vec::new(), 0)
+        );
+
+        // A search finds its summary, workflow name or branch, whatever the case, or its run or
+        // issue number, with or without a #; another project's runs aren't found.
+        for (search, found) in [
+            ("login", vec!["api-1"]),
+            ("RELEASE", vec!["api-4", "api-3"]),
+            ("issue-3", vec!["api-5", "api-2"]),
+            // Issue #30's summary holds #3 too.
+            ("#3", vec!["api-5", "api-3", "api-2"]),
+            ("3", vec!["api-5", "api-3", "api-2"]),
+            ("#12", vec!["api-1"]),
+            ("12", vec!["api-1"]),
+            ("  tag ", vec!["api-4"]),
+            // A % or _ in the search matches only itself.
+            ("100%", vec!["api-2"]),
+            ("u_age", Vec::new()),
+            ("cpu_usage", vec!["api-2"]),
+            ("nothing like it", Vec::new()),
+            ("", vec!["api-5", "api-4", "api-3", "api-2", "api-1"]),
+        ] {
+            let (listed, total) = ids(&filter(&[], None, search), 20, 0);
+            assert_eq!(listed, found, "{search:?}");
+            assert_eq!(total, found.len(), "{search:?}");
+            // What the query finds is what the search finds among the runs it holds.
+            let matched: Vec<String> = db
+                .list_workflow_runs_for_project(api.id)
+                .unwrap()
+                .into_iter()
+                .filter(|run| {
+                    run_matches_search(
+                        search,
+                        run.run_number,
+                        run.issue_number,
+                        &run.summary,
+                        &run.workflow_name,
+                        &run.branch_name,
+                    )
+                })
+                .map(|run| run.id)
+                .collect();
+            assert_eq!(matched, found, "{search:?}");
+        }
+
+        // Runs listed from elsewhere are left out, of the page and of the total.
+        let without_going = WorkflowRunFilter {
+            exclude_ids: vec!["api-5".to_owned(), "api-4".to_owned(), "web-1".to_owned()],
+            ..WorkflowRunFilter::default()
+        };
+        assert!(!without_going.keeps_all());
+        assert_eq!(
+            ids(&without_going, 2, 0),
+            (vec!["api-3".to_owned(), "api-2".to_owned()], 3)
+        );
+        assert_eq!(ids(&without_going, 2, 2), (vec!["api-1".to_owned()], 3));
+
+        // Narrowed or not, a page is read through the project's index, not a sort.
+        let (clause, _) = filter(&[RunExecutionState::Succeeded], Some("fix-issue"), "#12")
+            .where_clause(api.id)
+            .unwrap();
+        let clause = clause.replace('?', "'1'");
+        let plan = query_plan(
+            &db,
+            &format!(
+                "SELECT id FROM workflow_runs WHERE {clause} AND id NOT IN ('api-5')
+                 ORDER BY started_at DESC, run_number DESC LIMIT 20 OFFSET 20"
+            ),
+        );
+        assert!(plan.contains("workflow_runs_by_project"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+
+        // The workflows it has runs of, by name, each as its latest run names it.
+        db.save_workflow_run(&PersistedWorkflowRun {
+            workflow_id: "release".to_owned(),
+            workflow_name: "Ship it".to_owned(),
+            run_number: 6,
+            started_at: 60,
+            ..run_record("api-6", &api)
+        })
+        .unwrap();
+        assert_eq!(
+            db.list_workflows_with_runs_for_project(api.id).unwrap(),
+            [
+                ("fix-issue".to_owned(), "Fix issue".to_owned()),
+                ("release".to_owned(), "Ship it".to_owned()),
+            ]
+        );
+        let none = db
+            .register_project("docs", "/work/docs", "main", "")
+            .unwrap();
+        assert!(
+            db.list_workflows_with_runs_for_project(none.id)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A run that ended opens from its record, its view with it (BRUK-221); a run SQLite doesn't

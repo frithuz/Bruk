@@ -144,7 +144,7 @@ fn when_predicates_with_unknown_names_or_bad_syntax_are_refused() {
         ),
         (
             r#"view == "runs""#,
-            "`view` is never \"runs\"; it is one of \"dashboard\", \"inbox\", \"machines\", \"work_queue\", \"workflows\", \"workflow_editor\", \"workflow_run\", \"project_settings\", \"register_project\", \"chat\", \"workspace\"",
+            "`view` is never \"runs\"; it is one of \"dashboard\", \"inbox\", \"machines\", \"work_queue\", \"workflows\", \"workflow_editor\", \"workflow_run\", \"project_settings\", \"register_project\", \"chat\", \"workspace\", \"run_history\"",
         ),
         (
             "view",

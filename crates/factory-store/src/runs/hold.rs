@@ -750,12 +750,13 @@ impl RunViews {
 }
 
 impl Workflows {
-    /// Shows run `run_number` of workflow `workflow_id` in `project_name` as `status` among the
-    /// workflow's recent runs, adding it if it isn't there.
+    /// Shows run `run_id`, number `run_number` of workflow `workflow_id` in `project_name`, as
+    /// `status` among the workflow's recent runs, adding it if it isn't there.
     pub(crate) fn note_recent_run(
         &mut self,
         project_name: &str,
         workflow_id: &str,
+        run_id: &str,
         run_number: u32,
         status: RecentRunStatus,
         summary: &str,
@@ -772,6 +773,7 @@ impl Workflows {
             .iter_mut()
             .find(|recent| recent.run_number == run_number)
         {
+            recent.run_id = run_id.to_owned();
             recent.status = status;
             recent.summary = summary.to_owned();
             return;
@@ -779,6 +781,7 @@ impl Workflows {
         entry.recent_runs.insert(
             0,
             WorkflowRecentRun {
+                run_id: run_id.to_owned(),
                 run_number,
                 summary: summary.to_owned(),
                 status,
@@ -802,6 +805,7 @@ pub(crate) fn hold_run(s: &mut AppStateMut<'_>, run: HeldRun) {
     s.workflows.note_recent_run(
         &saved.project_name,
         &saved.workflow_id,
+        &saved.id,
         saved.run_number,
         RecentRunStatus::of(saved.status),
         &saved.summary,
@@ -1297,6 +1301,7 @@ fn end_held_run(
         }
         s.held.runs.remove(&run_id);
         s.workspace.saved_run_changed(s.core, saved.project_id);
+        s.runs_overview.saved_run_changed(saved.project_id);
         s.run_views
             .replace_shown_run(&key, saved.run_number, &saved.view);
         closed = s.inbox.settle_held_run(&run_id, outcome);
@@ -1332,6 +1337,7 @@ fn end_held_run(
         s.workflows.note_recent_run(
             &saved.project_name,
             &saved.workflow_id,
+            &run_id,
             saved.run_number,
             RecentRunStatus::of(RunExecutionState::Stopped),
             &summary,

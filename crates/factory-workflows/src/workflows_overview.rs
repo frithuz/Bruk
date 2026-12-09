@@ -215,6 +215,10 @@ pub struct WorkflowCasePreview {
 /// One recent run card displayed at the bottom of the workflow inspector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowRecentRun {
+    /// The run's id, which opens that run (BRUK-218); empty for Demo Mode's sample runs, which
+    /// have none.
+    #[serde(default)]
+    pub run_id: String,
     pub run_number: u32,
     pub summary: String,
     pub status: RecentRunStatus,
@@ -540,21 +544,25 @@ impl ProjectWorkflowsOverview {
                     ],
                     recent_runs: vec![
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 44,
                             summary: "Issue #325 · Move CI to Node 24".to_owned(),
                             status: RecentRunStatus::Running,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 41,
                             summary: "Issue #318 · Flaky session test".to_owned(),
                             status: RecentRunStatus::NeedsYou,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 38,
                             summary: "Issue #310 · 429 on burst".to_owned(),
                             status: RecentRunStatus::Done,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 36,
                             summary: "Issue #301 · Header casing".to_owned(),
                             status: RecentRunStatus::Failed,
@@ -597,16 +605,19 @@ impl ProjectWorkflowsOverview {
                     ],
                     recent_runs: vec![
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 43,
                             summary: "Issue #322 · Expose rate-limit headers".to_owned(),
                             status: RecentRunStatus::Running,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 39,
                             summary: "Issue #314 · Add OIDC audience check".to_owned(),
                             status: RecentRunStatus::Done,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 35,
                             summary: "Issue #305 · Timeout on cold start".to_owned(),
                             status: RecentRunStatus::Done,
@@ -660,16 +671,19 @@ impl ProjectWorkflowsOverview {
                     ],
                     recent_runs: vec![
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 40,
                             summary: "Bump fastify 4.28 → 5.1".to_owned(),
                             status: RecentRunStatus::Running,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 34,
                             summary: "Upgrade redis client to 4.7".to_owned(),
                             status: RecentRunStatus::Done,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 31,
                             summary: "Migrate ESLint flat config".to_owned(),
                             status: RecentRunStatus::Failed,
@@ -717,11 +731,13 @@ impl ProjectWorkflowsOverview {
                     ],
                     recent_runs: vec![
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 37,
                             summary: "Issue #315 · Document webhook retries".to_owned(),
                             status: RecentRunStatus::Failed,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 33,
                             summary: "Issue #308 · Rate-limit error schema".to_owned(),
                             status: RecentRunStatus::Done,
@@ -785,16 +801,19 @@ impl ProjectWorkflowsOverview {
                     ],
                     recent_runs: vec![
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 42,
                             summary: "Prepare release v2.8.0".to_owned(),
                             status: RecentRunStatus::Running,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 29,
                             summary: "Prepare release v2.7.3".to_owned(),
                             status: RecentRunStatus::Done,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 24,
                             summary: "Prepare release v2.7.2".to_owned(),
                             status: RecentRunStatus::Done,
@@ -888,11 +907,13 @@ impl ProjectWorkflowsOverview {
                     ],
                     recent_runs: vec![
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 22,
                             summary: "Issue #118 · Pricing tier toggle".to_owned(),
                             status: RecentRunStatus::Running,
                         },
                         WorkflowRecentRun {
+                            run_id: String::new(),
                             run_number: 20,
                             summary: "Issue #112 · OG image metadata".to_owned(),
                             status: RecentRunStatus::Done,
@@ -934,6 +955,7 @@ impl ProjectWorkflowsOverview {
                         }),
                     ],
                     recent_runs: vec![WorkflowRecentRun {
+                        run_id: String::new(),
                         run_number: 19,
                         summary: "Issue #109 · Launch blog banner".to_owned(),
                         status: RecentRunStatus::Done,
@@ -989,6 +1011,7 @@ impl ProjectWorkflowsOverview {
                         }),
                     ],
                     recent_runs: vec![WorkflowRecentRun {
+                        run_id: String::new(),
                         run_number: 18,
                         summary: "Issue #84 · Push token refresh".to_owned(),
                         status: RecentRunStatus::Running,
@@ -1024,6 +1047,7 @@ impl ProjectWorkflowsOverview {
                     ],
                     origin: None,
                     recent_runs: vec![WorkflowRecentRun {
+                        run_id: String::new(),
                         run_number: 16,
                         summary: "Prepare TestFlight 1.14.0".to_owned(),
                         status: RecentRunStatus::Done,
@@ -1406,6 +1430,7 @@ impl ProjectWorkflowsOverview {
         entry.recent_runs.insert(
             0,
             WorkflowRecentRun {
+                run_id: String::new(),
                 run_number,
                 summary: run_summary,
                 status: RecentRunStatus::Running,
