@@ -86,7 +86,8 @@ pub(crate) fn current_menu_snapshot() -> MenuSnapshot {
         );
         let paused = run_state == RunExecutionState::Paused;
         let can_stop = !run_state.is_terminal();
-        let can_approve = !run_state.is_terminal() && !run_state.is_held();
+        let can_approve = !run_state.is_terminal()
+            && (!run_state.is_held() || !store::workflow_run_waiting_review_steps().is_empty());
         (can_pause, paused, can_stop, can_approve)
     } else {
         let selected_run = store::selected_run();
@@ -705,7 +706,7 @@ pub(crate) fn stop_active_run() {
 
 pub(crate) fn approve_active_step() {
     if store::active_view() == store::ActiveView::WorkflowRun {
-        store::approve_workflow_run_review_gate();
+        store::approve_selected_workflow_run_review_gate();
     } else {
         store::approve_selected_run_step();
     }

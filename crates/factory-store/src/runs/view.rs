@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use factory_module_api::commands::SelectedStep;
 use factory_runner::{
-    GateDecision, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data,
+    GateDecision, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data, approval_gate_id,
 };
 use factory_types::AgentProviderId;
 use factory_workflows::{
@@ -18,7 +18,7 @@ use crate::inbox::inbox;
 use crate::runs::hold::{held_runs, stop_held_run};
 use crate::runs::registry::runner_registry;
 use crate::runs::spawn::resolve_runner_gate_by_id;
-use crate::shell::{ActiveView, Shell, shell};
+use crate::shell::{ActiveView, Shell, set_status_message, shell};
 use crate::state::{Core, core};
 use crate::workflow_editor::workflow_editors;
 use crate::workflows_overview::workflows;
@@ -37,8 +37,8 @@ pub(crate) struct RunViews {
     pub(crate) workflow_run_tab: RunDetailTab,
     pub(crate) workflow_run_inspector_visible: bool,
     /// Steps waiting for the user before their session opens (their agent couldn't start MCP
-    /// servers they need, or didn't open the session in time), by run id.
-    pub(crate) run_start_gates: BTreeMap<String, RunStartGate>,
+    /// servers they need, or didn't open the session in time), by run id and step index.
+    pub(crate) run_start_gates: BTreeMap<String, BTreeMap<usize, RunStartGate>>,
 }
 
 /// The signal that holds [`RunViews`]: what reads it draws again when it changes, and only then.
@@ -56,6 +56,25 @@ impl RunViews {
         run_id: &str,
         event: &RunnerEvent,
     ) -> &mut WorkflowRunViewData {
+        match event {
+            RunnerEvent::StepResumed { step_index, .. }
+            | RunnerEvent::StepFinished { step_index, .. }
+            | RunnerEvent::StepStatusChanged {
+                step_index,
+                status: RunStepStatus::Stopped,
+                ..
+            } => {
+                if let Some(gate) = self.remove_start_gate(run_id, *step_index)
+                    && let Ok(mut registry) = runner_registry().lock()
+                {
+                    registry.gates_by_id.remove(&gate.gate_id);
+                }
+            }
+            RunnerEvent::RunFinished { .. } => {
+                self.run_start_gates.remove(run_id);
+            }
+            _ => {}
+        }
         let shown = self.workflow_run_slots.get(run_key).map(String::as_str) == Some(run_id);
         let (project, workflow) = run_key;
         let view = if shown {
@@ -72,6 +91,15 @@ impl RunViews {
             self.workflow_run_selected_step = view.active_step_index;
         }
         view
+    }
+
+    fn remove_start_gate(&mut self, run_id: &str, step_index: usize) -> Option<RunStartGate> {
+        let gates = self.run_start_gates.get_mut(run_id)?;
+        let gate = gates.remove(&step_index);
+        if gates.is_empty() {
+            self.run_start_gates.remove(run_id);
+        }
+        gate
     }
 
     pub(crate) fn ensure_workflow_run_mut(
@@ -420,141 +448,153 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
     sent
 }
 
-/// Approves the review gate the open run waits at, unless the gate offers its own choices in
-/// place of Approve (BRUK-171).
-pub fn approve_workflow_run_review_gate() {
-    decide_workflow_run_review_gate(None);
+/// The review gates that still need an answer in the run view. A runner can accept an
+/// answer before its step-finished event arrives. A held run keeps its answers until resume.
+pub fn workflow_run_waiting_review_steps() -> Vec<usize> {
+    run_views().with(|views| {
+        let key = &views.active_workflow_run_key;
+        let demo;
+        let run = match views.workflow_runs_detail.get(key) {
+            Some(run) => run,
+            None if core().with(|core| core.demo_mode) => {
+                demo = WorkflowRunViewData::for_workflow(&key.0, &key.1);
+                &demo
+            }
+            None => return Vec::new(),
+        };
+        let waiting = run
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.status == RunStepStatus::NeedsApproval)
+            .map(|(index, _)| index);
+        if run.execution_state.is_held() {
+            return held_runs().with(|held| {
+                let Some(run) = views.shown_held_run(held) else {
+                    return Vec::new();
+                };
+                let Some(resume) = &run.record.resume else {
+                    return Vec::new();
+                };
+                waiting
+                    .filter(|index| {
+                        !resume
+                            .gate_answers
+                            .contains_key(&approval_gate_id(&run.saved.id, *index))
+                    })
+                    .collect()
+            });
+        }
+        if let Some(id) = views.workflow_run_slots.get(key) {
+            let Ok(registry) = runner_registry().lock() else {
+                return Vec::new();
+            };
+            return waiting
+                .filter(|index| registry.review_gate_for(id, *index).is_some())
+                .collect();
+        }
+        waiting.collect()
+    })
 }
 
-/// Answers the review gate the open run waits at with its own choice `choice` (BRUK-171), by id,
-/// when the gate offers it.
-pub fn choose_at_workflow_run_review_gate(choice: &str) {
-    decide_workflow_run_review_gate(Some(choice));
+/// Approves the selected step's review gate, or the only waiting gate when another step is selected.
+pub fn approve_selected_workflow_run_review_gate() {
+    let selected = workflow_run_selected_step();
+    let waiting = workflow_run_waiting_review_steps();
+    match waiting.as_slice() {
+        [] => {}
+        [only] => approve_workflow_run_review_gate(*only),
+        _ if waiting.contains(&selected) => approve_workflow_run_review_gate(selected),
+        _ => set_status_message("Several steps need approval. Pick the step to approve."),
+    }
 }
 
-/// Answers the review gate the open run waits at: with its own choice `choice`, or Approve when
-/// `None`. A gate takes only what it offers (BRUK-171), so nothing happens otherwise.
-fn decide_workflow_run_review_gate(choice: Option<&str>) {
-    let mut gate_id = None;
-    let mut closed_id = None;
+/// Approves the review gate shown on the step's card.
+pub fn approve_workflow_run_review_gate(step_index: usize) {
+    decide_workflow_run_review_gate(step_index, None);
+}
+
+/// Answers the step's review gate with one of its own choices.
+pub fn choose_at_workflow_run_review_gate(step_index: usize, choice: &str) {
+    decide_workflow_run_review_gate(step_index, Some(choice));
+}
+
+fn decide_workflow_run_review_gate(step_index: usize, choice: Option<&str>) {
     batch(|| {
         core().with_untracked(|core| {
-            shell().update(|shell| {
-                run_views().update(|run_views| {
-                    inbox().update(|inbox| {
-                        let run_id = run_views
-                            .workflow_run_slots
-                            .get(&run_views.active_workflow_run_key)
-                            .cloned();
-                        // A run still going goes on from its gate once its runner hears, and its
-                        // view follows the run's own events from there, as it does when the gate
-                        // is approved in the Inbox. Only a run no runner runs (Demo Mode's)
-                        // completes in its view (BRUK-166).
-                        let live_gate = run_id.as_deref().and_then(|run_id| {
-                            let reg = runner_registry().lock().ok()?;
-                            reg.active_runs
-                                .contains_key(run_id)
-                                .then(|| reg.review_gate_of(run_id))
-                        });
-                        // A run held while its gate waited (BRUK-175) keeps the answer for when
-                        // it goes on.
-                        let held_run = live_gate.is_none()
-                            .then_some(run_id.as_deref())
-                            .flatten()
-                            .filter(|id| {
-                                held_runs().with_untracked(|held| held.runs.contains_key(*id))
-                            })
-                            .map(str::to_owned);
-                        let (project, workflow) = run_views.active_workflow_run_key.clone();
-                        let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
-                        let run_no = run.run_number;
-                        let held_gate = held_run.and_then(|id| {
-                            run.steps
-                                .iter()
-                                .position(|step| step.status == RunStepStatus::NeedsApproval)
-                                .map(|index| factory_runner::approval_gate_id(&id, index))
-                        });
-                        let kept = held_gate.is_some();
-                        let offered = run
-                            .steps
-                            .iter()
-                            .find(|step| step.status == RunStepStatus::NeedsApproval)
-                            .map(|step| step.gate_choices.as_slice())
-                            .unwrap_or_default();
-                        let label = match choice {
-                            None if offered.is_empty() => None,
-                            Some(choice) => match offered.iter().find(|c| c.id == choice) {
-                                Some(offered) => Some(offered.label.clone()),
-                                None => return,
-                            },
-                            None => {
-                                shell.status_message = Some(format!(
-                                    "Run #{run_no}'s review gate offers its own choices: pick one of them"
-                                ));
-                                return;
-                            }
-                        };
-                        let approved = match (live_gate, held_gate) {
-                            (Some(gate), _) => {
-                                gate_id = gate;
-                                gate_id.is_some()
-                            }
-                            (None, Some(gate)) => {
-                                gate_id = Some(gate);
-                                true
-                            }
-                            (None, None) => {
-                                let approved = run.approve_review_gate();
-                                if approved {
-                                    run_views.workflow_run_selected_step = run.active_step_index;
-                                }
-                                approved
-                            }
-                        };
-                        if approved {
-                            log::info!(
-                                target: "bruk::workflow",
-                                "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no} gate_id={gate_id:?} choice={choice:?}"
-                            );
-                            shell.status_message = Some(match &label {
-                                Some(label) if kept => format!(
-                                    "Chose \"{label}\" at the review gate for run #{run_no}: it goes on with it when you resume it"
-                                ),
-                                None if kept => format!(
-                                    "Approved review gate for run #{run_no}: it goes on from there when you resume it"
-                                ),
-                                Some(label) => format!(
-                                    "Chose \"{label}\" at the review gate for run #{run_no}"
-                                ),
-                                None => format!("Approved review gate for run #{run_no}"),
-                            });
-                            // Answer the gate's Inbox item too: left there, it would decide a later gate.
-                            if let Some(answered) = gate_id.as_deref().and_then(|id| match choice {
-                                Some(choice) => inbox.inbox.choose_review(id, choice, None),
-                                None => inbox.inbox.approve_review(id, None),
-                            }) {
-                                closed_id = Some(answered.id);
-                                inbox.sync_inbox_selection_and_drafts();
-                            }
-                        }
+            run_views().update(|views| {
+                let key = views.active_workflow_run_key.clone();
+                let run_id = views.workflow_run_slots.get(&key).cloned().or_else(|| {
+                    held_runs().with_untracked(|held| {
+                        views.shown_held_run(held).map(|run| run.saved.id.clone())
                     })
-                })
+                });
+                let (project, workflow) = key;
+                let run = views.ensure_workflow_run_mut(core, &project, &workflow);
+                let Some(step) = run.steps.get(step_index) else {
+                    return;
+                };
+                if run.execution_state.is_terminal() || step.status != RunStepStatus::NeedsApproval {
+                    return;
+                }
+                let run_no = run.run_number;
+                let label = match choice {
+                    Some(choice) => {
+                        let Some(offered) = step.gate_choices.iter().find(|c| c.id == choice) else {
+                            return;
+                        };
+                        Some(offered.label.clone())
+                    }
+                    None if step.gate_choices.is_empty() => None,
+                    None => {
+                        set_status_message(format!(
+                            "Run #{run_no}'s review gate offers its own choices: pick one of them"
+                        ));
+                        return;
+                    }
+                };
+                let kept = run.execution_state.is_held();
+                if let Some(id) = run_id {
+                    let gate_id = approval_gate_id(&id, step_index);
+                    let decision = match choice {
+                        Some(id) => GateDecision::Choice { id: id.to_owned(), note: None },
+                        None => GateDecision::Approve { note: None },
+                    };
+                    if !resolve_runner_gate_by_id(&gate_id, decision) {
+                        return;
+                    }
+                    inbox().update(|inbox| {
+                        let answered = match choice {
+                            Some(choice) => inbox.inbox.choose_review(&gate_id, choice, None),
+                            None => inbox.inbox.approve_review(&gate_id, None),
+                        };
+                        if let Some(answered) = answered {
+                            nsh_core::element::close_notification(answered.id);
+                            inbox.sync_inbox_selection_and_drafts();
+                        }
+                    });
+                } else if core.demo_mode && run.approve_review_gate() {
+                    views.workflow_run_selected_step = run.active_step_index;
+                } else {
+                    return;
+                }
+                log::info!(
+                    target: "bruk::workflow",
+                    "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no} step_index={step_index} choice={choice:?}"
+                );
+                set_status_message(match label {
+                    Some(label) if kept => format!(
+                        "Chose \"{label}\" at the review gate for run #{run_no}: it goes on with it when you resume it"
+                    ),
+                    None if kept => format!(
+                        "Approved review gate for run #{run_no}: it goes on from there when you resume it"
+                    ),
+                    Some(label) => format!("Chose \"{label}\" at the review gate for run #{run_no}"),
+                    None => format!("Approved review gate for run #{run_no}"),
+                });
             })
         })
     });
-    if let Some(gate_id) = gate_id {
-        let decision = match choice {
-            Some(choice) => GateDecision::Choice {
-                id: choice.to_owned(),
-                note: None,
-            },
-            None => GateDecision::Approve { note: None },
-        };
-        resolve_runner_gate_by_id(&gate_id, decision);
-    }
-    if let Some(id) = closed_id {
-        nsh_core::element::close_notification(id);
-    }
 }
 
 pub fn edit_active_workflow() {
@@ -643,107 +683,89 @@ pub enum StartGateReason {
 }
 
 /// The open run's step waiting for the user before its session opens, if one is.
-pub fn active_run_start_gate() -> Option<RunStartGate> {
+pub fn active_run_start_gate(step_index: usize) -> Option<RunStartGate> {
     run_views().with(|s| {
         let run_id = s.workflow_run_slots.get(&s.active_workflow_run_key)?;
-        s.run_start_gates.get(run_id).cloned()
+        s.run_start_gates.get(run_id)?.get(&step_index).cloned()
     })
 }
 
-/// Takes the open run's start gate, if it has one, and says in the status bar what answering it
-/// does (`status` gets the gate and gives the message).
-fn take_active_start_gate(
-    status: impl Fn(&RunStartGate) -> Option<String>,
-) -> Option<(String, RunStartGate)> {
-    let mut taken = None;
+/// Answers this step's gate when it offers the action. Its card and status change only
+/// after the runner accepts the decision.
+fn answer_start_gate(
+    step_index: usize,
+    decision: GateDecision,
+    status: impl FnOnce(&StartGateReason) -> Option<String>,
+) -> Option<String> {
+    let (run_id, message) = run_views().with_untracked(|views| {
+        let run_id = views
+            .workflow_run_slots
+            .get(&views.active_workflow_run_key)?;
+        let gate = views.run_start_gates.get(run_id)?.get(&step_index)?;
+        let message = status(&gate.why)?;
+        resolve_runner_gate_by_id(&gate.gate_id, decision).then(|| (run_id.clone(), message))
+    })?;
     batch(|| {
-        shell().update(|shell| {
-            run_views().update(|run_views| {
-                let Some(run_id) = run_views
-                    .workflow_run_slots
-                    .get(&run_views.active_workflow_run_key)
-                    .cloned()
-                else {
-                    return;
-                };
-                let Some(gate) = run_views.run_start_gates.get(&run_id) else {
-                    return;
-                };
-                let Some(message) = status(gate) else {
-                    return;
-                };
-                shell.status_message = Some(message);
-                taken = run_views
-                    .run_start_gates
-                    .remove(&run_id)
-                    .map(|gate| (run_id, gate));
-            })
-        })
+        run_views().update(|views| {
+            views.remove_start_gate(&run_id, step_index);
+        });
+        set_status_message(message);
     });
-    taken
+    Some(run_id)
 }
 
-/// Starts the open run's waiting step again without every MCP server its agent couldn't start.
-pub fn start_run_step_without_mcp_servers() {
-    let taken = take_active_start_gate(|gate| match &gate.why {
-        StartGateReason::McpServers { servers, .. } => Some(format!(
+/// Starts this step again without every MCP server its agent couldn't start.
+pub fn start_run_step_without_mcp_servers(step_index: usize) {
+    let run_id = answer_start_gate(step_index, GateDecision::Approve { note: None }, |why| {
+        let StartGateReason::McpServers { servers } = why else {
+            return None;
+        };
+        Some(format!(
             "Starting step {} again without {}",
-            gate.step_index + 1,
+            step_index + 1,
             servers.join(", ")
-        )),
-        StartGateReason::OpenTimedOut { .. } => None,
+        ))
     });
-    if let Some((run_id, gate)) = taken {
+    if let Some(run_id) = run_id {
         log::info!(
             target: "bruk::workflow",
-            "workflow.run.start_without_mcp run_id={run_id} step_index={} servers=all",
-            gate.step_index
-        );
-        resolve_runner_gate_by_id(&gate.gate_id, GateDecision::Approve { note: None });
-    }
-}
-
-/// Starts the open run's waiting step again without `server`, one of the MCP servers its agent
-/// couldn't start, and with the others.
-pub fn start_run_step_without_mcp_server(server: &str) {
-    let taken = take_active_start_gate(|gate| match &gate.why {
-        StartGateReason::McpServers { servers, .. } if servers.iter().any(|s| s == server) => {
-            Some(format!(
-                "Starting step {} again without {server}",
-                gate.step_index + 1
-            ))
-        }
-        _ => None,
-    });
-    if let Some((run_id, gate)) = taken {
-        log::info!(
-            target: "bruk::workflow",
-            "workflow.run.start_without_mcp run_id={run_id} step_index={} servers={server:?}",
-            gate.step_index
-        );
-        resolve_runner_gate_by_id(
-            &gate.gate_id,
-            GateDecision::StartWithout {
-                servers: vec![server.to_owned()],
-            },
+            "workflow.run.start_without_mcp run_id={run_id} step_index={step_index} servers=all"
         );
     }
 }
 
-/// Has the open run's step whose session didn't open in time try again.
-pub fn try_run_step_again() {
-    let taken = take_active_start_gate(|gate| match gate.why {
-        StartGateReason::OpenTimedOut { .. } => {
-            Some(format!("Trying step {} again", gate.step_index + 1))
-        }
-        StartGateReason::McpServers { .. } => None,
+/// Starts this step again without one of the MCP servers its agent couldn't start.
+pub fn start_run_step_without_mcp_server(step_index: usize, server: &str) {
+    let decision = GateDecision::StartWithout {
+        servers: vec![server.to_owned()],
+    };
+    let run_id = answer_start_gate(step_index, decision, |why| {
+        let StartGateReason::McpServers { servers } = why else {
+            return None;
+        };
+        servers
+            .iter()
+            .any(|s| s == server)
+            .then(|| format!("Starting step {} again without {server}", step_index + 1))
     });
-    if let Some((run_id, gate)) = taken {
+    if let Some(run_id) = run_id {
         log::info!(
             target: "bruk::workflow",
-            "workflow.run.try_step_again run_id={run_id} step_index={}",
-            gate.step_index
+            "workflow.run.start_without_mcp run_id={run_id} step_index={step_index} servers={server:?}"
         );
-        resolve_runner_gate_by_id(&gate.gate_id, GateDecision::Approve { note: None });
+    }
+}
+
+/// Retries this step after its session timed out opening.
+pub fn try_run_step_again(step_index: usize) {
+    let run_id = answer_start_gate(step_index, GateDecision::Approve { note: None }, |why| {
+        matches!(why, StartGateReason::OpenTimedOut { .. })
+            .then(|| format!("Trying step {} again", step_index + 1))
+    });
+    if let Some(run_id) = run_id {
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.try_step_again run_id={run_id} step_index={step_index}"
+        );
     }
 }

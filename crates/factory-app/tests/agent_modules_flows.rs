@@ -2062,6 +2062,181 @@ fn a_step_whose_session_didnt_open_tries_again() {
 }
 
 #[test]
+fn parallel_mcp_start_gates_can_be_answered_in_reverse_order() {
+    answer_parallel_start_gates("all", true);
+}
+
+#[test]
+fn parallel_session_timeouts_can_be_retried_in_reverse_order() {
+    answer_parallel_start_gates("all", false);
+}
+
+#[test]
+fn a_lane_stopped_by_its_join_loses_its_start_gate() {
+    answer_parallel_start_gates("first", true);
+}
+
+fn answer_parallel_start_gates(join: &str, broken_mcp: bool) {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("repo");
+    let dir = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut step = "kind: agent_task, provider: claude, agent: builtin/reviewer".to_owned();
+    let action = if broken_mcp {
+        std::fs::write(
+            repo.join(".agents/mcp_config.json"),
+            r#"{"mcpServers":{"broken":{"command":"nope"}}}"#,
+        )
+        .unwrap();
+        step.push_str(", mcp: [broken]");
+        "id:wf-mcp-start-without"
+    } else {
+        fake.state().open_timeouts = 2;
+        "id:wf-open-try-again"
+    };
+    std::fs::write(
+        dir.join("reviews.yaml"),
+        format!(
+            "id: reviews
+name: Reviews
+max_parallel_steps: 2
+steps:
+  - kind: parallel
+    id: reviews
+    name: Reviews
+    join: {join}
+    lanes:
+      - id: first
+        steps:
+          - {{ {step}, id: a, name: First, prompt: Review A }}
+      - id: second
+        steps:
+          - {{ {step}, id: b, name: Second, prompt: Review B }}
+  - {{ kind: approval_gate, id: finish, name: Finish, prompt: Finish reviews? }}
+"
+        ),
+    )
+    .unwrap();
+    init_repo(&repo);
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    link_project(&mut app, "reviews", &repo);
+    start_run(&mut app, "reviews");
+    for number in [1, 2] {
+        app.wait_for_within(&format!("id:wf-step-card-{number} >> text:Paused"), WAIT)
+            .unwrap();
+    }
+    app.press("id:wf-step-card-2").unwrap();
+    app.wait_for(action).unwrap();
+    app.press(action).unwrap();
+    app.wait_for_within("id:wf-step-card-2 >> text:Done", WAIT)
+        .unwrap();
+
+    if join == "first" {
+        app.wait_for_within("id:wf-step-card-1 >> text:Stopped", WAIT)
+            .unwrap();
+        app.wait_for_within("id:wf-step-card-3 >> text:Needs approval", WAIT)
+            .unwrap();
+        app.press("id:wf-step-card-1").unwrap();
+        assert!(!app.screen().matches("id:wf-mcp-gate").unwrap());
+        assert_eq!(fake.prompt_texts(), ["Review B"]);
+    } else {
+        app.press("id:wf-step-card-1").unwrap();
+        app.wait_for(action).unwrap();
+        app.press(action).unwrap();
+        app.wait_for_within("id:wf-step-card-1 >> text:Done", WAIT)
+            .unwrap();
+        assert_eq!(fake.prompt_texts(), ["Review B", "Review A"]);
+    }
+    app.wait_for_within("id:wf-step-card-3 >> text:Needs approval", WAIT)
+        .unwrap();
+    app.press("id:wf-step-card-3").unwrap();
+    app.press("id:wf-approve-gate-btn").unwrap();
+    app.wait_for_within("Completed 'Reviews' (3 steps)", WAIT)
+        .unwrap();
+}
+
+#[test]
+fn held_parallel_gates_keep_each_steps_answer_until_resume() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("repo");
+    let dir = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("reviews.yaml"), "id: reviews
+name: Reviews
+steps:
+  - kind: parallel
+    id: reviews
+    name: Reviews
+    lanes:
+      - id: first
+        steps:
+          - { kind: approval_gate, id: a, name: First, prompt: Approve A? }
+      - id: second
+        steps:
+          - { kind: approval_gate, id: b, name: Second, choices: [{id: ship, label: Ship it}] }
+      - id: hold
+        steps:
+          - { kind: approval_gate, id: go, name: Begin, prompt: Begin? }
+          - { kind: shell_command, id: move, name: Move, writes: false, command: 'git show-ref --verify --quiet refs/heads/moved || git checkout -q -b moved' }
+").unwrap();
+    init_repo(&repo);
+    let mut app = start_with_db(db_path.clone());
+    link_project(&mut app, "reviews", &repo);
+    start_run(&mut app, "reviews");
+    for number in [1, 2, 3] {
+        app.wait_for_within(
+            &format!("id:wf-step-card-{number} >> text:Needs approval"),
+            WAIT,
+        )
+        .unwrap();
+    }
+    app.press("id:wf-step-card-3").unwrap();
+    app.press("id:wf-approve-gate-btn").unwrap();
+    app.wait_for_within("id:wf-held-banner", WAIT).unwrap();
+
+    app.press("id:wf-step-card-2").unwrap();
+    app.press("id:wf-gate-choice-ship").unwrap();
+    app.wait_for_within(
+        "Chose \"Ship it\" at the review gate for run #1: it goes on with it when you resume it",
+        WAIT,
+    )
+    .unwrap();
+    assert!(!app.screen().matches("id:wf-gate-choice-ship").unwrap());
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let held = db.list_held_workflow_runs().unwrap();
+    let (run, record) = &held[0];
+    let answers = &record.resume.as_ref().unwrap().gate_answers;
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[&factory_core::runner::approval_gate_id(&run.id, 1)],
+        factory_workflows::GateAnswer::Choice {
+            id: "ship".to_owned(),
+            note: None
+        }
+    );
+    // The selected step is already answered. The shortcut can approve the remaining gate.
+    app.press_key("mod+enter").unwrap();
+    app.wait_for_within(
+        "Approved review gate for run #1: it goes on from there when you resume it",
+        WAIT,
+    )
+    .unwrap();
+    let held = db.list_held_workflow_runs().unwrap();
+    let answers = &held[0].1.resume.as_ref().unwrap().gate_answers;
+    assert_eq!(answers.len(), 2);
+    assert_eq!(
+        answers[&factory_core::runner::approval_gate_id(&run.id, 0)],
+        factory_workflows::GateAnswer::Approve { note: None }
+    );
+    app.press("id:wf-held-retry-step").unwrap();
+    app.wait_for_within("Completed 'Reviews' (4 steps)", WAIT)
+        .unwrap();
+}
+
+#[test]
 fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
     let fake = Fake::ready();
     let _modules = with_fake(&fake);

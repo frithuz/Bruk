@@ -241,12 +241,13 @@ pub use runs::hold::{
 };
 pub use runs::view::{
     RunStartGate, StartGateReason, active_run_start_gate, active_workflow_run,
-    active_workflow_run_key, active_workflow_run_state, approve_workflow_run_review_gate,
-    choose_at_workflow_run_review_gate, edit_active_workflow, select_workflow_run_step,
-    set_workflow_run_tab, start_run_step_without_mcp_server, start_run_step_without_mcp_servers,
-    steer_workflow_run_step, stop_workflow_run, toggle_pause_workflow_run,
-    toggle_workflow_run_inspector, try_run_step_again, workflow_run_inspector_visible,
-    workflow_run_selected_step, workflow_run_tab,
+    active_workflow_run_key, active_workflow_run_state, approve_selected_workflow_run_review_gate,
+    approve_workflow_run_review_gate, choose_at_workflow_run_review_gate, edit_active_workflow,
+    select_workflow_run_step, set_workflow_run_tab, start_run_step_without_mcp_server,
+    start_run_step_without_mcp_servers, steer_workflow_run_step, stop_workflow_run,
+    toggle_pause_workflow_run, toggle_workflow_run_inspector, try_run_step_again,
+    workflow_run_inspector_visible, workflow_run_selected_step, workflow_run_tab,
+    workflow_run_waiting_review_steps,
 };
 pub use secrets::edit::{
     create_app_keychain_secret, create_app_manager_secret, create_credential,

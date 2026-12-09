@@ -158,12 +158,13 @@ impl RunnerRegistry {
             .max(1)
     }
 
-    /// The id of the review gate the run `run_id` waits at, if it waits at one.
-    pub(crate) fn review_gate_of(&self, run_id: &str) -> Option<String> {
+    /// The live review gate for this step of the run, if it is waiting.
+    pub(crate) fn review_gate_for(&self, run_id: &str, step_index: usize) -> Option<String> {
+        let id = factory_runner::approval_gate_id(run_id, step_index);
         self.gates_by_id
-            .iter()
-            .find(|(_, gate)| gate.run_id == run_id && gate.kind == GateKind::Review)
-            .map(|(gate_id, _)| gate_id.clone())
+            .get(&id)
+            .filter(|gate| gate.kind == GateKind::Review)
+            .map(|_| id)
     }
 }
 

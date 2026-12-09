@@ -1586,13 +1586,16 @@ fn output_tab_view(
     }
 
     if !run.execution_state.is_terminal()
-        && let Some(gate) =
-            store::active_run_start_gate().filter(|gate| gate.step_index == step_index)
+        && let Some(gate) = store::active_run_start_gate(step_index)
     {
         stream_col = stream_col.child(start_gate_card(&gate));
     }
 
-    if step.status == RunStepStatus::NeedsApproval && !run.execution_state.is_terminal() {
+    if step.status == RunStepStatus::NeedsApproval
+        && !run.execution_state.is_terminal()
+        && (!run.execution_state.is_held()
+            || store::workflow_run_waiting_review_steps().contains(&step_index))
+    {
         let mut answers = view()
             .flex_row()
             .flex_wrap()
@@ -1604,7 +1607,7 @@ fn output_tab_view(
                 "wf-approve-gate-btn",
                 "Approve Review Gate",
                 "Approve & Continue",
-                store::approve_workflow_run_review_gate,
+                move || store::approve_workflow_run_review_gate(step_index),
             ));
         } else {
             // A gate with choices of its own offers them in place of Approve (BRUK-171).
@@ -1614,7 +1617,7 @@ fn output_tab_view(
                     &format!("wf-gate-choice-{}", choice.id),
                     &choice.label,
                     &choice.label,
-                    move || store::choose_at_workflow_run_review_gate(&id),
+                    move || store::choose_at_workflow_run_review_gate(step_index, &id),
                 ));
             }
         }
@@ -1741,6 +1744,7 @@ fn gate_answer_button(
 }
 
 fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
+    let step_index = gate.step_index;
     let agent = gate.provider.label();
     let quoted = |servers: &[String]| -> String {
         let names: Vec<String> = servers.iter().map(|server| format!("'{server}'")).collect();
@@ -1773,7 +1777,7 @@ fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
                     "wf-mcp-start-without",
                     "Start Without It".to_owned(),
                     true,
-                    store::start_run_step_without_mcp_servers,
+                    move || store::start_run_step_without_mcp_servers(step_index),
                 ));
             } else {
                 parts.push(
@@ -1786,14 +1790,14 @@ fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
                         "wf-mcp-start-without-one",
                         format!("Start Without '{server}'"),
                         false,
-                        move || store::start_run_step_without_mcp_server(&chosen),
+                        move || store::start_run_step_without_mcp_server(step_index, &chosen),
                     ));
                 }
                 actions = actions.child(gate_button(
                     "wf-mcp-start-without",
                     "Start Without All of Them".to_owned(),
                     true,
-                    store::start_run_step_without_mcp_servers,
+                    move || store::start_run_step_without_mcp_servers(step_index),
                 ));
             }
             parts.join(" ")
@@ -1803,7 +1807,7 @@ fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
                 "wf-open-try-again",
                 "Try Again".to_owned(),
                 true,
-                store::try_run_step_again,
+                move || store::try_run_step_again(step_index),
             ));
             format!(
                 "{agent} didn't open the session{}. Try again, or stop the run.",

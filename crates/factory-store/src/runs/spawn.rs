@@ -80,28 +80,23 @@ fn nodes_require_agent(
     })
 }
 
-/// Decides the gate `gate_id` and forgets it. The runner ignores a decision for a gate its run
-/// isn't waiting at. A gate of a run held while it waited (BRUK-175) keeps the decision for when
-/// the run goes on.
-pub(crate) fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) {
-    let gate = runner_registry()
-        .lock()
-        .ok()
-        .and_then(|mut reg| reg.gates_by_id.remove(gate_id));
-    match gate {
-        Some(gate) => {
-            if !gate.control.resolve_gate(gate_id, decision) {
-                log::info!(
-                    target: "bruk::workflow",
-                    "workflow.run.gate_decision_ignored run_id={} gate_id={gate_id}",
-                    gate.run_id
-                );
-            }
+/// Returns whether the runner accepted the decision or a held run kept it for later.
+pub(crate) fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) -> bool {
+    if let Ok(mut reg) = runner_registry().lock()
+        && let Some(gate) = reg.gates_by_id.get(gate_id)
+    {
+        if gate.control.resolve_gate(gate_id, decision) {
+            reg.gates_by_id.remove(gate_id);
+            return true;
         }
-        None => {
-            crate::runs::hold::keep_held_gate_answer(gate_id, &decision);
-        }
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.gate_decision_ignored run_id={} gate_id={gate_id}",
+            gate.run_id
+        );
+        return false;
     }
+    crate::runs::hold::keep_held_gate_answer(gate_id, &decision)
 }
 
 /// What a run of a workflow is started with: what its inputs are given.
@@ -1032,7 +1027,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         );
                     }
                     run_views().update(|s| {
-                        s.run_start_gates.insert(run_id.clone(), gate);
+                        s.run_start_gates.entry(run_id.clone()).or_default().insert(gate.step_index, gate);
                     });
                 }
                 match &event {
@@ -1082,13 +1077,6 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         let mut closed = None;
                         inbox().update(|s| closed = s.settle_stopped_gate(&gate_id));
                         close_notifications(closed.into_iter().collect());
-                    }
-                    RunnerEvent::StepResumed { .. } | RunnerEvent::RunFinished { .. }
-                        if run_views().with(|s| s.run_start_gates.contains_key(&run_id)) =>
-                    {
-                        run_views().update(|s| {
-                            s.run_start_gates.remove(&run_id);
-                        });
                     }
                     _ => {}
                 }
@@ -1443,5 +1431,103 @@ pub(crate) async fn clean_up_finished_run_worktree(
             path.display(),
             outcome.describe()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{state_for, workflow_from};
+
+    #[test]
+    fn a_rejected_choice_leaves_the_gate_open_for_the_inbox_answer() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let project = ProjectDatabase::open(&db_path)
+            .unwrap()
+            .register_project("Reviews", root.clone(), "main", "")
+            .unwrap();
+        let mut state = state_for(&db_path);
+        let workflow = workflow_from(
+            "id: wf
+name: Reviews
+steps:
+  - {kind: approval_gate, id: review, name: Review, choices: [{id: ship, label: Ship it}]}
+",
+        );
+        let run_id = "rejected-choice";
+        let request = run_request(
+            &state.core,
+            &state.settings,
+            &state.secrets,
+            &project,
+            BrukCatalog::load_for_project(&root),
+            workflow,
+            &RunStart::again(BTreeMap::new(), None, None, "Review"),
+            run_id.to_owned(),
+            1,
+        );
+        let (control, events) = spawn_workflow_run(request);
+        let next = || {
+            events
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+        };
+        let item = loop {
+            let event = next();
+            if let Some(gate) = ReviewGate::from_event(&event) {
+                break gate.attention_request("Reviews", "Reviews", 1);
+            }
+            assert!(
+                !matches!(event, RunnerEvent::RunFinished { .. }),
+                "{event:?}"
+            );
+        };
+        let gate_id = item.id.clone();
+        state.inbox.inbox.pending.push(item);
+        runner_registry().lock().unwrap().gates_by_id.insert(
+            gate_id.clone(),
+            PendingGate {
+                run_id: run_id.to_owned(),
+                control,
+                kind: GateKind::Review,
+            },
+        );
+        let choose = |id: &str| GateDecision::Choice {
+            id: id.to_owned(),
+            note: None,
+        };
+        assert!(!resolve_runner_gate_by_id(&gate_id, choose("other")));
+        assert_eq!(
+            runner_registry()
+                .lock()
+                .unwrap()
+                .review_gate_for(run_id, 0)
+                .as_ref(),
+            Some(&gate_id)
+        );
+        let answered = state
+            .inbox
+            .inbox
+            .choose_review(&gate_id, "ship", None)
+            .unwrap();
+        assert!(resolve_runner_gate_by_id(&answered.id, choose("ship")));
+        assert!(
+            runner_registry()
+                .lock()
+                .unwrap()
+                .review_gate_for(run_id, 0)
+                .is_none()
+        );
+        loop {
+            if let RunnerEvent::RunFinished { status, .. } = next() {
+                assert_eq!(status, RunExecutionState::Succeeded);
+                break;
+            }
+        }
     }
 }

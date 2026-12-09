@@ -106,8 +106,16 @@ succeeded, and stay after a failed or stopped run when Settings › Advanced ›
 worktrees** is on. Cleaning up old run folders removes them whatever they hold.
 
 While several steps run, the run shows **Running · 3 steps**; it shows **Needs approval** or
-**Paused** only once no step runs beside the gate or step that waits. Each gate has its own Inbox
-item. Steering goes to one step: with several running, the composer asks which, and the note goes
+**Paused** only once no step runs beside the gate or step that waits. Each approval gate has its
+own Inbox item. You can also select its step in the run view and answer it there. **Run › Approve
+Step** (⌘↩) uses the selected step's gate, or the only waiting gate if another step is selected.
+When several gates are waiting, select the one you want first. If it offers choices, pick one on
+the card or in the Inbox.
+
+If an agent couldn't start a required MCP server or its session timed out opening, select that
+step to see its start options. You can retry parallel steps in any order.
+
+Steering goes to one step: with several running, the composer asks which, and the note goes
 to the one you pick. **Stop** ends every lane. Once a gate is the only step waiting, Bruk clears
 the run's secrets from memory, as it does for a gate on its own; while other steps run beside it,
 they keep theirs.

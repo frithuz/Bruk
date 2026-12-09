@@ -95,7 +95,7 @@ fn context() -> PermissionContext<'static> {
 }
 
 /// A workflow parsed from `yaml`, as a project file would load.
-fn workflow_from(yaml: &str) -> WorkflowDef {
+pub(crate) fn workflow_from(yaml: &str) -> WorkflowDef {
     WorkflowDef::parse_yaml(
         "wf",
         yaml,
@@ -670,7 +670,7 @@ fn the_run_header_approves_only_its_runs_review_gate() {
         gate("run-1", GateKind::StepStart),
     );
     assert_eq!(
-        reg.review_gate_of("run-1"),
+        reg.review_gate_for("run-1", 0),
         None,
         "a step's start gate isn't a review"
     );
@@ -678,8 +678,22 @@ fn the_run_header_approves_only_its_runs_review_gate() {
         .insert("gate-run-2-1".to_owned(), gate("run-2", GateKind::Review));
     reg.gates_by_id
         .insert("gate-run-1-3".to_owned(), gate("run-1", GateKind::Review));
-    assert_eq!(reg.review_gate_of("run-1").as_deref(), Some("gate-run-1-3"));
-    assert_eq!(reg.review_gate_of("run-3"), None);
+    for i in [2, 10] {
+        reg.gates_by_id.insert(
+            factory_runner::approval_gate_id("run-1", i),
+            gate("run-1", GateKind::Review),
+        );
+    }
+    assert_eq!(
+        reg.review_gate_for("run-1", 2).as_deref(),
+        Some("gate-run-1-2")
+    );
+    assert_eq!(
+        reg.review_gate_for("run-1", 10).as_deref(),
+        Some("gate-run-1-10")
+    );
+    assert_eq!(reg.review_gate_for("run-1", 1), None);
+    assert_eq!(reg.review_gate_for("run-3", 3), None);
 }
 
 #[test]
@@ -3000,7 +3014,7 @@ fn the_run_count_comes_from_the_projects_saved_runs_as_bruk_loads() {
     );
 }
 
-fn state_for(db_path: &Path) -> AppState {
+pub(crate) fn state_for(db_path: &Path) -> AppState {
     AppState::from_database_result_with_path(
         ProjectDatabase::open(db_path),
         Some(BrukHome::with_database_path(db_path)),

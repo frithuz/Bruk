@@ -3786,6 +3786,148 @@ fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
     assert_view_rebuilds_from_history(&db_path, &runs[0]);
 }
 
+/// Starts two parallel gates at the given (zero-based) step indices, using shell steps
+/// before the block and in the second lane to put the gates on those rows.
+fn start_parallel_reviews(
+    temp: &TempDir,
+    [first, second]: [usize; 2],
+    [first_choices, second_choices]: [&str; 2],
+) -> nsh_testing::Headless {
+    let repo = temp.path().join("reviews");
+    let dir = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    let setup = |indices: std::ops::Range<usize>, indent: &str| -> String {
+        indices.map(|i| format!("{indent}- {{ kind: shell_command, id: setup{i}, name: Setup {i}, writes: false, command: 'true' }}\n")).collect()
+    };
+    let before_block = setup(0..first, "  ");
+    let before_second = setup(first + 1..second, "          ");
+    std::fs::write(
+        dir.join("reviews.yaml"),
+        format!(
+            "id: reviews
+name: Reviews
+steps:
+{before_block}  - kind: parallel
+    id: checks
+    name: Checks
+    lanes:
+      - id: first
+        steps:
+          - kind: approval_gate
+            id: a
+            name: First review
+            prompt: Approve A?
+            {first_choices}
+      - id: second
+        steps:
+{before_second}          - kind: approval_gate
+            id: b
+            name: Second review
+            prompt: Approve B?
+            {second_choices}
+"
+        ),
+    )
+    .unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "reviews").unwrap();
+    app.type_text("text:Repository path", &repo.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'reviews'").unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-reviews").unwrap();
+    app.press("id:wfo-row-reviews").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
+    for number in [first + 1, second + 1] {
+        app.wait_for(&format!("id:wf-step-card-{number} >> text:Needs approval"))
+            .unwrap();
+    }
+    app
+}
+
+#[test]
+fn approving_the_second_parallel_card_leaves_only_the_first_review_in_the_inbox() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_parallel_reviews(&temp, [1, 2], ["", ""]);
+    app.press("id:wf-step-card-3").unwrap();
+    app.press("id:wf-approve-gate-btn").unwrap();
+    app.wait_for("id:wf-step-card-3 >> text:Done").unwrap();
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for("First review").unwrap();
+    assert!(!app.screen().shows("Second review"));
+    app.press("id:inbox-approve-review").unwrap();
+    app.wait_for("Completed 'Reviews' (3 steps)").unwrap();
+}
+
+#[test]
+fn choosing_on_a_parallel_card_answers_that_steps_choices() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_parallel_reviews(
+        &temp,
+        [1, 2],
+        [
+            "choices: [{id: first, label: Choose A}]",
+            "choices: [{id: second, label: Choose B}]",
+        ],
+    );
+    app.press("id:wf-step-card-3").unwrap();
+    app.press("id:wf-gate-choice-second").unwrap();
+    app.wait_for("id:wf-step-card-3 >> text:Done").unwrap();
+    app.press("id:wf-step-card-2").unwrap();
+    // Plain Approve is not offered. The gate can still be answered from the Inbox.
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("Run #1's review gate offers its own choices: pick one of them")
+        .unwrap();
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for("id:inbox-gate-choice-first").unwrap();
+    app.press("id:inbox-gate-choice-first").unwrap();
+    app.wait_for("Completed 'Reviews' (3 steps)").unwrap();
+}
+
+#[test]
+fn choosing_at_step_index_two_keeps_step_tens_gate_answerable_in_the_inbox() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_parallel_reviews(
+        &temp,
+        [2, 10],
+        [
+            "choices: [{id: first, label: Choose A}]",
+            "choices: [{id: second, label: Choose B}]",
+        ],
+    );
+    app.press("id:wf-step-card-3").unwrap();
+    app.press("id:wf-gate-choice-first").unwrap();
+    app.wait_for("id:wf-step-card-3 >> text:Done").unwrap();
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for("id:inbox-gate-choice-second").unwrap();
+    app.press("id:inbox-gate-choice-second").unwrap();
+    app.wait_for("Completed 'Reviews' (11 steps)").unwrap();
+}
+
+#[test]
+fn approve_step_shortcut_uses_the_selected_gate_or_the_only_waiting_gate() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_parallel_reviews(&temp, [1, 2], ["", ""]);
+    app.press("id:wf-step-card-1").unwrap();
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("Several steps need approval. Pick the step to approve.")
+        .unwrap();
+    app.press("id:wf-step-card-3").unwrap();
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("id:wf-step-card-3 >> text:Done").unwrap();
+    app.wait_for("id:wf-step-card-2 >> text:Needs approval")
+        .unwrap();
+    app.press("id:wf-step-card-1").unwrap();
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("Completed 'Reviews' (3 steps)").unwrap();
+}
+
 /// A gate with choices of its own (BRUK-171) offers them, and not Approve or Request Changes, in
 /// the run view and in the Inbox, and the note typed in the Inbox goes with the one picked there.
 /// A loop whose exit condition tests the choice goes round until it's the one it waits for, and
