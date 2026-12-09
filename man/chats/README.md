@@ -96,12 +96,17 @@ such reply, however it ended, Bruk compares `.claude/`, `.codex/`, `.agents/`, `
 they were before it, whether git tracks the files or not, with what the reply's subagents changed
 counting as its own. Read-only replies aren't checked.
 
+Bruk checks up to 20,000 files in each settings folder and skips the checkouts under
+`.claude/worktrees/`. If a reply pushes a folder past the limit, the next message waits for
+review even if the diff is empty. A folder that was already over the limit gets a warning.
+Changes beyond the limit stay out of the diff and Undo.
+
 When anything there changed, the reply ends naming the files, and a banner takes the composer's
 place, showing how each file changed, until you choose: **Keep** goes on with the change, and
-**Undo** puts the files back as they were before that reply (a file over 4 MB, which Bruk keeps no
-copy of, can't be put back, and Undo says so). Until then the chat sends nothing, neither a new
-message nor the last one again, and messages you sent while the reply ran aren't sent after it: the
-chat lists them. The banner is still there after Bruk restarts.
+**Undo** puts the files and their permissions back as they were before that reply. Undo reports any
+file too large for Bruk to have kept a copy of (over 4 MB). Until you choose, the chat waits to
+send another message or retry the last one. It lists any messages you sent while the reply ran.
+The banner is still there after Bruk restarts.
 
 ## Attachments
 

@@ -155,9 +155,10 @@ child session of its own on the same agent, never in a wider mode than the step'
 them before the step's own turn.
 After a step that can write (workspace write or full access), however its turn ended, the runner
 compares the agents' settings, hooks and rules at the top of its working directory with what they
-were before it, what its subagents changed included, and when anything changed, holds the run before
-its next agent step until someone keeps or undoes the change (`RunState::SettingsChanged`); a chat's
-next message waits the same way.
+were before it, including its subagents' changes. A detected change or a settings folder newly
+over the 20,000-file scan limit holds the run before its next agent step until someone selects
+Keep or Undo (`RunState::SettingsChanged`). A chat's next message waits the same way.
+The host skips `.claude/worktrees/` and reports a pre-existing scan limit as a warning.
 Report a server that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a
 server the step names, or one with `blocks_session`, stops the step's turn (or keeps it from being
 prompted), and the step waits for the user, who can start it again in a new session without that

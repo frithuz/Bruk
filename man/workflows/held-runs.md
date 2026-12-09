@@ -181,6 +181,13 @@ what they were when the step started: `.claude/`, `.codex/`, `.agents/`, `.agent
 included. What the step's subagents changed counts as the step's own. Read-only steps aren't
 checked.
 
+Bruk checks up to 20,000 files in each settings folder and skips the checkouts under
+`.claude/worktrees/`. It checks the top-level `.mcp.json` independently. If a folder crosses
+the limit during the turn, the next agent step waits for review even if the diff is empty.
+If the folder was already over the limit, the transcript warns and the run continues unless
+Bruk found a change. File permission changes count even when the contents stay the same.
+The review names each affected folder. Undo can only act on changes Bruk could check.
+
 When anything there changed, the step's transcript names the files ("Claude changed the agents'
 settings, hooks or rules: `.claude/settings.json`. No later agent step of this run starts until
 you keep the change or undo it."), and the run is held before its next agent step as **Agent
@@ -195,10 +202,10 @@ It doesn't go on by itself:
 
 - **Keep** goes on from the step it stopped before, with the files as they are.
 - **Undo** puts those files back as they were before the step that changed them, then goes on: it
-  removes the files the step added, writes back the ones it changed or removed (a hook script's
-  executable bit and symbolic links included), and replaces a link the step put in place of a
-  folder. A file too large for Bruk to keep a copy of (over 4 MB) can't be put back: Undo says so,
-  and the run keeps waiting.
+  removes the files the step added, writes back the ones it changed or removed with their saved
+  permissions, and restores symbolic links. If a parent folder has since been replaced by a
+  symbolic link, Undo reports the affected path. Undo also reports any file too large for Bruk
+  to have kept a copy of (over 4 MB). In either case, the run keeps waiting.
 - **Stop Run** ends it, leaving the files as they are.
 
 Keep and Undo are offered once nothing else holds the run: while the next step's agent or model

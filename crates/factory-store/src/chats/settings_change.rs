@@ -33,7 +33,10 @@ pub(crate) fn chat_working_dir(session: &ChatSession, project_root: &Path) -> Pa
 
 /// Why chat `session` can't start a turn while a change to the agents' settings waits, if one does.
 pub(crate) fn settings_change_refusal(session: &ChatSession) -> Option<String> {
-    session.settings_change.as_ref().map(|_| {
+    session.settings_change.as_ref().map(|change| {
+        if change.files.is_empty() {
+            return change.with_limit_notes("Review the settings check before sending another message.".to_owned());
+        }
         format!(
             "{} changed the agents' settings in this chat. Keep or undo the change before sending another message.",
             session.agent_label()
@@ -71,11 +74,18 @@ impl Chats {
             change
                 .undo(&working_dir)
                 .map_err(|problems| format!("Bruk couldn't undo the change: {problems}"))?;
-            format!(
-                "Put back {} as before {}'s change.",
-                change.listed(),
-                session.agent_label()
-            )
+            let restored = if change.files.is_empty() {
+                "Bruk found no checked files to put back.".to_owned()
+            } else {
+                format!(
+                    "Put back {} as before {}'s change.",
+                    change.listed(),
+                    session.agent_label()
+                )
+            };
+            change.with_limit_notes(restored)
+        } else if change.files.is_empty() {
+            "Kept the agents' settings as they are.".to_owned()
         } else {
             format!(
                 "Kept {}'s change to {}.",
@@ -108,10 +118,9 @@ pub fn active_chat_settings_change() -> Option<ChatSettingsChange> {
             let change = session.settings_change.as_ref()?;
             Some(ChatSettingsChange {
                 chat_id: chat_id.clone(),
-                message: format!(
-                    "{} changed the agents' settings, hooks or rules: {}. No later session in this chat loads them until you agree. Keep goes on with the change; Undo puts those files back as they were before that reply.",
-                    session.agent_label(),
-                    change.listed()
+                message: change.review_notice(
+                    &session.agent_label(),
+                    "Review the settings before sending another message. Keep continues with the current settings. Undo restores any changes Bruk could check.",
                 ),
                 diffs: change.diffs(),
             })

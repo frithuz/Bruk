@@ -79,6 +79,7 @@ factory-workflows = { path = "crates/factory-workflows" }
 agent-client-protocol = "5.6.1"
 aho-corasick = "1.1"
 base64 = "0.22"
+cap-primitives = "4"
 cc = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "7"

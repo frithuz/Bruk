@@ -322,16 +322,21 @@ impl StepSettingsChange {
     /// What holds the run for it: `"Claude changed the agents' settings in step 'Implement'"`,
     /// or in a lane, `"… in step 'Implement' of lane 'claude'"`.
     pub fn cause(&self) -> String {
-        match &self.lane {
-            Some(lane) => format!(
-                "{} changed the agents' settings in step '{}' of lane '{lane}'",
-                self.agent, self.step
-            ),
-            None => format!(
+        let mut cause = if self.change.files.is_empty() && !self.change.truncated.is_empty() {
+            format!(
+                "Bruk couldn't check all the agents' settings in step '{}'",
+                self.step
+            )
+        } else {
+            format!(
                 "{} changed the agents' settings in step '{}'",
                 self.agent, self.step
-            ),
+            )
+        };
+        if let Some(lane) = &self.lane {
+            cause.push_str(&format!(" of lane '{lane}'"));
         }
+        cause
     }
 
     /// Where the changed files are: [`Self::dir`], or else `working_dir`, the run's.
@@ -1000,11 +1005,13 @@ steps:
                     step: "Implement".to_owned(),
                     agent: "Claude".to_owned(),
                     change: AgentSettingsChange {
+                        truncated: BTreeMap::new(),
                         files: vec![factory_types::ChangedSettingsFile {
                             path: ".claude/settings.json".to_owned(),
                             before: Some(factory_types::SettingsFileContent::Text {
                                 text: "{}\n".to_owned(),
                                 executable: false,
+                                mode: None,
                             }),
                             diff: factory_types::DiffFileChange::default(),
                         }],

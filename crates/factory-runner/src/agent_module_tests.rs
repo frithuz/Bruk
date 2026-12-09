@@ -4556,13 +4556,10 @@ fn a_run_held_for_a_settings_change_goes_on_once_its_kept_or_undone() {
         assert_eq!(run_finished(&events).0, RunExecutionState::SettingsChanged);
         let mut resume = held(&events).resume.unwrap();
         let pending = resume.pending_settings.take().unwrap();
-        assert_eq!(
-            pending.change.files[0].before,
-            Some(factory_types::SettingsFileContent::Text {
-                text: "{}\n".to_owned(),
-                executable: false
-            })
-        );
+        assert!(matches!(
+            &pending.change.files[0].before,
+            Some(factory_types::SettingsFileContent::Text { text, executable: false, .. }) if text == "{}\n"
+        ));
         if undo {
             pending.change.undo(&repo).unwrap();
         }

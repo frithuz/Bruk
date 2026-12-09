@@ -2060,7 +2060,7 @@ fn run_through_module(
         .as_ref()
         .and_then(AgentSettingsSnapshot::changes)
     {
-        *settings_change = Some(note_settings_change(env, step, &transcript, change));
+        *settings_change = note_settings_change(env, step, &transcript, change);
     }
     // What the read-only check after the turn found and put back reaches the transcript however
     // the turn ended (BRUK-131): in a turn that finishes, as the step's failure.
@@ -2303,15 +2303,26 @@ fn note_settings_change(
     step: &AgentTaskStepDef,
     transcript: &StepTranscript<'_>,
     change: AgentSettingsChange,
-) -> StepSettingsChange {
+) -> Option<StepSettingsChange> {
     let label = transcript.provider.label();
     transcript.notice(
         env,
-        env.redactor.redact(&format!(
-            "{label} changed the agents' settings, hooks or rules: {}. No later agent step of this run starts until you keep the change or undo it.",
-            change.listed()
+        env.redactor.redact(&change.review_notice(
+            &label,
+            "No later agent step of this run starts until you keep the change or undo it.",
         )),
     );
+    if !change.truncated.is_empty() {
+        log::warn!(
+            "workflow.step.settings_scan_limited run_id={} step_index={} folders={:?}",
+            env.request.run_id,
+            transcript.step_index,
+            change.truncated
+        );
+    }
+    if !change.requires_review() {
+        return None;
+    }
     log::info!(
         "workflow.step.settings_changed run_id={} step_index={} step={:?} files={}",
         env.request.run_id,
@@ -2319,14 +2330,14 @@ fn note_settings_change(
         step.name,
         change.files.len(),
     );
-    StepSettingsChange {
+    Some(StepSettingsChange {
         step: step.name.clone(),
         agent: label,
         change,
         // The runner names the lane, when the step ran in one's copy (BRUK-176).
         lane: None,
         dir: None,
-    }
+    })
 }
 
 /// Ends an agent step whose agent, and subagents, sent nothing for the project's step timeout

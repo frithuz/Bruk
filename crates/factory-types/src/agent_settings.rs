@@ -19,13 +19,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::secrets::ROOT_MCP_JSON_PATH;
 use crate::util::metadata_is_executable;
 use crate::workflow::{DiffFileChange, DiffLine, DiffLineKind};
+
+mod undo;
 
 /// The folders and files, from the top of a working directory, the agents load a repository's
 /// settings, hooks, rules, skills and MCP servers from: Claude's `.claude`, Codex's `.codex`,
@@ -58,8 +60,8 @@ pub fn is_agent_settings_path(path: &str) -> bool {
 const MAX_KEPT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// How much a snapshot keeps in all; files read after that are only told apart.
 const MAX_KEPT_BYTES: u64 = 32 * 1024 * 1024;
-/// How many files a snapshot looks at, at most.
-const MAX_FILES: usize = 20_000;
+/// How many files a snapshot looks at in each settings folder.
+const MAX_FILES_PER_FOLDER: usize = 20_000;
 /// How many lines of a file's diff are kept, as a run's Diff tab keeps them.
 const MAX_DIFF_LINES: usize = 120;
 /// Lines of context around each change in a diff.
@@ -74,6 +76,7 @@ enum Seen {
     File {
         content: Kept,
         executable: bool,
+        mode: Option<u32>,
     },
     /// A symbolic link, and the path it points to.
     Link(PathBuf),
@@ -95,6 +98,9 @@ enum Kept {
 pub struct AgentSettingsSnapshot {
     root: PathBuf,
     files: BTreeMap<String, Seen>,
+    /// First unchecked path in each truncated folder, in component-wise traversal order.
+    truncated: BTreeMap<String, PathBuf>,
+    max_files_per_folder: usize,
     /// What files too large to keep are hashed with, the same for the snapshot taken to compare.
     hasher: RandomState,
 }
@@ -102,23 +108,24 @@ pub struct AgentSettingsSnapshot {
 impl AgentSettingsSnapshot {
     /// The agents' settings in `working_dir` now. What can't be read is left out.
     pub fn take(working_dir: &Path) -> Self {
-        Self::take_with(working_dir, RandomState::new())
+        Self::take_with(working_dir, RandomState::new(), MAX_FILES_PER_FOLDER)
     }
 
-    fn take_with(working_dir: &Path, hasher: RandomState) -> Self {
-        let mut walk = Walk {
-            root: working_dir,
-            hasher: &hasher,
-            files: BTreeMap::new(),
-            kept_bytes: 0,
-        };
+    fn take_with(working_dir: &Path, hasher: RandomState, max_files_per_folder: usize) -> Self {
+        let mut walk = Walk::new(working_dir, &hasher);
+        let mut truncated = BTreeMap::new();
         for path in AGENT_SETTINGS_PATHS {
-            walk.visit(path);
+            let end = walk.files.len() + max_files_per_folder;
+            if let Some(first_unchecked) = walk.visit(path, end) {
+                truncated.insert((*path).to_owned(), first_unchecked);
+            }
         }
         let files = walk.files;
         Self {
             root: working_dir.to_path_buf(),
             files,
+            truncated,
+            max_files_per_folder,
             hasher,
         }
     }
@@ -129,16 +136,17 @@ impl AgentSettingsSnapshot {
     }
 
     /// What changed in the agents' settings since the snapshot was taken, with each changed file as
-    /// it was then; `None` when nothing did.
+    /// it was then, and any folders that exceeded the scan limit in either snapshot.
     pub fn changes(&self) -> Option<AgentSettingsChange> {
-        let now = Self::take_with(&self.root, self.hasher.clone());
+        let now = Self::take_with(&self.root, self.hasher.clone(), self.max_files_per_folder);
         let paths: BTreeSet<&String> = self.files.keys().chain(now.files.keys()).collect();
         let files: Vec<ChangedSettingsFile> = paths
             .into_iter()
             .filter_map(|path| {
                 let before = self.files.get(path);
                 let after = now.files.get(path);
-                if same(before, after, &self.hasher) {
+                // Absence past a scan's cutoff can't establish an addition or deletion.
+                if !self.checked(path) || !now.checked(path) || same(before, after, &self.hasher) {
                     return None;
                 }
                 Some(ChangedSettingsFile {
@@ -148,7 +156,21 @@ impl AgentSettingsSnapshot {
                 })
             })
             .collect();
-        (!files.is_empty()).then_some(AgentSettingsChange { files })
+        let truncated: BTreeMap<_, _> = self
+            .truncated
+            .keys()
+            .chain(now.truncated.keys())
+            .map(|folder| (folder.clone(), !self.truncated.contains_key(folder)))
+            .collect();
+        (!files.is_empty() || !truncated.is_empty())
+            .then_some(AgentSettingsChange { files, truncated })
+    }
+
+    fn checked(&self, path: &str) -> bool {
+        let folder = path.split('/').next().unwrap_or(path);
+        self.truncated
+            .get(folder)
+            .is_none_or(|cutoff| Path::new(path) < cutoff)
     }
 }
 
@@ -160,57 +182,75 @@ struct Walk<'a> {
     kept_bytes: u64,
 }
 
-impl Walk<'_> {
-    fn visit(&mut self, relative: &str) {
-        if self.files.len() >= MAX_FILES {
-            return;
+impl<'a> Walk<'a> {
+    fn new(root: &'a Path, hasher: &'a RandomState) -> Self {
+        Self {
+            root,
+            hasher,
+            files: BTreeMap::new(),
+            kept_bytes: 0,
+        }
+    }
+
+    /// Stops at the first file beyond this folder's budget. Empty directories don't count.
+    fn visit(&mut self, relative: &str, end: usize) -> Option<PathBuf> {
+        if relative == ".claude/worktrees" {
+            return None;
         }
         let path = self.root.join(relative);
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            return;
-        };
+        let metadata = fs::symlink_metadata(&path).ok()?;
         let kind = metadata.file_type();
+        if (kind.is_file() || kind.is_symlink())
+            && self.files.len() >= end
+            && relative != ROOT_MCP_JSON_PATH
+        {
+            return Some(PathBuf::from(relative));
+        }
         if kind.is_symlink() {
             if let Ok(target) = fs::read_link(&path) {
                 self.files.insert(relative.to_owned(), Seen::Link(target));
             }
         } else if kind.is_dir() {
-            let Ok(entries) = fs::read_dir(&path) else {
-                return;
-            };
+            let entries = fs::read_dir(&path).ok()?;
             let mut names: Vec<String> = entries
                 .filter_map(Result::ok)
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .collect();
             names.sort();
-            for name in names {
-                self.visit(&format!("{relative}/{name}"));
-            }
+            return names
+                .into_iter()
+                .find_map(|name| self.visit(&format!("{relative}/{name}"), end));
         } else if kind.is_file() {
             let len = metadata.len();
             let content = if len <= MAX_KEPT_FILE_BYTES && self.kept_bytes + len <= MAX_KEPT_BYTES {
-                match fs::read(&path) {
-                    Ok(bytes) => {
-                        self.kept_bytes += bytes.len() as u64;
-                        Kept::Whole(bytes)
-                    }
-                    Err(_) => return,
-                }
+                let bytes = fs::read(&path).ok()?;
+                self.kept_bytes += bytes.len() as u64;
+                Kept::Whole(bytes)
             } else {
-                match fingerprint(&path, self.hasher) {
-                    Ok(kept) => kept,
-                    Err(_) => return,
-                }
+                fingerprint(&path, self.hasher).ok()?
             };
             self.files.insert(
                 relative.to_owned(),
                 Seen::File {
                     content,
                     executable: metadata_is_executable(&metadata),
+                    mode: file_mode(&metadata),
                 },
             );
         }
+        None
     }
+}
+
+#[cfg(unix)]
+fn file_mode(metadata: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn file_mode(_: &fs::Metadata) -> Option<u32> {
+    None
 }
 
 /// The size of the file at `path` and a hash of its content.
@@ -243,12 +283,18 @@ fn same(before: Option<&Seen>, after: Option<&Seen>, hasher: &RandomState) -> bo
             Some(Seen::File {
                 content: a,
                 executable: a_exec,
+                mode: a_mode,
             }),
             Some(Seen::File {
                 content: b,
                 executable: b_exec,
+                mode: b_mode,
             }),
-        ) => a_exec == b_exec && same_content(a, b, hasher),
+        ) => {
+            a_exec == b_exec
+                && a_mode.zip(*b_mode).is_none_or(|(a, b)| a == b)
+                && same_content(a, b, hasher)
+        }
         _ => false,
     }
 }
@@ -283,14 +329,17 @@ impl Seen {
             Self::File {
                 content: Kept::Whole(bytes),
                 executable,
+                mode,
             } => match String::from_utf8(bytes.clone()) {
                 Ok(text) => SettingsFileContent::Text {
                     text,
                     executable: *executable,
+                    mode: *mode,
                 },
                 Err(_) => SettingsFileContent::Bytes {
                     bytes: bytes.clone(),
                     executable: *executable,
+                    mode: *mode,
                 },
             },
         }
@@ -303,6 +352,10 @@ impl Seen {
 pub struct AgentSettingsChange {
     /// Sorted by path.
     pub files: Vec<ChangedSettingsFile>,
+    /// Each folder that exceeded the scan limit. True if it first exceeded it during a turn
+    /// covered by this change, in which case even an empty file diff needs review.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub truncated: BTreeMap<String, bool>,
 }
 
 /// A file of the agents' settings that a turn changed, added or removed.
@@ -325,11 +378,15 @@ pub enum SettingsFileContent {
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         executable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
     },
     Bytes {
         bytes: Vec<u8>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         executable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
     },
     /// A symbolic link to `target`.
     Link { target: String },
@@ -338,6 +395,41 @@ pub enum SettingsFileContent {
 }
 
 impl AgentSettingsChange {
+    /// Whether the turn changed a checked file or pushed a settings folder past the limit.
+    pub fn requires_review(&self) -> bool {
+        !self.files.is_empty() || self.truncated.values().any(|&new| new)
+    }
+
+    /// Include every scan limit in the transcript, review prompt or Undo result.
+    pub fn with_limit_notes(&self, mut message: String) -> String {
+        for folder in self.truncated.keys() {
+            if !message.is_empty() {
+                message.push(' ');
+            }
+            message.push_str(&format!(
+                "`{folder}` had more files than Bruk could check. Changes past the limit aren't shown or undone."
+            ));
+        }
+        message
+    }
+
+    /// Describe the checked changes and scan limits. Include the prompt only if review is needed.
+    pub fn review_notice(&self, agent: &str, review_prompt: &str) -> String {
+        let mut message = self.with_limit_notes(if self.files.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{agent} changed the agents' settings, hooks or rules: {}.",
+                self.listed()
+            )
+        });
+        if self.requires_review() {
+            message.push(' ');
+            message.push_str(review_prompt);
+        }
+        message
+    }
+
     /// The changed files' paths, sorted.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.files.iter().map(|file| file.path.as_str())
@@ -377,18 +469,14 @@ impl AgentSettingsChange {
     /// it was before the earlier turn, and leaving out a file the later turn put back as it was.
     pub fn merge(&mut self, later: AgentSettingsChange, working_dir: &Path) {
         let hasher = RandomState::new();
+        self.merge_limits(later.truncated);
         for file in later.files {
             match self.files.iter().position(|kept| kept.path == file.path) {
                 None => self.files.push(file),
                 Some(index) => {
                     let before = self.files[index].before.clone();
-                    let mut walk = Walk {
-                        root: working_dir,
-                        hasher: &hasher,
-                        files: BTreeMap::new(),
-                        kept_bytes: 0,
-                    };
-                    walk.visit(&file.path);
+                    let mut walk = Walk::new(working_dir, &hasher);
+                    walk.visit(&file.path, 1);
                     let now = walk.files.remove(&file.path);
                     let was = before.as_ref().and_then(SettingsFileContent::seen);
                     if before
@@ -411,6 +499,7 @@ impl AgentSettingsChange {
     /// the later turn changed it. [`Self::merge`] shows how both changed it, when the working
     /// directory is at hand.
     pub fn absorb(&mut self, later: AgentSettingsChange) {
+        self.merge_limits(later.truncated);
         for file in later.files {
             match self.files.iter_mut().find(|kept| kept.path == file.path) {
                 Some(kept) => kept.diff = file.diff,
@@ -420,46 +509,9 @@ impl AgentSettingsChange {
         self.files.sort_by(|a, b| a.path.cmp(&b.path));
     }
 
-    /// Puts the changed files in `working_dir` back as they were: removes those that weren't there
-    /// and writes the others back, replacing a symbolic link, a folder or a file the turn put in the
-    /// way. A file too large to have been kept is left as it is. Says which files it couldn't put
-    /// back, and why, when there are any.
-    pub fn undo(&self, working_dir: &Path) -> Result<(), String> {
-        let mut problems = Vec::new();
-        // What wasn't there goes first, so a link or file the turn put where a folder was is out of
-        // the way of what goes back in it.
-        for file in self.files.iter().filter(|file| file.before.is_none()) {
-            let Some(path) = settings_path(working_dir, &file.path) else {
-                problems.push(format!("`{}` isn't a path Bruk puts back", file.path));
-                continue;
-            };
-            if let Err(err) = remove_entry(&path) {
-                problems.push(format!("couldn't remove `{}`: {err}", file.path));
-            }
-        }
-        for file in &self.files {
-            let Some(before) = &file.before else {
-                continue;
-            };
-            let Some(path) = settings_path(working_dir, &file.path) else {
-                problems.push(format!("`{}` isn't a path Bruk puts back", file.path));
-                continue;
-            };
-            if matches!(before, SettingsFileContent::TooLarge) {
-                problems.push(format!(
-                    "`{}` was too large for Bruk to keep a copy of, so it's left as it is",
-                    file.path
-                ));
-                continue;
-            }
-            if let Err(err) = put_back(working_dir, &path, before) {
-                problems.push(format!("couldn't put back `{}`: {err}", file.path));
-            }
-        }
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(problems.join("; "))
+    fn merge_limits(&mut self, later: BTreeMap<String, bool>) {
+        for (folder, new) in later {
+            *self.truncated.entry(folder).or_default() |= new;
         }
     }
 }
@@ -468,11 +520,21 @@ impl SettingsFileContent {
     /// What a snapshot would see of it, when it was kept.
     fn seen(&self) -> Option<Seen> {
         match self {
-            Self::Text { text, executable } => Some(Seen::File {
+            Self::Text {
+                text,
+                executable,
+                mode,
+            } => Some(Seen::File {
+                mode: *mode,
                 content: Kept::Whole(text.clone().into_bytes()),
                 executable: *executable,
             }),
-            Self::Bytes { bytes, executable } => Some(Seen::File {
+            Self::Bytes {
+                bytes,
+                executable,
+                mode,
+            } => Some(Seen::File {
+                mode: *mode,
                 content: Kept::Whole(bytes.clone()),
                 executable: *executable,
             }),
@@ -480,96 +542,6 @@ impl SettingsFileContent {
             Self::TooLarge => None,
         }
     }
-}
-
-/// `relative` under `working_dir`, when it is one of the agents' settings and climbs nowhere.
-fn settings_path(working_dir: &Path, relative: &str) -> Option<PathBuf> {
-    let path = Path::new(relative);
-    let plain = path
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)));
-    (plain && is_agent_settings_path(relative)).then(|| working_dir.join(path))
-}
-
-/// Removes whatever is at `path`: a file, a symbolic link (not what it points to), or a folder.
-fn remove_entry(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-/// Writes `content` back at `path`, inside `working_dir`, making every folder on the way a real
-/// one: a symbolic link or a file in the way goes, so nothing is written outside the working
-/// directory.
-fn put_back(working_dir: &Path, path: &Path, content: &SettingsFileContent) -> io::Result<()> {
-    let relative = path.strip_prefix(working_dir).map_err(io::Error::other)?;
-    let mut folder = working_dir.to_path_buf();
-    if let Some(parent) = relative.parent() {
-        for component in parent.components() {
-            folder.push(component);
-            match fs::symlink_metadata(&folder) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => {
-                    fs::remove_file(&folder)?;
-                    fs::create_dir(&folder)?;
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&folder)?,
-                Err(err) => return Err(err),
-            }
-        }
-    }
-    remove_entry(path)?;
-    match content {
-        SettingsFileContent::Text { text, executable } => {
-            fs::write(path, text)?;
-            set_executable(path, *executable)
-        }
-        SettingsFileContent::Bytes { bytes, executable } => {
-            fs::write(path, bytes)?;
-            set_executable(path, *executable)
-        }
-        SettingsFileContent::Link { target } => make_link(Path::new(target), path),
-        SettingsFileContent::TooLarge => Ok(()),
-    }
-}
-
-#[cfg(unix)]
-fn set_executable(path: &Path, executable: bool) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = fs::metadata(path)?.permissions();
-    let mode = permissions.mode();
-    let wanted = if executable {
-        // Executable by whoever may read it.
-        mode | ((mode & 0o444) >> 2)
-    } else {
-        mode & !0o111
-    };
-    if wanted != mode {
-        permissions.set_mode(wanted);
-        fs::set_permissions(path, permissions)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_executable(_path: &Path, _executable: bool) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn make_link(target: &Path, path: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, path)
-}
-
-#[cfg(not(unix))]
-fn make_link(_target: &Path, _path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "symbolic links can't be made here",
-    ))
 }
 
 /// How a file changed, as a run's Diff tab shows a file: its lines, for text, or what changed
@@ -605,6 +577,16 @@ fn file_diff(path: &str, before: Option<&Seen>, after: Option<&Seen>) -> DiffFil
                             executable: false, ..
                         }),
                     ) => "No longer executable".to_owned(),
+                    (
+                        Some(Seen::File {
+                            mode: Some(old), ..
+                        }),
+                        Some(Seen::File {
+                            mode: Some(new), ..
+                        }),
+                    ) if old != new => {
+                        format!("Permissions changed from {old:04o} to {new:04o}")
+                    }
                     _ => "Changed".to_owned(),
                 };
             }
@@ -856,7 +838,8 @@ mod tests {
             settings.before,
             Some(SettingsFileContent::Text {
                 text: "{\n  \"permissions\": {}\n}\n".to_owned(),
-                executable: false
+                executable: false,
+                mode: file_mode(&fs::metadata(root.join(".claude/settings.json")).unwrap()),
             })
         );
         assert_eq!(settings.diff.additions, 2);
@@ -997,7 +980,8 @@ mod tests {
             settings.before,
             Some(SettingsFileContent::Text {
                 text: "one\n".to_owned(),
-                executable: false
+                executable: false,
+                mode: file_mode(&fs::metadata(root.join(".claude/settings.json")).unwrap()),
             })
         );
         assert_eq!(
@@ -1019,6 +1003,229 @@ mod tests {
         write(root, ".claude/settings.json", "one\n");
         change.merge(third.changes().unwrap(), root);
         assert_eq!(change.paths().collect::<Vec<_>>(), [".agents/hooks.json"]);
+    }
+
+    #[test]
+    fn each_settings_folder_has_its_own_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a", "b", "c"] {
+            write(root, &format!(".claude/{name}"), "x");
+        }
+        let paths = [
+            ".agents/hooks.json",
+            ".codex/config.toml",
+            ".gemini/settings.json",
+            ".mcp.json",
+        ];
+        for path in paths {
+            write(root, path, "before");
+        }
+        let snapshot = AgentSettingsSnapshot::take_with(root, RandomState::new(), 2);
+        let warning = snapshot.changes().unwrap();
+        assert!(!warning.requires_review());
+        assert_eq!(warning.truncated.get(".claude"), Some(&false));
+        assert!(warning.files.is_empty());
+        assert!(
+            !warning
+                .review_notice("Claude", "Review required.")
+                .contains("Review required.")
+        );
+        for path in paths {
+            write(root, path, "after");
+        }
+        let change = snapshot.changes().unwrap();
+        assert!(change.requires_review());
+        assert_eq!(change.paths().collect::<Vec<_>>(), paths);
+        change.undo(root).unwrap();
+        for path in paths {
+            assert_eq!(read(root, path).as_deref(), Some("before"));
+        }
+        assert!(root.join(".claude/c").is_file());
+    }
+
+    #[test]
+    fn only_new_truncation_needs_review_and_undo_leaves_unchecked_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for path in [".claude/a", ".claude/b"] {
+            write(root, path, "old");
+        }
+        let before = AgentSettingsSnapshot::take_with(root, RandomState::new(), 2);
+        assert!(before.changes().is_none(), "exactly at the limit");
+        write(root, ".claude/c", "unchecked");
+        let change = before.changes().unwrap();
+        assert!(change.requires_review());
+        assert_eq!(change.truncated.get(".claude"), Some(&true));
+        assert!(change.files.is_empty());
+        let saved = serde_json::to_string(&change).unwrap();
+        let restored: AgentSettingsChange = serde_json::from_str(&saved).unwrap();
+        assert_eq!(change, restored);
+        restored.undo(root).unwrap();
+        assert_eq!(read(root, ".claude/c").as_deref(), Some("unchecked"));
+
+        let warning = AgentSettingsSnapshot::take_with(root, RandomState::new(), 2)
+            .changes()
+            .unwrap();
+        for merge in [true, false] {
+            let mut pending = change.clone();
+            if merge {
+                pending.merge(warning.clone(), root);
+            } else {
+                pending.absorb(warning.clone());
+            }
+            assert_eq!(pending, change);
+            let mut earlier = warning.clone();
+            if merge {
+                earlier.merge(change.clone(), root);
+            } else {
+                earlier.absorb(change.clone());
+            }
+            assert_eq!(earlier, change);
+        }
+    }
+
+    #[test]
+    fn crossing_the_cutoff_never_turns_an_unchecked_file_into_an_addition_or_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, ".claude/a-b", "original");
+        let before = AgentSettingsSnapshot::take_with(root, RandomState::new(), 1);
+        // Directory "a" sorts before "a-b" in the walk, even though '/' sorts after '-'.
+        write(root, ".claude/a/file", "new");
+        let change = before.changes().unwrap();
+        assert_eq!(change.paths().collect::<Vec<_>>(), [".claude/a/file"]);
+        let during = AgentSettingsSnapshot::take_with(root, RandomState::new(), 1);
+        change.undo(root).unwrap();
+        let reverse = during.changes().unwrap();
+        assert_eq!(reverse.paths().collect::<Vec<_>>(), [".claude/a/file"]);
+        reverse.undo(root).unwrap();
+        assert_eq!(read(root, ".claude/a-b").as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn claude_worktrees_never_count_toward_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, ".claude/worktrees/one/.claude/settings.json", "x");
+        write(root, ".claude/z/settings.json", "tracked");
+        let snapshot = AgentSettingsSnapshot::take_with(root, RandomState::new(), 1);
+        write(root, ".claude/worktrees/two/.mcp.json", "another checkout");
+        assert!(snapshot.changes().is_none());
+        write(root, ".claude/z/settings.json", "changed");
+        let change = snapshot.changes().unwrap();
+        assert_eq!(
+            change.paths().collect::<Vec<_>>(),
+            [".claude/z/settings.json"]
+        );
+        assert!(change.truncated.is_empty());
+    }
+
+    #[test]
+    fn restoring_a_file_cannot_remove_unchecked_contents_of_a_directory_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, ".claude/hook", "original");
+        let snapshot = AgentSettingsSnapshot::take_with(root, RandomState::new(), 1);
+        fs::remove_file(root.join(".claude/hook")).unwrap();
+        write(root, ".claude/hook/nested/a", "added");
+        write(root, ".claude/hook/nested/b", "unchecked");
+        let change = snapshot.changes().unwrap();
+        let error = change.undo(root).unwrap_err();
+        assert!(
+            error.contains("couldn't put back `.claude/hook`"),
+            "{error}"
+        );
+        assert!(!root.join(".claude/hook/nested/a").exists());
+        assert_eq!(
+            read(root, ".claude/hook/nested/b").as_deref(),
+            Some("unchecked")
+        );
+        fs::rename(root.join(".claude/hook/nested/b"), root.join("kept")).unwrap();
+        change.undo(root).unwrap();
+        assert_eq!(read(root, ".claude/hook").as_deref(), Some("original"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_reports_a_replaced_parent_for_both_removal_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        write(&root, ".claude/sub/saved", "before");
+        let snapshot = AgentSettingsSnapshot::take(&root);
+        write(&root, ".claude/sub/saved", "modified");
+        write(&root, ".claude/sub/added", "added");
+        let change = snapshot.changes().unwrap();
+        fs::rename(root.join(".claude/sub"), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".claude/sub")).unwrap();
+        let err = change.undo(&root).unwrap_err();
+        assert!(err.contains("couldn't remove `.claude/sub/added`"), "{err}");
+        assert!(
+            err.contains("couldn't put back `.claude/sub/saved`"),
+            "{err}"
+        );
+        assert_eq!(read(&outside, "added").as_deref(), Some("added"));
+        assert_eq!(read(&outside, "saved").as_deref(), Some("modified"));
+        assert!(root.join(".claude/sub").is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_restores_private_and_executable_modes_including_permission_only_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, ".mcp.json", "private");
+        write(root, ".claude/hooks/check", "");
+        let private = root.join(".mcp.json");
+        let hook = root.join(".claude/hooks/check");
+        fs::write(&hook, [0xff]).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o751)).unwrap();
+        let snapshot = AgentSettingsSnapshot::take(root);
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::remove_file(&hook).unwrap();
+        let change = snapshot.changes().unwrap();
+        assert_eq!(
+            change.paths().collect::<Vec<_>>(),
+            [".claude/hooks/check", ".mcp.json"]
+        );
+        assert_eq!(
+            change.files[1].diff.hunk_header,
+            "Permissions changed from 0600 to 0640"
+        );
+        let saved = serde_json::to_string(&change).unwrap();
+        let change: AgentSettingsChange = serde_json::from_str(&saved).unwrap();
+        change.undo(root).unwrap();
+        assert_eq!(fs::read(&hook).unwrap(), [0xff]);
+        assert_eq!(file_mode(&fs::metadata(&hook).unwrap()), Some(0o751));
+        assert_eq!(file_mode(&fs::metadata(&private).unwrap()), Some(0o600));
+        assert!(snapshot.changes().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_records_compare_and_restore_using_the_executable_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let hasher = RandomState::new();
+        for old in [
+            serde_json::json!({"kind":"text", "text":"hook", "executable":true}),
+            serde_json::json!({"kind":"bytes", "bytes":[104,111,111,107], "executable":true}),
+        ] {
+            let saved = serde_json::json!({"files":[{
+                "path":".mcp.json", "before":old, "diff":DiffFileChange::default()
+            }]});
+            let change: AgentSettingsChange = serde_json::from_value(saved).unwrap();
+            change.undo(root).unwrap();
+            let was = change.files[0].before.as_ref().unwrap().seen();
+            let now = AgentSettingsSnapshot::take_with(root, hasher.clone(), 1);
+            assert!(same(was.as_ref(), now.files.get(".mcp.json"), &hasher));
+            assert!(metadata_is_executable(
+                &fs::metadata(root.join(".mcp.json")).unwrap()
+            ));
+        }
     }
 
     #[test]
@@ -1044,12 +1251,14 @@ mod tests {
     fn a_path_outside_the_agents_settings_is_never_written() {
         let dir = tempfile::tempdir().unwrap();
         let change = AgentSettingsChange {
+            truncated: BTreeMap::new(),
             files: vec![
                 ChangedSettingsFile {
                     path: "../outside.txt".to_owned(),
                     before: Some(SettingsFileContent::Text {
                         text: "x".to_owned(),
                         executable: false,
+                        mode: None,
                     }),
                     diff: DiffFileChange::default(),
                 },

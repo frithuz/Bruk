@@ -3439,7 +3439,12 @@ impl<'a> GraphRun<'a> {
     /// earlier steps changed there that nobody has kept or put back yet (BRUK-154).
     fn keep_settings_change(&mut self, change: StepSettingsChange, dir: PathBuf) {
         match self.pending_settings.get_mut(&dir) {
-            Some(pending) => pending.change.merge(change.change, &dir),
+            Some(pending) => {
+                pending.change.merge(change.change, &dir);
+                if !pending.change.requires_review() {
+                    self.pending_settings.remove(&dir);
+                }
+            }
             None => {
                 self.pending_settings.insert(dir, change);
             }

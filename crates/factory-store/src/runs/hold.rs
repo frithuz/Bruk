@@ -448,13 +448,21 @@ fn settings_message(
     before: &str,
     pending: Option<&factory_workflows::StepSettingsChange>,
 ) -> String {
-    let changed = pending.map_or_else(
-        || "An earlier step changed the agents' settings".to_owned(),
-        |pending| format!("{}: {}", pending.cause(), pending.change.listed()),
+    let instructions = format!(
+        "No later session loads them until you agree. Keep goes on from step '{before}' with the change; Undo puts those files back as they were before that step, then goes on."
     );
-    format!(
-        "{changed}. No later session loads them until you agree. Keep goes on from step '{before}' with the change; Undo puts those files back as they were before that step, then goes on."
-    )
+    let Some(pending) = pending else {
+        return format!("An earlier step changed the agents' settings. {instructions}");
+    };
+    let cause = pending.cause();
+    let message = if pending.change.files.is_empty() {
+        format!(
+            "{cause}. Review the settings before step '{before}'. Keep continues with the current settings. Undo restores any changes Bruk could check, then continues."
+        )
+    } else {
+        format!("{cause}: {}. {instructions}", pending.change.listed())
+    };
+    pending.change.with_limit_notes(message)
 }
 
 /// The state a run held for `lock` is in.
@@ -1134,7 +1142,11 @@ fn settle_held_run_settings(run_id: &str, undo: bool) {
     let (outcome, status) = if undo {
         (
             "Undid the change",
-            format!("Put the agents' settings back and resumed run #{run_number}"),
+            run.record
+                .pending_settings()
+                .expect("settled pending settings")
+                .change
+                .with_limit_notes(format!("Undo finished and run #{run_number} resumed.")),
         )
     } else {
         (

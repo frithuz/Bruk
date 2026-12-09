@@ -13,6 +13,7 @@ doctest = false
 testing = []
 
 [dependencies]
+cap-primitives.workspace = true
 dirs.workspace = true
 factory-module-api.workspace = true
 serde.workspace = true

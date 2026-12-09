@@ -1186,15 +1186,23 @@ fn report_settings_change(
     let Some(change) = before.and_then(AgentSettingsSnapshot::changes) else {
         return;
     };
-    log::info!("chat.turn.settings_changed files={}", change.files.len());
+    if !change.truncated.is_empty() {
+        log::warn!(
+            "chat.turn.settings_scan_limited folders={:?}",
+            change.truncated
+        );
+    }
     transcript.close_blocks();
     transcript.send(ChatEvent::Notice {
-        text: redactor.redact(&format!(
-            "{label} changed the agents' settings, hooks or rules: {}. Your next message waits until you keep the change or undo it.",
-            change.listed()
+        text: redactor.redact(&change.review_notice(
+            label,
+            "Your next message waits until you keep the change or undo it.",
         )),
     });
-    transcript.send(ChatEvent::AgentSettingsChanged(change));
+    if change.requires_review() {
+        log::info!("chat.turn.settings_changed files={}", change.files.len());
+        transcript.send(ChatEvent::AgentSettingsChanged(change));
+    }
 }
 
 /// Runs one chat turn through the agent's module: opens the chat's session, sends the message

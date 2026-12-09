@@ -145,8 +145,9 @@ the page saves as you change it. Pick a level the list offers to replace it.
   or Full access), however it ended, Bruk checks whether anything changed in the agents' settings
   at the top of its working directory (`.claude/`, `.codex/`, `.agents/`, `.agent/`, `_agents/`,
   `_agent/`, `.gemini/` and `.mcp.json`), whether git tracks the files or not, with what its
-  subagents changed counting as its own. When anything did, no later session loads it until you
-  agree: the run is held before its next agent step (see
+  subagents changed counting as its own. Bruk skips `.claude/worktrees/` and checks up to 20,000
+  files per settings folder. A detected change or a folder newly over the limit needs your review.
+  The run is held before its next agent step (see
   [Agent settings changes](../workflows/held-runs.md#agent-settings-changes)) and the chat's next
   message waits (see [Chats](../chats/README.md#agent-settings-changes)), each showing how the
   files changed, with **Keep** and **Undo**, which puts them back as they were.
