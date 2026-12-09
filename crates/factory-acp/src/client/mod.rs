@@ -90,6 +90,9 @@ pub struct ClientOptions {
     /// Advertise `session.notices`, so the agent reports things like a failing MCP server as
     /// notices (Claude).
     pub session_notices: bool,
+    /// Advertise `session.configOptions.boolean`, so the agent offers its switches as boolean
+    /// options rather than `on`/`off` selects (Claude's `fast` and `ultracode`).
+    pub boolean_config_options: bool,
     /// Advertise `elicitation.url`, so the agent can ask for a page to be opened (Codex's
     /// device-code login, Claude's MCP OAuth).
     pub elicitation_url: bool,
@@ -117,6 +120,7 @@ impl ClientOptions {
             client_version: client_version.into(),
             terminal_auth: false,
             session_notices: false,
+            boolean_config_options: false,
             elicitation_url: false,
             capabilities_meta: Map::new(),
             initialize_meta: Map::new(),
@@ -140,6 +144,12 @@ impl ClientOptions {
     #[must_use]
     pub fn with_session_notices(mut self, enabled: bool) -> Self {
         self.session_notices = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_boolean_config_options(mut self, enabled: bool) -> Self {
+        self.boolean_config_options = enabled;
         self
     }
 

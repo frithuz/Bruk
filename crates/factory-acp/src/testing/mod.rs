@@ -23,7 +23,9 @@
 //! and call their tools during a turn ([`FakeAcpAgent::starting_mcp_servers`],
 //! [`FakeTurn::mcp_server`]). The reply's message chunks can carry a `messageId`, as codex-acp's
 //! do for the model's own text ([`FakeAcpAgent::with_message_ids`]), next to chunks without one
-//! ([`FakeTurn::message_without_id`]).
+//! ([`FakeTurn::message_without_id`]). Its boolean options can be `on`/`off` selects to a client
+//! that doesn't declare boolean options, as `claude-agent-acp`'s are
+//! ([`FakeAcpAgent::offering_booleans_only_when_declared`]).
 //!
 //! ```ignore
 //! let agent = FakeAcpAgent::new().on_prompt(|turn| {

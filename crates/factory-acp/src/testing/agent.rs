@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -213,6 +213,9 @@ struct Config {
     terminal_login: Option<TerminalLogin>,
     stderr_on_start: Vec<String>,
     refused_options: Vec<String>,
+    /// Boolean options are `on`/`off` selects to a client that doesn't declare
+    /// `session.configOptions.boolean`.
+    booleans_only_when_declared: bool,
     start_mcp_servers: bool,
     leave_mcp_servers_running: bool,
     /// Every message chunk of a turn's reply carries a `messageId`, one per turn.
@@ -342,6 +345,7 @@ impl FakeAcpAgent {
                     terminal_login: None,
                     stderr_on_start: Vec::new(),
                     refused_options: Vec::new(),
+                    booleans_only_when_declared: false,
                     start_mcp_servers: false,
                     leave_mcp_servers_running: false,
                     message_ids: false,
@@ -377,6 +381,14 @@ impl FakeAcpAgent {
     #[must_use]
     pub fn with_config_options(self, options: Value) -> Self {
         self.configure(|config| config.config_options = options)
+    }
+
+    /// Offers the boolean options as `on`/`off` selects, which take `"on"` or `"off"` and not
+    /// `true` or `false`, to a client that doesn't declare `session.configOptions.boolean` in
+    /// `initialize`, as `claude-agent-acp` 0.114.0 offers `fast` and `ultracode`.
+    #[must_use]
+    pub fn offering_booleans_only_when_declared(self) -> Self {
+        self.configure(|config| config.booleans_only_when_declared = true)
     }
 
     /// Legacy `modes` (`{currentModeId, availableModes}`) on session answers.
@@ -772,6 +784,7 @@ impl FakeAcpAgent {
             turns: Mutex::default(),
             env: spec.env.clone(),
             mcp: Mutex::default(),
+            boolean_options: AtomicBool::new(false),
         });
         for line in lock(&self.inner.config).stderr_on_start.clone() {
             process.err.text(&line);
@@ -1059,6 +1072,8 @@ struct Proc {
     env: BTreeMap<String, String>,
     /// The MCP servers it started.
     mcp: Mutex<Vec<FakeMcpServer>>,
+    /// The client declared `session.configOptions.boolean` in `initialize`.
+    boolean_options: AtomicBool,
 }
 
 /// Whether the client has cancelled request `id` with `$/cancel_request`.
@@ -1219,6 +1234,9 @@ impl Proc {
         let config = self.config();
         match method {
             "initialize" => {
+                let declared = &params["clientCapabilities"]["session"]["configOptions"]["boolean"];
+                self.boolean_options
+                    .store(!declared.is_null(), Ordering::SeqCst);
                 self.respond(
                     id,
                     json!({
@@ -1385,6 +1403,34 @@ impl Proc {
         });
     }
 
+    /// The options a session starts with, as this process offers them
+    /// ([`FakeAcpAgent::offering_booleans_only_when_declared`]).
+    fn offered_options(&self, config: &Config) -> Vec<Value> {
+        let options = config
+            .config_options
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !config.booleans_only_when_declared || self.boolean_options.load(Ordering::SeqCst) {
+            return options;
+        }
+        options
+            .into_iter()
+            .map(|mut option| {
+                if option["type"] == "boolean" {
+                    let on = option["currentValue"] == true;
+                    option["type"] = json!("select");
+                    option["currentValue"] = json!(if on { "on" } else { "off" });
+                    option["options"] = json!([
+                        { "value": "off", "name": "Off" },
+                        { "value": "on", "name": "On" },
+                    ]);
+                }
+                option
+            })
+            .collect()
+    }
+
     fn session_answer(config: &Config, session_id: Option<&str>, record: &SessionRecord) -> Value {
         let mut answer = json!({ "configOptions": record.options });
         if let Some(session_id) = session_id {
@@ -1449,11 +1495,7 @@ impl Proc {
             );
         }
         let record = SessionRecord {
-            options: config
-                .config_options
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
+            options: self.offered_options(config),
             cwd: params["cwd"].as_str().map(PathBuf::from),
             ..SessionRecord::default()
         };
@@ -1538,11 +1580,7 @@ impl Proc {
                 return self.fail(id, -32002, "Session not found");
             };
             // Options go back to the defaults when a session is reopened, as Codex's do.
-            session.options = config
-                .config_options
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            session.options = self.offered_options(config);
             session.mode = None;
             let record = session.clone();
             world
@@ -1605,12 +1643,23 @@ impl Proc {
             drop(world);
             return self.fail(id, -32602, &format!("Unknown option {option_id}"));
         };
-        let valid = match option["type"].as_str() {
-            Some("boolean") => value.is_boolean(),
-            _ => option["options"]
+        // As `claude-agent-acp` answers a value of the wrong type.
+        let boolean = option["type"] == "boolean";
+        if value.is_boolean() != boolean {
+            drop(world);
+            let wanted = if boolean { "boolean" } else { "string" };
+            return self.fail(
+                id,
+                -32602,
+                &format!(
+                    "Invalid params: Config option {option_id} takes a {wanted} value, but received: {value}"
+                ),
+            );
+        }
+        let valid = boolean
+            || option["options"]
                 .as_array()
-                .is_some_and(|values| values.iter().any(|choice| choice["value"] == value)),
-        };
+                .is_some_and(|values| values.iter().any(|choice| choice["value"] == value));
         if !valid {
             drop(world);
             return self.fail(

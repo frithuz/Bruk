@@ -41,7 +41,8 @@ const CLAUDE_URL: &str = "https://claude.ai/oauth/authorize?code=true&state=x";
 /// What the adapter names as the login command: itself.
 const LOGIN_PROGRAM: &str = "/opt/claude/claude-agent-acp";
 
-/// The options `claude-agent-acp` offers on a new session.
+/// The options `claude-agent-acp` offers on a new session, to a client that takes boolean options
+/// (`fast` and `ultracode` are `on`/`off` selects otherwise).
 fn claude_options() -> Value {
     let select = |id: &str, category: &str, current: &str, values: &[&str]| {
         json!({
@@ -91,6 +92,7 @@ impl Fixture {
         let fake = fake
             .with_capabilities(json!({ "auth": { "logout": {}, "status": {} } }))
             .with_config_options(claude_options())
+            .offering_booleans_only_when_declared()
             .pushing_status_on_initialize();
         Self {
             _dir: dir,
@@ -492,13 +494,17 @@ fn sessions_start_apart_from_the_users_claude() {
         serde_json::from_slice(&fs::read(config_dir.join("settings.json")).unwrap()).unwrap();
     assert_eq!(settings, sandbox::config_settings());
 
-    // `initialize` asks for terminal sign-in and notices.
+    // `initialize` asks for terminal sign-in, notices and boolean options.
     let initialize = &f.fake.received("initialize")[0];
     assert_eq!(
         initialize["clientCapabilities"]["_meta"]["terminal-auth"],
         true
     );
     assert!(initialize["clientCapabilities"]["session"]["notices"].is_object());
+    assert_eq!(
+        initialize["clientCapabilities"]["session"]["configOptions"]["boolean"],
+        json!({})
+    );
     assert_eq!(initialize["clientInfo"]["name"], "bruk");
 
     // `session/new`: the repository's settings (which bring its CLAUDE.md) but not the user's or
@@ -554,6 +560,21 @@ fn sessions_start_apart_from_the_users_claude() {
         f.fake.session_option(&session_id, "mode"),
         Some(json!("acceptEdits"))
     );
+    // Claude took `fast` and `ultracode` as booleans, so nothing was warned about (BRUK-227).
+    assert_eq!(
+        f.fake.session_option(&session_id, "fast"),
+        Some(json!(true))
+    );
+    assert_eq!(
+        f.fake.session_option(&session_id, "ultracode"),
+        Some(json!(false))
+    );
+    let warnings: Vec<_> = callbacks
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event, AgentEvent::Warning { .. }))
+        .collect();
+    assert!(warnings.is_empty(), "{warnings:?}");
 
     session
         .prompt(PromptRequest::text("hello"), &CancelToken::new())
@@ -564,6 +585,54 @@ fn sessions_start_apart_from_the_users_claude() {
     session.close().unwrap();
     drop(session);
     assert!(!tmp.exists(), "{} is left behind", tmp.display());
+}
+
+/// An adapter that offers `fast` and `ultracode` as `on`/`off` selects, as `claude-agent-acp`
+/// 0.114.0 does to clients that don't take boolean options, gets `on` and `off` for them
+/// rather than a true or false it would refuse, and the session reports Fast mode as on
+/// (BRUK-227).
+#[test]
+fn fast_mode_and_ultracode_reach_a_session_that_offers_them_as_selects() {
+    let f = Fixture::new();
+    let switch = |id: &str| {
+        json!({
+            "id": id, "name": id, "type": "select", "currentValue": "off",
+            "options": [{ "value": "off", "name": "Off" }, { "value": "on", "name": "On" }],
+        })
+    };
+    let mut options = claude_options().as_array().unwrap()[..3].to_vec();
+    options.extend([switch("fast"), switch("ultracode")]);
+    let _ = f.fake.clone().with_config_options(Value::Array(options));
+    f.install(VERSION);
+
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_config_override("fast", true)
+        .with_config_override("ultracode", false);
+    let session = f.open(request, &callbacks);
+    let session_id = session.session_id().to_owned();
+    assert_eq!(
+        f.fake.session_option(&session_id, "fast"),
+        Some(json!("on"))
+    );
+    assert_eq!(
+        f.fake.session_option(&session_id, "ultracode"),
+        Some(json!("off"))
+    );
+    let fast = session
+        .config_options()
+        .into_iter()
+        .find(|option| option.id == "fast")
+        .unwrap();
+    assert_eq!(fast.current_value, "on");
+    let warnings: Vec<_> = callbacks
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event, AgentEvent::Warning { .. }))
+        .collect();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    session.close().unwrap();
 }
 
 #[test]

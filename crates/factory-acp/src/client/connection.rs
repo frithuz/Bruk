@@ -726,7 +726,10 @@ impl AcpConnection {
             "terminal": false,
         });
         if options.session_notices {
-            capabilities["session"] = json!({ "notices": {} });
+            capabilities["session"]["notices"] = json!({});
+        }
+        if options.boolean_config_options {
+            capabilities["session"]["configOptions"] = json!({ "boolean": {} });
         }
         if options.elicitation_url {
             capabilities["elicitation"] = json!({ "url": {} });

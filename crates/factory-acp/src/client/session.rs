@@ -686,7 +686,8 @@ fn set_option_params(core: &SessionCore, setting: &ConfigSetting) -> Value {
 }
 
 /// Sets one option, keeping the options list the agent answers with. A value the option lists
-/// written another way goes as the option writes it ([`as_listed`]).
+/// written another way, or a true or false for an option offered as a select, goes as the option
+/// writes it ([`as_listed`]).
 fn apply_setting(
     connection: &AcpConnection,
     core: &SessionCore,
@@ -713,26 +714,31 @@ fn apply_setting(
 
 /// `setting` with its value as its option lists it, when the option lists it written another way:
 /// in other letters (`High`), or as the same effort level by its other name, Antigravity's
-/// `extra_high` for `xhigh` and the other way round, whichever its option offers (BRUK-138).
+/// `extra_high` for `xhigh` and the other way round, whichever its option offers (BRUK-138). A
+/// true or false for an option the agent offers as a select rather than a boolean goes as the
+/// select's `on` or `off` (or `true` or `false`) choice, as `claude-agent-acp` offers its
+/// switches to clients that don't declare boolean options (BRUK-227).
 /// `None` when it goes as it is: the option lists it so, lists nothing like it, or isn't a choice.
 fn as_listed(state: &State, setting: &ConfigSetting) -> Option<ConfigSetting> {
-    let ConfigValue::Id(value) = &setting.value else {
-        return None;
-    };
     let option = state
         .options
         .iter()
         .find(|option| option.id == setting.option_id)?;
-    if state.boolean_options.contains(&option.id)
-        || option.choices.iter().any(|choice| choice.value == *value)
-    {
+    if state.boolean_options.contains(&option.id) {
         return None;
     }
-    let wanted = listed_name(value);
+    let wanted = match &setting.value {
+        ConfigValue::Id(value) if option.choices.iter().any(|choice| choice.value == *value) => {
+            return None;
+        }
+        ConfigValue::Id(value) => vec![listed_name(value)],
+        ConfigValue::Bool(true) => vec!["on".to_owned(), "true".to_owned()],
+        ConfigValue::Bool(false) => vec!["off".to_owned(), "false".to_owned()],
+    };
     let choice = option
         .choices
         .iter()
-        .find(|choice| listed_name(&choice.value) == wanted)?;
+        .find(|choice| wanted.contains(&listed_name(&choice.value)))?;
     let mut listed = setting.clone();
     listed.value = ConfigValue::Id(choice.value.clone());
     Some(listed)

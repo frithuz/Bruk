@@ -88,6 +88,7 @@ fn connect_with(agent: &FakeAcpAgent, adapter: Arc<dyn AcpAdapter>) -> Arc<AcpCo
     let options = ClientOptions::new("1.2.3")
         .with_terminal_auth(true)
         .with_session_notices(true)
+        .with_boolean_config_options(true)
         .with_elicitation_url(true)
         .with_cancel_grace(Duration::from_secs(2))
         .with_shutdown_grace(Duration::from_millis(200));
@@ -185,6 +186,10 @@ fn initialize_names_bruk_and_advertises_the_requested_capabilities() {
     let capabilities = &init["clientCapabilities"];
     assert_eq!(capabilities["_meta"]["terminal-auth"], true);
     assert_eq!(capabilities["session"]["notices"], json!({}));
+    assert_eq!(
+        capabilities["session"]["configOptions"],
+        json!({ "boolean": {} })
+    );
     assert_eq!(capabilities["elicitation"]["url"], json!({}));
     assert_eq!(capabilities["terminal"], false);
 
@@ -1356,6 +1361,97 @@ fn effort_levels_go_as_the_sessions_option_writes_them() {
             .unwrap();
         assert_eq!(option.current_value, sent);
     }
+}
+
+/// An agent that offers its switches as booleans only to clients that declare them, as
+/// `claude-agent-acp` 0.114.0 does, gets `on` from a client that doesn't and `true` from one
+/// that does, and the session reports the switch as on either way (BRUK-227).
+#[test]
+fn a_switch_goes_as_the_kind_of_option_the_session_offers() {
+    for declared in [false, true] {
+        let agent = FakeAcpAgent::new().offering_booleans_only_when_declared();
+        let connection = AcpConnection::spawn(
+            &agent.context(),
+            ProcessSpec::new("fake-agent"),
+            ClientOptions::new("1.2.3").with_boolean_config_options(declared),
+            Arc::new(factory_acp::client::StandardAdapter),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let capabilities = &agent.received("initialize")[0]["clientCapabilities"];
+        assert_eq!(
+            capabilities["session"]["configOptions"]["boolean"].is_object(),
+            declared
+        );
+
+        let callbacks = Arc::new(RecordingSessionCallbacks::new());
+        let request = request(SandboxMode::ReadOnly).with_config_override("fast", true);
+        let session = open(&connection, &request, &callbacks);
+        let (sent, current) = if declared {
+            (json!(true), "true")
+        } else {
+            (json!("on"), "on")
+        };
+        assert_eq!(
+            config_sets(&agent),
+            [("fast".to_owned(), sent.clone())],
+            "declared: {declared}"
+        );
+        assert_eq!(agent.session_option("sess-1", "fast"), Some(sent));
+        let fast = session
+            .config_options()
+            .into_iter()
+            .find(|option| option.id == "fast")
+            .unwrap();
+        assert_eq!(fast.current_value, current);
+        assert!(callbacks.events().is_empty(), "{:?}", callbacks.events());
+
+        // Turning it off between turns goes the same way.
+        session
+            .set_config_option(&factory_acp::client::ConfigSetting::new("fast", false))
+            .unwrap();
+        let off = if declared { json!(false) } else { json!("off") };
+        assert_eq!(agent.session_option("sess-1", "fast"), Some(off));
+    }
+}
+
+/// A true or false for a select goes as its choice for it, `on`/`off` or `true`/`false` in
+/// whatever letters, for agents that have no boolean options. A select with neither gets the
+/// boolean, which it refuses.
+#[test]
+fn true_or_false_goes_as_a_selects_choice_for_it() {
+    let switch = |id: &str, on: &str, off: &str| {
+        json!({
+            "id": id, "name": id, "type": "select", "currentValue": off,
+            "options": [{ "value": on, "name": "On" }, { "value": off, "name": "Off" }],
+        })
+    };
+    let agent = FakeAcpAgent::new().with_config_options(json!([
+        switch("fast", "ON", "OFF"),
+        switch("plan", "true", "false"),
+        switch("speed", "quick", "slow"),
+    ]));
+    let connection = connect_with(&agent, Arc::new(factory_acp::client::StandardAdapter));
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = request(SandboxMode::ReadOnly)
+        .with_config_override("fast", true)
+        .with_config_override("plan", false)
+        .with_config_override("speed", true);
+    let _session = open(&connection, &request, &callbacks);
+    let sets = config_sets(&agent);
+    for wanted in [
+        ("fast".to_owned(), json!("ON")),
+        ("plan".to_owned(), json!("false")),
+        ("speed".to_owned(), json!(true)),
+    ] {
+        assert!(sets.contains(&wanted), "{wanted:?} not in {sets:?}");
+    }
+    assert_eq!(agent.session_option("sess-1", "fast"), Some(json!("ON")));
+    assert!(matches!(
+        &callbacks.events()[..],
+        [AgentEvent::Warning { message }] if message.contains("wouldn't set `speed` to `true`")
+            && message.contains("takes a string value")
+    ));
 }
 
 #[test]
