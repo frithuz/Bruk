@@ -6276,7 +6276,8 @@ fn run_saved(db_path: &Path, number: u32) -> bool {
 /// Helper on two parts (one at a time, so the second waits its turn), waits for both (the first
 /// wait returns the first report with the second still running, the next the second report), and
 /// sums up. Helper reads a file and holds its first part until the test lets it go, and asks to
-/// reach api.example.com for its second.
+/// reach api.example.com for its second. The second part is started only once the first is held,
+/// so the second showing as queued means what the first did before it held has been drawn too.
 fn lead_and_helper(turn: &Turn<'_>) -> PromptOutcome {
     match turn.text.as_str() {
         "First part." => {
@@ -6332,14 +6333,29 @@ fn lead_and_helper(turn: &Turn<'_>) -> PromptOutcome {
             turn.fake.state().bruk_answer = Some(asked);
             let mut bruk = turn.bruk();
             let first = bruk.delegate("First part.");
+            turn.fake
+                .wait_until(Duration::from_secs(30), None, |state| state.turn_held);
             let second = bruk.delegate("Second part.");
-            let waits = vec![bruk.wait(&[&first, &second]), bruk.wait(&[&second])];
-            turn.fake.state().waits = waits;
+            // Each wait is kept as it returns, so a test can tell when the first has.
+            let first_wait = bruk.wait(&[&first, &second]);
+            turn.fake.state().waits.push(first_wait);
+            let second_wait = bruk.wait(&[&second]);
+            turn.fake.state().waits.push(second_wait);
             turn.reply("Both parts are in.");
             turn.usage(used(1000, 50).with_cost_micros(30_000));
             done()
         }
     }
+}
+
+/// Waits until Lead's first wait in [`lead_and_helper`] has returned, before Helper's second part
+/// is let go by answering its question. Answered sooner, both parts could be done by the time
+/// Lead's wait call gets to Bruk (its thread is slow on a busy machine), and that wait would
+/// return both reports, with nothing still running.
+fn wait_for_first_wait(app: &mut Headless, fake: &Fake) {
+    wait_until(app, "Lead's first wait to return", || {
+        !fake.state().waits.is_empty()
+    });
 }
 
 /// A step whose agent hands work to its subagent shows what each child did (BRUK-113): each one
@@ -6440,6 +6456,7 @@ fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
             "only Helper's question waits"
         );
         assert!(!screen.shows("bruk_delegate_to_helper"));
+        wait_for_first_wait(&mut app, &fake);
         app.press("id:inbox-allow-once").unwrap();
         wait_until(&mut app, "the run to end", || run_saved(&db_path, 1));
 
@@ -6608,6 +6625,11 @@ fn a_chats_subagents_show_in_the_chat_and_stay_with_it() {
             app.screen()
                 .shows("Allow Claude's subagent Helper (helper-2) to reach api.example.com?")
         );
+        // Answered once Lead's first wait has returned (see `wait_for_first_wait`), and once the
+        // chat has drawn it, the last thing to come before the question is answered: drawn while
+        // Allow Once is pressed, it could redraw the question under the press.
+        app.wait_for_within("Got reports from Helper (helper-1)", WAIT)
+            .unwrap();
         press_for(
             &mut app,
             "id:chat-permission-allow-once",
