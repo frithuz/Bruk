@@ -4499,6 +4499,227 @@ fn any_run_opens_by_its_id_wherever_it_is() {
     assert_eq!(crate::selected_project_id(), Some(web.id));
 }
 
+/// A step of a run's view titled `title`, as its run left it `status`.
+fn step_titled(
+    title: &str,
+    status: factory_workflows::RunStepStatus,
+) -> factory_workflows::RunStepDetail {
+    factory_workflows::RunStepDetail {
+        title: title.to_owned(),
+        status,
+        ..Default::default()
+    }
+}
+
+/// The Workspace page's inspector shows the run selected, whatever it is (BRUK-222): how far one
+/// still going got and the gate it waits at, with its Inbox item; why one held before a step is held
+/// and what gives it back; and the steps SQLite saved of one that ended, with its issue and branch.
+/// Stop stops the one selected through its runner, whether its workflow's run view shows it or it
+/// goes on in the background. (Stopping a held one closes its notification, which needs the UI
+/// engine: `workspace_page_flows` covers it.)
+#[test]
+fn the_workspace_inspects_the_run_selected_and_stops_it_by_id() {
+    use factory_workflows::RunStepStatus;
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let web = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    // #1 ended after its two steps, for issue #42; #2 is held before its step Plan.
+    let mut ended = ended_fix_run("run-insp-1", &web, 1, RunExecutionState::Succeeded, 10);
+    ended.issue_number = Some(42);
+    ended.branch_name = "agent/fix-1".to_owned();
+    ended.view.steps = vec![
+        step_titled("Plan", RunStepStatus::Done),
+        step_titled("Ship", RunStepStatus::Done),
+    ];
+    ended.view.active_step_index = 1;
+    db.save_workflow_run(&ended).unwrap();
+    let mut held = ended_fix_run("run-insp-2", &web, 2, RunExecutionState::Frozen, 20);
+    held.view.steps = vec![step_titled("Plan", RunStepStatus::Queued)];
+    db.save_workflow_run(&held).unwrap();
+    db.save_workflow_run_hold("run-insp-2", Some(&held_before_plan()))
+        .unwrap();
+    drop(db);
+    let mut state = state_for(&db_path);
+    state.core.selected_project = Some(web.id);
+    // #3 waits at its gate Review in the background, which the Inbox asks about; #4 runs its step
+    // Build in Fix's run view.
+    let fix = ("web".to_owned(), "Fix".to_owned());
+    let mut waiting = WorkflowRunViewData::starting("web", "Fix", 3);
+    waiting.execution_state = RunExecutionState::NeedsApproval;
+    waiting.branch_name = "agent/fix-3".to_owned();
+    waiting.steps = vec![
+        step_titled("Build", RunStepStatus::Done),
+        step_titled("Review", RunStepStatus::NeedsApproval),
+    ];
+    waiting.active_step_index = 1;
+    state
+        .run_views
+        .background_run_views
+        .insert("run-insp-3".to_owned(), waiting);
+    let mut running = WorkflowRunViewData::starting("web", "Fix", 4);
+    running.steps = vec![step_titled("Build", RunStepStatus::Running)];
+    state
+        .run_views
+        .workflow_run_slots
+        .insert(fix.clone(), "run-insp-4".to_owned());
+    state
+        .run_views
+        .workflow_runs_detail
+        .insert(fix.clone(), running);
+    let gate_id = factory_runner::approval_gate_id("run-insp-3", 1);
+    let gate = ReviewGate::from_event(&RunnerEvent::ApprovalRequested {
+        gate_id: gate_id.clone(),
+        step_index: 1,
+        node_path: factory_workflows::NodePath::new().child("review"),
+        step_title: "Review".to_owned(),
+        prompt: "Ship it?".to_owned(),
+        branch_name: "agent/fix-3".to_owned(),
+        base_branch: "main".to_owned(),
+        diff_summary: Vec::new(),
+        choices: Vec::new(),
+    })
+    .unwrap()
+    .attention_request("web", "Fix", 3);
+    state.inbox.inbox.pending.insert(0, gate);
+    state.shell.active_view = ActiveView::Workspace;
+    let going = [
+        (
+            "run-insp-3",
+            going_fix_run(state.core.db.clone(), &web, 3, 30),
+        ),
+        (
+            "run-insp-4",
+            going_fix_run(state.core.db.clone(), &web, 4, 40),
+        ),
+    ];
+    {
+        let mut reg = runner_registry().lock().unwrap();
+        for (id, run) in &going {
+            reg.active_runs.insert((*id).to_owned(), run.clone());
+        }
+        reg.gates_by_id.insert(
+            gate_id.clone(),
+            PendingGate {
+                control: going[0].1.control.clone(),
+                run_id: "run-insp-3".to_owned(),
+                kind: GateKind::Review,
+            },
+        );
+    }
+    state.workspace.selected_run = None;
+    state
+        .workspace
+        .follow_selected_project(&state.core, &state.run_views, &state.held);
+    update_app_state(|s| s.set(state));
+    let inspect = |id: &str| {
+        crate::select_workspace_run(id);
+        crate::workspace_run_inspector().unwrap()
+    };
+    let controls = |run: &crate::InspectedRun| (run.can_stop(), run.can_approve_step());
+
+    // The newest is selected as the page opens: #4, running its step Build.
+    let newest = crate::workspace_run_inspector().unwrap();
+    let live = inspect("run-insp-3");
+    let held = inspect("run-insp-2");
+    let saved = inspect("run-insp-1");
+
+    // Stop stops #4 through its runner, its view saying so at once; and #3 in the background.
+    let running = inspect("run-insp-4");
+    crate::stop_selected_workspace_run();
+    let after_stop = (
+        going[1].1.control.is_stopped(),
+        crate::workspace_run_inspector().map(|run| (run.run.state, controls(&run))),
+        crate::status_message(),
+    );
+    let stopped_in_background = (
+        crate::stop_workflow_run_by_id("run-insp-3"),
+        going[0].1.control.is_stopped(),
+        crate::runs::view::run_views()
+            .with_untracked(|views| views.background_run_views["run-insp-3"].execution_state),
+    );
+    {
+        let mut reg = runner_registry().lock().unwrap();
+        for (id, _) in &going {
+            reg.active_runs.remove(*id);
+        }
+        reg.gates_by_id.remove(&gate_id);
+    }
+
+    let gone = crate::stop_workflow_run_by_id("run-insp-gone");
+
+    assert_eq!(newest.run.id, "run-insp-4");
+    assert_eq!(
+        newest.progress_label().as_deref(),
+        Some("Step 1 of 1 \u{b7} Build \u{b7} Running")
+    );
+    assert_eq!(controls(&newest), (true, false));
+    assert_eq!(newest.waiting_label(), None);
+    assert_eq!(newest.inbox_request, None);
+
+    assert_eq!(live.run.kind, crate::ProjectRunKind::Live);
+    assert_eq!(live.run.branch_name, "agent/fix-3");
+    assert_eq!(live.waiting_gates, [1]);
+    assert_eq!(
+        live.waiting_label().as_deref(),
+        Some("Waiting for approval at step 2 \u{b7} Review")
+    );
+    assert_eq!(
+        live.inbox_request,
+        Some(crate::WaitingRequest {
+            id: gate_id.clone(),
+            title: "Review".to_owned(),
+        })
+    );
+    assert_eq!(controls(&live), (true, true));
+
+    assert_eq!(held.run.kind, crate::ProjectRunKind::Held);
+    let banner = held.held.clone().unwrap();
+    assert_eq!(banner.run_id, "run-insp-2");
+    assert!(banner.message.contains("Plan"), "{}", banner.message);
+    assert_eq!(
+        held.progress_label().as_deref(),
+        Some("Step 1 of 1 \u{b7} Plan \u{b7} Queued")
+    );
+    // Its Inbox item says it's held, which the inspector says itself.
+    assert_eq!(held.inbox_request, None);
+    assert_eq!(controls(&held), (true, false));
+
+    assert_eq!(saved.run.kind, crate::ProjectRunKind::Saved);
+    assert_eq!(saved.run.issue_number, Some(42));
+    assert_eq!(saved.run.branch_name, "agent/fix-1");
+    assert_eq!(
+        saved
+            .steps
+            .iter()
+            .map(|step| (step.title.as_str(), step.status))
+            .collect::<Vec<_>>(),
+        [("Plan", RunStepStatus::Done), ("Ship", RunStepStatus::Done)]
+    );
+    assert_eq!(saved.progress_label().as_deref(), Some("2 of 2 steps done"));
+    assert_eq!(controls(&saved), (false, false));
+
+    assert_eq!(running.run.id, "run-insp-4");
+    assert_eq!(
+        after_stop,
+        (
+            true,
+            Some((RunExecutionState::Stopped, (false, false))),
+            Some("Stopped run #4 (Fix)".to_owned())
+        )
+    );
+    assert_eq!(
+        stopped_in_background,
+        (true, true, RunExecutionState::Stopped)
+    );
+    assert!(!gone);
+}
+
 #[test]
 fn a_burst_of_events_reaches_the_ui_at_once_from_one_thread() {
     let (tx, rx) = std::sync::mpsc::channel();

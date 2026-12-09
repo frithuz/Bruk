@@ -207,9 +207,10 @@ fn run_from_workspace(app: &mut nsh_testing::Headless, id: &str, started: &str) 
     app.wait_for(started).unwrap();
 }
 
-/// The Workspace page lists the project's runs: a run going says so until it ends, and pressing
-/// any run opens that one in the run view, an older run of a workflow as well as its latest
-/// (BRUK-221).
+/// The Workspace page lists the project's runs: a run going says so until it ends (BRUK-221).
+/// Pressing one selects it, and the inspector shows it, its steps as SQLite saved them; Open Run
+/// there opens that one in the run view, an older run of a workflow as well as its latest
+/// (BRUK-222).
 #[test]
 fn lists_the_projects_runs_and_opens_any_of_them() {
     factory_flags::testing::enable(Flag::WorkspacePage);
@@ -254,14 +255,236 @@ fn lists_the_projects_runs_and_opens_any_of_them() {
     .unwrap();
     assert!(app.screen().shows("Completed 'Slow' (1 step)"));
 
-    // Tag's first run opens, though its run view showed its second.
+    // Tag's first run is inspected: its one step is done, and it can't be stopped. Open Run opens
+    // it, though its run view showed its second.
     app.press("id:workspace-run-row-1").unwrap();
+    app.wait_for("Run #1 \u{b7} Tag").unwrap();
+    assert!(app.screen().shows("1 of 1 steps done"));
+    assert!(app.screen().shows("1. Tag \u{b7} Done"));
+    assert!(
+        app.screen()
+            .matches("id:workspace-inspector >> text:Done")
+            .unwrap()
+    );
+    assert!(!app.screen().matches("id:workspace-inspector-stop").unwrap());
+    app.press("id:workspace-inspector-open").unwrap();
     app.wait_for("id:wf-run-state-pill").unwrap();
     assert!(app.screen().shows("Run #1"));
     assert!(!app.screen().shows("Run #2"));
+
+    // Back on the page, it's still the one selected.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("Run #1 \u{b7} Tag").unwrap();
+    app.press("id:workspace-run-row-3").unwrap();
+    app.wait_for("Run #3 \u{b7} Slow").unwrap();
+    app.press("id:workspace-inspector-open").unwrap();
+    app.wait_for("text:Run #3").unwrap();
+}
+
+/// From the Workspace page's inspector, Stop Run stops the run selected while it goes, and so does
+/// Run › Stop (⇧⌘.). A run waiting at an approval gate says so, Review in Inbox opens the Inbox
+/// on it, and Run › Approve Step (⌘↩) approves it there (BRUK-222).
+#[test]
+fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
+    factory_flags::testing::enable(Flag::WorkspacePage);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    project_with_workflows(
+        &payments,
+        &[
+            (
+                "slow.yaml",
+                "id: slow\nname: Slow\ndescription: Takes its time\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: sleep 30\n",
+            ),
+            (
+                "gate.yaml",
+                "id: gate\nname: Gate\ndescription: Waits for a person\nsteps:\n  - kind: approval_gate\n    id: approve\n    name: Approval\n    prompt: Ship it?\n",
+            ),
+        ],
+    );
+    let mut app = start_with_db(db_path.clone());
+    register_project(&mut app, "payments", &payments);
+    app.press("role:button[Open Workspace]").unwrap();
+    app.wait_for("id:workspace-inspector-empty").unwrap();
+
+    // The page selects the run started, going; Stop Run stops it.
+    run_from_workspace(&mut app, "slow", "Started run #1 (Slow)");
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("Run #1 \u{b7} Slow").unwrap();
+    app.wait_for("id:workspace-inspector >> text:Running")
+        .unwrap();
+    app.wait_for("Step 1 of 1 \u{b7} Wait \u{b7} Running")
+        .unwrap();
+    app.press("id:workspace-inspector-stop").unwrap();
+    app.wait_for("id:workspace-run-row-1 >> text:Stopped")
+        .unwrap();
+    app.wait_for_gone(
+        "id:workspace-inspector-stop",
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+
+    // Run › Stop stops the run selected.
+    run_from_workspace(&mut app, "slow", "Started run #2 (Slow)");
+    app.press("id:sidebar-project-1").unwrap();
+    app.press("id:workspace-run-row-2").unwrap();
+    app.wait_for("Run #2 \u{b7} Slow").unwrap();
+    app.wait_for("id:workspace-inspector-stop").unwrap();
+    app.press_key("mod+shift+.").unwrap();
+    app.wait_for("id:workspace-run-row-2 >> text:Stopped")
+        .unwrap();
+
+    // A run at its gate says so, and Review in Inbox opens its Inbox item.
+    run_from_workspace(&mut app, "gate", "id:wf-approve-gate-btn");
     app.press("id:sidebar-project-1").unwrap();
     app.press("id:workspace-run-row-3").unwrap();
-    app.wait_for("text:Run #3").unwrap();
+    app.wait_for("Waiting for approval at step 1 \u{b7} Approval")
+        .unwrap();
+    assert!(app.screen().shows("Waiting in the Inbox: Approval"));
+    app.press("id:workspace-inspector-review").unwrap();
+    app.wait_for("id:inbox-approve-review").unwrap();
+    assert!(app.screen().shows("Ship it?"));
+
+    // Back on the page, Run › Approve Step approves it, and the run goes on to its end.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("Run #3 \u{b7} Gate").unwrap();
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("id:workspace-run-row-3 >> text:Done").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:workspace-inspector-waiting")
+            .unwrap()
+    );
+
+    let statuses: Vec<(u32, factory_core::RunExecutionState)> =
+        factory_core::ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap()
+            .into_iter()
+            .map(|run| (run.run_number, run.status))
+            .collect();
+    for (number, status) in [
+        (1, factory_core::RunExecutionState::Stopped),
+        (2, factory_core::RunExecutionState::Stopped),
+        (3, factory_core::RunExecutionState::Succeeded),
+    ] {
+        assert!(statuses.contains(&(number, status)), "{statuses:?}");
+    }
+}
+
+/// Saves run #1 of the workflow Fix in the project at `root`, registered as `payments` in the
+/// database at `db_path`, as held before its step Plan, which Claude runs.
+fn save_held_run(db_path: &Path, root: &Path) {
+    use factory_workflows::{AgentStepRef, HeldRunRecord, HeldStep, NodePath, StepAgent};
+
+    let db = factory_core::ProjectDatabase::open(db_path).unwrap();
+    let project = db.register_project("payments", root, "main", "").unwrap();
+    let mut view = factory_core::WorkflowRunViewData::empty("payments", "Fix");
+    view.run_number = 1;
+    view.execution_state = factory_core::RunExecutionState::Frozen;
+    view.steps = vec![factory_workflows::RunStepDetail {
+        title: "Plan".to_owned(),
+        ..Default::default()
+    }];
+    db.save_workflow_run(&factory_storage::PersistedWorkflowRun {
+        id: "run-held-1".to_owned(),
+        project_id: project.id,
+        project_name: project.name.clone(),
+        workflow_id: "fix".to_owned(),
+        workflow_name: "Fix".to_owned(),
+        run_number: 1,
+        status: factory_core::RunExecutionState::Frozen,
+        provider: "Claude".to_owned(),
+        issue_number: None,
+        branch_name: String::new(),
+        total_tokens: 0,
+        total_cost_micros: 0,
+        duration_ms: 0,
+        summary: "Stopped before step 'Plan'".to_owned(),
+        view,
+        started_at: factory_core::current_unix_seconds(),
+        finished_at: None,
+    })
+    .unwrap();
+    let workflow = factory_core::WorkflowDef::parse_yaml(
+        "fix",
+        "id: fix\nname: Fix\nsteps:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    provider: claude\n    prompt: Plan it\n",
+        factory_core::DefinitionOrigin::BuiltIn,
+        "fix.yaml",
+    )
+    .unwrap();
+    let record = HeldRunRecord {
+        task: "Fix".to_owned(),
+        issue_number: None,
+        inputs: Default::default(),
+        workflow,
+        before_step: HeldStep {
+            index: 0,
+            title: "Plan".to_owned(),
+            path: NodePath::new().child("plan"),
+        },
+        ahead: vec![AgentStepRef {
+            step_id: "plan".to_owned(),
+            title: "Plan".to_owned(),
+            agent: StepAgent {
+                provider: factory_types::AgentProviderId::from_static("claude"),
+                model: None,
+            },
+        }],
+        resume: None,
+        quiet_secs: None,
+        quiet_subagents: Vec::new(),
+        signed_out: false,
+        moved: None,
+        settings_changed: false,
+        merge_conflict: None,
+    };
+    db.save_workflow_run_hold("run-held-1", Some(&record))
+        .unwrap();
+}
+
+/// A run held before a step shows on the Workspace page with why it's held, and Stop Run there
+/// ends it where it stopped; it then shows as stopped (BRUK-222).
+#[test]
+fn a_held_run_says_why_on_the_workspace_and_stops_there() {
+    factory_flags::testing::enable(Flag::WorkspacePage);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    std::fs::create_dir_all(&payments).unwrap();
+    save_held_run(&db_path, &payments);
+    let mut app = start_with_db(db_path.clone());
+
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("Run #1 \u{b7} Fix").unwrap();
+    app.wait_for("id:workspace-inspector-held").unwrap();
+    assert!(app.screen().shows("Step 1 of 1 \u{b7} Plan \u{b7} Queued"));
+    assert!(app.screen().matches("id:workspace-inspector-open").unwrap());
+    // Its Inbox item only says it's held, which the inspector says itself.
+    assert!(
+        !app.screen()
+            .matches("id:workspace-inspector-review")
+            .unwrap()
+    );
+    app.press("id:workspace-inspector-stop").unwrap();
+    app.wait_for("id:workspace-run-row-1 >> text:Stopped")
+        .unwrap();
+    app.wait_for_gone(
+        "id:workspace-inspector-held",
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(!app.screen().matches("id:workspace-inspector-stop").unwrap());
+    assert_eq!(
+        factory_core::ProjectDatabase::open(&db_path)
+            .unwrap()
+            .get_workflow_run_by_id("run-held-1")
+            .unwrap()
+            .map(|run| run.status),
+        Some(factory_core::RunExecutionState::Stopped)
+    );
 }
 
 /// Run › Run History (⌘Y) opens the Workspace page, which lists Demo Mode's sample workflows

@@ -1,13 +1,16 @@
 //! A project's runs in one list (BRUK-221): those still going, those held before a step, and those
-//! SQLite has saved, each once, newest first, as the Workspace page lists them.
+//! SQLite has saved, each once, newest first, as the Workspace page lists them; and the one selected
+//! there, as its inspector shows it (BRUK-222).
 
 use std::collections::BTreeSet;
 
+use factory_config::{AttentionRequestBody, InboxState};
+use factory_runner::approval_gate_id;
 use factory_storage::{WorkflowRunSummary, format_tokens};
 use factory_types::ProjectId;
-use factory_workflows::{RunExecutionState, RunUsage};
+use factory_workflows::{RunExecutionState, RunStepStatus, RunUsage, WorkflowRunViewData};
 
-use crate::runs::hold::HeldRuns;
+use crate::runs::hold::{HeldRunBanner, HeldRuns};
 use crate::runs::registry::{ActiveRunRecord, runner_registry};
 use crate::runs::view::RunViews;
 use crate::state::Core;
@@ -235,4 +238,256 @@ pub(crate) fn project_runs(
             .then(b.run_number.cmp(&a.run_number))
     });
     runs
+}
+
+/// A step of the run the Workspace page inspects (BRUK-222).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedStep {
+    pub title: String,
+    pub status: RunStepStatus,
+    /// It's an approval gate with choices of its own (BRUK-171), which Approve doesn't answer.
+    pub offers_choices: bool,
+}
+
+/// The steps of `view`, as the inspector lists them.
+fn steps_of(view: &WorkflowRunViewData) -> Vec<InspectedStep> {
+    view.steps
+        .iter()
+        .map(|step| InspectedStep {
+            title: step.title.clone(),
+            status: step.status,
+            offers_choices: !step.gate_choices.is_empty(),
+        })
+        .collect()
+}
+
+/// What a run waits on in the Inbox: one of its items there that waits for an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingRequest {
+    /// The item's id, which the Inbox opens on.
+    pub id: String,
+    /// What it asks, as the Inbox titles it.
+    pub title: String,
+}
+
+/// The run selected on the Workspace page, as its inspector shows it (BRUK-222).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedRun {
+    /// It as the runs list shows it: its number, workflow and status, its issue and branch, when
+    /// it started and how long it took, and what it used.
+    pub run: ProjectRun,
+    /// Its steps, as its view has them: a run still going's as its events keep them, a held one's
+    /// as it was held, an ended one's as SQLite saved it. Empty while a run going has none yet.
+    pub steps: Vec<InspectedStep>,
+    /// The step it's at, ended at, or is held before or at.
+    pub active_step: usize,
+    /// While it's held before a step: why, and what gives it back.
+    pub held: Option<HeldRunBanner>,
+    /// The steps whose approval gate it waits at, by index.
+    pub waiting_gates: Vec<usize>,
+    /// Its first item in the Inbox that waits for an answer: an approval gate's, or what its agent
+    /// asks.
+    pub inbox_request: Option<WaitingRequest>,
+}
+
+impl InspectedRun {
+    /// Whether Stop stops it: it's still going, or it's held before a step.
+    pub fn can_stop(&self) -> bool {
+        self.held.is_some()
+            || (self.run.kind == ProjectRunKind::Live && !self.run.state.is_terminal())
+    }
+
+    /// Whether Approve Step answers an approval gate it waits at.
+    pub fn can_approve_step(&self) -> bool {
+        !self.waiting_gates.is_empty()
+    }
+
+    /// How far it got: `3 of 3 steps done` once it succeeded, `2 steps running · 1 of 4 done`
+    /// while a parallel block's lanes run at once, else the step it's at or ended at, `Step 2 of 3
+    /// · Plan · Running`. `None` while it has no steps.
+    pub fn progress_label(&self) -> Option<String> {
+        let total = self.steps.len();
+        let last = total.checked_sub(1)?;
+        let count = |status: RunStepStatus| {
+            self.steps
+                .iter()
+                .filter(|step| step.status == status)
+                .count()
+        };
+        let done = count(RunStepStatus::Done);
+        if self.run.state == RunExecutionState::Succeeded {
+            return Some(format!("{done} of {total} steps done"));
+        }
+        let running = count(RunStepStatus::Running);
+        if running > 1 {
+            return Some(format!(
+                "{running} steps running \u{b7} {done} of {total} done"
+            ));
+        }
+        let index = self.active_step.min(last);
+        let step = &self.steps[index];
+        Some(format!(
+            "Step {} of {total} \u{b7} {} \u{b7} {}",
+            index + 1,
+            step.title,
+            step.status.label()
+        ))
+    }
+
+    /// The approval gates it waits at: `Waiting for approval at step 2 · Review`, or at several,
+    /// `Waiting for approval at 2 steps: Review, Ship`. `None` while it waits at none.
+    pub fn waiting_label(&self) -> Option<String> {
+        let title = |index: usize| {
+            self.steps
+                .get(index)
+                .map_or_else(|| format!("step {}", index + 1), |step| step.title.clone())
+        };
+        match self.waiting_gates.as_slice() {
+            [] => None,
+            [only] => Some(format!(
+                "Waiting for approval at step {} \u{b7} {}",
+                only + 1,
+                title(*only)
+            )),
+            gates => Some(format!(
+                "Waiting for approval at {} steps: {}",
+                gates.len(),
+                gates
+                    .iter()
+                    .map(|index| title(*index))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+}
+
+/// The steps of a run as SQLite saved it, which its summary leaves out: read as the Workspace page
+/// selects it, and as one of its project's runs is saved (BRUK-222).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SavedRunSteps {
+    pub(crate) run_id: String,
+    pub(crate) steps: Vec<InspectedStep>,
+    pub(crate) active_step: usize,
+}
+
+impl SavedRunSteps {
+    /// Run `run_id`'s steps, once SQLite has saved it. Demo Mode's sample projects have none
+    /// there, and a run whose record can't be read has none, which the log says.
+    pub(crate) fn load(core: &Core, run_id: &str) -> Option<Self> {
+        if core.using_sample_projects {
+            return None;
+        }
+        let db = core.db.as_ref()?.lock().ok()?;
+        let saved = db
+            .get_workflow_run_by_id(run_id)
+            .inspect_err(|err| {
+                log::warn!(
+                    target: "bruk::storage",
+                    "db.get_workflow_run_failed run_id={run_id} err={err}"
+                );
+            })
+            .ok()
+            .flatten()?;
+        Some(Self {
+            run_id: run_id.to_owned(),
+            steps: steps_of(&saved.view),
+            active_step: saved.view.active_step_index,
+        })
+    }
+}
+
+/// Run `run` of project `project_name`, as the Workspace page's inspector shows it: its steps,
+/// from its view in `views` while it goes, from what holds it in `held`, or from `saved` once
+/// SQLite saved it; why it's held and what gives it back; the approval gates it waits at; and its
+/// first item in `inbox` waiting for an answer, leaving out the one saying it's held, which the
+/// inspector says itself.
+pub(crate) fn inspect_run(
+    core: &Core,
+    views: &RunViews,
+    held: &HeldRuns,
+    inbox: &InboxState,
+    saved: Option<&SavedRunSteps>,
+    project_name: &str,
+    run: ProjectRun,
+) -> InspectedRun {
+    let held_run = held
+        .runs
+        .get(&run.id)
+        .filter(|_| run.kind == ProjectRunKind::Held);
+    let waiting = |steps: &[InspectedStep]| -> Vec<usize> {
+        steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.status == RunStepStatus::NeedsApproval)
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let (steps, active_step, waiting_gates) = match run.kind {
+        ProjectRunKind::Live => runner_registry()
+            .lock()
+            .ok()
+            .and_then(|reg| {
+                let record = &reg.active_runs.get(&run.id)?.record;
+                let key = (record.project_name.clone(), record.workflow_name.clone());
+                let view = views.live_view(&key, &run.id)?;
+                let steps = steps_of(view);
+                // A step can show as waiting a moment after its gate was answered, until its
+                // runner says it went on.
+                let gates = waiting(&steps)
+                    .into_iter()
+                    .filter(|index| reg.review_gate_for(&run.id, *index).is_some())
+                    .collect();
+                Some((steps, view.active_step_index, gates))
+            })
+            .unwrap_or_default(),
+        ProjectRunKind::Held => held_run
+            .map(|held_run| {
+                let steps = steps_of(&held_run.saved.view);
+                // A gate it was held waiting at keeps an answer given since for it to take as it
+                // goes on (BRUK-175): it waits no more.
+                let gates = held_run
+                    .record
+                    .resume
+                    .as_ref()
+                    .map(|resume| {
+                        waiting(&steps)
+                            .into_iter()
+                            .filter(|index| {
+                                !resume
+                                    .gate_answers
+                                    .contains_key(&approval_gate_id(&run.id, *index))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (steps, held_run.record.before_step.index, gates)
+            })
+            .unwrap_or_default(),
+        ProjectRunKind::Saved => saved
+            .filter(|saved| saved.run_id == run.id)
+            .map(|saved| (saved.steps.clone(), saved.active_step, Vec::new()))
+            .unwrap_or_default(),
+    };
+    let inbox_request = inbox
+        .pending
+        .iter()
+        .find(|item| {
+            item.project_name == project_name
+                && item.workflow_name == run.workflow_name
+                && item.run_number == run.run_number
+                && !matches!(item.body, AttentionRequestBody::RunHeld(_))
+        })
+        .map(|item| WaitingRequest {
+            id: item.id.clone(),
+            title: item.inbox_title.clone(),
+        });
+    InspectedRun {
+        held: held_run.map(|held_run| held_run.banner(core)),
+        steps,
+        active_step,
+        waiting_gates,
+        inbox_request,
+        run,
+    }
 }

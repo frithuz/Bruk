@@ -508,6 +508,51 @@ pub fn toggle_pause_workflow_run() {
     });
 }
 
+/// Stops run `run_id`, whichever run view shows it, as Stop in its run view does (BRUK-222): one
+/// held before a step ends where it stopped ([`stop_held_run`]); one still going in this Bruk
+/// stops through its runner, its view saying so at once, whether its workflow's run view shows it
+/// or it goes on in the background. Returns whether there was such a run to stop.
+pub fn stop_workflow_run_by_id(run_id: &str) -> bool {
+    if stop_held_run(run_id) {
+        return true;
+    }
+    let going = core().with_untracked(|core| {
+        let reg = runner_registry().lock().ok()?;
+        let run = reg
+            .active_runs
+            .get(run_id)
+            .filter(|run| run.record.started_in(core.db.as_ref()))?;
+        let key = (
+            run.record.project_name.clone(),
+            run.record.workflow_name.clone(),
+        );
+        Some((key, run.record.run_number, run.control.clone()))
+    });
+    let Some((key, run_no, control)) = going else {
+        return false;
+    };
+    batch(|| {
+        run_views().update(|views| {
+            let view = if views.workflow_run_slots.get(&key).map(String::as_str) == Some(run_id) {
+                views.workflow_runs_detail.get_mut(&key)
+            } else {
+                views.background_run_views.get_mut(run_id)
+            };
+            if let Some(view) = view {
+                view.stop();
+            }
+        });
+        let (project, workflow) = &key;
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.stop_requested project={project:?} workflow={workflow:?} run_number={run_no} run_id={run_id}"
+        );
+        set_status_message(format!("Stopped run #{run_no} ({workflow})"));
+    });
+    control.stop();
+    true
+}
+
 pub fn stop_workflow_run() {
     // A run held before a step isn't going: stopping it ends it where it stopped (BRUK-105).
     let held = run_views().with_untracked(|views| {
@@ -705,24 +750,9 @@ fn decide_workflow_run_review_gate(step_index: usize, choice: Option<&str>) {
                 };
                 let kept = run.execution_state.is_held();
                 if let Some(id) = run_id {
-                    let gate_id = approval_gate_id(&id, step_index);
-                    let decision = match choice {
-                        Some(id) => GateDecision::Choice { id: id.to_owned(), note: None },
-                        None => GateDecision::Approve { note: None },
-                    };
-                    if !resolve_runner_gate_by_id(&gate_id, decision) {
+                    if !answer_review_gate(&id, step_index, choice) {
                         return;
                     }
-                    inbox().update(|inbox| {
-                        let answered = match choice {
-                            Some(choice) => inbox.inbox.choose_review(&gate_id, choice, None),
-                            None => inbox.inbox.approve_review(&gate_id, None),
-                        };
-                        if let Some(answered) = answered {
-                            nsh_core::element::close_notification(answered.id);
-                            inbox.sync_inbox_selection_and_drafts();
-                        }
-                    });
                 } else if core.demo_mode && run.approve_review_gate() {
                     views.workflow_run_selected_step = run.active_step_index;
                 } else {
@@ -732,18 +762,81 @@ fn decide_workflow_run_review_gate(step_index: usize, choice: Option<&str>) {
                     target: "bruk::workflow",
                     "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no} step_index={step_index} choice={choice:?}"
                 );
-                set_status_message(match label {
-                    Some(label) if kept => format!(
-                        "Chose \"{label}\" at the review gate for run #{run_no}: it goes on with it when you resume it"
-                    ),
-                    None if kept => format!(
-                        "Approved review gate for run #{run_no}: it goes on from there when you resume it"
-                    ),
-                    Some(label) => format!("Chose \"{label}\" at the review gate for run #{run_no}"),
-                    None => format!("Approved review gate for run #{run_no}"),
-                });
+                set_status_message(review_gate_answered(run_no, label.as_deref(), kept));
             })
         })
+    });
+}
+
+/// Answers the approval gate step `step_index` of run `run_id` waits at with its own choice
+/// `choice`, or Approve: through its runner, or kept for a held run to take as it goes on
+/// (BRUK-175). The gate's Inbox item is answered with it. False when the runner turned it down.
+fn answer_review_gate(run_id: &str, step_index: usize, choice: Option<&str>) -> bool {
+    let gate_id = approval_gate_id(run_id, step_index);
+    let decision = match choice {
+        Some(id) => GateDecision::Choice {
+            id: id.to_owned(),
+            note: None,
+        },
+        None => GateDecision::Approve { note: None },
+    };
+    if !resolve_runner_gate_by_id(&gate_id, decision) {
+        return false;
+    }
+    inbox().update(|inbox| {
+        let answered = match choice {
+            Some(choice) => inbox.inbox.choose_review(&gate_id, choice, None),
+            None => inbox.inbox.approve_review(&gate_id, None),
+        };
+        if let Some(answered) = answered {
+            nsh_core::element::close_notification(answered.id);
+            inbox.sync_inbox_selection_and_drafts();
+        }
+    });
+    true
+}
+
+/// What the status line says once run `run_no`'s review gate was answered with its choice
+/// `label`, or approved; `kept` for a held run, which goes on with it when resumed.
+fn review_gate_answered(run_no: u32, label: Option<&str>, kept: bool) -> String {
+    match label {
+        Some(label) if kept => format!(
+            "Chose \"{label}\" at the review gate for run #{run_no}: it goes on with it when you resume it"
+        ),
+        None if kept => format!(
+            "Approved review gate for run #{run_no}: it goes on from there when you resume it"
+        ),
+        Some(label) => format!("Chose \"{label}\" at the review gate for run #{run_no}"),
+        None => format!("Approved review gate for run #{run_no}"),
+    }
+}
+
+/// Approves the review gate step `step_index` of run `run_id` (run `run_no`) waits at, as
+/// Approve on the step's card does, wherever its view is and without opening it (BRUK-222): `kept`
+/// for a held run, which takes the answer as it goes on. A gate with choices of its own
+/// (`offers_choices`) waits for one of them, and the status line says so.
+pub(crate) fn approve_run_review_gate(
+    run_id: &str,
+    run_no: u32,
+    step_index: usize,
+    offers_choices: bool,
+    kept: bool,
+) {
+    if offers_choices {
+        set_status_message(format!(
+            "Run #{run_no}'s review gate offers its own choices: pick one of them"
+        ));
+        return;
+    }
+    batch(|| {
+        if !answer_review_gate(run_id, step_index, None) {
+            return;
+        }
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.approve_gate run_id={run_id} run_number={run_no} step_index={step_index} choice=None"
+        );
+        set_status_message(review_gate_answered(run_no, None, kept));
     });
 }
 

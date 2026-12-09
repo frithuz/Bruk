@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use factory_config::{PreferencesTab, ProjectSettingsTab};
 use factory_module_api::commands::{CommandSource, ModuleMenu};
 use factory_store::{ModuleMenuEntry, ModuleRunTab};
-use factory_types::{ProjectId, RunStatus};
+use factory_types::ProjectId;
 use factory_workflows::{RunDetailTab, RunExecutionState, StepTypeKind};
 use nsh_core::{
     desktop::{MenuRole, WindowMode},
@@ -89,16 +89,18 @@ pub(crate) fn current_menu_snapshot() -> MenuSnapshot {
         let can_approve = !run_state.is_terminal()
             && (!run_state.is_held() || !store::workflow_run_waiting_review_steps().is_empty());
         (can_pause, paused, can_stop, can_approve)
-    } else {
-        let selected_run = store::selected_run();
-        let can_stop = selected_run
+    } else if active_view == store::ActiveView::Workspace {
+        // The run selected on the Workspace page, still going, held or saved (BRUK-222).
+        let inspected = store::workspace_run_inspector();
+        let can_stop = inspected
             .as_ref()
-            .is_some_and(|run| !run.status.is_terminal());
-        let can_approve = active_view != store::ActiveView::Inbox
-            && selected_run
-                .as_ref()
-                .is_some_and(|run| run.status == RunStatus::WaitingForApproval);
+            .is_some_and(store::InspectedRun::can_stop);
+        let can_approve = inspected
+            .as_ref()
+            .is_some_and(store::InspectedRun::can_approve_step);
         (false, false, can_stop, can_approve)
+    } else {
+        (false, false, false, false)
     };
 
     MenuSnapshot {
@@ -696,19 +698,22 @@ pub(crate) fn toggle_active_inspector() {
     }
 }
 
+/// Run › Stop: the run the run view shows, or the one selected on the Workspace page.
 pub(crate) fn stop_active_run() {
-    if store::active_view() == store::ActiveView::WorkflowRun {
-        store::stop_workflow_run();
-    } else {
-        store::cancel_selected_run();
+    match store::active_view() {
+        store::ActiveView::WorkflowRun => store::stop_workflow_run(),
+        store::ActiveView::Workspace => store::stop_selected_workspace_run(),
+        _ => {}
     }
 }
 
+/// Run › Approve Step: the gate the run view's run waits at, or the one the run selected on the
+/// Workspace page waits at.
 pub(crate) fn approve_active_step() {
-    if store::active_view() == store::ActiveView::WorkflowRun {
-        store::approve_selected_workflow_run_review_gate();
-    } else {
-        store::approve_selected_run_step();
+    match store::active_view() {
+        store::ActiveView::WorkflowRun => store::approve_selected_workflow_run_review_gate(),
+        store::ActiveView::Workspace => store::approve_selected_workspace_run_step(),
+        _ => {}
     }
 }
 

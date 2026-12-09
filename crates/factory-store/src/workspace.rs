@@ -8,22 +8,32 @@
 //!
 //! Beside them it lists the project's runs (BRUK-221): those still going, those held before a step
 //! and its latest saved ones, each once, newest first, each changing as its run does. Pressing one
-//! opens it in the run view, whatever it is.
+//! selects it, and the inspector beside the list shows it (BRUK-222): how far it got, its issue
+//! and branch, when it started and how long it took, what it used, why it's held and the gates it
+//! waits at. From there Open Run opens it in the run view, whatever it is; Stop Run stops it, still
+//! going or held; a held one resumes or restarts fresh, or opens in the run view where what holds it
+//! needs looking at; and one waiting in the Inbox opens the Inbox on what it asks. Run › Stop and
+//! Run › Approve Step act on it too.
 
 use std::collections::BTreeMap;
 
-use factory_types::{ProjectId, RunStatus, WorkflowRun};
-use factory_workflows::{DryRunExecutor, UnloadedDefinition, WorkflowOverviewEntry};
+use factory_types::ProjectId;
+use factory_workflows::{UnloadedDefinition, WorkflowOverviewEntry};
 use nsh_core::prelude::*;
 
+use crate::inbox::inbox;
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::run_form::{entry_switched_off, reset_run_form, run_form};
 use crate::runs::held_back::{WorkflowHold, project_workflow_hold};
 use crate::runs::hold::{HeldRuns, held_runs};
-use crate::runs::project_runs::{ProjectRun, SavedRuns, project_runs};
+use crate::runs::project_runs::{
+    InspectedRun, ProjectRun, SavedRunSteps, SavedRuns, inspect_run, project_runs,
+};
 use crate::runs::spawn::switched_off_message;
-use crate::runs::view::{RunViews, open_workflow_run_by_id, run_views};
-use crate::shell::shell;
+use crate::runs::view::{
+    RunViews, approve_run_review_gate, open_workflow_run_by_id, run_views, stop_workflow_run_by_id,
+};
+use crate::shell::{set_status_message, shell};
 use crate::state::{Core, core};
 use crate::workflows_overview::{Workflows, workflows};
 
@@ -40,6 +50,9 @@ pub(crate) struct Workspace {
     /// The selected project's latest saved runs, which its runs are listed with: read again as its
     /// Workspace page opens, and as one of its runs is saved.
     pub(crate) saved_runs: SavedRuns,
+    /// The steps of the run selected, as SQLite saved it, for the inspector: read as it's
+    /// selected, and again as one of the project's runs is saved. `None` while SQLite has none.
+    pub(crate) selected_saved_steps: Option<SavedRunSteps>,
 }
 
 /// The signal that holds [`Workspace`]: what reads it draws again when it changes, and only then.
@@ -72,21 +85,55 @@ impl Workspace {
     ) {
         self.saved_runs = SavedRuns::load(core, core.selected_project);
         let runs = self.runs(core, views, held);
-        let listed = self
+        let selected = self
             .selected_run
-            .as_ref()
-            .is_some_and(|id| runs.iter().any(|run| &run.id == id));
-        if !listed {
-            self.selected_run = runs.first().map(|run| run.id.clone());
-        }
+            .clone()
+            .filter(|id| runs.iter().any(|run| &run.id == id))
+            .or_else(|| runs.first().map(|run| run.id.clone()));
+        self.select_run(core, selected);
     }
 
     /// Reads project `project_id`'s latest saved runs again when they are the ones kept: one of
-    /// its runs has just been saved, as it ended or was held.
+    /// its runs has just been saved, as it ended or was held. So are the selected run's steps,
+    /// which may be the run saved.
     pub(crate) fn saved_run_changed(&mut self, core: &Core, project_id: ProjectId) {
         if self.saved_runs.project_id == Some(project_id) {
             self.saved_runs = SavedRuns::load(core, Some(project_id));
+            self.select_run(core, self.selected_run.clone());
         }
+    }
+
+    /// Selects run `run_id`, or none, reading its steps as SQLite saved it for the inspector.
+    pub(crate) fn select_run(&mut self, core: &Core, run_id: Option<String>) {
+        self.selected_saved_steps = run_id
+            .as_deref()
+            .and_then(|id| SavedRunSteps::load(core, id));
+        self.selected_run = run_id;
+    }
+
+    /// The run selected, as the inspector shows it ([`inspect_run`]): `None` while none is, or
+    /// the one selected isn't among the selected project's runs.
+    pub(crate) fn inspected_run(
+        &self,
+        core: &Core,
+        views: &RunViews,
+        held: &HeldRuns,
+        inbox: &factory_config::InboxState,
+    ) -> Option<InspectedRun> {
+        let id = self.selected_run.as_ref()?;
+        let run = self
+            .runs(core, views, held)
+            .into_iter()
+            .find(|run| &run.id == id)?;
+        Some(inspect_run(
+            core,
+            views,
+            held,
+            inbox,
+            self.selected_saved_steps.as_ref(),
+            &core.selected_project_name(),
+            run,
+        ))
     }
 
     /// The workflow selected on project `project`'s Workspace page among its `workflows`: the
@@ -325,61 +372,81 @@ pub fn selected_workspace_run_id() -> Option<String> {
     workspace().with(|workspace| workspace.selected_run.clone())
 }
 
+/// The run selected on the Workspace page, as its inspector shows it (BRUK-222): `None` while
+/// none is.
+pub fn workspace_run_inspector() -> Option<InspectedRun> {
+    core().with(|core| {
+        run_views().with(|views| {
+            held_runs().with(|held| {
+                inbox().with(|inbox| {
+                    workspace()
+                        .with(|workspace| workspace.inspected_run(core, views, held, &inbox.inbox))
+                })
+            })
+        })
+    })
+}
+
+/// [`workspace_run_inspector`], for what acts on the run rather than drawing it.
+fn inspected_run_untracked() -> Option<InspectedRun> {
+    core().with_untracked(|core| {
+        run_views().with_untracked(|views| {
+            held_runs().with_untracked(|held| {
+                inbox().with_untracked(|inbox| {
+                    workspace().with_untracked(|workspace| {
+                        workspace.inspected_run(core, views, held, &inbox.inbox)
+                    })
+                })
+            })
+        })
+    })
+}
+
+/// Selects run `run_id` on the Workspace page, which its inspector shows.
+pub fn select_workspace_run(run_id: &str) {
+    core().with_untracked(|core| {
+        workspace().update(|workspace| workspace.select_run(core, Some(run_id.to_owned())));
+    });
+}
+
 /// Selects run `run_id` on the Workspace page and opens it in the run view
-/// ([`open_workflow_run_by_id`]).
+/// ([`open_workflow_run_by_id`]): Open Run.
 pub fn open_workspace_run(run_id: &str) {
-    workspace().update(|workspace| workspace.selected_run = Some(run_id.to_owned()));
+    select_workspace_run(run_id);
     open_workflow_run_by_id(run_id);
 }
 
-/// The dry-run engine's run the Workspace page's inspector shows. The page lists and selects real
-/// runs now ([`selected_workspace_run_id`]), which that engine doesn't hold, so there is none:
-/// the inspector and the Run menu go over to real runs in BRUK-222.
-pub fn selected_run() -> Option<WorkflowRun> {
-    None
-}
-
-pub fn advance_selected_run() {
-    let Some(run_id) = selected_run().map(|run| run.id) else {
-        return;
-    };
-    batch(|| {
-        core().update(|core| {
-            shell().update(
-                |shell| match core.factory.advance_run(run_id, &DryRunExecutor) {
-                    Ok(run) => {
-                        shell.status_message =
-                            Some(format!("Run #{} is now {}", run.id, run.status.label()));
-                    }
-                    Err(err) => {
-                        shell.status_message = Some(err.to_string());
-                    }
-                },
-            )
-        })
-    });
-}
-
-pub fn approve_selected_run_step() {
-    if selected_run().is_some_and(|run| run.status == RunStatus::WaitingForApproval) {
-        advance_selected_run();
+/// Run › Stop on the Workspace page: stops the run selected there, while it's still going or held
+/// before a step ([`stop_workflow_run_by_id`]).
+pub fn stop_selected_workspace_run() {
+    if let Some(inspected) = inspected_run_untracked().filter(InspectedRun::can_stop) {
+        stop_workflow_run_by_id(&inspected.run.id);
     }
 }
 
-pub fn cancel_selected_run() {
-    let Some(run_id) = selected_run().map(|run| run.id) else {
+/// Run › Approve Step on the Workspace page: approves the approval gate the run selected there
+/// waits at. While it waits at several, the status line asks for the one to approve, which its run
+/// view or the Inbox picks.
+pub fn approve_selected_workspace_run_step() {
+    let Some(inspected) = inspected_run_untracked() else {
         return;
     };
-    batch(|| {
-        core().update(|core| {
-            shell().update(|shell| match core.factory.cancel_run(run_id) {
-                Ok(run) => {
-                    shell.status_message = Some(format!("Cancelled run #{}", run.id));
-                }
-                Err(err) => {
-                    shell.status_message = Some(err.to_string());
-                }
-            })
-        })
-    });
+    let run = &inspected.run;
+    match inspected.waiting_gates.as_slice() {
+        [] => {}
+        [only] => approve_run_review_gate(
+            &run.id,
+            run.run_number,
+            *only,
+            inspected
+                .steps
+                .get(*only)
+                .is_some_and(|step| step.offers_choices),
+            inspected.held.is_some(),
+        ),
+        _ => set_status_message(format!(
+            "Several steps of run #{} need approval. Open the run to pick the step to approve.",
+            run.run_number
+        )),
+    }
 }
