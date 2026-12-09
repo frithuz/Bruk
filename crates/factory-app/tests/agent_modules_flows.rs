@@ -5050,12 +5050,14 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
     );
     // Held, its view can be rebuilt from the events saved as it went (BRUK-165).
     assert_view_rebuilds_from_history(&db_path, &saved_run(&db_path, 1));
-    wait_until(&mut app, "Claude's check saying it's signed out", || {
-        matches!(
-            saved_check(&db_path),
-            Some(AgentModuleCheck::SignedOut { .. })
-        )
-    });
+    // The turn saved Claude as signed out at once and had it checked again. Let that check land,
+    // and the banner it redraws, before pressing Sign In: pressed meanwhile, the press can reach
+    // the button the redraw replaced, and Preferences never opens.
+    settle_background_jobs(&mut app);
+    assert!(matches!(
+        saved_check(&db_path),
+        Some(AgentModuleCheck::SignedOut { .. })
+    ));
 
     // Sign In opens Claude's page; signed in there, Retry Step runs the step again.
     app.press("id:wf-held-open-agent").unwrap();
