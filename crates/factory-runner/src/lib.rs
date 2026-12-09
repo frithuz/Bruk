@@ -4,7 +4,6 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -388,12 +387,10 @@ pub struct WorkflowRunRequest {
     pub open_prs_as_draft: bool,
     pub link_pr_closes_issue: bool,
     pub project_env: BTreeMap<String, String>,
-    /// `PATH` searched for helper CLIs such as `gh`.
-    pub path_env: Option<OsString>,
-    /// Where the `PATH` of the run's shell steps, agents and module steps comes from (BRUK-225):
-    /// the login shell's when the project inherits the host's (`inherit_host_path`), else Bruk's
-    /// own. It is read once, when the run starts. A `PATH` among `project_env`, or in a shell
-    /// step's `env:`, wins over it.
+    /// Where the `PATH` of the run's shell steps, agents and module steps comes from (BRUK-225),
+    /// and the one its pull request steps look for `gh` on (BRUK-229): the login shell's when the
+    /// project inherits the host's (`inherit_host_path`), else Bruk's own. It is read once, when
+    /// the run starts. A `PATH` among `project_env`, or in a shell step's `env:`, wins over it.
     pub command_path: CommandPath,
     /// `SSH_AUTH_SOCK` for pushing the run's branch (Settings › Advanced), when configured.
     pub ssh_auth_sock: Option<String>,
@@ -5887,7 +5884,7 @@ mod tests {
         })
     }
 
-    fn git_ok(dir: &Path, args: &[&str]) -> String {
+    pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .args(args)
             .current_dir(dir)
@@ -5901,11 +5898,22 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    fn write_fake_cli(dir: &Path, name: &str, script: &str) {
+    pub(crate) fn write_fake_cli(dir: &Path, name: &str, script: &str) {
         fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A login shell's `PATH` as the run read it when it started: `bin`, then the system's
+    /// folders. A fake CLI in `bin` is the one the run's steps find, whatever Bruk's own `PATH`
+    /// (the tests') holds.
+    fn login_shell_path_with(bin: PathBuf) -> factory_types::CommandPath {
+        factory_types::CommandPath::Given(Ok(vec![
+            bin,
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ]))
     }
 
     /// A run request with no module host, for workflows made of shell and GitHub steps.
@@ -5951,7 +5959,6 @@ mod tests {
             open_prs_as_draft: false,
             link_pr_closes_issue: false,
             project_env: BTreeMap::new(),
-            path_env: None,
             command_path: factory_types::CommandPath::Bruk,
             ssh_auth_sock: None,
             runtime_root: Some(runtime_root),
@@ -6288,7 +6295,7 @@ mod tests {
 
     /// A repository with one commit on `main` (see [`init_repo_with_commit`]), pushed to a bare
     /// `origin` beside it. Returns the origin's path and the repository's.
-    fn repo_with_origin(root: &Path) -> (PathBuf, PathBuf) {
+    pub(crate) fn repo_with_origin(root: &Path) -> (PathBuf, PathBuf) {
         let origin = root.join("origin.git");
         let repo = root.join("repo");
         git_ok(
@@ -6312,7 +6319,7 @@ mod tests {
     }
 
     #[test]
-    fn open_pull_request_commits_the_worktree_pushes_the_branch_and_uses_gh_from_the_app_path() {
+    fn open_pull_request_commits_the_worktree_pushes_the_branch_and_uses_gh_from_the_runs_path() {
         let temp = TempDir::new().unwrap();
         let (origin, repo) = repo_with_origin(temp.path());
 
@@ -6349,7 +6356,7 @@ mod tests {
             ],
             temp.path().join("rt"),
         );
-        req.path_env = Some(bin.into_os_string());
+        req.command_path = login_shell_path_with(bin);
         let events = run_to_end(req);
 
         assert_eq!(
@@ -8148,7 +8155,7 @@ mod tests {
             })],
             temp.path().join("rt"),
         );
-        req.path_env = Some(bin.into_os_string());
+        req.command_path = login_shell_path_with(bin);
 
         let started = Instant::now();
         let events = run_with(req, |control, event| {
@@ -8209,7 +8216,7 @@ mod tests {
         nodes.push(pr_step());
         let pr_index = nodes.len() - 1;
         let mut req = tool_only_request(repo, nodes, root.join("rt"));
-        req.path_env = Some(bin.into_os_string());
+        req.command_path = login_shell_path_with(bin);
 
         let started = Instant::now();
         let events = run_with(req, |control, event| {
@@ -8389,7 +8396,7 @@ mod tests {
             &format!("#!/bin/sh\n{gh_lines}echo https://github.com/acme/repo/pull/9\n"),
         );
         let mut req = tool_only_request(&repo, vec![pr_step()], temp.path().join("rt"));
-        req.path_env = Some(bin.into_os_string());
+        req.command_path = login_shell_path_with(bin);
 
         let mut held = Vec::new();
         let events = run_with(req, |_, event| {

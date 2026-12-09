@@ -26,11 +26,11 @@ use factory_workflows::{
 };
 use tempfile::TempDir;
 
-use super::{RunUsageTotals, Step, StepEnv, StepInput, StepResult};
+use super::{PathSource, RunUsageTotals, Step, StepEnv, StepInput, StepResult};
 use crate::{
     GateDecision, RunControlHandle, RunnerError, RunnerEvent, WorkflowRunRequest,
     git::RunDiffBase,
-    tests::{api_key_resolver, tool_only_request},
+    tests::{api_key_resolver, git_ok, repo_with_origin, tool_only_request, write_fake_cli},
 };
 
 /// Where [`run_alone`] says a step is in its workflow, as the runner would.
@@ -759,4 +759,131 @@ fn a_pull_request_step_runs_on_its_own_and_says_where_to_pick_its_token() {
         "{err:?}"
     );
     assert_eq!(started(&events), [(6, None)]);
+}
+
+fn pr_step() -> OpenPullRequestStepDef {
+    OpenPullRequestStepDef {
+        id: "pr".to_owned(),
+        name: "Open PR".to_owned(),
+        title: "Fix status".to_owned(),
+        body: "Body".to_owned(),
+        draft: None,
+        on_failure: None,
+    }
+}
+
+/// Why a step that failed for want of a command failed.
+fn process_failure(result: StepResult) -> String {
+    match result.outcome {
+        Err(RunnerError::Process(reason)) => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What a pull request step that can't find `gh` says before it says where it looked.
+const GH_NOT_FOUND: &str = "GitHub CLI ('gh') was not found on PATH. Install it from https://cli.github.com and sign in with `gh auth login`.";
+
+/// With the project inheriting the host's `PATH`, a pull request step finds `gh` on the login
+/// shell's, as a shell step finds its commands there, and runs it with that `PATH`: Bruk opened
+/// from the Finder has only the system's folders on its own, which miss a Homebrew `gh`
+/// (BRUK-229).
+#[test]
+fn a_pull_request_step_finds_gh_on_the_login_shells_path() {
+    let dir = TempDir::new().unwrap();
+    let (origin, repo) = repo_with_origin(dir.path());
+    git_ok(&repo, &["checkout", "--quiet", "-b", "fix-status"]);
+    let bin = dir.path().join("login-bin");
+    let gh_log = dir.path().join("gh.log");
+    write_fake_cli(
+        &bin,
+        "gh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$PATH\" \"$@\" >> '{}'\necho https://github.com/acme/repo/pull/9\n",
+            gh_log.display()
+        ),
+    );
+    let dirs = vec![bin, PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+    let login_path = std::env::join_paths(&dirs).unwrap().into_string().unwrap();
+    let mut request = tool_only_request(&repo, Vec::new(), dir.path().join("rt"));
+    request.command_path = CommandPath::Given(Ok(dirs));
+
+    let (result, _, events) = run_alone(&request, &pr_step(), 0, None, &inputs(&[]), |_, _| {});
+
+    let given = result.outcome.expect("gh was found");
+    assert_eq!(given.capture.output, "https://github.com/acme/repo/pull/9");
+    let called = fs::read_to_string(&gh_log).unwrap();
+    let called: Vec<&str> = called.lines().collect();
+    assert_eq!(called[..3], [login_path.as_str(), "pr", "create"]);
+    assert_eq!(
+        git_ok(&origin, &["rev-parse", "--verify", "--quiet", "fix-status"]).len(),
+        40
+    );
+    assert_eq!(finished(&events), [(0, RunStepStatus::Done)]);
+    assert!(notices(&events).is_empty(), "{:?}", notices(&events));
+}
+
+/// A pull request step that can't find `gh` says which `PATH` it looked on, before it commits or
+/// pushes anything, as a shell step whose command isn't found does: the login shell's, or a
+/// `PATH` among the project's variables, which wins over it (BRUK-229).
+#[test]
+fn a_pull_request_step_that_cant_find_gh_says_which_path_it_looked_on() {
+    let dir = TempDir::new().unwrap();
+    let empty = dir.path().join("empty-bin");
+    fs::create_dir_all(&empty).unwrap();
+    let empty_path = empty.display().to_string();
+    let mut request = request(&dir);
+    request.command_path = CommandPath::Given(Ok(vec![empty.clone()]));
+    let failure = |request: &WorkflowRunRequest| {
+        let (result, _, events) = run_alone(request, &pr_step(), 0, None, &inputs(&[]), |_, _| {});
+        assert_eq!(finished(&events), [(0, RunStepStatus::Failed)]);
+        process_failure(result)
+    };
+
+    assert_eq!(
+        failure(&request),
+        format!("{GH_NOT_FOUND} The step looked on your login shell's PATH: {empty_path}")
+    );
+
+    request
+        .project_env
+        .insert("PATH".to_owned(), empty_path.clone());
+    request.command_path = CommandPath::Bruk;
+    assert_eq!(
+        failure(&request),
+        format!("{GH_NOT_FOUND} The step looked on the project's PATH variable: {empty_path}")
+    );
+}
+
+/// A pull request step that looks for `gh` on Bruk's own `PATH` says so, and why: with the
+/// login shell's off, where to turn it on, and when the login shell couldn't be read, its
+/// transcript says why, as a shell step's does (BRUK-229).
+#[test]
+fn a_pull_request_step_on_bruks_own_path_says_why_it_looked_there() {
+    assert_eq!(
+        super::pull_request::gh_not_found(PathSource::Bruk, "/usr/bin:/bin:/usr/sbin:/sbin"),
+        format!(
+            "{GH_NOT_FOUND} Inherit host PATH and toolchain shims is off in Project Settings › Environment, so the step looked on Bruk's own PATH: /usr/bin:/bin:/usr/sbin:/sbin"
+        )
+    );
+    assert_eq!(
+        super::pull_request::gh_not_found(PathSource::BrukUnread, "/usr/bin:/bin"),
+        format!(
+            "{GH_NOT_FOUND} The step looked on Bruk's own PATH, since your login shell's couldn't be read: /usr/bin:/bin"
+        )
+    );
+
+    // Bruk's own `PATH` (the tests') may hold a `gh`, but the folder the step runs in isn't a
+    // repository, so it fails either way.
+    let dir = TempDir::new().unwrap();
+    let mut request = request(&dir);
+    request.command_path = unreadable_login_shell();
+    let (result, _, events) = run_alone(&request, &pr_step(), 0, None, &inputs(&[]), |_, _| {});
+    assert!(result.outcome.is_err());
+    assert_eq!(
+        notices(&events),
+        [format!(
+            "Commands run with Bruk's own PATH ({}) because Bruk couldn't read PATH from the login shell `/bin/zsh`: it timed out after 10s",
+            bruk_path()
+        )]
+    );
 }

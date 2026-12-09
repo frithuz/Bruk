@@ -18,9 +18,9 @@ use factory_workflows::{
 };
 
 use super::{
-    Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult, current_git_info,
-    emit_live_diffs, report_command_path_problem, report_secret_problem, step_outputs,
-    truncate_for_prompt,
+    PathSource, Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult,
+    current_git_info, emit_live_diffs, report_command_path_problem, report_secret_problem,
+    step_outputs, truncate_for_prompt,
 };
 use crate::{RunnerError, RunnerEvent};
 
@@ -298,61 +298,12 @@ fn run_shell_step(
 /// The exit code `/bin/sh` gives when it can't find a command.
 const COMMAND_NOT_FOUND: i32 = 127;
 
-/// Where a shell step's `PATH` comes from: the first of these that has one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathSource {
-    /// The step's `env:`.
-    Step,
-    /// The project's variables.
-    Project,
-    /// The login shell's, which the run read when it started.
-    LoginShell,
-    /// Bruk's own, because the project doesn't inherit the login shell's.
-    Bruk,
-    /// Bruk's own, because the login shell's couldn't be read.
-    BrukUnread,
-}
-
-impl PathSource {
-    fn of(in_step: bool, in_project: bool, env: &StepEnv<'_>) -> Self {
-        if in_step {
-            Self::Step
-        } else if in_project {
-            Self::Project
-        } else if env.command_path.login_shell.is_some() {
-            Self::LoginShell
-        } else if env.command_path.wants_login_shell() {
-            Self::BrukUnread
-        } else {
-            Self::Bruk
-        }
-    }
-
-    /// What the step inspector's Config row says of it.
-    fn card_label(self) -> &'static str {
-        match self {
-            Self::Step => "step's PATH",
-            Self::Project => "project's PATH",
-            Self::LoginShell => "login shell PATH",
-            Self::Bruk | Self::BrukUnread => "Bruk's PATH",
-        }
-    }
-}
-
 /// What a step whose command wasn't found says of the `PATH` it ran with.
 fn not_found_notice(source: PathSource, path: &str) -> String {
-    let looked = match source {
-        PathSource::Step => "It looked on the PATH the step's env: sets",
-        PathSource::Project => "It looked on the project's PATH variable",
-        PathSource::LoginShell => "It looked on your login shell's PATH",
-        PathSource::Bruk => {
-            "Inherit host PATH and toolchain shims is off in Project Settings › Environment, so it looked on Bruk's own PATH"
-        }
-        PathSource::BrukUnread => {
-            "It looked on Bruk's own PATH, since your login shell's couldn't be read"
-        }
-    };
-    format!("Exit 127 means the shell couldn't find a command. {looked}: {path}")
+    format!(
+        "Exit 127 means the shell couldn't find a command. {}: {path}",
+        source.looked_on("it")
+    )
 }
 
 /// A finished child's output as lines, with bytes that aren't UTF-8 replaced rather than ending

@@ -1,11 +1,15 @@
 //! Pull request steps: the run's branch, its changes committed in the run's own worktree, pushed
-//! to `origin`, and a pull request opened on it with `gh pr create`.
+//! to `origin`, and a pull request opened on it with `gh pr create`, the `gh` on the `PATH` the
+//! run's shell steps get (BRUK-229).
 
-use std::time::{Duration, Instant};
+use std::{
+    ffi::OsStr,
+    time::{Duration, Instant},
+};
 
 use secrecy::{ExposeSecret, SecretString};
 
-use factory_github::github::{GH_DEBUG_ENV_VARS, GitHubAuth, resolve_gh_binary};
+use factory_github::github::{GH_DEBUG_ENV_VARS, GitHubAuth, GitHubError, resolve_gh_binary};
 use factory_types::{ChildCommand, IssueSourceAuthMode};
 use factory_workflows::{
     definitions::OpenPullRequestStepDef,
@@ -13,8 +17,8 @@ use factory_workflows::{
 };
 
 use super::{
-    Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult, current_git_info,
-    step_outputs,
+    PathSource, Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult,
+    current_git_info, report_command_path_problem, step_outputs,
 };
 use crate::{
     RunnerError, RunnerEvent,
@@ -80,6 +84,7 @@ fn open_pull_request(
         }),
         git_info: Box::new(current_git_info(env)),
     });
+    report_command_path_problem(env, step_index, node_path);
 
     let resolved_auth = resolve_github_auth(env)?;
     let pr_result = create_pull_request(env, step, &title, &body, resolved_auth.as_ref())
@@ -143,8 +148,9 @@ fn open_pull_request(
 }
 
 /// Pushes the run's branch and opens the pull request with `gh pr create`, returning what `gh`
-/// printed (the pull request's URL), or why it couldn't, unredacted. Stopping the run ends
-/// whichever call is running, and the two that wait on GitHub have deadlines.
+/// printed (the pull request's URL), or why it couldn't, unredacted. `gh` is looked for first,
+/// so a step that can't find it commits and pushes nothing. Stopping the run ends whichever call
+/// is running, and the two that wait on GitHub have deadlines.
 fn create_pull_request(
     env: &StepEnv<'_>,
     step: &OpenPullRequestStepDef,
@@ -152,11 +158,15 @@ fn create_pull_request(
     body: &str,
     auth: Option<&GitHubAuth>,
 ) -> Result<String, String> {
+    let (path_source, path) = gh_path(env);
     let gh_bin =
-        resolve_gh_binary(env.request.path_env.as_deref()).map_err(|err| err.to_string())?;
+        resolve_gh_binary(Some(OsStr::new(&path))).map_err(|_| gh_not_found(path_source, &path))?;
     let branch = push_run_branch_for_pr(env, title)?;
+    // It runs with the `PATH` it was found on, for the `git` it runs and for a toolchain shim
+    // that looks for its tool there.
     let mut command = ChildCommand::new(gh_bin)
         .current_dir(&env.working_dir)
+        .env("PATH", &path)
         .env("GH_PROMPT_DISABLED", "1")
         .args([
             "pr", "create", "--head", &branch, "--title", title, "--body", body,
@@ -184,6 +194,27 @@ fn create_pull_request(
     } else {
         Err(output.stderr_text().trim().to_owned())
     }
+}
+
+/// The `PATH` `gh` is looked for on and runs with, and where it comes from: the one a shell step
+/// gets (BRUK-229), so a `PATH` among the project's variables, else the run's, which is the login
+/// shell's when the project inherits it and else Bruk's own. Opened from the Finder, Bruk's own
+/// has only the system's folders, which miss a Homebrew `gh`.
+fn gh_path(env: &StepEnv<'_>) -> (PathSource, String) {
+    match env.request.project_env.get("PATH") {
+        Some(path) => (PathSource::Project, path.clone()),
+        None => (PathSource::of(false, false, env), env.command_path.path()),
+    }
+}
+
+/// What a pull request step that couldn't find `gh` on `path` fails with: that it isn't there,
+/// and which `PATH` it looked on, as a shell step whose command wasn't found says.
+pub(super) fn gh_not_found(source: PathSource, path: &str) -> String {
+    format!(
+        "{} {}: {path}",
+        GitHubError::GhNotFoundOnPath,
+        source.looked_on("the step")
+    )
 }
 
 /// Gets the run's branch onto `origin` so `gh pr create` has a head to open the pull request

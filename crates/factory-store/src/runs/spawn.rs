@@ -600,7 +600,6 @@ fn run_request(
         link_pr_closes_issue: settings.link_pr_closes_issue
             && settings.issue_source.pull_requests_close_issues(),
         project_env,
-        path_env: core.path_lookup.resolve_path_env(),
         // The login shell's PATH, unless the project turned that off (BRUK-225).
         command_path: core.path_lookup.command_path(settings.inherit_host_path),
         ssh_auth_sock: Some(core.preferences.advanced.ssh_auth_sock.trim().to_owned())

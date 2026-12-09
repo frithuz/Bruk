@@ -44,8 +44,8 @@ pub(crate) trait Step {
 /// What every step of a run runs with.
 pub(crate) struct StepEnv<'a> {
     pub(crate) request: &'a WorkflowRunRequest,
-    /// The `PATH` the run's shell steps, agents and module steps get, read once when the run
-    /// started (BRUK-225).
+    /// The `PATH` the run's shell steps, agents and module steps get, and pull request steps look
+    /// for `gh` on (BRUK-229), read once when the run started (BRUK-225).
     pub(crate) command_path: &'a ResolvedCommandPath,
     /// What stops the step, and the gates and steering notes it takes: the step's own handle on
     /// the run's control (BRUK-175), which the run's Stop stops too.
@@ -406,6 +406,70 @@ pub(crate) fn report_command_path_problem(
                 message: env.redactor.redact(&notice),
             },
         });
+    }
+}
+
+/// Where the `PATH` a step's commands run with comes from: the first of these that has one. A
+/// shell step's command, and the `gh` a pull request step runs (BRUK-229), get the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathSource {
+    /// The step's `env:`.
+    Step,
+    /// The project's variables.
+    Project,
+    /// The login shell's, which the run read when it started.
+    LoginShell,
+    /// Bruk's own, because the project doesn't inherit the login shell's.
+    Bruk,
+    /// Bruk's own, because the login shell's couldn't be read.
+    BrukUnread,
+}
+
+impl PathSource {
+    pub(crate) fn of(in_step: bool, in_project: bool, env: &StepEnv<'_>) -> Self {
+        if in_step {
+            Self::Step
+        } else if in_project {
+            Self::Project
+        } else if env.command_path.login_shell.is_some() {
+            Self::LoginShell
+        } else if env.command_path.wants_login_shell() {
+            Self::BrukUnread
+        } else {
+            Self::Bruk
+        }
+    }
+
+    /// What the step inspector's Config row says of it.
+    pub(crate) fn card_label(self) -> &'static str {
+        match self {
+            Self::Step => "step's PATH",
+            Self::Project => "project's PATH",
+            Self::LoginShell => "login shell PATH",
+            Self::Bruk | Self::BrukUnread => "Bruk's PATH",
+        }
+    }
+
+    /// Which `PATH` `who` (`it`, `the step`) looked on for a command it couldn't find, as a
+    /// sentence the `PATH` itself follows, after a colon. When the project doesn't inherit the
+    /// login shell's, it says where to turn that on.
+    pub(crate) fn looked_on(self, who: &str) -> String {
+        let said = match self {
+            Self::Step => format!("{who} looked on the PATH the step's env: sets"),
+            Self::Project => format!("{who} looked on the project's PATH variable"),
+            Self::LoginShell => format!("{who} looked on your login shell's PATH"),
+            Self::Bruk => format!(
+                "Inherit host PATH and toolchain shims is off in Project Settings › Environment, so {who} looked on Bruk's own PATH"
+            ),
+            Self::BrukUnread => format!(
+                "{who} looked on Bruk's own PATH, since your login shell's couldn't be read"
+            ),
+        };
+        let mut chars = said.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect(),
+            None => String::new(),
+        }
     }
 }
 
