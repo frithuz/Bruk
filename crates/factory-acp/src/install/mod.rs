@@ -1,7 +1,7 @@
-//! Installing agents from the ACP Registry, and the versions kept for rolling back.
+//! Installing agents from a release feed and keeping versions for rollback.
 //!
-//! [`BinaryAgentInstaller`] does everything an agent module needs for an agent the registry
-//! distributes as a binary archive (Claude's `claude-acp`, Antigravity's `antigravity-acp`): the
+//! [`BinaryAgentInstaller`] supports binary archives from the ACP Registry and vendor feeds
+//! (Claude's `claude-acp` and Google's Antigravity CLI). It provides the
 //! [`InstallStatus`](factory_module_api::agent::InstallStatus) with the first-launch download
 //! preview, installing and updating with progress, pinning and rolling back, and the command to
 //! start the current version. [`NpmAgentInstaller`] does the same for an agent the registry

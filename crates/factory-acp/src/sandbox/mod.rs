@@ -16,12 +16,12 @@
 //! |---|---|---|---|
 //! | Read-only | `default`, with `Edit`, `Write` and `NotebookEdit` denied and the command sandbox keeping the workspace read-only | `read-only` | `default`; the host reverts whatever changes anyway |
 //! | Workspace write | `acceptEdits` with the command sandbox on, `default` without it or when the tool lists keep it from some commands | `workspace-write` | `default`, every command a sandbox escape |
-//! | Full access | `default` with the command sandbox off; the host allows each request once | `agent-full-access` | `yolo` |
+//! | Full access | `default` with the command sandbox off; the host allows each request once | `agent-full-access` | `default` with `--dangerously-skip-permissions` |
 //!
 //! A command that would run outside any sandbox is a sandbox escape
 //! ([`PermissionRequest::escapes_sandbox`](factory_module_api::agent::PermissionRequest::escapes_sandbox)):
 //! a Codex escalation, a Claude command sent with `dangerouslyDisableSandbox` or run where its
-//! sandbox doesn't work, and every Antigravity command, since Antigravity has none. In a
+//! sandbox doesn't work, and every Antigravity command, since Bruk runs the CLI without its command sandbox. In a
 //! workspace-write step the project's sandbox-escape policy decides them (BRUK-89, BRUK-93).
 //!
 //! An agent module returns its agent's mode from

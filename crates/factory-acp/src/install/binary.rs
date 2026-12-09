@@ -6,6 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use base64::Engine;
+
 use super::{
     InstallError, InstalledVersion, VersionLease, VersionStore,
     activity::{Activity, Failure, Tracked},
@@ -13,8 +15,10 @@ use super::{
 };
 use crate::{
     archive::{self, UnpackLimits},
-    fsutil::{io_error, lock, lock_cancellable, make_runnable, remove_path, sha256_file},
-    registry::{Freshness, Platform, RegistryAgent, RegistryClient, RegistrySnapshot},
+    fsutil::{io_error, lock, lock_cancellable, make_runnable, remove_path, verify_file},
+    registry::{
+        BinaryTarget, Freshness, Platform, RegistryAgent, RegistryClient, RegistrySnapshot,
+    },
 };
 use factory_module_api::{
     CancelToken, ModuleContext, ModuleError, ProgressReport, ProgressSink,
@@ -29,7 +33,6 @@ pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DOWNLOADS_DIR: &str = "downloads";
 
 const LOG_TARGET: &str = "install";
-const REGISTRY_PHASE: &str = "Checking the ACP Registry";
 
 /// Which registry entry an installer installs, and the limits it applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +155,13 @@ impl BinaryAgentInstaller {
         }
     }
 
+    /// Keep incompatible distributions under separate installation and pin state.
+    #[must_use]
+    pub fn with_store(mut self, store: VersionStore) -> Self {
+        self.store = store;
+        self
+    }
+
     pub fn spec(&self) -> &BinaryAgentSpec {
         &self.spec
     }
@@ -243,7 +253,7 @@ impl BinaryAgentInstaller {
             Some((version, _)) => {
                 format!("Installing {} {version} in the background", self.spec.name)
             }
-            None => "From the ACP Registry".to_owned(),
+            None => format!("From {}", self.registry.source_name()),
         };
         InstallStatus::Installed {
             available_update: latest.filter(|latest| *latest != current),
@@ -274,7 +284,10 @@ impl BinaryAgentInstaller {
         cancel: &CancelToken,
     ) -> Result<InstallStatus, ModuleError> {
         if matches!(request, InstallRequest::CheckForUpdate) {
-            progress.report(ProgressReport::indeterminate(REGISTRY_PHASE));
+            progress.report(ProgressReport::indeterminate(format!(
+                "Checking {}",
+                self.registry.source_name()
+            )));
             self.registry
                 .get(ctx, Freshness::Latest, cancel)
                 .map_err(InstallError::from)?;
@@ -390,7 +403,10 @@ impl BinaryAgentInstaller {
             return self.switch_to(ctx, version, move_pin);
         }
 
-        progress.report(ProgressReport::indeterminate(REGISTRY_PHASE));
+        progress.report(ProgressReport::indeterminate(format!(
+            "Checking {}",
+            self.registry.source_name()
+        )));
         let snapshot = self.registry.get(ctx, Freshness::Latest, cancel)?;
         let agent = self.entry(&snapshot)?;
         let version = wanted.unwrap_or_else(|| agent.version.clone());
@@ -399,6 +415,7 @@ impl BinaryAgentInstaller {
         }
         if version != agent.version {
             return Err(InstallError::VersionUnavailable {
+                source_name: self.registry.source_name().to_owned(),
                 name: self.spec.name.clone(),
                 requested: version,
                 latest: agent.version.clone(),
@@ -450,8 +467,7 @@ impl BinaryAgentInstaller {
         let target = agent
             .binary_for(&platform)
             .ok_or_else(|| self.no_build(&platform))?;
-        let sha256 = checked_sha256(target.sha256.as_deref())
-            .ok_or_else(|| self.missing_checksum(&platform))?;
+        let checksum = archive_checksum(target).ok_or_else(|| self.missing_checksum(&platform))?;
         let command = command_path(&target.cmd).ok_or_else(|| {
             invalid(format!(
                 "its command `{}` isn't a path inside the archive",
@@ -476,11 +492,14 @@ impl BinaryAgentInstaller {
         ));
         // An archive left by an install that didn't finish is used again if it checks out.
         let reusable =
-            archive.is_file() && sha256_file(&archive, cancel).is_ok_and(|actual| actual == sha256);
+            archive.is_file() && matches!(verify_file(&archive, &checksum, cancel), Ok(Ok(())));
         if !reusable {
+            if cancel.is_cancelled() {
+                return Err(InstallError::Cancelled);
+            }
             remove_path(&archive).map_err(io_error)?;
             let request = DownloadRequest::new(&target.archive, &archive)
-                .with_checksum(Checksum::Sha256Hex(sha256.clone()))
+                .with_checksum(checksum.clone())
                 .with_max_bytes(self.spec.max_download_bytes);
             ctx.http()
                 .download_file(
@@ -494,12 +513,19 @@ impl BinaryAgentInstaller {
         // The host checked the download; check it again before anything in it runs, since it
         // has sat in the cache folder since.
         tracked(None).report(ProgressReport::indeterminate(format!("Verifying {label}")));
-        let actual = sha256_file(&archive, cancel)?;
-        if actual != sha256 {
+        if let Err(actual) = verify_file(&archive, &checksum, cancel)? {
             let _ = remove_path(&archive);
+            if matches!(checksum, Checksum::Sri(_)) {
+                return Err(InstallError::VerificationFailed {
+                    name: label,
+                    reference: self.registry.source_name().to_owned(),
+                    expected: checksum.to_string(),
+                    actual,
+                });
+            }
             return Err(InstallError::ChecksumMismatch {
                 name: label,
-                expected: sha256,
+                expected: checksum.value().to_owned(),
                 actual,
             });
         }
@@ -524,7 +550,7 @@ impl BinaryAgentInstaller {
         let installed = InstalledVersion::new(version, command.to_string_lossy())
             .with_args(target.args.iter().cloned())
             .with_source(&target.archive)
-            .with_checksum(format!("sha256:{sha256}"))
+            .with_checksum(checksum.to_string())
             .with_platform(platform.as_str());
         let installed = target
             .env
@@ -584,7 +610,7 @@ impl BinaryAgentInstaller {
         let target = agent
             .binary_for(&platform)
             .ok_or_else(|| self.no_build(&platform))?;
-        checked_sha256(target.sha256.as_deref()).ok_or_else(|| self.missing_checksum(&platform))?;
+        archive_checksum(target).ok_or_else(|| self.missing_checksum(&platform))?;
         let mut preview = DownloadPreview::new(&agent.id, &agent.version, &target.archive);
         if let Some(bytes) = self.spec.estimated_download_bytes {
             preview = preview.with_estimated_size_bytes(bytes);
@@ -597,6 +623,22 @@ impl BinaryAgentInstaller {
         }
         Ok(preview)
     }
+}
+
+fn archive_checksum(target: &BinaryTarget) -> Option<Checksum> {
+    if let Some(hex) = &target.sha512 {
+        let hex = hex.trim();
+        if hex.len() != 128 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let digest = base64::engine::general_purpose::STANDARD.encode(bytes);
+        return Some(Checksum::Sri(format!("sha512-{digest}")));
+    }
+    checked_sha256(target.sha256.as_deref()).map(Checksum::Sha256Hex)
 }
 
 /// A SHA-256 in lowercase hex, if `value` is one.

@@ -26,8 +26,9 @@ pub enum InstallError {
     MissingChecksum { name: String, platform: String },
     #[error("the ACP Registry's entry for {name} can't be used: {reason}")]
     InvalidEntry { name: String, reason: String },
-    #[error("the ACP Registry offers {name} {latest}, not {requested}")]
+    #[error("{source_name} offers {name} {latest}, not {requested}")]
     VersionUnavailable {
+        source_name: String,
         name: String,
         requested: String,
         latest: String,

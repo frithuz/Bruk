@@ -38,7 +38,7 @@ so fill in the ones that apply:
   `other` tool call with the host in its input.
 - `escapes_sandbox` when approving runs the command outside the agent's sandbox altogether rather
   than inside it with more access. A Codex `workspace-write` escalation runs completely
-  unsandboxed once approved. An agent with no command sandbox at all (Antigravity) marks every
+  unsandboxed once approved. An agent running commands outside a command sandbox (Antigravity) marks every
   command, so the project's sandbox-escape policy decides each one. Bruk does the same for any
   agent whose module leaves `supports_command_sandbox` off, and warns at the start of a
   workspace-write session when that policy denies them.
@@ -338,7 +338,7 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
 |---|---|---|---|
 | Read-only | `default`, with `Edit`, `Write` and `NotebookEdit` denied and the command sandbox keeping the workspace read-only | `read-only` | `default`; Bruk reverts whatever changes anyway |
 | Workspace write | `acceptEdits` with the command sandbox on, `default` without it or when the tool lists keep it from any command | `workspace-write` | `default`, so every edit asks and Bruk keeps them inside the working directory, and every command is a sandbox escape |
-| Full access | `default` with the command sandbox off; Bruk allows each request once | `agent-full-access` | `yolo` |
+| Full access | `default` with the command sandbox off; Bruk allows each request once | `agent-full-access` | `default` with `--dangerously-skip-permissions` at launch |
 
 - **Claude.** Write `sandbox::claude::config_settings()` to `<CLAUDE_CONFIG_DIR>/settings.json`:
   only that file turns off `auto` (a classifier approves actions) and `bypassPermissions`, and
@@ -360,10 +360,9 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
   server are waiting names only the server. Declare `refusal_cancels_turn`, since refusing ends
   the whole turn, and `protected_folders` (`.codex`, `.agents`, `.git`), so Bruk asks or refuses
   rather than approving the edits Codex's sandbox protects.
-- **Antigravity.** It has no read-only mode or command sandbox, and not every write asks, so leave
-  `enforces_read_only` off and let Bruk run read-only sessions in a throwaway copy or check them.
-  A session in a copy (`SessionStartRequest::is_throwaway_copy`) removes the copy's entry from
-  the trust list once it closes. `antigravity::refine_permission`
+- **Antigravity.** Keep `enforces_read_only` off and let Bruk run read-only sessions in a
+  throwaway copy or check a dedicated worktree. The CLI process and its children inherit the
+  session’s macOS file-access restrictions. `antigravity::refine_permission`
   names the MCP server and tool of a tool call and marks every `execute` request
   `escapes_sandbox`, so the project's sandbox-escape policy decides each command: denied unless
   the project asks.
@@ -381,7 +380,7 @@ session, and what a module can't hold its agent to, a new session says in a warn
 |---|---|---|---|
 | Claude | `settingSources: ["project", "local"]` (`sandbox::claude::PROJECT_SETTING_SOURCES`) | `settingSources: []` | `ClaudeSandbox::session_options` turns the repository's allow rules into ask rules (`ProjectSettings::ask_rules`), and `ClaudeSandbox::mode_for` keeps a session whose repository adds working folders out of `acceptEdits`; `--settings` wins over the repository's sandbox settings, and `strictMcpConfig` keeps its `.mcp.json` out. Its deny rules win over everything in `--settings`, so a session whose repository denies Bruk's own tools (`ProjectSettings::bruk_denials`) goes without Bruk's own server, and says so (`sandbox::claude::leave_out_denied_bruk_tools`). A read-only session gets `disableAllHooks: true` in `--settings`, which turns off the hooks of every settings file but leaves `claude-agent-acp`'s own SDK hooks running. Hooks that can approve tool calls or run commands (`ProjectHooks`), in a session that isn't read-only, and skills and commands with `allowed-tools`, are warned about (`sandbox::claude::repository_settings_warning`) |
 | Codex | each folder `trusted` in the private `config.toml`, `features.hooks = true` in `CODEX_CONFIG` | `untrusted`, `features.hooks = false`, `project_doc_max_bytes = 0` | `sandbox::codex::session_config` pins `approvals_reviewer = "user"`, `sandbox_workspace_write` (network off, no extra writable roots) and both `features.apps` and `features.plugins` off. The mode set after every open replaces the repository's `sandbox_mode` and `approval_policy`. Bruk checks the repository's MCP entries before launch, as described below. Every session warns about repository rules when present. The adapter trusts the session's folders itself, so those rules can apply even in read-only sessions or when repository instructions are left out. |
-| Antigravity | each folder in `trusted` of `trusted_workspaces.json`; in a read-only session, only its working directory, in `untrusted` | in `untrusted` | Trust only decides whether the repository's hooks run; the mode, MCP servers and tool lists come from Bruk as before |
+| Antigravity | writable sessions can read repository hooks | process file-access rules hide repository customizations and instruction files | read-only sessions also deny reads of hook definitions in working and additional directories |
 
 **Codex MCP entries.** A session with Bruk's own server refuses any `[mcp_servers.bruk]` in the
 repository's `.codex/config.toml` before starting the adapter. The user must remove or rename the
@@ -404,8 +403,7 @@ that limitation.
 
 Hooks run outside the agent's sandbox and the host's permission questions, so a read-only session
 runs none of them, a subagent's following its own mode: Claude's module turns them off in its
-settings, and Antigravity's lists the working directory, where its server reads hooks from, as
-untrusted, leaving the other folders' entries to the sessions that can write there. Codex doesn't
+settings, and Antigravity’s CLI process cannot read hook definitions. Codex doesn't
 run the repository's hooks.
 
 None of the built-in agents needs Bruk to add the repository's instruction file to the system
@@ -419,7 +417,7 @@ agent gets them, from `factory_acp::instructions`:
 |---|---|
 | Claude | `RepoInstructions::loaded_when_included(CLAUDE_FILES)`: Claude Code loads them with the repository's settings |
 | Codex | `RepoInstructions::loaded_when_included(CODEX_FILES)`: Codex loads them in a trusted folder |
-| Antigravity | `RepoInstructions::loaded_by_agent(ANTIGRAVITY_FILES)`: its server loads `GEMINI.md` and `AGENTS.md` from the workspace itself, and nothing turns that off |
+| Antigravity | `RepoInstructions::loaded_when_included(ANTIGRAVITY_FILES)`: process file-access rules control whether the CLI can read `GEMINI.md` and `AGENTS.md` |
 | Another agent | `RepoInstructions::read(files)`: the client reads the first of `files` that the working directory has |
 
 What `RepoInstructions::read` reads:
@@ -434,5 +432,4 @@ What `RepoInstructions::read` reads:
   changes it). A longer file is cut on a character boundary, with a warning in the transcript and
   a note in the prompt saying where the rest is.
 - The file is read again on every `session/new`, `session/load` and `session/resume`.
-- A session that leaves them out reads nothing, and gets Bruk's instructions alone. Antigravity's
-  sessions get a warning that they have them anyway.
+- A session that leaves them out gets Bruk's instructions alone.

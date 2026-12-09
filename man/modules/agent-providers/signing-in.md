@@ -29,8 +29,7 @@ Say where the login lives on `AuthStatus::SignedIn`, so the settings page can te
 signing out does:
 
 - `shared_machine_wide`: the login lives in the user's keychain or home folder and is shared with
-  other apps that run the same agent (Antigravity's, with every app that runs its ACP server, but
-  not the `agy` CLI), so signing out here signs them out too.
+  other apps that run the same agent (Antigravity’s CLI keychain login, for example), so signing out here signs them out too.
 - `linked_login`: the login is the user's own, linked into the agent's private folder (Codex's
   `auth.json`). Signing out here only removes the link and leaves them signed in.
 

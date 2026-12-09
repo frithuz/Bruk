@@ -17,7 +17,7 @@ works around the rest:
 ```rust
 fn descriptor(&self) -> AgentDescriptor {
     AgentDescriptor::new(AgentProviderId::from_static("antigravity"), "Antigravity", "Ag")
-        .with_description("Google's Antigravity, through the ACP Registry's antigravity-acp server.")
+        .with_description("Google Antigravity CLI over ACP.")
         .with_capabilities(
             AgentCapabilities::new()
                 .with_session_load(true)
@@ -26,10 +26,6 @@ fn descriptor(&self) -> AgentDescriptor {
                 .with_context_window(true)
                 .with_prompt(PromptCapabilities::new().with_images(true)),
         )
-        .with_side_effects(WorkspaceSideEffects::new().with_git_exclude_path(
-            "skills/system/run-workflow/SKILL.md",
-            "Antigravity writes this skill file at the start of every session.",
-        ))
         .with_caveat(Notice::new(
             "shared-login",
             NoticeTone::Info,

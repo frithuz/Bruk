@@ -1,9 +1,8 @@
 //! What Bruk can tell about Antigravity's login, and what it does when a session finds it gone.
 //!
 //! The login is in the keychain, machine-wide, where another app that runs the server can sign it
-//! out, or Google can revoke it, without Bruk knowing. `antigravity-acp` 1.5.2 has no
-//! `auth/status`, and nothing short of a prompt proves the login: `settings.json` only names the
-//! method sessions start with, which is all a session needs to start. So:
+//! out, or Google can revoke it, without Bruk knowing. When the CLI doesn't advertise
+//! `auth/status`, Bruk uses its saved method and the outcome of a turn to report login status.
 //!
 //! - **The status** is signed out when `settings.json` names no method. When it names one, it is
 //!   signed in once a turn has worked since Bruk launched or the agent was last signed in
@@ -171,7 +170,7 @@ impl Login {
         }
         AgentError::AuthRequired {
             message: format!(
-                "Antigravity is no longer signed in ({message}). Its login may have been signed out in another app that runs antigravity-acp, revoked or deleted. Sign in again in {SIGN_IN_PLACE}."
+                "Antigravity is no longer signed in ({message}). Its login may have been signed out in another app that uses the CLI, revoked or deleted. Sign in again in {SIGN_IN_PLACE}."
             ),
         }
     }

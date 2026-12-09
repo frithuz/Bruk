@@ -57,8 +57,7 @@ transcript or the chat says that subagents aren't available.
   directory instead (see [Read-only subagents on Antigravity](#read-only-subagents-on-antigravity)).
 - **Its own definition:** its instructions and skills, its `mcp:` list (chosen as a step's are,
   less any server its step or chat left out with **Start Without It**, which it would only try
-  again), whether it loads the repository's own settings, hooks and `CLAUDE.md` or `AGENTS.md`
-  (Antigravity reads `AGENTS.md` and `GEMINI.md` itself either way), and its effort.
+  again), its choice of repository settings, hooks and instruction files, and its effort.
 - **Its own tool lists,** `tools.allow` and `tools.deny`, not those of the agent that starts it.
   Bruk holds it to them as it holds a step's agent, whichever agent it runs on.
 - **Its model** when the agent offers it, by value or name: one of the models the agent's last

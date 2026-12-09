@@ -192,9 +192,12 @@ pub struct BinaryTarget {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// The archive's SHA-256, in hex. Bruk doesn't install an archive without one.
+    /// The archive's SHA-256 in hex, as published by the ACP Registry.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Hex digest from a vendor release manifest.
+    #[serde(default)]
+    pub sha512: Option<String>,
 }
 
 /// A package from a package registry.

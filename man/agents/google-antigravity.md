@@ -1,91 +1,48 @@
 # Antigravity
 
-The Antigravity module (`bruk.antigravity`) runs the ACP Registry's `antigravity-acp`, Google's
-standalone ACP server (not the `agy` CLI).
+Bruk installs Google’s Antigravity CLI and runs it as `agy acp`. Choose **Settings › Providers ›
+Antigravity › Download and Install**. Bruk checks the archive against Google’s SHA-512 digest.
+Updates, pins and rollbacks apply to the CLI versions installed by Bruk.
+
+If you used the standalone ACP server, install the CLI from the same provider page. Bruk keeps
+the provider ID and the private Gemini folder. When you reopen an older chat, the CLI can import
+its conversation by session ID.
 
 ## Signing in
 
-It signs in with a Google login, whose page Bruk opens in your browser, with Gemini Enterprise or
-with Agent Platform; the last two need the Google Cloud project and location on its settings page.
-Its sign-in is kept machine-wide in the keychain, shared with other apps that run this server (but
-not with the `agy` CLI), so signing out here signs them out too. After you sign in, Bruk keeps the
-sign-in method in the server's settings, with the project and location.
+Use **Sign In** on the provider page to choose a Google login, Gemini Enterprise or Agent
+Platform. For Enterprise and Agent Platform, enter the Google Cloud project and location on
+that page. The CLI keeps its method and cloud settings under `antigravity-cli/settings.json` in
+Bruk’s private Gemini folder. The CLI can share a keychain login with other apps that use it,
+so **Sign Out** may sign them out too. The previous standalone server used its own login.
 
-The server can't report whether it's signed in, and nothing short of a prompt proves its login (a
-later server that can report it is believed). So while a sign-in method is kept, its status is
-**Ready** once a run or chat has used the login since Bruk launched or it was signed in, and
-**Sign-in unknown** before that, which holds back no run or chat. **Sign Out** warns that it signs
-the other apps out too, whichever of the two it shows. A session or turn that finds the login gone
-(signed out in another app, revoked or deleted) forgets the method, so the status says it isn't
-signed in, and fails saying where to sign in again: its run waits at that step and its chats freeze
-until it's signed in (see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
-A login revoked during a turn counts too: the server ends the turn as if it had worked, with its
-error saying it couldn't get a token, or Google's words for a login that isn't valid, as the
-reply's last message (see [Failed turns](#failed-turns)). A sign-in
-or sign-out made while a session was open is kept: only the login that session had is forgotten.
-
-Only what signing in fixes counts as signed out: the server's sign-in error for a login that's gone,
-onboarding that failed, or no sign-in method chosen. A Gemini Enterprise licence that can't be had
-(the network failing included) or a problem with the server's settings fails the step or reply
-with the server's message instead, and forgets nothing. Nor does an MCP server's error passed on in
-the reply, however it's worded.
-
-A session never opens your browser. When the server can't refresh its login, it starts a Google
-sign-in by itself and waits up to five minutes for it, so Bruk runs sessions with `BROWSER` set to
-`/usr/bin/true` (which commands Antigravity runs see too), stops the server as soon as it starts
-one, and the step or reply waits as Needs sign-in, as for a login that's gone. Sign in again on
-Antigravity's page in Settings › Providers.
+A successful turn proves the login for this launch of Bruk. Until then a saved sign-in method
+can show **Sign-in unknown**. If a session reports that its login is gone, Bruk holds the step
+or freezes the chat until you sign in again.
 
 ## Sessions
 
-Antigravity runs with a private `GEMINI_HOME` in its module's data folder, so your `~/.gemini`
-settings, global MCP servers, hooks and trust list stay out. Bruk lists every folder a session works
-in as trusted, so the repository's own hooks (`.agents/hooks.json`) run, and the server never stops
-to ask whether to trust them. They run in workspace write and full access, outside Bruk's permission
-questions; they can block a tool call, never approve one. A read-only step, chat or subagent runs
-none of them: Bruk lists the folder it works in as untrusted, and leaves the other folders' entries
-as they are, so a session that can write in your checkout meanwhile keeps its hooks. A step or chat
-whose Bruk agent sets `include_repo_instructions: false` lists all its folders as untrusted, so the
-hooks don't run in any mode. A throwaway copy's entry (see [Sandbox](#sandbox)) goes
-with the copy, and entries for folders that no longer exist go when Bruk launches. Each session
-gets the project's
-[MCP servers](mcp-servers.md) and Bruk's instructions from Bruk (the server never reads
-`.agents/mcp_config.json`), and runs in the server's `default` mode for read-only and workspace write,
-or `yolo` for full access, never `auto_edit`. The model and thinking level are set for each session.
+Each session uses its own process and shares Bruk’s private Gemini folder for settings and
+conversation history. Workspace-write and full-access sessions can run repository hooks when
+the Bruk agent includes repository instructions. Read-only sessions cannot read hook
+definitions. A session that leaves repository instructions out also loses access to repository
+customization folders, `AGENTS.md` and `GEMINI.md`. These macOS file restrictions apply to the
+CLI and its children throughout the session, including in attachment directories. Opening a
+session leaves the checkout’s stored trust decision alone.
+
+Bruk passes the selected MCP servers over ACP. The session’s file restrictions also prevent
+the CLI and its children from reading workspace MCP configuration and workspace plugins directly.
+The CLI uses its default permission mode. Full access starts the CLI with automatic approvals.
 
 ## Models and thinking levels
 
-The models and thinking levels depend on how Antigravity is signed in. With a Google login, Google
-decides which models you get, and the thinking levels are `low`, `medium`, `high`, `xhigh` and
-`max`. With an API key or Agent Platform, the server has a fixed list, whose highest level is
-`extra_high`. Once a sign-in method is kept, each check opens a session to read them (with
-`BROWSER` set to `/usr/bin/true`, as a session's is, and stopped should the server start a
-sign-in by itself), so the settings page, the pickers and Validate offer what your sign-in does
-(see [Models and effort](README.md#models-and-effort)). Until then they're the API key's list. A
-step's or chat's thinking level goes to the server as the session writes it: `xhigh` or
-`extra_high`, whichever it lists. A thinking level saved on the settings page that your sign-in's
-list doesn't have stays saved, and the page says which level sessions use instead; signing in the
-other way again makes it one of the choices again.
-
-The server reads the repository's `AGENTS.md` and `GEMINI.md` itself, whatever the step's or chat's
-Bruk agent says: Bruk can't keep them out, and a session whose Bruk agent leaves the repository's
-instructions out says it has them anyway.
-
-Each session writes `skills/system/run-workflow/SKILL.md` where it works, in a worktree or in your
-own checkout alike, and Bruk keeps it out of git. It adds the file to the repository's exclude file
-(`.git/info/exclude`, which its worktrees share) under a comment saying Bruk added it, that
-Antigravity writes it and why, and deletes it from your own checkout once the last Antigravity
-session using the folder has closed: a chat, a step and their subagents can share the folder, so
-one ending doesn't delete it while another still works there. A worktree keeps the file, hidden,
-until the worktree goes. In a folder without git, where only steps and chats that can write work
-(see [Sandbox](#sandbox)), Bruk only deletes the file afterwards. If the repository tracks a file
-at exactly that path, Antigravity would overwrite it, so a step or chat turn there doesn't start,
-and says why: move or rename that file to use Antigravity there.
-Antigravity's harness also writes `~/.gemini/antigravity/bin/`.
+Once a sign-in method is saved, Bruk reads the models and thinking levels from a CLI session.
+The choices depend on the account and model. Existing steps and chats keep their saved
+preferences. See [Models and effort](README.md#models-and-effort).
 
 ## Sandbox
 
-Antigravity has no read-only mode or command sandbox. In read-only steps and chats Bruk refuses its
+Bruk keeps its read-only workspace protections when running the CLI. In read-only steps and chats Bruk refuses its
 edits and commands, and since not every write asks first, it keeps what Antigravity writes anyway
 from your files in one of two ways.
 
@@ -147,24 +104,14 @@ tool it is, so Bruk holds it to the agent's tool lists the same way as Claude (s
 [MCP servers](mcp-servers.md)). In full access it doesn't ask, so rules about some of a server's
 tools don't hold it there.
 
-Antigravity starts the session's MCP servers at its first turn, not when the session opens. One
-that fails to start fails the whole turn, naming the server, so Bruk offers to start without it.
+Antigravity CLI supports stdio and HTTP MCP servers. Bruk starts a CLI worker per session,
+including for HTTP connections.
 
 ## Failed turns
 
-When a turn fails, the server doesn't report an error: it ends the turn as if it had worked, with
-its error as the reply's last message (`Agent execution error: …`, Google's own error message, or
-`Usage Limit Reached …`), and logs that the turn failed. Bruk takes that message for the turn's
-error, not part of its reply: the step fails with it as the reason, so the next step doesn't run
-on it, and a chat shows it as the reply's error. What the model said before it stays. A usage limit
-fails the step or reply like any other error, and a login gone mid-turn holds the run as Needs
-sign-in, or freezes the chat (see [Signing in](#signing-in)). None of these turns counts as using
-the login.
-
-The same words in the model's reply are only a reply: Bruk takes them for the server's error only
-when they end the turn and the server logged that the turn failed, so a reply that quotes Google's
-error, even as its first words, signs nothing out. A reply that ends with words like the server's
-reaches the step or chat a moment later, while Bruk checks.
+When the CLI reports a failed turn, Bruk shows the error on the step or chat. A failed turn
+does not prove the login. If the CLI identifies a session MCP server that failed to start,
+Bruk can offer **Start Without It**.
 
 ## Cost
 

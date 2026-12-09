@@ -1,4 +1,4 @@
-//! Antigravity (`agy_acp_server`).
+//! Authentication for the Antigravity CLI ACP provider.
 //!
 //! - A session won't start until a sign-in method is chosen, with `authenticate` (or `auth.type`
 //!   in its `settings.json`, which the module writes after signing in).
@@ -8,9 +8,8 @@
 //!   [`sign_in_output_events`](crate::client::AcpAdapter::sign_in_output_events) turns each URL
 //!   it prints during `authenticate` into an [`AuthEvent::open_url`](factory_module_api::agent::AuthEvent::open_url).
 //!   Leave that hook alone, or call [`sign_in_output_events`] from it.
-//! - The token goes in the macOS login keychain (service `gemini`, account `antigravity-acp`),
-//!   whatever `GEMINI_HOME` says: it is shared machine-wide with every app that runs this server,
-//!   so the status says so ([`auth_status`]).
+//! - The CLI login can be shared through the macOS keychain. Bruk reports that scope
+//!   in [`auth_status`].
 //! - `gemini-api-key` is left out until it's known how the key reaches the server.
 //! - **Sign-in errors** ([`classify_error`], checked against 1.5.2): the server answers `-32000`
 //!   for every failure to authenticate, with what went wrong in `data.reason`, and for settings
@@ -18,7 +17,7 @@
 //!   (`onboarding_failed`) and no sign-in method chosen ([`NO_METHOD`]) are fixed by signing in;
 //!   a Gemini Enterprise licence failure (`ge_license_failed`, a network failure included) or a
 //!   settings problem isn't.
-//! - **A login it can't refresh**: opening a session (or a turn) with an expired or revoked
+//! - **Legacy sign-in handling (1.5.2)**: opening a session with an expired or revoked
 //!   refresh token starts a Google sign-in by itself, opening the browser with Python's
 //!   `webbrowser` and waiting up to 300 s, and prints [`SIGN_IN_PROMPT`] on stderr. A session's
 //!   server gets [`NO_BROWSER`], which `webbrowser` runs instead of a browser, so the module

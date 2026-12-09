@@ -4,8 +4,8 @@ A workspace-write step or chat can ask for more than its sandbox gives: Claude's
 asks before a command first reaches a host, and Codex asks to run a command outside its sandbox
 when the sandbox blocked it (network access, or a write outside the workspace). Approving a Codex
 escalation runs the command with **no sandbox at all**, not just with the access it lacked.
-Antigravity has no command sandbox, so every command it asks to run counts as one outside the
-sandbox, and one you allow runs with your full access to this Mac: under the default policy it
+Bruk treats each Antigravity CLI command request as a sandbox escape. An approved command
+runs with your Mac account’s permissions and the session’s file-access restrictions. Under the default policy it
 can't run commands in a workspace-write step, and its session says so when it starts. Codex's own
 `network_access` and `writable_roots` settings no longer apply: a Codex command that needs the
 network asks to leave the sandbox like any other. A call to an MCP server's tool is never a command

@@ -1,4 +1,4 @@
-//! The module against the fake ACP agent, made to behave like Google's `antigravity-acp` server.
+//! The module against a fake ACP agent and, optionally, the real Antigravity CLI.
 
 use std::{
     fs,
@@ -27,24 +27,21 @@ use factory_module_api::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::{
-    AntigravityAgent, AntigravityModule, MODULE_ID, NETWORK_HOSTS, PROVIDER_ID, agent, home,
-};
+use crate::{AntigravityAgent, AntigravityModule, MODULE_ID, NETWORK_HOSTS, PROVIDER_ID, home};
 
 const WAIT: Duration = Duration::from_secs(10);
-const SERVER: &str = "agy_acp_server.par";
-const VERSION: &str = "1.5.2";
+const SERVER: &str = "antigravity";
+const VERSION: &str = "1.5.27";
 const GOOGLE_URL: &str = "https://accounts.google.com/o/oauth2/auth?client_id=agy&state=1";
 const MCP_FAILURE: &str = "The MCP server 'broken' failed to initialize: broken_mcp: connection closed: calling \"initialize\": EOF. Fix the MCP server, or remove it from your configuration and start a new session, to continue.";
 
-/// What `antigravity-acp` 1.5.2 says it can do: no ACP `systemPrompt` (it reads
-/// `_meta.antigravity.systemPrompt.append` instead), no `session/close`, no `auth/status`.
+/// Capabilities advertised by agy acp 1.5.27.
 fn antigravity_capabilities() -> Value {
     json!({
         "loadSession": true,
         "promptCapabilities": { "image": true, "audio": true, "embeddedContext": true },
-        "mcpCapabilities": { "http": true, "sse": true },
-        "sessionCapabilities": { "systemPrompt": null, "close": null, "list": {} },
+        "mcpCapabilities": { "http": true },
+        "sessionCapabilities": { "close": {}, "resume": {}, "additionalDirectories": {}, "list": {} },
         "auth": { "logout": {} },
         "_meta": { "antigravity": { "tier": true, "systemPrompt": { "append": true } } },
     })
@@ -75,12 +72,17 @@ fn antigravity_options() -> Value {
             &["gemini-3.8-flash", "gemini-4-neon"]
         ),
         select(
-            "thinking_level",
+            "thought_level",
             "thought_level",
             "high",
             &["low", "medium", "high", "extra_high"]
         ),
-        select("mode", "mode", "default", &["default", "auto_edit", "yolo"]),
+        select(
+            "mode",
+            "mode",
+            "default",
+            &["default", "accept-edits", "plan"]
+        ),
     ])
 }
 
@@ -148,7 +150,6 @@ impl Fixture {
         let store = self.agent.installer().store();
         let staged = store.stage(&ctx, version).unwrap();
         fs::write(staged.path().join(SERVER), "#!/bin/sh\n").unwrap();
-        fs::write(staged.path().join("localharness_external"), "#!/bin/sh\n").unwrap();
         let state = store
             .commit(&ctx, staged, InstalledVersion::new(version, SERVER))
             .unwrap();
@@ -172,7 +173,7 @@ impl Fixture {
     }
 
     fn trust_file(&self) -> PathBuf {
-        self.home().join(home::ACP_DIR).join(home::TRUST_FILE)
+        self.home().join("antigravity-acp/trusted_workspaces.json")
     }
 
     fn request(&self, mode: SandboxMode) -> SessionStartRequest {
@@ -198,7 +199,7 @@ impl Fixture {
         self.fake
             .spawned()
             .into_iter()
-            .filter(|spec| spec.program.ends_with(SERVER))
+            .filter(|spec| spec.program.ends_with(SERVER) || spec.program.ends_with("sandbox-exec"))
             .nth(n)
             .expect("the server was started")
     }
@@ -266,7 +267,7 @@ fn the_module_loads_with_only_what_it_needs() {
             Capability::network(NETWORK_HOSTS.iter().copied()),
         ]
     );
-    for host in ["cdn.agentclientprotocol.com", "dl.google.com"] {
+    for host in [crate::release::HOST, "storage.googleapis.com"] {
         assert!(NETWORK_HOSTS.contains(&host), "{host}");
     }
     let host = TestHost::for_module(&module, dir.path());
@@ -281,7 +282,7 @@ fn the_descriptor_says_what_antigravity_does_and_doesnt() {
     let descriptor = AntigravityAgent::new().descriptor();
     let caps = &descriptor.capabilities;
     assert!(caps.supports_session_load && caps.supports_cancel && caps.supports_context_window);
-    assert!(caps.supports_mcp_stdio && caps.supports_mcp_http && caps.supports_mcp_sse);
+    assert!(caps.supports_mcp_stdio && caps.supports_mcp_http && !caps.supports_mcp_sse);
     assert!(caps.supports_sign_out && caps.supports_version_pinning && caps.supports_rollback);
     // Signing out signs out every app that runs the server, whatever the status can tell.
     assert!(caps.machine_wide_login);
@@ -294,41 +295,12 @@ fn the_descriptor_says_what_antigravity_does_and_doesnt() {
     assert!(caps.prompt.images && caps.prompt.audio && caps.prompt.embedded_resources);
     assert!(caps.prompt.additional_directories);
 
-    // The file every session writes is hidden from git wherever it works, under a comment saying
-    // why.
-    let excluded = &descriptor.side_effects.git_exclude_paths;
-    assert_eq!(excluded.len(), 1);
-    assert_eq!(excluded[0].path, agent::WORKSPACE_FILE);
-    assert_eq!(agent::WORKSPACE_FILE, "skills/system/run-workflow/SKILL.md");
-    assert_eq!(
-        excluded[0].reason,
-        "Antigravity writes this skill file at the start of every session."
-    );
-
-    let caveats: Vec<_> = descriptor.caveats.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(
-        caveats,
-        [
-            "unsandboxed-commands",
-            "read-only",
-            "helper-outside-home",
-            "shared-login"
-        ]
-    );
+    assert!(descriptor.side_effects.git_exclude_paths.is_empty());
     assert!(
-        descriptor.caveats[2]
-            .body
-            .contains("~/.gemini/antigravity/bin/")
-    );
-    assert!(descriptor.caveats[3].body.contains("keychain"));
-    // Commands are left to the project's policy, which denies them unless it says to ask.
-    assert!(
-        descriptor.caveats[0]
-            .body
-            .contains("Commands outside the sandbox")
-            && descriptor.caveats[0].body.contains("Ask me"),
-        "{}",
-        descriptor.caveats[0].body
+        descriptor
+            .caveats
+            .iter()
+            .any(|notice| notice.id == "shared-login")
     );
 }
 
@@ -358,7 +330,7 @@ fn the_settings_page_is_valid_and_leaves_the_defaults_to_antigravity() {
     );
     let chosen = [
         ("model".to_owned(), json!("gemini-4-neon")),
-        ("thinking_level".to_owned(), json!("extra_high")),
+        ("thought_level".to_owned(), json!("extra_high")),
     ]
     .into_iter()
     .collect();
@@ -443,8 +415,20 @@ fn the_thinking_levels_follow_the_sessions_option_for_each_sign_in() {
 }
 
 #[test]
-fn nothing_starts_before_antigravity_is_installed() {
+fn a_pinned_standalone_server_cannot_start_a_cli_session() {
     let f = Fixture::new();
+    let ctx = f.ctx();
+    let legacy = factory_acp::install::VersionStore::new();
+    let stage = legacy.stage(&ctx, "1.5.2").unwrap();
+    fs::write(stage.path().join("agy_acp_server.par"), "#!/bin/sh\n").unwrap();
+    legacy
+        .commit(
+            &ctx,
+            stage,
+            InstalledVersion::new("1.5.2", "agy_acp_server.par"),
+        )
+        .unwrap();
+    legacy.pin(&ctx, Some("1.5.2")).unwrap();
     let status = f.agent.status(&f.ctx()).unwrap();
     assert_eq!(status.install.usable_version(), None);
     assert!(matches!(status.auth, AuthStatus::Unknown { .. }));
@@ -478,7 +462,11 @@ fn sessions_run_in_a_private_home_with_bruks_instructions_in_the_meta() {
     // The process: Bruk's GEMINI_HOME (or nothing), the session's environment, and none of the
     // variables that would undo the isolation.
     let spec = f.server_spec(0);
-    assert_eq!(spec.program, program);
+    assert_eq!(spec.program, Path::new("/usr/bin/sandbox-exec"));
+    assert_eq!(spec.args[2], program.to_str().unwrap());
+    assert_eq!(spec.args[3..5], ["acp", "--gemini-dir"]);
+    assert_eq!(Path::new(&spec.args[5]), f.home());
+    assert_eq!(spec.args[6..], ["--process-per-session"]);
     assert_eq!(spec.current_dir.as_deref(), Some(f.workspace.path()));
     assert_eq!(
         spec.env_mode,
@@ -486,6 +474,7 @@ fn sessions_run_in_a_private_home_with_bruks_instructions_in_the_meta() {
     );
     assert_eq!(spec.env["GEMINI_HOME"], f.home().display().to_string());
     assert!(spec.required_env.iter().any(|name| name == "GEMINI_HOME"));
+    assert_eq!(spec.env["AGY_CLI_DISABLE_AUTO_UPDATE"], "true");
     for name in home::REMOVED_ENV {
         assert!(spec.removes_var(name), "{name}");
     }
@@ -511,14 +500,14 @@ fn sessions_run_in_a_private_home_with_bruks_instructions_in_the_meta() {
     for wanted in [
         ("mode", json!("default")),
         ("model", json!("gemini-4-neon")),
-        ("thinking_level", json!("extra_high")),
+        ("thought_level", json!("extra_high")),
     ] {
         assert!(
             set.contains(&(wanted.0.to_owned(), wanted.1.clone())),
             "{wanted:?} not in {set:?}"
         );
     }
-    // `auto_edit` approves every edit without asking, so it isn't offered.
+    // Bruk controls approval policy throughout the session.
     let mode = session
         .config_options()
         .into_iter()
@@ -529,14 +518,9 @@ fn sessions_run_in_a_private_home_with_bruks_instructions_in_the_meta() {
         .iter()
         .map(|choice| choice.value.as_str())
         .collect();
-    assert_eq!(modes, ["default", "yolo"]);
+    assert_eq!(modes, ["default"]);
 
-    // The workspace is listed as trusted, so its hooks run and nothing asks.
-    let workspace = f.workspace.path().canonicalize().unwrap();
-    assert_eq!(
-        read_json(f.trust_file()),
-        json!({ "trusted": [workspace.display().to_string()], "untrusted": [] })
-    );
+    assert!(!f.trust_file().exists());
 
     session
         .prompt(PromptRequest::text("hello"), &CancelToken::new())
@@ -549,23 +533,29 @@ fn sessions_run_in_a_private_home_with_bruks_instructions_in_the_meta() {
 fn each_sandbox_mode_runs_in_the_mode_that_asks_about_what_bruk_decides() {
     let f = Fixture::new();
     f.install(VERSION);
-    for (mode, expected) in [
-        (SandboxMode::ReadOnly, "default"),
-        (SandboxMode::WorkspaceWrite, "default"),
-        (SandboxMode::FullAccess, "yolo"),
-    ] {
+    for (i, mode) in [
+        SandboxMode::ReadOnly,
+        SandboxMode::WorkspaceWrite,
+        SandboxMode::FullAccess,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let session = f.open(f.request(mode), &Arc::new(RecordingSessionCallbacks::new()));
         assert_eq!(
             f.fake.session_option(session.session_id(), "mode"),
-            Some(json!(expected)),
+            Some(json!("default")),
             "{mode:?}"
+        );
+        assert_eq!(
+            f.server_spec(i)
+                .args
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"),
+            mode == SandboxMode::FullAccess
         );
         session.close().unwrap();
     }
-    assert!(
-        !f.config_set()
-            .contains(&("mode".to_owned(), json!("auto_edit")))
-    );
 }
 
 #[test]
@@ -678,7 +668,7 @@ fn a_new_session_says_which_of_the_agents_tool_lists_antigravity_cant_be_held_to
     assert!(write.contains("`WebFetch` and `WebSearch`"), "{write}");
     assert!(!write.contains("`Bash`"), "{write}");
     assert!(!write.contains("`mcp__broken__read`"), "{write}");
-    // In `yolo` nothing asks, MCP tools included.
+    // Full access skips permission requests, including requests for MCP tools.
     let [full] = &warnings(SandboxMode::FullAccess)[..] else {
         panic!("one warning");
     };
@@ -719,217 +709,77 @@ fn reopened_sessions_get_their_mcp_servers_and_instructions_again() {
     }
 }
 
+/// Exercise the profiles passed to the CLI, with two live sessions in the same folder.
+#[cfg(target_os = "macos")]
 #[test]
-fn every_session_trusts_its_folders_unless_it_leaves_the_repository_out() {
+fn overlapping_sessions_keep_their_own_hook_policy_without_changing_checkout_trust() {
+    use std::process::Command;
     let f = Fixture::new();
     f.install(VERSION);
+    let checkout = tempfile::tempdir().unwrap();
+    let attachments = tempfile::tempdir().unwrap();
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let mut hooks = Vec::new();
+    for dir in [f.workspace.path(), attachments.path()] {
+        let file = dir.join(".agents/hooks.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "{}").unwrap();
+        hooks.push(file);
+    }
+    let legacy = json!({"trusted": [checkout.path()], "untrusted": []});
     fs::create_dir_all(f.trust_file().parent().unwrap()).unwrap();
+    fs::write(f.trust_file(), legacy.to_string()).unwrap();
+    let trusted = json!([checkout.path()]);
+    fs::create_dir_all(f.settings_file().parent().unwrap()).unwrap();
     fs::write(
-        f.trust_file(),
-        r#"{"trusted": ["/Users/someone/trusted"], "untrusted": ["/Users/someone/other"]}"#,
+        f.settings_file(),
+        json!({"trustedWorkspaces": trusted}).to_string(),
     )
     .unwrap();
-    let real = |dir: &Path| dir.canonicalize().unwrap().display().to_string();
-    let checkout = tempfile::tempdir().unwrap();
-    let attachments = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir().unwrap();
-
-    // A worktree session: its folder, the project's checkout and its extra folders.
-    let first = f.open(
-        f.request(SandboxMode::WorkspaceWrite)
-            .with_project_root(checkout.path())
-            .with_additional_dir(attachments.path()),
-        &Arc::new(RecordingSessionCallbacks::new()),
-    );
-    // One that leaves the repository's settings out: its hooks don't run.
-    let second = f.open(
-        SessionStartRequest::new(
-            other.path(),
-            SandboxMode::ReadOnly,
-            SessionEnvToken::new("t"),
-        )
-        .with_repo_instructions(false),
-        &Arc::new(RecordingSessionCallbacks::new()),
-    );
-    let mut trusted = vec![
-        "/Users/someone/trusted".to_owned(),
-        real(f.workspace.path()),
-        real(checkout.path()),
-        real(attachments.path()),
-    ];
-    trusted.sort();
-    let mut untrusted = vec!["/Users/someone/other".to_owned(), real(other.path())];
-    untrusted.sort();
-    assert_eq!(
-        read_json(f.trust_file()),
-        json!({ "trusted": trusted, "untrusted": untrusted })
-    );
-    first.close().unwrap();
-    second.close().unwrap();
-
-    // The next session in a folder decides its entry.
-    let third = f.open(
-        f.request(SandboxMode::ReadOnly)
-            .with_repo_instructions(false),
-        &Arc::new(RecordingSessionCallbacks::new()),
-    );
-    let listed = read_json(f.trust_file());
-    let workspace = json!(real(f.workspace.path()));
-    assert!(listed["untrusted"].as_array().unwrap().contains(&workspace));
-    assert!(!listed["trusted"].as_array().unwrap().contains(&workspace));
-    third.close().unwrap();
-}
-
-/// A read-only session runs none of the repository's hooks (BRUK-155): its working directory, where
-/// the server reads hooks from, is listed as untrusted, whatever it was, and the project's checkout
-/// and extra folders keep their entries, so a session that can write there keeps its hooks. A
-/// session that can write in the folder afterwards trusts it again.
-#[test]
-fn a_read_only_sessions_folder_isnt_trusted() {
-    let f = Fixture::new();
-    f.install(VERSION);
-    let real = |dir: &Path| dir.canonicalize().unwrap().display().to_string();
-    let checkout = tempfile::tempdir().unwrap();
-    let attachments = tempfile::tempdir().unwrap();
-    let in_worktree = |mode| {
+    let request = |mode| {
         f.request(mode)
             .with_project_root(checkout.path())
             .with_additional_dir(attachments.path())
     };
-    let sorted = |mut dirs: Vec<String>| {
-        dirs.sort();
-        dirs
-    };
-
-    // Trusted by a session that could write there first.
-    let writing = f.open(
-        in_worktree(SandboxMode::WorkspaceWrite),
-        &Arc::new(RecordingSessionCallbacks::new()),
-    );
-    writing.close().unwrap();
-    let all = sorted(vec![
-        real(f.workspace.path()),
-        real(checkout.path()),
-        real(attachments.path()),
-    ]);
-    assert_eq!(
-        read_json(f.trust_file()),
-        json!({ "trusted": all, "untrusted": [] })
-    );
-
-    let read_only = f.open(
-        in_worktree(SandboxMode::ReadOnly),
-        &Arc::new(RecordingSessionCallbacks::new()),
-    );
-    assert_eq!(
-        read_json(f.trust_file()),
-        json!({
-            "trusted": sorted(vec![real(checkout.path()), real(attachments.path())]),
-            "untrusted": [real(f.workspace.path())],
-        })
-    );
-    read_only.close().unwrap();
-
-    // A folder no session listed before is listed as untrusted too, so the server doesn't ask.
-    let fresh = tempfile::tempdir().unwrap();
-    let elsewhere = f.open(
-        SessionStartRequest::new(
-            fresh.path(),
-            SandboxMode::ReadOnly,
-            SessionEnvToken::new("t"),
-        ),
-        &Arc::new(RecordingSessionCallbacks::new()),
-    );
-    let listed = read_json(f.trust_file());
-    assert!(
-        listed["untrusted"]
-            .as_array()
+    let can_read = |spec: &ProcessSpec, file: &Path| {
+        Command::new(&spec.program)
+            .args(&spec.args[..2])
+            .arg("/bin/cat")
+            .arg(file)
+            .output()
             .unwrap()
-            .contains(&json!(real(fresh.path()))),
-        "{listed}"
-    );
-    elsewhere.close().unwrap();
-
-    // The next session that can write there trusts it again.
-    let again = f.open(
-        in_worktree(SandboxMode::FullAccess),
-        &Arc::new(RecordingSessionCallbacks::new()),
-    );
-    let listed = read_json(f.trust_file());
-    assert_eq!(listed["trusted"], json!(all));
-    again.close().unwrap();
-}
-
-/// A session in a throwaway copy of its working directory (BRUK-150) leaves no trust entry for
-/// the copy behind once it closes, or is dropped without closing, and every other folder keeps
-/// its entry. Entries for folders that are gone, such as the copies of sessions Bruk didn't get to
-/// close, go when the module starts.
-#[test]
-fn a_throwaway_copys_trust_entry_goes_with_it_and_missing_folders_go_at_launch() {
-    let f = Fixture::new();
-    f.install(VERSION);
-    let real = |dir: &Path| dir.canonicalize().unwrap().display().to_string();
-    let entries = || {
-        let listed = read_json(f.trust_file());
-        let mut all: Vec<String> = ["trusted", "untrusted"]
-            .into_iter()
-            .flat_map(|key| listed[key].as_array().cloned().unwrap_or_default())
-            .map(|dir| dir.as_str().unwrap().to_owned())
-            .collect();
-        all.sort();
-        all
-    };
-    let checkout = tempfile::tempdir().unwrap();
-    let copies = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let in_copy = |copy: &TempDir| {
-        SessionStartRequest::new(
-            copy.path(),
-            SandboxMode::ReadOnly,
-            SessionEnvToken::new("t"),
-        )
-        .with_project_root(checkout.path())
-        .with_throwaway_copy(true)
+            .status
+            .success()
     };
 
-    // A session that can write in a worktree lists the checkout too; one in a copy lists only the
-    // copy, as untrusted.
-    let worktree = f.open(
-        f.request(SandboxMode::WorkspaceWrite)
-            .with_project_root(checkout.path()),
-        &Arc::new(RecordingSessionCallbacks::new()),
+    let writing = f.open(request(SandboxMode::WorkspaceWrite), &callbacks);
+    for (idx, req) in [
+        request(SandboxMode::WorkspaceWrite).with_repo_instructions(false),
+        request(SandboxMode::ReadOnly).with_throwaway_copy(true),
+        request(SandboxMode::ReadOnly).with_repo_instructions(false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let restricted = f.open(req, &callbacks);
+        for file in &hooks {
+            assert!(can_read(&f.server_spec(0), file));
+            assert!(!can_read(&f.server_spec(idx + 1), file));
+        }
+        assert_eq!(read_json(f.trust_file()), legacy);
+        assert_eq!(read_json(f.settings_file())["trustedWorkspaces"], trusted);
+        restricted.close().unwrap();
+        assert_eq!(read_json(f.trust_file()), legacy);
+        assert_eq!(read_json(f.settings_file())["trustedWorkspaces"], trusted);
+    }
+    writing.close().unwrap();
+    assert_eq!(read_json(f.settings_file())["trustedWorkspaces"], trusted);
+    assert!(
+        !f.home()
+            .join(home::ACP_DIR)
+            .join("trusted_workspaces.json")
+            .exists()
     );
-    let closed = f.open(
-        in_copy(&copies[0]),
-        &Arc::new(RecordingSessionCallbacks::new()),
-    );
-    let dropped = f.open(
-        in_copy(&copies[1]),
-        &Arc::new(RecordingSessionCallbacks::new()),
-    );
-    let mut all = vec![
-        real(f.workspace.path()),
-        real(checkout.path()),
-        real(copies[0].path()),
-        real(copies[1].path()),
-    ];
-    all.sort();
-    assert_eq!(entries(), all);
-
-    closed.close().unwrap();
-    drop(dropped);
-    worktree.close().unwrap();
-    let mut kept = vec![real(f.workspace.path()), real(checkout.path())];
-    kept.sort();
-    assert_eq!(entries(), kept);
-
-    // Folders that are gone by the next launch lose their entries; the rest keep theirs.
-    let gone = real(checkout.path());
-    drop(checkout);
-    let module = AntigravityModule::new();
-    f.host.load(&module).unwrap();
-    module.shutdown().unwrap();
-    assert_eq!(entries(), [real(f.workspace.path())]);
-    assert!(!entries().contains(&gone));
 }
 
 #[test]
@@ -1724,4 +1574,107 @@ fn pythons_start_up_warnings_stay_out_of_the_log() {
     assert!(!f.fake.log().contains("SyntaxWarning"));
     assert!(!f.fake.log().contains("re.compile"));
     session.close().unwrap();
+}
+
+/// Runs the real CLI through the provider, using only disposable settings and a dummy key.
+/// Set BRUK_TEST_AGY_MANIFEST and BRUK_TEST_AGY_ARCHIVE to the downloaded release files.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Google's darwin_arm64 release manifest and its CLI archive"]
+fn real_cli_opens_opposite_policies_concurrently_and_resumes_a_chat() {
+    use factory_module_api::{
+        NoProgress,
+        agent::{InstallRequest, InstallStatus},
+        testing::HttpFixture,
+    };
+    let manifest = read_json(
+        std::env::var_os("BRUK_TEST_AGY_MANIFEST")
+            .expect("set BRUK_TEST_AGY_MANIFEST")
+            .into(),
+    );
+    let archive =
+        fs::read(std::env::var_os("BRUK_TEST_AGY_ARCHIVE").expect("set BRUK_TEST_AGY_ARCHIVE"))
+            .unwrap();
+    let f = Fixture::new();
+    f.host
+        .http()
+        .respond(crate::release::URL, HttpFixture::ok(manifest.to_string()));
+    f.host
+        .http()
+        .respond(manifest["url"].as_str().unwrap(), HttpFixture::ok(archive));
+    let installed = f
+        .agent
+        .install_or_update(
+            &f.host.context(),
+            InstallRequest::InstallOrUpdate,
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(
+        matches!(&installed, InstallStatus::Installed { version, .. } if version == manifest["version"].as_str().unwrap()),
+        "{installed:?}"
+    );
+    let user_home = tempfile::tempdir().unwrap();
+    f.host.process().allow_passthrough("/usr/bin/sandbox-exec");
+    let token = f.host.environment().add_session(
+        &[
+            ("HOME", user_home.path().to_str().unwrap()),
+            ("GEMINI_API_KEY", "test-key"),
+            ("HTTPS_PROXY", "http://127.0.0.1:1"),
+            ("NO_PROXY", "localhost,127.0.0.1"),
+        ],
+        &[],
+    );
+    fs::create_dir_all(f.settings_file().parent().unwrap()).unwrap();
+    fs::write(
+        f.settings_file(),
+        r#"{"auth":{"type":"gemini-api-key"},"modelProvider":"gemini"}"#,
+    )
+    .unwrap();
+    let request = || {
+        SessionStartRequest::new(
+            f.workspace.path(),
+            SandboxMode::WorkspaceWrite,
+            token.clone(),
+        )
+    };
+    let open = |r| {
+        f.agent
+            .open_session(
+                &f.host.context(),
+                r,
+                Arc::new(RecordingSessionCallbacks::new()),
+                &CancelToken::new(),
+            )
+            .unwrap()
+    };
+    let (writable, restricted) = thread::scope(|scope| {
+        let first = scope.spawn(|| open(request()));
+        let second = open(request().with_repo_instructions(false));
+        (first.join().unwrap(), second)
+    });
+    let id = writable.session_id().to_owned();
+    assert!(
+        writable
+            .config_options()
+            .iter()
+            .any(|c| c.id == "thought_level")
+    );
+    restricted.close().unwrap();
+    writable.close().unwrap();
+    let resumed = open(
+        request()
+            .with_repo_instructions(false)
+            .with_resume_session_id(id.clone()),
+    );
+    assert_eq!(resumed.session_id(), id);
+    resumed.close().unwrap();
+    assert!(!f.trust_file().exists());
+    assert!(
+        !f.workspace
+            .path()
+            .join("skills/system/run-workflow/SKILL.md")
+            .exists()
+    );
 }

@@ -97,7 +97,7 @@ impl BuiltinAgent {
         match self {
             Self::Claude => "0.113.0",
             Self::Codex => "2.12.1",
-            Self::Antigravity => "1.5.2",
+            Self::Antigravity => "1.5.27",
         }
     }
 
@@ -111,7 +111,7 @@ impl BuiltinAgent {
                 "agent",
                 &["agent", "read-only", "workspace-write", "agent-full-access"],
             ),
-            Self::Antigravity => ("default", &["default", "auto_edit", "yolo"]),
+            Self::Antigravity => ("default", &["default", "accept-edits", "plan"]),
         }
     }
 
@@ -131,7 +131,7 @@ impl BuiltinAgent {
         match self {
             Self::Claude => ("effort", &["default", "low", "medium", "high", "max"]),
             Self::Codex => ("reasoning_effort", &["medium", "low", "high", "xhigh"]),
-            Self::Antigravity => ("thinking_level", &["high", "low", "medium", "extra_high"]),
+            Self::Antigravity => ("thought_level", &["high", "low", "medium", "extra_high"]),
         }
     }
 
@@ -176,18 +176,18 @@ impl BuiltinAgent {
                 .with_config_options(json!([mode, model, effort]))
                 .pushing_status_on_initialize()
                 .with_message_ids(),
-            // `antigravity-acp` 1.5.2: no ACP system prompt, `session/close` or `auth/status`.
+            // agy acp 1.5.27.
             Self::Antigravity => FakeAcpAgent::new()
                 .with_capabilities(json!({
                     "loadSession": true,
                     "promptCapabilities": { "image": true, "audio": true, "embeddedContext": true },
-                    "mcpCapabilities": { "http": true, "sse": true },
-                    "sessionCapabilities": { "systemPrompt": null, "close": null, "list": {} },
+                    "mcpCapabilities": { "http": true, "sse": false },
+                    "sessionCapabilities": { "close": {}, "resume": {}, "list": {}, "additionalDirectories": {} },
                     "auth": { "logout": {} },
                     "_meta": { "antigravity": { "tier": true, "systemPrompt": { "append": true } } },
                 }))
                 .with_auth_methods(json!([
-                    { "id": "google", "name": "Sign in with Google" },
+                    { "id": "oauth-personal", "name": "Sign in with Google" },
                     { "id": "gemini-api-key", "name": "Gemini API key" },
                 ]))
                 .with_config_options(json!([model, effort, mode])),
@@ -286,11 +286,9 @@ impl RealAgent {
                     &["bin/node"],
                 )
             }
-            Self::Antigravity(agent) => install(
-                agent.installer().store(),
-                version,
-                &["agy_acp_server.par", "localharness_external"],
-            ),
+            Self::Antigravity(agent) => {
+                install(agent.installer().store(), version, &["antigravity"])
+            }
         }
     }
 }

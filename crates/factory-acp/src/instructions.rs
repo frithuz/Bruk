@@ -34,7 +34,7 @@
 //! |---|---|---|
 //! | Claude | [`RepoInstructions::loaded_when_included`] | [`CLAUDE_FILES`]: Claude Code loads them with the repository's `project` and `local` settings |
 //! | Codex | [`RepoInstructions::loaded_when_included`] | [`CODEX_FILES`]: Codex loads them in a trusted folder, and `project_doc_max_bytes = 0` keeps them out |
-//! | Antigravity | [`RepoInstructions::loaded_by_agent`] | [`ANTIGRAVITY_FILES`]: its server always loads `GEMINI.md` and `AGENTS.md` from the workspace itself |
+//! | Antigravity | [`RepoInstructions::loaded_when_included`] | [`ANTIGRAVITY_FILES`]: the CLI can read `GEMINI.md` and `AGENTS.md` when the session includes them |
 //!
 //! Reading ([`read_repo_instructions`], for [`RepoInstructions::Read`]) only takes what the
 //! adapter names, from where it should:

@@ -2,8 +2,7 @@
 
 Bruk works with three agents: Claude, Codex and Antigravity. Each runs through a built-in agent
 module that talks to it over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP).
-Bruk doesn't run the agents' own CLIs, and none of them has to be installed beforehand (Claude
-doesn't need Claude Code).
+Bruk installs the agents it needs, including its own copy of the Antigravity CLI.
 
 - [Claude](anthropic-claude.md)
 - [Codex](openai-codex.md)
@@ -39,9 +38,9 @@ agent's settings and its caveats (under **Good to know**).
 ## Installing
 
 Install an added agent from its page, which says first what will be downloaded, from where, how
-big it is and under which license, then **Download and Install**. All three come from the ACP
-Registry: Claude and Antigravity as downloads checked against the registry's SHA-256, and Codex,
-which the registry lists on npm, installed with pnpm and run with Node.js. Codex is the only agent
+big it is and under which license, then **Download and Install**. Bruk gets Claude and Codex from the ACP Registry. It checks Claude’s archive against the
+registry’s SHA-256. It downloads Antigravity CLI from Google’s release feed and checks the
+archive against Google’s SHA-512. Bruk installs Codex with pnpm and runs it with Node.js. Codex is the only agent
 that needs them; Bruk uses your own Node.js 22+ and pnpm 12 when they're suitable, and otherwise
 private copies. Everything goes in `modules/<id>/` in the Bruk folder, and the same page updates
 the agent, keeps a version, or goes back to the previous one.
@@ -113,8 +112,7 @@ the page saves as you change it. Pick a level the list offers to replace it.
 - **A private config folder.** Each agent runs with a config folder of its own in its module's
   data folder, so your own settings, hooks and MCP servers (`~/.claude`, `~/.codex`,
   `~/.gemini`) never reach a run or a chat. Claude's login is its own, apart from Claude Code's;
-  Antigravity's is apart from the `agy` CLI's, though shared with other apps that run the same
-  ACP server.
+  Antigravity can share its CLI keychain login with other apps.
 - **The repository's own settings.** Every session treats its project as trusted, so the agent
   loads the repository's own settings, hooks and instructions as it would in your own checkout:
   Claude its `.claude` settings, hooks, skills, commands and `CLAUDE.md`; Codex its `.codex`
@@ -123,9 +121,8 @@ the page saves as you change it. Pick a level the list offers to replace it.
   `include_repo_instructions: false` (see [Definitions](../projects/definitions.md#agents)) keeps
   all of that out on Claude. On Codex it keeps out `AGENTS.md` and hooks, but not the `.codex`
   config and rules, which Codex's adapter loads in every session, read-only ones included (see
-  [Codex](openai-codex.md#sessions)). Antigravity reads `AGENTS.md` and `GEMINI.md` whatever
-  the Bruk agent says, and a session set to leave them out says it has them anyway; its hooks stay
-  out.
+  [Codex](openai-codex.md#sessions)). Antigravity applies the repository-instructions setting to the CLI process,
+  including its access to hook files, `AGENTS.md` and `GEMINI.md`.
 - **Bruk's rules still win.** The step's or chat's sandbox mode, tool lists, network policy, model
   and effort, and the MCP servers Bruk gives the session, hold whatever the repository's settings
   say: a Claude allow rule in the repository still asks Bruk first, and a Codex `sandbox_mode`,

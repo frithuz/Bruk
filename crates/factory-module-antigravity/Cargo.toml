@@ -3,7 +3,7 @@ name = "factory-module-antigravity"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Bruk's Antigravity agent module: Google's antigravity-acp server from the ACP Registry, run with a private GEMINI_HOME."
+description = "Bruk's Antigravity provider runs Google's CLI over ACP with a private Gemini home."
 
 [lib]
 doctest = false

@@ -157,7 +157,8 @@ impl McpServerConfig {
 pub struct SessionStartRequest {
     pub working_dir: PathBuf,
     /// Original project checkout when the working directory is a separate worktree.
-    /// For trust configuration only. This does not grant access to another directory.
+    /// For providers that need the checkout to configure trust. Antigravity applies hook policy
+    /// to its own process. This path does not grant access to another directory.
     #[serde(default)]
     pub project_root: Option<PathBuf>,
     /// Other folders the agent may read (attachments, say).

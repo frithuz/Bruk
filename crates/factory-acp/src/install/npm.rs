@@ -559,6 +559,7 @@ impl NpmAgentInstaller {
         }
         if version != agent.version {
             return Err(InstallError::VersionUnavailable {
+                source_name: self.registry.source_name().to_owned(),
                 name: self.spec.name.clone(),
                 requested: version,
                 latest: agent.version.clone(),

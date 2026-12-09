@@ -284,16 +284,16 @@ impl AcpAdapter for AntigravityAdapter {
         );
     }
 
-    // It loads `GEMINI.md` and `AGENTS.md` from the workspace itself, and nothing turns that off.
+    // The CLI loads these files when the process can read repository instructions.
     fn repo_instructions(&self) -> RepoInstructions {
-        RepoInstructions::loaded_by_agent(ANTIGRAVITY_FILES)
+        RepoInstructions::loaded_when_included(ANTIGRAVITY_FILES)
     }
 
     fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
         Some(sandbox::session_mode(request.sandbox_mode).to_owned())
     }
 
-    // It has no command sandbox, so every command it asks to run is a sandbox escape, which the
+    // The CLI runs without its command sandbox, so every command request is a sandbox escape, which the
     // project's sandbox-escape policy decides in workspace-write steps. An MCP tool call names its
     // server and tool, so the host checks it against the tool lists, and allows calls to Bruk's
     // own.
@@ -301,13 +301,12 @@ impl AcpAdapter for AntigravityAdapter {
         sandbox::refine_permission(raw, request)
     }
 
-    // `auto_edit` approves every edit, wherever it is, without asking the host. Bruk never uses it,
-    // so it isn't offered either.
+    // Keep Bruk's permission policy in effect if the CLI offers other session modes.
     fn refine_config_option(&self, option: &mut SessionConfigOption) {
         if option.id == "mode" || option.category.as_deref() == Some("mode") {
             option
                 .choices
-                .retain(|choice| choice.value != sandbox::MODE_AUTO_EDIT);
+                .retain(|choice| choice.value == sandbox::MODE_DEFAULT);
         }
     }
 

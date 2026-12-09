@@ -924,14 +924,12 @@ fn quitting_mid_step_ends_each_agents_session() {
                 .any(|params| params["sessionId"] == session),
             "{agent}"
         );
-        // Antigravity can't close a session (`antigravity-acp` 1.5.2 offers no `session/close`):
-        // its server is stopped instead.
         let closed = f
             .fake()
             .received("session/close")
             .iter()
             .any(|params| params["sessionId"] == session);
-        assert_eq!(closed, agent != BuiltinAgent::Antigravity, "{agent}");
+        assert!(closed, "{agent} should close the active session");
     }
 }
 

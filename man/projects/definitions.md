@@ -70,7 +70,7 @@ Review the change. Report what's wrong, most serious first.
 | `tools.allow`, `tools.deny` | The tools it may and may not use, in Claude's names and rule syntax (`Bash(git log:*)`, `mcp__linear`), meaning what they do to Claude: `Edit` covers `Write` and `NotebookEdit` too (see [Tool lists](../agents/README.md#tool-lists)). |
 | `skills` | The skills whose instructions it gets after its own. |
 | `subagents` | The agents it can hand work to (see [Subagents](../agents/subagents.md)). |
-| `include_repo_instructions` | `false` leaves out the repository's own settings, hooks and instructions, which its sessions load otherwise: on Claude the `.claude` settings, hooks, skills, commands and `CLAUDE.md`; on Codex the `.codex` config's hooks and `AGENTS.override.md` (else `AGENTS.md`), though the rest of that config and its rules still load; on Antigravity the hooks. Antigravity loads `AGENTS.md` and `GEMINI.md` itself whatever it says, and the session warns that it has them (see [What an agent sees](../agents/README.md#what-an-agent-sees)). |
+| `include_repo_instructions` | `false` leaves out the repository's own settings, hooks and instructions, which its sessions load otherwise: on Claude the `.claude` settings, hooks, skills, commands and `CLAUDE.md`; on Codex the `.codex` config's hooks and `AGENTS.override.md` (else `AGENTS.md`), though the rest of that config and its rules still load; on Antigravity the hooks, customization folders, `AGENTS.md` and `GEMINI.md` (see [What an agent sees](../agents/README.md#what-an-agent-sees)). |
 | `mcp` | The MCP servers it needs; it then gets only those (see [MCP servers](../agents/mcp-servers.md)). |
 
 `extends` only adds to the agent it names: its instructions come after the base's, and its lists

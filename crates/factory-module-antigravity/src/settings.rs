@@ -111,7 +111,7 @@ pub(crate) fn schema(home: Option<&str>, offered: &SessionChoices) -> SettingsSc
         schema = schema.with_section(
             SettingsSection::new("files", "Antigravity's files")
                 .with_description(
-                    "Bruk runs Antigravity with this folder as its GEMINI_HOME, apart from your ~/.gemini: its settings, MCP servers, hooks and conversations stay there.",
+                    "Bruk uses this private Gemini folder for the CLI’s settings and saved conversations.",
                 )
                 .with_item(InfoRow::new("gemini-home", "GEMINI_HOME", home).with_monospace(true)),
         );

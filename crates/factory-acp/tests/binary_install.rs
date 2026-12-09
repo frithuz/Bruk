@@ -131,6 +131,29 @@ fn offers_a_download_preview_before_the_first_install() {
 }
 
 #[test]
+fn checks_sha512_release_archives_before_installing() {
+    use sha2::{Digest, Sha512};
+    let dir = tempfile::tempdir().unwrap();
+    let host = support::host(dir.path());
+    let archive = serve_version(&host, "1.0.0");
+    let mut entry = binary_agent("1.0.0", &[(MAC, &archive)]);
+    let target = entry["distribution"]["binary"][MAC]
+        .as_object_mut()
+        .unwrap();
+    target.remove("sha256");
+    target.insert(
+        "sha512".into(),
+        format!("{:x}", Sha512::digest(&archive)).into(),
+    );
+    serve_registry(&host, &registry(vec![entry]));
+    let installer = installer();
+    install(&installer, &host.context()).unwrap();
+    assert!(
+        matches!(host.http().downloads()[0].checksum, Some(Checksum::Sri(ref sri)) if sri.starts_with("sha512-"))
+    );
+}
+
+#[test]
 fn installs_the_archive_for_this_mac_whole_into_its_version_folder() {
     let dir = tempfile::tempdir().unwrap();
     let host = support::host(dir.path());

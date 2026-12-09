@@ -48,7 +48,7 @@ progress as you go; Bruk throttles what it shows. A module that keeps earlier ve
 ## Agents from the ACP Registry
 
 `factory-acp` installs the agents the [ACP Registry](https://agentclientprotocol.com) distributes
-as binaries (Claude's `claude-acp`, Antigravity's `antigravity-acp`), so an agent module only
+as binaries (including Claude's `claude-acp`), so an agent module only
 names its registry entry and forwards the calls:
 
 ```rust
@@ -98,10 +98,11 @@ let agent = launch
 - **Failures** show as `InstallStatus::Error`, with `retryable` set when trying again might work and
   the version that still works, if any.
 
-The module needs `Capability::Storage` and `Capability::network` with
-`factory_acp::registry::REGISTRY_HOST` and every host the archive comes from or redirects to:
-`github.com`, `objects.githubusercontent.com` and `release-assets.githubusercontent.com` for Claude,
-`dl.google.com` for Antigravity. Set `supports_version_pinning` and `supports_rollback`.
+Claude’s module requests network access for the registry and GitHub’s download hosts.
+Antigravity uses the same binary installer with Google’s Apple silicon CLI release manifest,
+the SHA-512 digest it publishes and its Google Cloud Storage archive. A separate
+`VersionStore::in_folder("cli")` keeps CLI installs and version pins independent of the
+previous standalone distribution. Both providers support version pinning and rollback.
 
 ## Agents from npm
 

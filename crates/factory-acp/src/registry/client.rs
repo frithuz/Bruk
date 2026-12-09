@@ -102,6 +102,8 @@ struct CachedCopy {
 /// [`Capability::Storage`]: factory_module_api::Capability::Storage
 pub struct RegistryClient {
     url: String,
+    source_name: &'static str,
+    parse: fn(Value) -> Result<Registry, RegistryError>,
     refresh_interval: Duration,
     retry_interval: Duration,
     state: Mutex<State>,
@@ -118,11 +120,29 @@ impl RegistryClient {
     pub fn with_url(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            source_name: "the ACP Registry",
+            parse: Registry::from_value,
             refresh_interval: DEFAULT_REFRESH_INTERVAL,
             retry_interval: DEFAULT_RETRY_INTERVAL,
             state: Mutex::default(),
             fetching: Mutex::default(),
         }
+    }
+
+    /// Reads an upstream release manifest through the same fetch, cache and refresh path.
+    #[must_use]
+    pub fn with_manifest_format(
+        mut self,
+        source_name: &'static str,
+        parse: fn(Value) -> Result<Registry, RegistryError>,
+    ) -> Self {
+        self.source_name = source_name;
+        self.parse = parse;
+        self
+    }
+
+    pub fn source_name(&self) -> &'static str {
+        self.source_name
     }
 
     #[must_use]
@@ -262,12 +282,13 @@ impl RegistryClient {
             serde_json::from_slice(&response.body).map_err(|err| RegistryError::Invalid {
                 message: err.to_string(),
             })?;
-        let registry = Registry::from_value(value.clone())?;
+        let registry = (self.parse)(value.clone())?;
         let fetched_at_unix = unix_now();
         ctx.log().debug(
             LOG_TARGET,
             &format!(
-                "fetched the ACP Registry ({} agents)",
+                "fetched {} ({} agents)",
+                self.source_name,
                 registry.agents.len()
             ),
         );
@@ -325,7 +346,7 @@ impl RegistryClient {
                 return None;
             }
         };
-        let registry = Registry::from_value(copy.registry).ok()?;
+        let registry = (self.parse)(copy.registry).ok()?;
         Some(Held {
             registry: Arc::new(registry),
             fetched_at_unix: copy.fetched_at_unix,

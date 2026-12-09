@@ -30,8 +30,13 @@ pub const PERSISTENT_OPTION_IDS: &[&str] = &[
 ];
 
 /// Config option ids agents use for reasoning effort: Claude's `effort`, Codex's
-/// `reasoning_effort` and Antigravity's `thinking_level`.
-pub const EFFORT_OPTION_IDS: &[&str] = &["effort", "reasoning_effort", "thinking_level"];
+/// `reasoning_effort`, and Antigravity's `thought_level` (formerly `thinking_level`).
+pub const EFFORT_OPTION_IDS: &[&str] = &[
+    "effort",
+    "reasoning_effort",
+    "thinking_level",
+    "thought_level",
+];
 
 /// How a session is being opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -254,10 +259,8 @@ pub trait AcpAdapter: Send + Sync {
 
     /// How the agent gets the repository's own instructions (`CLAUDE.md`, `AGENTS.md`) when a
     /// session includes them ([`SessionStartRequest::include_repo_instructions`]). By default Bruk
-    /// adds none. Claude and Codex load their own with the repository's settings, and their
-    /// modules keep them out of a session that leaves them out
-    /// ([`RepoInstructions::loaded_when_included`]); Antigravity loads its own whatever the session
-    /// says ([`RepoInstructions::loaded_by_agent`]). An agent that can't load them returns
+    /// adds none. The built-in modules let their agents read these files when included
+    /// ([`RepoInstructions::loaded_when_included`]). An agent that can't load them returns
     /// [`RepoInstructions::read`], and on every open the client adds the file after Bruk's
     /// instructions in what [`apply_system_prompt`](Self::apply_system_prompt) gets. See
     /// [`crate::instructions`].

@@ -1,11 +1,11 @@
 //! The `antigravity` agent provider.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use factory_acp::{
     choices::SessionChoices,
     client::{AcpConnection, ClientOptions, SessionOptions, SignInOptions},
-    install::{AgentLaunch, BinaryAgentInstaller, BinaryAgentSpec},
+    install::{AgentLaunch, BinaryAgentInstaller, BinaryAgentSpec, VersionStore},
     registry::RegistryClient,
     sign_in::antigravity as sign_in,
 };
@@ -14,33 +14,30 @@ use factory_module_api::{
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
-        InstallStatus, PromptCapabilities, SandboxMode, SessionStartRequest, SignInRequest,
-        WorkspaceSideEffects,
+        InstallStatus, PromptCapabilities, SessionStartRequest, SignInRequest,
     },
     services::ProcessEnvMode,
     settings::{Notice, NoticeTone, SettingsSchema},
 };
 
 use crate::{
-    PROVIDER_ID, REGISTRY_ID,
+    PROVIDER_ID,
     adapter::{AntigravityAdapter, SignInPrompts, TurnFailures},
-    home::{CopyTrust, GeminiHome},
+    home::GeminiHome,
+    launch,
     login::{self, BROWSER_SIGN_IN, Login, LoginProof},
+    release,
     session::AntigravitySession,
     settings,
 };
 
-/// The registry doesn't give sizes; version 1.5.2's archive for Apple silicon was 96 MiB (it
-/// unpacks to about 300 MB).
-const ESTIMATED_DOWNLOAD_BYTES: u64 = 96 * 1024 * 1024;
+/// Size of the 1.5.27 Apple silicon archive, for the download preview.
+const ESTIMATED_DOWNLOAD_BYTES: u64 = 87 * 1024 * 1024;
 
 /// How long `status` waits for a server that offers `auth/status` to answer.
 const AUTH_STATUS_WAIT: Duration = Duration::from_secs(5);
 
-/// What each session writes where it works.
-pub(crate) const WORKSPACE_FILE: &str = "skills/system/run-workflow/SKILL.md";
-
-/// Antigravity, from the ACP Registry's `antigravity-acp`.
+/// Google Antigravity CLI, served over ACP.
 pub struct AntigravityAgent {
     registry: Arc<RegistryClient>,
     installer: BinaryAgentInstaller,
@@ -53,16 +50,20 @@ pub struct AntigravityAgent {
 
 impl AntigravityAgent {
     pub fn new() -> Self {
-        Self::with_registry(Arc::new(RegistryClient::new()))
+        Self::with_registry(Arc::new(
+            RegistryClient::with_url(release::URL)
+                .with_manifest_format("Google’s CLI release feed", release::parse),
+        ))
     }
 
     /// An agent reading the registry through `registry` (another URL, in tests).
     pub fn with_registry(registry: Arc<RegistryClient>) -> Self {
         let installer = BinaryAgentInstaller::new(
-            BinaryAgentSpec::new(REGISTRY_ID, "Antigravity")
+            BinaryAgentSpec::new(release::ID, "Antigravity CLI")
                 .with_estimated_download_bytes(ESTIMATED_DOWNLOAD_BYTES),
             registry.clone(),
-        );
+        )
+        .with_store(VersionStore::in_folder("cli"));
         Self {
             registry,
             installer,
@@ -128,8 +129,8 @@ impl AntigravityAgent {
         })
     }
 
-    /// Whether it is signed in: what the server says, when it answers `auth/status`. Version
-    /// 1.5.2 doesn't, and nothing short of a prompt proves its login ([`login`]): with no method
+    /// Whether it is signed in: what the server says, when it answers `auth/status`. CLI
+    /// 1.5.27 offers logout only, so a prompt proves its login ([`login`]): with no method
     /// in `settings.json` no session starts, so it is signed out; with one it is signed in once
     /// a turn has worked since launch or the last sign-in, and unknown before.
     fn read_status(
@@ -208,31 +209,25 @@ fn with_method(status: AuthStatus, method: Option<String>) -> AuthStatus {
 }
 
 /// The descriptor's caveats, shown on the settings page.
-fn caveats() -> [Notice; 4] {
+fn caveats() -> [Notice; 3] {
     [
         Notice::new(
             "unsandboxed-commands",
             NoticeTone::Warning,
-            "Commands count as leaving the sandbox",
-            "Antigravity has no command sandbox, so in Workspace write every command it asks to run counts as one outside the sandbox, and the project's Commands outside the sandbox setting decides it. That setting denies them unless you change it, so Antigravity can't run commands there until you set it to Ask me in Project Settings › Agents & limits. A command you allow, and any command in Full access, runs with your full access to this Mac, not only to the working folder.",
+            "Commands require sandbox-escape permission",
+            "Bruk treats CLI commands as outside the sandbox. In Workspace write the project's Commands outside the sandbox setting decides whether they can run.",
         ),
         Notice::new(
             "read-only",
             NoticeTone::Info,
             "Read-only sessions work in a copy or are checked afterwards",
-            "Antigravity has no read-only mode, and not every write asks first. In read-only, Bruk refuses its edits and commands. A read-only chat in your checkout, a step of a run without worktrees, or a subagent works in a throwaway copy of the folder, made as it starts and removed when it ends, so nothing it writes reaches your files. A read-only step in a worktree of its own is checked after every turn instead: Bruk puts back whatever changed anyway, and fails the step.",
-        ),
-        Notice::new(
-            "helper-outside-home",
-            NoticeTone::Info,
-            "Writes a helper outside its folder",
-            "Antigravity's harness installs a helper in ~/.gemini/antigravity/bin/, outside the private folder Bruk runs it with.",
+            "Bruk refuses edits and commands in read-only sessions and protects your checkout with a throwaway copy or checks a dedicated worktree after the turn.",
         ),
         Notice::new(
             "shared-login",
             NoticeTone::Info,
-            "Signs in machine-wide",
-            "Antigravity keeps its sign-in in your login keychain (service gemini, account antigravity-acp), whatever folder it runs with, so other apps that run this server share it, and signing out here signs them out too. The agy CLI's sign-in is separate.",
+            "Uses the Antigravity CLI login",
+            "The CLI can use a credential in the macOS keychain. Signing out can affect other apps using that CLI login.",
         ),
     ]
 }
@@ -245,10 +240,9 @@ impl AgentProvider for AntigravityAgent {
             .with_context_window(true)
             .with_mcp_stdio(true)
             .with_mcp_http(true)
-            .with_mcp_sse(true)
-            // No command sandbox, no read-only mode, and not every write asks: the host checks
-            // read-only steps and refuses their edits and commands, and every command is a
-            // sandbox escape, which the project's policy decides in workspace-write steps.
+            .with_mcp_sse(false)
+            // Bruk runs the CLI without its command sandbox. The host checks read-only steps
+            // and treats a command permission request as a sandbox escape.
             .with_command_sandbox(false)
             .with_enforced_read_only(false)
             .with_sign_out(true)
@@ -264,23 +258,14 @@ impl AgentProvider for AntigravityAgent {
                     .with_embedded_resources(true)
                     .with_additional_directories(true),
             );
-        // Kept out of git wherever it works, and deleted from the user's own checkout once the
-        // last session there has closed (BRUK-139).
-        let side_effects = WorkspaceSideEffects::new().with_git_exclude_path(
-            WORKSPACE_FILE,
-            "Antigravity writes this skill file at the start of every session.",
-        );
         caveats().into_iter().fold(
             AgentDescriptor::new(
                 AgentProviderId::from_static(PROVIDER_ID),
                 "Antigravity",
                 "Ag",
             )
-            .with_description(
-                "Google's Antigravity, through the ACP Registry's antigravity-acp server (not the agy CLI).",
-            )
-            .with_capabilities(capabilities)
-            .with_side_effects(side_effects),
+            .with_description("Google Antigravity CLI over the Agent Client Protocol (agy acp).")
+            .with_capabilities(capabilities),
             AgentDescriptor::with_caveat,
         )
     }
@@ -400,33 +385,10 @@ impl AgentProvider for AntigravityAgent {
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         let launch = self.installer.launch(ctx)?;
         let home = GeminiHome::prepare(ctx, cancel)?;
-        // Every folder the session works in is trusted, so the repository's hooks run, unless the
-        // session leaves the repository's settings out. A read-only session runs none of them
-        // (BRUK-155): the server reads hooks from the working directory only, so that is listed
-        // as untrusted, and the other folders keep their entries, so a session that can write in
-        // the project's checkout meanwhile keeps its hooks.
-        let folders = std::iter::once(request.working_dir.as_path())
-            .chain(request.project_root.as_deref())
-            .chain(request.additional_dirs.iter().map(PathBuf::as_path));
-        let home_lock = home.lock(cancel)?;
-        if !request.include_repo_instructions {
-            home_lock.set_trust(folders, false)?;
-        } else if request.sandbox_mode == SandboxMode::ReadOnly {
-            home_lock.set_trust([request.working_dir.as_path()], false)?;
-        } else {
-            home_lock.set_trust(folders, true)?;
-        }
-        drop(home_lock);
-        // A throwaway copy goes once the session closes, and its entry with it (BRUK-150).
-        let copy_trust = request
-            .is_throwaway_copy
-            .then(|| CopyTrust::new(ctx, &home, &request.working_dir))
-            .transpose()?;
         // A login it can't refresh makes it start a Google sign-in by itself: it gets no browser to
         // open, and is stopped once it says so.
         let (browser, no_browser) = sign_in::NO_BROWSER;
-        let spec = home
-            .apply(launch.process_spec())
+        let spec = launch::session_process(home.apply(launch.process_spec()), &request)?
             .with_required_env(browser, no_browser)
             .with_current_dir(&request.working_dir)
             .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()));
@@ -458,7 +420,7 @@ impl AgentProvider for AntigravityAgent {
                 }
             })?;
         Ok(Arc::new(AntigravitySession::new(
-            session, copy_trust, failures, prompts, login, launch,
+            session, failures, prompts, login, launch,
         )))
     }
 }
