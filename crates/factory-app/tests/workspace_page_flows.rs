@@ -197,6 +197,73 @@ fn lists_the_projects_catalog_and_starts_a_real_run_from_its_inputs() {
     assert!(!app.screen().matches("id:workspace-workflow-audit").unwrap());
 }
 
+/// Starts a run of the selected project's workflow `id`, which asks for nothing, from the Workspace
+/// page, and waits for its run view to say `started`.
+fn run_from_workspace(app: &mut nsh_testing::Headless, id: &str, started: &str) {
+    app.press(&format!("id:workspace-workflow-{id}")).unwrap();
+    app.press("id:workspace-run").unwrap();
+    app.wait_for("id:workspace-run-card").unwrap();
+    app.press("id:workspace-run-start").unwrap();
+    app.wait_for(started).unwrap();
+}
+
+/// The Workspace page lists the project's runs: a run going says so until it ends, and pressing
+/// any run opens that one in the run view, an older run of a workflow as well as its latest
+/// (BRUK-221).
+#[test]
+fn lists_the_projects_runs_and_opens_any_of_them() {
+    factory_flags::testing::enable(Flag::WorkspacePage);
+    let temp = TempDir::new().unwrap();
+    let payments = temp.path().join("payments");
+    project_with_workflows(
+        &payments,
+        &[
+            (
+                "tag.yaml",
+                "id: tag\nname: Tag\ndescription: Tags a release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: echo tagged\n",
+            ),
+            (
+                "slow.yaml",
+                "id: slow\nname: Slow\ndescription: Takes its time\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: sleep 3\n",
+            ),
+        ],
+    );
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    register_project(&mut app, "payments", &payments);
+    app.press("role:button[Open Workspace]").unwrap();
+    app.wait_for("id:workspace-runs-empty").unwrap();
+
+    // Tag runs twice, and each ends.
+    run_from_workspace(&mut app, "tag", "Completed 'Tag' (1 step)");
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-run-row-1 >> text:Done").unwrap();
+    assert!(!app.screen().matches("id:workspace-runs-empty").unwrap());
+    run_from_workspace(&mut app, "tag", "Completed 'Tag' (1 step)");
+
+    // Slow is listed as running while it goes, and as done once it ends, without leaving the page.
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-run-row-2 >> text:Done").unwrap();
+    run_from_workspace(&mut app, "slow", "Started run #3 (Slow)");
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("id:workspace-run-row-3 >> text:Running")
+        .unwrap();
+    app.wait_for_within(
+        "id:workspace-run-row-3 >> text:Done",
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(app.screen().shows("Completed 'Slow' (1 step)"));
+
+    // Tag's first run opens, though its run view showed its second.
+    app.press("id:workspace-run-row-1").unwrap();
+    app.wait_for("id:wf-run-state-pill").unwrap();
+    assert!(app.screen().shows("Run #1"));
+    assert!(!app.screen().shows("Run #2"));
+    app.press("id:sidebar-project-1").unwrap();
+    app.press("id:workspace-run-row-3").unwrap();
+    app.wait_for("text:Run #3").unwrap();
+}
+
 /// Run › Run History (⌘Y) opens the Workspace page, which lists Demo Mode's sample workflows
 /// for the project, and Run… there starts one from its inputs as on the Workflows page.
 #[test]

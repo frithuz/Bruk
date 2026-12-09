@@ -1,7 +1,8 @@
 //! Project workflow workspace: the project's workflows, Run… for the selected one, run history,
 //! and step inspector.
 
-use factory_types::{RunId, RunStatus, StepRunStatus};
+use factory_types::{RunStatus, StepRunStatus, current_unix_seconds};
+use factory_workflows::RunExecutionState;
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
@@ -320,8 +321,12 @@ fn selected_workflow_launcher(workflow: &store::WorkspaceWorkflow) -> impl IntoE
     launcher
 }
 
+/// The selected project's runs: those still going, those held before a step and its latest saved
+/// ones, newest first, each changing as its run does (`workspace-runs`, `workspace-runs-empty`).
 fn runs_list_panel() -> impl IntoElement {
+    let runs = computed(store::workspace_runs);
     view()
+        .test_id("workspace-runs")
         .w(px(290.0))
         .rounded(px(12.0))
         .border_1()
@@ -340,78 +345,123 @@ fn runs_list_panel() -> impl IntoElement {
                 view()
                     .gap(px(8.0))
                     .child(when(
-                        || store::run_ids_for_selected_project().is_empty(),
+                        move || runs.with(Vec::is_empty),
                         || {
-                            text("No runs yet.")
+                            text("No runs yet. Runs of this project's workflows show here as they start.")
+                                .test_id("workspace-runs-empty")
                                 .text_size(px(12.0))
                                 .text_color(palette::text_muted())
                         },
                     ))
                     .child(each(
-                        store::run_ids_for_selected_project,
-                        |id: &RunId| *id,
-                        |id, _| run_row(id.get_untracked()),
+                        move || runs.get(),
+                        |run: &store::ProjectRun| run.id.clone(),
+                        |run, _| run_row(run),
                     )),
             ),
         )
 }
 
-fn run_row(id: RunId) -> impl IntoElement {
-    let is_selected = move || store::selected_run_id() == Some(id);
+/// One of the project's runs: its number, workflow and status, what it says of itself, when it
+/// started and how long it took, and what it used. Pressing it selects it and opens it in the run
+/// view. Its test id is `workspace-run-row-<number>`, its status's `-status` after it.
+fn run_row(run: ReadSignal<store::ProjectRun>) -> impl IntoElement {
+    let first = run.get_untracked();
+    let test_id = format!("workspace-run-row-{}", first.run_number);
+    let id = first.id.clone();
+    let selected_id = first.id;
+    let is_selected =
+        move || store::selected_workspace_run_id().as_deref() == Some(selected_id.as_str());
+    let is_selected_bg = is_selected.clone();
     button()
-        .on_press(move || store::select_run(id))
+        .test_id(&test_id)
+        .accessibility_label(format!(
+            "Open run #{} {}",
+            first.run_number, first.workflow_name
+        ))
+        .on_press(move || store::open_workspace_run(&id))
         .p(px(10.0))
         .rounded(px(9.0))
         .border_1()
         .border_color(move || {
             if is_selected() {
-                palette::nav_active_bg()
+                palette::card_selected_border()
             } else {
                 palette::border_color()
             }
         })
         .bg(move || {
-            if is_selected() {
-                palette::subtle_surface_bg()
+            if is_selected_bg() {
+                palette::card_selected_bg()
             } else {
                 palette::card_inset_bg()
             }
         })
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.85))
         .gap(px(4.0))
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     text(move || {
-                        store::run_by_id(id)
-                            .map(|r| format!("#{} {}", r.id, r.workflow_name))
-                            .unwrap_or_default()
+                        run.with(|run| format!("#{} {}", run.run_number, run.workflow_name))
                     })
+                    .flex_1()
+                    .min_w(px(0.0))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_primary()),
                 )
                 .child(
-                    text(move || {
-                        store::run_by_id(id)
-                            .map(|r| r.status.label())
-                            .unwrap_or_default()
-                    })
-                    .text_size(px(11.5))
-                    .text_color(palette::text_muted()),
+                    text(move || run.with(store::ProjectRun::status_label))
+                        .test_id(&format!("{test_id}-status"))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || run.with(|run| status_color(run.state))),
                 ),
         )
+        .child(when(
+            move || run.with(|run| !run.summary.is_empty()),
+            move || {
+                text(move || run.with(|run| run.summary.clone()))
+                    .text_size(px(11.5))
+                    .text_color(palette::text_secondary())
+            },
+        ))
         .child(
             text(move || {
-                store::run_by_id(id)
-                    .map(|r| r.task_prompt)
-                    .unwrap_or_default()
+                run.with(|run| {
+                    let timing = run.timing_label(current_unix_seconds());
+                    match run.usage_label() {
+                        Some(usage) => format!("{timing} · {usage}"),
+                        None => timing,
+                    }
+                })
             })
-            .text_size(px(11.5))
+            .text_size(px(11.0))
+            .tabular_nums()
             .text_color(palette::text_muted()),
         )
+}
+
+/// The color a run's status says itself in, as among a workflow's recent runs.
+fn status_color(state: RunExecutionState) -> AdaptiveColor {
+    match state {
+        RunExecutionState::Running | RunExecutionState::Paused => palette::link_blue(),
+        RunExecutionState::NeedsApproval => palette::workflow_now_amber(),
+        RunExecutionState::Succeeded => palette::success_text(),
+        RunExecutionState::Failed | RunExecutionState::Stopped => palette::destructive_text(),
+        RunExecutionState::Frozen
+        | RunExecutionState::NeedsSignIn
+        | RunExecutionState::TimedOut
+        | RunExecutionState::SettingsChanged
+        | RunExecutionState::MergeConflict => palette::pill_warning_text(),
+    }
 }
 
 fn run_inspector_panel() -> impl IntoElement {

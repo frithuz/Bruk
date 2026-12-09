@@ -7,7 +7,8 @@ use factory_module_api::commands::SelectedStep;
 use factory_runner::{
     GateDecision, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data, approval_gate_id,
 };
-use factory_types::AgentProviderId;
+use factory_storage::PersistedWorkflowRun;
+use factory_types::{AgentProviderId, ProjectId};
 use factory_workflows::{
     RunDetailTab, RunExecutionState, RunHold, RunStatusEvent, RunStepStatus,
     WorkflowEditorDocument, WorkflowRunViewData,
@@ -15,7 +16,7 @@ use factory_workflows::{
 use nsh_core::prelude::*;
 
 use crate::inbox::inbox;
-use crate::runs::hold::{held_runs, stop_held_run};
+use crate::runs::hold::{held_runs, open_held_run, stop_held_run};
 use crate::runs::registry::runner_registry;
 use crate::runs::spawn::resolve_runner_gate_by_id;
 use crate::shell::{ActiveView, Shell, set_status_message, shell};
@@ -128,6 +129,43 @@ impl RunViews {
             .active_runs
             .get(run_id)
             .map(|run| run.control.clone())
+    }
+
+    /// The view of run `run_id`, of the workflow `key` names, while it goes: its workflow's run
+    /// view while that shows it, else its view in the background.
+    pub(crate) fn live_view(
+        &self,
+        key: &(String, String),
+        run_id: &str,
+    ) -> Option<&WorkflowRunViewData> {
+        if self.workflow_run_slots.get(key).map(String::as_str) == Some(run_id) {
+            self.workflow_runs_detail.get(key)
+        } else {
+            self.background_run_views.get(run_id)
+        }
+    }
+
+    /// Shows `view`, run `run_id`'s, in its workflow's run view (`key`), in place of the run that
+    /// showed there. That run, while it's still going, keeps its view in the background, where
+    /// its events go on arriving.
+    pub(crate) fn show_run(
+        &mut self,
+        key: &(String, String),
+        run_id: &str,
+        view: WorkflowRunViewData,
+    ) {
+        if let Some(shown_id) = self
+            .workflow_run_slots
+            .insert(key.clone(), run_id.to_owned())
+            && shown_id != run_id
+            && let Some(shown) = self.workflow_runs_detail.remove(key)
+            && runner_registry()
+                .lock()
+                .is_ok_and(|reg| reg.active_runs.contains_key(&shown_id))
+        {
+            self.background_run_views.insert(shown_id, shown);
+        }
+        self.workflow_runs_detail.insert(key.clone(), view);
     }
 
     /// Puts a run that has just started in its workflow's run view. A run of the workflow that is
@@ -277,6 +315,118 @@ pub(crate) fn active_workflow_run_open_state() -> Option<RunExecutionState> {
 /// The step selected in the run view, as modules learn of it; `None` while it has no run.
 pub(crate) fn selected_run_step() -> Option<SelectedStep> {
     core().with(|core| run_views().with(|run_views| run_views.selected_run_step(core)))
+}
+
+/// What [`open_workflow_run_by_id`] opens.
+enum RunToOpen {
+    /// A run still going, of the workflow `key` names in project `project_id`.
+    Live {
+        project_id: ProjectId,
+        key: (String, String),
+        run_number: u32,
+    },
+    /// A run that ended, as SQLite saved it.
+    Saved(Box<PersistedWorkflowRun>),
+}
+
+/// Opens run `run_id` in the run view, whatever it is now. One still going comes forward with
+/// the view its events have kept up to date, whether its workflow's run view showed it or a newer
+/// run of the workflow had taken that over (`background_run_views`). One held before a step opens
+/// with what holds it and what gives it back ([`open_held_run`]). One that ended opens as SQLite
+/// saved it. Whatever run of the workflow the run view showed, while still going, keeps its view in
+/// the background, its events going there, so no run going is disturbed. A run there's no sign of
+/// leaves the run view as it was, and the status line says so.
+pub fn open_workflow_run_by_id(run_id: &str) {
+    if held_runs().with_untracked(|held| held.runs.contains_key(run_id)) {
+        open_held_run(run_id);
+        return;
+    }
+    let Some(run) = run_to_open(run_id) else {
+        set_status_message(format!("Run {run_id} isn't there any more"));
+        return;
+    };
+    batch(|| {
+        core().update(|core| {
+            shell().update(|shell| {
+                run_views().update(|views| {
+                    let (project_id, key) = match run {
+                        RunToOpen::Live {
+                            project_id,
+                            key,
+                            run_number,
+                        } => {
+                            if views.workflow_run_slots.get(&key).map(String::as_str)
+                                != Some(run_id)
+                            {
+                                let view = views
+                                    .background_run_views
+                                    .remove(run_id)
+                                    .unwrap_or_else(|| {
+                                        WorkflowRunViewData::starting(&key.0, &key.1, run_number)
+                                    });
+                                views.show_run(&key, run_id, view);
+                            }
+                            (project_id, key)
+                        }
+                        RunToOpen::Saved(saved) => {
+                            let PersistedWorkflowRun {
+                                project_id,
+                                project_name,
+                                workflow_name,
+                                view,
+                                ..
+                            } = *saved;
+                            let key = (project_name, workflow_name);
+                            views.show_run(&key, run_id, view);
+                            (project_id, key)
+                        }
+                    };
+                    views.workflow_run_selected_step = views
+                        .workflow_runs_detail
+                        .get(&key)
+                        .map_or(0, |view| view.active_step_index);
+                    views.active_workflow_run_key = key;
+                    views.workflow_run_tab = RunDetailTab::Output;
+                    core.selected_project = Some(project_id);
+                    shell.expanded_projects.insert(project_id);
+                    shell.active_view = ActiveView::WorkflowRun;
+                    shell.status_message = None;
+                })
+            })
+        })
+    });
+}
+
+/// Run `run_id`, to open: this Bruk's while it's still going (one process can hold more than one
+/// Bruk, as tests do), else as SQLite saved it.
+fn run_to_open(run_id: &str) -> Option<RunToOpen> {
+    core().with_untracked(|core| {
+        let live = runner_registry().lock().ok().and_then(|reg| {
+            let record = &reg
+                .active_runs
+                .get(run_id)
+                .filter(|run| run.record.started_in(core.db.as_ref()))?
+                .record;
+            Some(RunToOpen::Live {
+                project_id: record.project_id,
+                key: (record.project_name.clone(), record.workflow_name.clone()),
+                run_number: record.run_number,
+            })
+        });
+        live.or_else(|| {
+            let db = core.db.as_ref()?.lock().ok()?;
+            db.get_workflow_run_by_id(run_id)
+                .inspect_err(|err| {
+                    log::warn!(
+                        target: "bruk::storage",
+                        "db.get_workflow_run_failed run_id={run_id} err={err}"
+                    );
+                })
+                .ok()
+                .flatten()
+                .map(|saved| RunToOpen::Saved(Box::new(saved)))
+        })
+    })
 }
 
 pub fn active_workflow_run_key() -> (String, String) {

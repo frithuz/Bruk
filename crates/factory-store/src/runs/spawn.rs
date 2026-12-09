@@ -1200,6 +1200,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             );
                         }
                         s.dashboard.refresh_dashboard_dataset(s.core, s.chats);
+                        s.workspace.saved_run_changed(s.core, project_id);
 
                         if let Some(overview) = s.workflows.workflows_overviews.get_mut(&proj_name)
                             && let Some(entry) = overview.workflow_mut(&wf_id)

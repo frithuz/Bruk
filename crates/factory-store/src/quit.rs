@@ -105,12 +105,7 @@ fn stop_runs_for_quit() -> usize {
             .map(|(run_id, run)| {
                 let record = &run.record;
                 let key = (record.project_name.clone(), record.workflow_name.clone());
-                let view = if s.workflow_run_slots.get(&key) == Some(run_id) {
-                    s.workflow_runs_detail.get(&key)
-                } else {
-                    s.background_run_views.get(run_id)
-                };
-                let view = view.cloned().unwrap_or_else(|| {
+                let view = s.live_view(&key, run_id).cloned().unwrap_or_else(|| {
                     let mut view =
                         WorkflowRunViewData::empty(&record.project_name, &record.workflow_name);
                     view.run_number = record.run_number;

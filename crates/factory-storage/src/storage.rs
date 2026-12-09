@@ -129,6 +129,23 @@ pub struct WorkflowRunSummary {
     pub finished_at: Option<i64>,
 }
 
+/// One page of a project's runs, newest first, without their views
+/// ([`ProjectDatabase::list_workflow_run_summaries_for_project`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowRunSummaryPage {
+    /// The page's runs, newest first: at most as many as were asked for.
+    pub runs: Vec<WorkflowRunSummary>,
+    /// How many runs the project has saved in all, on every page.
+    pub total: usize,
+}
+
+/// The columns a [`WorkflowRunSummary`] is read from, in the order
+/// [`map_workflow_run_summary_row`] reads them: all but `view_json`.
+const WORKFLOW_RUN_SUMMARY_COLUMNS: &str =
+    "id, project_id, project_name, workflow_id, workflow_name, run_number, status, provider,
+     issue_number, branch_name, total_tokens, total_cost_micros, estimated_cost_micros,
+     cost_is_estimate, duration_ms, summary, started_at, finished_at, cost_unreported";
+
 const PREFERENCES_KEY: &str = "app_preferences";
 const SECRET_STORE_INSTANCE_ID_KEY: &str = "secret_store_instance_id";
 /// `InternalPurpose` of the OpenRouter API keys Bruk saved before OpenRouter was removed.
@@ -1349,44 +1366,77 @@ impl ProjectDatabase {
 
     /// Loads every persisted workflow run across projects, newest first, without its view.
     pub fn list_workflow_run_summaries(&self) -> Result<Vec<WorkflowRunSummary>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
-                    status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
-                    estimated_cost_micros, cost_is_estimate, duration_ms, summary, started_at,
-                    finished_at, cost_unreported
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {WORKFLOW_RUN_SUMMARY_COLUMNS}
              FROM workflow_runs
-             ORDER BY started_at DESC, run_number DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let status = parse_run_status(&id, &row.get::<_, String>(6)?);
-            Ok(WorkflowRunSummary {
-                id,
-                project_id: row.get::<_, i64>(1)? as ProjectId,
-                project_name: row.get(2)?,
-                workflow_id: row.get(3)?,
-                workflow_name: row.get(4)?,
-                run_number: row.get::<_, i64>(5)? as u32,
-                status,
-                provider: row.get(7)?,
-                issue_number: row.get::<_, Option<i64>>(8)?.map(|n| n as u32),
-                branch_name: row.get(9)?,
-                total_tokens: row.get::<_, i64>(10)? as u64,
-                total_cost_micros: row.get::<_, i64>(11)? as u64,
-                estimated_cost_micros: row.get::<_, i64>(12)?.max(0) as u64,
-                cost_is_estimate: row.get(13)?,
-                duration_ms: row.get::<_, i64>(14)? as u64,
-                summary: row.get(15)?,
-                started_at: row.get(16)?,
-                finished_at: row.get(17)?,
-                cost_unreported: row.get(18)?,
-            })
-        })?;
+             ORDER BY started_at DESC, run_number DESC"
+        ))?;
+        let rows = stmt.query_map([], map_workflow_run_summary_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Loads one page of project `project_id`'s runs, newest first, without their views: at most
+    /// `limit` of them, after the first `offset`, with how many it has in all. Read in that order
+    /// through `workflow_runs_by_project`, not a sort of every run.
+    pub fn list_workflow_run_summaries_for_project(
+        &self,
+        project_id: ProjectId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<WorkflowRunSummaryPage, StorageError> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM workflow_runs WHERE project_id = ?1",
+            params![project_id as i64],
+            |row| row.get(0),
+        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {WORKFLOW_RUN_SUMMARY_COLUMNS}
+             FROM workflow_runs
+             WHERE project_id = ?1
+             ORDER BY started_at DESC, run_number DESC
+             LIMIT ?2 OFFSET ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                project_id as i64,
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                i64::try_from(offset).unwrap_or(i64::MAX)
+            ],
+            map_workflow_run_summary_row,
+        )?;
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(row?);
+        }
+        Ok(WorkflowRunSummaryPage {
+            runs,
+            total: usize::try_from(total).unwrap_or(0),
+        })
+    }
+
+    /// Loads run `run_id`'s record, its view with it, to open a run that ended; `None` when
+    /// SQLite has no run of that id.
+    pub fn get_workflow_run_by_id(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<PersistedWorkflowRun>, StorageError> {
+        let run = self
+            .conn
+            .query_row(
+                "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
+                        status, provider, issue_number, branch_name, total_tokens,
+                        total_cost_micros, duration_ms, summary, view_json, started_at, finished_at
+                 FROM workflow_runs
+                 WHERE id = ?1",
+                params![run_id],
+                map_workflow_run_row,
+            )
+            .optional()?;
+        Ok(run)
     }
 
     /// Loads persisted workflow runs for one project, newest first.
@@ -2985,6 +3035,33 @@ fn map_workflow_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWo
     })
 }
 
+/// A run's summary from its row's [`WORKFLOW_RUN_SUMMARY_COLUMNS`].
+fn map_workflow_run_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunSummary> {
+    let id: String = row.get(0)?;
+    let status = parse_run_status(&id, &row.get::<_, String>(6)?);
+    Ok(WorkflowRunSummary {
+        id,
+        project_id: row.get::<_, i64>(1)? as ProjectId,
+        project_name: row.get(2)?,
+        workflow_id: row.get(3)?,
+        workflow_name: row.get(4)?,
+        run_number: row.get::<_, i64>(5)? as u32,
+        status,
+        provider: row.get(7)?,
+        issue_number: row.get::<_, Option<i64>>(8)?.map(|n| n as u32),
+        branch_name: row.get(9)?,
+        total_tokens: row.get::<_, i64>(10)? as u64,
+        total_cost_micros: row.get::<_, i64>(11)? as u64,
+        estimated_cost_micros: row.get::<_, i64>(12)?.max(0) as u64,
+        cost_is_estimate: row.get(13)?,
+        duration_ms: row.get::<_, i64>(14)? as u64,
+        summary: row.get(15)?,
+        started_at: row.get(16)?,
+        finished_at: row.get(17)?,
+        cost_unreported: row.get(18)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -4454,6 +4531,100 @@ mod tests {
             .execute("UPDATE workflow_runs SET view_json = 'not json'", [])
             .unwrap();
         assert_eq!(db.list_workflow_run_summaries().unwrap(), expected);
+    }
+
+    /// A project's runs come a page at a time, newest first, without their views, with how many
+    /// it has in all, read through its index rather than a sort (BRUK-221).
+    #[test]
+    fn a_projects_runs_list_a_page_at_a_time_without_reading_their_views() {
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let api = db.register_project("api", "/work/api", "main", "").unwrap();
+        let web = db.register_project("web", "/work/web", "main", "").unwrap();
+        let docs = db
+            .register_project("docs", "/work/docs", "main", "")
+            .unwrap();
+        // Five runs of api, the last two started in the same second, and a later one of web.
+        for (run_number, started_at) in [(1, 10), (2, 20), (3, 30), (4, 40), (5, 40)] {
+            db.save_workflow_run(&PersistedWorkflowRun {
+                run_number,
+                started_at,
+                ..run_record(&format!("api-{run_number}"), &api)
+            })
+            .unwrap();
+        }
+        db.save_workflow_run(&PersistedWorkflowRun {
+            started_at: 50,
+            ..run_record("web-1", &web)
+        })
+        .unwrap();
+        let page = |limit, offset| {
+            db.list_workflow_run_summaries_for_project(api.id, limit, offset)
+                .unwrap()
+        };
+        let ids = |page: &WorkflowRunSummaryPage| -> Vec<String> {
+            page.runs.iter().map(|run| run.id.clone()).collect()
+        };
+
+        let first = page(2, 0);
+        assert_eq!(ids(&first), ["api-5", "api-4"]);
+        assert_eq!(first.total, 5);
+        assert_eq!(ids(&page(2, 2)), ["api-3", "api-2"]);
+        let last = page(2, 4);
+        assert_eq!(ids(&last), ["api-1"]);
+        assert_eq!(last.total, 5);
+        assert_eq!(
+            page(2, 6),
+            WorkflowRunSummaryPage {
+                runs: Vec::new(),
+                total: 5
+            }
+        );
+        assert_eq!(
+            db.list_workflow_run_summaries_for_project(docs.id, 20, 0)
+                .unwrap(),
+            WorkflowRunSummaryPage::default()
+        );
+
+        // Each says what its record says, without its view, which isn't read at all.
+        let expected: Vec<WorkflowRunSummary> = db
+            .list_workflow_runs_for_project(api.id)
+            .unwrap()
+            .iter()
+            .map(PersistedWorkflowRun::to_summary)
+            .collect();
+        assert_eq!(page(20, 0).runs, expected);
+        db.conn
+            .execute("UPDATE workflow_runs SET view_json = 'not json'", [])
+            .unwrap();
+        assert_eq!(page(20, 0).runs, expected);
+
+        let plan = query_plan(
+            &db,
+            "SELECT id FROM workflow_runs WHERE project_id = 1
+             ORDER BY started_at DESC, run_number DESC LIMIT 20 OFFSET 20",
+        );
+        assert!(plan.contains("workflow_runs_by_project"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    /// A run that ended opens from its record, its view with it (BRUK-221); a run SQLite doesn't
+    /// have is none.
+    #[test]
+    fn a_run_is_read_back_by_its_id_with_its_view() {
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        let mut run = run_record("run-7", &project);
+        run.run_number = 7;
+        run.issue_number = Some(12);
+        run.branch_name = "agent/issue-12".to_owned();
+        run.view.run_number = 7;
+        run.view.subtitle = "Completed 'Fix issue' (1 step)".to_owned();
+        db.save_workflow_run(&run).unwrap();
+        db.save_workflow_run(&run_record("run-1", &project))
+            .unwrap();
+
+        assert_eq!(db.get_workflow_run_by_id("run-7").unwrap(), Some(run));
+        assert_eq!(db.get_workflow_run_by_id("run-8").unwrap(), None);
     }
 
     /// A run held before a step keeps what it goes on from (BRUK-105) until it is saved in any

@@ -22,7 +22,7 @@ use crate::shell::{
 };
 use crate::state::{AppStateMut, Core, core, update_app_state};
 use crate::work_queue::queues;
-use crate::workspace::workspace;
+use crate::workspace::{follow_selected_project, workspace};
 
 /// The Register Project page: the forms that clone a repository or create a new one, and what went
 /// wrong registering one.
@@ -182,8 +182,7 @@ pub fn select_project(id: ProjectId) {
                         core.selected_project = Some(id);
                         shell.expanded_projects.insert(id);
                         shell.active_view = ActiveView::Workspace;
-                        workspace.selected_run =
-                            core.factory.runs_for_project(id).first().map(|run| run.id);
+                        follow_selected_project(core, workspace);
                         queues.sync_selected_issue_for_active_project(core);
                         shell.status_message = None;
                     })
@@ -332,7 +331,8 @@ impl AppStateMut<'_> {
                     .insert(saved_name.clone(), initial_settings);
                 self.core.selected_project = Some(id);
                 self.shell.expanded_projects.insert(id);
-                self.workspace.selected_run = None;
+                self.workspace
+                    .follow_selected_project(self.core, self.run_views, self.held);
                 self.workspace.run_open = false;
                 self.queues.work_queue_selected_issue = None;
                 self.workflows.workflows_selected_id = None;
@@ -507,10 +507,8 @@ pub fn remove_project(id: ProjectId) {
         if s.core.selected_project == Some(id) {
             s.core.selected_project = s.core.factory.projects().first().map(|p| p.id);
             s.workspace.run_open = false;
-            s.workspace.selected_run = s
-                .core
-                .selected_project
-                .and_then(|pid| s.core.factory.runs_for_project(pid).first().map(|r| r.id));
+            s.workspace
+                .follow_selected_project(s.core, s.run_views, s.held);
         }
         s.forms.registration_error = None;
         if let Some(name) = project_name {

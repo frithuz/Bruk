@@ -239,15 +239,16 @@ pub use runs::hold::{
     keep_held_run_lane_version, keep_held_run_settings, open_held_run, restart_held_run_fresh,
     resume_held_run, stop_held_run, undo_held_run_settings, watch_run_access,
 };
+pub use runs::project_runs::{ProjectRun, ProjectRunKind};
 pub use runs::view::{
     RunStartGate, StartGateReason, active_run_start_gate, active_workflow_run,
     active_workflow_run_key, active_workflow_run_state, approve_selected_workflow_run_review_gate,
     approve_workflow_run_review_gate, choose_at_workflow_run_review_gate, edit_active_workflow,
-    select_workflow_run_step, set_workflow_run_tab, start_run_step_without_mcp_server,
-    start_run_step_without_mcp_servers, steer_workflow_run_step, stop_workflow_run,
-    toggle_pause_workflow_run, toggle_workflow_run_inspector, try_run_step_again,
-    workflow_run_inspector_visible, workflow_run_selected_step, workflow_run_tab,
-    workflow_run_waiting_review_steps,
+    open_workflow_run_by_id, select_workflow_run_step, set_workflow_run_tab,
+    start_run_step_without_mcp_server, start_run_step_without_mcp_servers, steer_workflow_run_step,
+    stop_workflow_run, toggle_pause_workflow_run, toggle_workflow_run_inspector,
+    try_run_step_again, workflow_run_inspector_visible, workflow_run_selected_step,
+    workflow_run_tab, workflow_run_waiting_review_steps,
 };
 pub use secrets::edit::{
     create_app_keychain_secret, create_app_manager_secret, create_credential,
@@ -342,8 +343,8 @@ pub use workflows_overview::{
 };
 pub use workspace::{
     WorkspaceWorkflow, WorkspaceWorkflows, advance_selected_run, approve_selected_run_step,
-    cancel_selected_run, close_workspace_run_form, open_workspace_run_form, run_by_id,
-    run_ids_for_selected_project, select_run, select_workspace_workflow, selected_run,
-    selected_run_id, workspace_run_open, workspace_workflows,
+    cancel_selected_run, close_workspace_run_form, open_workspace_run, open_workspace_run_form,
+    select_workspace_workflow, selected_run, selected_workspace_run_id, workspace_run_open,
+    workspace_runs, workspace_workflows,
 };
 pub use workspace_read::watch_window_for_module_views;

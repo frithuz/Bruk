@@ -966,21 +966,7 @@ pub fn open_held_run(run_id: &str) {
             shell().update(|shell| {
                 run_views().update(|views| {
                     // A run of the workflow still going keeps its view, in the background.
-                    if let Some(shown_id) = views.workflow_run_slots.get(&key).cloned()
-                        && shown_id != run.saved.id
-                        && let Some(shown) = views.workflow_runs_detail.remove(&key)
-                        && runner_registry()
-                            .lock()
-                            .is_ok_and(|reg| reg.active_runs.contains_key(&shown_id))
-                    {
-                        views.background_run_views.insert(shown_id, shown);
-                    }
-                    views
-                        .workflow_run_slots
-                        .insert(key.clone(), run.saved.id.clone());
-                    views
-                        .workflow_runs_detail
-                        .insert(key.clone(), run.saved.view.clone());
+                    views.show_run(&key, &run.saved.id, run.saved.view.clone());
                     views.active_workflow_run_key = key.clone();
                     views.workflow_run_selected_step = run.record.before_step.index;
                     views.workflow_run_tab = factory_workflows::RunDetailTab::Output;
@@ -1310,6 +1296,7 @@ fn end_held_run(
             );
         }
         s.held.runs.remove(&run_id);
+        s.workspace.saved_run_changed(s.core, saved.project_id);
         s.run_views
             .replace_shown_run(&key, saved.run_number, &saved.view);
         closed = s.inbox.settle_held_run(&run_id, outcome);

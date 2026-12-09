@@ -4,6 +4,7 @@ pub(crate) mod cleanup;
 pub(crate) mod held_back;
 pub(crate) mod history;
 pub(crate) mod hold;
+pub(crate) mod project_runs;
 pub(crate) mod registry;
 pub(crate) mod spawn;
 pub(crate) mod view;

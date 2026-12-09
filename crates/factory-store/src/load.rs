@@ -903,6 +903,8 @@ impl AppState {
         };
         app.inbox.file_agents_moved_notice(&app.core);
         file_held_run_items(&mut app.inbox, &app.held);
+        app.workspace
+            .follow_selected_project(&app.core, &app.run_views, &app.held);
         file_auto_start_off_items(&mut app.inbox, &app.settings);
         for (project_name, problem) in startup_secret_problems {
             let _ = app.inbox.file_secret_problem(

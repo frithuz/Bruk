@@ -5,30 +5,41 @@
 //! workflow switched off in Project Settings › Workflows, or held back from new runs (BRUK-106),
 //! says so there and starts no run. The workflow picked there is kept for each project, and a run
 //! of it starts from Run…, the form its inputs make, as on the Workflows page.
+//!
+//! Beside them it lists the project's runs (BRUK-221): those still going, those held before a step
+//! and its latest saved ones, each once, newest first, each changing as its run does. Pressing one
+//! opens it in the run view, whatever it is.
 
 use std::collections::BTreeMap;
 
-use factory_types::{RunId, RunStatus, WorkflowRun};
+use factory_types::{ProjectId, RunStatus, WorkflowRun};
 use factory_workflows::{DryRunExecutor, UnloadedDefinition, WorkflowOverviewEntry};
 use nsh_core::prelude::*;
 
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::run_form::{entry_switched_off, reset_run_form, run_form};
 use crate::runs::held_back::{WorkflowHold, project_workflow_hold};
+use crate::runs::hold::{HeldRuns, held_runs};
+use crate::runs::project_runs::{ProjectRun, SavedRuns, project_runs};
 use crate::runs::spawn::switched_off_message;
+use crate::runs::view::{RunViews, open_workflow_run_by_id, run_views};
 use crate::shell::shell;
 use crate::state::{Core, core};
 use crate::workflows_overview::{Workflows, workflows};
 
 /// The project workspace: the workflow picked on it for each project, whether Run… is open, and
-/// the run selected in it.
+/// the runs it lists and the one selected.
 #[derive(Clone, Default)]
 pub(crate) struct Workspace {
     /// The id of the workflow picked on each project's Workspace page, by project name.
     pub(crate) selected_workflows: BTreeMap<String, String>,
     /// Whether Run… is open on the Workspace page, for the selected project's selected workflow.
     pub(crate) run_open: bool,
-    pub(crate) selected_run: Option<RunId>,
+    /// The id of the run selected among the selected project's runs.
+    pub(crate) selected_run: Option<String>,
+    /// The selected project's latest saved runs, which its runs are listed with: read again as its
+    /// Workspace page opens, and as one of its runs is saved.
+    pub(crate) saved_runs: SavedRuns,
 }
 
 /// The signal that holds [`Workspace`]: what reads it draws again when it changes, and only then.
@@ -37,6 +48,47 @@ pub(crate) fn workspace() -> Signal<Workspace> {
 }
 
 impl Workspace {
+    /// The selected project's runs, as its Workspace page lists them ([`project_runs`]).
+    pub(crate) fn runs(&self, core: &Core, views: &RunViews, held: &HeldRuns) -> Vec<ProjectRun> {
+        let Some(project_id) = core.selected_project else {
+            return Vec::new();
+        };
+        project_runs(
+            core,
+            views,
+            held,
+            self.saved_runs.of(project_id),
+            project_id,
+        )
+    }
+
+    /// Reads the selected project's latest saved runs again, as its Workspace page opens. The run
+    /// selected stays while it's one of the project's runs; otherwise its newest is selected.
+    pub(crate) fn follow_selected_project(
+        &mut self,
+        core: &Core,
+        views: &RunViews,
+        held: &HeldRuns,
+    ) {
+        self.saved_runs = SavedRuns::load(core, core.selected_project);
+        let runs = self.runs(core, views, held);
+        let listed = self
+            .selected_run
+            .as_ref()
+            .is_some_and(|id| runs.iter().any(|run| &run.id == id));
+        if !listed {
+            self.selected_run = runs.first().map(|run| run.id.clone());
+        }
+    }
+
+    /// Reads project `project_id`'s latest saved runs again when they are the ones kept: one of
+    /// its runs has just been saved, as it ended or was held.
+    pub(crate) fn saved_run_changed(&mut self, core: &Core, project_id: ProjectId) {
+        if self.saved_runs.project_id == Some(project_id) {
+            self.saved_runs = SavedRuns::load(core, Some(project_id));
+        }
+    }
+
     /// The workflow selected on project `project`'s Workspace page among its `workflows`: the
     /// one picked there while the project still has it, else the first that can start a run, else
     /// the first.
@@ -250,97 +302,83 @@ pub fn close_workspace_run_form() {
     workspace().update(|workspace| workspace.run_open = false);
 }
 
-pub fn run_ids_for_selected_project() -> Vec<RunId> {
-    core().with(|s| {
-        let Some(project_id) = s.selected_project else {
-            return Vec::new();
-        };
-        s.factory
-            .runs_for_project(project_id)
-            .into_iter()
-            .map(|run| run.id)
-            .collect()
-    })
+/// Reads the selected project's runs again as its Workspace page opens
+/// ([`Workspace::follow_selected_project`]), from those going and held as they are.
+pub(crate) fn follow_selected_project(core: &Core, workspace: &mut Workspace) {
+    run_views().with_untracked(|views| {
+        held_runs().with_untracked(|held| workspace.follow_selected_project(core, views, held))
+    });
 }
 
-pub fn run_by_id(id: RunId) -> Option<WorkflowRun> {
-    core().with(|s| s.factory.run(id).cloned())
-}
-
-pub fn selected_run_id() -> Option<RunId> {
-    workspace().with(|s| s.selected_run)
-}
-
-pub fn selected_run() -> Option<WorkflowRun> {
+/// The selected project's runs, for its Workspace page: those still going, those held before a
+/// step and its latest saved ones, each once, newest first, each as its run is now.
+pub fn workspace_runs() -> Vec<ProjectRun> {
     core().with(|core| {
-        workspace().with(|workspace| {
-            workspace
-                .selected_run
-                .and_then(|id| core.factory.run(id).cloned())
+        run_views().with(|views| {
+            held_runs().with(|held| workspace().with(|workspace| workspace.runs(core, views, held)))
         })
     })
 }
 
-pub fn select_run(id: RunId) {
-    workspace().update(|s| {
-        s.selected_run = Some(id);
-    });
+/// The id of the run selected on the Workspace page.
+pub fn selected_workspace_run_id() -> Option<String> {
+    workspace().with(|workspace| workspace.selected_run.clone())
+}
+
+/// Selects run `run_id` on the Workspace page and opens it in the run view
+/// ([`open_workflow_run_by_id`]).
+pub fn open_workspace_run(run_id: &str) {
+    workspace().update(|workspace| workspace.selected_run = Some(run_id.to_owned()));
+    open_workflow_run_by_id(run_id);
+}
+
+/// The dry-run engine's run the Workspace page's inspector shows. The page lists and selects real
+/// runs now ([`selected_workspace_run_id`]), which that engine doesn't hold, so there is none:
+/// the inspector and the Run menu go over to real runs in BRUK-222.
+pub fn selected_run() -> Option<WorkflowRun> {
+    None
 }
 
 pub fn advance_selected_run() {
+    let Some(run_id) = selected_run().map(|run| run.id) else {
+        return;
+    };
     batch(|| {
         core().update(|core| {
-            shell().update(|shell| {
-                workspace().with_untracked(|workspace| {
-                    let Some(run_id) = workspace.selected_run else {
-                        return;
-                    };
-                    match core.factory.advance_run(run_id, &DryRunExecutor) {
-                        Ok(run) => {
-                            shell.status_message =
-                                Some(format!("Run #{} is now {}", run.id, run.status.label()));
-                        }
-                        Err(err) => {
-                            shell.status_message = Some(err.to_string());
-                        }
+            shell().update(
+                |shell| match core.factory.advance_run(run_id, &DryRunExecutor) {
+                    Ok(run) => {
+                        shell.status_message =
+                            Some(format!("Run #{} is now {}", run.id, run.status.label()));
                     }
-                })
-            })
+                    Err(err) => {
+                        shell.status_message = Some(err.to_string());
+                    }
+                },
+            )
         })
     });
 }
 
 pub fn approve_selected_run_step() {
-    let is_waiting = core().with_untracked(|core| {
-        workspace().with_untracked(|workspace| {
-            workspace
-                .selected_run
-                .and_then(|id| core.factory.run(id))
-                .is_some_and(|run| run.status == RunStatus::WaitingForApproval)
-        })
-    });
-    if is_waiting {
+    if selected_run().is_some_and(|run| run.status == RunStatus::WaitingForApproval) {
         advance_selected_run();
     }
 }
 
 pub fn cancel_selected_run() {
+    let Some(run_id) = selected_run().map(|run| run.id) else {
+        return;
+    };
     batch(|| {
         core().update(|core| {
-            shell().update(|shell| {
-                workspace().with_untracked(|workspace| {
-                    let Some(run_id) = workspace.selected_run else {
-                        return;
-                    };
-                    match core.factory.cancel_run(run_id) {
-                        Ok(run) => {
-                            shell.status_message = Some(format!("Cancelled run #{}", run.id));
-                        }
-                        Err(err) => {
-                            shell.status_message = Some(err.to_string());
-                        }
-                    }
-                })
+            shell().update(|shell| match core.factory.cancel_run(run_id) {
+                Ok(run) => {
+                    shell.status_message = Some(format!("Cancelled run #{}", run.id));
+                }
+                Err(err) => {
+                    shell.status_message = Some(err.to_string());
+                }
             })
         })
     });

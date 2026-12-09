@@ -18,7 +18,7 @@ use crate::projects::project_forms;
 use crate::runs::view::run_views;
 use crate::state::core;
 use crate::work_queue::queues;
-use crate::workspace::workspace;
+use crate::workspace::{follow_selected_project, workspace};
 
 /// The main window around the pages: which page shows, the sidebar, the menu bar popover, the
 /// status line, and first-launch setup.
@@ -212,10 +212,13 @@ pub fn open_workspace() {
     batch(|| {
         core().update(|core| {
             shell().update(|shell| {
-                if core.selected_project.is_none() {
-                    core.selected_project = core.factory.projects().first().map(|p| p.id);
-                }
-                shell.active_view = ActiveView::Workspace;
+                workspace().update(|workspace| {
+                    if core.selected_project.is_none() {
+                        core.selected_project = core.factory.projects().first().map(|p| p.id);
+                    }
+                    shell.active_view = ActiveView::Workspace;
+                    follow_selected_project(core, workspace);
+                })
             })
         })
     });
@@ -318,11 +321,7 @@ pub fn open_run_history_for_project(project_id: ProjectId) {
                     core.selected_project = Some(project_id);
                     shell.expanded_projects.insert(project_id);
                     shell.active_view = ActiveView::Workspace;
-                    workspace.selected_run = core
-                        .factory
-                        .runs_for_project(project_id)
-                        .first()
-                        .map(|run| run.id);
+                    follow_selected_project(core, workspace);
                     shell.status_message = None;
                 })
             })

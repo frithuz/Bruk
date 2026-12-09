@@ -4036,6 +4036,469 @@ fn the_active_runs_state_is_its_views_without_copying_it() {
     same(&s);
 }
 
+/// Run `run_number` of web's workflow Fix in `project`, as SQLite saves it once it ended
+/// `status`, having started at `started_at` and taken 1:12.
+fn ended_fix_run(
+    id: &str,
+    project: &Project,
+    run_number: u32,
+    status: RunExecutionState,
+    started_at: i64,
+) -> PersistedWorkflowRun {
+    let mut view = WorkflowRunViewData::empty(&project.name, "Fix");
+    view.run_number = run_number;
+    view.execution_state = status;
+    PersistedWorkflowRun {
+        id: id.to_owned(),
+        project_id: project.id,
+        project_name: project.name.clone(),
+        workflow_id: "fix".to_owned(),
+        workflow_name: "Fix".to_owned(),
+        run_number,
+        status,
+        provider: "Claude".to_owned(),
+        issue_number: None,
+        branch_name: String::new(),
+        total_tokens: 1_200,
+        total_cost_micros: 840_000,
+        duration_ms: 72_000,
+        summary: format!("Run #{run_number} ended {}", status.label()),
+        view,
+        started_at,
+        finished_at: Some(started_at + 72),
+    }
+}
+
+/// What a run of Fix held before its step Plan, which Claude runs, keeps.
+fn held_before_plan() -> factory_workflows::HeldRunRecord {
+    use factory_workflows::{AgentStepRef, HeldRunRecord, HeldStep, StepAgent};
+
+    HeldRunRecord {
+        task: "Fix".to_owned(),
+        issue_number: None,
+        inputs: BTreeMap::new(),
+        workflow: workflow_from(
+            "id: fix
+name: Fix
+steps:
+  - kind: shell_command
+    id: plan
+    name: Plan
+    command: \"true\"\n",
+        ),
+        before_step: HeldStep {
+            index: 0,
+            title: "Plan".to_owned(),
+            path: factory_workflows::NodePath::new().child("plan"),
+        },
+        ahead: vec![AgentStepRef {
+            step_id: "plan".to_owned(),
+            title: "Plan".to_owned(),
+            agent: StepAgent {
+                provider: AgentProviderId::from_static("claude"),
+                model: None,
+            },
+        }],
+        resume: None,
+        quiet_secs: None,
+        quiet_subagents: Vec::new(),
+        signed_out: false,
+        moved: None,
+        settings_changed: false,
+        merge_conflict: None,
+    }
+}
+
+/// Run `run_number` of `project`'s workflow Fix, still going in the Bruk whose database is `db`
+/// since `started_at`.
+fn going_fix_run(
+    db: Option<Arc<Mutex<ProjectDatabase>>>,
+    project: &Project,
+    run_number: u32,
+    started_at: i64,
+) -> ActiveRun {
+    ActiveRun {
+        control: RunControlHandle::new(),
+        record: ActiveRunRecord {
+            db,
+            project_id: project.id,
+            project_name: project.name.clone(),
+            workflow_id: "fix".to_owned(),
+            workflow_name: "Fix".to_owned(),
+            run_number,
+            issue_number: None,
+            default_provider: "Claude".to_owned(),
+            started_at,
+            started: std::time::Instant::now(),
+            earlier_ms: 0,
+            tokens: 0,
+        },
+        access: factory_runner::RunAccess::new(),
+        agents: Vec::new(),
+    }
+}
+
+/// A project's runs list those still going, those held before a step and its latest saved
+/// ones, each once and as it is now, newest first, and no other project's or other Bruk's. The
+/// Workspace page selects the newest, keeps a run selected while it's listed, and reads the saved
+/// ones again as one of them is saved (BRUK-221).
+#[test]
+fn a_projects_runs_are_listed_once_whether_going_held_or_saved() {
+    use crate::runs::project_runs::{ProjectRunKind, SavedRuns, project_runs};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let web = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let api = db
+        .register_project("api", temp.path().join("api"), "main", "")
+        .unwrap();
+    // #1 ended, #2 is held before its step Plan, and #3, saved as it was held, goes on now.
+    for (id, number, status, started_at) in [
+        ("run-list-1", 1, RunExecutionState::Succeeded, 10),
+        ("run-list-2", 2, RunExecutionState::Frozen, 20),
+        ("run-list-3", 3, RunExecutionState::Frozen, 30),
+    ] {
+        db.save_workflow_run(&ended_fix_run(id, &web, number, status, started_at))
+            .unwrap();
+    }
+    db.save_workflow_run_hold("run-list-2", Some(&held_before_plan()))
+        .unwrap();
+    db.save_workflow_run(&ended_fix_run(
+        "run-list-api",
+        &api,
+        1,
+        RunExecutionState::Succeeded,
+        50,
+    ))
+    .unwrap();
+    drop(db);
+    let mut s = state_for(&db_path);
+    assert!(s.held.runs.contains_key("run-list-2"));
+
+    // #3 waits at a gate in the background; #4 has just started in Fix's run view. A run of
+    // another Bruk's project with web's id isn't this Bruk's.
+    let fix = ("web".to_owned(), "Fix".to_owned());
+    let mut waiting = WorkflowRunViewData::starting("web", "Fix", 3);
+    waiting.execution_state = RunExecutionState::NeedsApproval;
+    waiting.subtitle = "Running on agent/fix-3".to_owned();
+    waiting.usage.tokens = 3_000;
+    s.run_views
+        .background_run_views
+        .insert("run-list-3".to_owned(), waiting);
+    s.run_views.give_started_run_its_view(
+        &mut s.shell,
+        &fix,
+        "run-list-4",
+        WorkflowRunViewData::starting("web", "Fix", 4),
+        false,
+    );
+    let other_db = ProjectDatabase::open(temp.path().join("other.db")).unwrap();
+    let going = [
+        ("run-list-3", going_fix_run(s.core.db.clone(), &web, 3, 30)),
+        ("run-list-4", going_fix_run(s.core.db.clone(), &web, 4, 40)),
+        (
+            "run-list-theirs",
+            going_fix_run(Some(Arc::new(Mutex::new(other_db))), &web, 9, 90),
+        ),
+    ];
+    {
+        let mut reg = runner_registry().lock().unwrap();
+        for (id, run) in &going {
+            reg.active_runs.insert((*id).to_owned(), run.clone());
+        }
+    }
+    let saved = SavedRuns::load(&s.core, Some(web.id));
+    let runs = project_runs(&s.core, &s.run_views, &s.held, saved.of(web.id), web.id);
+    let not_saved_for = project_runs(&s.core, &s.run_views, &s.held, saved.of(api.id), api.id);
+    s.core.selected_project = Some(web.id);
+    s.workspace.selected_run = None;
+    s.workspace
+        .follow_selected_project(&s.core, &s.run_views, &s.held);
+    let newest = s.workspace.selected_run.clone();
+    s.workspace.selected_run = Some("run-list-1".to_owned());
+    s.workspace
+        .follow_selected_project(&s.core, &s.run_views, &s.held);
+    let kept = s.workspace.selected_run.clone();
+    s.core.selected_project = Some(api.id);
+    s.workspace
+        .follow_selected_project(&s.core, &s.run_views, &s.held);
+    let on_api = s.workspace.selected_run.clone();
+    {
+        let mut reg = runner_registry().lock().unwrap();
+        for (id, _) in &going {
+            reg.active_runs.remove(*id);
+        }
+    }
+
+    let listed: Vec<(&str, ProjectRunKind, &str)> = runs
+        .iter()
+        .map(|run| (run.id.as_str(), run.kind, run.status_label()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("run-list-4", ProjectRunKind::Live, "Running"),
+            ("run-list-3", ProjectRunKind::Live, "Needs approval"),
+            ("run-list-2", ProjectRunKind::Held, "Frozen"),
+            ("run-list-1", ProjectRunKind::Saved, "Done"),
+        ]
+    );
+    // Each says what it is doing or did, when it started and how long it took, and what it used.
+    let waiting = &runs[1];
+    assert_eq!(waiting.summary, "Running on agent/fix-3");
+    assert_eq!(waiting.timing_label(30 + 300), "Started 5 min ago");
+    assert_eq!(waiting.usage_label().as_deref(), Some("3K tokens"));
+    assert_eq!(runs[0].usage_label(), None);
+    let held = &runs[2];
+    assert_eq!(held.summary, "Run #2 ended Frozen");
+    assert_eq!(held.timing_label(20), "Started just now · took 1:12");
+    let ended = &runs[3];
+    assert_eq!(
+        ended.timing_label(10 + 2 * 86_400),
+        "Started 2 days ago · took 1:12"
+    );
+    assert_eq!(
+        ended.usage_label().as_deref(),
+        Some("1K tokens · Cost $0.84")
+    );
+    // Another project's saved runs aren't web's to list.
+    assert_eq!(
+        not_saved_for
+            .iter()
+            .map(|run| run.id.as_str())
+            .collect::<Vec<_>>(),
+        Vec::<&str>::new()
+    );
+
+    assert_eq!(newest.as_deref(), Some("run-list-4"));
+    assert_eq!(kept.as_deref(), Some("run-list-1"));
+    assert_eq!(on_api.as_deref(), Some("run-list-api"));
+
+    // A run of api saved as it ends is read again; one of web, whose runs aren't listed now,
+    // isn't.
+    let db = s.core.db.clone().unwrap();
+    db.lock()
+        .unwrap()
+        .save_workflow_run(&ended_fix_run(
+            "run-list-api-2",
+            &api,
+            2,
+            RunExecutionState::Failed,
+            60,
+        ))
+        .unwrap();
+    db.lock()
+        .unwrap()
+        .save_workflow_run(&ended_fix_run(
+            "run-list-5",
+            &web,
+            5,
+            RunExecutionState::Failed,
+            70,
+        ))
+        .unwrap();
+    s.workspace.saved_run_changed(&s.core, web.id);
+    assert_eq!(s.workspace.saved_runs.runs.len(), 1);
+    s.workspace.saved_run_changed(&s.core, api.id);
+    let ids: Vec<&str> = s
+        .workspace
+        .saved_runs
+        .runs
+        .iter()
+        .map(|run| run.id.as_str())
+        .collect();
+    assert_eq!(ids, ["run-list-api-2", "run-list-api"]);
+
+    // Demo Mode's sample projects have no runs.
+    s.core.using_sample_projects = true;
+    assert!(project_runs(&s.core, &s.run_views, &s.held, saved.of(web.id), web.id).is_empty());
+}
+
+/// Any run opens in the run view by its id (BRUK-221). One going in the background comes forward
+/// with the view its events kept, and the run its workflow's view showed goes on in the
+/// background, its events going there. A held one opens with what holds it; one that ended, as
+/// SQLite saved it. A run there's no sign of leaves the run view as it was.
+#[test]
+fn any_run_opens_by_its_id_wherever_it_is() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let web = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    db.save_workflow_run(&ended_fix_run(
+        "run-open-1",
+        &web,
+        1,
+        RunExecutionState::Succeeded,
+        10,
+    ))
+    .unwrap();
+    db.save_workflow_run(&ended_fix_run(
+        "run-open-2",
+        &web,
+        2,
+        RunExecutionState::Frozen,
+        20,
+    ))
+    .unwrap();
+    db.save_workflow_run_hold("run-open-2", Some(&held_before_plan()))
+        .unwrap();
+    drop(db);
+    let mut state = state_for(&db_path);
+    // #3 shows in Fix's run view, and #4, a newer run of it, goes on in the background.
+    let fix = ("web".to_owned(), "Fix".to_owned());
+    state
+        .run_views
+        .workflow_run_slots
+        .insert(fix.clone(), "run-open-3".to_owned());
+    state
+        .run_views
+        .workflow_runs_detail
+        .insert(fix.clone(), WorkflowRunViewData::starting("web", "Fix", 3));
+    state.run_views.background_run_views.insert(
+        "run-open-4".to_owned(),
+        WorkflowRunViewData::starting("web", "Fix", 4),
+    );
+    state.shell.active_view = ActiveView::Workspace;
+    let going = [
+        (
+            "run-open-3",
+            going_fix_run(state.core.db.clone(), &web, 3, 30),
+        ),
+        (
+            "run-open-4",
+            going_fix_run(state.core.db.clone(), &web, 4, 40),
+        ),
+    ];
+    {
+        let mut reg = runner_registry().lock().unwrap();
+        for (id, run) in &going {
+            reg.active_runs.insert((*id).to_owned(), run.clone());
+        }
+    }
+    update_app_state(|s| s.set(state));
+    let views = || crate::runs::view::run_views().with_untracked(Clone::clone);
+    let shown = || {
+        let views = views();
+        (
+            views.workflow_run_slots.get(&fix).cloned(),
+            views
+                .workflow_runs_detail
+                .get(&fix)
+                .map(|view| view.run_number),
+        )
+    };
+    let resumed = RunnerEvent::RunResumed {
+        step_index: 0,
+        node_path: factory_workflows::NodePath::new(),
+        branch_name: "agent/fix-3".to_owned(),
+    };
+
+    // #4 comes forward; #3 goes on in the background, where its events go.
+    crate::open_workflow_run_by_id("run-open-4");
+    let after_live = (
+        crate::active_view(),
+        crate::active_workflow_run_key(),
+        shown(),
+        views().background_run_views.contains_key("run-open-3"),
+        views().background_run_views.contains_key("run-open-4"),
+    );
+    crate::runs::view::run_views().update(|views| {
+        views.apply_run_event(&fix, "run-open-3", &resumed);
+    });
+    let after_event = (
+        views().background_run_views["run-open-3"].subtitle.clone(),
+        crate::active_workflow_run().subtitle,
+    );
+
+    // #1 opens as SQLite saved it, from the Workspace page, which selects it.
+    crate::open_workspace_run("run-open-1");
+    let after_saved = (
+        shown(),
+        crate::active_workflow_run().execution_state,
+        crate::selected_workspace_run_id(),
+        views().background_run_views.contains_key("run-open-4"),
+    );
+
+    // #2 opens held, as what holds it says.
+    crate::open_workflow_run_by_id("run-open-2");
+    let after_held = (shown(), crate::active_workflow_run_state());
+
+    // #3 comes back with what its events said meanwhile.
+    crate::open_workflow_run_by_id("run-open-3");
+    let after_back = (
+        shown(),
+        crate::active_workflow_run().subtitle,
+        views().background_run_views.contains_key("run-open-3"),
+    );
+
+    // A run there's no sign of leaves the run view as it was.
+    crate::open_workflow_run_by_id("run-open-gone");
+    let after_gone = (shown(), crate::status_message());
+    {
+        let mut reg = runner_registry().lock().unwrap();
+        for (id, _) in &going {
+            reg.active_runs.remove(*id);
+        }
+    }
+
+    assert_eq!(
+        after_live,
+        (
+            ActiveView::WorkflowRun,
+            fix.clone(),
+            (Some("run-open-4".to_owned()), Some(4)),
+            true,
+            false
+        )
+    );
+    assert_eq!(
+        after_event,
+        (
+            "Resumed on agent/fix-3".to_owned(),
+            "Starting run #4…".to_owned()
+        )
+    );
+    assert_eq!(
+        after_saved,
+        (
+            (Some("run-open-1".to_owned()), Some(1)),
+            RunExecutionState::Succeeded,
+            Some("run-open-1".to_owned()),
+            true
+        )
+    );
+    assert_eq!(
+        after_held,
+        (
+            (Some("run-open-2".to_owned()), Some(2)),
+            RunExecutionState::Frozen
+        )
+    );
+    assert_eq!(
+        after_back,
+        (
+            (Some("run-open-3".to_owned()), Some(3)),
+            "Resumed on agent/fix-3".to_owned(),
+            false
+        )
+    );
+    assert_eq!(
+        after_gone,
+        (
+            (Some("run-open-3".to_owned()), Some(3)),
+            Some("Run run-open-gone isn't there any more".to_owned())
+        )
+    );
+    assert_eq!(crate::selected_project_id(), Some(web.id));
+}
+
 #[test]
 fn a_burst_of_events_reaches_the_ui_at_once_from_one_thread() {
     let (tx, rx) = std::sync::mpsc::channel();
