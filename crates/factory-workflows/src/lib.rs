@@ -1,7 +1,7 @@
 //! Layered Bruk workflow/agent/skill definitions (YAML + embedded builtins),
 //! the graph a workflow compiles into and its diagram, visual workflow editor, workflows overview,
-//! dry-run engine, run view models and a run's path over its diagram, and per-step context
-//! compilation.
+//! the registry of projects, run view models and a run's path over its diagram, and per-step
+//! context compilation.
 
 pub mod definitions;
 pub mod engine;
@@ -34,7 +34,7 @@ pub use definitions::{
     invalid_module_steps, invalid_parallel_blocks, invalid_step_ids, issue_problem,
     sync_project_workflows_from_catalog, validate_identifier,
 };
-pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
+pub use engine::{FactoryError, FactoryState};
 pub use graph::{
     BRANCH_CASE_OUTPUT, BlockKind, DiagramBlock, DiagramCase, DiagramHandler, DiagramItem,
     DiagramLane, DiagramStep, EdgeKind, EdgeTarget, GATE_CHOICE_OUTPUT, GraphEdge, GraphNode,

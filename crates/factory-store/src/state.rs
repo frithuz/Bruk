@@ -54,8 +54,8 @@ impl PathLookup {
     }
 }
 
-/// What every domain reads: the projects and runs, the database and the Bruk folder, the
-/// preferences, whether Demo Mode is on, and the selected project.
+/// What every domain reads: the projects, the database and the Bruk folder, the preferences,
+/// whether Demo Mode is on, and the selected project.
 #[derive(Clone, Default)]
 pub(crate) struct Core {
     pub(crate) factory: FactoryState,

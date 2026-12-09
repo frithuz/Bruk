@@ -27,10 +27,7 @@ pub use child_process::{
     ChildCommand, ChildError, ChildOutput, ChildTerminator, PipedChild, kill_process_tree,
     login_shell_path, lossy_lines, terminate_all_children, terminate_process_tree,
 };
-pub use model::{
-    LogEntry, LogLevel, Project, ProjectId, RunId, RunStatus, StepKind, StepRun, StepRunStatus,
-    Workflow, WorkflowId, WorkflowRun, WorkflowStep,
-};
+pub use model::{Project, ProjectId};
 pub use provider::{
     AgentProviderId, ClaudeModelOption, DEFAULT_PROVIDER, ProviderLabel, RETIRED_PROVIDERS,
     SSH_AUTH_SOCK_ENV, default_provider, is_retired_provider, model_family_from_id,

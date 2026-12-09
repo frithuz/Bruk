@@ -1,4 +1,4 @@
-//! Core domain model and workflow execution engine for Software Factory.
+//! Core domain model for Software Factory: its domain crates, re-exported under one name.
 //!
 //! This crate is intentionally independent of any UI or platform framework so
 //! workflow orchestration, persistence, and agent integrations can be tested
@@ -67,7 +67,7 @@ pub use definitions::{
     SetIssueStatusStepDef, ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowInputSpec,
     WorkflowNodeDef, sync_project_workflows_from_catalog, validate_identifier,
 };
-pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
+pub use engine::{FactoryError, FactoryState};
 pub use github::{
     AGENT_WORKING_LABEL, DetectedGitRemote, GH_BINARY_NAME, GitHubAuth, GitHubError,
     current_unix_seconds, detect_git_remote_info, format_synced_relative,
@@ -85,10 +85,7 @@ pub use machines::{
     MachineConnectionStatus, MachinePlatform, MachineRecord, MachineSession, MachinesError,
     MachinesFleet, NewMachineDraft, SchemaCompatibility, SessionNowTone,
 };
-pub use model::{
-    LogEntry, LogLevel, Project, ProjectId, RunId, RunStatus, StepKind, StepRun, StepRunStatus,
-    Workflow, WorkflowId, WorkflowRun, WorkflowStep,
-};
+pub use model::{Project, ProjectId};
 pub use preferences::{
     AdvancedSettings, AgentAccount, AgentProviderId, AppPreferences, AppearanceMode,
     AppearanceSettings, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, DefaultLandingView,

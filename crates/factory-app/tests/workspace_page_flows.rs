@@ -88,7 +88,6 @@ fn lists_the_projects_catalog_and_starts_a_real_run_from_its_inputs() {
             .matches("id:workspace-workflow-ship-held")
             .unwrap()
     );
-    assert!(!app.screen().shows("Bug Triage & Fix"));
     assert!(
         app.screen()
             .matches("id:workspace-unloaded-banner")
@@ -775,7 +774,6 @@ fn run_history_opens_the_workspace_where_a_workflow_starts_from_its_inputs() {
     app.press_key("mod+y").unwrap();
     app.wait_for("Workflow runs").unwrap();
     app.wait_for("id:workspace-workflow-fix-issue").unwrap();
-    assert!(!app.screen().shows("Feature Implementation"));
 
     // Fix issue asks for its required issue: Start waits until one is picked.
     app.press("id:workspace-workflow-fix-issue").unwrap();
