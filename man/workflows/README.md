@@ -127,6 +127,21 @@ them (they are edited in the file). Its palette's
 **Fail** step fails on purpose, with a message, and its **Branch** adds a branch on what the step
 before it gave.
 
+Drag a step's card, or a loop's, branch's or parallel block's box outside its steps, to put it
+somewhere else; a click still selects it. While you drag, the card shows dimmed and a line marks
+where it would land, and the canvas scrolls when you near its top or bottom. A step or block takes
+its `on_failure:` with it, and a parallel block its `pick:` and `on_merge_conflict:` steps. A step
+can go between the others in its loop, branch case, `else:` or lane, or into another one of them or
+out onto the workflow's own line of steps; a loop, branch or parallel block stays on that line, and
+a loop keeps at least one step: where a drop isn't allowed no line shows, and letting go there says
+why and changes nothing, as do Escape and letting go where you started. A drop moves it, numbers the
+steps anew and keeps it selected; the workflow shows **Unsaved changes** until you save, and saving
+writes the new order to its file, the steps keeping their ids and what you didn't edit. The first
+step of a loop that passes on what its steps gave reads the attempt before (`$loop.previous`)
+whichever step that is, and a loop's exit condition on a step that moves out of it reads its last
+step instead. Validate then warns about a step that reads what another gives when that step no
+longer always runs before it.
+
 ## Branches
 
 A branch runs the steps of the first of its cases whose conditions hold, or its `else:` when none

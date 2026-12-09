@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 use factory_workflows::{
     AgentModels, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, ClaudeBrukDenials, ClaudeRepositoryHooks,
-    DefinitionOrigin, EditorSelection, JoinMode, LaneFailure, StepTypeKind, ValidationReport,
-    WorkflowEditorDocument,
+    DefinitionOrigin, DropSlot, EditorSelection, JoinMode, LaneFailure, MoveOutcome, StepTypeKind,
+    ValidationReport, WorkflowEditorDocument,
 };
 use nsh_core::prelude::*;
 
@@ -437,6 +437,45 @@ pub fn remove_workflow_editor_step(step_id: &str) {
             })
         })
     });
+}
+
+/// Moves the step or block `id` to `to` (BRUK-217), as a drag on the canvas drops it, and selects
+/// it. Dropped where it was, nothing changes; dropped where it can't go, nothing changes but the
+/// status bar, which says why.
+pub fn move_workflow_editor_item(id: &str, to: &DropSlot) {
+    let outcome = workflow_editors().with_untracked(|editors| {
+        editors
+            .workflow_editors
+            .get(&editors.active_workflow_editor_key)
+            .map(|doc| doc.check_move(id, to))
+    });
+    match outcome {
+        Some(MoveOutcome::Moved) => batch(|| {
+            core().with_untracked(|core| {
+                shell().update(|shell| {
+                    workflow_editors().update(|editors| {
+                        let doc = editors.ensure_workflow_editor_mut(core);
+                        let name = doc
+                            .find_step(id)
+                            .map(|step| step.name.clone())
+                            .or_else(|| doc.find_loop(id).map(|block| block.name.clone()))
+                            .or_else(|| doc.find_branch(id).map(|block| block.name.clone()))
+                            .or_else(|| doc.find_parallel(id).map(|block| block.name.clone()))
+                            .unwrap_or_default();
+                        if doc.move_item(id, to) == MoveOutcome::Moved {
+                            editors.workflow_editor_inspector_visible = true;
+                            editors.workflow_editor_validation = None;
+                            shell.status_message = Some(format!("Moved '{name}'"));
+                        }
+                    })
+                })
+            })
+        }),
+        Some(MoveOutcome::Refused(why)) => {
+            shell().update(|shell| shell.status_message = Some(why.to_string()));
+        }
+        Some(MoveOutcome::Unchanged) | None => {}
+    }
 }
 
 pub fn set_workflow_editor_loop_name(loop_id: &str, name: &str) {

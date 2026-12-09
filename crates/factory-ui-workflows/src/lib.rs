@@ -2,6 +2,7 @@
 //! and project settings UI views, and the Run… form, held-back banners and run status colors the
 //! project Workspace page shares with them.
 
+mod canvas_drag;
 pub mod held_back;
 pub mod project_settings;
 pub mod run_form;

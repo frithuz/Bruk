@@ -62,10 +62,11 @@ pub use step_context::{
     compile_step_context, default_step_runtime_dir, step_provider_and_model,
 };
 pub use workflow_editor::{
-    EditorBranchBlock, EditorBranchCase, EditorLane, EditorLoopBlock, EditorModuleStep, EditorNode,
-    EditorParallelBlock, EditorRevision, EditorSelection, EditorStep, ExitField, ExitOperator,
-    LoopExitCondition, LoopRepeatMode, LoopWaitBetween, ModuleStepType, PaletteCategory, SpineItem,
-    StepTypeKind, ValidationReport, WorkflowEditorDocument, inputs_summary,
+    DropSlot, EditorBranchBlock, EditorBranchCase, EditorLane, EditorLoopBlock, EditorModuleStep,
+    EditorNode, EditorParallelBlock, EditorRevision, EditorSelection, EditorStep, ExitField,
+    ExitOperator, LoopExitCondition, LoopRepeatMode, LoopWaitBetween, ModuleStepType, MoveOutcome,
+    MoveRefusal, PaletteCategory, SpineItem, StepList, StepTypeKind, ValidationReport,
+    WorkflowEditorDocument, inputs_summary,
 };
 pub use workflow_run::{
     AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, LaneDiff, RunDetailTab,

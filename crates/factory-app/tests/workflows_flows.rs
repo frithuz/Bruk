@@ -908,6 +908,294 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Fix issue"));
 }
 
+/// Where layout put the one view `selector` names, in the root's points.
+fn layout_bounds(
+    app: &nsh_testing::Headless,
+    selector: &str,
+) -> nsh_core::geometry::Bounds<nsh_core::geometry::Points> {
+    let screen = app.screen();
+    let id = screen.id(selector).unwrap();
+    screen
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.id == id)
+        .unwrap_or_else(|| panic!("{selector} isn't laid out"))
+        .bounds
+}
+
+/// How far to drag the view `selector` names, from its middle, to `y` down the root.
+fn drag_to_y(
+    app: &nsh_testing::Headless,
+    selector: &str,
+    y: f32,
+) -> nsh_core::geometry::Point<nsh_core::geometry::Points> {
+    let from = layout_bounds(app, selector).center();
+    nsh_core::geometry::point(
+        nsh_core::geometry::px(0.0),
+        nsh_core::geometry::px(y - from.y.0),
+    )
+}
+
+/// A workflow's steps and blocks are dragged into another order on the editor's canvas
+/// (BRUK-217): a click still selects a step, a line marks where a drag would land, Escape or a
+/// drop where it began changes nothing, and a drop moves the step or block there, numbers the
+/// steps anew and selects it, into and out of a loop too, but for a loop's last step.
+#[test]
+fn workflow_editor_steps_and_blocks_are_dragged_into_another_order() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-inspector-edit").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("Unsaved changes").unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    assert!(!app.screen().shows("Unsaved changes"));
+    let comment = "id:wfe-node-step-comment-issue";
+
+    // A click on a step still selects it, and a drag let go just past where it began leaves it
+    // there.
+    app.press(comment).unwrap();
+    app.wait_for("Step 6 · Comment on issue").unwrap();
+    app.drag(
+        comment,
+        drag_to_y(
+            &app,
+            comment,
+            layout_bounds(&app, comment).center().y.0 + 12.0,
+        ),
+    )
+    .unwrap();
+    assert!(!app.screen().shows("Unsaved changes"));
+    assert!(
+        app.screen()
+            .matches(&format!("{comment} >> text:6"))
+            .unwrap()
+    );
+
+    // Held over the slot above the review gate, a line marks it; Escape drops nothing.
+    let review_top = layout_bounds(&app, "id:wfe-node-step-review-gate").top().0;
+    let over_review = drag_to_y(&app, comment, review_top - 4.0);
+    app.drag_and_hold(comment, over_review).unwrap();
+    app.wait_for("id:wfe-drop-indicator").unwrap();
+    let line = layout_bounds(&app, "id:wfe-drop-indicator").center().y.0;
+    assert!(
+        line < review_top && line > review_top - 18.0,
+        "the line at {line} isn't in the gap above the review gate at {review_top}"
+    );
+    app.press_key("escape").unwrap();
+    assert!(!app.screen().matches("id:wfe-drop-indicator").unwrap());
+    app.drop_held().unwrap();
+    assert!(!app.screen().shows("Unsaved changes"));
+    assert!(
+        app.screen()
+            .matches(&format!("{comment} >> text:6"))
+            .unwrap()
+    );
+
+    // Dropped there, it moves above the review gate, numbered 4, and is selected.
+    app.drag(comment, over_review).unwrap();
+    app.wait_for("Moved 'Comment on issue'").unwrap();
+    assert!(app.screen().shows("Unsaved changes"));
+    assert!(app.screen().shows("Step 4 · Comment on issue"));
+    assert!(
+        app.screen()
+            .matches(&format!("{comment} >> text:4"))
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches("id:wfe-node-step-review-gate >> text:5")
+            .unwrap()
+    );
+
+    // Between the loop's steps, the pull request goes into the loop.
+    let open_pr = "id:wfe-node-step-open-pr";
+    let implement = layout_bounds(&app, "id:wfe-node-step-implement-fix");
+    let run_tests = layout_bounds(&app, "id:wfe-node-step-run-tests");
+    let between = (implement.bottom().0 + run_tests.top().0) / 2.0;
+    app.drag(open_pr, drag_to_y(&app, open_pr, between))
+        .unwrap();
+    app.wait_for("Moved 'Open pull request'").unwrap();
+    assert!(
+        app.screen()
+            .matches(&format!("{open_pr} >> text:3"))
+            .unwrap()
+    );
+    assert!(app.screen().shows("Step 3 · Claude task"));
+    app.press("id:wfe-node-loop-fix-tests").unwrap();
+    app.wait_for("Loop · wraps steps 2–4").unwrap();
+
+    // Out above the plan, the implement step leaves the loop, whose first step says it reads the
+    // previous attempt now.
+    let previous = "text:reads $loop.previous on attempt 2+";
+    let implement = "id:wfe-node-step-implement-fix";
+    let plan_top = layout_bounds(&app, "id:wfe-node-step-read-plan").top().0;
+    app.drag(implement, drag_to_y(&app, implement, plan_top - 4.0))
+        .unwrap();
+    app.wait_for("Moved 'Implement fix'").unwrap();
+    assert!(
+        app.screen()
+            .matches(&format!("{implement} >> text:1"))
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches(&format!("{implement} >> {previous}"))
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches(&format!("{open_pr} >> {previous}"))
+            .unwrap()
+    );
+
+    // The pull request leaves it too, and then its last step can't: no line marks a slot outside
+    // it, and dropped there, it stays.
+    let plan_top = layout_bounds(&app, "id:wfe-node-step-read-plan").top().0;
+    app.drag(open_pr, drag_to_y(&app, open_pr, plan_top - 4.0))
+        .unwrap();
+    app.wait_for("Moved 'Open pull request'").unwrap();
+    assert!(
+        !app.screen()
+            .matches(&format!("{open_pr} >> {previous}"))
+            .unwrap()
+    );
+    let run_tests = "id:wfe-node-step-run-tests";
+    assert!(
+        app.screen()
+            .matches(&format!("{run_tests} >> {previous}"))
+            .unwrap()
+    );
+    let plan_top = layout_bounds(&app, "id:wfe-node-step-read-plan").top().0;
+    let out_of_loop = drag_to_y(&app, run_tests, plan_top - 4.0);
+    app.drag_and_hold(run_tests, out_of_loop).unwrap();
+    assert!(!app.screen().matches("id:wfe-drop-indicator").unwrap());
+    app.drop_held().unwrap();
+    app.wait_for("A loop keeps at least one step.").unwrap();
+    assert!(
+        app.screen()
+            .matches(&format!("{run_tests} >> text:4"))
+            .unwrap()
+    );
+
+    // The loop itself goes first, its step with it.
+    let first_top = layout_bounds(&app, implement).top().0;
+    let lp = "id:wfe-node-loop-fix-tests";
+    app.drag(lp, drag_to_y(&app, lp, first_top - 4.0)).unwrap();
+    app.wait_for("Moved 'Fix until tests pass'").unwrap();
+    assert!(
+        app.screen()
+            .matches(&format!("{run_tests} >> text:1"))
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches(&format!("{implement} >> text:2"))
+            .unwrap()
+    );
+    assert!(app.screen().shows("Loop · wraps step 1"));
+
+    app.press("id:wfe-header-save").unwrap();
+    assert!(!app.screen().shows("Unsaved changes"));
+}
+
+/// A workflow dragged into another order on the editor's canvas saves to its file in that order,
+/// with what the editor doesn't edit kept: a step's `env` and its `on_failure:`, which moves with
+/// it, and a gate's choices (BRUK-217).
+#[test]
+fn a_workflow_dragged_into_another_order_saves_it_and_keeps_the_rest() {
+    let temp = TempDir::new().unwrap();
+    let repo_dir = temp.path().join("drag-repo");
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let source = workflows.join("ship.yaml");
+    std::fs::write(
+        &source,
+        "id: ship
+name: Ship
+steps:
+  - kind: shell_command
+    id: build
+    name: Build
+    command: make build
+    env: { MODE: release }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: build_failed, name: Build failed, body: The build failed. }
+      then: continue
+  - kind: approval_gate
+    id: decide
+    name: Decide
+    prompt: Ship it?
+    choices:
+      - { id: ship, label: Ship }
+      - { id: hold, label: Hold back }
+  - { kind: shell_command, id: publish, name: Publish, command: make publish }
+",
+    )
+    .unwrap();
+
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "drag-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'drag-repo'").unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-ship").unwrap();
+    app.press("id:wfo-row-ship").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-origin-badge").unwrap();
+    assert!(!app.screen().shows("Unsaved changes"));
+
+    // The gate goes above the build, then the build, its `on_failure:` card under it, goes last.
+    let build_top = layout_bounds(&app, "id:wfe-node-build").top().0;
+    app.drag(
+        "id:wfe-node-decide",
+        drag_to_y(&app, "id:wfe-node-decide", build_top - 4.0),
+    )
+    .unwrap();
+    app.wait_for("Moved 'Decide'").unwrap();
+    let publish_bottom = layout_bounds(&app, "id:wfe-node-publish").bottom().0;
+    app.drag(
+        "id:wfe-node-build",
+        drag_to_y(&app, "id:wfe-node-build", publish_bottom + 8.0),
+    )
+    .unwrap();
+    app.wait_for("Moved 'Build'").unwrap();
+    assert!(app.screen().shows("Unsaved changes"));
+    assert!(
+        layout_bounds(&app, "id:wfe-on-failure-build").top().0
+            > layout_bounds(&app, "id:wfe-node-publish").bottom().0
+    );
+
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_for("Saved 'Ship' to .agents/bruk/workflows/ship.yaml")
+        .unwrap();
+    assert!(!app.screen().shows("Unsaved changes"));
+    let saved = std::fs::read_to_string(&source).unwrap();
+    let at = |text: &str| {
+        saved
+            .find(text)
+            .unwrap_or_else(|| panic!("{text:?} isn't in {saved}"))
+    };
+    assert!(
+        at("id: decide") < at("id: publish") && at("id: publish") < at("id: build"),
+        "{saved}"
+    );
+    for kept in [
+        "MODE: release",
+        "label: Hold back",
+        "id: build_failed",
+        "then: continue",
+    ] {
+        assert!(saved.contains(kept), "{kept:?} isn't in {saved}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn github_intake_syncs_real_issues_persists_settings_and_updates_working_label() {

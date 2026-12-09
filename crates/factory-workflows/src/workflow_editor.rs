@@ -279,6 +279,15 @@ pub struct EditorStep {
 }
 
 impl EditorStep {
+    /// Whether it is a loop, a branch or a parallel block inside a block, which the editor shows
+    /// as a step.
+    fn is_block(&self) -> bool {
+        matches!(
+            self.kind,
+            StepTypeKind::Loop | StepTypeKind::Branch | StepTypeKind::Parallel
+        )
+    }
+
     /// What kind of step it is, as the workflow it saves to names it
     /// ([`WorkflowNodeDef::step_kind`]); `None` for a module step whose `uses:` names no step type.
     pub fn step_kind(&self) -> Option<factory_module_api::steps::StepKind> {
@@ -651,6 +660,62 @@ pub enum EditorSelection {
     Parallel(String),
 }
 
+/// One of the editor's lists of steps (BRUK-217): the workflow's own steps and blocks, top to
+/// bottom, or the steps of one of its loops, branch cases or parallel lanes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StepList {
+    /// The workflow's own steps and blocks: its spine.
+    Spine,
+    /// The steps of the loop `loop_id`.
+    Loop { loop_id: String },
+    /// The steps of the case of place `case` (from 0) of the branch `branch_id`, or of its
+    /// `else:` for `None`.
+    Branch {
+        branch_id: String,
+        case: Option<usize>,
+    },
+    /// The steps of the lane of place `lane` (from 0) of the parallel block `block_id`.
+    Lane { block_id: String, lane: usize },
+}
+
+/// Where a step or block dragged on the canvas goes (BRUK-217): into `list`, before what is at
+/// `index` there now (the dragged one counted), or after its last for its length.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DropSlot {
+    pub list: StepList,
+    pub index: usize,
+}
+
+/// What dropping a step or block at a slot does ([`WorkflowEditorDocument::move_item`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveOutcome {
+    /// It moves there.
+    Moved,
+    /// It is there already: nothing changes.
+    Unchanged,
+    /// It can't go there: nothing changes.
+    Refused(MoveRefusal),
+}
+
+/// Why a step or block can't go where it was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MoveRefusal {
+    /// Nothing in the workflow has its id, or the slot names a list the workflow doesn't have.
+    #[error("That step or block isn't in the workflow any more.")]
+    Unknown,
+    /// It is the only step of its loop, which would be left with none, as removing it can't.
+    #[error("A loop keeps at least one step.")]
+    LoopsLastStep,
+    /// It is a loop, a branch or a parallel block, dropped among another block's steps: the editor
+    /// edits only the workflow's own blocks, and shows a block inside another as one of its steps.
+    #[error("Loops, branches and parallel blocks can't go inside another block.")]
+    BlockInBlock,
+}
+
+/// What a loop's first step says under its name while the loop passes each attempt's outputs to
+/// the next.
+const LOOP_PREVIOUS_SUBTITLE: &str = "reads $loop.previous on attempt 2+";
+
 /// Recorded revision entry shown in the Version History drawer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorRevision {
@@ -812,7 +877,7 @@ impl WorkflowEditorDocument {
                             name: "Implement fix".to_owned(),
                             kind: StepTypeKind::CodexTask,
                             actor_badge: "Codex".to_owned(),
-                            subtitle: Some("reads $loop.previous on attempt 2+".to_owned()),
+                            subtitle: Some(LOOP_PREVIOUS_SUBTITLE.to_owned()),
                             detail: "Apply the planned code change and address any failing test diagnostics from prior attempts.".to_owned(),
                             agent_ref: None,
                             composite_ref: None,
@@ -965,7 +1030,7 @@ impl WorkflowEditorDocument {
                             kind: infer_step_kind(&child.actor, &child.name),
                             actor_badge: child.actor.clone(),
                             subtitle: if inner_steps.is_empty() {
-                                Some("reads $loop.previous on attempt 2+".to_owned())
+                                Some(LOOP_PREVIOUS_SUBTITLE.to_owned())
                             } else {
                                 None
                             },
@@ -1462,7 +1527,7 @@ impl WorkflowEditorDocument {
                         name: "Apply adjustment".to_owned(),
                         kind: StepTypeKind::CodexTask,
                         actor_badge: "Codex".to_owned(),
-                        subtitle: Some("reads $loop.previous on attempt 2+".to_owned()),
+                        subtitle: Some(LOOP_PREVIOUS_SUBTITLE.to_owned()),
                         detail: "Apply the next fix iteration.".to_owned(),
                         agent_ref: None,
                         composite_ref: None,
@@ -1961,6 +2026,208 @@ impl WorkflowEditorDocument {
         removed
     }
 
+    /// Where the step or block `id` is (BRUK-217): the list it is in and its place there.
+    pub fn locate(&self, id: &str) -> Option<(StepList, usize)> {
+        if let Some(at) = self
+            .nodes
+            .iter()
+            .position(|node| editor_node_id(node) == id)
+        {
+            return Some((StepList::Spine, at));
+        }
+        let place = |steps: &[EditorStep]| steps.iter().position(|step| step.id == id);
+        self.nodes.iter().find_map(|node| match node {
+            EditorNode::Step(_) => None,
+            EditorNode::Loop(block) => place(&block.steps).map(|at| {
+                let loop_id = block.id.clone();
+                (StepList::Loop { loop_id }, at)
+            }),
+            EditorNode::Branch(block) => {
+                let list = |case| StepList::Branch {
+                    branch_id: block.id.clone(),
+                    case,
+                };
+                block
+                    .cases
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, case)| place(&case.steps).map(|at| (list(Some(index)), at)))
+                    .or_else(|| {
+                        let at = block.else_steps.as_deref().and_then(place)?;
+                        Some((list(None), at))
+                    })
+            }
+            EditorNode::Parallel(block) => {
+                block.lanes.iter().enumerate().find_map(|(lane, steps)| {
+                    place(&steps.steps).map(|at| {
+                        let block_id = block.id.clone();
+                        (StepList::Lane { block_id, lane }, at)
+                    })
+                })
+            }
+        })
+    }
+
+    /// The steps of `list`: none for the spine, which holds blocks as well as steps.
+    fn steps_of(&self, list: &StepList) -> Option<&Vec<EditorStep>> {
+        match list {
+            StepList::Spine => None,
+            StepList::Loop { loop_id } => self.find_loop(loop_id).map(|block| &block.steps),
+            StepList::Branch { branch_id, case } => {
+                let block = self.find_branch(branch_id)?;
+                match case {
+                    Some(index) => block.cases.get(*index).map(|case| &case.steps),
+                    None => block.else_steps.as_ref(),
+                }
+            }
+            StepList::Lane { block_id, lane } => self
+                .find_parallel(block_id)?
+                .lanes
+                .get(*lane)
+                .map(|lane| &lane.steps),
+        }
+    }
+
+    /// The steps of `list`, to change: none for the spine.
+    fn steps_of_mut(&mut self, list: &StepList) -> Option<&mut Vec<EditorStep>> {
+        match list {
+            StepList::Spine => None,
+            StepList::Loop { loop_id } => self.find_loop_mut(loop_id).map(|block| &mut block.steps),
+            StepList::Branch { branch_id, case } => {
+                let block = self.find_branch_mut(branch_id)?;
+                match case {
+                    Some(index) => block.cases.get_mut(*index).map(|case| &mut case.steps),
+                    None => block.else_steps.as_mut(),
+                }
+            }
+            StepList::Lane { block_id, lane } => self
+                .find_parallel_mut(block_id)?
+                .lanes
+                .get_mut(*lane)
+                .map(|lane| &mut lane.steps),
+        }
+    }
+
+    /// How many steps (or, on the spine, steps and blocks) `list` holds.
+    fn list_len(&self, list: &StepList) -> Option<usize> {
+        match list {
+            StepList::Spine => Some(self.nodes.len()),
+            other => self.steps_of(other).map(Vec::len),
+        }
+    }
+
+    /// What dropping the step or block `id` at `to` would do ([`Self::move_item`]), changing
+    /// nothing: for the canvas to show where a drag would land.
+    pub fn check_move(&self, id: &str, to: &DropSlot) -> MoveOutcome {
+        match self.plan_move(id, to) {
+            Ok(Some(_)) => MoveOutcome::Moved,
+            Ok(None) => MoveOutcome::Unchanged,
+            Err(why) => MoveOutcome::Refused(why),
+        }
+    }
+
+    /// Where the step or block `id` is, and its place in `to`'s list once there; `None` when
+    /// that is where it is.
+    fn plan_move(
+        &self,
+        id: &str,
+        to: &DropSlot,
+    ) -> Result<Option<(StepList, usize, usize)>, MoveRefusal> {
+        let (from, at) = self.locate(id).ok_or(MoveRefusal::Unknown)?;
+        let index = to
+            .index
+            .min(self.list_len(&to.list).ok_or(MoveRefusal::Unknown)?);
+        if from == to.list {
+            // Taken out first, it goes one place up when it comes from above.
+            let place = if index > at { index - 1 } else { index };
+            return Ok((place != at).then_some((from, at, place)));
+        }
+        let block = match &from {
+            StepList::Spine => match &self.nodes[at] {
+                EditorNode::Step(step) => step.is_block(),
+                EditorNode::Loop(_) | EditorNode::Branch(_) | EditorNode::Parallel(_) => true,
+            },
+            list => self
+                .steps_of(list)
+                .and_then(|steps| steps.get(at))
+                .is_some_and(EditorStep::is_block),
+        };
+        if block && to.list != StepList::Spine {
+            return Err(MoveRefusal::BlockInBlock);
+        }
+        if matches!(from, StepList::Loop { .. }) && self.list_len(&from) == Some(1) {
+            return Err(MoveRefusal::LoopsLastStep);
+        }
+        Ok(Some((from, at, index)))
+    }
+
+    /// Moves the step or block `id` to `to` (BRUK-217), as a drag on the canvas drops it, and
+    /// selects it. A block of the workflow's own takes its `on_failure:`, `pick:` and
+    /// `on_merge_conflict:` handlers with it, which saving writes under it as before. A step can
+    /// move between the spine, the loops, the branch cases and the parallel lanes, but for a loop's
+    /// only step; a block stays out of the other blocks' steps. A loop's first step says it reads
+    /// the previous attempt's outputs, as opening the workflow has it, and a loop's exit conditions
+    /// on a step that leaves it read its last step instead, as when removing the step. Dropped where
+    /// it is, or where it can't go, nothing changes and the workflow isn't marked changed.
+    pub fn move_item(&mut self, id: &str, to: &DropSlot) -> MoveOutcome {
+        let (from, at, place) = match self.plan_move(id, to) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return MoveOutcome::Unchanged,
+            Err(why) => return MoveOutcome::Refused(why),
+        };
+        let selected = if from == StepList::Spine && to.list == StepList::Spine {
+            let node = self.nodes.remove(at);
+            let selected = node_selection(&node);
+            self.nodes.insert(place, node);
+            selected
+        } else {
+            let mut step = match &from {
+                StepList::Spine => match self.nodes.remove(at) {
+                    EditorNode::Step(step) => step,
+                    _ => unreachable!("a block moves only on the spine"),
+                },
+                list => self
+                    .steps_of_mut(list)
+                    .map(|steps| steps.remove(at))
+                    .expect("the step was found in its list"),
+            };
+            if matches!(from, StepList::Loop { .. })
+                && step.subtitle.as_deref() == Some(LOOP_PREVIOUS_SUBTITLE)
+            {
+                step.subtitle = None;
+            }
+            match &to.list {
+                StepList::Spine => self.nodes.insert(place, EditorNode::Step(step)),
+                list => self
+                    .steps_of_mut(list)
+                    .expect("the list it goes to was found")
+                    .insert(place, step),
+            }
+            if from != to.list
+                && let StepList::Loop { loop_id } = &from
+                && let Some(block) = self.find_loop_mut(loop_id)
+                && let Some(last) = block.steps.last().map(|step| step.id.clone())
+            {
+                for cond in &mut block.exit_conditions {
+                    if cond.step_id == id {
+                        cond.step_id = last.clone();
+                    }
+                }
+            }
+            EditorSelection::Step(id.to_owned())
+        };
+        for list in [&from, &to.list] {
+            if let StepList::Loop { loop_id } = list
+                && let Some(block) = self.find_loop_mut(loop_id)
+            {
+                show_previous_on_first_step(block);
+            }
+        }
+        self.selected = selected;
+        self.has_unsaved_changes = true;
+        MoveOutcome::Moved
+    }
+
     pub fn set_loop_name(&mut self, loop_id: &str, name: &str) {
         if let Some(block) = self.find_loop_mut(loop_id)
             && block.name != name
@@ -2003,7 +2270,7 @@ impl WorkflowEditorDocument {
             block.pass_previous_outputs = !block.pass_previous_outputs;
             if let Some(first_step) = block.steps.first_mut() {
                 first_step.subtitle = if block.pass_previous_outputs {
-                    Some("reads $loop.previous on attempt 2+".to_owned())
+                    Some(LOOP_PREVIOUS_SUBTITLE.to_owned())
                 } else {
                     None
                 };
@@ -2394,8 +2661,7 @@ impl WorkflowEditorDocument {
                         .map(|(idx, child)| {
                             let mut step = editor_step_from_node(child, catalog);
                             if idx == 0 && lp.pass_previous_outputs && step.subtitle.is_none() {
-                                step.subtitle =
-                                    Some("reads $loop.previous on attempt 2+".to_owned());
+                                step.subtitle = Some(LOOP_PREVIOUS_SUBTITLE.to_owned());
                             }
                             step
                         })
@@ -3229,6 +3495,43 @@ fn condition_def(cond: &LoopExitCondition) -> ConditionDef {
     }
 }
 
+/// What selecting `node` on the canvas selects.
+fn node_selection(node: &EditorNode) -> EditorSelection {
+    match node {
+        EditorNode::Step(step) => EditorSelection::Step(step.id.clone()),
+        EditorNode::Loop(block) => EditorSelection::Loop(block.id.clone()),
+        EditorNode::Branch(block) => EditorSelection::Branch(block.id.clone()),
+        EditorNode::Parallel(block) => EditorSelection::Parallel(block.id.clone()),
+    }
+}
+
+/// Has the loop's first step, and only it, say it reads the previous attempt's outputs while the
+/// loop passes them on, as opening the workflow has it: on a first step that says nothing else.
+fn show_previous_on_first_step(block: &mut EditorLoopBlock) {
+    let pass = block.pass_previous_outputs;
+    for (at, step) in block.steps.iter_mut().enumerate() {
+        let says_it = step.subtitle.as_deref() == Some(LOOP_PREVIOUS_SUBTITLE);
+        if at == 0 && pass && step.subtitle.is_none() {
+            step.subtitle = Some(LOOP_PREVIOUS_SUBTITLE.to_owned());
+        } else if says_it && (at > 0 || !pass) {
+            step.subtitle = None;
+        }
+    }
+}
+
+/// Whether the editor's steps `a` and `b` save the same: the subtitle a card shows under a step's
+/// name isn't saved.
+fn saves_alike(a: &EditorStep, b: &EditorStep) -> bool {
+    a == b
+        || EditorStep {
+            subtitle: None,
+            ..a.clone()
+        } == EditorStep {
+            subtitle: None,
+            ..b.clone()
+        }
+}
+
 fn editor_node_id(node: &EditorNode) -> &str {
     match node {
         EditorNode::Step(step) => &step.id,
@@ -3348,7 +3651,7 @@ fn merge_editor_step(step: &EditorStep, loaded: &LoadedWorkflow) -> WorkflowNode
         return editor_step_to_workflow_node(step);
     };
     let original = find_editor_step(&loaded.nodes, &step.id);
-    if original == Some(step) {
+    if original.is_some_and(|original| saves_alike(original, step)) {
         return source.clone();
     }
     // The editor shows a loop or a branch inside a block as a single step; keep it, under its
@@ -5217,6 +5520,548 @@ steps:
             report.warnings,
             [
                 "Step 'Early' reads '{{ steps.late.output }}' where it may be missing: step 'Late' doesn't always run before it."
+            ]
+        );
+    }
+
+    /// A workflow with steps in each list a step can be dragged to and from (BRUK-217), and what
+    /// the editor doesn't edit on them: an agent step's model, inputs and `on_failure:`, a shell
+    /// step's env, a gate's choices, a loop's `on_failure:`, and a parallel block's `pick:`,
+    /// `on_merge_conflict:` and `on_failure:`.
+    const DRAGGABLE: &str = "id: wf
+name: Wf
+steps:
+  - kind: agent_task
+    id: plan
+    name: Plan
+    prompt: Plan it.
+    provider: claude
+    model: opus
+    inputs: { issue: '{{ inputs.issue }}' }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: plan_failed, name: Plan failed, body: No plan. }
+      then: continue
+  - kind: loop
+    id: fix
+    name: Fix
+    exit_conditions:
+      - { step: test, field: exit_code, operator: equals, expected: '0' }
+    steps:
+      - { kind: agent_task, id: implement, name: Implement, prompt: Fix it., provider: codex }
+      - kind: shell_command
+        id: test
+        name: Test
+        command: npm test
+        env: { CI: '1' }
+    on_failure:
+      steps:
+        - { kind: fail, id: gave_up, name: Gave up, message: Out of attempts. }
+  - kind: parallel
+    id: checks
+    name: Checks
+    join: pick
+    lanes:
+      - id: lint
+        steps:
+          - { kind: shell_command, id: lint, name: Lint, command: npm run lint, writes: false }
+          - { kind: shell_command, id: types, name: Types, command: npm run types, writes: false }
+      - id: audit
+        steps:
+          - { kind: shell_command, id: audit, name: Audit, command: npm audit, writes: false }
+    pick:
+      - { kind: approval_gate, id: choose, name: Choose, choices: lanes }
+    on_merge_conflict:
+      - { kind: approval_gate, id: resolve, name: Resolve, prompt: Resolve them. }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: checks_failed, name: Checks failed, body: They failed. }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - id: green
+        when:
+          - { step: test, field: status, operator: equals, expected: ok }
+        steps:
+          - kind: approval_gate
+            id: review
+            name: Review
+            prompt: Ship it?
+            choices: [{ id: ship, label: Ship }, { id: hold, label: Hold }]
+          - { kind: open_pull_request, id: pr, name: Open PR, title: Fix }
+    else:
+      - { kind: comment_on_issue, id: report, name: Report, body: It broke. }
+  - { kind: shell_command, id: done, name: Done, command: echo done, env: { MODE: ci } }
+";
+
+    fn draggable() -> (WorkflowDef, WorkflowEditorDocument) {
+        let catalog = BrukCatalog::builtin_only();
+        let original =
+            WorkflowDef::parse_yaml("wf", DRAGGABLE, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        (original, doc)
+    }
+
+    fn slot(list: StepList, index: usize) -> DropSlot {
+        DropSlot { list, index }
+    }
+
+    fn in_loop(loop_id: &str) -> StepList {
+        StepList::Loop {
+            loop_id: loop_id.to_owned(),
+        }
+    }
+
+    fn in_case(branch_id: &str, case: Option<usize>) -> StepList {
+        StepList::Branch {
+            branch_id: branch_id.to_owned(),
+            case,
+        }
+    }
+
+    fn in_lane(block_id: &str, lane: usize) -> StepList {
+        StepList::Lane {
+            block_id: block_id.to_owned(),
+            lane,
+        }
+    }
+
+    /// The ids of what `workflow` runs, as it saves them: each of its own steps and blocks, a
+    /// block's lists of steps in brackets.
+    fn saved_order(workflow: &WorkflowDef) -> Vec<String> {
+        workflow
+            .nodes
+            .iter()
+            .map(|node| {
+                let lists: Vec<String> = node
+                    .inner_step_lists()
+                    .iter()
+                    .map(|list| {
+                        list.iter()
+                            .map(WorkflowNodeDef::id)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .collect();
+                if lists.is_empty() {
+                    node.id().to_owned()
+                } else {
+                    format!("{} [{}]", node.id(), lists.join(" | "))
+                }
+            })
+            .collect()
+    }
+
+    /// The node with `id` of `workflow`, looking inside its blocks too.
+    fn saved_node<'a>(workflow: &'a WorkflowDef, id: &str) -> &'a WorkflowNodeDef {
+        find_workflow_node(&workflow.nodes, id).unwrap_or_else(|| panic!("{id} should be saved"))
+    }
+
+    /// Dragging a step or a block up and down the spine (BRUK-217) moves it there with its
+    /// handlers, selects it, numbers the steps anew and marks the workflow changed; saving writes
+    /// the new order and everything else as it was.
+    #[test]
+    fn dragging_on_the_spine_moves_a_step_or_block_with_its_handlers() {
+        let (original, mut doc) = draggable();
+        assert_eq!(doc.step_number("done"), Some(10));
+
+        // The parallel block goes first, before the slot of the plan.
+        assert_eq!(
+            doc.move_item("checks", &slot(StepList::Spine, 0)),
+            MoveOutcome::Moved
+        );
+        assert_eq!(doc.selected, EditorSelection::Parallel("checks".to_owned()));
+        assert!(doc.has_unsaved_changes);
+        // The plan goes last: the slot after the last of the spine.
+        assert_eq!(
+            doc.move_item("plan", &slot(StepList::Spine, 5)),
+            MoveOutcome::Moved
+        );
+        assert_eq!(doc.selected, EditorSelection::Step("plan".to_owned()));
+        // The loop goes down one: the slot after the branch, which comes after it.
+        assert_eq!(
+            doc.move_item("fix", &slot(StepList::Spine, 3)),
+            MoveOutcome::Moved
+        );
+        assert_eq!(doc.selected, EditorSelection::Loop("fix".to_owned()));
+
+        assert_eq!(doc.step_number("lint"), Some(1));
+        assert_eq!(doc.step_number("review"), Some(4));
+        assert_eq!(doc.step_number("implement"), Some(7));
+        assert_eq!(doc.step_number("plan"), Some(10));
+        assert_eq!(doc.loop_step_range("fix"), Some((7, 8)));
+        let spine: Vec<(String, bool)> = doc
+            .spine()
+            .iter()
+            .map(|item| {
+                let id = match item {
+                    SpineItem::Step { step, .. } => step.id.clone(),
+                    SpineItem::Loop { block, .. } => block.id.clone(),
+                    SpineItem::Branch { block, .. } => block.id.clone(),
+                    SpineItem::Parallel { block, .. } => block.id.clone(),
+                };
+                (id, item.on_failure().is_some())
+            })
+            .collect();
+        assert_eq!(
+            spine,
+            [
+                ("checks".to_owned(), true),
+                ("route".to_owned(), false),
+                ("fix".to_owned(), true),
+                ("done".to_owned(), false),
+                ("plan".to_owned(), true),
+            ]
+        );
+
+        let saved = doc.to_workflow_def();
+        assert_eq!(
+            saved_order(&saved),
+            [
+                "checks [lint types | audit]",
+                "route [review pr | report]",
+                "fix [implement test]",
+                "done",
+                "plan",
+            ]
+        );
+        // Each node is the one it was, its handlers included.
+        for id in ["plan", "fix", "checks", "route", "done"] {
+            assert_eq!(saved_node(&saved, id), saved_node(&original, id), "{id}");
+        }
+        let WorkflowNodeDef::Parallel(checks) = &saved.nodes[0] else {
+            panic!("checks should stay a parallel block");
+        };
+        assert_eq!(checks.pick.len(), 1);
+        assert_eq!(checks.on_merge_conflict.len(), 1);
+        assert!(checks.on_failure.is_some());
+        // As the file it writes, read back.
+        let yaml = saved.to_yaml().unwrap();
+        let reopened =
+            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        assert_eq!(reopened.nodes, saved.nodes, "{yaml}");
+    }
+
+    /// Steps are dragged into another order inside a loop, a branch case, a branch's `else:` and
+    /// a parallel lane (BRUK-217), which saving writes.
+    #[test]
+    fn dragging_reorders_the_steps_inside_a_block() {
+        let (original, mut doc) = draggable();
+        let (from, test_before) = (doc.locate("test"), saved_node(&original, "test").clone());
+        assert_eq!(from, Some((in_loop("fix"), 1)));
+
+        assert_eq!(
+            doc.move_item("test", &slot(in_loop("fix"), 0)),
+            MoveOutcome::Moved
+        );
+        assert_eq!(
+            doc.move_item("review", &slot(in_case("route", Some(0)), 2)),
+            MoveOutcome::Moved
+        );
+        assert_eq!(
+            doc.move_item("lint", &slot(in_lane("checks", 0), 2)),
+            MoveOutcome::Moved
+        );
+        assert_eq!(doc.selected, EditorSelection::Step("lint".to_owned()));
+        assert_eq!(doc.locate("lint"), Some((in_lane("checks", 0), 1)));
+        assert_eq!(doc.step_number("test"), Some(2));
+        assert_eq!(doc.step_number("implement"), Some(3));
+        assert_eq!(doc.step_number("types"), Some(4));
+
+        let saved = doc.to_workflow_def();
+        assert_eq!(
+            saved_order(&saved),
+            [
+                "plan",
+                "fix [test implement]",
+                "checks [types lint | audit]",
+                "route [pr review | report]",
+                "done",
+            ]
+        );
+        // The loop still exits on the test, which keeps its env.
+        let WorkflowNodeDef::Loop(fix) = saved_node(&saved, "fix") else {
+            panic!("fix should stay a loop");
+        };
+        assert_eq!(fix.exit_conditions[0].step, "test");
+        assert!(fix.on_failure.is_some());
+        assert_eq!(saved_node(&saved, "test"), &test_before);
+        assert_eq!(
+            saved_node(&saved, "review"),
+            saved_node(&original, "review")
+        );
+    }
+
+    /// A step is dragged between the spine, a loop, a branch case, a branch's `else:` and a
+    /// parallel lane, across a branch's cases and a block's lanes too (BRUK-217), and saved there
+    /// as it was.
+    #[test]
+    fn a_step_is_dragged_between_the_spine_and_the_blocks() {
+        let (original, mut doc) = draggable();
+        let moves = [
+            ("done", slot(in_loop("fix"), 1)),
+            ("implement", slot(in_case("route", None), 0)),
+            ("plan", slot(in_lane("checks", 1), 1)),
+            ("pr", slot(StepList::Spine, 0)),
+            ("report", slot(in_case("route", Some(0)), 0)),
+            ("audit", slot(in_lane("checks", 0), 0)),
+        ];
+        for (id, to) in &moves {
+            assert_eq!(doc.move_item(id, to), MoveOutcome::Moved, "{id}");
+            assert_eq!(doc.selected, EditorSelection::Step((*id).to_owned()));
+            assert_eq!(doc.locate(id).map(|(list, _)| list), Some(to.list.clone()));
+        }
+        assert_eq!(doc.total_step_count(), 10);
+
+        let saved = doc.to_workflow_def();
+        assert_eq!(
+            saved_order(&saved),
+            [
+                "pr",
+                "fix [done test]",
+                "checks [audit lint types | plan]",
+                "route [report review | implement]",
+            ]
+        );
+        for (id, _) in &moves {
+            assert_eq!(saved_node(&saved, id), saved_node(&original, id), "{id}");
+        }
+    }
+
+    /// A loop keeps at least one step, and a loop, branch or parallel block of the workflow's own,
+    /// or one inside a block that shows as a step, never goes among another block's steps
+    /// (BRUK-217): those drops change nothing.
+    #[test]
+    fn a_loops_last_step_and_the_blocks_stay_where_they_can_be_edited() {
+        let catalog = BrukCatalog::builtin_only();
+        let original = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: retry
+    name: Retry
+    exit_conditions:
+      - { step: only, field: exit_code, operator: equals, expected: '0' }
+    steps:
+      - { kind: shell_command, id: only, name: Only, command: make }
+  - kind: parallel
+    id: lanes
+    name: Lanes
+    lanes:
+      - id: one
+        steps:
+          - kind: loop
+            id: inner
+            name: Inner
+            steps:
+              - { kind: shell_command, id: deep, name: Deep, command: make, writes: false }
+      - id: two
+        steps: []
+  - { kind: shell_command, id: after, name: After, command: make }
+",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .unwrap();
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        let before = doc.clone();
+
+        let refused = [
+            ("only", slot(StepList::Spine, 3), MoveRefusal::LoopsLastStep),
+            (
+                "only",
+                slot(in_lane("lanes", 1), 0),
+                MoveRefusal::LoopsLastStep,
+            ),
+            (
+                "retry",
+                slot(in_lane("lanes", 1), 0),
+                MoveRefusal::BlockInBlock,
+            ),
+            (
+                "lanes",
+                slot(in_loop("retry"), 0),
+                MoveRefusal::BlockInBlock,
+            ),
+            (
+                "inner",
+                slot(in_lane("lanes", 1), 0),
+                MoveRefusal::BlockInBlock,
+            ),
+            (
+                "inner",
+                slot(in_loop("retry"), 1),
+                MoveRefusal::BlockInBlock,
+            ),
+            ("missing", slot(StepList::Spine, 0), MoveRefusal::Unknown),
+            ("after", slot(in_loop("nowhere"), 0), MoveRefusal::Unknown),
+            (
+                "after",
+                slot(in_case("lanes", Some(0)), 0),
+                MoveRefusal::Unknown,
+            ),
+        ];
+        for (id, to, why) in refused {
+            assert_eq!(
+                doc.check_move(id, &to),
+                MoveOutcome::Refused(why),
+                "{id} {to:?}"
+            );
+            assert_eq!(
+                doc.move_item(id, &to),
+                MoveOutcome::Refused(why),
+                "{id} {to:?}"
+            );
+            assert_eq!(doc, before, "{id} {to:?}");
+        }
+        assert_eq!(
+            MoveRefusal::LoopsLastStep.to_string(),
+            "A loop keeps at least one step."
+        );
+
+        // The block inside a lane moves within it, and out onto the spine.
+        let mut moved = doc.clone();
+        assert_eq!(
+            moved.move_item("after", &slot(in_lane("lanes", 0), 0)),
+            MoveOutcome::Moved
+        );
+        assert_eq!(
+            moved.move_item("inner", &slot(in_lane("lanes", 0), 0)),
+            MoveOutcome::Moved
+        );
+        assert_eq!(
+            moved.move_item("inner", &slot(StepList::Spine, 0)),
+            MoveOutcome::Moved
+        );
+        let saved = moved.to_workflow_def();
+        assert_eq!(
+            saved_order(&saved),
+            ["inner [deep]", "retry [only]", "lanes [after | ]"]
+        );
+        assert_eq!(saved_node(&saved, "inner"), saved_node(&original, "inner"));
+    }
+
+    /// Dropping a step or block back where it was, in the slot before it or the one after it,
+    /// changes nothing, its selection and whether the workflow has changed included (BRUK-217).
+    #[test]
+    fn dropping_a_step_or_block_where_it_was_changes_nothing() {
+        let (_, doc) = draggable();
+        assert!(!doc.has_unsaved_changes);
+        let unchanged = [
+            ("fix", slot(StepList::Spine, 1)),
+            ("fix", slot(StepList::Spine, 2)),
+            ("done", slot(StepList::Spine, 5)),
+            ("done", slot(StepList::Spine, 99)),
+            ("implement", slot(in_loop("fix"), 0)),
+            ("implement", slot(in_loop("fix"), 1)),
+            ("test", slot(in_loop("fix"), 2)),
+            ("report", slot(in_case("route", None), 0)),
+            ("audit", slot(in_lane("checks", 1), 1)),
+        ];
+        for (id, to) in unchanged {
+            let mut dropped = doc.clone();
+            assert_eq!(
+                dropped.check_move(id, &to),
+                MoveOutcome::Unchanged,
+                "{id} {to:?}"
+            );
+            assert_eq!(
+                dropped.move_item(id, &to),
+                MoveOutcome::Unchanged,
+                "{id} {to:?}"
+            );
+            assert_eq!(dropped, doc, "{id} {to:?}");
+        }
+    }
+
+    /// Whichever step comes first in a loop that passes the last attempt's outputs on says it
+    /// reads them, and a step that leaves the first place, or the loop, no longer does; the loop's
+    /// exit conditions on a step that leaves it read its last step instead (BRUK-217). Saving
+    /// writes the moved steps as they were.
+    #[test]
+    fn a_loops_first_step_reads_the_previous_attempt_whatever_moves() {
+        let (original, mut doc) = draggable();
+        let subtitle = |doc: &WorkflowEditorDocument, id: &str| {
+            doc.find_step(id).and_then(|step| step.subtitle.clone())
+        };
+        let previous = Some(LOOP_PREVIOUS_SUBTITLE.to_owned());
+        assert_eq!(subtitle(&doc, "implement"), previous);
+        assert_eq!(subtitle(&doc, "test"), None);
+
+        doc.move_item("test", &slot(in_loop("fix"), 0));
+        assert_eq!(subtitle(&doc, "test"), previous);
+        assert_eq!(subtitle(&doc, "implement"), None);
+
+        // In from the spine to the top of the loop, then out to a lane.
+        doc.move_item("done", &slot(in_loop("fix"), 0));
+        assert_eq!(subtitle(&doc, "done"), previous);
+        assert_eq!(subtitle(&doc, "test"), None);
+        doc.move_item("done", &slot(in_lane("checks", 1), 0));
+        assert_eq!(subtitle(&doc, "done"), None);
+        assert_eq!(subtitle(&doc, "test"), previous);
+
+        // The test leaves the loop, whose exit condition reads its last step now.
+        doc.move_item("test", &slot(StepList::Spine, 0));
+        assert_eq!(subtitle(&doc, "test"), None);
+        assert_eq!(subtitle(&doc, "implement"), previous);
+        let fix = doc.find_loop("fix").unwrap();
+        assert_eq!(fix.exit_conditions[0].step_id, "implement");
+        assert_eq!(fix.exit_expression(), "steps.implement.exit_code = 0");
+
+        // Without passing outputs on, no step says it.
+        doc.toggle_loop_pass_previous("fix");
+        doc.move_item("plan", &slot(in_loop("fix"), 0));
+        assert_eq!(subtitle(&doc, "plan"), None);
+        assert_eq!(subtitle(&doc, "implement"), None);
+
+        let saved = doc.to_workflow_def();
+        for id in ["test", "done", "plan", "implement"] {
+            assert_eq!(saved_node(&saved, id), saved_node(&original, id), "{id}");
+        }
+    }
+
+    /// Validate reports what a new order breaks (BRUK-217): a step that reads the outputs of one
+    /// moved after it, and a branch whose conditions read a step moved after it.
+    #[test]
+    fn validate_reports_the_references_a_move_breaks() {
+        let catalog = BrukCatalog::builtin_only();
+        let original = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf
+name: Wf
+steps:
+  - { kind: shell_command, id: check, name: Check, command: make check }
+  - { kind: comment_on_issue, id: report, name: Report, body: '{{ steps.check.stdout }}' }
+  - kind: branch
+    id: route
+    name: Route
+    cases:
+      - when:
+          - { step: check, field: exit_code, operator: equals, expected: '0' }
+        steps:
+          - { kind: comment_on_issue, id: green, name: Green, body: Green. }
+",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .unwrap();
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        let models = AgentModels::default();
+        assert_eq!(
+            doc.validate_with_catalog(&catalog, &models).warnings,
+            Vec::<String>::new()
+        );
+
+        doc.move_item("check", &slot(StepList::Spine, 3));
+        let report = doc.validate_with_catalog(&catalog, &models);
+        assert_eq!(
+            report.warnings,
+            [
+                "Step 'Report' reads '{{ steps.check.stdout }}' where it may be missing: step 'Check' doesn't always run before it.",
+                "Branch 'Route' reads '{{ steps.check.exit_code }}' where it may be missing: step 'Check' doesn't always run before it.",
             ]
         );
     }

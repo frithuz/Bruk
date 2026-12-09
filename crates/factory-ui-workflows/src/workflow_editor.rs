@@ -9,8 +9,8 @@ use factory_ui_common::settings_form::{SettingsForm, SettingsFormState};
 use factory_workflows::graph::{BlockKind, DiagramHandler, DiagramItem, HandlerThen};
 use factory_workflows::{
     EditorBranchBlock, EditorLoopBlock, EditorParallelBlock, EditorSelection, EditorStep, JoinMode,
-    LaneFailure, LoopExitCondition, ModuleStepType, PaletteCategory, SpineItem, StepTypeKind,
-    WorkflowEditorDocument,
+    LaneFailure, LoopExitCondition, ModuleStepType, PaletteCategory, SpineItem, StepList,
+    StepTypeKind, WorkflowEditorDocument,
 };
 use nsh_base::{ButtonElement, SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
@@ -18,6 +18,7 @@ use nsh_core::prelude::*;
 use factory_store as store;
 use factory_ui_kit::{icons, palette};
 
+use crate::canvas_drag::{CanvasDrag, CanvasList};
 use crate::held_back::{held_back_banner, notice_banner};
 use crate::run_form::run_form_card;
 
@@ -771,80 +772,90 @@ fn palette_step_card(kind: StepTypeKind, is_highlighted: bool) -> impl IntoEleme
 // --- Center Pane: Visual Workflow Canvas ------------------------------------------------
 
 fn center_workflow_canvas() -> impl IntoElement {
+    let drag = CanvasDrag::new();
+    drag.bind_escape();
     scroll()
+        .element_ref(&drag.scroll)
+        .on_scroll(move |e: &ScrollEvent| drag.scrolled(e))
         .flex_1()
         .min_w(px(0.0))
         .bg(palette::canvas_bg())
-        .child(dynamic(move || {
-            let doc = store::active_workflow_editor();
-            let validation = store::workflow_editor_validation();
-            let history_open = store::workflow_editor_history_open();
-            let run_open = store::workflow_editor_run_open();
-            let workflow_id = store::active_workflow_editor_workflow_id();
-            let off = store::workflow_switched_off_message(&workflow_id);
-
-            let mut inner = view().w(px(CANVAS_FLOW_WIDTH)).gap(px(0.0));
-
-            if let Some(report) = validation {
-                inner = inner.child(view().mb(px(14.0)).child(validation_banner(
-                    report.is_valid,
-                    &report.summary,
-                    &report.issues,
-                    &report.warnings,
-                )));
-            }
-
-            if history_open {
-                inner = inner.child(view().mb(px(14.0)).child(version_history_card(&doc)));
-            }
-
-            let blocked = off.is_some();
-            if let Some(message) = off {
-                inner = inner.child(view().mb(px(14.0)).child(notice_banner(
-                    "wfe-off-banner",
-                    "Off",
-                    message,
-                )));
-            }
-            let hold = store::active_workflow_editor_hold();
-            if let Some(hold) = &hold {
-                inner = inner.child(
-                    view()
-                        .mb(px(14.0))
-                        .child(held_back_banner("wfe", hold, None)),
-                );
-            }
-            // Runs that take a branch's case are held at a step of it that can't run now
-            // (BRUK-173); the workflow isn't held back for it.
-            let branch_holds = store::active_workflow_editor_branch_holds();
-            if !branch_holds.is_empty() {
-                inner = inner.child(view().mb(px(14.0)).child(notice_banner(
-                    "wfe-branch-held-banner",
-                    "Held if taken",
-                    store::BranchHold::messages(&branch_holds),
-                )));
-            }
-
-            if run_open {
-                inner = inner.child(view().mb(px(14.0)).child(run_form_card(
-                    "wfe",
-                    &workflow_id,
-                    &doc.workflow_name,
-                    blocked || hold.is_some(),
-                    store::close_workflow_editor_run_form,
-                )));
-            }
-
-            inner = inner.child(inputs_header_card(&doc));
-            inner = inner.child(canvas_nodes_spine(&doc));
-
+        .child(
             view()
-                .flex_1()
-                .items_center()
-                .px(px(28.0))
-                .py(px(22.0))
-                .child(inner)
-        }))
+                .element_ref(&drag.content)
+                .child(dynamic(move || {
+                    drag.clear_lists();
+                    let doc = store::active_workflow_editor();
+                    let validation = store::workflow_editor_validation();
+                    let history_open = store::workflow_editor_history_open();
+                    let run_open = store::workflow_editor_run_open();
+                    let workflow_id = store::active_workflow_editor_workflow_id();
+                    let off = store::workflow_switched_off_message(&workflow_id);
+
+                    let mut inner = view().w(px(CANVAS_FLOW_WIDTH)).gap(px(0.0));
+
+                    if let Some(report) = validation {
+                        inner = inner.child(view().mb(px(14.0)).child(validation_banner(
+                            report.is_valid,
+                            &report.summary,
+                            &report.issues,
+                            &report.warnings,
+                        )));
+                    }
+
+                    if history_open {
+                        inner = inner.child(view().mb(px(14.0)).child(version_history_card(&doc)));
+                    }
+
+                    let blocked = off.is_some();
+                    if let Some(message) = off {
+                        inner = inner.child(view().mb(px(14.0)).child(notice_banner(
+                            "wfe-off-banner",
+                            "Off",
+                            message,
+                        )));
+                    }
+                    let hold = store::active_workflow_editor_hold();
+                    if let Some(hold) = &hold {
+                        inner = inner.child(
+                            view()
+                                .mb(px(14.0))
+                                .child(held_back_banner("wfe", hold, None)),
+                        );
+                    }
+                    // Runs that take a branch's case are held at a step of it that can't run now
+                    // (BRUK-173); the workflow isn't held back for it.
+                    let branch_holds = store::active_workflow_editor_branch_holds();
+                    if !branch_holds.is_empty() {
+                        inner = inner.child(view().mb(px(14.0)).child(notice_banner(
+                            "wfe-branch-held-banner",
+                            "Held if taken",
+                            store::BranchHold::messages(&branch_holds),
+                        )));
+                    }
+
+                    if run_open {
+                        inner = inner.child(view().mb(px(14.0)).child(run_form_card(
+                            "wfe",
+                            &workflow_id,
+                            &doc.workflow_name,
+                            blocked || hold.is_some(),
+                            store::close_workflow_editor_run_form,
+                        )));
+                    }
+
+                    inner = inner.child(inputs_header_card(&doc));
+                    inner = inner.child(canvas_nodes_spine(&doc, drag));
+
+                    view()
+                        .flex_1()
+                        .items_center()
+                        .px(px(28.0))
+                        .py(px(22.0))
+                        .child(inner)
+                }))
+                .child(drag.drop_line()),
+        )
 }
 
 /// The result of Validate: green for a valid workflow, amber for a valid one with warnings (what
@@ -1058,22 +1069,22 @@ fn inputs_header_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
 /// The workflow's steps top to bottom, laid out from its diagram as the run view draws a run's
 /// (BRUK-168): each loop with its steps inside, each branch with its cases side by side
 /// (BRUK-173), each parallel block with its `on_merge_conflict:` handler under it (BRUK-177), and
-/// each step or block with its `on_failure:` handler under it (BRUK-170).
-fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
-    let mut spine = view().w_full().gap(px(0.0));
+/// each step or block with its `on_failure:` handler under it (BRUK-170). Each step and block
+/// can be dragged to another place, its handlers with it (BRUK-217).
+fn canvas_nodes_spine(doc: &WorkflowEditorDocument, drag: CanvasDrag) -> impl IntoElement {
+    let area = element_ref();
+    let mut list = CanvasList::new(StepList::Spine, area, doc.nodes.len(), 18.0);
+    let mut spine = view().element_ref(&area).w_full().gap(px(0.0));
     for item in &doc.spine() {
-        match item {
+        let (id, card) = match item {
             SpineItem::Step { step, on_failure } => {
                 let number = doc.step_number(&step.id).unwrap_or(1);
                 let is_selected = doc.selected == EditorSelection::Step(step.id.clone());
-                spine = spine.child(vertical_connector(18.0)).child(step_card(
-                    step,
-                    number,
-                    is_selected,
-                ));
+                let mut card = view().w_full().child(step_card(step, number, is_selected));
                 if let Some(handler) = on_failure {
-                    spine = spine.child(on_failure_card(&step.id, handler));
+                    card = card.child(on_failure_card(&step.id, handler));
                 }
+                (&step.id, card)
             }
             SpineItem::Loop {
                 block,
@@ -1081,12 +1092,17 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
                 on_failure,
             } => {
                 let is_loop_selected = doc.selected == EditorSelection::Loop(block.id.clone());
-                spine = spine
-                    .child(vertical_connector(18.0))
-                    .child(loop_container_card(doc, block, steps, is_loop_selected));
+                let mut card = view().w_full().child(loop_container_card(
+                    doc,
+                    drag,
+                    block,
+                    steps,
+                    is_loop_selected,
+                ));
                 if let Some(handler) = on_failure {
-                    spine = spine.child(on_failure_card(&block.id, handler));
+                    card = card.child(on_failure_card(&block.id, handler));
                 }
+                (&block.id, card)
             }
             SpineItem::Branch {
                 block,
@@ -1094,12 +1110,17 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
                 on_failure,
             } => {
                 let is_selected = doc.selected == EditorSelection::Branch(block.id.clone());
-                spine = spine
-                    .child(vertical_connector(18.0))
-                    .child(branch_container_card(doc, block, cases, is_selected));
+                let mut card = view().w_full().child(branch_container_card(
+                    doc,
+                    drag,
+                    block,
+                    cases,
+                    is_selected,
+                ));
                 if let Some(handler) = on_failure {
-                    spine = spine.child(on_failure_card(&block.id, handler));
+                    card = card.child(on_failure_card(&block.id, handler));
                 }
+                (&block.id, card)
             }
             SpineItem::Parallel {
                 block,
@@ -1109,29 +1130,72 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
                 on_failure,
             } => {
                 let is_selected = doc.selected == EditorSelection::Parallel(block.id.clone());
-                spine = spine
-                    .child(vertical_connector(18.0))
-                    .child(parallel_container_card(doc, block, lanes, is_selected));
+                let mut card = view().w_full().child(parallel_container_card(
+                    doc,
+                    drag,
+                    block,
+                    lanes,
+                    is_selected,
+                ));
                 if !pick.is_empty() {
-                    spine = spine.child(pick_card(block, pick));
+                    card = card.child(pick_card(block, pick));
                 }
                 if !on_merge_conflict.is_empty() {
-                    spine = spine.child(on_merge_conflict_card(block, on_merge_conflict));
+                    card = card.child(on_merge_conflict_card(block, on_merge_conflict));
                 }
                 if let Some(handler) = on_failure {
-                    spine = spine.child(on_failure_card(&block.id, handler));
+                    card = card.child(on_failure_card(&block.id, handler));
                 }
+                (&block.id, card)
             }
+        };
+        let card_ref = element_ref();
+        if let Some((StepList::Spine, index)) = doc.locate(id) {
+            list.card(index, card_ref);
         }
+        spine = spine
+            .child(vertical_connector(18.0))
+            .child(drag.draggable(id, card.element_ref(&card_ref)));
     }
 
+    let end = element_ref();
+    list.end(end);
+    drag.add_list(list);
     spine.child(
         view()
             .w_full()
             .items_center()
             .pt(px(16.0))
-            .child(add_step_canvas_button()),
+            .child(view().element_ref(&end).child(add_step_canvas_button())),
     )
+}
+
+/// The card of `step`, a step inside a block, with its `on_failure:` card `gap` under it, to
+/// drag within its block's `list`, where it is at `index`, or out of it (BRUK-217).
+fn inner_step_card(
+    doc: &WorkflowEditorDocument,
+    drag: CanvasDrag,
+    list: &mut CanvasList,
+    index: Option<usize>,
+    step: &EditorStep,
+    on_failure: Option<&DiagramHandler>,
+    gap: f32,
+) -> View {
+    let number = doc.step_number(&step.id).unwrap_or(1);
+    let selected = doc.selected == EditorSelection::Step(step.id.clone());
+    let card_ref = element_ref();
+    let mut card = view()
+        .element_ref(&card_ref)
+        .w_full()
+        .gap(px(gap))
+        .child(step_card(step, number, selected));
+    if let Some(handler) = on_failure {
+        card = card.child(on_failure_card(&step.id, handler));
+    }
+    if let Some(index) = index {
+        list.card(index, card_ref);
+    }
+    drag.draggable(&step.id, card)
 }
 
 /// The `on_failure:` handler of the step or loop `owner`, under it (BRUK-170): the steps that run
@@ -1393,6 +1457,7 @@ fn step_card(step: &EditorStep, number: u32, is_selected: bool) -> impl IntoElem
 
 fn loop_container_card(
     doc: &WorkflowEditorDocument,
+    drag: CanvasDrag,
     block: &EditorLoopBlock,
     steps: &[(&EditorStep, Option<DiagramHandler>)],
     is_selected: bool,
@@ -1401,18 +1466,30 @@ fn loop_container_card(
     let loop_id_footer = block.id.clone();
     let test_id = format!("wfe-node-{}", block.id);
 
-    let mut inner_steps_col = view().flex_1().min_w(px(0.0)).gap(px(0.0));
+    let area = element_ref();
+    let loop_id = block.id.clone();
+    let mut list = CanvasList::new(StepList::Loop { loop_id }, area, block.steps.len(), 10.0);
+    let mut inner_steps_col = view()
+        .element_ref(&area)
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(0.0));
     for (idx, (child_step, on_failure)) in steps.iter().enumerate() {
         if idx > 0 {
             inner_steps_col = inner_steps_col.child(vertical_connector(10.0));
         }
-        let number = doc.step_number(&child_step.id).unwrap_or(1);
-        let child_selected = doc.selected == EditorSelection::Step(child_step.id.clone());
-        inner_steps_col = inner_steps_col.child(step_card(child_step, number, child_selected));
-        if let Some(handler) = on_failure {
-            inner_steps_col = inner_steps_col.child(on_failure_card(&child_step.id, handler));
-        }
+        let index = block.steps.iter().position(|step| step.id == child_step.id);
+        inner_steps_col = inner_steps_col.child(inner_step_card(
+            doc,
+            drag,
+            &mut list,
+            index,
+            child_step,
+            on_failure.as_ref(),
+            0.0,
+        ));
     }
+    drag.add_list(list);
 
     let outer = view()
         .w_full()
@@ -1531,6 +1608,7 @@ fn loop_container_card(
 /// branch takes it over its steps, and its `else:` last; selecting it edits its cases.
 fn branch_container_card(
     doc: &WorkflowEditorDocument,
+    drag: CanvasDrag,
     block: &EditorBranchBlock,
     cases: &[Vec<(&EditorStep, Option<DiagramHandler>)>],
     is_selected: bool,
@@ -1543,7 +1621,18 @@ fn branch_container_card(
             Some(index) => (block.case_label(index), block.case_when(index)),
             None => ("else".to_owned(), "otherwise".to_owned()),
         };
+        let held = match case {
+            Some(index) => block.cases.get(index).map_or(&[][..], |case| &case.steps),
+            None => block.else_steps.as_deref().unwrap_or_default(),
+        };
+        let area = element_ref();
+        let branch_list = StepList::Branch {
+            branch_id: block.id.clone(),
+            case,
+        };
+        let mut list = CanvasList::new(branch_list, area, held.len(), 6.0);
         let mut column = view()
+            .element_ref(&area)
             .test_id(&format!("wfe-branch-case-{}-{label}", block.id))
             .flex_1()
             .min_w(px(0.0))
@@ -1566,30 +1655,43 @@ fn branch_container_card(
                     .text_color(palette::text_muted()),
             );
         for (child_step, on_failure) in steps {
-            let number = doc.step_number(&child_step.id).unwrap_or(1);
-            let child_selected = doc.selected == EditorSelection::Step(child_step.id.clone());
-            column = column.child(step_card(child_step, number, child_selected));
-            if let Some(handler) = on_failure {
-                column = column.child(on_failure_card(&child_step.id, handler));
-            }
+            let index = held.iter().position(|step| step.id == child_step.id);
+            column = column.child(inner_step_card(
+                doc,
+                drag,
+                &mut list,
+                index,
+                child_step,
+                on_failure.as_ref(),
+                6.0,
+            ));
         }
+        let end = element_ref();
+        list.end(end);
+        drag.add_list(list);
         let add_to = branch_id.clone();
         column = column.child(
-            button()
-                .test_id(&format!("wfe-branch-add-step-{}-{idx}", block.id))
-                .accessibility_label("Add step to this case")
-                .on_press(move || {
-                    store::add_workflow_editor_branch_step(&add_to, case, StepTypeKind::ClaudeTask);
-                })
-                .py(px(2.0))
-                .hover(|s| s.opacity(0.8))
-                .active(|s| s.opacity(0.65))
-                .child(
-                    text("+ Add step")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::link_blue()),
-                ),
+            view().element_ref(&end).child(
+                button()
+                    .test_id(&format!("wfe-branch-add-step-{}-{idx}", block.id))
+                    .accessibility_label("Add step to this case")
+                    .on_press(move || {
+                        store::add_workflow_editor_branch_step(
+                            &add_to,
+                            case,
+                            StepTypeKind::ClaudeTask,
+                        );
+                    })
+                    .py(px(2.0))
+                    .hover(|s| s.opacity(0.8))
+                    .active(|s| s.opacity(0.65))
+                    .child(
+                        text("+ Add step")
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::link_blue()),
+                    ),
+            ),
         );
         columns = columns.child(column);
     }
@@ -1653,6 +1755,7 @@ fn branch_container_card(
 /// when it's done.
 fn parallel_container_card(
     doc: &WorkflowEditorDocument,
+    drag: CanvasDrag,
     block: &EditorParallelBlock,
     lanes: &[Vec<(&EditorStep, Option<DiagramHandler>)>],
     is_selected: bool,
@@ -1664,7 +1767,15 @@ fn parallel_container_card(
             .lanes
             .get(idx)
             .map_or_else(String::new, |lane| lane.id.clone());
+        let held = block.lanes.get(idx).map_or(&[][..], |lane| &lane.steps);
+        let area = element_ref();
+        let lane_list = StepList::Lane {
+            block_id: block.id.clone(),
+            lane: idx,
+        };
+        let mut list = CanvasList::new(lane_list, area, held.len(), 6.0);
         let mut column = view()
+            .element_ref(&area)
             .test_id(&format!("wfe-parallel-lane-{}-{lane_id}", block.id))
             .flex_1()
             .min_w(px(0.0))
@@ -1682,34 +1793,43 @@ fn parallel_container_card(
                     .text_color(palette::text_secondary()),
             );
         for (child_step, on_failure) in steps {
-            let number = doc.step_number(&child_step.id).unwrap_or(1);
-            let child_selected = doc.selected == EditorSelection::Step(child_step.id.clone());
-            column = column.child(step_card(child_step, number, child_selected));
-            if let Some(handler) = on_failure {
-                column = column.child(on_failure_card(&child_step.id, handler));
-            }
+            let index = held.iter().position(|step| step.id == child_step.id);
+            column = column.child(inner_step_card(
+                doc,
+                drag,
+                &mut list,
+                index,
+                child_step,
+                on_failure.as_ref(),
+                6.0,
+            ));
         }
+        let end = element_ref();
+        list.end(end);
+        drag.add_list(list);
         let add_to = block_id.clone();
         column = column.child(
-            button()
-                .test_id(&format!("wfe-parallel-add-step-{}-{idx}", block.id))
-                .accessibility_label("Add step to this lane")
-                .on_press(move || {
-                    store::add_workflow_editor_parallel_step(
-                        &add_to,
-                        idx,
-                        StepTypeKind::ShellCommand,
-                    );
-                })
-                .py(px(2.0))
-                .hover(|s| s.opacity(0.8))
-                .active(|s| s.opacity(0.65))
-                .child(
-                    text("+ Add step")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::link_blue()),
-                ),
+            view().element_ref(&end).child(
+                button()
+                    .test_id(&format!("wfe-parallel-add-step-{}-{idx}", block.id))
+                    .accessibility_label("Add step to this lane")
+                    .on_press(move || {
+                        store::add_workflow_editor_parallel_step(
+                            &add_to,
+                            idx,
+                            StepTypeKind::ShellCommand,
+                        );
+                    })
+                    .py(px(2.0))
+                    .hover(|s| s.opacity(0.8))
+                    .active(|s| s.opacity(0.65))
+                    .child(
+                        text("+ Add step")
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::link_blue()),
+                    ),
+            ),
         );
         columns = columns.child(column);
     }
