@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Bruk's Internet Access Policy, which Little Snitch shows for Bruk's connections. Packaging copies
+  it to Bruk.app/Contents/Resources before the bundle is signed (scripts/add-internet-access-policy.sh).
+
+  Every host a built-in module's network capability names, and every host the updater reaches,
+  needs an entry here: crates/factory-app/tests/internet_access_policy.rs checks that, and that no
+  entry names a host nothing reaches any more.
+-->
+<plist version="1.0">
+<dict>
+	<key>DeveloperName</key>
+	<string>Frithuz</string>
+	<key>Website</key>
+	<string>https://github.com/frithuz/Bruk</string>
+	<key>ApplicationDescription</key>
+	<string>Bruk runs coding agents on your projects through workflows. Bruk itself connects to the internet to check for and download its own updates, to install the agents you choose, and for the issue sources and workflow steps you set up. The agents, git and gh run as programs of their own and make their own connections. It's a Plan connects to whichever server a project names.</string>
+	<key>Connections</key>
+	<array>
+		<dict>
+			<key>IsIncoming</key>
+			<false/>
+			<key>Host</key>
+			<array>
+				<string>github.com</string>
+				<string>objects.githubusercontent.com</string>
+				<string>release-assets.githubusercontent.com</string>
+			</array>
+			<key>NetworkProtocol</key>
+			<string>TCP</string>
+			<key>Port</key>
+			<string>443</string>
+			<key>Relevance</key>
+			<string>Default</string>
+			<key>Purpose</key>
+			<string>Bruk checks GitHub Releases for new versions of itself and downloads them from there. It also downloads the Claude agent adapter from its GitHub release when you install Claude.</string>
+			<key>DenyConsequences</key>
+			<string>If you deny these connections, Bruk can't check for or install updates, and can't install or update the Claude agent.</string>
+		</dict>
+		<dict>
+			<key>IsIncoming</key>
+			<false/>
+			<key>Host</key>
+			<string>cdn.agentclientprotocol.com</string>
+			<key>NetworkProtocol</key>
+			<string>TCP</string>
+			<key>Port</key>
+			<string>443</string>
+			<key>Relevance</key>
+			<string>Default</string>
+			<key>Purpose</key>
+			<string>Bruk reads the Agent Client Protocol registry to find the agents it can install and their latest versions.</string>
+			<key>DenyConsequences</key>
+			<string>If you deny these connections, Bruk can't install or update the Claude and Codex agents.</string>
+		</dict>
+		<dict>
+			<key>IsIncoming</key>
+			<false/>
+			<key>Host</key>
+			<array>
+				<string>nodejs.org</string>
+				<string>registry.npmjs.org</string>
+			</array>
+			<key>NetworkProtocol</key>
+			<string>TCP</string>
+			<key>Port</key>
+			<string>443</string>
+			<key>Relevance</key>
+			<string>Default</string>
+			<key>Purpose</key>
+			<string>Bruk downloads its own copy of Node.js and the Codex agent's npm package when you install Codex.</string>
+			<key>DenyConsequences</key>
+			<string>If you deny these connections, Bruk can't install or update the Codex agent.</string>
+		</dict>
+		<dict>
+			<key>IsIncoming</key>
+			<false/>
+			<key>Host</key>
+			<array>
+				<string>antigravity-cli-auto-updater-974169037036.us-central1.run.app</string>
+				<string>storage.googleapis.com</string>
+			</array>
+			<key>NetworkProtocol</key>
+			<string>TCP</string>
+			<key>Port</key>
+			<string>443</string>
+			<key>Relevance</key>
+			<string>Default</string>
+			<key>Purpose</key>
+			<string>Bruk reads Google's release feed for the Antigravity CLI and downloads the CLI from Google Cloud Storage when you install Antigravity.</string>
+			<key>DenyConsequences</key>
+			<string>If you deny these connections, Bruk can't install or update the Antigravity agent.</string>
+		</dict>
+		<dict>
+			<key>IsIncoming</key>
+			<false/>
+			<key>Host</key>
+			<string>api.github.com</string>
+			<key>NetworkProtocol</key>
+			<string>TCP</string>
+			<key>Port</key>
+			<string>443</string>
+			<key>Relevance</key>
+			<string>Default</string>
+			<key>Purpose</key>
+			<string>Bruk reads issues from the GitHub API for projects that take their work from GitHub Issues.</string>
+			<key>DenyConsequences</key>
+			<string>If you deny these connections, projects can't sync issues from GitHub.</string>
+		</dict>
+		<dict>
+			<key>IsIncoming</key>
+			<false/>
+			<key>Host</key>
+			<string>openrouter.ai</string>
+			<key>NetworkProtocol</key>
+			<string>TCP</string>
+			<key>Port</key>
+			<string>443</string>
+			<key>Relevance</key>
+			<string>Default</string>
+			<key>Purpose</key>
+			<string>Bruk calls OpenRouter's API for workflow steps that ask a model through OpenRouter, and when you test an OpenRouter connection.</string>
+			<key>DenyConsequences</key>
+			<string>If you deny these connections, OpenRouter workflow steps fail.</string>
+		</dict>
+		<dict>
+			<key>IsIncoming</key>
+			<false/>
+			<key>Host</key>
+			<string>*</string>
+			<key>NetworkProtocol</key>
+			<string>TCP</string>
+			<key>Port</key>
+			<string>443</string>
+			<key>Relevance</key>
+			<string>Default</string>
+			<key>Purpose</key>
+			<string>Bruk connects to the It's a Plan server a project names, to sync its issues, and when you test the connection.</string>
+			<key>DenyConsequences</key>
+			<string>If you deny these connections, projects can't sync issues from that It's a Plan server.</string>
+		</dict>
+	</array>
+</dict>
+</plist>
