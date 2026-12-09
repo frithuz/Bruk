@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use factory_config::{AppPreferences, BrukHome, HomeEnvironment};
 use factory_secrets::{MemoryStore, default_secret_store};
 use factory_storage::ProjectDatabase;
-use factory_types::{AgentProviderId, ProjectId};
+use factory_types::{AgentProviderId, CommandPath, ProjectId};
 use factory_workflows::FactoryState;
 use nsh_core::prelude::*;
 
@@ -51,6 +51,26 @@ impl PathLookup {
         match self {
             Self::SystemPath => std::env::var_os("PATH"),
             Self::ExplicitPath(path) => Some(path.clone()),
+        }
+    }
+
+    /// Where the `PATH` of a project's shell steps and agents comes from (BRUK-225): the login
+    /// shell's when the project inherits the host's (`inherit_host_path`), else Bruk's own.
+    /// Isolated tests don't ask the user's login shell: their own `PATH` stands in for its answer,
+    /// ahead of Bruk's, as a login shell's comes ahead of the system's folders.
+    pub(crate) fn command_path(&self, inherit_host_path: bool) -> CommandPath {
+        if !inherit_host_path {
+            return CommandPath::Bruk;
+        }
+        match self {
+            Self::SystemPath => CommandPath::LoginShell,
+            Self::ExplicitPath(path) => {
+                let own = std::env::var_os("PATH").unwrap_or_default();
+                CommandPath::Given(Ok(std::env::split_paths(path)
+                    .chain(std::env::split_paths(&own))
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .collect()))
+            }
         }
     }
 }

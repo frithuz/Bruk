@@ -11,8 +11,8 @@
 //!   (built-in modules included):
 //!   - processes through the shared child-process helper, in their own process group and
 //!     session, with an environment built from scratch: [`MINIMAL_ENV_VARS`] for installs and
-//!     probes, or a session's variables and secrets for the agent, never Bruk's own credentials,
-//!     and always the user's real `HOME`;
+//!     probes, or a session's variables, secrets and `PATH` for the agent, never Bruk's own
+//!     credentials, and always the user's real `HOME`;
 //!   - `<Bruk home>/modules/<module id>/{data,cache,tmp}`, as canonical paths;
 //!   - HTTPS with the operating system's certificate checks, each redirect's host checked, and
 //!     downloads verified (size, SHA-256 or SRI) before they're moved into place;

@@ -2923,26 +2923,28 @@ fn environment_tab() -> impl IntoElement {
                     body = body.child(mcp_card);
                 }
 
-                // Saved, but runs neither read .env.local nor change their PATH by them yet.
-                if factory_flags::pending_settings() {
-                    body = body.child(
-                        grouped_card("Shell & dotenv")
-                            .child(card_divider())
-                            .child(toggle_row(
-                                "Load .env.local from repository root",
-                                "Automatically read untracked .env.local files before running workflow commands.",
-                                settings.load_dotenv_local,
-                                store::toggle_project_load_dotenv,
-                            ))
-                            .child(card_divider())
-                            .child(toggle_row(
-                                "Inherit host PATH and toolchain shims",
-                                "Expose Homebrew, rustup, and nvm binaries from your login shell.",
-                                settings.inherit_host_path,
-                                store::toggle_project_inherit_host_path,
-                            )),
-                    );
+                // Runs and chats act on the PATH toggle (BRUK-225). The .env.local one is saved, but
+                // nothing reads .env.local yet.
+                let dotenv = factory_flags::pending_settings();
+                let mut shell_card =
+                    grouped_card(if dotenv { "Shell & dotenv" } else { "Shell" });
+                if dotenv {
+                    shell_card = shell_card.child(card_divider()).child(toggle_row(
+                        "Load .env.local from repository root",
+                        "Automatically read untracked .env.local files before running workflow commands.",
+                        settings.load_dotenv_local,
+                        store::toggle_project_load_dotenv,
+                    ));
                 }
+                body = body.child(
+                    shell_card.child(card_divider()).child(toggle_row_with_id(
+                        Some("ps-inherit-host-path".to_owned()),
+                        "Inherit host PATH and toolchain shims",
+                        "Give shell steps and agents your login shell's PATH, so they find Homebrew, rustup, pnpm and nvm tools. A PATH set as a project variable, or in a step's env:, still wins.",
+                        settings.inherit_host_path,
+                        store::toggle_project_inherit_host_path,
+                    )),
+                );
                 body.child(settings_messages_strip())
             })),
     )

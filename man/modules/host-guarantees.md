@@ -127,7 +127,9 @@ modules from outside Bruk:
   session, and is stopped on Stop, at its deadline, and when Bruk quits. Its environment is built
   from scratch: `MINIMAL_ENV_VARS` and the module's own variables, plus, for
   `ProcessEnvMode::Session`, the project's variables, its "Agent and steps" secrets and
-  `SSH_AUTH_SOCK`. Nothing else is inherited, Bruk's own credentials (`GH_TOKEN`, `OP_*`, secrets
+  `SSH_AUTH_SOCK`, and in place of Bruk's own `PATH` the login shell's, when the project
+  inherits it (a `PATH` among the project's variables or the module's own wins). Nothing else is
+  inherited, Bruk's own credentials (`GH_TOKEN`, `OP_*`, secrets
   the project excludes) are always removed, and `HOME` is always the user's real home folder,
   because agents find their Keychain items through it.
 - **Storage and network.** Folders are canonical paths (agents compare them literally). Every

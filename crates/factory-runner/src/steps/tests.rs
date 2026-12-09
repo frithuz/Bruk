@@ -3,12 +3,18 @@
 
 use std::{
     collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
     sync::mpsc,
     time::{Duration, Instant},
 };
 
 use factory_secrets::{RunSecretsCache, SecretRedactor};
-use factory_types::{GateChoice, IssueSourceAuthMode};
+use factory_types::{
+    CommandPath, GateChoice, IssueSourceAuthMode, ResolvedCommandPath,
+    child_process::{LoginShellPathError, bruk_path},
+};
 use factory_workflows::{
     definitions::{
         ApprovalGateStepDef, CommentOnIssueStepDef, ModuleStepDef, OpenPullRequestStepDef,
@@ -50,8 +56,10 @@ pub(crate) fn run_alone(
     std::thread::scope(|scope| {
         let control = &control;
         let runner = scope.spawn(move || {
+            let command_path = request.command_path.resolve();
             let mut env = StepEnv {
                 request,
+                command_path: &command_path,
                 control: control.clone(),
                 tx: &tx,
                 working_dir: request.project_root.clone(),
@@ -215,6 +223,242 @@ fn a_failing_shell_step_fails_on_its_own_unless_a_loop_judges_it() {
     assert_eq!(output(&given.outputs, "check.exit_code"), Some("3"));
     assert_eq!(started(&events), [(4, Some(2))]);
     assert_eq!(finished(&events), [(4, RunStepStatus::Failed)]);
+}
+
+/// A login shell's `PATH` as the run read it when it started: a folder with a fake `pnpm`, which
+/// Bruk's own `PATH` lacks, then the system's. Returns it as the run's `command_path` and joined.
+fn login_shell_with_pnpm(dir: &TempDir) -> (CommandPath, String) {
+    let bin = dir.path().join("login-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let pnpm = bin.join("pnpm");
+    fs::write(&pnpm, "#!/bin/sh\necho \"pnpm $*\"\n").unwrap();
+    fs::set_permissions(&pnpm, fs::Permissions::from_mode(0o755)).unwrap();
+    let dirs = vec![bin, PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+    let joined = std::env::join_paths(&dirs).unwrap().into_string().unwrap();
+    (CommandPath::Given(Ok(dirs)), joined)
+}
+
+/// What the step inspector shows of a shell step's sandbox and config.
+fn shell_card(events: &[RunnerEvent]) -> (String, String) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            RunnerEvent::StepStarted { agent_info, .. } => {
+                Some((agent_info.sandbox.clone(), agent_info.config.clone()))
+            }
+            _ => None,
+        })
+        .expect("the step started")
+}
+
+/// The notices in the step's transcript.
+fn notices(events: &[RunnerEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::TranscriptAppended {
+                entry: StepTranscriptEntry::Notice { message },
+                ..
+            } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `PATH` a shell step's command ran with, and what its card and transcript said of it.
+fn path_of_shell_step(
+    request: &WorkflowRunRequest,
+    step_path: Option<&str>,
+) -> (String, String, Vec<String>) {
+    let mut step = shell_step("path", "Path", "printf '%s' \"$PATH\"");
+    if let Some(path) = step_path {
+        step.env.insert("PATH".to_owned(), path.to_owned());
+    }
+    let (result, _, events) = run_alone(request, &step, 0, None, &inputs(&[]), |_, _| {});
+    let path = result.outcome.expect("it ran").capture.output;
+    (path, shell_card(&events).1, notices(&events))
+}
+
+fn unreadable_login_shell() -> CommandPath {
+    CommandPath::Given(Err(LoginShellPathError {
+        shell: PathBuf::from("/bin/zsh"),
+        reason: "it timed out after 10s".to_owned(),
+    }))
+}
+
+/// With the project inheriting the host's `PATH`, a shell step runs with the login shell's, so it
+/// finds the tools Bruk's own `PATH` lacks when Bruk was opened from Finder. A `PATH` among the
+/// project's variables wins over it, and one in the step's `env:` wins over both (BRUK-225). The
+/// step's card says it runs with Bruk's environment, without a sandbox, and which `PATH` it has.
+#[test]
+fn a_shell_step_gets_the_login_shells_path_unless_the_project_or_the_step_sets_one() {
+    let dir = TempDir::new().unwrap();
+    let (login, login_path) = login_shell_with_pnpm(&dir);
+    let mut request = request(&dir);
+    request.command_path = login;
+
+    let test = shell_step("test", "Test", "pnpm test");
+    let (result, _, events) = run_alone(&request, &test, 0, None, &inputs(&[]), |_, _| {});
+    assert_eq!(
+        result.outcome.expect("pnpm was found").capture.output,
+        "pnpm test"
+    );
+    assert_eq!(
+        shell_card(&events),
+        (
+            "None".to_owned(),
+            "Bruk's environment · login shell PATH".to_owned()
+        )
+    );
+    assert!(notices(&events).is_empty(), "{:?}", notices(&events));
+
+    assert_eq!(
+        path_of_shell_step(&request, None),
+        (
+            login_path.clone(),
+            "Bruk's environment · login shell PATH".to_owned(),
+            Vec::new()
+        )
+    );
+
+    request
+        .project_env
+        .insert("PATH".to_owned(), "/project/bin:/usr/bin:/bin".to_owned());
+    assert_eq!(
+        path_of_shell_step(&request, None),
+        (
+            "/project/bin:/usr/bin:/bin".to_owned(),
+            "Bruk's environment · project's PATH".to_owned(),
+            Vec::new()
+        )
+    );
+
+    assert_eq!(
+        path_of_shell_step(&request, Some("/step/bin:/usr/bin:/bin")),
+        (
+            "/step/bin:/usr/bin:/bin".to_owned(),
+            "Bruk's environment · step's PATH".to_owned(),
+            Vec::new()
+        )
+    );
+}
+
+/// When the login shell's `PATH` can't be read, a shell step runs with Bruk's own and says why,
+/// unless the project sets a `PATH` of its own. A project that doesn't inherit the host's `PATH`
+/// gives its shell steps Bruk's own and says nothing of the login shell (BRUK-225).
+#[test]
+fn a_shell_step_keeps_bruks_path_and_says_why_when_the_login_shell_cant_be_read() {
+    let dir = TempDir::new().unwrap();
+    let mut request = request(&dir);
+    request.command_path = unreadable_login_shell();
+
+    assert_eq!(
+        path_of_shell_step(&request, None),
+        (
+            bruk_path(),
+            "Bruk's environment · Bruk's PATH".to_owned(),
+            vec![format!(
+                "Commands run with Bruk's own PATH ({}) because Bruk couldn't read PATH from the login shell `/bin/zsh`: it timed out after 10s",
+                bruk_path()
+            )]
+        )
+    );
+    let (_, _, said) = path_of_shell_step(&request, Some("/step/bin:/usr/bin:/bin"));
+    assert!(said.is_empty(), "{said:?}");
+    request
+        .project_env
+        .insert("PATH".to_owned(), "/project/bin:/usr/bin:/bin".to_owned());
+    let (_, _, said) = path_of_shell_step(&request, None);
+    assert!(said.is_empty(), "{said:?}");
+
+    request.project_env.clear();
+    request.command_path = CommandPath::Bruk;
+    assert_eq!(
+        path_of_shell_step(&request, None),
+        (
+            bruk_path(),
+            "Bruk's environment · Bruk's PATH".to_owned(),
+            Vec::new()
+        )
+    );
+}
+
+/// A shell step whose command isn't found (exit 127) says which `PATH` the shell looked on, and,
+/// when the project doesn't inherit the login shell's, where to turn that on.
+#[test]
+fn a_command_the_shell_cant_find_says_which_path_it_looked_on() {
+    let dir = TempDir::new().unwrap();
+    let (login, login_path) = login_shell_with_pnpm(&dir);
+    let mut request = request(&dir);
+    request.command_path = login;
+    let step = shell_step("test", "Test", "bruk-missing-tool run");
+
+    let (result, _, events) = run_alone(&request, &step, 2, Some(1), &inputs(&[]), |_, _| {});
+    assert_eq!(
+        result
+            .outcome
+            .expect("the loop judges it")
+            .capture
+            .exit_code,
+        127
+    );
+    assert_eq!(
+        notices(&events),
+        [format!(
+            "Exit 127 means the shell couldn't find a command. It looked on your login shell's PATH: {login_path}"
+        )]
+    );
+
+    request.command_path = CommandPath::Bruk;
+    let (result, _, events) = run_alone(&request, &step, 0, None, &inputs(&[]), |_, _| {});
+    let err = result.outcome.unwrap_err();
+    assert!(
+        matches!(&err, RunnerError::Process(reason) if reason == "shell step 'Test' exited with status 127"),
+        "{err:?}"
+    );
+    assert_eq!(
+        notices(&events),
+        [format!(
+            "Exit 127 means the shell couldn't find a command. Inherit host PATH and toolchain shims is off in Project Settings › Environment, so it looked on Bruk's own PATH: {}",
+            bruk_path()
+        )]
+    );
+
+    let mut step = step;
+    step.env
+        .insert("PATH".to_owned(), "/step/bin:/usr/bin:/bin".to_owned());
+    let (_, _, events) = run_alone(&request, &step, 0, Some(1), &inputs(&[]), |_, _| {});
+    assert_eq!(
+        notices(&events),
+        [
+            "Exit 127 means the shell couldn't find a command. It looked on the PATH the step's env: sets: /step/bin:/usr/bin:/bin"
+        ]
+    );
+}
+
+/// An agent step's session gets the run's login shell `PATH` for the processes its agent starts,
+/// and the commands they run; a `PATH` among the project's variables goes with the session's
+/// variables, which win over it (BRUK-225).
+#[test]
+fn an_agent_session_gets_the_login_shells_path() {
+    let dir = TempDir::new().unwrap();
+    let mut request = request(&dir);
+    let login = ResolvedCommandPath::login_shell("/opt/homebrew/bin:/usr/bin:/bin");
+
+    let session = super::agent::session_environment(&request, &login, None);
+    assert_eq!(session.path(), Some("/opt/homebrew/bin:/usr/bin:/bin"));
+    let session =
+        super::agent::session_environment(&request, &ResolvedCommandPath::default(), None);
+    assert_eq!(session.path(), None);
+
+    request
+        .project_env
+        .insert("PATH".to_owned(), "/project/bin".to_owned());
+    let session = super::agent::session_environment(&request, &login, None);
+    assert_eq!(
+        session.plain_vars().get("PATH").map(String::as_str),
+        Some("/project/bin")
+    );
 }
 
 /// An approval gate runs on its own: it asks in the Inbox under its own number, waits for the

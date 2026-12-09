@@ -356,6 +356,7 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
         catalog: BrukCatalog::builtin_only(),
         project_model_override: None,
         project_env: BTreeMap::new(),
+        command_path: factory_types::CommandPath::Bruk,
         secret_resolver: None,
         secrets_cache: None,
         agent_modules,
@@ -505,6 +506,68 @@ fn apply(chat: &mut ChatSession, events: &[ChatEvent]) {
     for event in events {
         chat.apply_event(event, 200);
     }
+}
+
+/// When the login shell's `PATH` can't be read, a chat turn says why before its agent starts, and
+/// the agent gets Bruk's own; a `PATH` among the project's variables needs no login shell, so
+/// nothing is said then (BRUK-225).
+#[test]
+fn a_chat_turn_says_when_the_login_shells_path_couldnt_be_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> =
+        Arc::new(|_turn: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let mut request = request(temp.path(), modules(&host));
+    request.command_path =
+        factory_types::CommandPath::Given(Err(factory_types::child_process::LoginShellPathError {
+            shell: "/bin/zsh".into(),
+            reason: "it timed out after 10s".to_owned(),
+        }));
+
+    let (status, events) = run(&request);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert_eq!(
+        notices(&events),
+        [format!(
+            "Commands run with Bruk's own PATH ({}) because Bruk couldn't read PATH from the login shell `/bin/zsh`: it timed out after 10s",
+            factory_types::child_process::bruk_path()
+        )]
+    );
+
+    request
+        .project_env
+        .insert("PATH".to_owned(), "/project/bin:/usr/bin:/bin".to_owned());
+    let (status, events) = run(&request);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert!(notices(&events).is_empty(), "{:?}", notices(&events));
+}
+
+/// A chat's session gets the login shell's `PATH` for its agent and the commands the agent runs,
+/// and a `PATH` among the project's variables goes with the session's variables, which win over
+/// it (BRUK-225).
+#[test]
+fn a_chat_session_gets_the_login_shells_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut request = request(temp.path(), AgentModules::none());
+    let login = factory_types::ResolvedCommandPath::login_shell("/opt/homebrew/bin:/usr/bin:/bin");
+
+    let session = crate::chat_module::session_environment(&request, &login, None);
+    assert_eq!(session.path(), Some("/opt/homebrew/bin:/usr/bin:/bin"));
+    let session = crate::chat_module::session_environment(
+        &request,
+        &factory_types::ResolvedCommandPath::default(),
+        None,
+    );
+    assert_eq!(session.path(), None);
+
+    request
+        .project_env
+        .insert("PATH".to_owned(), "/project/bin".to_owned());
+    let session = crate::chat_module::session_environment(&request, &login, None);
+    assert_eq!(
+        session.plain_vars().get("PATH").map(String::as_str),
+        Some("/project/bin")
+    );
 }
 
 #[test]

@@ -81,8 +81,8 @@ use factory_modules::{
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
 use factory_types::{
-    AgentSettingsSnapshot, ProviderLabel, SSH_AUTH_SOCK_ENV, SubagentEnd, SubagentRun,
-    SubagentWait, current_unix_seconds,
+    AgentSettingsSnapshot, ProviderLabel, ResolvedCommandPath, SSH_AUTH_SOCK_ENV, SubagentEnd,
+    SubagentRun, SubagentWait, current_unix_seconds,
 };
 use factory_workflows::step_context::{StepContextBundle, SubagentContextSpec};
 use serde_json::Value;
@@ -405,10 +405,12 @@ fn drain(rx: &mpsc::Receiver<Signal>, transcript: &mut TurnTranscript<'_>) {
 }
 
 /// The turn's environment for the host: the resolved project variables and "Agent and steps"
-/// secrets (and what they say to keep out), the plain project variables, and the SSH agent
-/// socket from Preferences.
-fn session_environment(
+/// secrets (and what they say to keep out), the plain project variables, the SSH agent socket
+/// from Preferences, and the turn's `PATH` (the login shell's, when the project inherits it,
+/// BRUK-225), which a `PATH` among the project's variables wins over.
+pub(crate) fn session_environment(
     request: &ChatTurnRequest,
+    command_path: &ResolvedCommandPath,
     resolved: Option<&ResolvedSecrets>,
 ) -> SessionEnvironment {
     let mut env = resolved
@@ -426,7 +428,24 @@ fn session_environment(
             env = env.with_plain_var(name.clone(), value.clone());
         }
     }
+    if let Some(path) = &command_path.login_shell {
+        env = env.with_path(path.clone());
+    }
     env
+}
+
+/// The `PATH` the turn's agent and its commands get, read as the turn starts (BRUK-225): the
+/// first turn asks the login shell, which can take a moment, and later ones take its answer.
+fn turn_command_path(request: &ChatTurnRequest) -> ResolvedCommandPath {
+    let resolved = request.command_path.resolve();
+    if let Some(problem) = &resolved.problem {
+        log::warn!(
+            "chat.turn.login_shell_path_unread chat_id={} error={:?}",
+            request.session_id,
+            problem.to_string(),
+        );
+    }
+    resolved
 }
 
 /// The user's message as the agent gets it: the text with every attachment listed by path,
@@ -1253,6 +1272,14 @@ pub(crate) fn run_module_turn(
         Some(resolved) => resolved.build_redactor_with_internals(std::iter::empty()),
         None => SecretRedactor::empty(),
     });
+    let command_path = turn_command_path(request);
+    if !request.project_env.contains_key("PATH")
+        && let Some(notice) = command_path.notice()
+    {
+        let _ = tx.send(ChatEvent::Notice {
+            text: redactor.redact(&notice),
+        });
+    }
     let mut transcript =
         TurnTranscript::new(tx, &redactor, bundle.mcp.clone(), bundle.model.clone());
     // Servers the agent can't reach over their transport (Codex and SSE) are the chat's
@@ -1281,7 +1308,11 @@ pub(crate) fn run_module_turn(
     .with_isolated_worktree(request.worktree.is_some())
     .with_repo_instructions(bundle.include_repo_instructions)
     .with_mcp_servers(transcript.mcp.clone())
-    .with_environment(session_environment(request, resolved.as_ref()))
+    .with_environment(session_environment(
+        request,
+        &command_path,
+        resolved.as_ref(),
+    ))
     .with_redactor(Arc::clone(&redactor))
     .with_project_id(request.project_id)
     .with_replay_history(false)

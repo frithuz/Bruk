@@ -373,6 +373,12 @@ impl Chats {
                 .map(|s| s.model_override.trim().to_owned())
                 .filter(|m| !m.is_empty()),
             project_env,
+            // The login shell's PATH, unless the project turned that off (BRUK-225).
+            command_path: core.path_lookup.command_path(
+                settings
+                    .as_ref()
+                    .is_none_or(|settings| settings.inherit_host_path),
+            ),
             secret_resolver,
             secrets_cache: Some(secrets_cache),
             agent_modules: core.agent_modules(),

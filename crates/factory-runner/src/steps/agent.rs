@@ -75,7 +75,8 @@ use factory_modules::{
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
 use factory_types::{
-    AgentSettingsChange, AgentSettingsSnapshot, ProviderLabel, SubagentRun, SubagentWait,
+    AgentSettingsChange, AgentSettingsSnapshot, ProviderLabel, ResolvedCommandPath, SubagentRun,
+    SubagentWait,
 };
 use factory_workflows::{
     definitions::AgentTaskStepDef,
@@ -90,7 +91,8 @@ use factory_workflows::{
 
 use super::{
     Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult, StepUsage,
-    current_git_info, emit_live_diffs, report_secret_problem, step_outputs, truncate_for_prompt,
+    current_git_info, emit_live_diffs, report_command_path_problem, report_secret_problem,
+    step_outputs, truncate_for_prompt,
 };
 use crate::{
     AgentHold, GateDecision, RunHeldAt, RunnerError, RunnerEvent, WorkflowRunRequest,
@@ -117,9 +119,12 @@ fn stop_times(request: &WorkflowRunRequest) -> (Duration, Duration) {
 const MAX_TOOL_OUTPUT_LINES: usize = 200;
 
 /// The step's environment for the host: the resolved project variables and "Agent and steps"
-/// secrets (and what they say to keep out), the plain project variables, and the SSH agent.
-fn session_environment(
+/// secrets (and what they say to keep out), the plain project variables, the SSH agent, and the
+/// run's `PATH` (the login shell's, when the project inherits it, BRUK-225), which a `PATH`
+/// among the project's variables wins over.
+pub(super) fn session_environment(
     request: &WorkflowRunRequest,
+    command_path: &ResolvedCommandPath,
     resolved: Option<&ResolvedSecrets>,
 ) -> SessionEnvironment {
     let mut env = resolved
@@ -135,6 +140,9 @@ fn session_environment(
     }
     if let Some(sock) = &request.ssh_auth_sock {
         env = env.with_ssh_auth_sock(sock.clone());
+    }
+    if let Some(path) = &command_path.login_shell {
+        env = env.with_path(path.clone());
     }
     env
 }
@@ -1111,7 +1119,7 @@ fn session_request(
     .with_shared_working_dir(env.shared_working_dir)
     .with_repo_instructions(bundle.include_repo_instructions)
     .with_mcp_servers(mcp.clone())
-    .with_environment(session_environment(env.request, resolved))
+    .with_environment(session_environment(env.request, env.command_path, resolved))
     .with_redactor(Arc::new(env.redactor.clone()))
     .with_project_id(env.request.project_id)
     .with_network_policy(env.request.sandbox_network.clone())
@@ -1875,6 +1883,7 @@ fn run_through_module(
         attempt,
         max_attempts,
     )?;
+    report_command_path_problem(env, step_index, node_path);
     let no_usage = StepUsage::default();
     let host = modules.wait_for_host(
         &provider,

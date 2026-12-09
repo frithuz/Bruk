@@ -45,8 +45,8 @@ use factory_secrets::{
     SecretResolver,
 };
 use factory_types::{
-    AgentProviderId, AgentSettingsChange, ProjectId, ProjectSandboxMode, ProviderLabel,
-    SubagentEnd, SubagentRun, SubagentStatus, SubagentWait, micros_to_cents,
+    AgentProviderId, AgentSettingsChange, CommandPath, ProjectId, ProjectSandboxMode,
+    ProviderLabel, SubagentEnd, SubagentRun, SubagentStatus, SubagentWait, micros_to_cents,
 };
 use factory_workflows::{
     definitions::{AgentTaskStepDef, BrukCatalog},
@@ -1525,6 +1525,10 @@ pub struct ChatTurnRequest {
     pub catalog: BrukCatalog,
     pub project_model_override: Option<String>,
     pub project_env: BTreeMap<String, String>,
+    /// Where the `PATH` of the chat's agent, and of the commands it runs, comes from (BRUK-225):
+    /// the login shell's when the project inherits the host's (`inherit_host_path`), else Bruk's
+    /// own. The turn reads it as it starts. A `PATH` among `project_env` wins over it.
+    pub command_path: CommandPath,
     /// Optional off-UI-thread secret resolver.
     pub secret_resolver: Option<Arc<SecretResolver>>,
     /// Per-chat secret cache (10-min idle TTL, invalidated on `secrets_generation` bump).

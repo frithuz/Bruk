@@ -1,5 +1,7 @@
 //! Shell steps: one command, run with `/bin/sh` in the run's working directory, in a session of
-//! its own, with the project's plain variables and "Agent and steps" secrets.
+//! its own and without a sandbox, with Bruk's environment, the run's `PATH` (the login shell's
+//! when the project inherits it, BRUK-225), and the project's plain variables and "Agent and
+//! steps" secrets over them.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,7 +19,8 @@ use factory_workflows::{
 
 use super::{
     Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult, current_git_info,
-    emit_live_diffs, report_secret_problem, step_outputs, truncate_for_prompt,
+    emit_live_diffs, report_command_path_problem, report_secret_problem, step_outputs,
+    truncate_for_prompt,
 };
 use crate::{RunnerError, RunnerEvent};
 
@@ -47,6 +50,11 @@ fn run_shell_step(
         .iter()
         .map(|(name, value)| (name.as_str(), ctx.render(value)))
         .collect();
+    let path_source = PathSource::of(
+        step_env.contains_key("PATH"),
+        env.request.project_env.contains_key("PATH"),
+        env,
+    );
 
     let _ = env.tx.send(RunnerEvent::StepStarted {
         step_index,
@@ -61,12 +69,16 @@ fn run_shell_step(
             agent_scope: None,
             provider: "Local shell".to_owned(),
             model: "sh".to_owned(),
-            sandbox: env.request.default_sandbox.label().to_owned(),
-            config: "Isolated env".to_owned(),
+            // The command runs as Bruk does, whatever the project's sandbox mode.
+            sandbox: "None".to_owned(),
+            config: format!("Bruk's environment · {}", path_source.card_label()),
             approvals: "Auto".to_owned(),
         }),
         git_info: Box::new(current_git_info(env)),
     });
+    if !step_env.contains_key("PATH") {
+        report_command_path_problem(env, step_index, node_path);
+    }
 
     // Shell steps receive plain project vars + `AgentAndSteps` secrets ONLY, and explicitly strip
     // excluded, unshared, undelivered, `Internal`, `GH_TOKEN`, and `OP_*` vars (§7).
@@ -119,6 +131,12 @@ fn run_shell_step(
         .new_session();
     for key in &shell_env_remove {
         command = command.env_remove(key);
+    }
+    // The login shell's PATH, under the project's variables and the step's `env:`, which win.
+    if let Some(path) = &env.command_path.login_shell
+        && !shell_env_remove.contains("PATH")
+    {
+        command = command.env("PATH", path);
     }
     let command = command.envs(&shell_env).envs(&step_env);
     #[cfg(test)]
@@ -198,6 +216,26 @@ fn run_shell_step(
             expanded: exit_code != 0,
         },
     });
+    // 127 is the shell's "command not found": say which PATH it looked on.
+    if exit_code == COMMAND_NOT_FOUND {
+        let source = PathSource::of(
+            step_env.contains_key("PATH"),
+            shell_env.contains_key("PATH"),
+            env,
+        );
+        let path = step_env
+            .get("PATH")
+            .or_else(|| shell_env.get("PATH"))
+            .cloned()
+            .unwrap_or_else(|| env.command_path.path());
+        let _ = env.tx.send(RunnerEvent::TranscriptAppended {
+            step_index,
+            node_path: node_path.clone(),
+            entry: StepTranscriptEntry::Notice {
+                message: env.redactor.redact(&not_found_notice(source, &path)),
+            },
+        });
+    }
 
     let combined = if stderr_str.is_empty() {
         stdout_str.clone()
@@ -255,6 +293,66 @@ fn run_shell_step(
         },
         outputs,
     })
+}
+
+/// The exit code `/bin/sh` gives when it can't find a command.
+const COMMAND_NOT_FOUND: i32 = 127;
+
+/// Where a shell step's `PATH` comes from: the first of these that has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathSource {
+    /// The step's `env:`.
+    Step,
+    /// The project's variables.
+    Project,
+    /// The login shell's, which the run read when it started.
+    LoginShell,
+    /// Bruk's own, because the project doesn't inherit the login shell's.
+    Bruk,
+    /// Bruk's own, because the login shell's couldn't be read.
+    BrukUnread,
+}
+
+impl PathSource {
+    fn of(in_step: bool, in_project: bool, env: &StepEnv<'_>) -> Self {
+        if in_step {
+            Self::Step
+        } else if in_project {
+            Self::Project
+        } else if env.command_path.login_shell.is_some() {
+            Self::LoginShell
+        } else if env.command_path.wants_login_shell() {
+            Self::BrukUnread
+        } else {
+            Self::Bruk
+        }
+    }
+
+    /// What the step inspector's Config row says of it.
+    fn card_label(self) -> &'static str {
+        match self {
+            Self::Step => "step's PATH",
+            Self::Project => "project's PATH",
+            Self::LoginShell => "login shell PATH",
+            Self::Bruk | Self::BrukUnread => "Bruk's PATH",
+        }
+    }
+}
+
+/// What a step whose command wasn't found says of the `PATH` it ran with.
+fn not_found_notice(source: PathSource, path: &str) -> String {
+    let looked = match source {
+        PathSource::Step => "It looked on the PATH the step's env: sets",
+        PathSource::Project => "It looked on the project's PATH variable",
+        PathSource::LoginShell => "It looked on your login shell's PATH",
+        PathSource::Bruk => {
+            "Inherit host PATH and toolchain shims is off in Project Settings › Environment, so it looked on Bruk's own PATH"
+        }
+        PathSource::BrukUnread => {
+            "It looked on Bruk's own PATH, since your login shell's couldn't be read"
+        }
+    };
+    format!("Exit 127 means the shell couldn't find a command. {looked}: {path}")
 }
 
 /// A finished child's output as lines, with bytes that aren't UTF-8 replaced rather than ending

@@ -13,6 +13,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use factory_module_api::agent::UsageReport;
 use factory_secrets::{ResolvedSecrets, RunSecretsCache, SecretProblem, SecretRedactor};
+use factory_types::ResolvedCommandPath;
 use factory_workflows::{
     node_path::NodePath,
     run_hold::StepSettingsChange,
@@ -43,6 +44,9 @@ pub(crate) trait Step {
 /// What every step of a run runs with.
 pub(crate) struct StepEnv<'a> {
     pub(crate) request: &'a WorkflowRunRequest,
+    /// The `PATH` the run's shell steps, agents and module steps get, read once when the run
+    /// started (BRUK-225).
+    pub(crate) command_path: &'a ResolvedCommandPath,
     /// What stops the step, and the gates and steering notes it takes: the step's own handle on
     /// the run's control (BRUK-175), which the run's Stop stops too.
     pub(crate) control: RunControlHandle,
@@ -82,6 +86,7 @@ impl<'a> StepEnv<'a> {
     pub(crate) fn fork(&self, control: RunControlHandle) -> StepEnv<'a> {
         StepEnv {
             request: self.request,
+            command_path: self.command_path,
             control,
             tx: self.tx,
             working_dir: self.working_dir.clone(),
@@ -380,6 +385,28 @@ pub(crate) fn report_secret_problem(
         step_title: step_title.to_owned(),
         problem,
     });
+}
+
+/// Says in the step's transcript that its commands run with Bruk's own `PATH`, and why, when the
+/// project wanted the login shell's and it couldn't be read (BRUK-225), unless the project's
+/// variables set a `PATH` of their own.
+pub(crate) fn report_command_path_problem(
+    env: &StepEnv<'_>,
+    step_index: usize,
+    node_path: &NodePath,
+) {
+    if env.request.project_env.contains_key("PATH") {
+        return;
+    }
+    if let Some(notice) = env.command_path.notice() {
+        let _ = env.tx.send(RunnerEvent::TranscriptAppended {
+            step_index,
+            node_path: node_path.clone(),
+            entry: StepTranscriptEntry::Notice {
+                message: env.redactor.redact(&notice),
+            },
+        });
+    }
 }
 
 pub(crate) fn truncate_for_prompt(raw: &str, max_chars: usize) -> String {

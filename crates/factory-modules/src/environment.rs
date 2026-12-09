@@ -17,8 +17,8 @@ use factory_secrets::{SecretRedactor, resolver::ResolvedSecrets, resolver::Value
 use crate::lock;
 
 /// The environment one session (a workflow step or a chat turn) runs with: the project's plain
-/// variables, its "Agent and steps" secrets, the SSH agent socket, and the names that must never
-/// reach the agent.
+/// variables, its "Agent and steps" secrets, the SSH agent socket, the `PATH` its processes get,
+/// and the names that must never reach the agent.
 ///
 /// The host keeps it and gives the module a [`SessionEnvToken`] instead. The host injects the
 /// values into processes the module starts with
@@ -29,6 +29,7 @@ pub struct SessionEnvironment {
     plain_vars: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
     ssh_auth_sock: Option<String>,
+    path: Option<String>,
     stripped: BTreeSet<String>,
 }
 
@@ -81,6 +82,15 @@ impl SessionEnvironment {
         self
     }
 
+    /// The `PATH` the session's processes get in place of Bruk's own: the login shell's, for a
+    /// project that inherits it (BRUK-225). A `PATH` among the project's variables, or one the
+    /// module sets, still wins.
+    #[must_use]
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
     /// A variable that must never reach the session's processes.
     #[must_use]
     pub fn with_stripped(mut self, name: impl Into<String>) -> Self {
@@ -98,6 +108,11 @@ impl SessionEnvironment {
 
     pub fn ssh_auth_sock(&self) -> Option<&str> {
         self.ssh_auth_sock.as_deref()
+    }
+
+    /// The `PATH` the session's processes get in place of Bruk's own, if it has one of its own.
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
     }
 
     /// Names kept out of the session's processes, on top of Bruk's own tool tokens.
@@ -133,6 +148,7 @@ impl fmt::Debug for SessionEnvironment {
             .field("plain_vars", &self.plain_vars.keys().collect::<Vec<_>>())
             .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
             .field("ssh_auth_sock", &self.ssh_auth_sock.is_some())
+            .field("path", &self.path.is_some())
             .field("stripped", &self.stripped)
             .finish()
     }

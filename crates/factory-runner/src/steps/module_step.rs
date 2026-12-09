@@ -24,7 +24,8 @@ use factory_workflows::{
 
 use super::{
     Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult, current_git_info,
-    emit_live_diffs, report_secret_problem, step_outputs, truncate_for_prompt,
+    emit_live_diffs, report_command_path_problem, report_secret_problem, step_outputs,
+    truncate_for_prompt,
 };
 use crate::{RunnerError, RunnerEvent};
 
@@ -127,6 +128,7 @@ fn run_module_step(
         });
     };
     announce(env, module_step_info(&uses, None));
+    report_command_path_problem(env, step_index, node_path);
     let fail = |env: &StepEnv<'_>, message: String| {
         let message = env.redactor.redact(&message);
         let _ = env.tx.send(RunnerEvent::StepFinished {
@@ -144,7 +146,8 @@ fn run_module_step(
     };
 
     // The step's environment is what a shell step gets: plain project variables and "Agent and
-    // steps" secrets, never Bruk's own credentials. The module reaches it through a token.
+    // steps" secrets, never Bruk's own credentials, and the run's PATH (BRUK-225). The module
+    // reaches it through a token.
     let mut environment = match env.request.secret_resolver.as_ref() {
         Some(resolver) => {
             let resolved = resolver.resolve_for_execution(
@@ -177,6 +180,9 @@ fn run_module_step(
     };
     if let Some(sock) = env.request.ssh_auth_sock.as_deref() {
         environment = environment.with_ssh_auth_sock(sock);
+    }
+    if let Some(path) = env.command_path.login_shell.as_deref() {
+        environment = environment.with_path(path);
     }
 
     let host = match env.request.agent_modules.wait_for_step_type(

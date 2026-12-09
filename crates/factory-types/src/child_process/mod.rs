@@ -19,8 +19,10 @@
 //!
 //! [`ChildCommand::spawn_piped`] hands the caller the child's pipes for talking to it, such as an
 //! agent over JSON-RPC, with the same lifecycle. [`login_shell_path`] gives the user's login-shell
-//! `PATH`, which an app started from Finder doesn't inherit.
+//! `PATH`, which an app started from Finder doesn't inherit, and [`CommandPath`] says whether a
+//! project's commands get it.
 
+mod command_path;
 mod lines;
 mod login_shell;
 mod supervisor;
@@ -44,6 +46,7 @@ use std::{
 
 use factory_module_api::CancelToken;
 
+pub use command_path::{CommandPath, ResolvedCommandPath, bruk_path};
 pub use lines::{LossyLines, lossy_lines};
 pub use login_shell::{
     LOGIN_SHELL_TIMEOUT, LoginShellPathError, RESOLVING_ENVIRONMENT_VAR, login_shell_path,

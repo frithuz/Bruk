@@ -167,7 +167,9 @@ the page saves as you change it. Pick a level the list offers to replace it.
   `.codex/config.toml` stops that session before it starts. See [Subagents](subagents.md).
 - **Environment.** The project's variables and its "Agent and steps" secrets are in the agent's
   environment, and so is an SSH agent socket: the project's own `SSH_AUTH_SOCK`, else the one set
-  in Settings › Advanced, else the one Bruk found.
+  in Settings › Advanced, else the one Bruk found. Its `PATH` is your login shell's, unless the
+  project turns that off or sets a `PATH` of its own (see
+  [A project's environment](../projects/environment.md#path)).
 
 ## Tool lists
 

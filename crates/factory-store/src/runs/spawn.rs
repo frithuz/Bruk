@@ -601,6 +601,8 @@ fn run_request(
             && settings.issue_source.pull_requests_close_issues(),
         project_env,
         path_env: core.path_lookup.resolve_path_env(),
+        // The login shell's PATH, unless the project turned that off (BRUK-225).
+        command_path: core.path_lookup.command_path(settings.inherit_host_path),
         ssh_auth_sock: Some(core.preferences.advanced.ssh_auth_sock.trim().to_owned())
             .filter(|sock| !sock.is_empty()),
         secret_resolver,
@@ -1439,8 +1441,77 @@ pub(crate) async fn clean_up_finished_run_worktree(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use factory_types::CommandPath;
+
     use super::*;
+    use crate::state::PathLookup;
     use crate::tests::{state_for, workflow_from};
+
+    /// A run's shell steps and agents get the login shell's PATH unless its project turned that
+    /// off (BRUK-225). Isolated tests' own PATH stands in for the login shell's, ahead of Bruk's.
+    #[test]
+    fn a_run_takes_the_login_shells_path_unless_its_project_turned_that_off() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let project = ProjectDatabase::open(&db_path)
+            .unwrap()
+            .register_project("Tools", root.clone(), "main", "")
+            .unwrap();
+        let mut state = state_for(&db_path);
+        let command_path = |state: &crate::state::AppState| {
+            run_request(
+                &state.core,
+                &state.settings,
+                &state.secrets,
+                &project,
+                BrukCatalog::load_for_project(&root),
+                workflow_from(
+                    "id: wf
+name: Tools
+steps:
+  - {kind: shell_command, id: test, name: Test, command: pnpm test}
+",
+                ),
+                &RunStart::again(BTreeMap::new(), None, None, "Tools"),
+                "run-tools".to_owned(),
+                1,
+            )
+            .command_path
+        };
+        let own = std::env::var_os("PATH").unwrap_or_default();
+        let own: Vec<PathBuf> = std::env::split_paths(&own)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect();
+        assert_eq!(command_path(&state), CommandPath::Given(Ok(own.clone())));
+
+        let mut settings = ProjectSettings::empty("Tools", &root.display().to_string(), "main");
+        settings.inherit_host_path = false;
+        state
+            .settings
+            .project_settings
+            .insert("Tools".to_owned(), settings);
+        assert_eq!(command_path(&state), CommandPath::Bruk);
+
+        // Outside tests, Bruk asks the login shell; a test's folder of fakes comes first.
+        assert_eq!(
+            PathLookup::SystemPath.command_path(true),
+            CommandPath::LoginShell
+        );
+        assert_eq!(
+            PathLookup::SystemPath.command_path(false),
+            CommandPath::Bruk
+        );
+        let fakes = PathLookup::ExplicitPath("/fakes/bin".into()).command_path(true);
+        let mut expected = vec![PathBuf::from("/fakes/bin")];
+        expected.extend(own);
+        assert_eq!(fakes, CommandPath::Given(Ok(expected)));
+    }
 
     #[test]
     fn a_rejected_choice_leaves_the_gate_open_for_the_inbox_answer() {

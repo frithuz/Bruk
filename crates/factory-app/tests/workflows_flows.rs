@@ -658,12 +658,13 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
     );
     assert!(!app.screen().shows("Reload workflow files automatically"));
 
-    // Environment: no Shell & dotenv card.
+    // Environment: a Shell card with the PATH toggle, which runs and chats act on (BRUK-225),
+    // without the .env.local one.
     app.press("id:ps-tab-environment").unwrap();
     app.wait_for("STAGING_API_TOKEN").unwrap();
     assert!(!app.screen().shows("Shell & dotenv"));
     assert!(!app.screen().shows("Load .env.local from repository root"));
-    assert!(!app.screen().shows("Inherit host PATH and toolchain shims"));
+    assert!(app.screen().shows("Inherit host PATH and toolchain shims"));
 
     // Agents & limits: no loop or CI approval rows (the step timeout is real, so it shows; see
     // `the_step_timeout_shows_and_steps_in_every_build`), and no spending limits at all.
@@ -4491,6 +4492,117 @@ fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     );
     // Each run's record holds its own view, not one shared by both.
     assert!(runs.iter().all(|r| r.view.run_number == r.run_number));
+}
+
+/// Runs the workflow `id`, named `name`, of the first project from the Workflows page, and waits
+/// for the status line to say `finished`.
+fn run_workflow_from_its_page(
+    app: &mut nsh_testing::Headless,
+    id: &str,
+    name: &str,
+    finished: &str,
+) {
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for(name).unwrap();
+    app.press(&format!("id:wfo-row-{id}")).unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
+    app.wait_for(finished).unwrap();
+}
+
+/// With Bruk opened from the Finder, a shell step finds the tools on the login shell's PATH
+/// (BRUK-225): here a test's own PATH, a folder with a fake pnpm, stands in for the login shell's.
+/// Turning off Project Settings › Environment › Inherit host PATH and toolchain shims, which every
+/// build offers, brings back Bruk's own PATH, where the step can't find it: it exits 127 and says
+/// which PATH it looked on.
+#[cfg(unix)]
+#[test]
+fn shell_steps_find_tools_on_the_login_shells_path_until_the_project_turns_that_off() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("tools-repo");
+    let bin_dir = temp.path().join("login-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    write_fake_cli(&bin_dir, "bruk-fake-pnpm", "#!/bin/sh\necho \"pnpm $*\"\n");
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/bruk/workflows/test.yaml"),
+        "id: test\nname: Test suite\ndescription: Runs the tests\nsteps:\n  - kind: shell_command\n    id: test\n    name: Test\n    command: bruk-fake-pnpm test\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "init"]);
+
+    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.into_os_string());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "tools-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'tools-repo'").unwrap();
+
+    run_workflow_from_its_page(
+        &mut app,
+        "test",
+        "Test suite",
+        "Completed 'Test suite' (1 step)",
+    );
+
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("tools-repo · Issues & intake").unwrap();
+    app.press("id:ps-tab-environment").unwrap();
+    app.wait_for("Inherit host PATH and toolchain shims")
+        .unwrap();
+    app.press("id:ps-inherit-host-path").unwrap();
+
+    run_workflow_from_its_page(
+        &mut app,
+        "test",
+        "Test suite",
+        "Failed 'Test suite': process execution failed: shell step 'Test' exited with status 127",
+    );
+    let runs = saved_runs_once(&mut app, &db_path, "both runs to be saved", |runs| {
+        runs.len() == 2
+    });
+    let failed = runs
+        .iter()
+        .find(|run| run.status == factory_core::RunExecutionState::Failed)
+        .unwrap();
+    let notices: Vec<&str> = failed
+        .view
+        .steps
+        .iter()
+        .flat_map(|step| &step.transcript)
+        .filter_map(|entry| match entry {
+            factory_core::StepTranscriptEntry::Notice { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.iter().any(|notice| notice.starts_with(
+            "Exit 127 means the shell couldn't find a command. Inherit host PATH and toolchain shims is off in Project Settings › Environment, so it looked on Bruk's own PATH: "
+        )),
+        "{notices:?}"
+    );
 }
 
 #[test]

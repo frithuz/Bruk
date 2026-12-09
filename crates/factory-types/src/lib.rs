@@ -24,8 +24,9 @@ pub use appearance::{
     FontPreference, ProjectColor,
 };
 pub use child_process::{
-    ChildCommand, ChildError, ChildOutput, ChildTerminator, PipedChild, kill_process_tree,
-    login_shell_path, lossy_lines, terminate_all_children, terminate_process_tree,
+    ChildCommand, ChildError, ChildOutput, ChildTerminator, CommandPath, PipedChild,
+    ResolvedCommandPath, kill_process_tree, login_shell_path, lossy_lines, terminate_all_children,
+    terminate_process_tree,
 };
 pub use model::{Project, ProjectId};
 pub use provider::{

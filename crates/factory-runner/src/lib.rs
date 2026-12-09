@@ -32,8 +32,8 @@ use factory_secrets::{
     SecretResolver, SecretsCache,
 };
 use factory_types::{
-    AgentProviderId, DiffFileChange, GateChoice, IssueSourceAuthMode, ProjectId,
-    ProjectSandboxMode, ProviderLabel, SubagentEnd, SubagentStatus,
+    AgentProviderId, CommandPath, DiffFileChange, GateChoice, IssueSourceAuthMode, ProjectId,
+    ProjectSandboxMode, ProviderLabel, ResolvedCommandPath, SubagentEnd, SubagentStatus,
 };
 use factory_workflows::{
     definitions::{
@@ -390,6 +390,11 @@ pub struct WorkflowRunRequest {
     pub project_env: BTreeMap<String, String>,
     /// `PATH` searched for helper CLIs such as `gh`.
     pub path_env: Option<OsString>,
+    /// Where the `PATH` of the run's shell steps, agents and module steps comes from (BRUK-225):
+    /// the login shell's when the project inherits the host's (`inherit_host_path`), else Bruk's
+    /// own. It is read once, when the run starts. A `PATH` among `project_env`, or in a shell
+    /// step's `env:`, wins over it.
+    pub command_path: CommandPath,
     /// `SSH_AUTH_SOCK` for pushing the run's branch (Settings › Advanced), when configured.
     pub ssh_auth_sock: Option<String>,
     pub runtime_root: Option<PathBuf>,
@@ -1592,6 +1597,14 @@ pub fn execute_workflow_blocking(
             control.keep_gate_decision(gate_id, GateDecision::from(answer));
         }
     }
+    // The PATH the run's shell steps and agents get, read once now rather than at every step:
+    // asking the login shell takes a moment, and up to 10 seconds the first time (BRUK-225). A run
+    // that can't start its steps doesn't ask.
+    let command_path = if checkout.is_ok() {
+        run_command_path(&request)
+    } else {
+        ResolvedCommandPath::default()
+    };
     // The changes to the agents' settings nobody has kept or undone yet, each where its files are
     // (BRUK-154, BRUK-176).
     let pending_settings: BTreeMap<PathBuf, StepSettingsChange> = resume
@@ -1602,6 +1615,7 @@ pub fn execute_workflow_blocking(
     let mut run = GraphRun {
         env: StepEnv {
             request: &request,
+            command_path: &command_path,
             control: control.clone(),
             tx: &tx,
             working_dir: working_dir.clone(),
@@ -1874,6 +1888,28 @@ fn hold_before_start(
         settings_changed: false,
         merge_conflict: None,
     }))
+}
+
+/// The `PATH` `request`'s shell steps and agents get, as its project says, logged.
+fn run_command_path(request: &WorkflowRunRequest) -> ResolvedCommandPath {
+    let resolved = request.command_path.resolve();
+    match &resolved.problem {
+        Some(problem) => log::warn!(
+            "workflow.run.login_shell_path_unread run_id={} error={:?}",
+            request.run_id,
+            problem.to_string(),
+        ),
+        None => log::info!(
+            "workflow.run.command_path run_id={} from={}",
+            request.run_id,
+            if resolved.login_shell.is_some() {
+                "login_shell"
+            } else {
+                "bruk"
+            },
+        ),
+    }
+    resolved
 }
 
 /// Ends the run of `request` before it starts, held as `held` says: its steps show as they
@@ -5916,6 +5952,7 @@ mod tests {
             link_pr_closes_issue: false,
             project_env: BTreeMap::new(),
             path_env: None,
+            command_path: factory_types::CommandPath::Bruk,
             ssh_auth_sock: None,
             runtime_root: Some(runtime_root),
             agent_modules: AgentModules::none(),

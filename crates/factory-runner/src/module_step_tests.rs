@@ -261,6 +261,7 @@ fn request(
         link_pr_closes_issue: false,
         project_env: BTreeMap::new(),
         path_env: None,
+        command_path: factory_types::CommandPath::Bruk,
         ssh_auth_sock: None,
         runtime_root: Some(runtime_root),
         // A step type needs no agent added.

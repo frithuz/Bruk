@@ -418,6 +418,7 @@ fn module_request(
         link_pr_closes_issue: false,
         project_env: BTreeMap::new(),
         path_env: None,
+        command_path: factory_types::CommandPath::Bruk,
         ssh_auth_sock: None,
         runtime_root: Some(runtime_root),
         agent_modules,
@@ -600,6 +601,42 @@ fn a_step_reported_only_in_tokens_counts_them_and_no_cost() {
     assert!(view.usage.cost_unreported);
     assert_eq!(view.usage.cost_label(), "Reported cost $0.41");
     assert!(view.usage.coverage_note().is_some());
+}
+
+/// When the login shell's `PATH` can't be read, an agent step says why before its session opens,
+/// and its agent gets Bruk's own (BRUK-225). The run reads it once, not at every step.
+#[test]
+fn an_agent_step_says_when_the_login_shells_path_couldnt_be_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> =
+        Arc::new(|_turn: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let (host, _) = fake_host(temp.path(), caps(), script);
+    let mut req = module_request(
+        &repo,
+        vec![
+            agent_step("one", None, "First", &[]),
+            agent_step("two", None, "Second", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    req.command_path =
+        factory_types::CommandPath::Given(Err(factory_types::child_process::LoginShellPathError {
+            shell: PathBuf::from("/bin/zsh"),
+            reason: "it exited with exit status: 1: zsh: no such file".to_owned(),
+        }));
+    let events = run_with(req, |_, _| {});
+
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    let said = format!(
+        "Commands run with Bruk's own PATH ({}) because Bruk couldn't read PATH from the login shell `/bin/zsh`: it exited with exit status: 1: zsh: no such file",
+        factory_types::child_process::bruk_path()
+    );
+    assert_eq!(notices(&events, 0), std::slice::from_ref(&said));
+    assert_eq!(notices(&events, 1), [said]);
 }
 
 #[test]

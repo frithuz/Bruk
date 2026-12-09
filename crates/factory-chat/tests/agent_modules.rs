@@ -168,6 +168,7 @@ impl Fixture {
             catalog: BrukCatalog::load_for_project(&self.repo),
             project_model_override: None,
             project_env: BTreeMap::new(),
+            command_path: factory_types::CommandPath::Bruk,
             secret_resolver: None,
             secrets_cache: None,
             agent_modules: AgentModules::new(

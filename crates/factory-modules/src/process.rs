@@ -69,8 +69,9 @@ fn host_var(name: &str) -> Option<String> {
 /// The environment a module process gets.
 ///
 /// - [`MINIMAL_ENV_VARS`] from Bruk's own environment, and nothing else from it.
-/// - For a session: its `SSH_AUTH_SOCK` (or Bruk's), plain project variables and "Agent and
-///   steps" secrets.
+/// - For a session: its `PATH` in place of Bruk's when it has one (the login shell's, BRUK-225),
+///   its `SSH_AUTH_SOCK` (or Bruk's), plain project variables and "Agent and steps" secrets, which
+///   win over that `PATH`.
 /// - [`ProcessSpec::env`] on top, minus [`ProcessSpec::env_remove`] and
 ///   [`ProcessSpec::env_remove_prefixes`].
 /// - Bruk's own credentials and the others no module should get ([`INTERNAL_ENV_VARS`],
@@ -89,6 +90,9 @@ pub(crate) fn child_environment(
     let home = env.get("HOME").cloned();
 
     if let Some(session) = session {
+        if let Some(path) = session.path() {
+            env.insert("PATH".to_owned(), path.to_owned());
+        }
         if let Some(sock) = session
             .ssh_auth_sock()
             .map(str::to_owned)
@@ -535,6 +539,42 @@ mod tests {
         assert!(!env.contains_key("PNPM_CONFIG_REGISTRY"));
     }
 
+    /// A session's `PATH` (the login shell's) replaces Bruk's own, a `PATH` among the project's
+    /// variables wins over it, and one the module sets wins over both (BRUK-225).
+    #[test]
+    fn the_sessions_path_replaces_bruks_and_the_project_and_module_can_set_their_own() {
+        let login = "/opt/homebrew/bin:/Users/dev/Library/pnpm:/usr/bin:/bin";
+        let session = SessionEnvironment::new().with_path(login);
+        let spec = ProcessSpec::new("claude");
+        assert_eq!(
+            child_environment(&spec, Some(&session), &host)["PATH"],
+            login
+        );
+
+        let session = session.with_plain_var("PATH", "/project/bin:/usr/bin");
+        assert_eq!(
+            child_environment(&spec, Some(&session), &host)["PATH"],
+            "/project/bin:/usr/bin"
+        );
+
+        let spec = spec.with_env("PATH", "/module/bin");
+        assert_eq!(
+            child_environment(&spec, Some(&session), &host)["PATH"],
+            "/module/bin"
+        );
+
+        // Without a path of its own, a session's processes get Bruk's, as a minimal one does.
+        let spec = ProcessSpec::new("claude");
+        assert_eq!(
+            child_environment(&spec, Some(&SessionEnvironment::new()), &host)["PATH"],
+            "/usr/bin:/bin"
+        );
+        assert_eq!(
+            child_environment(&spec, None, &host)["PATH"],
+            "/usr/bin:/bin"
+        );
+    }
+
     #[test]
     fn home_is_always_the_users_real_home() {
         let session = SessionEnvironment::new().with_plain_var("HOME", "/elsewhere");
@@ -575,6 +615,29 @@ mod tests {
             let output = service.run(spec, &CancelToken::new()).unwrap();
             assert!(output.success());
             assert_eq!(output.stdout, "hello");
+        }
+
+        /// What an agent runs in its session finds the tools on the session's `PATH`.
+        #[test]
+        fn runs_with_the_sessions_path() {
+            let dir = tempfile::tempdir().unwrap();
+            let tool = dir.path().join("pnpm");
+            std::fs::write(&tool, "#!/bin/sh\necho pnpm found\n").unwrap();
+            let mut permissions = std::fs::metadata(&tool).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+            std::fs::set_permissions(&tool, permissions).unwrap();
+            let (service, sessions) = service("bruk.test");
+            let lease = sessions.register(
+                &ModuleId::from_static("bruk.test"),
+                SessionEnvironment::new()
+                    .with_path(format!("{}:/usr/bin:/bin", dir.path().display())),
+            );
+            let mut spec = ProcessSpec::new("/bin/sh");
+            spec.args = vec!["-c".into(), "pnpm".into()];
+            spec.env_mode = ProcessEnvMode::Session(lease.token().clone());
+            let output = service.run(spec, &CancelToken::new()).unwrap();
+            assert!(output.success(), "{output:?}");
+            assert_eq!(output.stdout.trim(), "pnpm found");
         }
 
         #[test]
