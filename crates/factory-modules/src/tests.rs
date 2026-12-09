@@ -3511,9 +3511,12 @@ fn a_stop_ends_with_its_turn_and_never_stops_a_later_one() {
     // A grace period far longer than the test.
     session.stop(Duration::from_secs(600));
     assert_eq!(first.join().unwrap(), StopReason::Cancelled);
+    // A second Stop arrives after the first turn has ended.
+    let grace = Duration::from_millis(50);
+    session.stop(grace);
+    assert_eq!(f.agent.cancels.load(), 2);
     let second = prompt("again");
     assert_eq!(started.recv_timeout(SURE).unwrap(), 2);
-    // The stop's wait has ended with the first turn, stopping nothing.
     let (joined_tx, joined) = mpsc::channel();
     {
         let session = Arc::clone(&session);
@@ -3523,6 +3526,8 @@ fn a_stop_ends_with_its_turn_and_never_stops_a_later_one() {
         });
     }
     assert!(joined.recv_timeout(SURE).is_ok(), "the stop still waits");
+    // Keep the second turn running past the idle Stop's grace.
+    thread::sleep(grace);
     assert!(
         child.try_wait().unwrap().is_none(),
         "the stop stopped the next turn's processes"
@@ -3535,6 +3540,15 @@ fn a_stop_ends_with_its_turn_and_never_stops_a_later_one() {
 /// agent's processes stopped, which ends it.
 #[test]
 fn a_turn_that_ignores_stop_has_its_processes_stopped_after_the_grace_period() {
+    assert_first_turn_is_force_stopped(false);
+}
+
+#[test]
+fn a_stop_before_the_first_turn_still_stops_its_processes_after_the_grace_period() {
+    assert_first_turn_is_force_stopped(true);
+}
+
+fn assert_first_turn_is_force_stopped(stop_before_prompt: bool) {
     let children: Arc<Mutex<Vec<Arc<dyn PipedProcess>>>> = Arc::default();
     let watched = Arc::clone(&children);
     let (started_tx, started) = mpsc::channel();
@@ -3554,15 +3568,20 @@ fn a_turn_that_ignores_stop_has_its_processes_stopped_after_the_grace_period() {
     agent.children = children;
     let f = host_with(agent);
     let (session, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
-    let session = Arc::new(session);
-    let turn = {
-        let session = Arc::clone(&session);
-        thread::spawn(move || session.prompt(PromptRequest::text("go"), &CancelToken::new()))
+    let grace = Duration::from_millis(250);
+    let prompt = || session.prompt(PromptRequest::text("go"), &CancelToken::new());
+    let result = if stop_before_prompt {
+        session.stop(grace);
+        prompt()
+    } else {
+        thread::scope(|scope| {
+            let turn = scope.spawn(prompt);
+            started.recv_timeout(SURE).unwrap();
+            session.stop(grace);
+            turn.join().unwrap()
+        })
     };
-    started.recv_timeout(SURE).unwrap();
-
-    session.stop(Duration::ZERO);
-    let Err(err) = turn.join().unwrap() else {
+    let Err(err) = result else {
         panic!("the turn ended by itself");
     };
     assert!(

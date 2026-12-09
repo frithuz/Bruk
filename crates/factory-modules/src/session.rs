@@ -1342,19 +1342,20 @@ impl TurnState {
         self.changed.notify_all();
     }
 
-    /// The turn a Stop asked for now is for: the one that runs, or else the next to start, as
-    /// Stop can come just before its turn does.
-    fn stopping(&self) -> u64 {
+    /// Stop can target the running turn or arrive just before the session's first turn starts.
+    fn stopping(&self) -> Option<u64> {
         let turn = lock(&self.state);
-        if turn.running {
-            turn.number
+        if turn.closed {
+            None
+        } else if turn.running {
+            Some(turn.number)
         } else {
-            turn.number + 1
+            (turn.number == 0).then_some(1)
         }
     }
 
     /// Waits up to `grace` for turn `number` to end, a later one to start or the session to close,
-    /// and says whether turn `number` still runs. A turn not started yet is waited for.
+    /// and says whether turn `number` still runs. The first turn may start during the wait.
     fn still_runs_after(&self, number: u64, grace: Duration) -> bool {
         let turn = lock(&self.state);
         let (turn, _) = self
@@ -1725,9 +1726,9 @@ impl HostSession {
         self.inner.cancel()
     }
 
-    /// Stop, and if the turn is still running after `grace`, stops the agent's processes. The wait
-    /// ends as soon as the turn does or the session closes, and a turn started after it isn't
-    /// stopped.
+    /// Calls [`Self::cancel`] and stops the agent's processes if the targeted turn is still
+    /// running after `grace`. Before the first prompt, Stop targets the first turn. Between
+    /// turns it returns after cancelling.
     pub fn stop(&self, grace: Duration) {
         let turn = self.inner.turn.stopping();
         if let Err(err) = self.cancel() {
@@ -1737,6 +1738,7 @@ impl HostSession {
                 self.inner.callbacks.label
             );
         }
+        let Some(turn) = turn else { return };
         let weak = Arc::downgrade(&self.inner);
         let state = Arc::clone(&self.inner.turn);
         let spawned = thread::Builder::new()
@@ -2384,18 +2386,20 @@ mod tests {
     #[test]
     fn a_forced_stop_waits_only_for_its_own_turn() {
         let state = TurnState::default();
-        // A stop that comes before its turn starts is for that turn.
-        assert_eq!(state.stopping(), 1);
+        assert_eq!(state.stopping(), Some(1));
         let first = state.begin();
-        assert_eq!((first, state.stopping()), (1, 1));
+        assert_eq!(state.stopping(), Some(first));
         assert!(state.still_runs_after(first, Duration::ZERO));
         state.end();
+        assert_eq!(state.stopping(), None);
         assert!(!state.still_runs_after(first, Duration::from_secs(600)));
         // A later turn isn't the stop's.
         let second = state.begin();
+        assert_eq!(state.stopping(), Some(second));
         assert!(!state.still_runs_after(first, Duration::from_secs(600)));
         assert!(state.runs(second));
         state.close();
+        assert_eq!(state.stopping(), None);
         assert!(!state.still_runs_after(second, Duration::from_secs(600)));
         assert!(!state.runs(second));
     }
