@@ -313,13 +313,14 @@ fn the_descriptor_says_what_claude_does() {
         [
             "private-login",
             "sandbox-folders",
+            "local-ports",
             "ad-hoc-signed",
             "sign-in-environment",
             "sign-ins-not-offered"
         ]
     );
     // What isn't offered is said on the settings page.
-    let not_offered = &descriptor.caveats[4].body;
+    let not_offered = &descriptor.caveats[5].body;
     for named in [
         "apiKeyHelper",
         "awsAuthRefresh",
@@ -336,6 +337,11 @@ fn the_descriptor_says_what_claude_does() {
     ] {
         assert!(folders.contains(folder), "{folders}");
     }
+    let local = &descriptor.caveats[2].body;
+    assert!(
+        local.contains("ports on this Mac") && local.contains("$TMPDIR"),
+        "{local}"
+    );
 }
 
 #[test]
@@ -523,6 +529,16 @@ fn sessions_start_apart_from_the_users_claude() {
     assert_eq!(
         options["settings"]["sandbox"]["allowUnsandboxedCommands"],
         false
+    );
+    // Its commands can use local ports, and write to their `TMPDIR`, which Claude makes the
+    // adapter's `CLAUDE_CODE_TMPDIR` (BRUK-228).
+    assert_eq!(
+        options["settings"]["sandbox"]["network"]["allowLocalBinding"],
+        true
+    );
+    assert_eq!(
+        options["settings"]["sandbox"]["filesystem"]["allowWrite"],
+        json!([tmp.display().to_string()])
     );
     let prompt = new["systemPrompt"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(new["systemPrompt"]["mode"], "append");

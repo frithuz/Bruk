@@ -339,7 +339,7 @@ impl Drop for Running {
 }
 
 /// The descriptor's caveats, shown on the settings page.
-fn caveats() -> [Notice; 5] {
+fn caveats() -> [Notice; 6] {
     [
         Notice::new(
             "private-login",
@@ -352,6 +352,12 @@ fn caveats() -> [Notice; 5] {
             NoticeTone::Info,
             "The command sandbox leaves three empty folders",
             "The first command Claude runs in its sandbox creates ~/.config/anthropic, /tmp/claude-host-<uid> and /tmp/cc-daemon-<uid>. They stay empty.",
+        ),
+        Notice::new(
+            "local-ports",
+            NoticeTone::Info,
+            "Local ports and a temporary folder in Workspace write",
+            "In workspace-write sessions, commands in Claude's sandbox can listen on and connect to ports on this Mac, other programs' included, so a test suite can start a local server. They can also write to a temporary folder of the session's own ($TMPDIR), removed when the session ends. Other hosts are still decided by the project's Network & sandbox escapes settings.",
         ),
         Notice::new(
             "ad-hoc-signed",
@@ -567,7 +573,9 @@ impl AgentProvider for ClaudeAgent {
         let scratch = Scratch::create(ctx)?;
         let spec = Self::session_spec(ctx, &launch, &home, &scratch, &request, &credentials);
         let estimate = login::cost_is_estimate(method.as_deref());
-        let adapter = Arc::new(ClaudeAdapter::new(Self::sandbox(ctx), estimate));
+        // Claude makes the scratch folder (`CLAUDE_CODE_TMPDIR`) sandboxed commands' `TMPDIR`.
+        let sandbox = Self::sandbox(ctx).with_temp_dir(scratch.path());
+        let adapter = Arc::new(ClaudeAdapter::new(sandbox, estimate));
         let connection =
             AcpConnection::spawn(ctx, spec, Self::client_options(ctx), adapter, cancel)?;
 

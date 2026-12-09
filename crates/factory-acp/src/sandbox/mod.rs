@@ -24,6 +24,13 @@
 //! sandbox doesn't work, and every Antigravity command, since Bruk runs the CLI without its command sandbox. In a
 //! workspace-write step the project's sandbox-escape policy decides them (BRUK-89, BRUK-93).
 //!
+//! A command that starts a local server or writes temporary files, as a test suite does, runs in a
+//! workspace-write step's sandbox on Claude, which lets it listen on and connect to local ports and
+//! write to its `TMPDIR` (BRUK-228). Codex's sandbox lets it write to `/tmp` and `$TMPDIR` but
+//! keeps it off the network, local ports included, so one that needs a port asks to escalate
+//! (Codex 0.172's `allow_local_binding` is a setting of its network proxy, which Bruk leaves off).
+//! Antigravity's commands run outside any sandbox.
+//!
 //! An agent module returns its agent's mode from
 //! [`AcpAdapter::session_mode`](crate::client::AcpAdapter::session_mode). The client sets it after
 //! every `session/new`, `session/load` and `session/resume`, and again before any turn that

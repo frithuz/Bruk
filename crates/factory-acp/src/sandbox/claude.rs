@@ -24,9 +24,20 @@
 //!   allow rules, so a tool they cover still asks and the host decides; a repository that adds
 //!   working folders keeps the session out of `acceptEdits`, which would edit files there without
 //!   asking; and with `allowUnsandboxedCommands: false` in `--settings`, Claude Code leaves out
-//!   the repository's sandbox allowances (`network.allowedDomains`, `excludedCommands`,
-//!   `filesystem.allowWrite`), as the settings schema of the Claude Code that
-//!   `claude-agent-acp` 0.114.0 ships says. The repository's MCP servers stay out (`strictMcpConfig`).
+//!   the repository's sandbox allowances (`network.allowedDomains`, `network.allowLocalBinding`,
+//!   `excludedCommands`, `filesystem.allowWrite`), as the settings schema of the Claude Code that
+//!   `claude-agent-acp` 0.114.0 ships says, and its code does for `allowLocalBinding`. The
+//!   repository's MCP servers stay out (`strictMcpConfig`).
+//! - The command sandbox keeps commands off local ports and out of `$TMPDIR` unless told
+//!   otherwise, so a test suite that starts a local server or calls `mktemp` fails in it, with
+//!   EPERM (BRUK-228). A bind is refused unless `network.allowLocalBinding` is on. And Claude sets
+//!   a sandboxed command's `TMPDIR` to the adapter's `CLAUDE_CODE_TMPDIR`, but lets it write only
+//!   in its own `claude-<uid>` folder inside that and in `/tmp/claude`, which nothing creates.
+//!   So a workspace-write session turns `allowLocalBinding` on and may write to its
+//!   `CLAUDE_CODE_TMPDIR` ([`ClaudeSandbox::with_temp_dir`]), both in `--settings`. With
+//!   `allowLocalBinding` on, the macOS sandbox lets commands bind any local address and accept
+//!   connections there, and connect to any port on `localhost`, other services' included, but
+//!   still reach no other host without asking.
 //! - Claude checks deny rules before allow rules, whichever settings file has them, so a deny rule
 //!   in the repository's settings that covers Bruk's own tools (`mcp__bruk`, `mcp__*`) beats
 //!   Bruk's `allow: ["mcp__bruk"]`, and Claude would refuse every call to the start and wait tools
@@ -44,7 +55,11 @@
 //!   `allowed-tools` of the repository's skills and commands can't be held either: they are its
 //!   own, and allow tools without asking Bruk.
 
-use std::{fs, io::Read, path::Path};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use factory_module_api::agent::{
     BRUK_MCP_SERVER, PermissionRequest, SandboxMode, SessionStartRequest, ToolKind, ToolPolicy,
@@ -487,9 +502,10 @@ pub fn config_settings() -> Value {
 }
 
 /// How Claude carries out a session's [`SandboxMode`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeSandbox {
     command_sandbox: bool,
+    temp_dir: Option<PathBuf>,
 }
 
 impl ClaudeSandbox {
@@ -498,7 +514,19 @@ impl ClaudeSandbox {
     /// so the host refuses each one, or asks people about it when the project's network policy
     /// says to (BRUK-89).
     pub const fn new(command_sandbox: bool) -> Self {
-        Self { command_sandbox }
+        Self {
+            command_sandbox,
+            temp_dir: None,
+        }
+    }
+
+    /// The same, for an adapter started with `temp_dir` as its `CLAUDE_CODE_TMPDIR`, which
+    /// Claude makes the `TMPDIR` of sandboxed commands: a workspace-write session's commands may
+    /// write in it ([`ClaudeSandbox::session_options`]), so `mktemp` and the like work (BRUK-228).
+    #[must_use]
+    pub fn with_temp_dir(mut self, temp_dir: impl Into<PathBuf>) -> Self {
+        self.temp_dir = Some(temp_dir.into());
+        self
     }
 
     pub const fn command_sandbox(&self) -> bool {
@@ -552,7 +580,10 @@ impl ClaudeSandbox {
     /// - read-only: the sandbox on with every folder of the session write-protected, and commands
     ///   still asking first;
     /// - workspace write: the sandbox on, with sandboxed commands not asking, unless the tool
-    ///   lists allow only some commands ([`tools::claude::commands_must_ask`]);
+    ///   lists allow only some commands ([`tools::claude::commands_must_ask`]), listening on and
+    ///   connecting to local ports (`network.allowLocalBinding`), and writing to their `TMPDIR`
+    ///   when it is known (`filesystem.allowWrite`, [`ClaudeSandbox::with_temp_dir`]), so a test
+    ///   suite runs (BRUK-228);
     /// - full access, or without a working sandbox: the sandbox off.
     ///
     /// A session with Bruk's own MCP server
@@ -644,12 +675,23 @@ impl ClaudeSandbox {
             "autoAllowBashIfSandboxed": request.sandbox_mode == SandboxMode::WorkspaceWrite
                 && !tools::claude::commands_must_ask(&request.tool_policy),
         });
-        if request.sandbox_mode == SandboxMode::ReadOnly {
-            let protected: Vec<String> = std::iter::once(&request.working_dir)
-                .chain(&request.additional_dirs)
-                .map(|dir| dir.display().to_string())
-                .collect();
-            sandbox["filesystem"] = json!({ "denyWrite": protected });
+        match request.sandbox_mode {
+            SandboxMode::ReadOnly => {
+                let protected: Vec<String> = std::iter::once(&request.working_dir)
+                    .chain(&request.additional_dirs)
+                    .map(|dir| dir.display().to_string())
+                    .collect();
+                sandbox["filesystem"] = json!({ "denyWrite": protected });
+            }
+            // A test suite's local server can listen, and its client reach it, and `mktemp`
+            // works (BRUK-228).
+            SandboxMode::WorkspaceWrite => {
+                sandbox["network"] = json!({ "allowLocalBinding": true });
+                if let Some(dir) = &self.temp_dir {
+                    sandbox["filesystem"] = json!({ "allowWrite": [dir.display().to_string()] });
+                }
+            }
+            SandboxMode::FullAccess => {}
         }
         sandbox
     }
@@ -798,12 +840,63 @@ mod tests {
                         "allowUnsandboxedCommands": false,
                         "failIfUnavailable": true,
                         "autoAllowBashIfSandboxed": true,
+                        "network": { "allowLocalBinding": true },
                     },
                 },
             })
         );
         let meta = ClaudeSandbox::new(true).session_meta(&request(SandboxMode::WorkspaceWrite));
         assert_eq!(meta["claudeCode"]["options"], options);
+    }
+
+    #[test]
+    fn workspace_write_commands_can_use_local_ports_and_their_temporary_folder() {
+        let sandbox = ClaudeSandbox::new(true).with_temp_dir("/b/modules/bruk.claude/tmp/claude-1");
+        let write = sandbox.session_options(&request(SandboxMode::WorkspaceWrite));
+        assert_eq!(
+            write["settings"]["sandbox"]["network"],
+            json!({ "allowLocalBinding": true })
+        );
+        assert_eq!(
+            write["settings"]["sandbox"]["filesystem"],
+            json!({ "allowWrite": ["/b/modules/bruk.claude/tmp/claude-1"] })
+        );
+        // Whatever the tool lists say about commands.
+        let restricted = request(SandboxMode::WorkspaceWrite).with_tool_policy(ToolPolicy::new(
+            ["Read", "Bash(cargo:*)"],
+            Vec::<String>::new(),
+        ));
+        let options = sandbox.session_options(&restricted);
+        assert_eq!(
+            options["settings"]["sandbox"]["autoAllowBashIfSandboxed"],
+            false
+        );
+        assert_eq!(
+            options["settings"]["sandbox"]["network"]["allowLocalBinding"],
+            true
+        );
+        assert_eq!(
+            options["settings"]["sandbox"]["filesystem"]["allowWrite"],
+            json!(["/b/modules/bruk.claude/tmp/claude-1"])
+        );
+
+        // Read-only sessions get neither: their folders stay write-protected.
+        let read = sandbox.session_options(&request(SandboxMode::ReadOnly));
+        assert_eq!(read["settings"]["sandbox"].get("network"), None);
+        assert_eq!(
+            read["settings"]["sandbox"]["filesystem"],
+            json!({ "denyWrite": ["/w/repo", "/w/attachments"] })
+        );
+        // Full access, and machines without the sandbox, have no sandbox to open.
+        let full = sandbox.session_options(&request(SandboxMode::FullAccess));
+        assert_eq!(full["settings"]["sandbox"], json!({ "enabled": false }));
+        let unsandboxed = ClaudeSandbox::new(false)
+            .with_temp_dir("/b/modules/bruk.claude/tmp/claude-1")
+            .session_options(&request(SandboxMode::WorkspaceWrite));
+        assert_eq!(
+            unsandboxed["settings"]["sandbox"],
+            json!({ "enabled": false })
+        );
     }
 
     #[test]

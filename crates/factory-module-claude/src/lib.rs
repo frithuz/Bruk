@@ -27,7 +27,8 @@
 //!   repository's settings load.
 //! - **Permissions.** `<config>/settings.json` turns off `auto` and `bypassPermissions`, and each
 //!   session runs in the mode [`factory_acp::sandbox::claude`] maps its sandbox mode to, with the
-//!   command sandbox on where it works.
+//!   command sandbox on where it works. In a workspace-write session its commands can use local
+//!   ports and write to the session's temporary folder, their `TMPDIR`, so a test suite runs.
 //! - **Sign-in** runs the terminal command the adapter lists (`--cli auth login --claudeai` or
 //!   `--console`), which opens the browser itself; the login is Bruk's own, apart from the
 //!   user's Claude Code. Bruk also signs Claude in with an Anthropic API key (kept in the Keychain,

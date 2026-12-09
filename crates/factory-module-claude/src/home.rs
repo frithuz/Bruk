@@ -7,6 +7,8 @@
 //!   every start: only that file turns off `auto` and `bypassPermissions`.
 //! - **Temporary files** (`CLAUDE_CODE_TMPDIR`) go in a folder of the module's scratch area for
 //!   each process, removed once the process has stopped, rather than `/tmp/claude-<uid>/`.
+//!   Claude's command sandbox makes it the `TMPDIR` of the commands it runs, so a workspace-write
+//!   session may write in it ([`ClaudeSandbox::with_temp_dir`](sandbox::ClaudeSandbox::with_temp_dir)).
 //! - **The environment** keeps `HOME` (the host never changes it; Claude finds the keychain
 //!   through it), pins ACP v1, shortens how long a hanging MCP server holds the first prompt, and
 //!   never has `CLAUDE_CODE_EXECUTABLE`, which would swap in another `claude` and pass the
