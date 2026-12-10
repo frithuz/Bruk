@@ -127,6 +127,40 @@ impl<'a> Layout<'a> {
         );
     }
 
+    /// Asserts that the text view `selector` names shows each of its lines whole: each line its
+    /// line breaks start keeps to one line, and its box is wide enough for the widest, so none is
+    /// wrapped, cut with an ellipsis or running past its box.
+    pub fn assert_lines_whole(&self, selector: &str) {
+        let own = self.text(selector).text.text.split('\n').count();
+        let lines = self.lines(selector);
+        assert_eq!(lines, own, "{selector} is on {lines} lines, not its {own}");
+        let (needs, has) = self.line_width(selector);
+        assert!(
+            needs <= has,
+            "{selector} needs {needs:?} for its widest line, and has {has:?}"
+        );
+    }
+
+    /// Asserts that the view `scroll` names scrolls sideways as far as the view `inner` names
+    /// reaches: it's a scroll view that scrolls sideways, with content at least as wide as from its
+    /// left edge to the right edge of `inner`.
+    pub fn assert_scrolls_sideways_to(&self, scroll: &str, inner: &str) {
+        let scrolling = self
+            .node(scroll)
+            .scroll
+            .as_ref()
+            .unwrap_or_else(|| panic!("{scroll} isn't a scroll view"));
+        assert!(scrolling.horizontal, "{scroll} doesn't scroll sideways");
+        let content = scrolling
+            .content_size
+            .unwrap_or_else(|| panic!("{scroll}'s content isn't laid out"));
+        let reach = self.edges(inner).right - self.edges(scroll).left;
+        assert!(
+            content.width.0 >= reach,
+            "{scroll}'s content is {content:?}, short of {inner}, {reach} from its left edge"
+        );
+    }
+
     /// Asserts that the text view `selector` names keeps to one line too short for all of it,
     /// cut with an ellipsis where `mode` says: at its end, or in its middle.
     pub fn assert_truncated(&self, selector: &str, mode: EllipsizeMode) {

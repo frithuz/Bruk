@@ -7,13 +7,14 @@
 //! Test ids: `licenses-row-fonts`, `licenses-row-std`, `licenses-row-<license>` (the
 //! license's SPDX id in lower case with dashes for anything else: `licenses-row-apache-2-0`) and
 //! `licenses-row-embedded-<crate>` (`licenses-row-embedded-two-face`) for the rows;
-//! `licenses-detail` for what the selected row shows; `licenses-missing` and
-//! `licenses-std-missing` for the notes a development build shows when it was made without the
-//! crates' list or the standard library's notices.
+//! `licenses-detail` for what the selected row shows; `licenses-text` for each license's text in
+//! it; `licenses-missing` and `licenses-std-missing` for the notes a development build shows when
+//! it was made without the crates' list or the standard library's notices.
 
 use factory_licenses::{
     Embedded, FONTS, LicenseGroup, LicenseText, Notice, STANDARD_TEXT_NOTE, STD_TITLE,
 };
+use factory_ui_kit::long_text::wrapping_mono_block;
 use nsh_base::button;
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
@@ -508,6 +509,13 @@ fn detail_header(title: String, subtitle: String) -> impl IntoElement {
 
 /// A license's text in a card, under what it covers ("Used by" and the crates, say) when there's
 /// anything, and a note about the text when there's one.
+///
+/// The text wraps at the card's width, but a line with a run too long to wrap (a row of dashes, a
+/// long URL) can't, and the card's `overflow_hidden` would cut its end off in a narrow window
+/// (BRUK-238). So the text is in a wrapping monospace block, a text for each of its paragraphs: a
+/// paragraph with such a run is as wide as the run, and the block scrolls sideways to it, while
+/// the others still wrap at the card's width. The paragraphs select together, and a copy gives the
+/// text as it is.
 fn license_card(
     covers: Option<(&'static str, String)>,
     note: Option<&'static str>,
@@ -549,15 +557,51 @@ fn license_card(
             .child(view().h(px(1.0)).w_full().bg(palette::divider_color()));
     }
     card.child(
-        view().px(px(16.0)).py(px(12.0)).child(
-            text(license)
-                .app_class("font-mono")
-                .selectable(true)
-                .text_size(px(11.5))
-                .text_color(palette::text_primary()),
+        view().px(px(16.0)).py(px(12.0)).selectable(true).child(
+            wrapping_mono_block(
+                0.0,
+                paragraphs(license).into_iter().map(|paragraph| {
+                    text(paragraph)
+                        .text_size(px(11.5))
+                        .text_color(palette::text_primary())
+                }),
+            )
+            .test_id("licenses-text"),
         ),
     )
     .into_element()
+}
+
+/// A license's text in paragraphs, for [`license_card`]: each paragraph is its run of lines with the
+/// blank lines before it, so that a blank line stays a line of the paragraph after it, and the
+/// paragraphs joined with line breaks are the text again, but for the blank lines at its end.
+fn paragraphs(license: &str) -> Vec<&str> {
+    let license = license.trim_end();
+    let mut paragraphs = Vec::new();
+    // Where the paragraph being read starts, and where its last line with text ends.
+    let (mut start, mut text_end) = (0, None);
+    // Whether a blank line came after that line.
+    let mut blank_since_text = false;
+    let mut at = 0;
+    for line in license.split('\n') {
+        let end = at + line.len();
+        if line.trim().is_empty() {
+            blank_since_text = text_end.is_some();
+        } else {
+            if let Some(text_end) = text_end
+                && blank_since_text
+            {
+                paragraphs.push(&license[start..text_end]);
+                // After the line break that ends the paragraph's last line.
+                start = text_end + 1;
+            }
+            text_end = Some(end);
+            blank_since_text = false;
+        }
+        at = end + 1;
+    }
+    paragraphs.push(&license[start..]);
+    paragraphs
 }
 
 #[cfg(test)]
@@ -578,6 +622,32 @@ mod tests {
     fn crates_are_counted_in_words() {
         assert_eq!(crates_label(1), "1 crate");
         assert_eq!(crates_label(346), "346 crates");
+    }
+
+    #[test]
+    fn a_license_is_split_into_paragraphs_that_keep_the_blank_lines_before_them() {
+        let license = "Copyright 2020\n\n\n----\nTITLE\n----\n\nPREAMBLE\nThe goals\n";
+        assert_eq!(
+            paragraphs(license),
+            [
+                "Copyright 2020",
+                "\n\n----\nTITLE\n----",
+                "\nPREAMBLE\nThe goals"
+            ]
+        );
+        assert_eq!(paragraphs(license).join("\n"), license.trim_end());
+
+        // Blank lines before the first paragraph stay with it, as do lines of spaces.
+        assert_eq!(paragraphs("\n  \nOne\n  \nTwo"), ["\n  \nOne", "  \nTwo"]);
+        assert_eq!(paragraphs("One line"), ["One line"]);
+        assert_eq!(paragraphs(""), [""]);
+    }
+
+    #[test]
+    fn the_font_license_reads_the_same_in_paragraphs() {
+        let text = FONTS.text;
+        assert!(paragraphs(text).len() > 1);
+        assert_eq!(paragraphs(text).join("\n"), text.trim_end());
     }
 
     #[test]

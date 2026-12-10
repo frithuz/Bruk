@@ -318,9 +318,10 @@ share for text that can be longer than its room (BRUK-231): `TextInRow`, which m
 before it wraps or is cut at its end or in its middle; `label_value_row`, the label and value rows
 of inspectors and settings; `mono_block`, monospace lines that scroll sideways instead of
 wrapping; and `wrapping_mono_block`, monospace lines that wrap and scroll sideways only to a run
-too long to wrap, as a command's output has. The app's headless tests check such layouts with
-`Layout` (`factory-app/tests/common`): a view's edges, one view inside another, a text that wraps,
-keeps to one line or is cut with an ellipsis.
+too long to wrap, as a command's output and a license's text have. The app's headless tests check
+such layouts with `Layout` (`factory-app/tests/common`): a view's edges, one view inside another,
+a text that wraps, keeps to one line, shows each of its lines whole or is cut with an ellipsis, and
+a block that scrolls sideways to a view.
 
 ## Boundaries
 

@@ -9,7 +9,7 @@ use std::{
 
 use factory_module_api::Module;
 use nsh_core::{
-    ApproxTextEngine,
+    ApproxTextEngine, Points, ViewKind,
     element::Registry,
     platform::Os,
     prelude::{Size, px},
@@ -179,6 +179,34 @@ pub fn settle_background_jobs(app: &mut Headless) {
             return;
         }
     }
+}
+
+/// Lays out the window of the app's own that holds the view `selector` names at `size`, as when
+/// the user resizes it: the platform gives the app the window's new size. The headless model of the
+/// windows has no step for that, so the window's state (`Headless::window_state`) keeps the size it
+/// opened at, and a change the model reports later (a move of the focus) lays it out at that size
+/// again.
+pub fn resize_window_holding(app: &mut Headless, selector: &str, size: Size<Points>) {
+    let screen = app.screen();
+    let nodes = screen.layout_nodes();
+    let mut id = screen
+        .id(selector)
+        .unwrap_or_else(|err| panic!("{selector}: {err}"));
+    // The window's root, which the core makes a modal's.
+    let root = loop {
+        let node = nodes
+            .iter()
+            .find(|node| node.id == id)
+            .unwrap_or_else(|| panic!("{selector} isn't in a window of the app's own"));
+        if node.kind == ViewKind::Modal {
+            break node.id;
+        }
+        id = node.parent;
+    };
+    app.engine()
+        .control()
+        .set_root_size(root, size, Default::default());
+    app.settle();
 }
 
 /// Presses an agent's row in Preferences, once the launch-time agent checks have landed, and waits

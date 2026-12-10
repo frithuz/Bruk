@@ -369,7 +369,7 @@ fn licenses_window_shows_what_bruk_ships_and_its_licenses() {
     assert!(app.window_state("licenses").unwrap().is_some());
 
     // The fonts come first, with their license whole: their copyright and Reserved Font Names.
-    assert!(app.screen().shows(factory_licenses::FONTS.text.trim()));
+    assert_shows_license(&app, factory_licenses::FONTS.text);
 
     // The rest follows what this build lists, whichever crates and versions those are.
     match factory_licenses::missing_crates() {
@@ -392,8 +392,11 @@ fn licenses_window_shows_what_bruk_ships_and_its_licenses() {
                 let used_by: Vec<String> = first.used_by.iter().map(ToString::to_string).collect();
                 app.wait_for(&format!("text:{}", used_by.join(", ")))
                     .unwrap();
-                assert!(app.screen().shows(first.text));
-                assert!(!app.screen().shows(factory_licenses::FONTS.text.trim()));
+                assert_shows_license(&app, first.text);
+                assert!(
+                    !app.screen()
+                        .shows(&license_paragraphs(factory_licenses::FONTS.text)[0])
+                );
             }
 
             // A text that's the license's standard one says so, as these crates have no copy.
@@ -419,7 +422,7 @@ fn licenses_window_shows_what_bruk_ships_and_its_licenses() {
             assert!(app.screen().shows(std.about));
             app.wait_for(&format!("text:{}", std.notices[0].covers.join(", ")))
                 .unwrap();
-            assert!(app.screen().shows(std.notices[0].text));
+            assert_shows_license(&app, std.notices[0].text);
         }
         Err(_) => app.wait_for("id:licenses-std-missing").unwrap(),
     }
@@ -434,7 +437,7 @@ fn licenses_window_shows_what_bruk_ships_and_its_licenses() {
         .unwrap();
         app.wait_for(&format!("Embedded in {}", works.by)).unwrap();
         assert!(app.screen().shows(works.about));
-        assert!(app.screen().shows(works.notices[0].text));
+        assert_shows_license(&app, works.notices[0].text);
     }
 
     app.press("id:licenses-row-fonts").unwrap();
@@ -454,6 +457,106 @@ fn licenses_window_shows_what_bruk_ships_and_its_licenses() {
         .unwrap();
     app.press_key("escape").unwrap();
     assert!(app.window_state("licenses").unwrap().is_none());
+}
+
+/// A license's paragraphs, the runs of lines between blank ones, as the Licenses window shows them:
+/// a text for each.
+fn license_paragraphs(license: &str) -> Vec<String> {
+    license
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Asserts that the Licenses window shows all of `license`, each of its paragraphs.
+fn assert_shows_license(app: &nsh_testing::Headless, license: &str) {
+    let texts = app.screen().texts();
+    for paragraph in license_paragraphs(license) {
+        assert!(
+            texts.iter().any(|text| text.trim() == paragraph),
+            "{paragraph:?} isn't shown"
+        );
+    }
+}
+
+/// The font license has two rows of 59 dashes, which have nowhere to break. At the Licenses
+/// window's minimum width, 680 points, they show whole (BRUK-238): the paragraph that holds them is
+/// as wide as they are, past the card's edge, and the license's text scrolls sideways to them. The
+/// paragraphs around it still wrap at the card's width, and they all select together. At the
+/// window's usual width the rows of dashes fit in the card, as they did.
+#[test]
+fn licenses_window_shows_the_font_licenses_rows_of_dashes_whole_at_its_minimum_width() {
+    use nsh_core::prelude::{Size, px};
+
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    app.press_key("mod+k").unwrap();
+    app.wait_for("id:command-palette-input").unwrap();
+    app.type_text("id:command-palette-input", "licenses")
+        .unwrap();
+    app.wait_for("id:palette-licenses").unwrap();
+    app.press("id:palette-licenses").unwrap();
+    app.wait_for("Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono")
+        .unwrap();
+
+    let paragraphs = license_paragraphs(factory_licenses::FONTS.text);
+    let find = |start: &str| {
+        let paragraph = paragraphs
+            .iter()
+            .find(|paragraph| paragraph.starts_with(start))
+            .unwrap_or_else(|| panic!("the font license has no paragraph starting {start:?}"));
+        (
+            format!("id:licenses-text >> text:{paragraph}"),
+            paragraph.lines().count(),
+        )
+    };
+    let (dashes, _) = find(&"-".repeat(59));
+    let (preamble, preamble_lines) = find("PREAMBLE\n");
+
+    {
+        let layout = Layout::of(app.screen());
+        layout.assert_inside(&dashes, "id:licenses-text");
+        layout.assert_inside(&preamble, "id:licenses-text");
+    }
+
+    resize_window_holding(
+        &mut app,
+        "id:licenses-detail",
+        Size::new(px(680.0), px(480.0)),
+    );
+    let layout = Layout::of(app.screen());
+    // The list keeps its 264 points, and the selected license has the rest.
+    assert_eq!(layout.edges("id:licenses-detail").width(), 680.0 - 264.0);
+    // The text runs on below the window, for its list to scroll to, but not past its sides.
+    let (block, detail) = (
+        layout.edges("id:licenses-text"),
+        layout.edges("id:licenses-detail"),
+    );
+    assert!(
+        block.left >= detail.left && block.right <= detail.right,
+        "{block:?} runs past the sides of {detail:?}"
+    );
+
+    layout.assert_lines_whole(&dashes);
+    assert!(
+        layout.edges(&dashes).right > layout.edges("id:licenses-text").right,
+        "{:?} fits in {:?}: the window isn't narrow enough to need scrolling",
+        layout.edges(&dashes),
+        layout.edges("id:licenses-text")
+    );
+    layout.assert_scrolls_sideways_to("id:licenses-text", &dashes);
+
+    layout.assert_inside(&preamble, "id:licenses-text");
+    let lines = layout.lines(&preamble);
+    assert!(
+        lines > preamble_lines,
+        "{preamble} is on {lines} lines: its {preamble_lines} don't wrap"
+    );
+
+    assert!(app.screen().in_selectable_view(&dashes).unwrap());
+    assert!(app.screen().in_selectable_view(&preamble).unwrap());
 }
 
 #[test]
