@@ -3882,6 +3882,338 @@ fn a_long_workflow_name_and_input_stay_inside_the_workflows_table() {
     assert!(layout.edges(&column("runs")).width() >= 10.0 * 14.0 + 9.0 * 2.5);
 }
 
+// ---- Long values in the workflow editor (BRUK-236) ---------------------------------------------
+
+/// A workflow name too long for the editor's header beside its actions in a narrow window.
+const LONG_EDITOR_WORKFLOW_NAME: &str = "Review, test and ship every pull request the team opens against the main branch of each service we run";
+/// The id of the editor's workflow with long values, whose file's path is too long for one line
+/// of the version history.
+const LONG_EDITOR_WORKFLOW_ID: &str = "review-test-and-ship-every-pull-request";
+/// A step name too long for a condition's step dropdown in a branch's case.
+const LONG_EDITOR_STEP_NAME: &str = "Run the integration test suite against every service";
+/// A step output's name too long for a condition's field dropdown.
+const LONG_OUTPUT_FIELD: &str = "pull_request_url_for_the_release_branch";
+/// A branch name too long for one line of its card's heading beside what it takes.
+const LONG_BRANCH_NAME: &str = "Route the run by how the integration tests and the review went";
+/// An agent id too long for a branch case's step card and for the inspector's Agent dropdown.
+const LONG_AGENT_ID: &str = "implementation-reviewer-for-the-whole-workspace";
+
+/// Starts the app with the project `name` at `<temp>/<name>` registered and opens its workflow
+/// with long values in the editor: a long name, a long shell command on its first step and on a
+/// step in a branch's case, a loop with a long name whose exit conditions are too long for one
+/// line of its card, and a branch with a long name whose three columns hold a case reading a long
+/// output of the first step, which has a long name, and a step running an agent with a long id.
+fn editor_with_long_values(temp: &TempDir, name: &str) -> nsh_testing::Headless {
+    let repo_dir = temp.path().join(name);
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join(format!("{LONG_EDITOR_WORKFLOW_ID}.yaml")),
+        format!(
+            "id: {LONG_EDITOR_WORKFLOW_ID}
+name: {LONG_EDITOR_WORKFLOW_NAME}
+steps:
+  - kind: shell_command
+    id: integration_tests
+    name: {LONG_EDITOR_STEP_NAME}
+    command: '{LONG_COMMAND}'
+  - kind: loop
+    id: fix
+    name: {LONG_LOOP_NAME}
+    max_attempts: 5
+    exit_conditions:
+      - {{ step: check, field: exit_code, operator: equals, expected: '0' }}
+      - {{ step: check, field: stdout, operator: contains, expected: every service passed }}
+    steps:
+      - {{ kind: shell_command, id: check, name: Check every service and its tests, command: make check }}
+  - kind: branch
+    id: route
+    name: {LONG_BRANCH_NAME}
+    cases:
+      - id: green
+        when:
+          - {{ step: integration_tests, field: {LONG_OUTPUT_FIELD}, operator: equals, expected: x }}
+        steps:
+          - kind: shell_command
+            id: ship
+            name: Ship
+            command: '{LONG_COMMAND}'
+      - id: red
+        when:
+          - {{ step: integration_tests, field: status, operator: equals, expected: failed }}
+        steps:
+          - {{ kind: agent_task, id: fix_it, name: Fix it, agent: {LONG_AGENT_ID}, prompt: Fix it. }}
+    else:
+      - {{ kind: approval_gate, id: ask, name: Ask, prompt: Ship it? }}
+"
+        ),
+    )
+    .unwrap();
+    let db_path = temp.path().join("factory.db");
+    factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .register_project(name, &repo_dir, "main", "")
+        .unwrap();
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-workflows-1").unwrap();
+    let row = format!("id:wfo-row-{LONG_EDITOR_WORKFLOW_ID}");
+    app.wait_for(&row).unwrap();
+    app.press(&row).unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-node-route").unwrap();
+    app
+}
+
+/// A condition's step and field dropdowns cut a long step label and a long output name with an
+/// ellipsis before their arrows, the step's dropdown on a line of its own as wide as the
+/// inspector, so the operator, the value box and the remove button stay in the inspector, in a
+/// branch's case and in a loop's exit conditions alike (BRUK-236).
+#[test]
+fn a_conditions_long_step_label_and_output_name_stay_inside_the_editors_inspector() {
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let mut app = editor_with_long_values(&temp, "long-conditions");
+    let inspector = "id:wfe-inspector";
+    app.press("id:wfe-node-route").unwrap();
+    app.wait_for("id:wfe-case-cond-row-0-0").unwrap();
+    let layout = Layout::of(app.screen());
+
+    let (step, field) = ("id:wfe-case-cond-step-0-0", "id:wfe-case-cond-field-0-0");
+    let step_label = format!("{step} >> text:1 \u{b7} {LONG_EDITOR_STEP_NAME}");
+    let field_label = format!("{field} >> text:{LONG_OUTPUT_FIELD}");
+    layout.assert_truncated(&step_label, EllipsizeMode::Tail);
+    layout.assert_truncated(&field_label, EllipsizeMode::Tail);
+    // Each label is cut inside its dropdown, before the arrow.
+    for (label, select) in [(&step_label, step), (&field_label, field)] {
+        layout.assert_inside(label, select);
+        assert!(
+            layout.edges(label).right + 13.0 <= layout.edges(select).right,
+            "{label} leaves no room for its arrow"
+        );
+    }
+    // The step's dropdown has a line of its own; the rest of the condition is on the next.
+    assert!(layout.edges(step).bottom <= layout.edges(field).top);
+    for part in [
+        step,
+        field,
+        "id:wfe-case-cond-op-0-0",
+        "id:wfe-case-cond-val-0-0",
+        "id:wfe-case-cond-remove-0-0",
+    ] {
+        layout.assert_inside(part, "id:wfe-branch-case-0");
+        layout.assert_inside(part, inspector);
+    }
+    assert!(layout.edges(field).right <= layout.edges("id:wfe-case-cond-op-0-0").left);
+
+    // A short field keeps to one line, uncut.
+    layout.assert_one_line("id:wfe-case-cond-field-1-0 >> text:status");
+
+    // A loop's exit conditions stay in the inspector too.
+    app.press("id:wfe-node-fix").unwrap();
+    app.wait_for("id:wfe-exit-row-1").unwrap();
+    let layout = Layout::of(app.screen());
+    for key in ["0", "1"] {
+        layout.assert_inside(&format!("id:wfe-exit-row-{key}"), inspector);
+        layout.assert_inside(&format!("id:wfe-exit-remove-{key}"), inspector);
+    }
+    layout.assert_one_line("id:wfe-exit-step-0 >> text:2 \u{b7} Check every service and its tests");
+}
+
+/// Step cards in a branch's three columns keep a long shell command's or agent id's badge inside
+/// them, on a line under the step's name and cut with an ellipsis, while a short badge stays
+/// beside its name. A loop's long exit conditions wrap inside its card, and long loop and branch
+/// names wrap beside what's on their right, and a case's long condition is cut in its middle
+/// (BRUK-236).
+#[test]
+fn long_badges_names_and_conditions_stay_inside_the_editors_canvas_cards() {
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let app = editor_with_long_values(&temp, "long-canvas");
+    let layout = Layout::of(app.screen());
+
+    // The shell step in the green case and the agent step in the red one: the badge is under the
+    // name, inside the card, and cut.
+    for (case, card, name, badge) in [
+        (
+            "id:wfe-branch-case-route-green",
+            "id:wfe-node-ship",
+            "Ship",
+            factory_workflows::shell_step_actor(LONG_COMMAND),
+        ),
+        (
+            "id:wfe-branch-case-route-red",
+            "id:wfe-node-fix_it",
+            "Fix it",
+            format!("Claude \u{b7} {LONG_AGENT_ID}"),
+        ),
+    ] {
+        let (name, pill) = (format!("{card} >> text:{name}"), format!("{card}-badge"));
+        let badge = format!("{pill} >> text:{badge}");
+        layout.assert_inside(card, case);
+        layout.assert_inside(&pill, card);
+        layout.assert_inside(&name, card);
+        layout.assert_one_line(&name);
+        layout.assert_truncated(&badge, EllipsizeMode::Tail);
+        assert!(layout.edges(&pill).top >= layout.edges(&name).bottom);
+    }
+
+    // A short badge stays beside its name, uncut.
+    let (name, pill) = ("id:wfe-node-ask >> text:Ask", "id:wfe-node-ask-badge");
+    layout.assert_inside(pill, "id:wfe-node-ask");
+    layout.assert_one_line(&format!("{pill} >> text:You"));
+    let (name, pill) = (layout.edges(name), layout.edges(pill));
+    assert!(
+        pill.left > name.right && pill.top < name.bottom,
+        "{pill:?} isn't beside {name:?}"
+    );
+
+    // The green case's condition is cut in its middle.
+    let when = format!(
+        "id:wfe-branch-case-route-green >> text:when steps.integration_tests.{LONG_OUTPUT_FIELD} = x"
+    );
+    layout.assert_inside(&when, "id:wfe-branch-case-route-green");
+    layout.assert_truncated(&when, EllipsizeMode::Middle);
+
+    // The loop's exit conditions wrap beside their label, inside the card.
+    let exit = "id:wfe-loop-exit-when";
+    let expression = format!(
+        "{exit} >> text:steps.check_every_service_and_its_tests.exit_code = 0 && steps.check_every_service_and_its_tests.stdout ~ every service passed"
+    );
+    let (card, footer) = (layout.edges("id:wfe-node-fix"), layout.edges(exit));
+    assert!(
+        footer.left >= card.left && footer.right <= card.right,
+        "{footer:?} runs past the loop's card {card:?}"
+    );
+    layout.assert_inside(&expression, exit);
+    layout.assert_wraps(&expression);
+    layout.assert_one_line(&format!("{exit} >> text:Exit when"));
+
+    // Long loop and branch names wrap before what's on their right, which keeps to one line.
+    for (card, name, right) in [
+        (
+            "id:wfe-node-fix",
+            LONG_LOOP_NAME,
+            "Repeat until \u{b7} max 5",
+        ),
+        (
+            "id:wfe-node-route",
+            LONG_BRANCH_NAME,
+            "First case that holds",
+        ),
+    ] {
+        let (name, right) = (
+            format!("{card} >> text:{name}"),
+            format!("{card} >> text:{right}"),
+        );
+        layout.assert_inside(&name, card);
+        layout.assert_wraps(&name);
+        layout.assert_one_line(&right);
+        assert!(layout.edges(&name).right <= layout.edges(&right).left);
+    }
+}
+
+/// The step inspector's Runner field grows with a long shell command's runner, which wraps inside
+/// it, clear of the Name and Command fields; a long agent id is cut before the Agent dropdown's
+/// arrow (BRUK-236).
+#[test]
+fn a_long_runner_and_agent_stay_inside_the_editors_step_inspector() {
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let mut app = editor_with_long_values(&temp, "long-runner");
+    let inspector = "id:wfe-inspector";
+    app.press("id:wfe-node-integration_tests").unwrap();
+    app.wait_for("id:wfe-step-runner").unwrap();
+    let layout = Layout::of(app.screen());
+
+    let runner = "id:wfe-step-runner";
+    let text = format!(
+        "{runner} >> text:{}",
+        factory_workflows::shell_step_actor(LONG_COMMAND)
+    );
+    layout.assert_inside(runner, inspector);
+    layout.assert_inside(&text, runner);
+    layout.assert_wraps(&text);
+    assert!(layout.edges("id:wfe-step-name").bottom <= layout.edges(runner).top);
+    let command = format!("{inspector} >> {}", text_reading("Command"));
+    assert!(layout.edges(runner).bottom <= layout.edges(&command).top);
+
+    // A short runner keeps the field's height, on one line.
+    app.press("id:wfe-node-ask").unwrap();
+    app.wait_for(&format!("{runner} >> text:You")).unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_one_line(&format!("{runner} >> text:You"));
+    assert_eq!(layout.edges(runner).height(), 32.0);
+
+    // The agent step: its id is cut before the arrow.
+    app.press("id:wfe-node-fix_it").unwrap();
+    app.wait_for("id:wfe-step-agent").unwrap();
+    let layout = Layout::of(app.screen());
+    let (agent, label) = (
+        "id:wfe-step-agent",
+        format!("id:wfe-step-agent >> text:{LONG_AGENT_ID}"),
+    );
+    layout.assert_inside(agent, inspector);
+    layout.assert_truncated(&label, EllipsizeMode::Tail);
+    assert!(layout.edges(&label).right + 13.0 <= layout.edges(agent).right);
+}
+
+/// The editor's header cuts a long workflow name with an ellipsis, so its origin badge and its
+/// actions, Run… among them, stay whole and in a window 1100 points wide. The version history's
+/// long label wraps beside its version and its origin (BRUK-236).
+#[test]
+fn a_long_workflow_name_leaves_run_in_the_editors_header() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let mut app = editor_with_long_values(&temp, "long-header");
+
+    // The version history: the label wraps; the version and the origin keep to one line.
+    app.press("id:wfe-header-history").unwrap();
+    app.wait_for("id:wfe-revision-1").unwrap();
+    let layout = Layout::of(app.screen());
+    let revision = "id:wfe-revision-1";
+    let label = format!("{revision} >> text:/^Loaded from .*{LONG_EDITOR_WORKFLOW_ID}\\.yaml$/");
+    layout.assert_inside(&label, revision);
+    layout.assert_wraps(&label);
+    for whole in ["v1", "Project"] {
+        let whole = format!("{revision} >> text:{whole}");
+        layout.assert_inside(&whole, revision);
+        layout.assert_one_line(&whole);
+    }
+
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    let header = "id:wfe-header";
+    layout.assert_truncated("id:wfe-breadcrumb-workflow", EllipsizeMode::Tail);
+    layout.assert_inside("id:wfe-breadcrumb-workflow", header);
+    for whole in [
+        "id:wfe-origin-badge",
+        "id:wfe-header-validate",
+        "id:wfe-header-history",
+        "id:wfe-header-save",
+        "id:wfe-header-run",
+    ] {
+        layout.assert_inside(whole, header);
+    }
+    layout.assert_one_line("id:wfe-origin-badge >> text:Project");
+    layout.assert_one_line("id:wfe-header-run >> text:Run\u{2026}");
+    assert!(
+        layout.edges("id:wfe-breadcrumb-workflow").right
+            <= layout.edges("id:wfe-origin-badge").left
+    );
+    assert!(
+        layout.edges("id:wfe-origin-badge").right <= layout.edges("id:wfe-header-validate").left
+    );
+    // A short project name keeps to one line, uncut.
+    layout.assert_one_line("id:wfe-breadcrumb-project >> text:long-header");
+}
+
 /// A git repository named `name` in `dir` whose origin is `acme/<name>` on GitHub.
 #[cfg(unix)]
 fn github_repo_dir(dir: &std::path::Path, name: &str) -> std::path::PathBuf {

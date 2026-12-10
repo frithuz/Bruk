@@ -6152,6 +6152,10 @@ impl WorkflowStepHandler for ChatPost {
             .with_input(StepPort::text("channel", "Channel").with_required(true))
             .with_input(StepPort::text("message", "Message"))
             .with_output(StepPort::text("message_id", "Message id"))
+            .with_output(StepPort::text(
+                "message_permalink_for_the_release_thread",
+                "Message permalink",
+            ))
     }
 
     fn execute(
@@ -6218,10 +6222,17 @@ fn a_modules_step_types_join_the_palette_and_their_steps_are_set_up_on_their_for
     // The workflow's own module step opens on the form its step type describes.
     app.wait_for("Step 1 · Post update").unwrap();
     assert!(app.screen().matches("id:wfe-module-step-channel").unwrap());
-    assert!(
-        app.screen()
-            .shows("steps.post.output, steps.post.message_id")
-    );
+    assert!(app.screen().shows("steps.post.output,"));
+    assert!(app.screen().shows("steps.post.message_id,"));
+    // An output too long for the inspector, which has nowhere to break, is cut in its middle
+    // inside it; the others keep to one line (BRUK-236).
+    let outputs = "id:wfe-module-step-outputs";
+    let long = format!("{outputs} >> text:steps.post.message_permalink_for_the_release_thread");
+    let layout = Layout::of(app.screen());
+    layout.assert_inside(outputs, "id:wfe-inspector");
+    layout.assert_inside(&long, outputs);
+    layout.assert_truncated(&long, nsh_core::EllipsizeMode::Middle);
+    layout.assert_one_line(&format!("{outputs} >> text:steps.post.output,"));
     assert!(!app.screen().matches("id:wfe-step-detail").unwrap());
 
     // One added from the palette starts with nothing set, and says what it needs.

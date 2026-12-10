@@ -16,7 +16,7 @@ use nsh_base::{ButtonElement, SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 use crate::canvas_drag::{CanvasDrag, CanvasList};
 use crate::held_back::{held_back_banner, notice_banner};
@@ -28,17 +28,22 @@ const CANVAS_FLOW_WIDTH: f32 = 564.0;
 /// How far a step's or block's `on_failure:` card (or a parallel block's `on_merge_conflict:`
 /// card) sits in from the left of the spine.
 const HANDLER_INDENT: f32 = 36.0;
+/// The most the header's project name takes, cut with an ellipsis past it, so a long one leaves
+/// the workflow's name room (BRUK-236).
+const PROJECT_NAME_MAX_WIDTH: f32 = 240.0;
 
 // --- Top Header Bar (Full-Width Editor Mode) --------------------------------------------
 
 /// Top header bar shown when `ActiveView::WorkflowEditor` is active.
 pub fn workflow_editor_header() -> impl IntoElement {
     view()
+        .test_id("wfe-header")
         .h(px(54.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(px(12.0))
         .pl(move || {
             let inset = nsh_core::element::desktop::title_bar().left.0;
             if inset > 0.0 {
@@ -56,8 +61,15 @@ pub fn workflow_editor_header() -> impl IntoElement {
         .child(header_actions_cluster())
 }
 
+/// The header's back button, where the workflow is (its project's name and its own), its origin
+/// and whether it has unsaved changes. In a window too narrow for all of it beside the actions,
+/// the workflow's name gives up room and ends with an ellipsis, so the badges and the actions,
+/// Run… among them, stay whole and in the window; the project's name keeps its width up to
+/// [`PROJECT_NAME_MAX_WIDTH`] (BRUK-236).
 fn header_breadcrumb_cluster() -> impl IntoElement {
     view()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
         .gap(px(8.0))
@@ -78,6 +90,8 @@ fn header_breadcrumb_cluster() -> impl IntoElement {
         )
         .child(
             view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
@@ -86,12 +100,14 @@ fn header_breadcrumb_cluster() -> impl IntoElement {
                         .test_id("wfe-breadcrumb-project")
                         .accessibility_label("Project Workflows")
                         .on_press(store::open_workflows_from_editor)
+                        .max_w(px(PROJECT_NAME_MAX_WIDTH))
                         .rounded(px(4.5))
                         .px(px(3.0))
                         .py(px(2.0))
                         .hover(|s| s.bg(palette::sidebar_hover_bg()))
                         .child(
                             text(move || store::active_workflow_editor().project_name)
+                                .shrink_and_truncate()
                                 .text_size(px(13.0))
                                 .text_color(palette::text_muted()),
                         ),
@@ -123,6 +139,8 @@ fn header_breadcrumb_cluster() -> impl IntoElement {
                 )
                 .child(
                     text(move || store::active_workflow_editor().workflow_name)
+                        .test_id("wfe-breadcrumb-workflow")
+                        .shrink_and_truncate()
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
@@ -176,6 +194,7 @@ fn header_breadcrumb_cluster() -> impl IntoElement {
 
 fn header_actions_cluster() -> impl IntoElement {
     view()
+        .flex_shrink_0()
         .flex_row()
         .items_center()
         .gap(px(8.0))
@@ -982,9 +1001,13 @@ fn version_history_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
                 ),
         );
 
+    // A label too long for the room beside its version and its origin, such as the path of the
+    // file the workflow was loaded from, wraps onto more lines there; the version and the origin
+    // stay whole (BRUK-236).
     for rev in &doc.revisions {
         card = card.child(
             view()
+                .test_id(&format!("wfe-revision-{}", rev.version))
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -996,11 +1019,13 @@ fn version_history_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
                 .child(
                     view()
                         .flex_1()
+                        .min_w(px(0.0))
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
                         .child(
                             text(format!("v{}", rev.version))
+                                .flex_shrink_0()
                                 .app_class("font-mono")
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1008,12 +1033,14 @@ fn version_history_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
                         )
                         .child(
                             text(rev.label.clone())
+                                .shrink_and_wrap()
                                 .text_size(px(12.0))
                                 .text_color(palette::text_primary()),
                         ),
                 )
                 .child(
                     text(rev.timestamp.clone())
+                        .flex_shrink_0()
                         .text_size(px(11.0))
                         .text_color(palette::text_muted()),
                 ),
@@ -1270,23 +1297,30 @@ fn handler_card(
                 },
             ),
         };
+        // A badge that doesn't fit beside the step's title, such as a long shell command or agent
+        // id, goes on to the next line, where it's cut with an ellipsis if it's still too long
+        // (BRUK-236).
         steps_col = steps_col.child(
             view()
                 .w_full()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap_x(px(8.0))
+                .gap_y(px(4.0))
                 .child(
                     text(title)
-                        .flex_1()
+                        .flex_grow(1.0)
+                        .shrink_and_wrap()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
                 )
                 .child(
                     view()
-                        .flex_shrink_0()
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .px(px(7.0))
                         .py(px(2.0))
                         .rounded(px(5.5))
@@ -1294,6 +1328,7 @@ fn handler_card(
                         .border_color(palette::editor_fallback_border())
                         .child(
                             text(badge)
+                                .shrink_and_truncate()
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_muted()),
@@ -1357,6 +1392,10 @@ fn amber_connector(height: f32) -> impl IntoElement {
     )
 }
 
+/// A step's card on the canvas: its number and name, and a badge saying who runs it. A badge that
+/// doesn't fit beside the name, such as a long shell command or agent id in a lane or a branch's
+/// case, goes on to the next line, where it shrinks to the card's width and is cut with an
+/// ellipsis, so the name keeps the card's whole width (BRUK-236).
 fn step_card(step: &EditorStep, number: u32, is_selected: bool) -> impl IntoElement {
     let step_id = step.id.clone();
     let test_id = format!("wfe-node-{}", step.id);
@@ -1370,12 +1409,15 @@ fn step_card(step: &EditorStep, number: u32, is_selected: bool) -> impl IntoElem
             view()
                 .w_full()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap_x(px(10.0))
+                .gap_y(px(5.0))
                 .child(
                     view()
-                        .flex_1()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
                         .min_w(px(0.0))
                         .flex_row()
                         .items_center()
@@ -1399,7 +1441,7 @@ fn step_card(step: &EditorStep, number: u32, is_selected: bool) -> impl IntoElem
                         )
                         .child(
                             text(step.name.clone())
-                                .flex_1()
+                                .shrink_and_wrap()
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_primary()),
@@ -1407,7 +1449,9 @@ fn step_card(step: &EditorStep, number: u32, is_selected: bool) -> impl IntoElem
                 )
                 .child(
                     view()
-                        .flex_shrink_0()
+                        .test_id(&format!("{test_id}-badge"))
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .px(px(8.5))
                         .py(px(3.0))
                         .rounded(px(6.0))
@@ -1416,6 +1460,7 @@ fn step_card(step: &EditorStep, number: u32, is_selected: bool) -> impl IntoElem
                         .bg(palette::subtle_surface_bg())
                         .child(
                             text(step.actor_badge.clone())
+                                .shrink_and_truncate()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_muted()),
@@ -1533,8 +1578,11 @@ fn loop_container_card(
                         .items_center()
                         .gap(px(8.0))
                         .child(icons::loop_arrows(palette::link_blue()))
+                        // A long name wraps before the pill (BRUK-236).
                         .child(
                             text(block.name.clone())
+                                .flex_1()
+                                .shrink_and_wrap()
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_primary()),
@@ -1585,22 +1633,26 @@ fn loop_container_card(
 }
 
 /// What a loop's card says under its steps: when an attempt passes, and when a failed one stops
-/// the loop at once, when it can (BRUK-226).
+/// the loop at once, when it can (BRUK-226). A condition too long for the card wraps onto more
+/// lines beside its label, which stays level with its first line (BRUK-236).
 fn loop_footer_rows(block: &EditorLoopBlock) -> impl IntoElement {
     let mut rows = view().w_full().gap(px(5.0)).child(
         view()
+            .test_id("wfe-loop-exit-when")
             .flex_row()
-            .items_center()
+            .items_start()
             .gap(px(6.5))
             .child(icons::check(palette::success_text()))
             .child(
                 text("Exit when")
+                    .flex_shrink_0()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::success_text()),
             )
             .child(
                 text(block.exit_expression())
+                    .shrink_and_wrap()
                     .app_class("font-mono")
                     .text_size(px(11.5))
                     .text_color(palette::text_secondary()),
@@ -1611,17 +1663,19 @@ fn loop_footer_rows(block: &EditorLoopBlock) -> impl IntoElement {
             view()
                 .test_id("wfe-loop-stop-when")
                 .flex_row()
-                .items_center()
+                .items_start()
                 .gap(px(6.5))
                 .child(icons::stop_square(palette::pill_error_text()))
                 .child(
                     text("Stop when")
+                        .flex_shrink_0()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::pill_error_text()),
                 )
                 .child(
                     text(stops_when)
+                        .shrink_and_wrap()
                         .app_class("font-mono")
                         .text_size(px(11.5))
                         .text_color(palette::text_secondary()),
@@ -1675,8 +1729,12 @@ fn branch_container_card(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_secondary()),
             )
+            // One line, cut in its middle where it's too long for the column: a condition's
+            // `steps.<id>.<field>` has nowhere to break, and its end says what it compares
+            // (BRUK-236).
             .child(
                 text(format!("when {when}"))
+                    .shrink_and_truncate_middle()
                     .app_class("font-mono")
                     .text_size(px(11.0))
                     .text_color(palette::text_muted()),
@@ -1759,8 +1817,11 @@ fn branch_container_card(
                         .items_center()
                         .gap(px(8.0))
                         .child(icons::git_branch(palette::text_muted()))
+                        // A long name wraps before what the branch takes (BRUK-236).
                         .child(
                             text(block.name.clone())
+                                .flex_1()
+                                .shrink_and_wrap()
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_primary()),
@@ -1897,8 +1958,11 @@ fn parallel_container_card(
                         .items_center()
                         .gap(px(8.0))
                         .child(icons::parallel_lanes(palette::text_muted()))
+                        // A long name wraps before when the block joins (BRUK-236).
                         .child(
                             text(block.name.clone())
+                                .flex_1()
+                                .shrink_and_wrap()
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_primary()),
@@ -1946,6 +2010,7 @@ fn right_inspector_pane() -> impl IntoElement {
     let selection = computed(|| store::active_workflow_editor().selected);
 
     view()
+        .test_id("wfe-inspector")
         .w(px(INSPECTOR_WIDTH))
         .flex_shrink_0()
         .bg(palette::sidebar_bg())
@@ -2404,8 +2469,10 @@ impl CondHost {
     }
 }
 
-/// One condition: the step it reads, what of it, how it compares and with what. `key` tells
-/// its row's test ids apart.
+/// One condition: the step it reads, on a line of its own as wide as the inspector, then what of
+/// it, how it compares and with what. A step label or an output name too long for its dropdown is
+/// cut with an ellipsis before the arrow, so the arrows, the value box and the remove button stay
+/// in the inspector (BRUK-236). `key` tells its row's test ids apart.
 fn exit_condition_row(
     host: CondHost,
     cond_id: String,
@@ -2428,7 +2495,6 @@ fn exit_condition_row(
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .child(step_select)
         .child(field_select)
         .child(op_select)
         .child(
@@ -2472,7 +2538,12 @@ fn exit_condition_row(
         );
     }
 
-    row
+    view()
+        .test_id(&format!("{prefix}-row-{key}"))
+        .w_full()
+        .gap(px(5.0))
+        .child(step_select)
+        .child(row)
 }
 
 fn exit_step_select(host: CondHost, cond_id: String, key: &str) -> impl IntoElement {
@@ -2484,6 +2555,7 @@ fn exit_step_select(host: CondHost, cond_id: String, key: &str) -> impl IntoElem
     let test_id = format!("{}-step-{key}", host.test_prefix());
 
     let trigger = view()
+        .w_full()
         .h(px(30.0))
         .px(px(7.5))
         .rounded(px(6.5))
@@ -2507,6 +2579,7 @@ fn exit_step_select(host: CondHost, cond_id: String, key: &str) -> impl IntoElem
                     .find(|(id, _)| *id == step_id)
                     .map_or_else(|| "Step".to_owned(), |(_, label)| label)
             })
+            .shrink_and_truncate()
             .text_size(px(11.5))
             .text_color(palette::text_primary()),
         )
@@ -2515,8 +2588,7 @@ fn exit_step_select(host: CondHost, cond_id: String, key: &str) -> impl IntoElem
     select()
         .test_id(&test_id)
         .accessibility_label(host.label("step"))
-        .flex_1()
-        .min_w(px(0.0))
+        .w_full()
         .items(move || {
             host_items
                 .steps()
@@ -2555,6 +2627,7 @@ fn exit_field_select(host: CondHost, cond_id: String, key: &str) -> impl IntoEle
     let test_id = format!("{}-field-{key}", host.test_prefix());
 
     let trigger = view()
+        .w_full()
         .h(px(30.0))
         .px(px(7.0))
         .rounded(px(6.5))
@@ -2572,6 +2645,7 @@ fn exit_field_select(host: CondHost, cond_id: String, key: &str) -> impl IntoEle
                     .find(&cid_label)
                     .map_or_else(|| "exit code".to_owned(), |c| c.field.label().to_owned())
             })
+            .shrink_and_truncate()
             .text_size(px(11.5))
             .text_color(palette::text_primary()),
         )
@@ -2580,6 +2654,9 @@ fn exit_field_select(host: CondHost, cond_id: String, key: &str) -> impl IntoEle
     select()
         .test_id(&test_id)
         .accessibility_label(host.label("field"))
+        // The room its line leaves beside the operator, the value and the remove button.
+        .flex_1()
+        .min_w(px(0.0))
         .items(move || {
             let step_id = host_items
                 .find(&cid_items)
@@ -3389,6 +3466,7 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
                 .py(px(12.0))
                 .border_b_1()
                 .border_color(palette::border_color())
+                // A long step type's title wraps (BRUK-236).
                 .child(
                     text(move || {
                         let doc = store::active_workflow_editor();
@@ -3404,6 +3482,7 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
                         };
                         format!("Step {num} · {kind_label}")
                     })
+                    .shrink_and_wrap()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette::text_secondary()),
@@ -3443,10 +3522,14 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
                     view()
                         .gap(px(6.0))
                         .child(inspector_field_label("Runner"))
+                        // As tall as its text: a long runner wraps onto more lines inside it,
+                        // clear of the fields around it (BRUK-236).
                         .child(
                             view()
-                                .h(px(32.0))
+                                .test_id("wfe-step-runner")
+                                .min_h(px(32.0))
                                 .px(px(10.0))
+                                .py(px(7.0))
                                 .rounded(px(7.0))
                                 .border_1()
                                 .border_color(palette::divider_color())
@@ -3557,6 +3640,8 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
                                         .and_then(|s| s.agent_ref.clone())
                                         .unwrap_or_else(|| "None (inline prompt)".to_owned())
                                 })
+                                // A long agent id is cut before the arrow (BRUK-236).
+                                .shrink_and_truncate()
                                 .text_size(px(12.5))
                                 .text_color(palette::text_primary()),
                             )
@@ -3749,18 +3834,35 @@ fn module_step_inputs(step_id: String) -> impl IntoElement {
                 .render(),
             );
         }
+        // Each output on the line as long as it fits, the next going on to another line; one too
+        // long for the inspector, which has nowhere to break, is cut in its middle, so its step
+        // and its own name both show (BRUK-236).
+        let last = outputs.len().saturating_sub(1);
+        let mut outputs_list = view()
+            .test_id("wfe-module-step-outputs")
+            .flex_row()
+            .flex_wrap()
+            .gap_x(px(6.5));
+        for (index, output) in outputs.into_iter().enumerate() {
+            let output = if index < last {
+                format!("{output},")
+            } else {
+                output
+            };
+            outputs_list = outputs_list.child(
+                text(output)
+                    .shrink_and_truncate_middle()
+                    .app_class("font-mono")
+                    .text_size(px(11.5))
+                    .text_color(palette::text_muted()),
+            );
+        }
         section
             .child(
                 view()
                     .gap(px(4.0))
                     .child(inspector_field_label("Outputs"))
-                    .child(
-                        text(outputs.join(", "))
-                            .test_id("wfe-module-step-outputs")
-                            .app_class("font-mono")
-                            .text_size(px(11.5))
-                            .text_color(palette::text_muted()),
-                    ),
+                    .child(outputs_list),
             )
             .into_element()
     })
