@@ -4729,6 +4729,10 @@ mod tests {
     }
 
     /// Lets a shell step waiting for `release` finish only after a sibling has held the run.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "nothing signals the step's held flag, so the test polls it"
+    )]
     pub(super) fn release_during_hold(
         control: &RunControlHandle,
         event: &RunnerEvent,
@@ -8686,6 +8690,10 @@ mod tests {
     }
 
     /// Whether `pid` is gone within `PROMPTLY`.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "nothing tells a test when a process it didn't start ends, so it polls"
+    )]
     fn gone(pid: u32) -> bool {
         let deadline = Instant::now() + PROMPTLY;
         while alive(pid) {
@@ -8699,6 +8707,10 @@ mod tests {
 
     /// Waits for a script to write a pid to `path`, with `echo`: once the line has ended, it's
     /// all there.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a script writes the pid, and nothing says when, so the test polls the file"
+    )]
     fn read_pid(path: &Path) -> u32 {
         let deadline = Instant::now() + PROMPTLY;
         loop {

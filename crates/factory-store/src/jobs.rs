@@ -8,6 +8,8 @@ use std::task::{Context, Poll, Waker};
 
 use nsh_core::prelude::*;
 
+use crate::jitter;
+
 pub(crate) struct ThreadOneshot<T> {
     state: Arc<Mutex<(Option<T>, Option<Waker>)>>,
 }
@@ -79,7 +81,7 @@ pub(crate) fn spawn_blocking_task<T: Send + 'static>(
 /// [`WorkerPanicked`] if the work panicked, so whatever the caller set while it waited (a busy
 /// flag, a save in progress) is always cleared. The job belongs to no view: it finishes even if
 /// the view that started it has gone. It counts as running for [`wait_for_background_jobs`]
-/// until `done` has returned.
+/// until `done` has returned. Stress runs pause the answer before it's handed back (`jitter`).
 pub(crate) fn run_in_background<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     done: impl FnOnce(Result<T, WorkerPanicked>) + 'static,
@@ -88,7 +90,12 @@ pub(crate) fn run_in_background<T: Send + 'static>(
     Owner::detached().run(|| {
         spawn(async move {
             let _job = job;
-            done(spawn_blocking_task(work).await);
+            let answer = spawn_blocking_task(move || {
+                let answer = work();
+                jitter::pause(jitter::Point::JobAnswer);
+                answer
+            });
+            done(answer.await);
         });
     });
 }
@@ -187,7 +194,10 @@ impl<T> Clone for ThreadChannelTx<T> {
 }
 
 impl<T> ThreadChannelTx<T> {
+    /// Sends `item`, unless the channel is closed. Stress runs pause before it's sent, as they do
+    /// in [`ThreadChannelTx::send_all`] (`jitter`).
     pub(crate) fn send(&self, item: T) {
+        jitter::pause(jitter::Point::HandToUi);
         let waker = {
             let mut guard = self.0.lock().expect("channel lock poisoned");
             if guard.closed {
@@ -204,6 +214,7 @@ impl<T> ThreadChannelTx<T> {
     /// Sends every item of `items` at once, waking the receiver once. False, sending nothing,
     /// once the channel is closed or its receiver gone.
     fn send_all(&self, items: impl IntoIterator<Item = T>) -> bool {
+        jitter::pause(jitter::Point::HandToUi);
         let waker = {
             let mut guard = self.0.lock().expect("channel lock poisoned");
             if guard.closed {

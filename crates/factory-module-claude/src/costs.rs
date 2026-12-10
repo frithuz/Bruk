@@ -81,6 +81,10 @@ impl CostLedger {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the module's clock: a module crate can't reach factory-types' one"
+)]
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

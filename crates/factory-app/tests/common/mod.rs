@@ -126,7 +126,7 @@ fn db_config(db_path: PathBuf, path_env: OsString) -> EngineConfig {
 /// once it has drawn nothing for 100 ms of real time as on the system's clock, and timers come due
 /// as the waits move the clock, without waiting for them in real time.
 pub fn manual_clock() -> nsh_engine::Clock {
-    nsh_engine::Clock::manual(std::time::SystemTime::now())
+    nsh_engine::Clock::manual(factory_types::system_time_now())
 }
 
 /// The panics on one app's engine thread, the UI thread its views' code runs on. The core

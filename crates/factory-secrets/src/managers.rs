@@ -643,6 +643,10 @@ mod tests {
 
     /// Waits for a script to write a line to `path` with [`write_whole`], and returns it.
     #[cfg(unix)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a script writes the line, and nothing says when, so the test polls the file"
+    )]
     fn read_line(path: &std::path::Path) -> String {
         let deadline = Instant::now() + PROMPTLY;
         loop {
@@ -679,6 +683,10 @@ mod tests {
 
     /// Whether `pid` is gone within `PROMPTLY`.
     #[cfg(unix)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "nothing tells a test when a process it didn't start ends, so it polls"
+    )]
     fn gone(pid: u32) -> bool {
         let deadline = Instant::now() + PROMPTLY;
         while alive(pid) {

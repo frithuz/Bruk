@@ -7,6 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) type Clock = dyn Fn() -> i64 + Send + Sync;
 
 /// The [`Clock`] outside tests.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the module's clock outside tests: a module crate can't reach factory-types' one"
+)]
 pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

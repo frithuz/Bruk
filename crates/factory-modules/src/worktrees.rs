@@ -397,13 +397,7 @@ pub(crate) fn unused_branch_name(repo: &Path, wanted: &str) -> String {
     (2..1000)
         .map(|n| format!("{wanted}-{n}"))
         .find(|name| !taken(name))
-        .unwrap_or_else(|| {
-            let millis = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or_default();
-            format!("{wanted}-{millis}")
-        })
+        .unwrap_or_else(|| format!("{wanted}-{}", factory_types::current_unix_millis()))
 }
 
 /// The common git dir of the repository whose worktree `entry` records

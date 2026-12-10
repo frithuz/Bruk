@@ -885,6 +885,10 @@ impl AcpConnection {
     }
 
     /// The error for an agent that went away: how it exited, and what it last printed.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "polls for the agent's exit for up to half a second: the process service has no wait that gives up"
+    )]
     pub(crate) fn exit_error(&self) -> AgentError {
         let deadline = Instant::now() + Duration::from_millis(500);
         let exit = loop {
@@ -926,6 +930,10 @@ impl AcpConnection {
     }
 
     /// Closes the connection and stops the agent. Sessions on it end too.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "polls through the agent's grace to exit, and its worker's to end: neither the process service nor a thread's handle has a wait that gives up"
+    )]
     pub fn shutdown(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;

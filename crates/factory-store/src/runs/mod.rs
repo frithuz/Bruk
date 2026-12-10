@@ -87,7 +87,7 @@ pub(crate) fn sweep_old_run_folders_async() {
             let sweep = RunFolderSweep {
                 runs_dir,
                 retention: std::time::Duration::from_secs(u64::from(days) * 24 * 60 * 60),
-                now: std::time::SystemTime::now(),
+                now: factory_types::system_time_now(),
                 projects,
                 run_branches,
                 ssh_auth_sock,

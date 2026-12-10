@@ -133,6 +133,23 @@ install: `factory_modules::testing`, behind `factory-modules`' `testing` feature
 runner's, chats' and app's tests turn on. There every agent runs in every sandbox mode, as a step
 and as a chat turn, so a change to a module or to the host's policy shows in each agent's results.
 
+A test that fails only now and then shows up under stress: `pnpm test:stress` runs test binaries
+over and over (`--count`, 10 by default), several copies side by side (`--copies`, 4), as a busy
+machine would, then lists the tests that failed and how often. With no arguments it stresses
+`factory-app`'s test binaries; others are picked as `cargo nextest run` takes them, as in
+`pnpm test:stress -p factory-app --test workspace_page_flows`. It also turns on timing jitter:
+`factory-store`'s `testing` feature, which `factory-app`'s tests build in, pauses for a few
+milliseconds where work hands what it did to the UI thread, so a race a test loses once in a
+thousand runs it loses often. Each test process picks a seed and prints it, which shows with a
+failed test's output and in the list, and `BRUK_JITTER_SEED=<seed>` replays its pauses. On a pull
+request, CI stresses the UI test binaries the change reaches a few times each, as
+`scripts/ci-affected-crates.sh` plans them, and the Stress workflow stresses them all for longer
+every night.
+
+`clippy.toml` bans `std::thread::sleep` and `SystemTime::now`: a test waits for an event instead,
+and the time comes from a clock (`factory_types::system_time_now` reads the system's). Where real
+time has to pass, or a clock of its own reads the system's time, an `#[allow]` says why.
+
 ## Commits and releases
 
 A commit can carry a `Version-Bump` trailer (`Major`, `Minor` or `Patch`) with one or more

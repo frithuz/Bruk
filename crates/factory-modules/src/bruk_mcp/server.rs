@@ -388,6 +388,10 @@ impl Drop for Unauthenticated {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "backs off after an accept that failed: nothing says when the next one can work"
+)]
 fn accept(listener: &UnixListener, endpoint: &Arc<Endpoint>) {
     for stream in listener.incoming() {
         if endpoint.closed.load(Ordering::SeqCst) {

@@ -416,6 +416,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a write that takes a while, and a wait that has to outlast it, both take real time"
+    )]
     fn waiting_for_a_key_lasts_until_its_queued_values_are_written() {
         let saves = Arc::new(SettingsSaves::<String>::default());
         saves.queue("claude".to_owned(), values("high"));

@@ -50,6 +50,10 @@ pub fn toolchain() -> Arc<Toolchain> {
     Arc::new(Toolchain::with_search(SearchConfig::login_shell_only()))
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the clock of the npm installs' tests, which can't reach factory-types' one either"
+)]
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

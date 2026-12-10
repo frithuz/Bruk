@@ -7,6 +7,12 @@ publish.workspace = true
 [lib]
 doctest = false
 
+[features]
+# Timing jitter for stress runs (`src/jitter.rs`): small random pauses where work hands what it did
+# to the UI thread, off until a test process's environment asks for them. `factory-app`'s tests
+# build it in, and `pnpm test:stress` turns it on.
+testing = []
+
 [dependencies]
 factory-chat.workspace = true
 factory-config.workspace = true

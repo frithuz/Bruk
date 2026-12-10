@@ -212,6 +212,10 @@ fn the_registry_needs_the_network_capability() {
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "nothing says when the refresher has kept the first fetch's answer, so the test polls for it"
+)]
 fn the_refresher_fetches_at_start_and_stops_when_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let host = support::host(dir.path());

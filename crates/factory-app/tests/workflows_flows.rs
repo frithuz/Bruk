@@ -6815,7 +6815,7 @@ fn startup_deletes_run_folders_older_than_log_retention_and_keeps_newer_ones() {
     }
     // Last touched longer ago than the longest Log retention, a year.
     let long_ago =
-        std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 24 * 60 * 60);
+        factory_types::system_time_now() - std::time::Duration::from_secs(400 * 24 * 60 * 60);
     std::fs::File::open(&old_run)
         .unwrap()
         .set_modified(long_ago)
@@ -6836,7 +6836,7 @@ fn startup_takes_the_history_of_an_old_run_that_never_ended_with_its_folder() {
     let db_path = temp.path().join("factory.db");
     let runs = temp.path().join("runs");
     let long_ago =
-        std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 24 * 60 * 60);
+        factory_types::system_time_now() - std::time::Duration::from_secs(400 * 24 * 60 * 60);
     {
         let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
         let project = db

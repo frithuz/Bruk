@@ -181,6 +181,8 @@ expect_full_workspace() {
   expect full_workspace true
   expect macos_clippy_args "--workspace"
   expect macos_test_args "--workspace --exclude factory-desktop"
+  expect run_ui_stress true
+  expect ui_stress_args "-p factory-app --test flows"
   expect domain_clippy_args "-p factory-chat -p factory-config -p factory-flags -p factory-types"
   expect domain_test_args "-p factory-chat -p factory-config -p factory-types"
 }
@@ -215,6 +217,48 @@ expect_full_workspace() {
   expect domain_test_args ""
   expect macos_clippy_args "-p factory-app -p factory-desktop"
   expect macos_test_args "-p factory-app"
+}
+
+@test "a change to UI test binaries' own files stresses those binaries alone" {
+  commit "more binaries" crates/factory-app/tests/other.rs "// other" \
+    crates/factory-app/tests/suite/main.rs "mod part;" crates/factory-app/tests/suite/part.rs "// part"
+  plan_change crates/factory-app/tests/flows.rs "// changed" crates/factory-app/tests/suite/part.rs "// changed"
+  expect run_macos_test true
+  expect macos_test_args "-p factory-app"
+  expect run_ui_stress true
+  expect ui_stress_args "-p factory-app --test flows --test suite"
+}
+
+@test "a change every UI test binary is built from stresses them all" {
+  commit "more binaries" crates/factory-app/tests/other.rs "// other" \
+    crates/factory-app/tests/common/mod.rs "// shared" crates/factory-app/tests/suite/main.rs "// suite"
+  local path
+  # What they share, the crate's own code, a crate it depends on, and what feeds it from outside
+  # the crates.
+  for path in crates/factory-app/tests/common/mod.rs crates/factory-app/src/ui.rs \
+    crates/factory-types/src/lib.rs assets/icon.png; do
+    plan_change "$path" "// changed" crates/factory-app/tests/flows.rs "// $path"
+    expect run_ui_stress true
+    expect ui_stress_args "-p factory-app --test flows --test other --test suite"
+  done
+}
+
+@test "a change that doesn't reach the UI tests stresses none" {
+  plan_change README.md "# changed"
+  expect run_ui_stress false
+  expect ui_stress_args ""
+}
+
+@test "a UI test binary the change removes isn't stressed" {
+  commit "another binary" crates/factory-app/tests/other.rs "// other"
+  local base
+  base="$(git -C "$REPO" rev-parse HEAD)"
+  rm "$REPO/crates/factory-app/tests/other.rs"
+  commit "remove it"
+  plan --base "$base" --head HEAD
+  expect run_macos_test true
+  expect run_ui_stress false
+  expect ui_stress_args ""
 }
 
 @test "assets count as a change to the app" {
@@ -254,7 +298,7 @@ EOF
 
 @test "global trigger files run the whole workspace" {
   local path before
-  for path in Cargo.lock .cargo/config.toml .config/nextest.toml rust-toolchain.toml \
+  for path in Cargo.lock .cargo/config.toml .config/nextest.toml rust-toolchain.toml clippy.toml \
     scripts/ci-affected-crates.sh .github/actions/setup-rust/action.yml; do
     # Append, so the script still runs after a change to itself.
     before=""

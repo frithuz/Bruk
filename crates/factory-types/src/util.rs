@@ -49,9 +49,20 @@ pub fn metadata_is_executable(_metadata: &fs::Metadata) -> bool {
     true
 }
 
+/// The time now, from the system's clock. Outside the module crates, which can't depend on this
+/// one, Bruk reads the wall clock here and nowhere else (clippy.toml), so what reads it is easy to
+/// find, and a test that does reads it on purpose.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the clock the rest of Bruk reads the system time from"
+)]
+pub fn system_time_now() -> SystemTime {
+    SystemTime::now()
+}
+
 /// Current Unix timestamp in whole seconds.
 pub fn current_unix_seconds() -> i64 {
-    SystemTime::now()
+    system_time_now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
@@ -59,7 +70,7 @@ pub fn current_unix_seconds() -> i64 {
 
 /// Current Unix timestamp in milliseconds.
 pub fn current_unix_millis() -> i64 {
-    SystemTime::now()
+    system_time_now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)

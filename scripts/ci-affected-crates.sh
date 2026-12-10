@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Works out which workspace crates CI lints and tests, and on which platforms, from a git diff:
+# Works out which workspace crates CI lints and tests, and on which platforms, and which of the UI
+# test binaries it stresses (scripts/stress.sh), from a git diff:
 #
 #   scripts/ci-affected-crates.sh --base <ref> --head <ref> [--github-output <file>]
 #   scripts/ci-affected-crates.sh --full [--github-output <file>]
@@ -49,6 +50,10 @@ factory-chat
 # Crates that can't run cargo test (the macOS binary-only crate, which has no tests).
 TEST_EXCLUDED_CRATES="factory-desktop"
 
+# The crate whose integration test binaries are the UI tests, which CI also stresses: on a pull
+# request, those the change touches, or all of them when it touches what they're all built from.
+UI_TEST_CRATE="factory-app"
+
 # Files whose change invalidates crate-level scoping and runs CI on the whole workspace. pnpm
 # installs the toolchain, the crates and the tools CI runs, so its files count.
 GLOBAL_TRIGGER_FILES="
@@ -61,6 +66,7 @@ package.json
 pnpm-workspace.yaml
 pnpm-lock.yaml
 nsh.json
+clippy.toml
 scripts/ci-affected-crates.sh
 .github/workflows/lint.yml
 .github/workflows/test.yml
@@ -74,7 +80,7 @@ EXTRA_PATH_TO_CRATES="assets/:factory-app,factory-desktop deny.toml:factory-lice
 
 # The outputs, in the order the plan prints them.
 OUTPUT_NAMES="full_workspace run_domain_clippy run_domain_test run_macos_clippy run_macos_test
-domain_clippy_args domain_test_args macos_clippy_args macos_test_args"
+run_ui_stress domain_clippy_args domain_test_args macos_clippy_args macos_test_args ui_stress_args"
 
 # Prints what CI needs from the Cargo.toml in $2. With $1 root, a "member <path>" line for each
 # workspace member. With $1 crate, "name <name>", "libtest false" when [lib] turns its tests off,
@@ -217,6 +223,48 @@ pkg_flags() {
   echo "${flags# }"
 }
 
+# Cargo's arguments for the integration test binaries in $2 of the crate $1, or none for none.
+test_flags() {
+  local flags="" name
+  for name in $2; do flags="$flags --test $name"; done
+  if [[ -n "$flags" ]]; then echo "-p $1$flags"; fi
+}
+
+# The integration test binaries of the crate in the folder $1, as Cargo names them: one for each
+# tests/<name>.rs and each tests/<name>/main.rs.
+test_binaries() {
+  local file name
+  for file in "$1"/tests/*.rs "$1"/tests/*/main.rs; do
+    [[ -f "$file" ]] || continue
+    name="${file#"$1"/tests/}"
+    name="${name%.rs}"
+    name="${name%/main}"
+    echo "$name"
+  done | sort -u
+}
+
+# Whether $2, a path in the crate folder $1, belongs to one integration test binary alone:
+# tests/<name>.rs, or a file in tests/<name>/ beside its main.rs. Prints that binary's name unless
+# the change removed it. A file the binaries share, such as tests/common/mod.rs, belongs to none.
+own_test_binary() {
+  local rest="${2#tests/}" name
+  if [[ "$rest" == "$2" ]]; then return 1; fi
+  case "$rest" in
+    */*)
+      name="${rest%%/*}"
+      if [[ -f "$1/tests/$name/main.rs" ]]; then
+        echo "$name"
+        return 0
+      fi
+      ;;
+    *.rs)
+      if [[ -f "$1/$2" ]]; then echo "${rest%.rs}"; fi
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 # The crates in $1 and every crate that depends on one of them, directly or not, in the workspace
 # load_workspace printed as $2.
 expand_reverse_deps() {
@@ -281,8 +329,10 @@ main() {
   all_crates="$(awk '{ print $2 }' <<<"$crate_lines")"
   testable_crates="$(awk '$4 == "true" { print $2 }' <<<"$crate_lines")"
 
+  # directly: the crates a changed path is in or feeds; besides_ui_tests: the same, less the UI test
+  # crate where the path belongs to one of its test binaries alone, which ui_tests lists.
   local reason="explicit --full or missing base ref" directly="" changed path matched
-  local _ name dir entry mapped crate
+  local besides_ui_tests="" ui_tests="" ui_test _ name dir entry mapped crate
   if [[ -z "$base" ]]; then full=true; fi
   if [[ "$full" != true ]]; then
     if changed="$(git -C "$root" diff --name-only "$base...$head" 2>/dev/null)" ||
@@ -299,6 +349,12 @@ main() {
           case "$path" in
             "$dir"/*)
               directly="$directly $name"
+              if [[ "$name" == "$UI_TEST_CRATE" ]] &&
+                ui_test="$(own_test_binary "$root/$dir" "${path#"$dir"/}")"; then
+                ui_tests="$ui_tests $ui_test"
+              else
+                besides_ui_tests="$besides_ui_tests $name"
+              fi
               matched=true
               break
               ;;
@@ -310,7 +366,10 @@ main() {
             "${entry%%:*}"*)
               mapped="${entry#*:}"
               for crate in ${mapped//,/ }; do
-                if in_list "$crate" "$all_crates"; then directly="$directly $crate"; fi
+                if in_list "$crate" "$all_crates"; then
+                  directly="$directly $crate"
+                  besides_ui_tests="$besides_ui_tests $crate"
+                fi
               done
               break
               ;;
@@ -354,16 +413,31 @@ main() {
   domain_pkgs="$(intersect "$affected" "$DOMAIN_CRATES")"
   domain_test_pkgs="$(intersect "$domain_pkgs" "$testable_crates")"
 
+  # The UI test binaries to stress: every one on a full run, or when the change reaches the UI test
+  # crate other than through files of its test binaries alone; otherwise the binaries it touched.
+  local ui_dir ui_stress_tests=""
+  ui_dir="$(awk -v crate="$UI_TEST_CRATE" '$2 == crate { print $3 }' <<<"$crate_lines")"
+  if [[ -n "$ui_dir" ]]; then
+    if [[ "$full" == true ]] ||
+      in_list "$UI_TEST_CRATE" "$(expand_reverse_deps "$(words "$besides_ui_tests")" "$workspace")"; then
+      ui_stress_tests="$(test_binaries "$root/$ui_dir")"
+    else
+      ui_stress_tests="$(words "$ui_tests")"
+    fi
+  fi
+
   local outputs
   outputs="full_workspace=$full
 run_domain_clippy=$(nonempty "$domain_pkgs")
 run_domain_test=$(nonempty "$domain_test_pkgs")
 run_macos_clippy=$run_macos_clippy
 run_macos_test=$run_macos_test
+run_ui_stress=$(nonempty "$ui_stress_tests")
 domain_clippy_args=$(pkg_flags "$domain_pkgs")
 domain_test_args=$(pkg_flags "$domain_test_pkgs")
 macos_clippy_args=$macos_clippy_args
-macos_test_args=$macos_test_args"
+macos_test_args=$macos_test_args
+ui_stress_args=$(test_flags "$UI_TEST_CRATE" "$ui_stress_tests")"
 
   if [[ -n "$print" ]]; then
     sed -n "s/^$print=//p" <<<"$outputs"

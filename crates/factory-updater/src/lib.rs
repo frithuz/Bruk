@@ -1045,6 +1045,10 @@ mod tests {
     }
 
     /// Serves one request: a `302` to `location`, sent after `pause`.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "stands in for a server slow to answer"
+    )]
     fn start_slow_redirect(pause: Duration, location: String) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

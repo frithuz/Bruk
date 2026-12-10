@@ -23,6 +23,7 @@
 use std::{
     fs,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use factory_modules::worktrees;
@@ -726,12 +727,13 @@ pub fn keep_lane_version(conflict: &MergeConflict, lane: &str) -> Result<Vec<Str
         .map(|file| file.path.clone())
         .collect();
     let dir = &conflict.dir;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let scratch =
-        std::env::temp_dir().join(format!("bruk-keep-lane-{}-{nanos}", std::process::id()));
+    // A scratch index of its own, named for the process and numbered within it.
+    static SCRATCH: AtomicU64 = AtomicU64::new(0);
+    let scratch = std::env::temp_dir().join(format!(
+        "bruk-keep-lane-{}-{}",
+        std::process::id(),
+        SCRATCH.fetch_add(1, Ordering::Relaxed)
+    ));
     let kept = run(dir, &["read-tree", &tree], Some(&scratch)).and_then(|_| {
         for path in &paths {
             if run(dir, &["cat-file", "-e", &format!("{tree}:{path}")], None).is_ok() {

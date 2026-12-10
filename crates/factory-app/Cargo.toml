@@ -50,6 +50,8 @@ factory-module-itsaplan.workspace = true
 # Bruk's own agent modules with the fake ACP agent in place of their agents, for the flows that run
 # through them (`tests/builtin_agent_flows.rs`).
 factory-modules = { workspace = true, features = ["testing"] }
+# Timing jitter, which stress runs turn on (`pnpm test:stress`); off otherwise.
+factory-store = { workspace = true, features = ["testing"] }
 nsh-engine.workspace = true
 nsh-testing.workspace = true
 serde_json.workspace = true

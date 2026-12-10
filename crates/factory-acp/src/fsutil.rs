@@ -39,6 +39,10 @@ pub(crate) fn lock_cancellable<'a, T>(
 }
 
 /// Seconds since the Unix epoch.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the agent modules' clock: as module libraries they can't reach factory-types' one"
+)]
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

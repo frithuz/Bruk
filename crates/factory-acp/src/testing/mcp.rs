@@ -222,6 +222,10 @@ impl FakeMcpServer {
         server
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "polls the server's exit, so a kill can take the child meanwhile: a child has no wait that gives up"
+    )]
     fn read(&self, stdout: std::process::ChildStdout) {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };

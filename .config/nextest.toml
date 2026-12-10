@@ -1,5 +1,5 @@
-# cargo-nextest settings, used by `pnpm test`, `pnpm test:core`, `pnpm test:ui` and CI
-# (https://nexte.st/docs/configuration/).
+# cargo-nextest settings, used by `pnpm test`, `pnpm test:core`, `pnpm test:ui`, `pnpm test:stress`
+# and CI (https://nexte.st/docs/configuration/).
 #
 # A run lists only the tests that fail, with their output, and ends with a count of the rest.
 # The other profiles show more: `verbose` lists every test, and `debug` also prints what each

@@ -16,6 +16,7 @@ mod home;
 mod host;
 mod inbox;
 mod issue_sources;
+mod jitter;
 mod jobs;
 mod load;
 mod machines;

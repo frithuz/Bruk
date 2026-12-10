@@ -1,0 +1,12 @@
+# Clippy's settings for every crate in the workspace (https://doc.rust-lang.org/clippy/).
+#
+# Sleeps and wall-clock reads make tests slow and flaky: a test that sleeps for something to happen
+# fails when it takes longer, and one that reads the time sees it move (BRUK-252). Wait for an event
+# instead, and read the time from a clock. A use that needs one (a clock's own read of the system
+# time, a production wait with nothing to wait on, a test that has to let real time pass) allows it
+# where it's made, with #[allow(clippy::disallowed_methods, reason = "…")] saying why. Instant::now
+# stays allowed: the timeouts in the app's own code use it.
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "wait for an event (a channel, a condvar, a test's wait_for or next_change), or allow it saying why real time has to pass" },
+    { path = "std::time::SystemTime::now", reason = "read the time from a clock (factory_types::system_time_now outside the module crates), or allow it in a clock of its own" },
+]

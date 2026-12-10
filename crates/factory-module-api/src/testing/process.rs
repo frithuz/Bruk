@@ -436,6 +436,10 @@ impl PipedProcess for RealProcess {
             .map(|stderr| Box::new(stderr) as Box<dyn Read + Send>)
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "polls the child's exit, so terminate can take the child meanwhile: a child has no wait that gives up"
+    )]
     fn wait(&self) -> Result<ProcessExit, ProcessError> {
         loop {
             if let Some(exit) = self.try_wait()? {

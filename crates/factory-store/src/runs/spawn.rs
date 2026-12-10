@@ -26,6 +26,7 @@ use crate::agent_pages::agent_found_signed_out;
 use crate::inbox::inbox;
 use crate::inbox::permissions::PermissionContext;
 use crate::inbox::setup::{McpProblemContext, close_notifications, post_mcp_notifications};
+use crate::jitter;
 use crate::jobs::{forward_to_ui, spawn_blocking_task};
 use crate::mcp::McpServerError;
 use crate::project_settings::{ProjectSettingsState, project_settings};
@@ -1461,6 +1462,13 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                 None
             };
             while let Some(burst) = events.next_batch().await {
+                // Stress runs pause a run's end before it's saved, with the burst it came in.
+                if burst
+                    .iter()
+                    .any(|event| matches!(event, RunnerEvent::RunFinished { .. }))
+                {
+                    jitter::pause_off_thread(jitter::Point::RunEnd).await;
+                }
                 // The run's history takes each burst as it comes, up to the run's end, while the
                 // run is this Bruk's to record: once Bruk quitting has saved it as stopped, what
                 // it reports after that goes in neither its record nor its history (BRUK-165).

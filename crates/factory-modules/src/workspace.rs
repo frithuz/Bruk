@@ -1281,7 +1281,7 @@ impl CopiesDir {
 /// and those of versions of Bruk that kept them all in one folder (BRUK-122), with the entries git
 /// keeps for their worktrees. For launch. Returns how many it removed.
 pub(crate) fn sweep_left_over_copies(copies: &CopiesDir) -> usize {
-    let mut removed = copies.sweep(SystemTime::now());
+    let mut removed = copies.sweep(factory_types::system_time_now());
     let old = std::env::temp_dir().join(OLD_COPIES_DIR);
     if old.is_dir() {
         removed += sweep_copies_in(&old);
@@ -2610,7 +2610,7 @@ mod tests {
         let path = dir.path();
         let (place, copies) = copies();
         // The sweep's time, which nothing made from here on is older than.
-        let now = SystemTime::now();
+        let now = factory_types::system_time_now();
         // This host's copy: its folder is locked, however old.
         let live = copies.copy(path, Some("live")).unwrap();
         fs::File::options()
@@ -2850,7 +2850,7 @@ mod tests {
         let path = dir.path().to_path_buf();
         let common = git_common_dir(&path).unwrap();
         let (place, copies) = copies();
-        let now = SystemTime::now();
+        let now = factory_types::system_time_now();
         let copy = left_over_folder(place.path(), &path, "999-ended", now);
         let entry = worktree_entry(&copy).unwrap();
         // Only the record is left, naming the entry the long way round.

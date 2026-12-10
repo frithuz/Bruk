@@ -477,6 +477,10 @@ impl Supervised {
     /// Windows keeps a pid from being reused while we hold the process handle, so polling
     /// `try_wait`, which doesn't close it, is enough.
     #[cfg(not(unix))]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "off Unix nothing says when the child exits, and waiting on it would hold the lock a kill needs, so this polls"
+    )]
     fn block_until_exit(&self) -> Exit {
         loop {
             {

@@ -1,0 +1,71 @@
+name: Stress
+
+# Runs every UI test binary over and over, beside copies of itself and with timing jitter
+# (scripts/stress.sh), to find the tests that still fail now and then. Pull requests stress the
+# binaries they reach a few times each (test.yml); this runs them all for longer, on main every
+# night, or when started by hand with the counts asked for.
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      count:
+        description: How many times each copy runs each test
+        type: number
+        required: false
+        default: 20
+      copies:
+        description: How many copies run side by side
+        type: number
+        required: false
+        default: 4
+
+concurrency:
+  group: stress-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  stress:
+    name: Stress UI Tests (macos-26)
+    # One macOS job a night: GitHub's macOS arm64 runners are short of capacity (see test.yml).
+    runs-on: macos-26
+    environment: CI Cache Read
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust, nextest, and sccache
+        uses: $/.github/actions/setup-rust
+        with:
+          pnpr-token: ${{ secrets.PNPR_TOKEN }}
+          sccache-rw-mode: READ_ONLY
+
+      - name: Stress every UI test binary
+        env:
+          # A scheduled run has no inputs.
+          COUNT: ${{ inputs.count || 20 }}
+          COPIES: ${{ inputs.copies || 4 }}
+        run: |
+          read -r -a cargo_args <<< "$(bash scripts/ci-affected-crates.sh --full --print ui_stress_args)"
+          bash scripts/stress.sh --count "$COUNT" --copies "$COPIES" "${cargo_args[@]}" --locked
+
+      - name: Upload each copy's output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-output
+          path: target/stress/
+          if-no-files-found: ignore
+          retention-days: 14

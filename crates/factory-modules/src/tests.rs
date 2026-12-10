@@ -2498,7 +2498,7 @@ fn copies_a_bruk_that_has_ended_left_go_as_the_host_starts() {
     assert_eq!(worktrees(&repo), 2);
     std::fs::File::create(folder.join(workspace::LOCK_FILE))
         .unwrap()
-        .set_modified(std::time::SystemTime::now() - workspace::SWEEP_MIN_AGE * 2)
+        .set_modified(factory_types::system_time_now() - workspace::SWEEP_MIN_AGE * 2)
         .unwrap();
 
     let _f = host_configured(
@@ -3475,6 +3475,10 @@ fn a_quiet_turn_whose_agent_ignores_the_cancel_has_its_processes_stopped() {
 /// waiting to stop its agent's processes, so the next turn, started within the grace period,
 /// keeps them.
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the idle Stop's grace is real time, so the test lets it pass"
+)]
 fn a_stop_ends_with_its_turn_and_never_stops_a_later_one() {
     let (started_tx, started) = mpsc::channel();
     let release = Arc::new(Latch::default());

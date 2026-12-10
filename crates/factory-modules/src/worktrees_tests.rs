@@ -79,6 +79,10 @@ fn fifo(path: &Path) {
 }
 
 /// Whether the process `pid` is gone, waiting up to [`LIMIT`] for it to go.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "nothing tells a test when a process it didn't start ends, so it polls"
+)]
 fn gone(pid: &str) -> bool {
     let deadline = Instant::now() + LIMIT;
     while Instant::now() < deadline {

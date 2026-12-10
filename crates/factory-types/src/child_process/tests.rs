@@ -26,6 +26,10 @@ fn alive(pid: u32) -> bool {
 
 /// Whether `pid` is gone within `PROMPTLY`. A process killed with its parent is reaped by init
 /// soon after.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "nothing tells a test when a process it didn't start ends, so it polls"
+)]
 fn gone(pid: u32) -> bool {
     let deadline = Instant::now() + PROMPTLY;
     while alive(pid) {
@@ -46,6 +50,10 @@ fn write_pid(var: &str, path: &Path) -> String {
 
 /// Waits for a shell to write a pid to `path` with [`write_pid`]: once the line has ended, it's
 /// all there.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a shell writes the pid, and nothing says when, so the test polls the file"
+)]
 fn read_pid(path: &Path) -> u32 {
     let deadline = Instant::now() + PROMPTLY;
     loop {
@@ -530,6 +538,10 @@ fn fake_shell(dir: &Path, body: &str) -> PathBuf {
 
 /// `query_login_shell_path`, retrying while another test's fork still holds the fresh script
 /// open for writing (`ETXTBSY`).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "nothing says when another test's fork lets the script go, so it tries again after a while"
+)]
 fn query(shell: &Path, timeout: Duration) -> Result<Vec<PathBuf>, LoginShellPathError> {
     let mut tries = 0;
     loop {
