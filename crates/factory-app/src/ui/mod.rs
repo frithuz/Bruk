@@ -19,6 +19,7 @@ use factory_module_api::commands::CommandSource;
 use factory_storage::DashboardGranularity;
 use factory_types::{ProjectColor, ProjectId};
 use factory_ui_common::module_chrome;
+use factory_ui_kit::long_text::TextInRow;
 use factory_workflows::RunExecutionState;
 use nsh_base::{SelectItem, SelectValue, button, select};
 use nsh_core::prelude::*;
@@ -26,6 +27,12 @@ use nsh_core::prelude::*;
 use crate::store::{self, ActiveView};
 
 const ALL_PROJECTS_VALUE: &str = "__all_projects__";
+/// The widest the Dashboard's project filter grows: a longer project name is cut with an ellipsis
+/// (BRUK-237).
+const PROJECT_FILTER_MAX_WIDTH: f32 = 220.0;
+/// The least a workflow's row in the sidebar leaves its icon and name beside a long badge, such as
+/// Agent settings changed, which is cut with an ellipsis instead (BRUK-237).
+const SIDEBAR_WORKFLOW_NAME_MIN_WIDTH: f32 = 80.0;
 
 /// Top-level macOS shell matching the reference Dashboard layout.
 pub(crate) fn shell() -> impl IntoElement {
@@ -90,13 +97,19 @@ fn module_shortcuts() -> impl IntoElement {
     })
 }
 
+/// The window's header: the sidebar toggle and what the window shows on the left, the page's
+/// controls and the modules' toolbar items on the right. In a window too narrow for both, the left
+/// gives up room and cuts the title and subtitle with an ellipsis, so the controls stay whole and
+/// in the window (BRUK-237).
 fn top_header_bar() -> impl IntoElement {
     view()
+        .test_id("app-header")
         .h(px(54.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(px(12.0))
         .pl(move || {
             let inset = nsh_core::element::desktop::title_bar().left.0;
             if inset > 0.0 {
@@ -112,6 +125,8 @@ fn top_header_bar() -> impl IntoElement {
         .window_drag(true)
         .child(
             view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
@@ -134,6 +149,8 @@ fn top_header_bar() -> impl IntoElement {
         )
         .child(
             view()
+                .test_id("app-header-controls")
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .child(when(
@@ -164,8 +181,12 @@ fn top_header_bar() -> impl IntoElement {
         )
 }
 
+/// What the window shows, and a line about it, one line each: the header is too short to wrap
+/// them, so a long one is cut with an ellipsis (BRUK-237).
 fn header_title_block() -> impl IntoElement {
     view()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
         .gap(px(1.0))
         .child(
             text(move || match store::active_view() {
@@ -186,6 +207,8 @@ fn header_title_block() -> impl IntoElement {
                     .unwrap_or_else(|| "Workspace".to_owned()),
                 ActiveView::RunHistory => "Run history".to_owned(),
             })
+            .test_id("app-header-title")
+            .shrink_and_truncate()
             .text_size(px(14.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette::text_primary()),
@@ -265,6 +288,8 @@ fn header_title_block() -> impl IntoElement {
                     }
                 }
             })
+            .test_id("app-header-subtitle")
+            .shrink_and_truncate()
             .text_size(px(11.5))
             .text_color(palette::text_muted()),
         )
@@ -613,6 +638,9 @@ fn granularity_segment(granularity: DashboardGranularity) -> impl IntoElement {
         )
 }
 
+/// The Dashboard's project filter. Its button grows with the project's name up to
+/// [`PROJECT_FILTER_MAX_WIDTH`], and a name too long for that is cut with an ellipsis before the
+/// chevron, which stays whole (BRUK-237).
 fn project_filter_dropdown() -> impl IntoElement {
     let trigger = view()
         .flex_row()
@@ -621,6 +649,7 @@ fn project_filter_dropdown() -> impl IntoElement {
         .gap(px(8.0))
         .h(px(30.0))
         .min_w(px(120.0))
+        .max_w(px(PROJECT_FILTER_MAX_WIDTH))
         .px(px(11.0))
         .rounded(px(8.0))
         .border_1()
@@ -631,6 +660,7 @@ fn project_filter_dropdown() -> impl IntoElement {
             text(move || {
                 store::dashboard_project_filter().unwrap_or_else(|| "All projects".to_owned())
             })
+            .shrink_and_truncate()
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette::text_primary()),
@@ -638,6 +668,7 @@ fn project_filter_dropdown() -> impl IntoElement {
         .child(icons::chevron_down(palette::text_muted()));
 
     select()
+        .test_id("dashboard-project-filter")
         .accessibility_label("Project filter")
         .items(move || {
             let mut items = vec![SelectItem::new(ALL_PROJECTS_VALUE, "All projects")];
@@ -668,6 +699,7 @@ fn project_filter_dropdown() -> impl IntoElement {
 
 fn sidebar() -> impl IntoElement {
     view()
+        .test_id("sidebar")
         .w(move || {
             if store::preferences().appearance.compact_sidebar {
                 px(188.0)
@@ -1084,10 +1116,13 @@ fn sidebar_project_row(id: ProjectId) -> impl IntoElement {
                                         palette::project_color(color)
                                     }
                                 }))
+                                // A long name is cut with an ellipsis at the sidebar's edge
+                                // (BRUK-237).
                                 .child(
                                     text(move || {
                                         store::project_by_id(id).map(|p| p.name).unwrap_or_default()
                                     })
+                                    .shrink_and_truncate()
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(move || {
@@ -1144,6 +1179,7 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                         })
                         .child(
                             view()
+                                .flex_shrink_0()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
@@ -1167,6 +1203,9 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                                         }),
                                 ),
                         )
+                        // The issue tracker and how many issues are queued. Too long for the
+                        // row, it's cut in its middle, so the count at its end still shows
+                        // (BRUK-237).
                         .child(
                             text(move || {
                                 let q = store::work_queue_for_project(id);
@@ -1177,6 +1216,8 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                                     format!("{tracker} · {}", q.active_queue_count())
                                 }
                             })
+                            .test_id(&format!("sidebar-work-queue-{id}-badge"))
+                            .shrink_and_truncate_middle()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .tabular_nums()
@@ -1225,6 +1266,7 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                         })
                         .child(
                             view()
+                                .flex_shrink_0()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
@@ -1250,11 +1292,14 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                         )
                         .child(
                             view()
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
                                 // Runs held before a step (BRUK-105), as visibly as they are
-                                // anywhere else.
+                                // anywhere else, cut with an ellipsis before the count when it's
+                                // too long for the row (BRUK-237).
                                 .child(dynamic(move || {
                                     let Some((state, count)) = store::held_runs_for_project(id)
                                     else {
@@ -1262,6 +1307,7 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                                     };
                                     text(format!("{count} {}", state.label().to_lowercase()))
                                         .test_id(&format!("sidebar-workflows-{id}-held"))
+                                        .shrink_and_truncate()
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .tabular_nums()
@@ -1327,6 +1373,9 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                         format!("{count} {}", state.label().to_lowercase())
                     })
                     .test_id(&format!("{wf_test_id}-held"))
+                    // Cut with an ellipsis rather than leave the workflow's name no room
+                    // (BRUK-237).
+                    .shrink_and_truncate()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if is_active {
@@ -1390,7 +1439,7 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                                 .child(
                                     view()
                                         .flex_1()
-                                        .min_w(px(0.0))
+                                        .min_w(px(SIDEBAR_WORKFLOW_NAME_MIN_WIDTH))
                                         .flex_row()
                                         .items_center()
                                         .gap(px(7.0))
@@ -1405,6 +1454,7 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                                         .child(
                                             text(wf_name)
                                                 .flex_1()
+                                                .shrink_and_truncate()
                                                 .text_size(px(12.0))
                                                 .font_weight(if is_active {
                                                     FontWeight::MEDIUM
@@ -1539,6 +1589,7 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                         })
                         .child(
                             view()
+                                .flex_shrink_0()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(7.0))
@@ -1561,6 +1612,8 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                         )
                         .child(
                             view()
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
@@ -1573,6 +1626,7 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                                     };
                                     text(format!("{count} {}", state.label().to_lowercase()))
                                         .test_id(&format!("sidebar-run-history-{id}-held"))
+                                        .shrink_and_truncate()
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .tabular_nums()
@@ -1683,9 +1737,12 @@ fn content_pane() -> impl IntoElement {
 }
 
 /// The window's footer bar: the open run's summary on the run view, and the status bar items of
-/// the modules that are on.
+/// the modules that are on, at its right end. The run's summary takes the room the modules' items
+/// leave it, so a long one, such as one naming a long branch, is cut with an ellipsis before
+/// those items give up any (BRUK-237).
 fn footer_bar() -> impl IntoElement {
     view()
+        .test_id("app-footer")
         .h(px(28.0))
         .flex_shrink_0()
         .flex_row()
@@ -1696,11 +1753,15 @@ fn footer_bar() -> impl IntoElement {
         .border_t_1()
         .border_color(palette::border_color())
         .child(when(showing_run, run_footer_summary))
-        .child(view().flex_1())
+        // The run's summary fills the room before the items when it shows.
+        .child(when(|| !showing_run(), || view().flex_1()))
         .child(module_chrome::module_status_items())
         .child(when(showing_run, active_modules_button))
 }
 
+/// The open run's state, where it runs, how long it took and what it cost. It takes the room the
+/// footer's other items leave it, from its left: a summary too long for that room is cut with an
+/// ellipsis, and Elapsed and the cost stay whole after it (BRUK-237).
 fn run_footer_summary() -> impl IntoElement {
     dynamic(|| {
         let run = store::active_workflow_run();
@@ -1718,29 +1779,40 @@ fn run_footer_summary() -> impl IntoElement {
             RunExecutionState::Failed | RunExecutionState::Stopped => palette::destructive_text(),
         };
         view()
+            .test_id("run-footer-summary")
+            // From nothing, so the items after it keep their room; it takes what they leave.
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .flex_row()
             .items_center()
             .gap(px(14.0))
             .child(
                 view()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .flex_row()
                     .items_center()
                     .gap(px(6.5))
                     .child(view().w(px(6.5)).h(px(6.5)).rounded_full().bg(dot_color))
                     .child(
                         text(run.footer_summary())
+                            .test_id("run-footer-summary-text")
+                            .shrink_and_truncate()
                             .text_size(px(11.0))
                             .text_color(palette::text_secondary()),
                     ),
             )
             .child(
                 text(format!("Elapsed {}", run.total_elapsed))
+                    .test_id("run-footer-elapsed")
                     .text_size(px(11.0))
                     .tabular_nums()
                     .text_color(palette::text_muted()),
             )
             .child(
                 text(run.usage.cost_label())
+                    .test_id("run-footer-cost")
                     .text_size(px(11.0))
                     .tabular_nums()
                     .text_color(palette::text_muted()),
@@ -1750,6 +1822,7 @@ fn run_footer_summary() -> impl IntoElement {
 
 fn active_modules_button() -> impl IntoElement {
     button()
+        .test_id("run-footer-active-modules")
         .accessibility_label("Active modules")
         .on_press(|| store::open_preferences_tab(PreferencesTab::Modules))
         .hover(|s| s.opacity(0.8))
@@ -1763,8 +1836,12 @@ fn active_modules_button() -> impl IntoElement {
         )
 }
 
+/// The status line: what the last action said, such as a module command's result or an error. A
+/// message too long for one line, such as one naming a long path, wraps onto more (a path at its
+/// slashes), so it can be read whole (BRUK-237).
 fn status_banner() -> impl IntoElement {
     view()
+        .test_id("status-line")
         .flex_row()
         .items_center()
         .justify_between()
@@ -1775,6 +1852,8 @@ fn status_banner() -> impl IntoElement {
         .border_color(palette::border_color())
         .child(
             text(move || store::status_message().unwrap_or_default())
+                .test_id("status-line-text")
+                .shrink_and_wrap()
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
         )

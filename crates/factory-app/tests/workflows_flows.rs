@@ -706,6 +706,114 @@ fn a_held_runs_banner_shows_every_lanes_button() {
     assert!(layout.edges("id:wf-held-stop").top > layout.edges(&buttons[0]).top);
 }
 
+/// Saves run #1 of `workflow`, held because its agents' settings changed, in a project registered
+/// as `project` at `dir` in the database at `db_path`, and makes the sidebar compact.
+fn save_run_held_for_changed_settings(
+    db_path: &std::path::Path,
+    dir: &std::path::Path,
+    project: &str,
+    workflow: &str,
+) {
+    use factory_workflows::{HeldRunRecord, HeldStep, NodePath};
+
+    std::fs::create_dir_all(dir).unwrap();
+    let db = factory_core::ProjectDatabase::open(db_path).unwrap();
+    let registered = db.register_project(project, dir, "main", "").unwrap();
+    let mut view = factory_core::WorkflowRunViewData::empty(project, workflow);
+    view.run_number = 1;
+    view.execution_state = factory_core::RunExecutionState::SettingsChanged;
+    db.save_workflow_run(&factory_core::PersistedWorkflowRun {
+        id: "run-held-1".to_owned(),
+        project_id: registered.id,
+        project_name: project.to_owned(),
+        workflow_id: "held".to_owned(),
+        workflow_name: workflow.to_owned(),
+        run_number: 1,
+        status: view.execution_state,
+        provider: "Claude".to_owned(),
+        issue_number: None,
+        branch_name: String::new(),
+        total_tokens: 0,
+        total_cost_micros: 0,
+        duration_ms: 1_000,
+        summary: String::new(),
+        view,
+        started_at: 1_000,
+        finished_at: None,
+    })
+    .unwrap();
+    let yaml = format!(
+        "id: held\nname: {workflow}\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n"
+    );
+    let record = HeldRunRecord {
+        task: workflow.to_owned(),
+        issue_number: None,
+        inputs: Default::default(),
+        workflow: factory_core::WorkflowDef::parse_yaml(
+            "held",
+            &yaml,
+            factory_core::DefinitionOrigin::BuiltIn,
+            "held.yaml",
+        )
+        .unwrap(),
+        before_step: HeldStep {
+            index: 0,
+            title: "Check".to_owned(),
+            path: NodePath::new().child("check"),
+        },
+        ahead: Vec::new(),
+        resume: None,
+        quiet_secs: None,
+        quiet_subagents: Vec::new(),
+        signed_out: false,
+        moved: None,
+        settings_changed: true,
+        merge_conflict: None,
+    };
+    db.save_workflow_run_hold("run-held-1", Some(&record))
+        .unwrap();
+    let mut prefs = db
+        .load_preferences()
+        .unwrap()
+        .unwrap_or_else(factory_core::AppPreferences::empty);
+    prefs.appearance.compact_sidebar = true;
+    db.save_preferences(&prefs).unwrap();
+}
+
+/// Asserts that the badge `<row>-held` is cut with an ellipsis inside `row`, after its `name`,
+/// which keeps to one line, uncut, and that the row stays inside the sidebar.
+fn assert_badge_cut_after_name(layout: &Layout, row: &str, name: &str) {
+    use nsh_core::EllipsizeMode;
+
+    let (badge, name) = (format!("{row}-held"), format!("{row} >> text:{name}"));
+    layout.assert_truncated(&badge, EllipsizeMode::Tail);
+    layout.assert_inside(&badge, row);
+    layout.assert_one_line(&name);
+    layout.assert_inside(&name, row);
+    assert!(layout.edges(&name).right <= layout.edges(&badge).left);
+    layout.assert_inside(row, "id:sidebar");
+}
+
+/// A run held because its agents' settings changed marks the sidebar's Workflows and Run history
+/// entries with a badge too long for them in the compact sidebar: each is cut with an ellipsis
+/// inside its row, and the entries' names stay whole beside them (BRUK-237).
+#[test]
+fn held_run_badges_are_cut_inside_the_compact_sidebars_rows() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    save_run_held_for_changed_settings(
+        &db_path,
+        &temp.path().join("payments"),
+        "payments",
+        "Release",
+    );
+    let mut app = start_with_db(db_path);
+    app.wait_for("id:sidebar-run-history-1-held").unwrap();
+    let layout = Layout::of(app.screen());
+    assert_badge_cut_after_name(&layout, "id:sidebar-workflows-1", "Workflows");
+    assert_badge_cut_after_name(&layout, "id:sidebar-run-history-1", "Run history");
+}
+
 #[test]
 fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     let temp = TempDir::new().unwrap();

@@ -5,7 +5,7 @@
 
 use factory_module_api::{agent::IconRef, commands::CommandSource};
 use factory_store::{self as store, ModuleStatusItem, ModuleToolbarAction, ModuleToolbarItem};
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 use nsh_base::{button, popover};
 use nsh_core::{
     element::{
@@ -14,6 +14,12 @@ use nsh_core::{
     },
     prelude::*,
 };
+
+/// The widest a toolbar button's title grows: a longer one is cut with an ellipsis, so it leaves
+/// the header's other controls in the window (BRUK-237).
+const TOOLBAR_TITLE_MAX_WIDTH: f32 = 160.0;
+/// The widest a status bar item's text grows: a longer one is cut with an ellipsis (BRUK-237).
+const STATUS_TEXT_MAX_WIDTH: f32 = 200.0;
 
 /// A test id made of `parts`: lowercase letters, digits and `-`.
 pub fn chrome_test_id(prefix: &str, module: &str, id: &str) -> String {
@@ -164,6 +170,8 @@ fn toolbar_button(item: ModuleToolbarItem) -> impl IntoElement {
     content = content
         .child(
             text(item.title.clone())
+                .shrink_and_truncate()
+                .max_w(px(TOOLBAR_TITLE_MAX_WIDTH))
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_primary()),
@@ -205,7 +213,9 @@ fn toolbar_button(item: ModuleToolbarItem) -> impl IntoElement {
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::control_bg())
-        .items_center()
+        // Not `items_center`: the content fills the button, which is as wide as it. Centred, it
+        // would be laid out at its title's whole width, past the button's edges, instead of with
+        // the title cut at its widest (BRUK-237).
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .active(|s| s.opacity(0.8))
         .disabled_style(|s| s.opacity(0.5))
@@ -215,11 +225,19 @@ fn toolbar_button(item: ModuleToolbarItem) -> impl IntoElement {
 
 /// The modules' status bar items whose `when` holds, for the footer bar. They are drawn again only
 /// when they change, so an open popover stays open while the rest of the window changes (a line in
-/// the status bar, a run's progress).
+/// the status bar, a run's progress). Each text is cut with an ellipsis past
+/// [`STATUS_TEXT_MAX_WIDTH`], and in a footer too narrow for all of them they give up room, cut
+/// shorter still, rather than run past the window's edge (BRUK-237).
 pub fn module_status_items() -> impl IntoElement {
     let items = computed(store::module_statusbar_items);
     dynamic(move || {
-        let mut row = view().flex_row().items_center().gap(px(12.0));
+        let mut row = view()
+            .test_id("module-status-items")
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .gap(px(12.0));
         for item in items.get() {
             row = row.child(status_item(item));
         }
@@ -238,11 +256,15 @@ fn status_item(item: ModuleStatusItem) -> AnyElement {
     }
     content = content.child(
         text(item.text.clone())
+            .shrink_and_truncate()
+            .max_w(px(STATUS_TEXT_MAX_WIDTH))
             .text_size(px(11.0))
             .text_color(palette::text_secondary()),
     );
+    // Gives up room in a full footer, cutting its text shorter.
+    let shrinking = || view().flex_shrink(1.0).min_w(px(0.0));
     if let Some((view_id, title)) = item.view.clone() {
-        return view()
+        return shrinking()
             .tooltip(tooltip)
             .child(status_popover(&item, content, view_id, title))
             .into_element();
@@ -262,7 +284,7 @@ fn status_item(item: ModuleStatusItem) -> AnyElement {
         .rounded(px(4.0))
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(content);
-    view().tooltip(tooltip).child(button).into_element()
+    shrinking().tooltip(tooltip).child(button).into_element()
 }
 
 /// A status bar item that opens its module's view in a popover above it. The view is drawn each

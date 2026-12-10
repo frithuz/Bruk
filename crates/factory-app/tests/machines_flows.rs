@@ -450,3 +450,38 @@ fn preferences_machines_tab_renders_reference_mockup_and_interactive_flows() {
     app.press("id:prefs-machine-remove-confirm").unwrap();
     app.wait_for("Removed machine 'staging-arm-01'.").unwrap();
 }
+
+/// In a window 960 points wide, the Machines header cuts its long fleet line with an ellipsis, so
+/// Update Cores... and Add Machine... stay whole and in the window (BRUK-237).
+#[test]
+fn a_long_fleet_line_leaves_the_machines_header_controls_in_a_narrow_window() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    factory_flags::testing::enable(Flag::Machines);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("Machines").unwrap();
+    app.wait_for(DEMO_FLEET_SUBTITLE).unwrap();
+    app.set_viewport(Size::new(px(960.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+
+    let header = "id:app-header";
+    assert_eq!(layout.edges(header).right, 960.0);
+    layout.assert_one_line("id:app-header-title");
+    layout.assert_truncated("id:app-header-subtitle", EllipsizeMode::Tail);
+    layout.assert_inside("id:app-header-subtitle", header);
+    for (control, label) in [
+        ("id:machines-header-update-cores", "Update Cores..."),
+        ("id:machines-header-add", "Add Machine..."),
+    ] {
+        layout.assert_inside(control, header);
+        layout.assert_one_line(&format!("{control} >> text:{label}"));
+    }
+    assert!(
+        layout.edges("id:app-header-subtitle").right
+            <= layout.edges("id:machines-header-update-cores").left
+    );
+}

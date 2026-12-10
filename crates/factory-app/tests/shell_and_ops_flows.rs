@@ -980,3 +980,146 @@ fn registered_project_without_demo_mode_shows_clean_empty_project_views() {
     assert!(!app.screen().shows("Codex"));
     assert!(!app.screen().matches("role:button[Codex]").unwrap());
 }
+
+// ---- Long text in the window's frame (BRUK-237) -------------------------------------------------
+
+/// A project name too long for one line of the sidebar or the Dashboard's project filter.
+const LONG_PROJECT_NAME: &str = "payments-platform-billing-and-invoicing-service";
+
+/// Registers `LONG_PROJECT_NAME` and `ledger` in a database in `temp`, with the sidebar compact
+/// when `compact` says so, and starts the app on it.
+fn start_with_a_long_project_name(temp: &TempDir, compact: bool) -> nsh_testing::Headless {
+    let db_path = temp.path().join("factory.db");
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    for name in [LONG_PROJECT_NAME, "ledger"] {
+        let dir = temp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        db.register_project(name, &dir, "main", "").unwrap();
+    }
+    let mut prefs = db
+        .load_preferences()
+        .unwrap()
+        .unwrap_or_else(factory_core::AppPreferences::empty);
+    prefs.appearance.compact_sidebar = compact;
+    db.save_preferences(&prefs).unwrap();
+    drop(db);
+    start_with_db(db_path)
+}
+
+/// A long project name is cut with an ellipsis at the sidebar's edge, in its normal and compact
+/// widths, while a short one keeps to one line, uncut; the rows under it and their counts stay
+/// inside the sidebar (BRUK-237).
+#[test]
+fn a_long_project_name_is_cut_inside_the_sidebar() {
+    use nsh_core::EllipsizeMode;
+
+    for (compact, width) in [(false, 210.0), (true, 188.0)] {
+        let temp = TempDir::new().unwrap();
+        let app = start_with_a_long_project_name(&temp, compact);
+        let layout = Layout::of(app.screen());
+        let sidebar = "id:sidebar";
+        assert_eq!(layout.edges(sidebar).width(), width, "compact: {compact}");
+
+        let (row, name) = (
+            "id:sidebar-project-1",
+            format!("id:sidebar-project-1 >> text:{LONG_PROJECT_NAME}"),
+        );
+        layout.assert_truncated(&name, EllipsizeMode::Tail);
+        layout.assert_inside(&name, row);
+        layout.assert_inside(row, sidebar);
+        layout.assert_one_line("id:sidebar-project-2 >> text:ledger");
+
+        for entry in ["work-queue", "workflows", "chats", "run-history"] {
+            layout.assert_inside(&format!("id:sidebar-{entry}-1"), sidebar);
+        }
+        layout.assert_inside("id:sidebar-work-queue-1-badge", "id:sidebar-work-queue-1");
+    }
+}
+
+/// The Dashboard's project filter grows with a project's name only up to its widest, and cuts a
+/// longer name with an ellipsis before its chevron, so the header's other controls keep their
+/// places in the window (BRUK-237).
+#[test]
+fn the_dashboards_project_filter_cuts_a_long_project_name() {
+    use nsh_core::EllipsizeMode;
+
+    /// The widest the filter's button grows.
+    const MAX_WIDTH: f32 = 220.0;
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_a_long_project_name(&temp, false);
+    let (filter, header) = ("id:dashboard-project-filter", "id:app-header");
+
+    let short = format!("{filter} >> text:All projects");
+    let layout = Layout::of(app.screen());
+    layout.assert_one_line(&short);
+    assert!(layout.edges(filter).width() < MAX_WIDTH);
+
+    app.press(filter).unwrap();
+    app.press(&format!("role:option[{LONG_PROJECT_NAME}]"))
+        .unwrap();
+    let long = format!("{filter} >> text:{LONG_PROJECT_NAME}");
+    app.wait_for(&long).unwrap();
+    let layout = Layout::of(app.screen());
+    let button = layout.edges(filter);
+    assert!(
+        (button.width() - MAX_WIDTH).abs() < 0.5,
+        "{filter} is {button:?}"
+    );
+    layout.assert_truncated(&long, EllipsizeMode::Tail);
+    layout.assert_inside(&long, filter);
+    layout.assert_inside(filter, header);
+    // The chevron, 13 points wide, after an 8-point gap and before the 11-point padding.
+    assert!(
+        layout.edges(&long).right + 8.0 + 13.0 <= button.right - 11.0 + 0.5,
+        "{:?} leaves no room for the chevron in {button:?}",
+        layout.edges(&long)
+    );
+}
+
+/// In Demo Mode, a workflow's name too long for its row in the sidebar beside how many runs it has
+/// going is cut with an ellipsis rather than wrapped, and the count stays whole. The Work queue
+/// entry's tracker and count, GitHub · 5, fit beside Work queue in the normal sidebar; in the
+/// compact one they're cut in their middle, so the count still shows, inside the row (BRUK-237).
+#[test]
+fn long_workflow_and_tracker_names_are_cut_inside_the_sidebars_rows() {
+    use nsh_core::EllipsizeMode;
+
+    for compact in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let mut prefs = factory_core::AppPreferences::empty();
+        prefs.appearance.compact_sidebar = compact;
+        db.save_preferences(&prefs).unwrap();
+        drop(db);
+        let app = start_with_demo_db(db_path);
+        let layout = Layout::of(app.screen());
+
+        let workflow = "id:sidebar-workflow-1-dependency-upgrade";
+        let (name, running) = (
+            format!("{workflow} >> text:Dependency upgrade"),
+            format!("{workflow} >> text:1 running"),
+        );
+        layout.assert_truncated(&name, EllipsizeMode::Tail);
+        layout.assert_one_line(&running);
+        assert!(layout.edges(&name).right <= layout.edges(&running).left);
+        layout.assert_inside(&running, workflow);
+        layout.assert_inside(workflow, "id:sidebar");
+        layout.assert_one_line("id:sidebar-workflow-1-release-prep >> text:Release prep");
+
+        let (row, badge) = ("id:sidebar-work-queue-1", "id:sidebar-work-queue-1-badge");
+        assert!(
+            app.screen()
+                .matches(&format!("{row} >> text:GitHub \u{b7} 5"))
+                .unwrap()
+        );
+        if compact {
+            layout.assert_truncated(badge, EllipsizeMode::Middle);
+        } else {
+            layout.assert_one_line(badge);
+        }
+        layout.assert_inside(badge, row);
+        layout.assert_inside(row, "id:sidebar");
+        layout.assert_one_line(&format!("{row} >> text:Work queue"));
+    }
+}
