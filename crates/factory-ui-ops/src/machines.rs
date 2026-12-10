@@ -10,7 +10,7 @@ use nsh_base::{button, input};
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 const MACHINE_LIST_WIDTH: f32 = 312.0;
 
@@ -104,6 +104,7 @@ pub fn machines_view() -> impl IntoElement {
 
 fn machine_list_pane() -> impl IntoElement {
     view()
+        .test_id("machines-list-pane")
         .w(px(MACHINE_LIST_WIDTH))
         .flex_shrink_0()
         .min_h(px(0.0))
@@ -176,6 +177,7 @@ fn machine_list_card(
         .flex_1()
         .min_w(px(0.0))
         .gap(px(4.5))
+        // A long name is cut with an ellipsis beside the session count, which stays whole.
         .child(
             view()
                 .flex_row()
@@ -184,12 +186,16 @@ fn machine_list_card(
                 .gap(px(8.0))
                 .child(
                     text(machine.name.clone())
+                        .test_id(&format!("{test_id}-name"))
+                        .shrink_and_truncate()
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
                 )
                 .child(
                     text(machine.session_count_label())
+                        .test_id(&format!("{test_id}-sessions"))
+                        .flex_shrink_0()
                         .text_size(px(11.5))
                         .tabular_nums()
                         .text_color(palette::text_muted()),
@@ -200,6 +206,7 @@ fn machine_list_card(
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
         )
+        // A long detail is cut with an ellipsis beside the status, which stays whole.
         .child(
             view()
                 .flex_row()
@@ -209,16 +216,21 @@ fn machine_list_card(
                 .child(status_icon(machine.status))
                 .child(
                     text(machine.status.label())
+                        .flex_shrink_0()
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(status_text_color(machine.status)),
                 )
                 .child(
                     text(machine.status_detail.clone())
+                        .test_id(&format!("{test_id}-status-detail"))
+                        .shrink_and_truncate()
                         .text_size(px(11.5))
                         .text_color(palette::text_muted()),
                 ),
         )
+        // A long core version, such as a prerelease's, is cut with an ellipsis before its schema,
+        // which stays whole.
         .child(
             view()
                 .flex_row()
@@ -226,11 +238,14 @@ fn machine_list_card(
                 .gap(px(5.0))
                 .child(
                     text("Core")
+                        .flex_shrink_0()
                         .text_size(px(11.5))
                         .text_color(palette::text_muted()),
                 )
                 .child(
                     text(machine.core_version.clone())
+                        .test_id(&format!("{test_id}-core-version"))
+                        .shrink_and_truncate()
                         .app_class("font-mono")
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
@@ -239,6 +254,7 @@ fn machine_list_card(
                 )
                 .child(
                     text(format!("schema {}", machine.core_schema))
+                        .flex_shrink_0()
                         .text_size(px(11.5))
                         .tabular_nums()
                         .text_color(palette::text_muted()),
@@ -341,6 +357,7 @@ fn machine_detail_pane(
     draft_error: Signal<Option<String>>,
 ) -> impl IntoElement {
     scroll()
+        .test_id("machines-detail-pane")
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
@@ -452,32 +469,40 @@ fn machine_detail_pane(
         }))
 }
 
+/// The selected machine's name and status, and Open in Terminal and Disconnect or Reconnect. A
+/// long name is cut with an ellipsis, so the status pill and the buttons stay whole.
 fn machine_detail_header(machine: &MachineRecord) -> impl IntoElement {
     let id = machine.id;
     let (pill_bg, pill_fg) = status_pill_colors(machine.status);
 
-    let mut actions = view().flex_row().items_center().gap(px(8.0)).child(
-        button()
-            .test_id("machine-action-terminal")
-            .accessibility_label("Open in Terminal")
-            .on_press(move || store::open_machine_in_terminal(id))
-            .h(px(30.0))
-            .px(px(12.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::control_bg())
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(palette::subtle_surface_bg()))
-            .active(|s| s.opacity(0.8))
-            .child(
-                text("Open in Terminal")
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::text_primary()),
-            ),
-    );
+    let mut actions = view()
+        .test_id("machine-detail-actions")
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            button()
+                .test_id("machine-action-terminal")
+                .accessibility_label("Open in Terminal")
+                .on_press(move || store::open_machine_in_terminal(id))
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .active(|s| s.opacity(0.8))
+                .child(
+                    text("Open in Terminal")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                ),
+        );
 
     if !machine.is_local {
         let is_offline = machine.status.is_offline();
@@ -517,23 +542,30 @@ fn machine_detail_header(machine: &MachineRecord) -> impl IntoElement {
     }
 
     view()
+        .test_id("machine-detail-header")
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(16.0))
         .child(
             view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
                 .child(
                     text(machine.name.clone())
+                        .test_id("machine-detail-name")
+                        .shrink_and_truncate()
                         .text_size(px(21.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette::text_primary()),
                 )
                 .child(
                     view()
+                        .test_id("machine-detail-status")
+                        .flex_shrink_0()
                         .px(px(10.0))
                         .py(px(3.0))
                         .rounded_full()
@@ -869,27 +901,32 @@ fn catch_up_banner(catch_up: &MachineCatchUpSummary, expanded: bool) -> impl Int
 
     if expanded && !catch_up.changes.is_empty() {
         let mut details = view()
+            .test_id("machine-catch-up-changes")
             .pt(px(8.0))
             .pl(px(25.0))
             .border_t_1()
             .border_color(palette::intake_banner_border())
             .gap(px(4.5));
-        for change in &catch_up.changes {
+        // A long change wraps beside its bullet, which stays level with its first line.
+        for (index, change) in catch_up.changes.iter().enumerate() {
             details = details.child(
                 view()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .gap(px(7.0))
                     .child(
                         view()
                             .w(px(4.5))
                             .h(px(4.5))
+                            .mt(px(4.5))
                             .rounded_full()
                             .bg(palette::link_blue())
                             .flex_shrink_0(),
                     )
                     .child(
                         text(change.clone())
+                            .test_id(&format!("machine-catch-up-change-{index}"))
+                            .shrink_and_wrap()
                             .text_size(px(11.5))
                             .text_color(palette::text_secondary()),
                     ),
@@ -953,22 +990,19 @@ fn info_metric_card(
     secondary_mono: bool,
     secondary_color: AdaptiveColor,
 ) -> impl IntoElement {
-    let mut primary_el = text(primary.to_owned())
+    let test_id = format!("machine-info-{}", slugify(label));
+    let primary_el = metric_value(primary, primary_mono)
+        .test_id(&format!("{test_id}-primary"))
         .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette::text_primary());
-    if primary_mono {
-        primary_el = primary_el.app_class("font-mono").tabular_nums();
-    }
-
-    let mut secondary_el = text(secondary.to_owned())
+    let secondary_el = metric_value(secondary, secondary_mono)
+        .test_id(&format!("{test_id}-secondary"))
         .text_size(px(11.5))
         .text_color(secondary_color);
-    if secondary_mono {
-        secondary_el = secondary_el.app_class("font-mono").tabular_nums();
-    }
 
     view()
+        .test_id(&test_id)
         .flex_1()
         .min_w(px(0.0))
         .px(px(14.0))
@@ -985,6 +1019,21 @@ fn info_metric_card(
         )
         .child(primary_el)
         .child(secondary_el)
+}
+
+/// A value in a metric card. A monospace one, such as an address, an SSH target or a key's
+/// fingerprint, has few places to break and its end matters, so it keeps to one line and is cut
+/// in its middle when the card is too narrow for it. Other values wrap.
+fn metric_value(value: &str, mono: bool) -> Text {
+    let value = text(value.to_owned());
+    if mono {
+        value
+            .shrink_and_truncate_middle()
+            .app_class("font-mono")
+            .tabular_nums()
+    } else {
+        value.shrink_and_wrap()
+    }
 }
 
 fn machine_sessions_section(machine: &MachineRecord) -> impl IntoElement {
@@ -1162,14 +1211,18 @@ fn session_table_row(session: &MachineSession, top_divider: bool) -> impl IntoEl
     )
 }
 
+/// Machine settings, and the projects that can run on the machine beside it. A long list of
+/// projects wraps, and the button stays whole and level with its first line.
 fn machine_footer_row(machine: &MachineRecord, settings_open: bool) -> impl IntoElement {
     view()
+        .test_id("machine-footer")
         .flex_row()
-        .items_center()
+        .items_start()
         .gap(px(12.0))
         .child(
             button()
                 .test_id("machine-settings-toggle")
+                .flex_shrink_0()
                 .accessibility_label(if settings_open {
                     "Close machine settings"
                 } else {
@@ -1199,6 +1252,8 @@ fn machine_footer_row(machine: &MachineRecord, settings_open: bool) -> impl Into
                 "Projects that can run here: {}",
                 machine.allowed_projects_summary()
             ))
+            .test_id("machine-footer-projects")
+            .shrink_and_wrap()
             .text_size(px(12.0))
             .text_color(palette::text_muted()),
         )
@@ -1274,11 +1329,14 @@ fn update_cores_drawer(fleet: &MachinesFleet) -> impl IntoElement {
         for machine in &outdated {
             let id = machine.id;
             let slug = slugify(&machine.name);
+            // A long name is cut with an ellipsis beside Update, which stays whole.
             rows = rows.child(
                 view()
+                    .test_id(&format!("machines-update-core-row-{slug}"))
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(10.0))
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(8.0))
@@ -1287,9 +1345,13 @@ fn update_cores_drawer(fleet: &MachinesFleet) -> impl IntoElement {
                     .bg(palette::card_bg())
                     .child(
                         view()
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
                             .gap(px(2.0))
                             .child(
                                 text(machine.name.clone())
+                                    .test_id(&format!("machines-update-core-name-{slug}"))
+                                    .shrink_and_truncate()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette::text_primary()),
@@ -1302,6 +1364,7 @@ fn update_cores_drawer(fleet: &MachinesFleet) -> impl IntoElement {
                                     fleet.bruk_version,
                                     fleet.bruk_schema
                                 ))
+                                .shrink_and_wrap()
                                 .text_size(px(11.5))
                                 .text_color(palette::text_muted()),
                             ),
@@ -1309,6 +1372,7 @@ fn update_cores_drawer(fleet: &MachinesFleet) -> impl IntoElement {
                     .child(
                         button()
                             .test_id(&format!("machines-update-core-{slug}"))
+                            .flex_shrink_0()
                             .accessibility_label(format!("Update core on {}", machine.name))
                             .on_press(move || store::update_machine_core(id))
                             .h(px(26.0))
@@ -1638,7 +1702,14 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
     let id = machine.id;
     let available_projects = store::available_machine_project_names();
 
-    let mut chips = view().flex_row().items_center().gap(px(8.0));
+    // The chips go on to more lines when they don't fit, and a project's name too long for the
+    // drawer is cut with an ellipsis.
+    let mut chips = view()
+        .test_id("machine-settings-projects")
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0));
     if available_projects.is_empty() {
         chips = chips.child(
             text("No registered projects yet.")
@@ -1656,6 +1727,8 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
                 .test_id(&format!("machine-setting-project-{slug}"))
                 .accessibility_label(format!("Toggle project {project_label}"))
                 .on_press(move || store::toggle_machine_project_access(id, &project_owned))
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .h(px(28.0))
                 .px(px(10.0))
                 .rounded(px(7.0))
@@ -1675,6 +1748,7 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
                 .gap(px(5.0))
                 .child(
                     text(if allowed { "✓" } else { "+" })
+                        .flex_shrink_0()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if allowed {
@@ -1685,6 +1759,7 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
                 )
                 .child(
                     text(project_label)
+                        .shrink_and_truncate()
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if allowed {
@@ -1697,19 +1772,24 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
     }
 
     let mut card = view()
+        .test_id("machine-settings-drawer")
         .rounded(px(10.0))
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::card_inset_bg())
         .p(px(14.0))
         .gap(px(10.0))
+        // A long name is cut with an ellipsis beside the close button, which stays whole.
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(10.0))
                 .child(
                     text(format!("Machine settings · {}", machine.name))
+                        .test_id("machine-settings-title")
+                        .shrink_and_truncate()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
@@ -1719,6 +1799,7 @@ fn machine_settings_drawer(machine: &MachineRecord) -> impl IntoElement {
                         .test_id("machine-settings-close")
                         .accessibility_label("Close Machine Settings")
                         .on_press(store::toggle_machines_settings_open)
+                        .flex_shrink_0()
                         .w(px(24.0))
                         .h(px(24.0))
                         .rounded(px(6.0))

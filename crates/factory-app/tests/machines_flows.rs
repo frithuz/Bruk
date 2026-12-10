@@ -485,3 +485,220 @@ fn a_long_fleet_line_leaves_the_machines_header_controls_in_a_narrow_window() {
             <= layout.edges("id:machines-header-update-cores").left
     );
 }
+
+// ---- Long text on the Machines screen (BRUK-242) -------------------------------------------------
+
+/// A machine name of 40 characters, too long for its card in the list and for the detail header.
+const LONG_MACHINE_NAME: &str = "build-mac-mini-02.engineering.example.io";
+/// An SSH target and an address too long for their metric cards, with no place to break.
+const LONG_SSH_TARGET: &str = "deploy@build-mac-mini-02.engineering.example.io";
+const LONG_ADDRESS: &str = "build-mac-mini-02.engineering.example.io:22";
+
+/// A machine added with a 40-character name and a long SSH target and address keeps them inside
+/// the Machines screen in a window 1280 points wide: its name is cut with an ellipsis in its list
+/// card, beside its session count, and in the detail header, beside its status pill, Open in
+/// Terminal and Disconnect, which all stay whole; its address and SSH target are cut in their
+/// middle in their metric cards. A demo machine's short name and address keep to one line, uncut
+/// (BRUK-242).
+#[test]
+fn a_long_machine_name_and_ssh_target_stay_inside_the_machines_screen() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    assert_eq!(LONG_MACHINE_NAME.len(), 40);
+    factory_flags::testing::enable(Flag::Machines);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("Machines").unwrap();
+    app.wait_for(DEMO_FLEET_SUBTITLE).unwrap();
+    app.set_viewport(Size::new(px(1280.0), px(920.0))).unwrap();
+
+    // Short values keep to one line, uncut.
+    {
+        let layout = Layout::of(app.screen());
+        let card = "id:machine-card-build-box-01";
+        for text in ["name", "sessions", "status-detail", "core-version"] {
+            let text = format!("{card}-{text}");
+            layout.assert_one_line(&text);
+            layout.assert_inside(&text, card);
+        }
+        layout.assert_one_line("id:machine-detail-name");
+        layout.assert_one_line("id:machine-info-address-primary");
+        layout.assert_one_line("id:machine-info-ssh-primary");
+    }
+
+    app.press("id:machines-header-add").unwrap();
+    app.wait_for("Add SSH Machine").unwrap();
+    app.type_text("id:machines-add-name", LONG_MACHINE_NAME)
+        .unwrap();
+    app.type_text("id:machines-add-ssh", LONG_SSH_TARGET)
+        .unwrap();
+    app.type_text("id:machines-add-address", LONG_ADDRESS)
+        .unwrap();
+    app.press("id:machines-add-submit").unwrap();
+    app.wait_for(&format!("Added machine '{LONG_MACHINE_NAME}' over SSH"))
+        .unwrap();
+    let layout = Layout::of(app.screen());
+
+    // In its list card the name is cut before the session count, which stays whole.
+    let card = "id:machine-card-build-mac-mini-02-engineering-example-io";
+    let (name, sessions) = (format!("{card}-name"), format!("{card}-sessions"));
+    layout.assert_inside(card, "id:machines-list-pane");
+    layout.assert_truncated(&name, EllipsizeMode::Tail);
+    layout.assert_inside(&name, card);
+    layout.assert_one_line(&sessions);
+    layout.assert_inside(&sessions, card);
+    assert!(layout.edges(&name).right <= layout.edges(&sessions).left);
+
+    // In the detail header the name is cut before the status pill, and the pill and the buttons
+    // stay whole inside the pane.
+    let (pane, header) = ("id:machines-detail-pane", "id:machine-detail-header");
+    layout.assert_inside(header, pane);
+    layout.assert_truncated("id:machine-detail-name", EllipsizeMode::Tail);
+    let status = "id:machine-detail-status";
+    layout.assert_inside(status, header);
+    layout.assert_one_line(&format!("{status} >> text:Connected"));
+    assert!(layout.edges("id:machine-detail-name").right <= layout.edges(status).left);
+    for (button, label) in [
+        ("id:machine-action-terminal", "Open in Terminal"),
+        ("id:machine-action-connection", "Disconnect"),
+    ] {
+        layout.assert_inside(button, header);
+        layout.assert_one_line(&format!("{button} >> text:{label}"));
+    }
+    assert!(layout.edges(status).right <= layout.edges("id:machine-detail-actions").left);
+
+    // The address and the SSH target are cut in their middle inside their metric cards.
+    for (card, value) in [
+        ("id:machine-info-address", LONG_ADDRESS),
+        ("id:machine-info-ssh", LONG_SSH_TARGET),
+    ] {
+        let primary = format!("{card}-primary");
+        assert!(
+            app.screen()
+                .matches(&format!("{card} >> {}", text_reading(value)))
+                .unwrap()
+        );
+        layout.assert_truncated(&primary, EllipsizeMode::Middle);
+        layout.assert_inside(&primary, card);
+        layout.assert_inside(card, pane);
+    }
+
+    // The settings drawer's title keeps the name inside the drawer, beside its close button.
+    app.press("id:machine-settings-toggle").unwrap();
+    app.wait_for("Allowed projects").unwrap();
+    let layout = Layout::of(app.screen());
+    let drawer = "id:machine-settings-drawer";
+    layout.assert_inside("id:machine-settings-title", drawer);
+    layout.assert_inside("id:machine-settings-close", drawer);
+    assert!(
+        layout.edges("id:machine-settings-title").right
+            <= layout.edges("id:machine-settings-close").left
+    );
+}
+
+/// Ten projects, more than fit on one line of the settings drawer or the footer.
+const MANY_PROJECTS: [&str; 10] = [
+    "api-gateway",
+    "billing-service",
+    "checkout-web",
+    "data-pipeline",
+    "design-system",
+    "identity-provider",
+    "inventory-api",
+    "marketing-site",
+    "mobile-app",
+    "notifications-worker",
+];
+
+/// A machine allowed to run ten projects shows every project's chip inside the settings drawer,
+/// going on to more lines, and its footer's list of projects wraps beside Machine settings...,
+/// which stays whole (BRUK-242).
+#[test]
+fn a_machine_allowed_to_run_many_projects_wraps_its_chips_and_footer_list() {
+    use nsh_core::prelude::{Size, px};
+
+    factory_flags::testing::enable(Flag::Machines);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        for name in MANY_PROJECTS {
+            let dir = temp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            db.register_project(name, &dir, "main", "").unwrap();
+        }
+    }
+    let mut app = start_with_db(db_path);
+    app.press_key("alt+mod+m").unwrap();
+    app.wait_for("No machines yet").unwrap();
+    app.set_viewport(Size::new(px(1280.0), px(920.0))).unwrap();
+
+    // Add Machine allows every project.
+    app.press("id:machines-header-add").unwrap();
+    app.wait_for("Add SSH Machine").unwrap();
+    app.type_text("id:machines-add-name", "build-box-02")
+        .unwrap();
+    app.type_text("id:machines-add-ssh", "bruk@build-box-02")
+        .unwrap();
+    app.press("id:machines-add-submit").unwrap();
+    app.wait_for("Added machine 'build-box-02' over SSH")
+        .unwrap();
+    app.press("id:machine-settings-toggle").unwrap();
+    app.wait_for("Allowed projects").unwrap();
+    let layout = Layout::of(app.screen());
+
+    // Every chip is inside the drawer, on more than one line.
+    let drawer = "id:machine-settings-drawer";
+    for project in MANY_PROJECTS {
+        let chip = format!("id:machine-setting-project-{project}");
+        layout.assert_inside(&chip, drawer);
+        layout.assert_one_line(&format!("{chip} >> text:{project}"));
+    }
+    let (first, last) = (
+        format!("id:machine-setting-project-{}", MANY_PROJECTS[0]),
+        format!("id:machine-setting-project-{}", MANY_PROJECTS[9]),
+    );
+    assert!(layout.edges(&last).top >= layout.edges(&first).bottom);
+
+    // The footer's list wraps beside Machine settings..., which stays whole and inside the pane.
+    let (footer, projects) = ("id:machine-footer", "id:machine-footer-projects");
+    assert!(app.screen().shows(&format!(
+        "Projects that can run here: {}",
+        MANY_PROJECTS.join(", ")
+    )));
+    layout.assert_wraps(projects);
+    layout.assert_inside(projects, footer);
+    layout.assert_inside(footer, "id:machines-detail-pane");
+    let toggle = "id:machine-settings-toggle";
+    layout.assert_inside(toggle, footer);
+    layout.assert_one_line("id:machine-settings-toggle >> text:Close settings");
+    assert!(layout.edges(toggle).right <= layout.edges(projects).left);
+}
+
+/// The catch-up banner's list of what changed wraps a long change beside its bullet inside the
+/// banner in a window 1100 points wide, instead of running past its edge (BRUK-242).
+#[test]
+fn the_catch_up_banners_long_changes_wrap_inside_it() {
+    use nsh_core::prelude::{Size, px};
+
+    factory_flags::testing::enable(Flag::Machines);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press("Machines").unwrap();
+    app.wait_for(DEMO_FLEET_SUBTITLE).unwrap();
+    app.press("id:machine-banner-show-changes").unwrap();
+    app.wait_for("Hide Changes").unwrap();
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+
+    let changes = "id:machine-catch-up-changes";
+    layout.assert_inside(changes, "id:machines-detail-pane");
+    for index in 0..4 {
+        let change = format!("id:machine-catch-up-change-{index}");
+        layout.assert_inside(&change, changes);
+    }
+    layout.assert_wraps("id:machine-catch-up-change-1");
+}
