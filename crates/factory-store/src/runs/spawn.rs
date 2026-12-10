@@ -1693,4 +1693,132 @@ steps:
             }
         }
     }
+
+    /// Approving a review that was already approved, as a press on its Approve still on screen
+    /// would once the Inbox has moved on to another run's, does nothing: from the Inbox or from
+    /// its run's view, it answers neither review again, and the other run's gate still waits for
+    /// its own (BRUK-261).
+    #[test]
+    fn approving_a_review_again_leaves_the_other_runs_gate_waiting() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let project = ProjectDatabase::open(&db_path)
+            .unwrap()
+            .register_project("Reviews", root.clone(), "main", "")
+            .unwrap();
+        let state = state_for(&db_path);
+        let next = |events: &std::sync::mpsc::Receiver<RunnerEvent>| {
+            events
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+        };
+        let finished = |events: &std::sync::mpsc::Receiver<RunnerEvent>| loop {
+            if let RunnerEvent::RunFinished { status, .. } = next(events) {
+                break status;
+            }
+        };
+        // Two runs of one workflow wait at their gates, each with its review in the Inbox.
+        let mut runs = Vec::new();
+        for run_number in [1, 2] {
+            let run_id = format!("approved-again-{run_number}");
+            let request = run_request(
+                &state.core,
+                &state.settings,
+                &state.secrets,
+                &project,
+                BrukCatalog::load_for_project(&root),
+                workflow_from(
+                    "id: wf
+name: Reviews
+steps:
+  - {kind: approval_gate, id: review, name: Review}
+",
+                ),
+                &RunStart::again(BTreeMap::new(), None, None, "Review"),
+                run_id.clone(),
+                run_number,
+            );
+            let (control, events) = spawn_workflow_run(request);
+            let item = loop {
+                let event = next(&events);
+                if let Some(gate) = ReviewGate::from_event(&event) {
+                    break gate.attention_request("Reviews", "Reviews", run_number);
+                }
+                assert!(
+                    !matches!(event, RunnerEvent::RunFinished { .. }),
+                    "{event:?}"
+                );
+            };
+            let gate_id = item.id.clone();
+            runner_registry().lock().unwrap().gates_by_id.insert(
+                gate_id.clone(),
+                PendingGate {
+                    run_id,
+                    control,
+                    kind: GateKind::Review,
+                },
+            );
+            inbox().update(|s| s.inbox.pending.insert(0, item));
+            runs.push((gate_id, events));
+        }
+        let (second, second_events) = runs.pop().unwrap();
+        let (first, first_events) = runs.pop().unwrap();
+        let answered = || {
+            inbox().with_untracked(|s| {
+                s.inbox
+                    .answered_today
+                    .iter()
+                    .map(|item| item.id.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        // What Approve in the Inbox does to the review `gate_id` and its run's gate, but close
+        // the review's notification, which needs the app's executor.
+        let approve = |gate_id: &str| {
+            inbox().update(|s| {
+                assert!(s.inbox.approve_review(gate_id, None).is_some());
+                s.sync_inbox_selection_and_drafts();
+            });
+            assert!(resolve_runner_gate_by_id(
+                gate_id,
+                GateDecision::Approve { note: None }
+            ));
+        };
+
+        // Approving the first run's review finishes that run, and the Inbox moves on to the
+        // second run's.
+        crate::inbox_select_request(&first);
+        approve(&first);
+        assert_eq!(finished(&first_events), RunExecutionState::Succeeded);
+        assert_eq!(answered(), std::slice::from_ref(&first));
+        assert_eq!(crate::inbox_selected_id().as_ref(), Some(&second));
+
+        // Approving it again, from the Inbox or from its run's view, changes nothing.
+        crate::inbox_select_request(&first);
+        crate::inbox_approve_review();
+        crate::runs::view::approve_run_review_gate("approved-again-1", 1, 0, false, false);
+        assert!(!resolve_runner_gate_by_id(
+            &first,
+            GateDecision::Approve { note: None }
+        ));
+        assert_eq!(answered(), std::slice::from_ref(&first), "answered once");
+        assert!(inbox().with_untracked(|s| s.inbox.pending_by_id(&second).is_some()));
+        assert_eq!(
+            runner_registry()
+                .lock()
+                .unwrap()
+                .review_gate_for("approved-again-2", 0),
+            Some(second.clone()),
+            "the second run still waits at its gate"
+        );
+
+        // The second run's gate, which nothing decided, takes its own approval.
+        approve(&second);
+        assert_eq!(answered(), [second, first]);
+        assert_eq!(finished(&second_events), RunExecutionState::Succeeded);
+    }
 }

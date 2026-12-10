@@ -5962,12 +5962,30 @@ fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
         })
     };
 
-    // Approving one run's gate finishes that run only, and the other run's gate still works.
+    // Both gates are named "Final approval" and offer the same Approve, whichever run's they are,
+    // so the run number in an item's breadcrumb, on its row and over the item shown, says whose
+    // it is.
+    let gate_of_run =
+        |run: u32| format!("text:runner-repo › Shell And Approve › run #{run} · This Mac");
+    let shown_gate_of_run = |run: u32| format!("id:inbox-detail-pane >> {}", gate_of_run(run));
+
+    // Approving one run's gate finishes that run only, and the other run's gate still works. The
+    // first run's gate waited first, so it's the one the Inbox shows.
     app.press("id:sidebar-inbox-btn").unwrap();
-    app.wait_for("Final approval").unwrap();
+    app.wait_for(&gate_of_run(2)).unwrap();
+    app.wait_for(&shown_gate_of_run(1)).unwrap();
     app.press("id:inbox-approve-review").unwrap();
-    assert_eq!(finished_runs(&mut app, 1).len(), 1);
-    app.wait_for("Final approval").unwrap();
+    let runs = finished_runs(&mut app, 1);
+    assert_eq!(runs.iter().map(|r| r.run_number).collect::<Vec<_>>(), [1]);
+    // Its gate leaves the Inbox, which shows the second run's in its place. The first run is
+    // saved as its end lands, before what that end changes is drawn, and it draws the Inbox
+    // again, Approve with it: a press then would go to an Approve that has just gone, so the
+    // test waits for the end to land on the status line too.
+    app.wait_for_gone(&gate_of_run(1), std::time::Duration::from_secs(10))
+        .unwrap();
+    app.wait_for(&shown_gate_of_run(2)).unwrap();
+    app.wait_for("Completed 'Shell And Approve' (2 steps)")
+        .unwrap();
     app.press("id:inbox-approve-review").unwrap();
     let runs = finished_runs(&mut app, 2);
 
