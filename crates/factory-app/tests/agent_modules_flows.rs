@@ -1111,25 +1111,22 @@ fn add_agents(db_path: &Path, agents: &[AgentProviderId]) {
 }
 
 /// Starts the app at `db_path` with Claude on its agent list.
-fn start_with_claude(db_path: PathBuf) -> Headless {
+fn start_with_claude(db_path: PathBuf) -> App {
     add_agents(&db_path, &[AgentProviderId::from_static("claude")]);
     start_with_db(db_path)
 }
 
 /// Opens Preferences on Claude's page, the only agent on the list.
-fn open_module_page(db_path: PathBuf) -> Headless {
+fn open_module_page(db_path: PathBuf) -> App {
     let mut app = start_with_claude(db_path);
     app.press_key("mod+,").unwrap();
     app.wait_for_within("id:prefs-claude-module-install", WAIT)
         .unwrap();
-    // Claude is checked at launch; let what that and reading the page find redraw it before
-    // anything is pressed (see `select_provider`).
-    settle_background_jobs(&mut app);
     app
 }
 
 /// Links the repository at `repo_dir` as the project `name`, and opens its chats.
-fn open_chats_for(app: &mut Headless, name: &str, repo_dir: &Path) {
+fn open_chats_for(app: &mut App, name: &str, repo_dir: &Path) {
     app.press("id:dashboard-empty-register-project").unwrap();
     app.wait_for("Add a project").unwrap();
     app.press("id:register-mode-link").unwrap();
@@ -1185,21 +1182,16 @@ fn add_origin(dir: &Path, origin: &Path) {
 
 /// Presses `selector` once it shows and what the app's background jobs found has been drawn,
 /// and waits for `then` to show. Never while the fake holds a status check (see
-/// `settle_background_jobs`): press it directly then.
-fn press_for(app: &mut Headless, selector: &str, then: &str) {
+/// `App::settle_background_jobs`): press it with `press_now` then.
+fn press_for(app: &mut App, selector: &str, then: &str) {
     app.wait_for_within(selector, WAIT).unwrap();
-    settle_background_jobs(app);
     app.press(selector).unwrap();
     app.wait_for_within(then, WAIT).unwrap();
 }
 
 /// Waits until `done` holds, applying what the app draws between looks.
-fn wait_until(app: &mut Headless, what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !done() {
-        assert!(Instant::now() < deadline, "{what} never happened");
-        app.next_change(LOOK).unwrap();
-    }
+fn wait_until(app: &mut App, what: &str, mut done: impl FnMut() -> bool) {
+    app.poll_until(what, WAIT, |_| done()).unwrap();
 }
 
 /// What Preferences has saved about the last check of Claude's module.
@@ -1237,7 +1229,7 @@ fn ready_as(account: &str) -> AgentModuleCheck {
     }
 }
 
-fn wait_for_saved(app: &mut Headless, fake: &Fake, field: &str, expected: Value) {
+fn wait_for_saved(app: &mut App, fake: &Fake, field: &str, expected: Value) {
     let deadline = Instant::now() + WAIT;
     loop {
         if fake.saved().get(field) == Some(&expected) {
@@ -1245,8 +1237,11 @@ fn wait_for_saved(app: &mut Headless, fake: &Fake, field: &str, expected: Value)
         }
         assert!(
             Instant::now() < deadline,
-            "{field} was never saved as {expected}: {:?}",
-            fake.saved()
+            "{}",
+            app.explained(format!(
+                "{field} was never saved as {expected}: {:?}",
+                fake.saved()
+            ))
         );
         app.next_change(LOOK).unwrap();
     }
@@ -1383,7 +1378,6 @@ fn a_saved_value_the_agent_no_longer_offers_doesnt_stop_the_page_saving() {
     app.press("id:prefs-claude-setting-action-redetect")
         .unwrap();
     app.wait_for_within(HINT, WAIT).unwrap();
-    settle_background_jobs(&mut app);
 
     // Another field saves, and the level stays.
     app.press("role:button[Fast mode]").unwrap();
@@ -1454,8 +1448,6 @@ fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
         .unwrap();
     app.wait_for_within("Max", WAIT).unwrap();
     app.wait_for_within("Ready", WAIT).unwrap();
-    // Let the status read after signing in land before pressing anything.
-    settle_background_jobs(&mut app);
 
     // Signing out says what it does to a linked login, and asks first.
     assert!(
@@ -1579,8 +1571,6 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
     fake.state().finish_install = true;
     app.wait_for_within("Claude 1.2.0 is installed.", WAIT)
         .unwrap();
-    // An install reads the status again afterwards; let it land before pressing anything.
-    settle_background_jobs(&mut app);
 
     // Updates: checked, offered, kept back while pinned, and rolled back.
     press_for(
@@ -1590,7 +1580,6 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
     );
     app.wait_for_within("id:prefs-claude-module-update", WAIT)
         .unwrap();
-    settle_background_jobs(&mut app);
     press_for(
         &mut app,
         "id:prefs-claude-module-pin",
@@ -1610,7 +1599,6 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
     fake.state().finish_install = true;
     app.wait_for_within("Claude 1.3.0 is installed.", WAIT)
         .unwrap();
-    settle_background_jobs(&mut app);
 
     press_for(
         &mut app,
@@ -1632,7 +1620,6 @@ fn checking_again_says_what_the_module_found_and_saves_it() {
     let db_path = temp.path().join("factory.db");
     let mut app = open_module_page(db_path.clone());
     app.wait_for_within("Not signed in", WAIT).unwrap();
-    settle_background_jobs(&mut app);
 
     press_for(
         &mut app,
@@ -1669,7 +1656,8 @@ fn an_older_status_answer_doesnt_replace_a_newer_one() {
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
     app.wait_for_within("Not signed in", WAIT).unwrap();
-    settle_background_jobs(&mut app);
+    // The checks opening the page started land first, so the one the fake holds is Check Again's.
+    app.settle_background_jobs().unwrap();
 
     // A check that finds the agent signed out answers slowly...
     fake.state().hold_next_status = true;
@@ -1677,16 +1665,17 @@ fn an_older_status_answer_doesnt_replace_a_newer_one() {
     app.wait_for_within("Checking\u{2026}", WAIT).unwrap();
     wait_until(&mut app, "the slow check starting", || fake.state().holding);
 
-    // ...and is overtaken by one that finds it signed in.
+    // ...and is overtaken by one that finds it signed in. The fake holds the slow one, which a
+    // press would wait for.
     fake.state().account = Some("me@example.com".to_owned());
-    app.press(CHECK).unwrap();
+    app.press_now(CHECK).unwrap();
     app.wait_for_within("Verified Claude 1.2.0, signed in as me@example.com.", WAIT)
         .unwrap();
     app.wait_for_within("Ready", WAIT).unwrap();
 
     // The slow answer lands last and is dropped.
     fake.state().release_status = true;
-    settle_background_jobs(&mut app);
+    app.settle_background_jobs().unwrap();
     assert!(!fake.state().holding);
     assert!(app.shows("Ready"));
     assert!(app.shows("Verified Claude 1.2.0, signed in as me@example.com."));
@@ -1706,12 +1695,12 @@ fn a_page_opened_during_the_launch_check_doesnt_check_the_agent_again() {
         fake.state().holding
     });
 
-    app.press_key("mod+,").unwrap();
+    // The fake holds the check, which a key pressed would wait for.
+    app.press_key_now("mod+,").unwrap();
     app.wait_for_within("A fake Claude for UI tests.", WAIT)
         .unwrap();
     app.wait_for_within("Checking\u{2026}", WAIT).unwrap();
     fake.state().release_status = true;
-    settle_background_jobs(&mut app);
     app.wait_for_within("Ready", WAIT).unwrap();
     assert_eq!(fake.state().status_calls, 1);
 
@@ -1780,7 +1769,6 @@ fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
     wait_until(&mut app, "checking again after installing", || {
         fake.state().status_calls > calls && saved_check(&db_path) == Some(signed_out.clone())
     });
-    settle_background_jobs(&mut app);
 
     let calls = fake.state().status_calls;
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
@@ -1793,7 +1781,6 @@ fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
     wait_until(&mut app, "checking again after signing in", || {
         fake.state().status_calls > calls && saved_check(&db_path) == Some(ready_as("API key user"))
     });
-    settle_background_jobs(&mut app);
 
     let calls = fake.state().status_calls;
     press_for(
@@ -1813,7 +1800,7 @@ fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
 const REMOVAL_NOTE: &str = "The API key Bruk keeps for Claude is deleted from the Keychain.";
 
 /// Signs Claude in on its open page with an API key, which its module keeps.
-fn sign_in_with_key(app: &mut Headless, fake: &Fake) {
+fn sign_in_with_key(app: &mut App, fake: &Fake) {
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
@@ -1822,13 +1809,11 @@ fn sign_in_with_key(app: &mut Headless, fake: &Fake) {
     app.wait_for_within("Signed in to Claude as API key user.", WAIT)
         .unwrap();
     assert_eq!(fake.kept_key().as_deref(), Some("sk-test-123"));
-    // Let the status read after signing in land before pressing anything.
-    settle_background_jobs(app);
 }
 
 /// Adds Claude again from an empty Settings › Providers and waits for its page to say it isn't
 /// signed in.
-fn add_claude_again(app: &mut Headless) {
+fn add_claude_again(app: &mut App) {
     app.wait_for_within("No agents yet", WAIT).unwrap();
     app.press("role:button[Add Account]").unwrap();
     app.wait_for_within("role:button[Add Claude]", WAIT)
@@ -2774,6 +2759,9 @@ fn a_chat_the_claude_cli_started_starts_a_new_conversation() {
         app.press("id:chat-send-btn").unwrap();
         app.wait_for_within("Reply to: Where is auth handled", WAIT)
             .unwrap();
+        // The turn's end lands after its reply, and the chat is saved as done with it only then;
+        // Send is back once it has.
+        app.wait_for_within("id:chat-send-btn", WAIT).unwrap();
     }
 
     // Saved as a chat the Claude CLI ran, before Bruk ran agents through their modules.
@@ -3327,7 +3315,7 @@ fn pruning_leaves_a_chat_worktree_on_another_branch_alone_and_says_why() {
 /// disabled while it reads). Each read redraws the drawer when it starts and when it ends, and
 /// a press that lands on a view as it's redrawn is lost.
 #[cfg(unix)]
-fn wait_for_chat_git_status(app: &mut Headless) {
+fn wait_for_chat_git_status(app: &mut App) {
     app.wait_until(
         "the chat's git status to load",
         Duration::from_secs(5),
@@ -3844,12 +3832,8 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
 }
 
 /// Waits until what `app` shows passes `shown`, applying what the app draws between looks.
-fn wait_for_screen(app: &mut Headless, what: &str, shown: impl Fn(&Headless) -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !shown(app) {
-        assert!(Instant::now() < deadline, "{what} never happened");
-        app.next_change(LOOK).unwrap();
-    }
+fn wait_for_screen(app: &mut App, what: &str, shown: impl Fn(&Headless) -> bool) {
+    app.poll_until(what, WAIT, shown).unwrap();
 }
 
 /// The data centers whose choices the open pop-up lists.
@@ -3919,11 +3903,9 @@ fn a_long_pop_up_narrows_its_choices_to_what_is_typed() {
     app.press("id:prefs-tab-modules").unwrap();
     app.wait_for_within("id:prefs-module-row-acme-webhook", WAIT)
         .unwrap();
-    settle_background_jobs(&mut app);
     app.press("id:prefs-module-row-acme-webhook").unwrap();
     app.wait_for_within("id:prefs-module-acme-webhook-setting-section-hook", WAIT)
         .unwrap();
-    settle_background_jobs(&mut app);
 
     // Two regions are listed as they are, with no box to filter them.
     press_for(&mut app, REGION, &option("region", "us"));
@@ -4119,7 +4101,7 @@ fn project_settings_leaves_out_an_agent_whose_module_is_turned_off() {
 
 /// Turns the fake module standing in for the agent `id` called `name` on or off in Settings ›
 /// Modules, then closes Preferences.
-fn switch_agent_module(app: &mut Headless, id: &str, name: &str, on: bool) {
+fn switch_agent_module(app: &mut App, id: &str, name: &str, on: bool) {
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-tab-modules").unwrap();
     app.press("id:prefs-tab-modules").unwrap();
@@ -4229,7 +4211,7 @@ fn only_chat_id(db_path: &Path) -> String {
 
 /// Sends `text` in the open chat, and waits until `fake` has had `prompts` prompts and the
 /// reply has ended.
-fn send_and_wait(app: &mut Headless, fake: &Fake, text: &str, prompts: usize) {
+fn send_and_wait(app: &mut App, fake: &Fake, text: &str, prompts: usize) {
     app.wait_for_within("id:chat-composer-input", WAIT).unwrap();
     app.type_text("id:chat-composer-input", text).unwrap();
     app.press("id:chat-send-btn").unwrap();
@@ -4243,7 +4225,7 @@ fn send_and_wait(app: &mut Headless, fake: &Fake, text: &str, prompts: usize) {
 /// Waits until the open chat `chat_id` shows `label` ("Frozen", "Needs sign-in") in its header
 /// and its chat list row, with a banner saying `message` in place of its composer, and its
 /// transcript still there.
-fn wait_locked(app: &mut Headless, chat_id: &str, label: &str, message: &str) {
+fn wait_locked(app: &mut App, chat_id: &str, label: &str, message: &str) {
     app.wait_for_within(message, WAIT).unwrap();
     let screen = app.screen();
     assert!(screen.matches("id:chat-locked-banner").unwrap());
@@ -4265,7 +4247,7 @@ fn wait_locked(app: &mut Headless, chat_id: &str, label: &str, message: &str) {
 
 /// Waits until the open chat `chat_id` takes messages again, marked neither in its header nor
 /// in the chat list.
-fn wait_unlocked(app: &mut Headless, chat_id: &str) {
+fn wait_unlocked(app: &mut App, chat_id: &str) {
     app.wait_for_within("id:chat-composer-input", WAIT).unwrap();
     app.wait_for_gone("id:chat-locked-banner", WAIT).unwrap();
     let screen = app.screen();
@@ -4279,22 +4261,19 @@ fn wait_unlocked(app: &mut Headless, chat_id: &str) {
 
 /// Checks Claude again from its page in Settings › Providers until the page says `found`, then
 /// closes Preferences.
-fn check_claude_again(app: &mut Headless, found: &str) {
+fn check_claude_again(app: &mut App, found: &str) {
     app.press_key("mod+,").unwrap();
     app.wait_for_within(CHECK, WAIT).unwrap();
-    // Claude is checked as its page opens; let that land before Check Again is pressed.
-    settle_background_jobs(app);
     press_for(app, CHECK, found);
     app.press_window_close("preferences").unwrap();
 }
 
 /// Signs Claude out on its page in Settings › Providers, waits until the check after it is saved,
 /// and closes Preferences.
-fn sign_claude_out(app: &mut Headless, db_path: &Path) {
+fn sign_claude_out(app: &mut App, db_path: &Path) {
     app.press_key("mod+,").unwrap();
     app.wait_for_within("id:prefs-claude-module-sign-out", WAIT)
         .unwrap();
-    settle_background_jobs(app);
     press_for(
         app,
         "id:prefs-claude-module-sign-out",
@@ -4388,7 +4367,6 @@ fn a_chat_freezes_while_its_agent_is_removed_and_goes_on_once_its_added_again() 
 
     app.press_key("mod+,").unwrap();
     app.wait_for_within("id:prefs-claude-remove", WAIT).unwrap();
-    settle_background_jobs(&mut app);
     press_for(
         &mut app,
         "id:prefs-claude-remove",
@@ -4501,7 +4479,6 @@ fn a_chat_needs_sign_in_while_its_agent_is_signed_out_and_goes_on_once_its_signe
     app.press("id:chat-locked-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -4615,8 +4592,9 @@ fn a_chat_turn_that_finds_its_agent_signed_out_freezes_it_and_holds_back_its_wor
         saved_check(&db_path),
         Some(AgentModuleCheck::SignedOut { version, .. }) if version == "1.2.0"
     ));
-    // A workflow with a Claude step is held back too.
-    app.press("id:sidebar-workflows-1").unwrap();
+    // A workflow with a Claude step is held back too. The fake holds the check, which a press
+    // would wait for.
+    app.press_now("id:sidebar-workflows-1").unwrap();
     app.wait_for_within("id:wfo-row-review-it-held", WAIT)
         .unwrap();
     // The check finds it signed out as well.
@@ -4637,7 +4615,6 @@ fn a_chat_turn_that_finds_its_agent_signed_out_freezes_it_and_holds_back_its_wor
     app.press("id:chat-locked-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -4693,7 +4670,7 @@ fn write_mcp_workflow(repo_dir: &Path, id: &str) {
 }
 
 /// Links the repository at `repo_dir` as the project `name`.
-fn link_project(app: &mut Headless, name: &str, repo_dir: &Path) {
+fn link_project(app: &mut App, name: &str, repo_dir: &Path) {
     app.press("id:dashboard-empty-register-project").unwrap();
     app.wait_for("Add a project").unwrap();
     app.press("id:register-mode-link").unwrap();
@@ -4706,7 +4683,7 @@ fn link_project(app: &mut Headless, name: &str, repo_dir: &Path) {
 }
 
 /// Starts a run of the workflow `id` with Run… on the Workflows page, which opens the run view.
-fn start_run(app: &mut Headless, id: &str) {
+fn start_run(app: &mut App, id: &str) {
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for_within(&format!("id:wfo-row-{id}"), WAIT)
         .unwrap();
@@ -4718,7 +4695,7 @@ fn start_run(app: &mut Headless, id: &str) {
 
 /// Waits until the run view shows its run held as `state` ("Frozen", "Needs sign-in"), saying
 /// `message`, with its pill saying `pill` and no way to steer it.
-fn wait_held(app: &mut Headless, state: &str, message: &str, pill: &str) {
+fn wait_held(app: &mut App, state: &str, message: &str, pill: &str) {
     app.wait_for_within(message, WAIT).unwrap();
     let screen = app.screen();
     assert!(
@@ -4732,15 +4709,13 @@ fn wait_held(app: &mut Headless, state: &str, message: &str, pill: &str) {
 
 /// Waits until the held run the run view shows can go on, then resumes it and waits until it has
 /// finished all `steps` steps.
-fn resume_and_finish(app: &mut Headless, message: &str, workflow: &str, steps: usize) {
+fn resume_and_finish(app: &mut App, message: &str, workflow: &str, steps: usize) {
     app.wait_for_within(message, WAIT).unwrap();
     assert!(app.screen().matches("id:wf-held-restart-fresh").unwrap());
     // Turning an agent's module back on, or signing the agent in, checks it again, and the check
     // can answer after the banner says the run can go on. Its answer draws the run view again,
     // Resume with it, though the banner says the same, so a press as it landed went to a Resume
-    // that had just gone. Let it land before pressing, until the wrapper from BRUK-253 waits
-    // before every press.
-    settle_background_jobs(app);
+    // that had just gone. The press waits for it to land.
     app.press("id:wf-held-resume").unwrap();
     app.wait_for_within(&format!("Completed '{workflow}' ({steps} steps)"), WAIT)
         .unwrap();
@@ -4838,16 +4813,13 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
     link_project(&mut app, "held-midway", &repo_dir);
     // The module host starting, and Claude's check at launch once it has, can land as the
     // Workflows page opens, each drawing it again, so a press as one landed went to a row or a
-    // Run… that had just gone. Let them land before starting the run.
-    settle_background_jobs(&mut app);
-
+    // Run… that had just gone. The presses that start the run wait for them to land.
     start_run(&mut app, "review-it");
     app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
     switch_agent_module(&mut app, "claude", "Claude", false);
     // Opening Settings checks Claude again, and the check can answer once the module is off and
-    // Settings has closed. Its answer draws the run view again, Approve with it, so let it land
-    // before approving.
-    settle_background_jobs(&mut app);
+    // Settings has closed. Its answer draws the run view again, Approve with it, which the press
+    // waits for.
     app.press("id:wf-approve-gate-btn").unwrap();
     wait_held(
         &mut app,
@@ -5058,7 +5030,6 @@ fn a_run_needs_sign_in_before_a_step_whose_agent_is_signed_out_and_goes_on_once_
     app.press("id:wf-held-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -5115,10 +5086,9 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
     );
     // Held, its view can be rebuilt from the events saved as it went (BRUK-165).
     assert_view_rebuilds_from_history(&db_path, &saved_run(&db_path, 1));
-    // The turn saved Claude as signed out at once and had it checked again. Let that check land,
-    // and the banner it redraws, before pressing Sign In: pressed meanwhile, the press can reach
-    // the button the redraw replaced, and Preferences never opens.
-    settle_background_jobs(&mut app);
+    // The turn saved Claude as signed out at once and had it checked again. The press on Sign In
+    // waits for that check to land, and the banner it redraws: pressed meanwhile, it could reach
+    // the button the redraw replaced, and Preferences would never open.
     assert!(matches!(
         saved_check(&db_path),
         Some(AgentModuleCheck::SignedOut { .. })
@@ -5128,7 +5098,6 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
     app.press("id:wf-held-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -5153,7 +5122,7 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
 /// Starts the project `name` at `repo_dir` with Claude checked and ready, and two workflows with a
 /// Claude step: `review-it`, which waits at a gate first, and `check-it`, which doesn't. Starts a
 /// run of `review-it`, run #1, and leaves it waiting at its gate.
-fn start_run_at_gate(fake: &Fake, db_path: &Path, name: &str, repo_dir: &Path) -> Headless {
+fn start_run_at_gate(fake: &Fake, db_path: &Path, name: &str, repo_dir: &Path) -> App {
     write_held_workflow(repo_dir, "review-it", true, None);
     write_held_workflow(repo_dir, "check-it", false, None);
     let mut app = start_with_claude(db_path.to_path_buf());
@@ -5169,7 +5138,7 @@ fn start_run_at_gate(fake: &Fake, db_path: &Path, name: &str, repo_dir: &Path) -
 
 /// Starts a run of `check-it`, run #2, whose Claude step finds Claude signed out, and waits until
 /// it is held at that step.
-fn start_run_that_finds_claude_signed_out(app: &mut Headless) {
+fn start_run_that_finds_claude_signed_out(app: &mut App) {
     start_run(app, "check-it");
     wait_held(
         app,
@@ -5180,9 +5149,8 @@ fn start_run_that_finds_claude_signed_out(app: &mut Headless) {
 }
 
 /// Approves run #1's gate, Check, from the Inbox.
-fn approve_check_in_inbox(app: &mut Headless) {
+fn approve_check_in_inbox(app: &mut App) {
     app.press("id:sidebar-inbox-btn").unwrap();
-    // Pressed directly: a test may hold Claude's check meanwhile.
     app.wait_for_within("label:Select Check", WAIT).unwrap();
     app.press("label:Select Check").unwrap();
     app.wait_for_within("id:inbox-approve-review", WAIT)
@@ -5191,7 +5159,7 @@ fn approve_check_in_inbox(app: &mut Headless) {
 }
 
 /// Opens held run #`number` from its Inbox item.
-fn open_held_run_from_inbox(app: &mut Headless, number: u32) {
+fn open_held_run_from_inbox(app: &mut App, number: u32) {
     app.press("id:sidebar-inbox-btn").unwrap();
     press_for(
         app,
@@ -5229,8 +5197,8 @@ fn a_sign_out_the_check_overturns_holds_only_the_run_whose_step_found_it() {
     ));
 
     // Run #1 isn't held for it: approved, it runs its Claude step and finishes before the check
-    // answers.
-    approve_check_in_inbox(&mut app);
+    // answers. The fake holds the check, which the presses would wait for.
+    app.act_now(approve_check_in_inbox);
     app.wait_for_within("Completed 'review-it' (4 steps)", WAIT)
         .unwrap();
     assert!(fake.state().holding, "the check hasn't answered yet");
@@ -5299,7 +5267,6 @@ fn a_sign_out_the_check_confirms_holds_other_runs_before_their_next_step_until_s
     app.press("id:wf-held-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -5380,9 +5347,8 @@ fn a_cloud_sign_out_the_check_cant_verify_holds_the_run_until_retry_step() {
     app.wait_for_within(&refused, WAIT).unwrap();
     // Opening the run checks Claude again, as its sign-out comes from the last check. The check's
     // answer draws the run view again, its banner and Retry Step with it, though the sign-out
-    // stands, so a press as it landed went to a Retry Step that had just gone. Let the check land
-    // before pressing, until the wrapper from BRUK-253 waits before every press.
-    settle_background_jobs(&mut app);
+    // stands, so a press as it landed went to a Retry Step that had just gone. The press waits for
+    // the check to land.
 
     // Retry Step tries Claude again, and the run finishes. Should it not, what the fake was sent
     // and what was saved tell a Retry Step that held the run again from one that never ran.
@@ -5440,6 +5406,20 @@ fn a_cloud_sign_out_the_check_cant_verify_freezes_the_chat_until_try_again() {
     );
     assert!(!app.screen().matches("id:chat-locked-open-agent").unwrap());
 
+    // The banner shows once the turn finds the sign-in refused, and the turn's end lands after it.
+    // Try Again sends the last message again only once the turn has failed: pressed before, it
+    // only takes the banner away.
+    wait_until(&mut app, "the turn failing", || {
+        factory_store::flush_chat_saves();
+        ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_chat_sessions()
+            .unwrap()
+            .iter()
+            .any(|chat| {
+                chat.id == chat_id && chat.status == factory_core::ChatSessionStatus::Failed
+            })
+    });
     app.press("id:chat-locked-try-again").unwrap();
     wait_until(&mut app, "the last message sent again", || {
         let sent = fake.prompt_texts();
@@ -5663,7 +5643,7 @@ fn add_intake_project(db_path: &Path, name: &str, repo_dir: &Path, workflow: &st
 }
 
 /// Opens the work queue of the first project and syncs its issues, which brings in #7.
-fn sync_intake(app: &mut Headless) {
+fn sync_intake(app: &mut App) {
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for_within("id:wq-header-sync", WAIT).unwrap();
     app.press("id:wq-header-sync").unwrap();
@@ -5673,7 +5653,7 @@ fn sync_intake(app: &mut Headless) {
 /// Waits until issue #7 waits in Ready for agents, held back as `state` ("Frozen", "Needs
 /// sign-in"), its inspector saying `message` and that it starts by itself, with Start Now
 /// unavailable and no run started for it.
-fn wait_held_back(app: &mut Headless, db_path: &Path, fake: &Fake, state: &str, message: &str) {
+fn wait_held_back(app: &mut App, db_path: &Path, fake: &Fake, state: &str, message: &str) {
     app.press("id:wq-card-7").unwrap();
     app.wait_for_within(message, WAIT).unwrap();
     let screen = app.screen();
@@ -5706,7 +5686,7 @@ fn wait_held_back(app: &mut Headless, db_path: &Path, fake: &Fake, state: &str, 
 
 /// Waits until issue #7 has started by itself and its run has finished, with Claude asked to
 /// review what the first step printed.
-fn wait_started_by_itself(app: &mut Headless, db_path: &Path, fake: &Fake) {
+fn wait_started_by_itself(app: &mut App, db_path: &Path, fake: &Fake) {
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for_within("Run #1 succeeded", WAIT).unwrap();
     assert!(!app.screen().matches("id:wq-card-7-held").unwrap());
@@ -5984,7 +5964,6 @@ fn an_issue_for_a_workflow_whose_agent_is_signed_out_waits_until_its_signed_in()
     app.press("id:wq-inspector-held-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
-    settle_background_jobs(&mut app);
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
         .unwrap();
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
@@ -5995,7 +5974,7 @@ fn an_issue_for_a_workflow_whose_agent_is_signed_out_waits_until_its_signed_in()
 }
 
 /// Picks Fake Model 9, the model Claude's module lists, for the open new chat, which is Claude's.
-fn pick_fake_model_9(app: &mut Headless) {
+fn pick_fake_model_9(app: &mut App) {
     app.wait_for_within("id:chat-new-provider-claude", WAIT)
         .unwrap();
     press_for(app, "id:chat-new-model", "role:option[Fake Model 9]");
@@ -6394,7 +6373,7 @@ fn write_delegate_workflow(repo_dir: &Path) {
 }
 
 /// Has the open project ask about hosts it doesn't trust (Project Settings › Agents & limits).
-fn ask_about_untrusted_hosts(app: &mut Headless) {
+fn ask_about_untrusted_hosts(app: &mut App) {
     app.press_key("mod+shift+,").unwrap();
     press_for(app, "id:ps-tab-agents-limits", "Network & sandbox escapes");
     app.press("id:ps-network-requests-ask").unwrap();
@@ -6489,7 +6468,7 @@ fn lead_and_helper(turn: &Turn<'_>) -> PromptOutcome {
 /// is let go by answering its question. Answered sooner, both parts could be done by the time
 /// Lead's wait call gets to Bruk (its thread is slow on a busy machine), and that wait would
 /// return both reports, with nothing still running.
-fn wait_for_first_wait(app: &mut Headless, fake: &Fake) {
+fn wait_for_first_wait(app: &mut App, fake: &Fake) {
     wait_until(app, "Lead's first wait to return", || {
         !fake.state().waits.is_empty()
     });
@@ -7419,7 +7398,7 @@ fn save_chats(db_path: &Path, name: &str, repo_dir: &Path, chats: Vec<SavedChat>
 }
 
 /// Opens the chats of the app's only project, and in them the chat `id`, titled `title`.
-fn open_saved_chat(app: &mut Headless, id: &str, title: &str) {
+fn open_saved_chat(app: &mut App, id: &str, title: &str) {
     app.press("id:sidebar-chats-1").unwrap();
     let row = format!("id:chat-row-{id}");
     app.wait_for_within(&row, WAIT).unwrap();
@@ -7799,7 +7778,7 @@ fn the_reset_message_wraps_beside_reset_at_the_minimum_width() {
     app.press("id:prefs-reset-defaults").unwrap();
     let message = format!("Restored default settings. {REMOVAL_NOTE}");
     app.wait_for_within(&message, WAIT).unwrap();
-    settle_background_jobs(&mut app);
+    app.settle_background_jobs().unwrap();
     resize_settings(&mut app, 760.0);
     let layout = Layout::of(app.screen());
 
@@ -7839,6 +7818,10 @@ fn a_long_sign_in_link_is_cut_with_an_ellipsis_and_copied_whole() {
         "id:prefs-claude-module-sign-in-browser",
         "id:prefs-claude-module-sign-in-url",
     );
+    // The sign-in says it waits for the browser just after it gives the link, which draws the card
+    // again, Cancel with it.
+    app.wait_for_within("Waiting for the browser\u{2026}", WAIT)
+        .unwrap();
     let (progress, url) = (
         "id:prefs-claude-module-sign-in-progress",
         "id:prefs-claude-module-sign-in-url",
@@ -7934,7 +7917,7 @@ fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
     );
     let reading = format!("{header} >> {}", text_reading(NAME));
     app.wait_for_within(&reading, WAIT).unwrap();
-    settle_background_jobs(&mut app);
+    app.settle_background_jobs().unwrap();
     let layout = Layout::of(app.screen());
     layout.assert_inside(&reading, name);
 
@@ -7948,7 +7931,7 @@ fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
 }
 
 /// Waits for each view of `readings` to hold a text that reads its text.
-fn wait_for_readings(app: &mut Headless, readings: &[(&str, &str)]) {
+fn wait_for_readings(app: &mut App, readings: &[(&str, &str)]) {
     for (view, reads) in readings {
         app.wait_for_within(&format!("{view} >> {}", text_reading(reads)), WAIT)
             .unwrap_or_else(|err| panic!("{view} never read {reads:?}: {err}"));
@@ -7967,7 +7950,9 @@ fn settings_shows_the_name_and_badge_a_module_gives_its_agent_once_it_names_it()
     let db_path = temp.path().join("factory.db");
     add_agents(&db_path, &[AgentProviderId::from_static("acme-sentinel")]);
     let mut app = start_with_db(db_path);
-    app.press_key("mod+,").unwrap();
+    // The fake holds the module host starting, which the steps would wait for, until it names the
+    // agent.
+    app.press_key_now("mod+,").unwrap();
     let (header, row_badge, page_badge, remove) = (
         "id:prefs-provider-group-acme-sentinel",
         "id:prefs-provider-row-acme-sentinel-badge",
@@ -7975,7 +7960,7 @@ fn settings_shows_the_name_and_badge_a_module_gives_its_agent_once_it_names_it()
         "id:prefs-acme-sentinel-remove",
     );
     app.wait_for_within(remove, WAIT).unwrap();
-    app.press(remove).unwrap();
+    app.press_now(remove).unwrap();
     wait_for_readings(
         &mut app,
         &[
@@ -8008,7 +7993,9 @@ fn new_chat_agent_tiles_show_the_name_and_badge_a_module_gives_its_agent_once_it
     std::fs::create_dir_all(&repo_dir).unwrap();
     add_agents(&db_path, &[AgentProviderId::from_static("acme-scout")]);
     let mut app = start_with_db(db_path);
-    open_chats_for(&mut app, "scout-repo", &repo_dir);
+    // The fake holds the module host starting, which the steps would wait for, until it names the
+    // agent.
+    app.act_now(|app| open_chats_for(app, "scout-repo", &repo_dir));
     let (tile, badge) = (
         "id:chat-new-provider-acme-scout",
         "id:chat-new-provider-acme-scout-badge",

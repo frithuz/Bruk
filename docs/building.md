@@ -127,6 +127,14 @@ tests, and in anything a test starts, never reads your global or system git conf
 needs a git setting sets it in its own repository. Headless tests don't start the system logger;
 run from a terminal with `RUST_LOG` set, the app also echoes matching log records to stderr.
 
+A UI test acts on the screen as its last look showed it, and the engine takes the step without
+answering, so a background job's answer that draws that part of the window again in between leaves
+the step on a view that has gone. The start helpers in `tests/common` give an `App` whose steps wait
+for the app's background jobs first, and whose failed waits say when the step before them went to
+a view that has gone. A test whose fake holds a job on purpose acts with the `_now` steps
+meanwhile. Runs, chat turns, installs and sign-ins aren't background jobs: a test waits for what
+they show.
+
 Workflow steps, chats and app flows are also tested end to end against Bruk's own agent module
 crates, loaded into a real module host with the fake ACP agent standing in for the agents they
 install: `factory_modules::testing`, behind `factory-modules`' `testing` feature, which the

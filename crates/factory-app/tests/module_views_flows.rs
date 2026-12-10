@@ -276,7 +276,7 @@ fn with_coverage_watch() -> (ModulesInPlace, Watch) {
 
 const CARD: &str = "id:module-view-acme-coverage-coverage";
 
-fn open_coverage(app: &mut nsh_testing::Headless) {
+fn open_coverage(app: &mut App) {
     app.press("id:module-status-acme-coverage-coverage")
         .unwrap();
     app.wait_for("Coverage of this run").unwrap();

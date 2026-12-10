@@ -12,7 +12,6 @@ use std::{path::Path, time::Duration};
 use factory_modules::testing::{BuiltinAgent, FakeTurnEnd, ModuleUnderTest};
 use factory_storage::ProjectDatabase;
 use factory_types::AgentProviderId;
-use nsh_testing::Headless;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -34,7 +33,7 @@ fn add_agent(db_path: &Path, agent: &AgentProviderId) {
 }
 
 /// Links the folder at `repo_dir` as the project `name`, and opens its chats.
-fn open_chats_for(app: &mut Headless, name: &str, repo_dir: &Path) {
+fn open_chats_for(app: &mut App, name: &str, repo_dir: &Path) {
     app.press("id:dashboard-empty-register-project").unwrap();
     app.wait_for("Add a project").unwrap();
     app.press("id:register-mode-link").unwrap();

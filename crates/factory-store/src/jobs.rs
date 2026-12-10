@@ -159,6 +159,16 @@ pub fn wait_for_background_jobs() {
     }
 }
 
+/// [`wait_for_background_jobs`], for `timeout` at most: false if a job was still running then,
+/// as one a test's fake holds until the test lets it go.
+pub fn wait_for_background_jobs_within(timeout: std::time::Duration) -> bool {
+    let (running, _) = BACKGROUND_JOBS
+        .idle
+        .wait_timeout_while(running_jobs(), timeout, |running| *running > 0)
+        .unwrap_or_else(PoisonError::into_inner);
+    *running == 0
+}
+
 /// The usual background job on a piece of state, run with [`run_in_background`]: `start` marks
 /// the job as running (a busy flag, a status line) and gives the work to do, or `None` to leave
 /// it (one is running already, say); `finish` clears what `start` set and applies the answer.

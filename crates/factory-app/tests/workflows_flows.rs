@@ -486,7 +486,7 @@ fn run_with_long_text() -> factory_core::WorkflowRunViewData {
 }
 
 /// Opens run #1 from the first project's Run history.
-fn open_first_run(app: &mut nsh_testing::Headless) {
+fn open_first_run(app: &mut App) {
     app.press("id:sidebar-run-history-1").unwrap();
     app.wait_for("id:runs-row-1").unwrap();
     app.press("id:runs-row-1").unwrap();
@@ -2108,7 +2108,6 @@ mod its_a_plan {
         settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
     };
     use factory_module_itsaplan::ItsAPlanModule;
-    use nsh_testing::Headless;
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
@@ -2530,7 +2529,7 @@ mod its_a_plan {
 
     /// Adds the app secret `name`, holding `value`, on Settings › Secrets, which shows, and
     /// returns its id, which secret pickers know it by.
-    fn add_app_secret(app: &mut Headless, db_path: &Path, name: &str, value: &str) -> String {
+    fn add_app_secret(app: &mut App, db_path: &Path, name: &str, value: &str) -> String {
         app.press("id:prefs-secrets-add-app-btn").unwrap();
         app.wait_for("id:prefs-secrets-app-name-input").unwrap();
         app.type_text("id:prefs-secrets-app-name-input", name)
@@ -2565,12 +2564,7 @@ mod its_a_plan {
 
     /// Adds the credential `name`, an API key holding `value`, on Settings › Secrets, which shows,
     /// and returns its id, which secret pickers know it by.
-    fn add_api_key_credential(
-        app: &mut Headless,
-        db_path: &Path,
-        name: &str,
-        value: &str,
-    ) -> String {
+    fn add_api_key_credential(app: &mut App, db_path: &Path, name: &str, value: &str) -> String {
         app.press("id:prefs-secrets-add-credential-btn").unwrap();
         app.wait_for("id:prefs-secrets-credential-name-input")
             .unwrap();
@@ -2600,7 +2594,7 @@ mod its_a_plan {
     }
 
     /// Whether any text on screen starts with `start`.
-    fn shows_starting(app: &mut Headless, start: &str) -> bool {
+    fn shows_starting(app: &mut App, start: &str) -> bool {
         app.screen()
             .texts()
             .iter()
@@ -2666,14 +2660,13 @@ mod its_a_plan {
         assert!(app.screen().shows("Issues from one It's a Plan project"));
         assert!(app.screen().shows("Module \u{b7} It's a Plan"));
         assert!(app.screen().matches("id:ps-update-link-pr").unwrap());
-        // GitHub's page reads itself first: a press while it's drawn again would be lost.
+        // GitHub's page reads itself first, and the press waits for it to be drawn again.
         app.wait_for_within("id:ps-source-setting-repository", WAIT)
             .unwrap();
-        settle_background_jobs(&mut app);
         app.press("id:ps-source-itsaplan").unwrap();
         app.wait_for_within("id:ps-source-setting-project", WAIT)
             .unwrap();
-        settle_background_jobs(&mut app);
+        app.settle_background_jobs().unwrap();
         assert!(!app.screen().matches("id:ps-update-link-pr").unwrap());
         // The pane has neither a server nor a key yet, so the page has none to fall back on.
         assert!(app.screen().shows(
@@ -2705,19 +2698,16 @@ mod its_a_plan {
         app.press("id:prefs-tab-modules").unwrap();
         app.wait_for_within("id:prefs-module-row-bruk-itsaplan", WAIT)
             .unwrap();
-        settle_background_jobs(&mut app);
         app.press("id:prefs-module-row-bruk-itsaplan").unwrap();
         app.wait_for_within(
             "id:prefs-module-bruk-itsaplan-setting-section-connection",
             WAIT,
         )
         .unwrap();
-        settle_background_jobs(&mut app);
         app.type_text("id:prefs-module-bruk-itsaplan-setting-server", SERVER)
             .unwrap();
         app.press("id:prefs-module-bruk-itsaplan-setting-server-save")
             .unwrap();
-        settle_background_jobs(&mut app);
         app.press("id:prefs-module-bruk-itsaplan-setting-api_key")
             .unwrap();
         let pick_pane_key =
@@ -2727,7 +2717,6 @@ mod its_a_plan {
         assert!(app.screen().shows("App secrets"));
         assert!(app.screen().shows("API keys"));
         app.press(&pick_pane_key).unwrap();
-        settle_background_jobs(&mut app);
         app.press("id:prefs-module-bruk-itsaplan-setting-action-test_connection")
             .unwrap();
         app.wait_for_within("Ada Lovelace (@ada)", WAIT).unwrap();
@@ -2761,7 +2750,6 @@ mod its_a_plan {
 
         // The project is picked from those the key can read and edit work items in, by name and
         // ref: not acme.OPS, whose work items it can only read.
-        settle_background_jobs(&mut app);
         app.press("id:ps-source-setting-project").unwrap();
         let pick_marketing = "id:ps-source-setting-project-option-acme.MKT";
         app.wait_for(pick_marketing).unwrap();
@@ -2777,8 +2765,9 @@ mod its_a_plan {
         app.wait_for_within("Marketing \u{b7} acme.MKT", WAIT)
             .unwrap();
 
-        // Test & Sync asks the pane's server with the pane's key, and syncs.
-        settle_background_jobs(&mut app);
+        // Test & Sync asks the pane's server with the pane's key, and syncs. What the page's own
+        // reads ask lands first, so it isn't counted as what the sync sent.
+        app.settle_background_jobs().unwrap();
         let before = plan.sent();
         app.press("id:ps-source-sync-btn").unwrap();
         app.wait_for_within(
@@ -2800,7 +2789,6 @@ mod its_a_plan {
 
         // The open issues wait in the Work Queue, and MKT-11, completed yesterday, shows in Done,
         // each named as It's a Plan names it (BRUK-196).
-        settle_background_jobs(&mut app);
         app.press("id:sidebar-work-queue-1").unwrap();
         app.wait_for_within("id:wq-card-12", WAIT).unwrap();
         assert!(app.screen().matches("id:wq-card-14").unwrap());
@@ -2832,7 +2820,6 @@ mod its_a_plan {
         app.wait_for("web · Issues & intake").unwrap();
         app.wait_for_within("id:ps-source-setting-api_key", WAIT)
             .unwrap();
-        settle_background_jobs(&mut app);
         app.press("id:ps-source-setting-api_key").unwrap();
         let pick_project_key = format!("id:ps-source-setting-api_key-option-{project_key}");
         app.wait_for(&pick_project_key).unwrap();
@@ -2849,7 +2836,7 @@ mod its_a_plan {
                     .contains(&(PROJECTS.to_owned(), PROJECT_KEY.to_owned()))
             },
         );
-        settle_background_jobs(&mut app);
+        app.settle_background_jobs().unwrap();
         assert!(app.screen().shows("Marketing \u{b7} acme.MKT"));
         let before = plan.sent();
         app.press("id:ps-source-sync-btn").unwrap();
@@ -2863,16 +2850,14 @@ mod its_a_plan {
         assert!(sent.iter().all(|(_, key)| key == PROJECT_KEY), "{sent:?}");
 
         // Back on GitHub Issues, linking pull requests is offered again, and it syncs from GitHub.
-        settle_background_jobs(&mut app);
         app.press("id:ps-source-github").unwrap();
         app.wait_for_within("id:ps-source-setting-repository", WAIT)
             .unwrap();
-        settle_background_jobs(&mut app);
+        app.settle_background_jobs().unwrap();
         assert!(app.screen().matches("id:ps-update-link-pr").unwrap());
         app.type_text("id:ps-source-setting-repository", "acme/web")
             .unwrap();
         app.press("id:ps-source-setting-repository-save").unwrap();
-        settle_background_jobs(&mut app);
         app.press("id:ps-source-sync-btn").unwrap();
         app.wait_for_within(
             "Connected \u{b7} 0 open issues \u{b7} synced just now",
@@ -2884,7 +2869,6 @@ mod its_a_plan {
             gh.contains("api --method GET repos/acme/web/issues"),
             "{gh}"
         );
-        settle_background_jobs(&mut app);
         app.press("id:ps-update-link-pr").unwrap();
         wait_until(
             &mut app,
@@ -2902,22 +2886,15 @@ mod its_a_plan {
 
 /// Waits up to ten seconds for `ready` to hold, applying what `app` draws between looks.
 #[cfg(unix)]
-fn wait_until(app: &mut nsh_testing::Headless, what: &str, ready: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !ready() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for {what}"
-        );
-        app.next_change(std::time::Duration::from_millis(10))
-            .unwrap();
-    }
+fn wait_until(app: &mut App, what: &str, ready: impl Fn() -> bool) {
+    app.poll_until(what, std::time::Duration::from_secs(10), |_| ready())
+        .unwrap();
 }
 
 /// The workflow runs saved in `db_path`, once `ready` holds for them, waiting up to ten seconds
 /// and applying what `app` draws between looks.
 fn saved_runs_once(
-    app: &mut nsh_testing::Headless,
+    app: &mut App,
     db_path: &std::path::Path,
     what: &str,
     ready: impl Fn(&[factory_core::PersistedWorkflowRun]) -> bool,
@@ -2933,7 +2910,8 @@ fn saved_runs_once(
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for {what}: {runs:?}"
+            "{}",
+            app.explained(format!("timed out waiting for {what}: {runs:?}"))
         );
         app.next_change(std::time::Duration::from_millis(10))
             .unwrap();
@@ -3796,7 +3774,7 @@ const LONG_LOOP_NAME: &str = "Fix the failing tests until every one of them pass
 /// Starts the app with the project `name` at `<temp>/<name>` registered and opens its Workflows page.
 /// Its workflows are a long one, with a long name, id and input name, a long shell command and a
 /// long loop name, and a short one, CI (`ci`).
-fn workflows_page_with_long_values(temp: &TempDir, name: &str) -> nsh_testing::Headless {
+fn workflows_page_with_long_values(temp: &TempDir, name: &str) -> App {
     let repo_dir = temp.path().join(name);
     let workflows = repo_dir.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&workflows).unwrap();
@@ -4011,7 +3989,7 @@ const LONG_AGENT_ID: &str = "implementation-reviewer-for-the-whole-workspace";
 /// step in a branch's case, a loop with a long name whose exit conditions are too long for one
 /// line of its card, and a branch with a long name whose three columns hold a case reading a long
 /// output of the first step, which has a long name, and a step running an agent with a long id.
-fn editor_with_long_values(temp: &TempDir, name: &str) -> nsh_testing::Headless {
+fn editor_with_long_values(temp: &TempDir, name: &str) -> App {
     let repo_dir = temp.path().join(name);
     let workflows = repo_dir.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&workflows).unwrap();
@@ -4797,8 +4775,6 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
     app.type_text("id:ps-source-setting-repository", "acme/filters-demo")
         .unwrap();
     app.press("id:ps-source-setting-repository-save").unwrap();
-    // The page draws again once the save lands.
-    settle_background_jobs(&mut app);
 
     app.press("id:ps-add-filter-btn").unwrap();
     app.wait_for("id:ps-filter-value").unwrap();
@@ -4928,8 +4904,6 @@ fn an_incomplete_issue_list_says_so_and_leaves_ready_work_in_place() {
     app.type_text("id:ps-source-setting-repository", "acme/billing-api")
         .unwrap();
     app.press("id:ps-source-setting-repository-save").unwrap();
-    // The page draws again once the save lands.
-    settle_background_jobs(&mut app);
     app.press("id:ps-add-filter-btn").unwrap();
     app.wait_for("id:ps-filter-value").unwrap();
     app.type_text("id:ps-filter-value", "agent-ready").unwrap();
@@ -5419,7 +5393,7 @@ fn start_parallel_reviews(
     temp: &TempDir,
     [first, second]: [usize; 2],
     [first_choices, second_choices]: [&str; 2],
-) -> nsh_testing::Headless {
+) -> App {
     let repo = temp.path().join("reviews");
     let dir = repo.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&dir).unwrap();
@@ -5956,7 +5930,7 @@ fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
         app.wait_for("Review required").unwrap();
     }
 
-    let finished_runs = |app: &mut nsh_testing::Headless, count: usize| {
+    let finished_runs = |app: &mut App, count: usize| {
         saved_runs_once(app, &db_path, &format!("{count} finished run(s)"), |runs| {
             runs.len() >= count
         })
@@ -6002,12 +5976,7 @@ fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
 
 /// Runs the workflow `id`, named `name`, of the first project from the Workflows page, and waits
 /// for the status line to say `finished`.
-fn run_workflow_from_its_page(
-    app: &mut nsh_testing::Headless,
-    id: &str,
-    name: &str,
-    finished: &str,
-) {
+fn run_workflow_from_its_page(app: &mut App, id: &str, name: &str, finished: &str) {
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for(name).unwrap();
     app.press(&format!("id:wfo-row-{id}")).unwrap();
@@ -6688,7 +6657,7 @@ steps:
     )
     .unwrap();
 
-    let assert_diagram = |app: &mut nsh_testing::Headless| {
+    let assert_diagram = |app: &mut App| {
         app.wait_for("id:wf-diagram-block-fix").unwrap();
         let screen = app.screen();
         assert!(screen.matches("id:wf-run-diagram").unwrap());
@@ -6935,7 +6904,7 @@ fn project_settings_at_1100(
         factory_core::ProjectId,
         &mut factory_core::ProjectSettings,
     ),
-) -> nsh_testing::Headless {
+) -> App {
     use nsh_core::prelude::{Size, px};
 
     let db_path = temp.path().join("factory.db");

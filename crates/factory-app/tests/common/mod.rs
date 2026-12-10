@@ -17,7 +17,9 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
+mod app;
 mod layout;
+pub use app::App;
 // Not every test file reads the layout.
 #[allow(unused_imports)]
 pub use layout::{Edges, Layout, text_reading};
@@ -74,13 +76,13 @@ pub fn look_for_relay_flag() {
     });
 }
 
-pub fn start_with_db(db_path: PathBuf) -> Headless {
+pub fn start_with_db(db_path: PathBuf) -> App {
     start_with_db_and_path_env(db_path, OsString::new())
 }
 
 /// Starts the app on `db_path`, looking helper CLIs such as `gh` up on `path_env`.
-pub fn start_with_db_and_path_env(db_path: PathBuf, path_env: OsString) -> Headless {
-    let mut app = Headless::start(db_config(db_path, path_env)).unwrap();
+pub fn start_with_db_and_path_env(db_path: PathBuf, path_env: OsString) -> App {
+    let mut app = App::new(Headless::start(db_config(db_path, path_env)).unwrap());
     app.wait_for("Dashboard").unwrap();
     app
 }
@@ -91,18 +93,18 @@ pub fn start_with_db_and_path_env(db_path: PathBuf, path_env: OsString) -> Headl
 pub fn start_with_db_and_secret_store(
     db_path: PathBuf,
     store: Arc<dyn factory_core::secrets::SecretStore>,
-) -> Headless {
+) -> App {
     let mut config = db_config(db_path, OsString::new());
     let mut store_in_place = Registry::new();
     store_in_place.setup(move || factory_store::replace_secret_store(Arc::clone(&store)));
     config.ui_sets.push(store_in_place);
-    let mut app = Headless::start(config).unwrap();
+    let mut app = App::new(Headless::start(config).unwrap());
     app.wait_for("Dashboard").unwrap();
     app
 }
 
 /// [`start_with_db`], recording the panics on the app's UI thread.
-pub fn start_with_db_watching_panics(db_path: PathBuf) -> (Headless, EnginePanics) {
+pub fn start_with_db_watching_panics(db_path: PathBuf) -> (App, EnginePanics) {
     let (mut app, panics) = EnginePanics::start(db_config(db_path, OsString::new()));
     app.wait_for("Dashboard").unwrap();
     (app, panics)
@@ -144,7 +146,7 @@ thread_local! {
 impl EnginePanics {
     /// Starts `config`'s app, recording the panics on its engine thread. The apps other tests
     /// start meanwhile have engine threads of their own, whose panics it leaves out.
-    pub fn start(config: EngineConfig) -> (Headless, EnginePanics) {
+    pub fn start(config: EngineConfig) -> (App, EnginePanics) {
         static HOOK: Once = Once::new();
         HOOK.call_once(|| {
             let previous = std::panic::take_hook();
@@ -165,7 +167,7 @@ impl EnginePanics {
             ApproxTextEngine
         })
         .unwrap();
-        (app, panics)
+        (App::new(app), panics)
     }
 
     /// The panics so far, as Rust prints them.
@@ -178,31 +180,12 @@ impl EnginePanics {
     }
 }
 
-/// Waits for the work the apps in this process run on worker threads to finish and apply their
-/// answers (`factory_store::wait_for_background_jobs`: an agent's status check, a settings page
-/// read or saved, secrets deleted), and for `app` to draw what they changed, again while drawing
-/// it starts more (a page that shows reads itself). What the test does next then acts on the
-/// screen as it stays.
-///
-/// Never call it while a fake holds such a job until the test lets it go: it would wait for it.
-pub fn settle_background_jobs(app: &mut Headless) {
-    // Bounded, for an app that keeps drawing (an animation).
-    for _ in 0..8 {
-        factory_store::wait_for_background_jobs();
-        let applied = app.applied();
-        app.settle();
-        if app.applied() == applied {
-            return;
-        }
-    }
-}
-
 /// Lays out the window of the app's own that holds the view `selector` names at `size`, as when
 /// the user resizes it: the platform gives the app the window's new size. The headless model of the
 /// windows has no step for that, so the window's state (`Headless::window_state`) keeps the size it
 /// opened at, and a change the model reports later (a move of the focus) lays it out at that size
 /// again.
-pub fn resize_window_holding(app: &mut Headless, selector: &str, size: Size<Points>) {
+pub fn resize_window_holding(app: &mut App, selector: &str, size: Size<Points>) {
     let screen = app.screen();
     let nodes = screen.layout_nodes();
     let mut id = screen
@@ -227,15 +210,14 @@ pub fn resize_window_holding(app: &mut Headless, selector: &str, size: Size<Poin
 
 /// Lays the Settings window out `width` points wide, at its usual height, as when the user resizes
 /// it ([`resize_window_holding`]): it opens 860 points wide and goes down to 760.
-pub fn resize_settings(app: &mut Headless, width: f32) {
+pub fn resize_settings(app: &mut App, width: f32) {
     resize_window_holding(app, "id:prefs-surface", Size::new(px(width), px(740.0)));
 }
 
 /// Presses an agent's row in Preferences, once the launch-time agent checks have landed, and waits
 /// for that agent's detail pane to show `pane`.
-pub fn select_provider(app: &mut Headless, row: &str, pane: &str) {
+pub fn select_provider(app: &mut App, row: &str, pane: &str) {
     app.wait_for(row).unwrap();
-    settle_background_jobs(app);
     app.press(row).unwrap();
     app.wait_for(pane).unwrap();
 }
@@ -315,7 +297,7 @@ pub fn enable_demo_mode_in_db(db_path: &std::path::Path) {
 
 /// Starts the app in Demo Mode on `db_path`, with an empty `PATH` so nothing it looks up
 /// (`gh`, agent CLIs) comes from this machine.
-pub fn start_with_demo_db(db_path: PathBuf) -> Headless {
+pub fn start_with_demo_db(db_path: PathBuf) -> App {
     look_for_relay_flag();
     enable_demo_mode_in_db(&db_path);
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
@@ -326,20 +308,20 @@ pub fn start_with_demo_db(db_path: PathBuf) -> Headless {
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
-    let mut app = Headless::start(config).unwrap();
+    let mut app = App::new(Headless::start(config).unwrap());
     app.wait_for("Issues resolved").unwrap();
     app
 }
 
 /// Starts the app with its menu bar popover open, on `db_path`.
-pub fn start_menubar_popover(db_path: PathBuf) -> Headless {
+pub fn start_menubar_popover(db_path: PathBuf) -> App {
     look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_menubar_popover(db_path));
     load_test_modules(&mut config);
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
-    Headless::start(config).unwrap()
+    App::new(Headless::start(config).unwrap())
 }
 
 /// Writes an executable script named `name` into `dir`, for a fake helper CLI such as `gh`.
@@ -366,7 +348,7 @@ pub fn isolated_home_environment(temp: &std::path::Path) -> factory_core::HomeEn
     }
 }
 
-pub fn start_with_home_environment(environment: factory_core::HomeEnvironment) -> Headless {
+pub fn start_with_home_environment(environment: factory_core::HomeEnvironment) -> App {
     look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_home_environment(
         environment,
@@ -376,7 +358,7 @@ pub fn start_with_home_environment(environment: factory_core::HomeEnvironment) -
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
-    Headless::start(config).unwrap()
+    App::new(Headless::start(config).unwrap())
 }
 
 /// Creates a git repository with one commit on `trunk` to clone from.

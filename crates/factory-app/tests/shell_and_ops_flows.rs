@@ -11,6 +11,64 @@ use tempfile::TempDir;
 #[allow(unused_imports)]
 use common::*;
 
+/// A wait that fails just after a press whose view has gone from the screen says so, naming the
+/// press, as a press the app drew its view away from as it was sent would leave it (BRUK-253).
+#[test]
+fn a_wait_that_fails_after_a_press_whose_view_has_gone_names_the_press() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+
+    // Add a Project leaves the Dashboard, and its button with it.
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    let failure = app
+        .wait_for_within("Nothing shows this", std::time::Duration::from_millis(100))
+        .unwrap_err();
+    assert!(
+        failure.starts_with("`Nothing shows this` showing never happened in 100 ms"),
+        "{failure}"
+    );
+    assert!(
+        failure.contains(
+            "The last step that acted, press(\"id:dashboard-empty-register-project\"), went to a \
+             view the app took away as the step went: `id:dashboard-empty-register-project` \
+             matches nothing now."
+        ),
+        "{failure}"
+    );
+
+    // A wait for something else than the screen says so too.
+    let failure = app
+        .poll_until("nothing", std::time::Duration::from_millis(100), |_| false)
+        .unwrap_err();
+    assert!(
+        failure.starts_with("nothing never happened in 100 ms"),
+        "{failure}"
+    );
+    assert!(
+        failure.contains("press(\"id:dashboard-empty-register-project\")"),
+        "{failure}"
+    );
+}
+
+/// A wait that fails after a press whose view is still on screen, as with an app too slow to show
+/// what the test waits for, says nothing of the press.
+#[test]
+fn a_wait_that_fails_after_a_press_whose_view_stays_says_nothing_of_the_press() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+
+    app.press("id:sidebar-inbox-btn").unwrap();
+    let failure = app
+        .wait_for_within("Nothing shows this", std::time::Duration::from_millis(100))
+        .unwrap_err();
+    assert!(
+        failure.starts_with("`Nothing shows this` showing never happened"),
+        "{failure}"
+    );
+    assert!(!failure.contains("The last step that acted"), "{failure}");
+}
+
 #[test]
 fn dashboard_landing_page_renders_reference_metrics_and_interactive_controls() {
     let temp = TempDir::new().unwrap();
@@ -691,7 +749,7 @@ fn project_with_a_tag_workflow(root: &std::path::Path) {
 }
 
 /// Leaves project 1's Run history for its Work queue.
-fn leave_the_run_history(app: &mut nsh_testing::Headless) {
+fn leave_the_run_history(app: &mut App) {
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for_gone("id:runs-page", std::time::Duration::from_secs(10))
         .unwrap();
@@ -1091,7 +1149,7 @@ const LONG_PROJECT_NAME: &str = "payments-platform-billing-and-invoicing-service
 
 /// Registers `LONG_PROJECT_NAME` and `ledger` in a database in `temp`, with the sidebar compact
 /// when `compact` says so, and starts the app on it.
-fn start_with_a_long_project_name(temp: &TempDir, compact: bool) -> nsh_testing::Headless {
+fn start_with_a_long_project_name(temp: &TempDir, compact: bool) -> App {
     let db_path = temp.path().join("factory.db");
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     for name in [LONG_PROJECT_NAME, "ledger"] {
@@ -1528,11 +1586,7 @@ const LONG_BRUK_FOLDER: &str =
 
 /// Registers `names` in the database at `db_path`, each with a folder of its own in `temp`,
 /// starts the app on it, and opens Add a project. The Bruk folder is the database's folder.
-fn open_add_a_project(
-    temp: &TempDir,
-    db_path: std::path::PathBuf,
-    names: &[&str],
-) -> nsh_testing::Headless {
+fn open_add_a_project(temp: &TempDir, db_path: std::path::PathBuf, names: &[&str]) -> App {
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     for name in names {

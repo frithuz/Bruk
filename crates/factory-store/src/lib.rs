@@ -139,7 +139,7 @@ pub use issue_sources::{
     issue_source_qualifiers, issue_source_unavailable, issue_sources, load_issue_source_page,
     set_issue_source_setting,
 };
-pub use jobs::wait_for_background_jobs;
+pub use jobs::{wait_for_background_jobs, wait_for_background_jobs_within};
 pub use machines::{
     add_machine, disconnect_machine, machines, machines_add_drawer_open, machines_changes_expanded,
     machines_fleet, machines_settings_open, machines_update_cores_open, open_machine_in_terminal,

@@ -172,11 +172,34 @@ const GATE_CARD: &str = "id:module-view-acme-insights-gate";
 
 /// Opens run #42 of Release prep, and waits for the module views it shows to be drawn. Each view
 /// a module draws on a worker thread draws the run's canvas again when it lands, step cards and
-/// tabs included, so a press that comes meanwhile can land on a view that has just gone.
-fn open_release_prep_run(app: &mut nsh_testing::Headless) {
+/// tabs included, so what the test reads of the run next stays as it reads it.
+fn open_release_prep_run(app: &mut App) {
     app.press("id:sidebar-workflow-1-release-prep").unwrap();
     app.wait_for("api-gateway · Run #42").unwrap();
-    settle_background_jobs(app);
+    app.settle_background_jobs().unwrap();
+}
+
+/// A wait that fails just after a press whose view the app drew again as it went says so, naming
+/// the press (BRUK-253): selecting a step draws its card again, as a redraw that lands as a press
+/// is sent would.
+#[test]
+fn a_wait_that_fails_after_a_press_whose_view_was_drawn_again_names_the_press() {
+    let (_modules, _insights) = with_run_insights();
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("demo.db"));
+    open_release_prep_run(&mut app);
+
+    app.press("id:wf-step-card-2").unwrap();
+    let failure = app
+        .wait_for_within("Nothing shows this", Duration::from_millis(100))
+        .unwrap_err();
+    assert!(
+        failure.contains(
+            "The last step that acted, press(\"id:wf-step-card-2\"), went to a view the app drew \
+             again as the step went: `id:wf-step-card-2` names a new one now."
+        ),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -237,8 +260,7 @@ fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_ste
     app.press("id:wf-step-card-1").unwrap();
     app.wait_for("Coverage at Gather changes").unwrap();
     // Selecting a step draws every view the window shows again. The command palette draws its rows
-    // again as each one lands, so let them land before it opens.
-    settle_background_jobs(&mut app);
+    // again as each one lands, which the keys pressed next wait for.
 
     // Output (⌘1) leaves the tab; the command palette switches back to it.
     app.press_key("mod+1").unwrap();

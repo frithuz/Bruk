@@ -714,7 +714,7 @@ const LONG_KEY_LABEL: &str = "platform-build-runner@engineering.example.io";
 
 /// Lays the Settings window out at its default width, 860 points, and at its minimum, 760, and
 /// has `check` look at it at each width.
-fn at_settings_widths(app: &mut nsh_testing::Headless, check: impl Fn(&Layout<'_>, f32)) {
+fn at_settings_widths(app: &mut App, check: impl Fn(&Layout<'_>, f32)) {
     for width in [860.0, 760.0] {
         resize_settings(app, width);
         let layout = Layout::of(app.screen());

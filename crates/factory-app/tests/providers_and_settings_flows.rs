@@ -42,12 +42,7 @@ fn save_preferences_from_the_cli_era(db_path: &std::path::Path, added: &[AgentPr
 
 /// Picks `date` with the expiry date picker whose button is `picker`, its calendar opening on the
 /// month of `opens_on`: turns to `date`'s month and presses its day, which closes the calendar.
-fn pick_expiry(
-    app: &mut nsh_testing::Headless,
-    picker: &str,
-    opens_on: chrono::NaiveDate,
-    date: chrono::NaiveDate,
-) {
+fn pick_expiry(app: &mut App, picker: &str, opens_on: chrono::NaiveDate, date: chrono::NaiveDate) {
     use chrono::Datelike;
 
     app.press(&format!("id:{picker}")).unwrap();
@@ -1033,7 +1028,7 @@ const LONG_SECRET_MANAGERS: [(&str, &str, &str, &[&str]); 5] = [
 ];
 
 /// Opens Settings › Secrets in `app`, once `shows` is on it.
-fn open_settings_secrets(app: &mut nsh_testing::Headless, shows: &str) {
+fn open_settings_secrets(app: &mut App, shows: &str) {
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-tab-secrets").unwrap();
     app.press("id:prefs-tab-secrets").unwrap();
@@ -1042,7 +1037,7 @@ fn open_settings_secrets(app: &mut nsh_testing::Headless, shows: &str) {
 
 /// Lays the Settings window out at its default width, 860 points, and at its minimum, 760, and
 /// has `check` look at it at each width.
-fn at_secrets_widths(app: &mut nsh_testing::Headless, check: impl Fn(&Layout<'_>, f32)) {
+fn at_secrets_widths(app: &mut App, check: impl Fn(&Layout<'_>, f32)) {
     for width in [860.0, 760.0] {
         resize_settings(app, width);
         let layout = Layout::of(app.screen());

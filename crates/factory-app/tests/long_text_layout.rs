@@ -131,12 +131,12 @@ fn Samples() -> impl IntoElement {
         ))
 }
 
-fn start() -> Headless {
+fn start() -> App {
     let mut config = EngineConfig::new(Root::new::<Samples>(|| ()));
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(800.0), px(1200.0));
     config.clock = manual_clock();
-    let mut app = Headless::start(config).unwrap();
+    let mut app = App::new(Headless::start(config).unwrap());
     app.wait_for("id:mono-block").unwrap();
     app
 }

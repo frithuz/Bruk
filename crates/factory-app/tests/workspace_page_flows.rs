@@ -21,7 +21,7 @@ fn project_with_workflows(root: &Path, files: &[(&str, &str)]) {
 
 /// Registers the repository at `root` as project `name` from the Register Project page, which
 /// the sidebar opens.
-fn register_project(app: &mut nsh_testing::Headless, name: &str, root: &Path) {
+fn register_project(app: &mut App, name: &str, root: &Path) {
     app.press("role:button[Register Project]").unwrap();
     app.wait_for("Add a project").unwrap();
     app.press("id:register-mode-link").unwrap();
@@ -193,7 +193,7 @@ fn lists_the_projects_catalog_and_starts_a_real_run_from_its_inputs() {
 
 /// Starts a run of the selected project's workflow `id`, which asks for nothing, from the Workspace
 /// page, and waits for its run view to say `started`.
-fn run_from_workspace(app: &mut nsh_testing::Headless, id: &str, started: &str) {
+fn run_from_workspace(app: &mut App, id: &str, started: &str) {
     app.press(&format!("id:workspace-workflow-{id}")).unwrap();
     app.press("id:workspace-run").unwrap();
     app.wait_for("id:workspace-run-card").unwrap();
@@ -201,36 +201,30 @@ fn run_from_workspace(app: &mut nsh_testing::Headless, id: &str, started: &str) 
     app.wait_for(started).unwrap();
 }
 
-/// Waits until run #`number` is saved in the database at `db_path` as `status`, then for what that
-/// changed to be drawn. A run stopped from the page shows as stopped at once, but it ends a moment
-/// later, once its step's command is gone. Only then is it saved, and the status line says how it
-/// ended in place of what it said before. The page also draws its workflows again, so a press on
-/// Run… or Start that comes at that moment lands on a button that has just gone.
+/// Waits until run #`number` is saved in the database at `db_path` as `status`. A run stopped
+/// from the page shows as stopped at once, but it ends a moment later, once its step's command is
+/// gone. Only then is it saved, and the status line says how it ended in place of what it said
+/// before. The page also draws its workflows again, which the next step waits for: a press on Run…
+/// or Start that came at that moment would land on a button that has just gone.
 fn wait_for_saved_run(
-    app: &mut nsh_testing::Headless,
+    app: &mut App,
     db_path: &Path,
     number: u32,
     status: factory_core::RunExecutionState,
 ) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let saved = factory_core::ProjectDatabase::open(db_path)
-            .unwrap()
-            .list_all_workflow_runs()
-            .unwrap()
-            .into_iter()
-            .any(|run| run.run_number == number && run.status == status);
-        if saved {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "run #{number} was never saved as {status:?}"
-        );
-        app.next_change(std::time::Duration::from_millis(10))
-            .unwrap();
-    }
-    settle_background_jobs(app);
+    app.poll_until(
+        &format!("saving run #{number} as {status:?}"),
+        std::time::Duration::from_secs(10),
+        |_| {
+            factory_core::ProjectDatabase::open(db_path)
+                .unwrap()
+                .list_all_workflow_runs()
+                .unwrap()
+                .into_iter()
+                .any(|run| run.run_number == number && run.status == status)
+        },
+    )
+    .unwrap();
 }
 
 /// The Workspace page lists the project's runs: a run going says so until it ends (BRUK-221).

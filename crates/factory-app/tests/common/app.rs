@@ -1,0 +1,326 @@
+//! The app a UI test drives: [`Headless`], waiting for the app's background jobs before each step
+//! that acts on a view.
+
+use std::{
+    ops::{Deref, DerefMut},
+    time::{Duration, Instant},
+};
+
+use nsh_core::{NodeId, PasteEvent, Point, Points};
+use nsh_testing::{Headless, Screen};
+
+/// How long a step waits for the app's background jobs before it acts, as long as the tests wait
+/// for anything to show.
+const JOBS_WAIT: Duration = Duration::from_secs(10);
+
+/// How long [`App::poll_until`] waits for the app to draw something between looks.
+const LOOK: Duration = Duration::from_millis(10);
+
+/// The app a UI test drives, which the start helpers give: [`Headless`], whose steps that act on a
+/// view (`press`, `press_key`, `type_text` and the rest) first wait for the app's background jobs
+/// to finish and for what they changed to be drawn ([`App::settle_background_jobs`]), then act.
+///
+/// A step acts on the view the test's copy of the screen shows, and the engine gets it without
+/// answering. A background job's answer that draws that part of the window again in between leaves
+/// it acting on a view that has just gone, which nothing hears, and the test fails later on a wait
+/// that seems to have nothing to do with it. Waiting first leaves only what a test does itself to
+/// draw the screen again, and what isn't a background job: runs, chat turns, installs and
+/// sign-ins.
+///
+/// Where a test's fake or gate holds a background job on purpose, the steps would wait for it:
+/// there the `_now` steps (`press_now`, `type_text_now`, …) act without waiting, and so does
+/// every step a helper takes inside [`App::act_now`].
+///
+/// A wait that fails just after a step whose view has gone from the screen says so, naming the
+/// step, so a lost press is told apart from a slow app. It never acts again for the test: the
+/// first press may have counted.
+///
+/// It derefs to [`Headless`] for everything else.
+pub struct App {
+    app: Headless,
+    /// Whether the steps wait for the app's background jobs before they act: all but those inside
+    /// [`App::act_now`].
+    waiting: bool,
+    /// The last step that acted, and the view it went to, for a wait that fails after it.
+    acted: Option<Acted>,
+}
+
+/// A step that acted on a view.
+struct Acted {
+    /// The step, as `press("Save")`.
+    step: String,
+    selector: String,
+    /// The view it went to, as the test's copy of the screen showed it.
+    view: NodeId,
+    /// Whether it went to the view that hears presses around the one `selector` names (a press).
+    pressed: bool,
+}
+
+impl Deref for App {
+    type Target = Headless;
+
+    fn deref(&self) -> &Headless {
+        &self.app
+    }
+}
+
+impl DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Headless {
+        &mut self.app
+    }
+}
+
+/// The view of `screen` a step on `selector` goes to: the one that hears presses around the one it
+/// names for a press, else the one it names. `None` when it names none, or several.
+fn target(screen: &Screen, selector: &str, pressed: bool) -> Option<NodeId> {
+    if pressed {
+        screen.press_target(selector).ok().flatten()
+    } else {
+        screen.id(selector).ok()
+    }
+}
+
+/// Each step, waiting for the app's background jobs first, and its `_now` form, which acts at once.
+/// A step on a view names its selector and whether it presses it (`press`) or acts on the view it
+/// names (`view`); the others act on no view of their own (`none`).
+macro_rules! steps {
+    ($(
+        $(#[$doc:meta])*
+        fn $name:ident / $now:ident ($($arg:ident: $ty:ty),*) on $on:tt;
+    )*) => {$(
+        $(#[$doc])*
+        ///
+        /// Waits for the app's background jobs first ([`App::settle_background_jobs`]).
+        pub fn $name(&mut self, $($arg: $ty),*) -> Result<(), String> {
+            if self.waiting {
+                self.settle_background_jobs()
+                    .map_err(|err| format!("{}: {err}", stringify!($name)))?;
+            }
+            self.$now($($arg),*)
+        }
+
+        #[doc = concat!(
+            "[`App::", stringify!($name), "`] at once, without waiting for the app's background ",
+            "jobs, for a test whose fake or gate holds one on purpose: a step that waited would ",
+            "wait for it."
+        )]
+        pub fn $now(&mut self, $($arg: $ty),*) -> Result<(), String> {
+            steps!(@acting self, $name, $on);
+            let acted = self.app.$name($($arg),*);
+            self.acted_on_view_still_there();
+            acted
+        }
+    )*};
+    (@acting $self:ident, $name:ident, none) => {
+        $self.acted = None;
+    };
+    (@acting $self:ident, $name:ident, ($selector:ident, press)) => {
+        $self.acting(stringify!($name), $selector, true);
+    };
+    (@acting $self:ident, $name:ident, ($selector:ident, view)) => {
+        $self.acting(stringify!($name), $selector, false);
+    };
+}
+
+impl App {
+    pub fn new(app: Headless) -> Self {
+        Self {
+            app,
+            waiting: true,
+            acted: None,
+        }
+    }
+
+    /// Waits for the work the apps in this process run on worker threads to finish and apply their
+    /// answers (`factory_store::wait_for_background_jobs`: an agent's status check, a settings page
+    /// read or saved, secrets deleted), and for the app to draw what they changed, again while
+    /// drawing it starts more (a page that shows reads itself). What the test does next then acts
+    /// on the screen as it stays. Each step that acts on a view does this first; a test calls it
+    /// itself before it reads the screen.
+    ///
+    /// Fails once a job has run for 10 s, as one a test's fake or gate holds until the test lets
+    /// it go: act with the `_now` steps while one does.
+    pub fn settle_background_jobs(&mut self) -> Result<(), String> {
+        // Bounded, for an app that keeps drawing (an animation).
+        for _ in 0..8 {
+            if !factory_store::wait_for_background_jobs_within(JOBS_WAIT) {
+                return Err(format!(
+                    "a background job was still running after {}s. If the test holds one on \
+                     purpose (a fake or a gate), act with the `_now` steps until it lets it go",
+                    JOBS_WAIT.as_secs()
+                ));
+            }
+            let applied = self.app.applied();
+            self.app.settle();
+            if self.app.applied() == applied {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `steps` with each step acting at once, as the `_now` steps do, for a helper's steps
+    /// while the test's fake or gate holds a background job on purpose.
+    pub fn act_now<T>(&mut self, steps: impl FnOnce(&mut App) -> T) -> T {
+        let waiting = std::mem::replace(&mut self.waiting, false);
+        let done = steps(self);
+        self.waiting = waiting;
+        done
+    }
+
+    /// Notes that the step `name` is about to act on what `selector` names, for a wait that fails
+    /// after it.
+    fn acting(&mut self, name: &str, selector: &str, pressed: bool) {
+        self.acted = target(self.app.screen(), selector, pressed).map(|view| Acted {
+            step: format!("{name}({selector:?})"),
+            selector: selector.to_owned(),
+            view,
+            pressed,
+        });
+    }
+
+    /// Forgets the last step that acted if, now that it's done, its view is still there: only a
+    /// view drawn again or taken away as the step went can have lost it, and a view the test's copy
+    /// of the screen still shows was neither. One that goes later went after the step was heard.
+    fn acted_on_view_still_there(&mut self) {
+        if let Some(acted) = &self.acted
+            && target(self.app.screen(), &acted.selector, acted.pressed) == Some(acted.view)
+        {
+            self.acted = None;
+        }
+    }
+
+    steps! {
+        /// [`Headless::press`].
+        fn press / press_now(selector: &str) on (selector, press);
+        /// [`Headless::press_at`].
+        fn press_at / press_at_now(selector: &str, at: Point<Points>) on (selector, press);
+        /// [`Headless::long_press`].
+        fn long_press / long_press_now(selector: &str) on (selector, press);
+        /// [`Headless::right_click`].
+        fn right_click / right_click_now(selector: &str) on (selector, view);
+        /// [`Headless::hover`].
+        fn hover / hover_now(selector: &str) on (selector, view);
+        /// [`Headless::drag`].
+        fn drag / drag_now(selector: &str, by: Point<Points>) on (selector, view);
+        /// [`Headless::drag_and_hold`].
+        fn drag_and_hold / drag_and_hold_now(selector: &str, by: Point<Points>) on (selector, view);
+        /// [`Headless::drop_held`].
+        fn drop_held / drop_held_now() on none;
+        /// [`Headless::drop_files`].
+        fn drop_files / drop_files_now(selector: &str, uris: Vec<String>) on (selector, view);
+        /// [`Headless::clear`].
+        fn clear / clear_now(selector: &str) on (selector, view);
+        /// [`Headless::type_text`].
+        fn type_text / type_text_now(selector: &str, text: &str) on (selector, view);
+        /// [`Headless::paste`].
+        fn paste / paste_now(selector: &str, content: &PasteEvent) on (selector, view);
+        /// [`Headless::submit`].
+        fn submit / submit_now(selector: &str) on (selector, view);
+        /// [`Headless::compose`].
+        fn compose / compose_now(selector: &str, text: &str) on (selector, view);
+        /// [`Headless::scroll`].
+        fn scroll / scroll_now(selector: &str, distance: Points) on (selector, view);
+        /// [`Headless::wheel`].
+        fn wheel / wheel_now(selector: &str, delta: Point<Points>) on (selector, view);
+        /// [`Headless::press_key`].
+        fn press_key / press_key_now(keys: &str) on none;
+        /// [`Headless::press_keys`].
+        fn press_keys / press_keys_now(keys: &[&str]) on none;
+        /// [`Headless::choose_menu_item`].
+        fn choose_menu_item / choose_menu_item_now(label: &str) on none;
+        /// [`Headless::close_menu`].
+        fn close_menu / close_menu_now() on none;
+        /// [`Headless::press_window_close`].
+        fn press_window_close / press_window_close_now(id: &str) on none;
+        /// [`Headless::back`].
+        fn back / back_now() on none;
+    }
+
+    /// [`Headless::wait_for`], saying so when it fails after a step whose view has gone.
+    pub fn wait_for(&mut self, selector: &str) -> Result<(), String> {
+        let waited = self.app.wait_for(selector);
+        self.explain(waited)
+    }
+
+    /// [`Headless::wait_for_within`], saying so when it fails after a step whose view has gone.
+    pub fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
+        let waited = self.app.wait_for_within(selector, timeout);
+        self.explain(waited)
+    }
+
+    /// [`Headless::wait_for_gone`], saying so when it fails after a step whose view has gone.
+    pub fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
+        let waited = self.app.wait_for_gone(selector, timeout);
+        self.explain(waited)
+    }
+
+    /// [`Headless::wait_until`], saying so when it fails after a step whose view has gone.
+    pub fn wait_until(
+        &mut self,
+        what: &str,
+        timeout: Duration,
+        done: impl Fn(&Screen) -> bool,
+    ) -> Result<(), String> {
+        let waited = self.app.wait_until(what, timeout, done);
+        self.explain(waited)
+    }
+
+    /// Waits until `done` holds, looking again each time the app draws something, for `timeout` of
+    /// real time at most, with the app's clock standing still (`Headless::next_change`): for what
+    /// the screen doesn't show, such as what a fake was sent or what the app saved. Says so when it
+    /// fails after a step whose view has gone.
+    pub fn poll_until(
+        &mut self,
+        what: &str,
+        timeout: Duration,
+        mut done: impl FnMut(&Headless) -> bool,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while !done(&self.app) {
+            if Instant::now() >= deadline {
+                let failure = format!("{what} never happened in {} ms", timeout.as_millis());
+                return Err(self.explained(failure));
+            }
+            self.app.next_change(LOOK)?;
+        }
+        Ok(())
+    }
+
+    /// `waited`, the outcome of a wait, with its failure [`App::explained`].
+    fn explain(&self, waited: Result<(), String>) -> Result<(), String> {
+        waited.map_err(|failure| self.explained(failure))
+    }
+
+    /// `failure`, a wait's, saying so when the last step that acted went to a view the app drew
+    /// again or took away as the step went: unless the step did that itself, the view had gone by
+    /// the time the step reached it, and nothing heard the step. Only an engine that answers for
+    /// each event can tell for sure (BRUK-257).
+    pub fn explained(&self, failure: impl Into<String>) -> String {
+        let failure = failure.into();
+        let Some(acted) = &self.acted else {
+            return failure;
+        };
+        let screen = self.app.screen();
+        if screen
+            .layout_nodes()
+            .iter()
+            .any(|node| node.id == acted.view)
+        {
+            return failure;
+        }
+        let Acted { step, selector, .. } = acted;
+        let (what, now, done) = if target(screen, selector, acted.pressed).is_some() {
+            ("drew again", "names a new one now", "draw it again")
+        } else {
+            ("took away", "matches nothing now", "take it away")
+        };
+        format!(
+            "{failure}\n\nThe last step that acted, {step}, went to a view the app {what} as the \
+             step went: `{selector}` {now}. If the step didn't {done} itself, the app did just \
+             before the step reached it, so nothing heard the step: a lost step, not a slow app. \
+             Steps wait for the app's background jobs first, but not for runs, chat turns, \
+             installs or sign-ins."
+        )
+    }
+}

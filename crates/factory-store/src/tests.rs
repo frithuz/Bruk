@@ -5597,6 +5597,27 @@ fn waiting_for_background_jobs_lasts_until_the_last_one_running_ends() {
     waiter.join().unwrap();
 }
 
+/// The wait for background jobs can be bounded, for a test whose fake may hold one: it says
+/// whether they all ended in time.
+#[test]
+fn a_bounded_wait_for_background_jobs_says_whether_they_ended_in_time() {
+    let pause = std::time::Duration::from_millis(100);
+    assert!(crate::wait_for_background_jobs_within(pause), "none runs");
+    let job = BackgroundJob::start();
+    assert!(!crate::wait_for_background_jobs_within(pause), "one runs");
+    let ender = std::thread::spawn(move || {
+        // A pause before the job ends: nothing is ever sent.
+        let (_unsent, nothing) = std::sync::mpsc::channel::<()>();
+        let _ = nothing.recv_timeout(pause);
+        drop(job);
+    });
+    assert!(
+        crate::wait_for_background_jobs_within(std::time::Duration::from_secs(5)),
+        "the job ends within the wait"
+    );
+    ender.join().unwrap();
+}
+
 #[test]
 fn a_worker_that_panicked_fails_like_its_work_would() {
     assert_eq!(flatten_worker_result::<u32, &str>(Ok(Ok(3))), Ok(3));
