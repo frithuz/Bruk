@@ -316,9 +316,11 @@ told to shrink (`flex_shrink` is 0 by default), so `.truncate()` alone cuts noth
 breaks lines only where Unicode allows a break. `factory-ui-kit`'s `long_text` holds what the views
 share for text that can be longer than its room (BRUK-231): `TextInRow`, which makes a text shrink
 before it wraps or is cut at its end or in its middle; `label_value_row`, the label and value rows
-of inspectors and settings; and `mono_block`, monospace lines that scroll sideways instead of
-wrapping. The app's headless tests check such layouts with `Layout` (`factory-app/tests/common`):
-a view's edges, one view inside another, a text that wraps or keeps to one line.
+of inspectors and settings; `mono_block`, monospace lines that scroll sideways instead of
+wrapping; and `wrapping_mono_block`, monospace lines that wrap and scroll sideways only to a run
+too long to wrap, as a command's output has. The app's headless tests check such layouts with
+`Layout` (`factory-app/tests/common`): a view's edges, one view inside another, a text that wraps,
+keeps to one line or is cut with an ellipsis.
 
 ## Boundaries
 

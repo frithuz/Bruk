@@ -22,7 +22,7 @@ use nsh_core::prelude::*;
 use factory_store as store;
 use factory_ui_kit::{
     icons,
-    long_text::{TextInRow, label_value_row},
+    long_text::{TextInRow, label_value_row, mono_block, wrapping_mono_block},
     palette,
 };
 
@@ -302,7 +302,9 @@ fn held_run_banner(
     banner: store::HeldRunBanner,
     collapsed_settings_files: Signal<BTreeSet<String>>,
 ) -> impl IntoElement {
-    let mut actions = view().flex_row().items_center().gap(px(8.0));
+    // Buttons that don't fit on a line, as with a Keep <lane>'s version for each of three lanes,
+    // go on to the next (BRUK-232).
+    let mut actions = view().flex_row().flex_wrap().items_center().gap(px(8.0));
     for lane in &banner.keep_lane_versions {
         let run_id = banner.run_id.clone();
         let kept = lane.clone();
@@ -653,23 +655,35 @@ fn unstarted_step_card(step: &DiagramStep) -> impl IntoElement {
                         .text_color(palette::text_secondary()),
                 ),
         )
-        .child(
-            view().flex_row().child(
-                view()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(5.5))
-                    .border_1()
-                    .border_color(palette::divider_color())
-                    .bg(palette::tag_pill_bg())
-                    .child(
-                        text(step.actor_badge.clone())
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text_muted()),
-                    ),
+        .child(actor_pill(
+            &step.actor_badge,
+            palette::divider_color(),
+            palette::tag_pill_bg(),
+        ))
+}
+
+/// The pill of a diagram step's card that says who or what runs it (`Shell · cargo test`,
+/// `Claude · implementation-reviewer`). A badge longer than the card is wide shrinks to the card's
+/// width and ends with an ellipsis (BRUK-232).
+fn actor_pill(badge: &str, border: AdaptiveColor, bg: AdaptiveColor) -> impl IntoElement {
+    view().flex_row().child(
+        view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(5.5))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .child(
+                text(badge.to_owned())
+                    .shrink_and_truncate()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_muted()),
             ),
-        )
+    )
 }
 
 /// A block of the diagram: what it is and, for a loop, the attempt it shows with a pick of the
@@ -1333,31 +1347,19 @@ fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoEle
         })
         .active(|s| s.opacity(0.88))
         .child(top_section)
-        .child(
-            view().flex_row().child(
-                view()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(5.5))
-                    .border_1()
-                    .border_color(if selected {
-                        palette::intake_banner_border()
-                    } else {
-                        palette::divider_color()
-                    })
-                    .bg(if selected {
-                        palette::card_bg()
-                    } else {
-                        palette::tag_pill_bg()
-                    })
-                    .child(
-                        text(step.actor_badge.clone())
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text_muted()),
-                    ),
-            ),
-        )
+        .child(actor_pill(
+            &step.actor_badge,
+            if selected {
+                palette::intake_banner_border()
+            } else {
+                palette::divider_color()
+            },
+            if selected {
+                palette::card_bg()
+            } else {
+                palette::tag_pill_bg()
+            },
+        ))
 }
 
 // --- Sub-Tab Bar ------------------------------------------------------------------------
@@ -1791,14 +1793,18 @@ fn gate_choice_files(choice: &GateChoice) -> impl IntoElement + use<> {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                // A long path wraps at its slashes beside its counts, which stay whole
+                // (BRUK-232).
                 .child(
                     text(file.path.clone())
+                        .shrink_and_wrap()
                         .app_class("font-mono")
                         .text_size(px(11.5))
                         .text_color(palette::text_secondary()),
                 )
                 .child(
                     text(format!("+{}", file.additions))
+                        .flex_shrink_0()
                         .app_class("font-mono")
                         .text_size(px(11.0))
                         .tabular_nums()
@@ -1806,6 +1812,7 @@ fn gate_choice_files(choice: &GateChoice) -> impl IntoElement + use<> {
                 )
                 .child(
                     text(format!("-{}", file.deletions))
+                        .flex_shrink_0()
                         .app_class("font-mono")
                         .text_size(px(11.0))
                         .tabular_nums()
@@ -2047,11 +2054,13 @@ fn tool_call_card(
                 .child(icons::terminal_prompt(palette::text_muted()))
                 .child(
                     text(verb.to_owned())
+                        .flex_shrink_0()
                         .text_size(px(12.5))
                         .text_color(palette::text_muted()),
                 )
                 .child(
-                    text(target.to_owned())
+                    tool_target_text(verb, target)
+                        .flex_1()
                         .app_class("font-mono")
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
@@ -2060,6 +2069,7 @@ fn tool_call_card(
         )
         .child(
             text(status_text.to_owned())
+                .flex_shrink_0()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .tabular_nums()
@@ -2075,22 +2085,33 @@ fn tool_call_card(
         .child(header);
 
     if expanded && has_lines {
-        let mut lines_box = view()
-            .border_t_1()
-            .border_color(palette::divider_color())
-            .bg(palette::card_inset_bg())
-            .px(px(14.0))
-            .py(px(11.0))
-            .gap(px(4.5));
-
-        for line in output_lines {
-            lines_box = lines_box.child(terminal_output_row(line));
-        }
-
-        card = card.child(lines_box);
+        card = card.child(
+            view()
+                .border_t_1()
+                .border_color(palette::divider_color())
+                .bg(palette::card_inset_bg())
+                .px(px(14.0))
+                .py(px(11.0))
+                .child(
+                    wrapping_mono_block(4.5, output_lines.iter().map(terminal_output_row))
+                        .test_id(&format!("{card_test_id}-output")),
+                ),
+        );
     }
 
     card
+}
+
+/// A tool card's target, which the agent titles (`cd ~/acme && cargo test`, `Read
+/// /Users/me/acme/src/lib.rs`): one line in the room the card's header leaves it beside the verb
+/// and the status, cut with an ellipsis where it's longer (BRUK-232). A file or an address is cut
+/// in its middle, so its end shows too; a command at its end.
+fn tool_target_text(verb: &str, target: &str) -> Text {
+    let target = text(target.to_owned());
+    match verb {
+        "Read" | "Edit" | "Delete" | "Move" | "Fetch" => target.shrink_and_truncate_middle(),
+        _ => target.shrink_and_truncate(),
+    }
 }
 
 /// The colour that says how a subagent's run stands.
@@ -2357,8 +2378,11 @@ fn subagent_wait_card(
         .child(lines)
 }
 
+/// A line of a tool's output: its badge (`ERR`, `New`), its text, and what follows it, muted
+/// (`+12 −0`). The text wraps beside the badge and the suffix, which stay whole, level with its
+/// first line (BRUK-232).
 fn terminal_output_row(line: &TerminalLine) -> impl IntoElement {
-    let mut row = view().flex_row().items_center().gap(px(10.0));
+    let mut row = view().flex_row().items_start().gap(px(10.0));
 
     if let Some(badge) = &line.badge {
         let color = match line.badge_tone {
@@ -2370,6 +2394,7 @@ fn terminal_output_row(line: &TerminalLine) -> impl IntoElement {
         row = row.child(
             text(badge.clone())
                 .w(px(36.0))
+                .flex_shrink_0()
                 .app_class("font-mono")
                 .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -2379,6 +2404,7 @@ fn terminal_output_row(line: &TerminalLine) -> impl IntoElement {
 
     row = row.child(
         text(line.text.clone())
+            .shrink_and_wrap()
             .app_class("font-mono")
             .text_size(px(12.0))
             .text_color(palette::text_primary()),
@@ -2387,6 +2413,7 @@ fn terminal_output_row(line: &TerminalLine) -> impl IntoElement {
     if let Some(suffix) = &line.muted_suffix {
         row = row.child(
             text(suffix.clone())
+                .flex_shrink_0()
                 .app_class("font-mono")
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
@@ -2411,6 +2438,7 @@ fn diff_tab_view(
 
     let mut right_meta = view()
         .flex_row()
+        .flex_shrink_0()
         .items_center()
         .gap(px(8.0))
         .child(
@@ -2467,17 +2495,21 @@ fn diff_tab_view(
         );
     }
 
+    // A long worktree name wraps the summary beside the totals and Collapse all, which stay whole
+    // (BRUK-232).
     let mut list = view().gap(px(12.0)).child(
         view()
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(px(12.0))
             .child(
                 text(format!(
                     "{} files changed in worktree {}",
                     run.diffs.len(),
                     run.worktree_name
                 ))
+                .shrink_and_wrap()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_secondary()),
@@ -2559,13 +2591,18 @@ fn diff_file_card(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(10.0))
                 .px(px(12.0))
                 .py(px(8.5))
                 .bg(palette::card_inset_bg())
                 .hover(|s| s.bg(palette::subtle_surface_bg()))
+                // A long path wraps at its slashes beside the counts, which stay whole
+                // (BRUK-232).
                 .child(
                     view()
                         .flex_row()
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .items_center()
                         .gap(px(6.0))
                         .child(if collapsed {
@@ -2575,6 +2612,7 @@ fn diff_file_card(
                         })
                         .child(
                             text(file.path.clone())
+                                .shrink_and_wrap()
                                 .app_class("font-mono")
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -2584,6 +2622,7 @@ fn diff_file_card(
                 .child(
                     view()
                         .flex_row()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(px(6.0))
                         .child(
@@ -2604,11 +2643,7 @@ fn diff_file_card(
         );
 
     if !collapsed {
-        let mut lines_col = view()
-            .border_t_1()
-            .border_color(palette::divider_color())
-            .py(px(6.0));
-        lines_col = lines_col.child(
+        let mut lines_col = view().child(
             text(file.hunk_header.clone())
                 .px(px(12.0))
                 .py(px(3.0))
@@ -2632,7 +2667,15 @@ fn diff_file_card(
                 ),
             );
         }
-        card = card.child(lines_col);
+        // Each line stays whole, a lockfile's hash or a minified line too, and the lines scroll
+        // sideways to the end of one wider than the card (BRUK-232).
+        card = card.child(
+            view()
+                .border_t_1()
+                .border_color(palette::divider_color())
+                .py(px(6.0))
+                .child(mono_block(lines_col)),
+        );
     }
 
     card

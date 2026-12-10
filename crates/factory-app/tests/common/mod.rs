@@ -20,7 +20,7 @@ use nsh_testing::Headless;
 mod layout;
 // Not every test file reads the layout.
 #[allow(unused_imports)]
-pub use layout::{Edges, Layout};
+pub use layout::{Edges, Layout, text_reading};
 
 thread_local! {
     /// The modules the apps this test starts load in place of Bruk's built-in ones, while it holds

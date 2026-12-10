@@ -1,11 +1,11 @@
 //! The pieces `factory-ui-kit` shares for long text (BRUK-231), each laid out on its own in a
 //! headless app: a text in a row shrinks before it wraps or cuts, a label and value row keeps its
-//! label on one line and wraps its value, and a monospace block keeps each line whole and scrolls
-//! sideways.
+//! label on one line and wraps its value, a monospace block keeps each line whole and scrolls
+//! sideways, and a wrapping one wraps its lines and scrolls sideways only to a run that can't.
 
 mod common;
 
-use factory_ui_kit::long_text::{TextInRow, label_value_row, mono_block};
+use factory_ui_kit::long_text::{TextInRow, label_value_row, mono_block, wrapping_mono_block};
 use nsh_core::{EllipsizeMode, element::Root, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -17,6 +17,9 @@ const MESSAGE: &str = "Needs setup: Could not resolve workflow 'Triage' for 'wra
 const PATH: &str = "~/Projects/acme/services/billing-api/config/production.yaml";
 const HASH: &str =
     "sha512-Zq3X0v9c8mD7kP2rT5wY1uB4nE6aH0jL3sG9fQ2xV8bN7mK1pR5tW4yU6iO0eA3dC9gF2hJ8lS7zX1cV5bN==";
+const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855e3b0c44298fc1c149afbf4c8996fb924";
+const OUTPUT: &str =
+    "warning: unused import in crates/factory-runner/src/steps/agent.rs, remove it or allow it";
 
 /// Each sample in a box of its own, `width` wide, under the test id `id`.
 fn sample(id: &str, width: f32, content: impl IntoElement) -> impl IntoElement {
@@ -95,6 +98,32 @@ fn Samples() -> impl IntoElement {
                         ),
                 )
                 .test_id("mono-block"),
+            ),
+        ))
+        .child(sample(
+            "wrapping",
+            260.0,
+            view().overflow_hidden().child(
+                wrapping_mono_block(
+                    4.0,
+                    [
+                        view()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(8.0))
+                            .child(text("WARN").flex_shrink_0())
+                            .child(text(OUTPUT).shrink_and_wrap().test_id("wrapping-output"))
+                            .child(
+                                text("+1 \u{2212}0")
+                                    .flex_shrink_0()
+                                    .test_id("wrapping-suffix"),
+                            )
+                            .into_element(),
+                        text(DIGEST).test_id("wrapping-hash").into_element(),
+                        text("ok").test_id("wrapping-short").into_element(),
+                    ],
+                )
+                .test_id("wrapping-block"),
             ),
         ))
 }
@@ -245,4 +274,46 @@ fn a_mono_block_keeps_each_line_whole_and_scrolls_sideways() {
         "{content:?}"
     );
     assert!(screen.span_style(&hash).unwrap().font_family.is_some());
+}
+
+/// A wrapping monospace block wraps a long line at its width, beside a badge and a suffix that
+/// keep theirs, and a line with a run too long to wrap stays one line, whole, for the block to
+/// scroll sideways to, without making the other lines wrap any wider.
+#[test]
+fn a_wrapping_mono_block_wraps_its_lines_and_scrolls_to_a_run_that_cant() {
+    let app = start();
+    let layout = Layout::of(app.screen());
+
+    layout.assert_wraps("id:wrapping-output");
+    layout.assert_inside("id:wrapping-output", "id:wrapping-block");
+    layout.assert_one_line("id:wrapping-suffix");
+    layout.assert_inside("id:wrapping-suffix", "id:wrapping-block");
+    layout.assert_one_line("text:WARN");
+    layout.assert_one_line("id:wrapping-short");
+
+    layout.assert_one_line("id:wrapping-hash");
+    layout.assert_inside("id:wrapping-block", "id:wrapping");
+    assert!(layout.edges("id:wrapping-hash").right > layout.edges("id:wrapping-block").right);
+
+    let screen = app.screen();
+    let id = screen.id("id:wrapping-block").unwrap();
+    let block = screen
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.id == id)
+        .unwrap();
+    let scroll = block.scroll.expect("a scroll view");
+    assert!(scroll.horizontal);
+    let content = scroll.content_size.expect("its content is laid out");
+    assert!(
+        content.width.0 >= layout.edges("id:wrapping-hash").width(),
+        "{content:?}"
+    );
+    assert!(
+        screen
+            .span_style(&format!("text:{OUTPUT}"))
+            .unwrap()
+            .font_family
+            .is_some()
+    );
 }

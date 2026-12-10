@@ -7057,19 +7057,6 @@ fn openrouters_item_about_a_missing_key_shows_in_the_inbox_until_a_key_is_picked
 const LONG_FOLDER: &str =
     "a-folder-whose-long-name-makes-every-path-in-it-too-long-for-the-sidebar";
 
-/// A selector for the text that reads `text` exactly, also one that starts with a slash, such
-/// as a path, which a plain `text:` would take for a regex.
-fn text_reading(text: &str) -> String {
-    let mut pattern = String::new();
-    for c in text.chars() {
-        if "\\.+*?()|[]{}^$#&-~".contains(c) {
-            pattern.push('\\');
-        }
-        pattern.push(c);
-    }
-    format!("text:/^{pattern}$/")
-}
-
 /// A step's long Config and Working dir wrap onto more lines beside their labels inside the step
 /// inspector, instead of running past its edge. The labels keep to one line, level with their
 /// values' first lines, and a short value still sits on one line at the right.

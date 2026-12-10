@@ -348,6 +348,364 @@ fn long_input_and_output_names_stay_inside_the_step_inspector() {
     );
 }
 
+// ---- Long text in the run view's diagram, Output tab and Diff tab (BRUK-232) ------------------
+
+/// A shell command longer than a step card's pill and a tool card's header have room for.
+const LONG_COMMAND: &str = "cd ~/Projects/acme/services/billing-api && cargo test -p factory-runner --lib --features integration -- --test-threads=1 --nocapture && cargo clippy --all-targets";
+/// An agent whose id makes its step's pill longer than the card.
+const LONG_AGENT_BADGE: &str = "Claude \u{b7} implementation-reviewer-for-the-whole-workspace";
+/// A file deep in a monorepo, whose path is wider than its card's header.
+const LONG_DIFF_PATH: &str = "apps/web/src/features/billing/components/invoices/summary/__tests__/__snapshots__/InvoiceSummaryTableWithDiscountsAndTaxes.test.tsx.snap";
+/// A file the agent reads, by its absolute path.
+const LONG_READ_PATH: &str = "/Users/someone/Projects/acme/services/billing-api/config/environments/production/overrides/regions/eu-central-1/billing-api.production.eu-central-1.yaml";
+/// A line of output with spaces, longer than the Output tab is wide.
+const LONG_OUTPUT_LINE: &str = "warning: the lint `clippy::needless_borrow` fires on every call of `render_invoice_summary` in crates/billing/src/invoices/summary.rs; remove the borrow or allow it there, then run the tests again";
+/// A line of output with no place to break, as a lockfile hash has.
+const UNBROKEN_LINE: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Saves `view` as run #1 of the workflow Release in a project registered as `payments` at
+/// `dir`, in the database at `db_path`, with the state it has.
+fn save_release_run(
+    db_path: &std::path::Path,
+    dir: &std::path::Path,
+    view: factory_core::WorkflowRunViewData,
+) {
+    std::fs::create_dir_all(dir).unwrap();
+    let db = factory_core::ProjectDatabase::open(db_path).unwrap();
+    let project = db.register_project("payments", dir, "main", "").unwrap();
+    let status = view.execution_state;
+    db.save_workflow_run(&factory_core::PersistedWorkflowRun {
+        id: "run-release-1".to_owned(),
+        project_id: project.id,
+        project_name: project.name.clone(),
+        workflow_id: "release".to_owned(),
+        workflow_name: "Release".to_owned(),
+        run_number: 1,
+        status,
+        provider: "Claude".to_owned(),
+        issue_number: None,
+        branch_name: String::new(),
+        total_tokens: 0,
+        total_cost_micros: 0,
+        duration_ms: 1_000,
+        summary: "Completed 'Release' (1 step)".to_owned(),
+        view,
+        started_at: 1_000,
+        finished_at: status.is_terminal().then_some(1_001),
+    })
+    .unwrap();
+}
+
+/// A run whose first step ran a long shell command, which printed long lines and read a file by a
+/// long path, before an agent step it hasn't come to, and which changed a file deep in a monorepo.
+fn run_with_long_text() -> factory_core::WorkflowRunViewData {
+    use factory_workflows::{
+        DiagramItem, DiagramStep, DiffFileChange, DiffLine, DiffLineKind, NodePath, RunStepDetail,
+        RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone,
+        WorkflowDiagram,
+    };
+    let line = |badge: Option<&str>, text: &str, suffix: Option<&str>| TerminalLine {
+        badge: badge.map(str::to_owned),
+        badge_tone: TerminalBadgeTone::Info,
+        text: text.to_owned(),
+        muted_suffix: suffix.map(str::to_owned),
+    };
+    let diagram_step = |id: &str, title: &str, actor_badge: String| {
+        DiagramItem::Step(DiagramStep {
+            path: NodePath::new().child(id),
+            title: title.to_owned(),
+            step_kind: String::new(),
+            actor_badge,
+            on_failure: None,
+        })
+    };
+    let mut view = factory_core::WorkflowRunViewData::empty("payments", "Release");
+    view.run_number = 1;
+    view.execution_state = factory_core::RunExecutionState::Succeeded;
+    view.worktree_name =
+        "release-candidate-for-the-billing-service-and-everything-it-depends-on".to_owned();
+    view.diagram = WorkflowDiagram {
+        items: vec![
+            diagram_step(
+                "test",
+                "Test",
+                factory_workflows::shell_step_actor(LONG_COMMAND),
+            ),
+            diagram_step("review", "Review", LONG_AGENT_BADGE.to_owned()),
+        ],
+    };
+    view.steps = vec![RunStepDetail {
+        number: 1,
+        step_id: "test".to_owned(),
+        node_path: NodePath::new().child("test"),
+        title: "Test".to_owned(),
+        status: RunStepStatus::Done,
+        actor_badge: factory_workflows::shell_step_actor(LONG_COMMAND),
+        transcript: vec![
+            StepTranscriptEntry::ToolCall {
+                verb: "Run".to_owned(),
+                target: LONG_COMMAND.to_owned(),
+                status_text: "exit 0".to_owned(),
+                status_tone: ToolStatusTone::Success,
+                output_lines: vec![
+                    line(None, LONG_OUTPUT_LINE, None),
+                    line(Some("New"), LONG_READ_PATH, Some("+12 \u{2212}0")),
+                    line(None, UNBROKEN_LINE, None),
+                    line(None, "test result: ok", None),
+                ],
+                expanded: true,
+            },
+            StepTranscriptEntry::ToolCall {
+                verb: "Read".to_owned(),
+                target: format!("Read {LONG_READ_PATH}"),
+                status_text: "done".to_owned(),
+                status_tone: ToolStatusTone::Success,
+                output_lines: Vec::new(),
+                expanded: false,
+            },
+        ],
+        ..Default::default()
+    }];
+    view.diffs = vec![DiffFileChange {
+        path: LONG_DIFF_PATH.to_owned(),
+        additions: 12,
+        deletions: 3,
+        hunk_header: "@@ -1,3 +1,12 @@".to_owned(),
+        lines: vec![
+            DiffLine {
+                kind: DiffLineKind::Context,
+                text: "import { render } from '@testing-library/react';".to_owned(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                text: format!("+  integrity: {UNBROKEN_LINE}"),
+            },
+        ],
+    }];
+    view
+}
+
+/// Opens run #1 from the first project's Run history.
+fn open_first_run(app: &mut nsh_testing::Headless) {
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-row-1").unwrap();
+    app.press("id:runs-row-1").unwrap();
+}
+
+/// A long shell command's or agent's pill keeps inside its step card in the run's diagram, cut
+/// with an ellipsis, on a step the run has been to and one it hasn't. A long tool title keeps
+/// inside its card's header, cut at its end (a command) or in its middle (a path), and the status
+/// beside it stays whole. A long output line wraps inside the Output tab beside its badge and
+/// suffix, which stay whole, and a line with no place to break stays whole on one line, for the
+/// output to scroll sideways to.
+#[test]
+fn long_pills_tool_titles_and_output_lines_stay_inside_the_run_view() {
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    save_release_run(
+        &db_path,
+        &temp.path().join("payments"),
+        run_with_long_text(),
+    );
+    let mut app = start_with_db(db_path);
+    open_first_run(&mut app);
+    app.wait_for("id:wf-tool-card-0-0-output").unwrap();
+    let layout = Layout::of(app.screen());
+
+    // The diagram's pills.
+    let shell_badge = factory_workflows::shell_step_actor(LONG_COMMAND);
+    for (card, badge) in [
+        ("id:wf-step-card-1", shell_badge.as_str()),
+        ("id:wf-diagram-step-review", LONG_AGENT_BADGE),
+    ] {
+        let pill = format!("{card} >> text:{badge}");
+        layout.assert_inside(&pill, card);
+        layout.assert_truncated(&pill, EllipsizeMode::Tail);
+    }
+
+    // The tool cards' headers.
+    let header = "id:wf-tool-card-0-0";
+    let (command, status) = (
+        format!("{header} >> text:{LONG_COMMAND}"),
+        format!("{header} >> text:exit 0"),
+    );
+    layout.assert_inside(&command, header);
+    layout.assert_truncated(&command, EllipsizeMode::Tail);
+    layout.assert_inside(&status, header);
+    layout.assert_one_line(&status);
+    assert!(layout.edges(&command).right <= layout.edges(&status).left);
+    let read = "id:wf-tool-card-0-1";
+    let (path, done) = (
+        format!("{read} >> text:Read {LONG_READ_PATH}"),
+        format!("{read} >> text:done"),
+    );
+    layout.assert_inside(&path, read);
+    layout.assert_truncated(&path, EllipsizeMode::Middle);
+    layout.assert_inside(&done, read);
+    layout.assert_one_line(&done);
+
+    // The output's lines.
+    let output = "id:wf-tool-card-0-0-output";
+    let inside = |selector: &str| format!("{output} >> {selector}");
+    let (long_line, new_path, suffix, badge) = (
+        inside(&format!("text:{LONG_OUTPUT_LINE}")),
+        inside(&text_reading(LONG_READ_PATH)),
+        inside("text:+12 \u{2212}0"),
+        inside("text:New"),
+    );
+    for wrapped in [&long_line, &new_path] {
+        layout.assert_wraps(wrapped);
+        layout.assert_inside(wrapped, output);
+    }
+    for whole in [&suffix, &badge] {
+        layout.assert_one_line(whole);
+        layout.assert_inside(whole, output);
+    }
+    assert_eq!(layout.edges(&badge).top, layout.edges(&new_path).top);
+    layout.assert_one_line(&inside("text:test result: ok"));
+    let unbroken = inside(&format!("text:{UNBROKEN_LINE}"));
+    layout.assert_one_line(&unbroken);
+    assert!(layout.edges(&unbroken).right > layout.edges(output).right);
+    let screen = app.screen();
+    let id = screen.id(output).unwrap();
+    let scroll = screen
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.id == id)
+        .and_then(|node| node.scroll)
+        .expect("the output scrolls");
+    assert!(scroll.horizontal);
+    let content = scroll.content_size.expect("its content is laid out");
+    assert!(
+        content.width.0 >= layout.edges(&unbroken).width(),
+        "{content:?}"
+    );
+}
+
+/// In the Diff tab, a long file path wraps at its slashes inside its card's header, beside the
+/// counts, which stay whole; a diff line with no place to break stays whole on one line; and a
+/// long worktree name wraps the summary beside the totals and Collapse all.
+#[test]
+fn a_long_diff_path_and_worktree_name_stay_inside_the_diff_tab() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    save_release_run(
+        &db_path,
+        &temp.path().join("payments"),
+        run_with_long_text(),
+    );
+    let mut app = start_with_db(db_path);
+    open_first_run(&mut app);
+    app.wait_for("id:wf-tab-diff").unwrap();
+    app.press("id:wf-tab-diff").unwrap();
+    let header = format!("role:button[Toggle diff for {LONG_DIFF_PATH}]");
+    app.wait_for(&header).unwrap();
+    let layout = Layout::of(app.screen());
+
+    let inside = |selector: &str| format!("{header} >> {selector}");
+    let path = inside(&format!("text:{LONG_DIFF_PATH}"));
+    layout.assert_wraps(&path);
+    layout.assert_inside(&path, &header);
+    for count in ["text:+12", "text:\u{2212}3"] {
+        let count = inside(count);
+        layout.assert_one_line(&count);
+        layout.assert_inside(&count, &header);
+        assert!(layout.edges(&path).right <= layout.edges(&count).left);
+    }
+    layout.assert_one_line(&format!("text:+  integrity: {UNBROKEN_LINE}"));
+
+    let summary = "text:/^1 files changed in worktree/";
+    layout.assert_wraps(summary);
+    let toggle = "id:wf-run-diff-toggle-all";
+    layout.assert_one_line(&format!("{toggle} >> text:Collapse all"));
+    assert!(layout.edges(summary).right <= layout.edges(toggle).left);
+}
+
+/// A run held for a merge conflict between three lanes shows a Keep <lane>'s version button for
+/// each of them, with Resume and Stop Run, inside its banner: those that don't fit on a line go
+/// on to the next.
+#[test]
+fn a_held_runs_banner_shows_every_lanes_button() {
+    use factory_workflows::{
+        ConflictFile, ConflictLane, HeldRunRecord, HeldStep, MergeConflict, NodePath,
+    };
+
+    const LANES: [&str; 3] = ["frontend-checks", "backend-checks", "documentation-checks"];
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let dir = temp.path().join("payments");
+    let mut view = factory_core::WorkflowRunViewData::empty("payments", "Release");
+    view.run_number = 1;
+    view.execution_state = factory_core::RunExecutionState::MergeConflict;
+    view.steps = vec![factory_workflows::RunStepDetail {
+        number: 1,
+        title: "Check".to_owned(),
+        ..Default::default()
+    }];
+    save_release_run(&db_path, &dir, view);
+    let workflow = factory_core::WorkflowDef::parse_yaml(
+        "release",
+        "id: release\nname: Release\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+        factory_core::DefinitionOrigin::BuiltIn,
+        "release.yaml",
+    )
+    .unwrap();
+    let record = HeldRunRecord {
+        task: "Release".to_owned(),
+        issue_number: None,
+        inputs: Default::default(),
+        workflow,
+        before_step: HeldStep {
+            index: 0,
+            title: "Check".to_owned(),
+            path: NodePath::new().child("check"),
+        },
+        ahead: Vec::new(),
+        resume: None,
+        quiet_secs: None,
+        quiet_subagents: Vec::new(),
+        signed_out: false,
+        moved: None,
+        settings_changed: false,
+        merge_conflict: Some(MergeConflict {
+            block: "Checks".to_owned(),
+            dir: dir.clone(),
+            files: vec![ConflictFile {
+                path: "src/app.ts".to_owned(),
+                lanes: LANES.iter().map(|lane| (*lane).to_owned()).collect(),
+            }],
+            lanes: LANES
+                .iter()
+                .map(|lane| ConflictLane {
+                    lane: (*lane).to_owned(),
+                    tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned(),
+                })
+                .collect(),
+        }),
+    };
+    factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .save_workflow_run_hold("run-release-1", Some(&record))
+        .unwrap();
+    let mut app = start_with_db(db_path);
+    open_first_run(&mut app);
+    app.wait_for("id:wf-held-banner").unwrap();
+    let layout = Layout::of(app.screen());
+
+    let buttons: Vec<String> = LANES
+        .iter()
+        .map(|lane| format!("id:wf-held-keep-lane-{lane}"))
+        .chain(["id:wf-held-resume".to_owned(), "id:wf-held-stop".to_owned()])
+        .collect();
+    for button in &buttons {
+        layout.assert_inside(button, "id:wf-held-banner");
+    }
+    // They didn't all fit on one line.
+    assert!(layout.edges("id:wf-held-stop").top > layout.edges(&buttons[0]).top);
+}
+
 #[test]
 fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     let temp = TempDir::new().unwrap();

@@ -151,11 +151,12 @@ impl IntoElement for LabelValueRow {
     }
 }
 
-/// Monospace text whose lines show whole: diff lines, shell and tool output, code blocks and
-/// license texts. A line with a long unbroken run (a lockfile hash, a base64 string, a row of
-/// dashes) can't wrap, and a card's `overflow_hidden` would cut off its end with no way to see
-/// it. In this block no line wraps: each stays one line, and the block scrolls sideways when the
-/// widest is wider than the block.
+/// Monospace text whose lines show whole: diff lines, code blocks and license texts. A line with a
+/// long unbroken run (a lockfile hash, a base64 string, a row of dashes) can't wrap, and a card's
+/// `overflow_hidden` would cut off its end with no way to see it. In this block no line wraps:
+/// each stays one line, and the block scrolls sideways when the widest is wider than the block.
+/// [`wrapping_mono_block`] is for lines that should wrap where they can, such as a command's
+/// output.
 ///
 /// `content` holds the lines: one text with line breaks, or a column of rows, such as a diff's
 /// lines, each with its own background, which then reaches the block's right edge or the widest
@@ -171,4 +172,40 @@ pub fn mono_block(content: impl IntoElement) -> Scroll {
             .app_class("font-mono whitespace-nowrap")
             .child(content),
     )
+}
+
+/// Monospace lines that wrap, and scroll sideways only where they can't: shell and tool output and
+/// log messages, whose lines are often long but mostly have places to break. Each line wraps at the
+/// block's width where Unicode allows a break, as text does in a column. A line with an unbroken
+/// run wider than the block (a hash, a base64 string, a row of dashes) is as wide as that run
+/// instead, wrapping its other words there, so a card's `overflow_hidden` doesn't cut its end
+/// off, and the block scrolls sideways to it; the lines around it still wrap at the block's width.
+/// [`mono_block`] is for lines that shouldn't wrap at all, such as a diff's.
+///
+/// Each of `lines` is a line's view: a text, or a row such as a badge, the line's text and a
+/// suffix, whose text [`TextInRow::shrink_and_wrap`]s beside parts that `flex_shrink_0`. `gap`
+/// is the room between lines. Their texts are in the app's monospace font unless they set a font
+/// of their own.
+pub fn wrapping_mono_block(gap: f32, lines: impl IntoIterator<Item = impl IntoElement>) -> Scroll {
+    let mut column = view()
+        // As wide as the block whatever its lines' lengths, so each line wraps at the block's width.
+        .flex_1()
+        .gap(px(gap))
+        // Inherits: the texts inside take the font.
+        .app_class("font-mono");
+    for line in lines {
+        column = column.child(
+            view().flex_row().child(
+                view()
+                    // Shrinks from its whole length to the block's width, but no narrower than
+                    // its longest unbroken run (CSS's automatic minimum): a line with a longer run
+                    // stays as wide as that run, past the block's edge, for it to scroll to.
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_w(auto())
+                    .child(line),
+            ),
+        );
+    }
+    scroll().horizontal().child(column)
 }

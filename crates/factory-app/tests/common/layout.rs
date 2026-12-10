@@ -1,8 +1,8 @@
 //! Where layout put the views on a test's screen, for checks that a long text stays inside its
-//! row or card, wraps onto more lines, or keeps to one line: `Layout::of(app.screen())`, then ask
-//! it about the views selectors name.
+//! row or card, wraps onto more lines, keeps to one line, or is cut with an ellipsis:
+//! `Layout::of(app.screen())`, then ask it about the views selectors name.
 
-use nsh_core::{ApproxTextEngine, TextEngine};
+use nsh_core::{ApproxTextEngine, EllipsizeMode, Points, TextEngine};
 use nsh_testing::{LayoutNode, LayoutText, Screen};
 
 /// A view's edges in the root's points, moved by the scroll views around it.
@@ -120,13 +120,45 @@ impl<'a> Layout<'a> {
     pub fn assert_one_line(&self, selector: &str) {
         let lines = self.lines(selector);
         assert_eq!(lines, 1, "{selector} is on {lines} lines");
-        let laid_out = self.text(selector);
-        let engine = ApproxTextEngine;
-        let needs = engine.measure(&engine.prepare(&laid_out.text), None).width;
-        let has = laid_out.content.size.width;
+        let (needs, has) = self.line_width(selector);
         assert!(
             needs <= has,
             "{selector} needs {needs:?} for its line, and has {has:?}"
         );
     }
+
+    /// Asserts that the text view `selector` names keeps to one line too short for all of it,
+    /// cut with an ellipsis where `mode` says: at its end, or in its middle.
+    pub fn assert_truncated(&self, selector: &str, mode: EllipsizeMode) {
+        let text = &self.text(selector).text;
+        assert_eq!(text.max_lines, 1, "{selector} isn't kept to one line");
+        assert_eq!(text.ellipsize, mode, "{selector}");
+        let (needs, has) = self.line_width(selector);
+        assert!(
+            needs > has,
+            "{selector} needs {needs:?} for its line and has {has:?}: nothing is cut"
+        );
+    }
+
+    /// The width the text view `selector` names needs for all of it on one line, and the width of
+    /// its box.
+    fn line_width(&self, selector: &str) -> (Points, Points) {
+        let laid_out = self.text(selector);
+        let engine = ApproxTextEngine;
+        let needs = engine.measure(&engine.prepare(&laid_out.text), None).width;
+        (needs, laid_out.content.size.width)
+    }
+}
+
+/// A selector for the text that reads `text` exactly, also one that starts with a slash, such as
+/// an absolute path, which a plain `text:` would take for a regex.
+pub fn text_reading(text: &str) -> String {
+    let mut pattern = String::new();
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    format!("text:/^{pattern}$/")
 }
