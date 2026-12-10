@@ -11,17 +11,14 @@ use std::{
 use factory_types::{ChildCommand, ChildError};
 use factory_workflows::{
     definitions::ShellCommandStepDef,
-    workflow_run::{
-        RunStepStatus, StepAgentInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
-        ToolStatusTone,
-    },
+    workflow_run::{RunStepStatus, StepAgentInfo, StepTranscriptEntry},
     workflows_overview::shell_step_actor,
 };
 
 use super::{
     PathSource, Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult,
-    current_git_info, emit_live_diffs, report_command_path_problem, report_secret_problem,
-    step_outputs, truncate_for_prompt,
+    current_git_info, emit_live_diffs, output_lines, report_command_path_problem,
+    report_secret_problem, run_entry, step_outputs, truncate_for_prompt,
 };
 use crate::{RunnerError, RunnerEvent};
 
@@ -178,44 +175,15 @@ fn run_shell_step(
     let stdout_str = redacted_stdout_lines.join("\n");
     let stderr_str = redacted_stderr_lines.join("\n");
 
-    let mut terminal_lines: Vec<TerminalLine> = redacted_stdout_lines
-        .iter()
-        .take(80)
-        .map(|line| TerminalLine {
-            badge: None,
-            badge_tone: TerminalBadgeTone::Info,
-            text: line.clone(),
-            muted_suffix: None,
-        })
-        .collect();
-    for err_line in redacted_stderr_lines.iter().take(40) {
-        terminal_lines.push(TerminalLine {
-            badge: Some("ERR".to_owned()),
-            badge_tone: TerminalBadgeTone::Fail,
-            text: err_line.clone(),
-            muted_suffix: None,
-        });
-    }
-
     let _ = env.tx.send(RunnerEvent::TranscriptAppended {
         step_index,
         node_path: node_path.clone(),
-        entry: StepTranscriptEntry::ToolCall {
-            verb: "Run".to_owned(),
-            target: env.redactor.redact(&rendered_cmd),
-            status_text: if exit_code == 0 {
-                "exit 0".to_owned()
-            } else {
-                format!("exit {exit_code}")
-            },
-            status_tone: if exit_code == 0 {
-                ToolStatusTone::Success
-            } else {
-                ToolStatusTone::Error
-            },
-            output_lines: terminal_lines,
-            expanded: exit_code != 0,
-        },
+        entry: run_entry(
+            env.redactor.redact(&rendered_cmd),
+            exit_code,
+            &redacted_stdout_lines,
+            &redacted_stderr_lines,
+        ),
     });
     // 127 is the shell's "command not found": say which PATH it looked on.
     if exit_code == COMMAND_NOT_FOUND {
@@ -305,13 +273,4 @@ fn not_found_notice(source: PathSource, path: &str) -> String {
         "Exit 127 means the shell couldn't find a command. {}: {path}",
         source.looked_on("it")
     )
-}
-
-/// A finished child's output as lines, with bytes that aren't UTF-8 replaced rather than ending
-/// the output there.
-fn output_lines(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .map(str::to_owned)
-        .collect()
 }

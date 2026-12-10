@@ -6807,6 +6807,215 @@ mod tests {
         );
     }
 
+    /// A command in a step's transcript, as its `Run` entry shows it.
+    #[derive(Debug)]
+    struct RanCommand {
+        target: String,
+        status: String,
+        tone: factory_workflows::workflow_run::ToolStatusTone,
+        /// Its output lines, each with its badge.
+        lines: Vec<(Option<String>, String)>,
+        expanded: bool,
+    }
+
+    /// The commands in the transcript of the step at `step_index`.
+    fn step_commands(events: &[RunnerEvent], step_index: usize) -> Vec<RanCommand> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::TranscriptAppended {
+                    step_index: index,
+                    entry:
+                        StepTranscriptEntry::ToolCall {
+                            verb,
+                            target,
+                            status_text,
+                            status_tone,
+                            output_lines,
+                            expanded,
+                        },
+                    ..
+                } if *index == step_index => {
+                    assert_eq!(verb, "Run");
+                    Some(RanCommand {
+                        target: target.clone(),
+                        status: status_text.clone(),
+                        tone: *status_tone,
+                        lines: output_lines
+                            .iter()
+                            .map(|line| (line.badge.clone(), line.text.clone()))
+                            .collect(),
+                        expanded: *expanded,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A Personal Access Token a pull request step runs `gh` with, which its transcript must
+    /// never show.
+    const PR_TOKEN: &str = "ghp_transcriptToken0123456789abcdef";
+
+    /// An Open pull request step whose commit a `pre-commit` hook refuses shows in its
+    /// transcript each `git` command it ran, and the `git commit` expanded, with its exit code
+    /// and all git said, not just its last lines, redacted (BRUK-249). The run view shows it on
+    /// the step.
+    #[test]
+    fn a_pull_request_step_that_fails_at_its_commit_shows_the_commit_and_all_git_said() {
+        use factory_workflows::workflow_run::ToolStatusTone;
+
+        let temp = TempDir::new().unwrap();
+        let (_origin, repo) = repo_with_origin(temp.path());
+        write_fake_cli(
+            &repo.join(".git/hooks"),
+            "pre-commit",
+            &format!(
+                "#!/bin/sh\necho 'lint: status.txt is broken' >&2\necho 'lint: line 1: want fixed' >&2\necho 'lint: line 2: trailing space' >&2\necho 'lint: found {PR_TOKEN} in status.txt' >&2\nexit 1\n"
+            ),
+        );
+        let bin = temp.path().join("bin");
+        let gh_log = temp.path().join("gh.log");
+        write_fake_cli(
+            &bin,
+            "gh",
+            &format!("#!/bin/sh\necho called >> '{}'\n", gh_log.display()),
+        );
+        let mut req = tool_only_request(
+            &repo,
+            vec![shell_step("fix", "echo fixed > status.txt"), pr_step()],
+            temp.path().join("rt"),
+        );
+        req.command_path = login_shell_path_with(bin);
+        req.github_auth = Some(GitHubAuth::PersonalToken(PR_TOKEN.to_owned()));
+
+        let events = run_to_end(req);
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Failed),
+            "{events:#?}"
+        );
+        assert!(!gh_log.exists(), "gh was called after the commit failed");
+        let commands = step_commands(&events, 1);
+        let ran: Vec<(&str, &str)> = commands
+            .iter()
+            .map(|c| (c.target.as_str(), c.status.as_str()))
+            .collect();
+        assert_eq!(
+            ran,
+            [
+                ("git rev-parse --abbrev-ref HEAD", "exit 0"),
+                ("git status --porcelain", "exit 0"),
+                ("git add -A", "exit 0"),
+                ("git commit --quiet -m 'Fix status'", "exit 1"),
+            ]
+        );
+        let commit = &commands[3];
+        assert_eq!(commit.tone, ToolStatusTone::Error);
+        assert!(commit.expanded, "the failed commit is folded");
+        let err = |text: &str| (Some("ERR".to_owned()), text.to_owned());
+        assert_eq!(
+            commit.lines,
+            [
+                err("lint: status.txt is broken"),
+                err("lint: line 1: want fixed"),
+                err("lint: line 2: trailing space"),
+                err("lint: found [secret:internal] in status.txt"),
+            ]
+        );
+        assert!(
+            commands[..3]
+                .iter()
+                .all(|c| c.tone == ToolStatusTone::Success && !c.expanded),
+            "{commands:?}"
+        );
+        assert!(step_notices(&events, 1).is_empty());
+        let shown = format!("{events:?}");
+        assert!(!shown.contains(PR_TOKEN), "{shown}");
+
+        let mut view = WorkflowRunViewData::empty("repo", "Fix");
+        for event in &events {
+            apply_runner_event_to_view_data(&mut view, event);
+        }
+        let step = &view.steps[1];
+        assert_eq!(step.status, RunStepStatus::Failed);
+        assert!(
+            step.transcript.iter().any(|entry| matches!(
+                entry,
+                StepTranscriptEntry::ToolCall { target, status_text, expanded: true, .. }
+                    if target == "git commit --quiet -m 'Fix status'" && status_text == "exit 1"
+            )),
+            "{:?}",
+            step.transcript
+        );
+    }
+
+    /// An Open pull request step that opens its pull request lists in its transcript what it
+    /// ran: the commit, the push, and `gh pr create` with the URL `gh` printed, folded, and
+    /// the token `gh` ran with in none of them (BRUK-249).
+    #[test]
+    fn a_pull_request_step_lists_its_commit_push_and_gh_pr_create_in_its_transcript() {
+        use factory_workflows::workflow_run::ToolStatusTone;
+
+        let temp = TempDir::new().unwrap();
+        let (_origin, repo) = repo_with_origin(temp.path());
+        let bin = temp.path().join("bin");
+        write_fake_cli(
+            &bin,
+            "gh",
+            "#!/bin/sh\necho \"signed in with $GH_TOKEN\" >&2\necho https://github.com/acme/repo/pull/9\n",
+        );
+        let mut req = tool_only_request(
+            &repo,
+            vec![shell_step("fix", "echo fixed > status.txt"), pr_step()],
+            temp.path().join("rt"),
+        );
+        req.command_path = login_shell_path_with(bin);
+        req.github_auth = Some(GitHubAuth::PersonalToken(PR_TOKEN.to_owned()));
+
+        let events = run_to_end(req);
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        let commands = step_commands(&events, 1);
+        let ran: Vec<&str> = commands.iter().map(|c| c.target.as_str()).collect();
+        assert_eq!(
+            ran,
+            [
+                "git rev-parse --abbrev-ref HEAD",
+                "git status --porcelain",
+                "git add -A",
+                "git commit --quiet -m 'Fix status'",
+                "git push --quiet -u origin agent/fix-run-1",
+                "gh pr create --head agent/fix-run-1 --title 'Fix status' --base main --body …",
+            ]
+        );
+        assert!(
+            commands
+                .iter()
+                .all(|c| c.status == "exit 0" && c.tone == ToolStatusTone::Success && !c.expanded),
+            "{commands:?}"
+        );
+        assert_eq!(commands[1].lines, [(None, " M status.txt".to_owned())]);
+        assert_eq!(
+            commands[5].lines,
+            [
+                (None, "https://github.com/acme/repo/pull/9".to_owned()),
+                (
+                    Some("ERR".to_owned()),
+                    "signed in with [secret:internal]".to_owned()
+                ),
+            ]
+        );
+        let shown = format!("{events:?}");
+        assert!(!shown.contains(PR_TOKEN), "{shown}");
+    }
+
     #[test]
     fn issue_steps_go_through_the_projects_issue_source_and_failed_label_updates_fail_the_step() {
         let temp = TempDir::new().unwrap();

@@ -18,7 +18,9 @@ use factory_workflows::{
     node_path::NodePath,
     run_hold::StepSettingsChange,
     step_context::TemplateContext,
-    workflow_run::{StepGitInfo, StepTranscriptEntry},
+    workflow_run::{
+        StepGitInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone,
+    },
 };
 
 use crate::{RunControlHandle, RunnerError, RunnerEvent, WorkflowRunRequest, git::RunDiffBase};
@@ -471,6 +473,67 @@ impl PathSource {
             None => String::new(),
         }
     }
+}
+
+/// How many lines of what a command printed to stdout its `Run` entry shows.
+const RUN_ENTRY_STDOUT_LINES: usize = 80;
+
+/// How many lines of what a command printed to stderr its `Run` entry shows, after its stdout.
+const RUN_ENTRY_STDERR_LINES: usize = 40;
+
+/// The `Run` entry a step's transcript shows for a command that ran to its end, `target` as the
+/// entry names it: its exit code, then the first lines it printed to `stdout` and the first it
+/// printed to `stderr`, badged ERR, expanded when it failed. A shell step's command shows this
+/// way, and so does each `git` and `gh` command a pull request step runs (BRUK-249). The lines
+/// show as they are given, so they come redacted.
+pub(crate) fn run_entry(
+    target: String,
+    exit_code: i32,
+    stdout: &[String],
+    stderr: &[String],
+) -> StepTranscriptEntry {
+    let mut output_lines: Vec<TerminalLine> = stdout
+        .iter()
+        .take(RUN_ENTRY_STDOUT_LINES)
+        .map(|line| TerminalLine {
+            badge: None,
+            badge_tone: TerminalBadgeTone::Info,
+            text: line.clone(),
+            muted_suffix: None,
+        })
+        .collect();
+    output_lines.extend(
+        stderr
+            .iter()
+            .take(RUN_ENTRY_STDERR_LINES)
+            .map(|line| TerminalLine {
+                badge: Some("ERR".to_owned()),
+                badge_tone: TerminalBadgeTone::Fail,
+                text: line.clone(),
+                muted_suffix: None,
+            }),
+    );
+    StepTranscriptEntry::ToolCall {
+        verb: "Run".to_owned(),
+        target,
+        status_text: format!("exit {exit_code}"),
+        status_tone: if exit_code == 0 {
+            ToolStatusTone::Success
+        } else {
+            ToolStatusTone::Error
+        },
+        output_lines,
+        expanded: exit_code != 0,
+    }
+}
+
+/// A finished child's output as lines, with bytes that aren't UTF-8 replaced rather than ending
+/// the output there.
+pub(crate) fn output_lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(crate) fn truncate_for_prompt(raw: &str, max_chars: usize) -> String {

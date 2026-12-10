@@ -774,7 +774,8 @@ fn a_module_step_runs_on_its_own_and_fails_without_a_module_to_run_it() {
 }
 
 /// A pull request step runs on its own, and when the project's token is to be used and none is
-/// picked, says where to pick one before it calls git or `gh`.
+/// picked, says where to pick one before it calls git or `gh`, in its transcript too
+/// (BRUK-249).
 #[test]
 fn a_pull_request_step_runs_on_its_own_and_says_where_to_pick_its_token() {
     let dir = TempDir::new().unwrap();
@@ -799,6 +800,9 @@ fn a_pull_request_step_runs_on_its_own_and_says_where_to_pick_its_token() {
         "{err:?}"
     );
     assert_eq!(started(&events), [(6, None)]);
+    assert_eq!(notices(&events), [err.to_string()]);
+    assert!(commands(&events).is_empty(), "{:?}", commands(&events));
+    assert_eq!(finished(&events), [(6, RunStepStatus::Failed)]);
 }
 
 fn pr_step() -> OpenPullRequestStepDef {
@@ -810,6 +814,25 @@ fn pr_step() -> OpenPullRequestStepDef {
         draft: None,
         on_failure: None,
     }
+}
+
+/// Each command in the steps' transcripts, with how it ended.
+fn commands(events: &[RunnerEvent]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::TranscriptAppended {
+                entry:
+                    StepTranscriptEntry::ToolCall {
+                        target,
+                        status_text,
+                        ..
+                    },
+                ..
+            } => Some((target.clone(), status_text.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Why a step that failed for want of a command failed.
@@ -864,7 +887,8 @@ fn a_pull_request_step_finds_gh_on_the_login_shells_path() {
 
 /// A pull request step that can't find `gh` says which `PATH` it looked on, before it commits or
 /// pushes anything, as a shell step whose command isn't found does: the login shell's, or a
-/// `PATH` among the project's variables, which wins over it (BRUK-229).
+/// `PATH` among the project's variables, which wins over it (BRUK-229). Its transcript says so
+/// too (BRUK-249).
 #[test]
 fn a_pull_request_step_that_cant_find_gh_says_which_path_it_looked_on() {
     let dir = TempDir::new().unwrap();
@@ -876,7 +900,10 @@ fn a_pull_request_step_that_cant_find_gh_says_which_path_it_looked_on() {
     let failure = |request: &WorkflowRunRequest| {
         let (result, _, events) = run_alone(request, &pr_step(), 0, None, &inputs(&[]), |_, _| {});
         assert_eq!(finished(&events), [(0, RunStepStatus::Failed)]);
-        process_failure(result)
+        assert!(commands(&events).is_empty(), "{:?}", commands(&events));
+        let reason = process_failure(result);
+        assert_eq!(notices(&events), [reason.as_str()]);
+        reason
     };
 
     assert_eq!(
@@ -896,7 +923,7 @@ fn a_pull_request_step_that_cant_find_gh_says_which_path_it_looked_on() {
 
 /// A pull request step that looks for `gh` on Bruk's own `PATH` says so, and why: with the
 /// login shell's off, where to turn it on, and when the login shell couldn't be read, its
-/// transcript says why, as a shell step's does (BRUK-229).
+/// transcript says why first, as a shell step's does (BRUK-229).
 #[test]
 fn a_pull_request_step_on_bruks_own_path_says_why_it_looked_there() {
     assert_eq!(
@@ -920,10 +947,50 @@ fn a_pull_request_step_on_bruks_own_path_says_why_it_looked_there() {
     let (result, _, events) = run_alone(&request, &pr_step(), 0, None, &inputs(&[]), |_, _| {});
     assert!(result.outcome.is_err());
     assert_eq!(
-        notices(&events),
-        [format!(
+        notices(&events).first(),
+        Some(&format!(
             "Commands run with Bruk's own PATH ({}) because Bruk couldn't read PATH from the login shell `/bin/zsh`: it timed out after 10s",
             bruk_path()
+        ))
+    );
+}
+
+/// A pull request step run on the default branch says in its transcript why it can't open a pull
+/// request from it, after the `git rev-parse` that found the branch, and pushes nothing
+/// (BRUK-249).
+#[test]
+fn a_pull_request_step_on_the_default_branch_says_why_in_its_transcript() {
+    let dir = TempDir::new().unwrap();
+    let (_origin, repo) = repo_with_origin(dir.path());
+    let bin = dir.path().join("login-bin");
+    let gh_log = dir.path().join("gh.log");
+    write_fake_cli(
+        &bin,
+        "gh",
+        &format!("#!/bin/sh\necho called >> '{}'\n", gh_log.display()),
+    );
+    let mut request = tool_only_request(&repo, Vec::new(), dir.path().join("rt"));
+    request.command_path = CommandPath::Given(Ok(vec![
+        bin,
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ]));
+
+    let (result, _, events) = run_alone(&request, &pr_step(), 0, None, &inputs(&[]), |_, _| {});
+
+    let reason = process_failure(result);
+    assert!(
+        reason.starts_with("Can't open a pull request from 'main'."),
+        "{reason}"
+    );
+    assert_eq!(
+        commands(&events),
+        [(
+            "git rev-parse --abbrev-ref HEAD".to_owned(),
+            "exit 0".to_owned()
         )]
     );
+    assert_eq!(notices(&events), [reason]);
+    assert_eq!(finished(&events), [(0, RunStepStatus::Failed)]);
+    assert!(!gh_log.exists(), "gh was called on the default branch");
 }
