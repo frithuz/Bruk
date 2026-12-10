@@ -1076,3 +1076,71 @@ fn a_workflows_recent_runs_open_the_run_pressed_and_all_its_runs() {
     assert!(app.screen().matches("id:runs-row-2").unwrap());
     assert!(app.screen().matches("id:runs-row-1").unwrap());
 }
+
+/// A workflow name too long for the Run history's workflow filter.
+const LONG_WORKFLOW_NAME: &str = "Triage and fix every issue the tracker sends us each week";
+
+/// The Run history's workflow filter grows with a short workflow name, but stops at its widest
+/// for a long one, which it cuts with an ellipsis before its chevron, and stays in the filter bar
+/// (BRUK-234).
+#[test]
+fn the_run_history_workflow_filter_cuts_a_long_workflow_name() {
+    use nsh_core::EllipsizeMode;
+
+    /// The widest the filter's button grows.
+    const MAX_WIDTH: f32 = 240.0;
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    project_with_workflows(
+        &payments,
+        &[(
+            "triage.yaml",
+            &format!(
+                "id: triage\nname: {LONG_WORKFLOW_NAME}\ndescription: Triages issues\nsteps:\n  - kind: shell_command\n    id: triage\n    name: Triage\n    command: echo triaged\n"
+            ),
+        )],
+    );
+    factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .register_project("payments", &payments, "main", "")
+        .unwrap();
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-filters").unwrap();
+    let (filter, bar) = ("id:runs-workflow-select", "id:runs-filters");
+
+    // All workflows keeps to one line, uncut, in a button narrower than its widest.
+    let short = format!("{filter} >> text:All workflows");
+    let layout = Layout::of(app.screen());
+    layout.assert_one_line(&short);
+    layout.assert_inside(&short, filter);
+    assert!(
+        layout.edges(filter).width() < MAX_WIDTH,
+        "{:?}",
+        layout.edges(filter)
+    );
+
+    // The long name is cut with an ellipsis in a button at its widest, which leaves its chevron
+    // room after the name and stays in the filter bar.
+    app.press(filter).unwrap();
+    app.press(&format!("role:option[{LONG_WORKFLOW_NAME}]"))
+        .unwrap();
+    let long = format!("{filter} >> text:{LONG_WORKFLOW_NAME}");
+    app.wait_for(&long).unwrap();
+    let layout = Layout::of(app.screen());
+    let button = layout.edges(filter);
+    assert!(
+        (button.width() - MAX_WIDTH).abs() < 0.5,
+        "{filter} is {button:?}"
+    );
+    layout.assert_inside(filter, bar);
+    layout.assert_inside(&long, filter);
+    layout.assert_truncated(&long, EllipsizeMode::Tail);
+    // The chevron, 13 points wide, after an 8-point gap and before the 10-point padding.
+    assert!(
+        layout.edges(&long).right + 8.0 + 13.0 <= button.right - 10.0 + 0.5,
+        "{:?} leaves no room for the chevron in {button:?}",
+        layout.edges(&long)
+    );
+}

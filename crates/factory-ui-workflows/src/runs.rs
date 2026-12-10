@@ -10,10 +10,13 @@ use nsh_base::{
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 /// The workflow filter's value for every workflow.
 const ALL_WORKFLOWS_VALUE: &str = "__all_workflows__";
+/// The widest a picker's button grows: a longer value, such as a long workflow name, is cut with
+/// an ellipsis (BRUK-234).
+const PICKER_MAX_WIDTH: f32 = 240.0;
 
 /// The color a run's status says itself in, wherever runs are listed.
 pub fn run_status_color(state: RunExecutionState) -> AdaptiveColor {
@@ -221,7 +224,9 @@ fn picker() -> nsh_base::SelectElement {
         )
 }
 
-/// What a picker shows of its value.
+/// What a picker shows of its value. Its button grows with the value up to
+/// [`PICKER_MAX_WIDTH`], and a value too long for that is cut with an ellipsis before the
+/// chevron, which stays whole (BRUK-234).
 fn picker_trigger(value: impl Fn() -> String + 'static) -> impl IntoElement {
     view()
         .flex_row()
@@ -230,6 +235,7 @@ fn picker_trigger(value: impl Fn() -> String + 'static) -> impl IntoElement {
         .gap(px(8.0))
         .h(px(28.0))
         .min_w(px(140.0))
+        .max_w(px(PICKER_MAX_WIDTH))
         .px(px(10.0))
         .rounded(px(7.0))
         .border_1()
@@ -238,7 +244,7 @@ fn picker_trigger(value: impl Fn() -> String + 'static) -> impl IntoElement {
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(
             text(value)
-                .truncate()
+                .shrink_and_truncate()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_primary()),
