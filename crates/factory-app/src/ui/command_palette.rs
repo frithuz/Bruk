@@ -2,7 +2,8 @@
 //! modules that are on, from any page. Bruk's come first, available where their menu items are;
 //! the modules' follow under *From modules*, each with its module's name, where their `when`
 //! holds, after a "Switch to … tab" for each of the run view's module tabs (BRUK-84). Up and Down
-//! move the highlight, Return runs it, and Escape closes the palette.
+//! move the highlight, Return runs it, and Escape closes the palette. Each row stays in place as
+//! the list changes around it (BRUK-256).
 
 use std::rc::Rc;
 
@@ -108,6 +109,18 @@ pub(crate) fn command_palette() -> impl IntoElement {
     let query = signal(String::new());
     let highlighted = signal(0usize);
     let current = move || query.with_untracked(String::clone);
+    // What the palette lists, kept as it is while nothing it shows changes: a module's view
+    // landing, say, leaves its rows in place (BRUK-256).
+    let listed = computed(move || entries(&rows(&query.get())));
+    let lit = computed(move || {
+        let count = listed.with(|entries| {
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, Entry::Command { .. }))
+                .count()
+        });
+        highlighted.get().min(count.saturating_sub(1))
+    });
     on_key_with("escape", always(), |_| {
         store::set_command_palette_open(false)
     });
@@ -180,49 +193,157 @@ pub(crate) fn command_palette() -> impl IntoElement {
                         ),
                 ),
         )
-        .child(scroll().max_h(px(340.0)).child(dynamic(move || {
-            let filter = query.get();
-            let rows = rows(&filter);
-            let lit = highlighted.get().min(rows.len().saturating_sub(1));
-            let mut list = view().gap(px(2.0));
-            if rows.is_empty() {
-                return list
-                    .child(
-                        text(format!("No commands match “{}”.", filter.trim()))
+        .child(
+            scroll().max_h(px(340.0)).child(
+                view()
+                    .gap(px(2.0))
+                    .child(when(
+                        move || listed.with(Vec::is_empty),
+                        move || {
+                            text(move || {
+                                query.with(|filter| {
+                                    format!("No commands match “{}”.", filter.trim())
+                                })
+                            })
                             .text_size(px(12.0))
                             .text_color(palette::text_muted())
-                            .py(px(6.0)),
-                    )
-                    .into_element();
-            }
-            let mut modules_started = false;
-            for (index, row) in rows.into_iter().enumerate() {
-                if row.module_name.is_some() && !modules_started {
-                    modules_started = true;
-                    list = list.child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .pt(px(6.0))
-                            .pb(px(2.0))
-                            .px(px(4.0))
-                            .child(icons::module_puzzle(11.0, palette::text_muted()))
-                            .child(
-                                text("From modules")
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::text_muted()),
-                            ),
-                    );
-                }
-                list = list.child(palette_row(row, index == lit));
-            }
-            list.into_element()
-        })))
+                            .py(px(6.0))
+                        },
+                    ))
+                    .child(each(
+                        move || listed.get(),
+                        Entry::key,
+                        move |entry, _| palette_entry(entry, lit, query),
+                    )),
+            ),
+        )
 }
 
-fn palette_row(row: Row, highlighted: bool) -> impl IntoElement {
+/// What the palette shows of a command.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RowShown {
+    test_id: String,
+    title: String,
+    description: String,
+    module_name: Option<String>,
+    shortcut: Option<String>,
+}
+
+/// An entry of the palette's list: the *From modules* heading, or a command, with its place among
+/// the commands listed.
+#[derive(Clone, Debug, PartialEq)]
+enum Entry {
+    ModulesHeading,
+    Command { index: usize, row: RowShown },
+}
+
+impl Entry {
+    /// What keeps the entry's view as the list changes: the command's test id.
+    fn key(&self) -> String {
+        match self {
+            Entry::ModulesHeading => "from-modules".to_owned(),
+            Entry::Command { row, .. } => row.test_id.clone(),
+        }
+    }
+}
+
+/// What the palette lists for `rows`: Bruk's commands, then the modules' under their heading.
+fn entries(rows: &[Row]) -> Vec<Entry> {
+    let mut entries = Vec::with_capacity(rows.len() + 1);
+    for (index, row) in rows.iter().enumerate() {
+        if row.module_name.is_some() && !entries.contains(&Entry::ModulesHeading) {
+            entries.push(Entry::ModulesHeading);
+        }
+        entries.push(Entry::Command {
+            index,
+            row: RowShown {
+                test_id: row.test_id.clone(),
+                title: row.title.clone(),
+                description: row.description.clone(),
+                module_name: row.module_name.clone(),
+                shortcut: row.shortcut.clone(),
+            },
+        });
+    }
+    entries
+}
+
+fn palette_entry(entry: ReadSignal<Entry>, lit: Memo<usize>, query: Signal<String>) -> AnyElement {
+    match entry.get_untracked() {
+        Entry::ModulesHeading => view()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .pt(px(6.0))
+            .pb(px(2.0))
+            .px(px(4.0))
+            .child(icons::module_puzzle(11.0, palette::text_muted()))
+            .child(
+                text("From modules")
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_muted()),
+            )
+            .into_element(),
+        Entry::Command { row, .. } => palette_row(entry, row.test_id, lit, query).into_element(),
+    }
+}
+
+/// A command's row, which runs it: kept as the list changes around it, with what it says and
+/// whether it's highlighted changing in place.
+fn palette_row(
+    entry: ReadSignal<Entry>,
+    test_id: String,
+    lit: Memo<usize>,
+    query: Signal<String>,
+) -> impl IntoElement {
+    let shown = computed(move || {
+        entry.with(|entry| match entry {
+            Entry::Command { row, .. } => row.clone(),
+            Entry::ModulesHeading => RowShown::default(),
+        })
+    });
+    let highlighted = computed(move || {
+        entry.with(|entry| matches!(entry, Entry::Command { index, .. } if *index == lit.get()))
+    });
+    let chosen = test_id.clone();
+    button()
+        .test_id(&test_id)
+        .accessibility_label(move || {
+            Some(SharedString::from(shown.with(
+                |row| match &row.module_name {
+                    Some(module) => format!("{} ({module})", row.title),
+                    None => row.title.clone(),
+                },
+            )))
+        })
+        // The command as it is when pressed.
+        .on_press(move || {
+            let rows = rows(&query.with_untracked(String::clone));
+            if let Some(row) = rows.iter().find(|row| row.test_id == chosen) {
+                choose(row);
+            }
+        })
+        .px(px(9.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .bg(move || {
+            if highlighted.get() {
+                palette::subtle_surface_bg()
+            } else {
+                palette::card_bg()
+            }
+        })
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(dynamic(move || shown.with(palette_row_content)))
+}
+
+/// What a command's row says: its title over its description, then its module and its shortcut.
+fn palette_row_content(row: &RowShown) -> [AnyElement; 2] {
     let mut title = view().gap(px(1.0)).flex_1().min_w(px(0.0)).child(
         text(row.title.clone())
             .text_size(px(12.5))
@@ -266,28 +387,5 @@ fn palette_row(row: Row, highlighted: bool) -> impl IntoElement {
                 .text_color(palette::text_muted()),
         );
     }
-    let label = match &row.module_name {
-        Some(module) => format!("{} ({module})", row.title),
-        None => row.title.clone(),
-    };
-    let run = row.clone();
-    button()
-        .test_id(&row.test_id)
-        .accessibility_label(label)
-        .on_press(move || choose(&run))
-        .px(px(9.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
-        .bg(if highlighted {
-            palette::subtle_surface_bg()
-        } else {
-            palette::card_bg()
-        })
-        .hover(|s| s.bg(palette::subtle_surface_bg()))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(title)
-        .child(trailing)
+    [title.into_element(), trailing.into_element()]
 }

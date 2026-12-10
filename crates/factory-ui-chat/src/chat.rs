@@ -1259,6 +1259,27 @@ fn transcript(
     scroller: ElementRef,
     following: Signal<bool>,
 ) -> impl IntoElement {
+    // The questions the running turn waits on, each kept as the chat changes around it (BRUK-256).
+    let chat_id = computed(move || meta.with(|m| m.as_ref().map(|m| m.id.clone())));
+    let prompts = computed(move || {
+        let chat_id = chat_id.get().unwrap_or_default();
+        store::active_chat_permission_prompts()
+            .iter()
+            .map(|prompt| PromptShown {
+                chat_id: chat_id.clone(),
+                id: prompt.id.clone(),
+                question: prompt.question(),
+                target: prompt
+                    .command
+                    .clone()
+                    .or_else(|| prompt.network_host.clone())
+                    .unwrap_or_else(|| prompt.title.clone()),
+                is_network: prompt.network_host.is_some() && !prompt.escapes_sandbox,
+                warning: prompt.warning(),
+                wait: prompt.timeout_label(),
+            })
+            .collect::<Vec<_>>()
+    });
     scroll()
         .element_ref(&scroller)
         .flex_1()
@@ -1285,26 +1306,11 @@ fn transcript(
                             |row: &ChatEntryRow| (row.chat_id.clone(), row.index),
                             |row, _| chat_entry_view(row),
                         ))
-                        .child(dynamic(move || {
-                            let chat_id = meta.get().map(|m| m.id).unwrap_or_default();
-                            let mut prompts = view().gap(px(10.0));
-                            for prompt in store::active_chat_permission_prompts() {
-                                prompts = prompts.child(permission_prompt_card(
-                                    chat_id.clone(),
-                                    prompt.id.clone(),
-                                    prompt.question(),
-                                    prompt
-                                        .command
-                                        .clone()
-                                        .or_else(|| prompt.network_host.clone())
-                                        .unwrap_or_else(|| prompt.title.clone()),
-                                    prompt.network_host.is_some() && !prompt.escapes_sandbox,
-                                    prompt.warning(),
-                                    prompt.timeout_label(),
-                                ));
-                            }
-                            prompts.into_element()
-                        }))
+                        .child(view().gap(px(10.0)).child(each(
+                            move || prompts.get(),
+                            |prompt: &PromptShown| (prompt.chat_id.clone(), prompt.id.clone()),
+                            |prompt, _| permission_prompt_card(prompt),
+                        )))
                         .child(when(
                             move || {
                                 let running = meta.get().is_some_and(|m| m.status.is_running());
@@ -3605,29 +3611,40 @@ fn notice_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
         }))
 }
 
-/// A question the running turn waits on (a host to reach, a command to run outside the sandbox),
-/// with Allow Once and Deny. Nothing here allows it for longer.
-fn permission_prompt_card(
+/// What a question the running turn waits on shows.
+#[derive(Clone, Debug, PartialEq)]
+struct PromptShown {
     chat_id: String,
-    prompt_id: String,
+    id: String,
     question: String,
+    /// The command to run, or the host to reach.
     target: String,
     is_network: bool,
     warning: Option<String>,
+    /// How long it waits for an answer.
     wait: String,
-) -> impl IntoElement {
-    let warns = warning.is_some();
-    let mut card = view()
+}
+
+/// A question the running turn waits on (a host to reach, a command to run outside the sandbox),
+/// with Allow Once and Deny. Nothing here allows it for longer. What it says changes in place, so
+/// its buttons stay as the chat changes around it.
+fn permission_prompt_card(prompt: ReadSignal<PromptShown>) -> impl IntoElement {
+    let (chat_id, prompt_id) = prompt.with_untracked(|p| (p.chat_id.clone(), p.id.clone()));
+    let is_network = computed(move || prompt.with(|p| p.is_network));
+    let warning = computed(move || prompt.with(|p| p.warning.clone()));
+    let card = view()
         .test_id("chat-permission-prompt")
         .ml(px(34.0))
         .p(px(12.0))
         .gap(px(10.0))
         .rounded(px(10.0))
         .border_1()
-        .border_color(if warns {
-            palette::pill_warning_border()
-        } else {
-            palette::border_color()
+        .border_color(move || {
+            if warning.with(Option::is_some) {
+                palette::pill_warning_border()
+            } else {
+                palette::border_color()
+            }
         })
         .bg(palette::card_bg())
         .child(
@@ -3635,13 +3652,15 @@ fn permission_prompt_card(
                 .flex_row()
                 .items_center()
                 .gap(px(7.0))
-                .child(if is_network {
-                    icons::globe(palette::text_muted()).into_element()
-                } else {
-                    icons::alert_circle(palette::pill_warning_text()).into_element()
-                })
+                .child(dynamic(move || {
+                    if is_network.get() {
+                        icons::globe(palette::text_muted()).into_element()
+                    } else {
+                        icons::alert_circle(palette::pill_warning_text()).into_element()
+                    }
+                }))
                 .child(
-                    text(question)
+                    text(move || prompt.with(|p| p.question.clone()))
                         .flex_1()
                         .min_w(px(0.0))
                         .text_size(px(13.0))
@@ -3656,36 +3675,37 @@ fn permission_prompt_card(
                 .rounded(px(7.0))
                 .bg(palette::subtle_surface_bg())
                 .child(
-                    text(target)
+                    text(move || prompt.with(|p| p.target.clone()))
                         .selectable(true)
                         .app_class("font-mono")
                         .text_size(px(12.5))
                         .text_color(palette::text_primary()),
                 ),
-        );
-    if let Some(warning) = warning {
-        card = card.child(
-            view()
-                .test_id("chat-permission-warning")
-                .flex_row()
-                .items_start()
-                .gap(px(7.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(palette::pill_warning_border())
-                .bg(palette::pill_warning_bg())
-                .child(
-                    text(warning)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::pill_warning_text()),
-                ),
-        );
-    }
+        )
+        .child(when(
+            move || warning.with(Option::is_some),
+            move || {
+                view()
+                    .test_id("chat-permission-warning")
+                    .flex_row()
+                    .items_start()
+                    .gap(px(7.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(palette::pill_warning_border())
+                    .bg(palette::pill_warning_bg())
+                    .child(
+                        text(move || warning.get().unwrap_or_default())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::pill_warning_text()),
+                    )
+            },
+        ));
     let (allow_chat, allow_prompt) = (chat_id.clone(), prompt_id.clone());
     card.child(
         view()
@@ -3693,11 +3713,13 @@ fn permission_prompt_card(
             .items_center()
             .gap(px(8.0))
             .child(
-                text(format!("Denied if you don't answer within {wait}."))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(11.5))
-                    .text_color(palette::text_muted()),
+                text(move || {
+                    prompt.with(|p| format!("Denied if you don't answer within {}.", p.wait))
+                })
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
             )
             .child(
                 button()

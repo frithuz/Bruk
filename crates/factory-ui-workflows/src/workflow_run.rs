@@ -13,7 +13,7 @@ use factory_workflows::{
     BlockKind, DiagramBlock, DiagramCase, DiagramHandler, DiagramItem, DiagramStep, HandlerThen,
     JoinMode, LoopAttempts, LoopRepeatMode, NodePath, RunDetailTab, RunExecutionState, RunPath,
     RunStepDetail, RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
-    ToolStatusTone, WorkflowRunViewData, workflow_run::StepSubagentRun,
+    ToolStatusTone, WorkflowDiagram, WorkflowRunViewData, workflow_run::StepSubagentRun,
 };
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
@@ -33,17 +33,37 @@ const DIAGRAM_STEP_WIDTH: f32 = 188.0;
 /// for an entry of a subagent's run, its place in that run plus one (0 for the step's own).
 type CardKey = (usize, usize, usize);
 
+/// The signals the run's canvas keeps of what people opened and closed in it.
+#[derive(Clone, Copy)]
+struct CanvasUi {
+    attempt_details_open: Signal<bool>,
+    toggled_tool_cards: Signal<BTreeSet<CardKey>>,
+    collapsed_diff_files: Signal<BTreeSet<String>>,
+    /// The files of a held run's settings change people folded away (BRUK-154).
+    collapsed_settings_files: Signal<BTreeSet<String>>,
+}
+
 /// Main Workflow Run split canvas (run detail + steering composer on left, step inspector on right).
+///
+/// Each part of the canvas reads only what it shows of the run, so an event of the run draws again
+/// only the parts it changed, and what changes outside the run (a module's view landing, a check of
+/// an agent that leaves the held run's banner as it is) draws none of them. Selecting a step
+/// changes how the step cards look in place and draws the Output tab again for it (BRUK-256).
 pub fn workflow_run_view() -> impl IntoElement {
     let steer_draft = signal(String::new());
-    let attempt_details_open = signal(false);
-    let toggled_tool_cards = signal(BTreeSet::<CardKey>::new());
-    let collapsed_diff_files = signal(BTreeSet::<String>::new());
-    // The files of a held run's settings change people folded away (BRUK-154).
-    let collapsed_settings_files = signal(BTreeSet::<String>::new());
+    let ui = CanvasUi {
+        attempt_details_open: signal(false),
+        toggled_tool_cards: signal(BTreeSet::new()),
+        collapsed_diff_files: signal(BTreeSet::new()),
+        collapsed_settings_files: signal(BTreeSet::new()),
+    };
+    let run = computed(store::active_workflow_run);
+    let empty = computed(move || run.with(WorkflowRunViewData::is_empty));
+    let workflow_name = computed(move || run.with(|run| run.workflow_name.clone()));
+    let tab = computed(store::workflow_run_tab);
     // The module tab people chose, while it is in the tab bar. Its view is drawn outside the run's
-    // canvas, which is built again on every event of the run, so it stays on screen meanwhile.
-    let module_tab = computed(|| match store::workflow_run_tab() {
+    // canvas, so it stays on screen as the run goes.
+    let module_tab = computed(move || match tab.get() {
         RunDetailTab::Module(reference) => Some(reference),
         _ => None,
     });
@@ -63,61 +83,19 @@ pub fn workflow_run_view() -> impl IntoElement {
                     scroll().flex_1().min_h(px(0.0)).child(
                         view()
                             .flex_1()
-                            .child(dynamic(move || {
-                                let run = store::active_workflow_run();
-                                if run.is_empty() {
-                                    return workflow_run_empty_state(&run).into_element();
-                                }
-                                let selected_idx = store::workflow_run_selected_step()
-                                    .min(run.steps.len().saturating_sub(1));
-                                let active_tab = store::workflow_run_tab();
-                                let on_module_tab = matches!(active_tab, RunDetailTab::Module(_));
-                                let attempt_open = attempt_details_open.get();
-                                let toggled_cards = toggled_tool_cards.get();
-
-                                let mut canvas = view()
-                                    .flex_1()
-                                    .px(px(22.0))
-                                    .pt(px(18.0))
-                                    .pb(px(if on_module_tab { 14.0 } else { 16.0 }))
-                                    .gap(px(14.0))
-                                    .child(run_header(&run));
-                                if let Some(banner) = store::active_held_run_banner() {
-                                    canvas = canvas
-                                        .child(held_run_banner(banner, collapsed_settings_files));
-                                }
-                                if let Some(banner) = store::active_failed_run_banner() {
-                                    canvas = canvas.child(failed_run_banner(banner));
-                                }
-                                canvas = canvas
-                                    .child(run_diagram(&run, selected_idx))
-                                    .child(detail_tab_bar(&run, &active_tab));
-
-                                canvas = match active_tab {
-                                    RunDetailTab::Output => {
-                                        if let Some(step) = run.steps.get(selected_idx) {
-                                            canvas.child(output_tab_view(
-                                                &run,
-                                                step,
-                                                selected_idx,
-                                                attempt_open,
-                                                attempt_details_open,
-                                                &toggled_cards,
-                                                toggled_tool_cards,
-                                            ))
-                                        } else {
-                                            canvas
-                                        }
-                                    }
-                                    RunDetailTab::Diff => {
-                                        canvas.child(diff_tab_view(&run, collapsed_diff_files))
-                                    }
-                                    // Drawn below, by `module_tab_content`.
-                                    RunDetailTab::Module(_) => canvas,
-                                };
-
-                                canvas.into_element()
-                            }))
+                            .child(when(
+                                move || empty.get(),
+                                move || {
+                                    dynamic(move || workflow_run_empty_state(&workflow_name.get()))
+                                },
+                            ))
+                            .child(when(move || !empty.get(), move || run_canvas(run, tab, ui)))
+                            // The Output and Diff tabs end 2 points further down the canvas than a
+                            // module's tab, whose card under the canvas has room of its own.
+                            .child(when(
+                                move || !empty.get() && module_tab.with(Option::is_none),
+                                || view().h(px(2.0)),
+                            ))
                             .child(when(
                                 move || module_tab.get().is_some(),
                                 move || module_tab_content(module_tab),
@@ -139,11 +117,81 @@ pub fn workflow_run_view() -> impl IntoElement {
         ))
 }
 
-fn workflow_run_empty_state(run: &WorkflowRunViewData) -> impl IntoElement {
-    let title = if run.workflow_name.trim().is_empty() {
+/// The run's canvas (`wf-run-canvas`): its header, why it's held or why it failed, its diagram,
+/// its tabs, and the Output or Diff tab, each drawn from what it shows of `run`.
+fn run_canvas(
+    run: Memo<WorkflowRunViewData>,
+    tab: Memo<RunDetailTab>,
+    ui: CanvasUi,
+) -> impl IntoElement {
+    // The step selected, among those the run has.
+    let selected = computed(move || {
+        let steps = run.with(|run| run.steps.len());
+        store::workflow_run_selected_step().min(steps.saturating_sub(1))
+    });
+    let held = computed(store::active_held_run_banner);
+    let failed = computed(store::active_failed_run_banner);
+    view()
+        .test_id("wf-run-canvas")
+        .flex_1()
+        .px(px(22.0))
+        .pt(px(18.0))
+        .pb(px(14.0))
+        .gap(px(14.0))
+        .child(run_header(run))
+        .child(dynamic(move || {
+            held.get()
+                .map(|banner| held_run_banner(banner, ui.collapsed_settings_files))
+        }))
+        .child(dynamic(move || failed.get().map(failed_run_banner)))
+        .child(run_diagram(run, selected))
+        .child(detail_tab_bar(run, tab))
+        .child(tab_content(run, tab, selected, ui))
+}
+
+/// What the canvas shows under its tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabShown {
+    /// The output of the step selected, by its place among the run's steps; nothing while the run
+    /// has no steps yet.
+    Output(Option<usize>),
+    Diff,
+    /// A module's tab, whose view shows under the canvas.
+    Module,
+}
+
+/// The Output tab for the step selected, or the Diff tab, drawn again only when the tab or the
+/// step selected changes.
+fn tab_content(
+    run: Memo<WorkflowRunViewData>,
+    tab: Memo<RunDetailTab>,
+    selected: Memo<usize>,
+    ui: CanvasUi,
+) -> impl IntoElement {
+    let shown = computed(move || {
+        tab.with(|tab| match tab {
+            RunDetailTab::Output => TabShown::Output(
+                run.with(|run| !run.steps.is_empty())
+                    .then(|| selected.get()),
+            ),
+            RunDetailTab::Diff => TabShown::Diff,
+            RunDetailTab::Module(_) => TabShown::Module,
+        })
+    });
+    dynamic(move || match shown.get() {
+        TabShown::Output(Some(step_index)) => {
+            Some(output_tab_view(run, step_index, ui).into_element())
+        }
+        TabShown::Diff => Some(diff_tab_view(run, ui.collapsed_diff_files).into_element()),
+        TabShown::Output(None) | TabShown::Module => None,
+    })
+}
+
+fn workflow_run_empty_state(workflow_name: &str) -> impl IntoElement + use<> {
+    let title = if workflow_name.trim().is_empty() {
         "No workflow runs yet".to_owned()
     } else {
-        format!("No runs for '{}' yet", run.workflow_name)
+        format!("No runs for '{workflow_name}' yet")
     };
     view()
         .test_id("wf-run-empty-state")
@@ -212,7 +260,29 @@ fn workflow_run_empty_state(run: &WorkflowRunViewData) -> impl IntoElement {
 
 // --- Run Header & Pipeline Strip --------------------------------------------------------
 
-fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
+/// What the run's header shows: its number, its state and what its pill says of it, and its
+/// subtitle.
+#[derive(Clone, Debug, PartialEq)]
+struct HeaderShown {
+    run_number: u32,
+    execution_state: RunExecutionState,
+    pill: String,
+    subtitle: String,
+}
+
+fn run_header(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
+    let shown = computed(move || {
+        run.with(|run| HeaderShown {
+            run_number: run.run_number,
+            execution_state: run.execution_state,
+            pill: run.status_pill_label(),
+            subtitle: run.subtitle.clone(),
+        })
+    });
+    dynamic(move || shown.with(run_header_view))
+}
+
+fn run_header_view(run: &HeaderShown) -> AnyElement {
     let (pill_bg, pill_fg) = match run.execution_state {
         RunExecutionState::Running => (palette::status_running_bg(), palette::link_blue()),
         RunExecutionState::Paused | RunExecutionState::NeedsApproval => {
@@ -273,7 +343,7 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
                         .bg(pill_bg)
                         .child(pill_icon)
                         .child(
-                            text(run.status_pill_label())
+                            text(run.pill.clone())
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .tabular_nums()
@@ -286,6 +356,7 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
         )
+        .into_element()
 }
 
 /// Says why the run is held before a step (BRUK-105): frozen, or needing its agent signed in,
@@ -486,21 +557,27 @@ fn failed_run_banner(banner: store::FailedRunBanner) -> impl IntoElement {
         .child(actions)
 }
 
-/// How each file of a held run's settings change changed, as the Diff tab shows a file.
+/// How each file of a held run's settings change changed, as the Diff tab shows a file. Folding a
+/// file away draws these again, and nothing else of the banner.
 fn settings_diff_cards(
     diffs: &[DiffFileChange],
     collapsed_files: Signal<BTreeSet<String>>,
 ) -> impl IntoElement {
-    let collapsed = collapsed_files.get();
-    let mut cards = view().test_id("wf-held-settings-diffs").gap(px(8.0));
-    for file in diffs {
-        cards = cards.child(diff_file_card(
-            file,
-            collapsed.contains(&file.path),
-            collapsed_files,
-        ));
-    }
-    cards
+    let diffs = diffs.to_vec();
+    view()
+        .test_id("wf-held-settings-diffs")
+        .gap(px(8.0))
+        .child(dynamic(move || {
+            collapsed_files.with(|collapsed| {
+                diffs
+                    .iter()
+                    .map(|file| {
+                        diff_file_card(file, collapsed.contains(&file.path), collapsed_files)
+                            .into_element()
+                    })
+                    .collect::<Vec<_>>()
+            })
+        }))
 }
 
 fn held_banner_button(
@@ -530,45 +607,108 @@ fn held_banner_button(
 
 // --- Diagram ---------------------------------------------------------------------------
 
+/// What the diagram's step cards read: each step's card, kept up to date, the step selected, and
+/// how many steps the run has.
+#[derive(Clone, Copy)]
+struct DiagramRun {
+    cards: Memo<Vec<StepCard>>,
+    selected: Memo<usize>,
+    steps: usize,
+}
+
+/// What the run's diagram is laid out from: its workflow's diagram, the run's path over it, and
+/// how many steps the run has.
+#[derive(Clone, Debug, PartialEq)]
+struct DiagramShape {
+    diagram: WorkflowDiagram,
+    path: RunPath,
+    steps: usize,
+}
+
+/// What a step's card in the diagram shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct StepCard {
+    number: usize,
+    title: String,
+    status: RunStepStatus,
+    duration: Option<String>,
+    loop_badge: Option<String>,
+    actor_badge: String,
+    node_path: NodePath,
+}
+
+impl StepCard {
+    fn of(step: &RunStepDetail) -> Self {
+        Self {
+            number: step.number,
+            title: step.title.clone(),
+            status: step.status,
+            duration: step.duration.clone(),
+            loop_badge: step.loop_badge.clone(),
+            actor_badge: step.actor_badge.clone(),
+            node_path: step.node_path.clone(),
+        }
+    }
+}
+
 /// The run's workflow, left to right, with the run's path over it (BRUK-168): each step as its run
 /// in the attempt its loop shows, blocks with their steps inside, scrolling sideways when it's
 /// long. A run an older Bruk saved has no diagram, and shows its steps in a row, in the order they
 /// started.
-fn run_diagram(run: &WorkflowRunViewData, selected_idx: usize) -> impl IntoElement {
-    let content = if run.diagram.is_empty() {
-        let mut row = view().flex_row().items_center();
-        for (idx, step) in run.steps.iter().enumerate() {
-            if idx > 0 {
-                row = row.child(diagram_connector());
-            }
-            row = row.child(step_card(step, idx, idx == selected_idx));
-        }
-        row.into_element()
-    } else {
-        let path = run.path_over_diagram(selected_idx);
-        diagram_row(run, &run.diagram.items, &path, selected_idx)
-    };
+///
+/// It's laid out again only when the run's path over it changes (a step starting, another attempt
+/// shown): a step's card follows how the step goes, and whether it's selected, in place.
+fn run_diagram(run: Memo<WorkflowRunViewData>, selected: Memo<usize>) -> impl IntoElement {
+    let cards = computed(move || run.with(|run| run.steps.iter().map(StepCard::of).collect()));
+    let shape = computed(move || {
+        let selected = selected.get();
+        run.with(|run| DiagramShape {
+            path: if run.diagram.is_empty() {
+                RunPath::default()
+            } else {
+                run.path_over_diagram(selected)
+            },
+            diagram: run.diagram.clone(),
+            steps: run.steps.len(),
+        })
+    });
     scroll()
         .horizontal()
         .test_id("wf-run-diagram")
-        .child(view().flex_row().items_start().pb(px(2.0)).child(content))
+        .child(dynamic(move || {
+            shape.with(|shape| {
+                let run = DiagramRun {
+                    cards,
+                    selected,
+                    steps: shape.steps,
+                };
+                let content = if shape.diagram.is_empty() {
+                    let mut row = view().flex_row().items_center();
+                    for idx in 0..shape.steps {
+                        if idx > 0 {
+                            row = row.child(diagram_connector());
+                        }
+                        row = row.child(step_card(run, idx));
+                    }
+                    row.into_element()
+                } else {
+                    diagram_row(run, &shape.diagram.items, &shape.path)
+                };
+                view().flex_row().items_start().pb(px(2.0)).child(content)
+            })
+        }))
 }
 
 /// `items` one after another, left to right.
-fn diagram_row(
-    run: &WorkflowRunViewData,
-    items: &[DiagramItem],
-    path: &RunPath,
-    selected_idx: usize,
-) -> AnyElement {
+fn diagram_row(run: DiagramRun, items: &[DiagramItem], path: &RunPath) -> AnyElement {
     let mut row = view().flex_row().items_center();
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
             row = row.child(diagram_connector());
         }
         row = match item {
-            DiagramItem::Step(step) => row.child(diagram_step(run, step, path, selected_idx)),
-            DiagramItem::Block(block) => row.child(diagram_block(run, block, path, selected_idx)),
+            DiagramItem::Step(step) => row.child(diagram_step(run, step, path)),
+            DiagramItem::Block(block) => row.child(diagram_block(run, block, path)),
         };
     }
     row.into_element()
@@ -585,17 +725,9 @@ fn diagram_connector() -> impl IntoElement {
 /// A step of the diagram: the card of its run, which selects it, or a card saying it hasn't
 /// started when the run hasn't come to it (in the attempt its loop shows); and under it, what runs
 /// once it fails (BRUK-170).
-fn diagram_step(
-    run: &WorkflowRunViewData,
-    step: &DiagramStep,
-    path: &RunPath,
-    selected_idx: usize,
-) -> AnyElement {
-    let card = match path
-        .step(&step.path)
-        .and_then(|index| Some((index, run.steps.get(index)?)))
-    {
-        Some((index, detail)) => step_card(detail, index, index == selected_idx).into_element(),
+fn diagram_step(run: DiagramRun, step: &DiagramStep, path: &RunPath) -> AnyElement {
+    let card = match path.step(&step.path).filter(|index| *index < run.steps) {
+        Some(index) => step_card(run, index).into_element(),
         None => unstarted_step_card(step).into_element(),
     };
     match &step.on_failure {
@@ -610,7 +742,6 @@ fn diagram_step(
                 "If it fails",
                 handler,
                 path,
-                selected_idx,
             ))
             .into_element(),
         None => card,
@@ -655,7 +786,7 @@ fn unstarted_step_card(step: &DiagramStep) -> impl IntoElement {
                 ),
         )
         .child(actor_pill(
-            &step.actor_badge,
+            step.actor_badge.clone(),
             palette::divider_color(),
             palette::tag_pill_bg(),
         ))
@@ -664,7 +795,11 @@ fn unstarted_step_card(step: &DiagramStep) -> impl IntoElement {
 /// The pill of a diagram step's card that says who or what runs it (`Shell · cargo test`,
 /// `Claude · implementation-reviewer`). A badge longer than the card is wide shrinks to the card's
 /// width and ends with an ellipsis (BRUK-232).
-fn actor_pill(badge: &str, border: AdaptiveColor, bg: AdaptiveColor) -> impl IntoElement {
+fn actor_pill(
+    badge: impl IntoReactive<SharedString>,
+    border: impl IntoReactive<AdaptiveColor>,
+    bg: impl IntoReactive<AdaptiveColor>,
+) -> impl IntoElement {
     view().flex_row().child(
         view()
             .flex_shrink(1.0)
@@ -676,7 +811,7 @@ fn actor_pill(badge: &str, border: AdaptiveColor, bg: AdaptiveColor) -> impl Int
             .border_color(border)
             .bg(bg)
             .child(
-                text(badge.to_owned())
+                text(badge)
                     .shrink_and_truncate()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
@@ -689,12 +824,7 @@ fn actor_pill(badge: &str, border: AdaptiveColor, bg: AdaptiveColor) -> impl Int
 /// others; its steps, a row each set of them stacked; when a loop's attempt passes; for a parallel
 /// block, what picks the lane it keeps (BRUK-178) and what runs once its lanes' changes conflict
 /// (BRUK-177); and what runs once it fails.
-fn diagram_block(
-    run: &WorkflowRunViewData,
-    block: &DiagramBlock,
-    path: &RunPath,
-    selected_idx: usize,
-) -> AnyElement {
+fn diagram_block(run: DiagramRun, block: &DiagramBlock, path: &RunPath) -> AnyElement {
     let is_loop = matches!(block.kind, BlockKind::Loop { .. });
     let (icon, badge) = match &block.kind {
         BlockKind::Loop {
@@ -771,33 +901,19 @@ fn diagram_block(
         // didn't take show as skipped.
         BlockKind::Branch { cases } => {
             for (case, row) in cases.iter().zip(&block.rows) {
-                rows = rows.child(branch_case_row(
-                    run,
-                    &block.path,
-                    case,
-                    row,
-                    path,
-                    selected_idx,
-                ));
+                rows = rows.child(branch_case_row(run, &block.path, case, row, path));
             }
         }
         // A parallel block's lanes, one under another as they run side by side (BRUK-175), each
         // with its id and how it ended, over its steps.
         BlockKind::Parallel { lanes, .. } => {
             for (lane, row) in lanes.iter().zip(&block.rows) {
-                rows = rows.child(lane_row(
-                    run,
-                    &block.path,
-                    &lane.id,
-                    row,
-                    path,
-                    selected_idx,
-                ));
+                rows = rows.child(lane_row(run, &block.path, &lane.id, row, path));
             }
         }
         BlockKind::Loop { .. } | BlockKind::Composite { .. } => {
             for row in &block.rows {
-                rows = rows.child(diagram_row(run, row, path, selected_idx));
+                rows = rows.child(diagram_row(run, row, path));
             }
         }
     }
@@ -875,20 +991,20 @@ fn diagram_block(
         );
     }
     if !block.pick.is_empty() {
-        frame = frame.child(view().mx(px(12.0)).mb(px(12.0)).child(pick_handler(
-            run,
-            block,
-            path,
-            selected_idx,
-        )));
+        frame = frame.child(
+            view()
+                .mx(px(12.0))
+                .mb(px(12.0))
+                .child(pick_handler(run, block, path)),
+        );
     }
     if !block.on_merge_conflict.is_empty() {
-        frame = frame.child(view().mx(px(12.0)).mb(px(12.0)).child(conflict_handler(
-            run,
-            block,
-            path,
-            selected_idx,
-        )));
+        frame = frame.child(
+            view()
+                .mx(px(12.0))
+                .mb(px(12.0))
+                .child(conflict_handler(run, block, path)),
+        );
     }
     if let Some(handler) = &block.on_failure {
         let when = match block.kind {
@@ -907,7 +1023,6 @@ fn diagram_block(
             when,
             handler,
             path,
-            selected_idx,
         )));
     }
     frame.into_element()
@@ -915,12 +1030,11 @@ fn diagram_block(
 
 /// One of a branch's cases (BRUK-173): its id and when the branch takes it, over its steps.
 fn branch_case_row(
-    run: &WorkflowRunViewData,
+    run: DiagramRun,
     branch: &NodePath,
     case: &DiagramCase,
     row: &[DiagramItem],
     path: &RunPath,
-    selected_idx: usize,
 ) -> impl IntoElement {
     let label = view()
         .flex_row()
@@ -944,7 +1058,7 @@ fn branch_case_row(
             .text_color(palette::text_muted())
             .into_element()
     } else {
-        diagram_row(run, row, path, selected_idx)
+        diagram_row(run, row, path)
     };
     view()
         .test_id(&format!("wf-diagram-case-{branch}-{}", case.id))
@@ -956,46 +1070,52 @@ fn branch_case_row(
 /// One of a parallel block's lanes (BRUK-175): its id, and how many of its steps run, over its
 /// steps, which run at once with the other lanes'.
 fn lane_row(
-    run: &WorkflowRunViewData,
+    run: DiagramRun,
     block: &NodePath,
     lane: &str,
     row: &[DiagramItem],
     path: &RunPath,
-    selected_idx: usize,
 ) -> impl IntoElement {
     let lane_path = format!("{block}/{lane}/");
-    let running = run
-        .steps
-        .iter()
-        .filter(|step| {
-            step.status == RunStepStatus::Running
-                && step.node_path.to_string().starts_with(&lane_path)
+    let running = computed(move || {
+        run.cards.with(|cards| {
+            cards
+                .iter()
+                .filter(|card| {
+                    card.status == RunStepStatus::Running
+                        && card.node_path.to_string().starts_with(&lane_path)
+                })
+                .count()
         })
-        .count();
-    let mut label = view().flex_row().items_center().gap(px(6.0)).child(
-        text(lane.to_owned())
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(palette::text_secondary()),
-    );
-    if running > 0 {
-        label = label.child(
-            text(if running == 1 {
-                "running".to_owned()
-            } else {
-                format!("{running} running")
-            })
-            .text_size(px(11.0))
-            .text_color(palette::link_blue()),
-        );
-    }
+    });
+    let label = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(lane.to_owned())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_secondary()),
+        )
+        .child(when(
+            move || running.get() > 0,
+            move || {
+                text(move || match running.get() {
+                    1 => "running".to_owned(),
+                    running => format!("{running} running"),
+                })
+                .text_size(px(11.0))
+                .text_color(palette::link_blue())
+            },
+        ));
     let steps: AnyElement = if row.is_empty() {
         text("No steps; this lane is done at once.")
             .text_size(px(11.0))
             .text_color(palette::text_muted())
             .into_element()
     } else {
-        diagram_row(run, row, path, selected_idx)
+        diagram_row(run, row, path)
     };
     view()
         .test_id(&format!("wf-diagram-lane-{block}-{lane}"))
@@ -1067,12 +1187,11 @@ fn attempt_picker(loop_path: &NodePath, attempts: &LoopAttempts) -> impl IntoEle
 /// `when` says which), and how the run goes on from there: after it, or on with the failure,
 /// to the handler around it or the run's end (BRUK-170).
 fn failure_handler(
-    run: &WorkflowRunViewData,
+    run: DiagramRun,
     owner: &NodePath,
     when: &str,
     handler: &DiagramHandler,
     path: &RunPath,
-    selected_idx: usize,
 ) -> impl IntoElement {
     let then = match (handler.then, handler.steps.is_empty()) {
         (HandlerThen::Fail, true) => "The failure goes on.",
@@ -1102,7 +1221,7 @@ fn failure_handler(
                 ),
         );
     if !handler.steps.is_empty() {
-        handler_view = handler_view.child(diagram_row(run, &handler.steps, path, selected_idx));
+        handler_view = handler_view.child(diagram_row(run, &handler.steps, path));
     }
     handler_view.child(
         text(then)
@@ -1113,12 +1232,7 @@ fn failure_handler(
 
 /// What picks the lane the parallel block `block` keeps once its lanes are done (its `pick:`,
 /// BRUK-178), and how the run goes on from there: with only that lane's changes, after the block.
-fn pick_handler(
-    run: &WorkflowRunViewData,
-    block: &DiagramBlock,
-    path: &RunPath,
-    selected_idx: usize,
-) -> impl IntoElement {
+fn pick_handler(run: DiagramRun, block: &DiagramBlock, path: &RunPath) -> impl IntoElement {
     let then = match block.kind {
         BlockKind::Parallel {
             join: JoinMode::Pick,
@@ -1147,7 +1261,7 @@ fn pick_handler(
                         .text_color(palette::text_secondary()),
                 ),
         )
-        .child(diagram_row(run, &block.pick, path, selected_idx))
+        .child(diagram_row(run, &block.pick, path))
         .child(
             text(then)
                 .text_size(px(11.0))
@@ -1158,12 +1272,7 @@ fn pick_handler(
 /// What runs once the lanes of the parallel block `block` changed files in ways that conflict
 /// (its `on_merge_conflict:`, BRUK-177), and how the run goes on from there: after the block once
 /// no conflict is left, or held for a person while one is.
-fn conflict_handler(
-    run: &WorkflowRunViewData,
-    block: &DiagramBlock,
-    path: &RunPath,
-    selected_idx: usize,
-) -> impl IntoElement {
+fn conflict_handler(run: DiagramRun, block: &DiagramBlock, path: &RunPath) -> impl IntoElement {
     let then = match block.kind {
         BlockKind::Parallel {
             join: JoinMode::First,
@@ -1196,12 +1305,7 @@ fn conflict_handler(
                         .text_color(palette::editor_unsaved_text()),
                 ),
         )
-        .child(diagram_row(
-            run,
-            &block.on_merge_conflict,
-            path,
-            selected_idx,
-        ))
+        .child(diagram_row(run, &block.on_merge_conflict, path))
         .child(
             text(then)
                 .text_size(px(11.0))
@@ -1209,52 +1313,51 @@ fn conflict_handler(
         )
 }
 
-fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoElement {
-    let (status_color, status_icon) = match step.status {
-        RunStepStatus::Done => (
-            palette::success_text(),
-            icons::status_merged(palette::success_text()).into_element(),
-        ),
-        RunStepStatus::Running => (
-            palette::link_blue(),
-            icons::status_running(palette::link_blue()).into_element(),
-        ),
-        RunStepStatus::Paused => (
-            palette::review_amber(),
-            icons::pause(palette::review_amber()).into_element(),
-        ),
-        RunStepStatus::NeedsApproval => (
-            palette::review_amber(),
-            icons::shield_approval(palette::review_amber()).into_element(),
-        ),
-        RunStepStatus::Queued => (
-            palette::text_muted(),
-            icons::status_queued(palette::text_muted()).into_element(),
-        ),
-        RunStepStatus::Failed => (
-            palette::destructive_text(),
-            icons::alert_circle(palette::destructive_text()).into_element(),
-        ),
-        RunStepStatus::Stopped => (
-            palette::text_muted(),
-            icons::stop_square(palette::text_muted()).into_element(),
-        ),
-        RunStepStatus::TimedOut | RunStepStatus::NeedsSignIn => (
-            palette::pill_warning_text(),
-            icons::alert_circle(palette::pill_warning_text()).into_element(),
-        ),
+/// The colour of a step's status, in its card.
+fn step_status_color(status: RunStepStatus) -> AdaptiveColor {
+    match status {
+        RunStepStatus::Done => palette::success_text(),
+        RunStepStatus::Running => palette::link_blue(),
+        RunStepStatus::Paused | RunStepStatus::NeedsApproval => palette::review_amber(),
+        RunStepStatus::Queued | RunStepStatus::Stopped | RunStepStatus::Skipped => {
+            palette::text_muted()
+        }
+        RunStepStatus::Failed => palette::destructive_text(),
+        RunStepStatus::TimedOut | RunStepStatus::NeedsSignIn => palette::pill_warning_text(),
+    }
+}
+
+/// The icon of a step's status, in its card.
+fn step_status_icon(status: RunStepStatus) -> AnyElement {
+    let color = step_status_color(status);
+    match status {
+        RunStepStatus::Done => icons::status_merged(color).into_element(),
+        RunStepStatus::Running => icons::status_running(color).into_element(),
+        RunStepStatus::Paused => icons::pause(color).into_element(),
+        RunStepStatus::NeedsApproval => icons::shield_approval(color).into_element(),
+        RunStepStatus::Queued => icons::status_queued(color).into_element(),
+        RunStepStatus::Failed | RunStepStatus::TimedOut | RunStepStatus::NeedsSignIn => {
+            icons::alert_circle(color).into_element()
+        }
+        RunStepStatus::Stopped => icons::stop_square(color).into_element(),
         // A step in a case of a branch the run didn't take (BRUK-173).
-        RunStepStatus::Skipped => (
-            palette::text_muted(),
-            icons::close_x(palette::text_muted()).into_element(),
-        ),
-    };
+        RunStepStatus::Skipped => icons::close_x(color).into_element(),
+    }
+}
 
-    let duration_label = step.duration.clone().unwrap_or_else(|| "—".to_owned());
-    let card_test_id = format!("wf-step-card-{}", step.number);
-    let card_a11y = format!("{}. {}", step.number, step.title);
+/// The card of the run's step `index`, which selects it: how it stands, how long it took, its
+/// title, its loop's badge and who runs it, each following the step in place, and marked while
+/// it's selected.
+fn step_card(run: DiagramRun, index: usize) -> impl IntoElement {
+    let card = computed(move || {
+        run.cards
+            .with(|cards| cards.get(index).cloned().unwrap_or_default())
+    });
+    let status = computed(move || card.with(|card| card.status));
+    let selected = computed(move || run.selected.get() == index);
+    let number = card.with_untracked(|card| card.number);
 
-    let mut top_section = view()
+    let top_section = view()
         .gap(px(5.0))
         .child(
             view()
@@ -1268,56 +1371,64 @@ fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoEle
                         .items_center()
                         .gap(px(4.5))
                         .min_w(px(0.0))
-                        .child(status_icon)
+                        .child(dynamic(move || step_status_icon(status.get())))
                         .child(
-                            text(step.status.label())
+                            text(move || status.get().label())
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(status_color),
+                                .text_color(move || step_status_color(status.get())),
                         ),
                 )
                 .child(
-                    text(duration_label)
-                        .text_size(px(11.0))
-                        .tabular_nums()
-                        .text_color(if selected {
+                    text(move || {
+                        card.with(|card| card.duration.clone())
+                            .unwrap_or_else(|| "—".to_owned())
+                    })
+                    .text_size(px(11.0))
+                    .tabular_nums()
+                    .text_color(move || {
+                        if selected.get() {
                             palette::text_secondary()
                         } else {
                             palette::text_muted()
-                        }),
+                        }
+                    }),
                 ),
         )
         .child(
-            text(format!("{}. {}", step.number, step.title))
+            text(move || card.with(|card| format!("{}. {}", card.number, card.title)))
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
-        );
-
-    if let Some(loop_text) = &step.loop_badge {
-        let loop_color = if step.status == RunStepStatus::Failed {
-            palette::destructive_text()
-        } else {
-            palette::link_blue()
-        };
-        top_section = top_section.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(4.5))
-                .child(icons::loop_arrows(loop_color))
-                .child(
-                    text(loop_text.clone())
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(loop_color),
-                ),
-        );
-    }
+        )
+        .child(dynamic(move || {
+            card.with(|card| card.loop_badge.clone()).map(|loop_text| {
+                let loop_color = if status.get() == RunStepStatus::Failed {
+                    palette::destructive_text()
+                } else {
+                    palette::link_blue()
+                };
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.5))
+                    .child(icons::loop_arrows(loop_color))
+                    .child(
+                        text(loop_text)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(loop_color),
+                    )
+            })
+        }));
 
     button()
-        .test_id(&card_test_id)
-        .accessibility_label(card_a11y)
+        .test_id(&format!("wf-step-card-{number}"))
+        .accessibility_label(move || {
+            Some(SharedString::from(
+                card.with(|card| format!("{}. {}", card.number, card.title)),
+            ))
+        })
         .on_press(move || store::select_workflow_run_step(index))
         .w(px(DIAGRAM_STEP_WIDTH))
         .flex_shrink_0()
@@ -1325,48 +1436,86 @@ fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoEle
         .p(px(10.0))
         .rounded(px(9.5))
         .border_1()
-        .border_color(if selected {
-            palette::card_selected_border()
-        } else {
-            palette::border_color()
+        .border_color(move || {
+            if selected.get() {
+                palette::card_selected_border()
+            } else {
+                palette::border_color()
+            }
         })
-        .bg(if selected {
-            palette::card_selected_bg()
-        } else {
-            palette::card_bg()
+        .bg(move || {
+            if selected.get() {
+                palette::card_selected_bg()
+            } else {
+                palette::card_bg()
+            }
         })
         .justify_between()
         .gap(px(8.0))
         .hover(move |s| {
-            if selected {
-                s
-            } else {
-                s.bg(palette::card_inset_bg())
-            }
+            s.bg(move || {
+                if selected.get() {
+                    palette::card_selected_bg()
+                } else {
+                    palette::card_inset_bg()
+                }
+            })
         })
         .active(|s| s.opacity(0.88))
         .child(top_section)
         .child(actor_pill(
-            &step.actor_badge,
-            if selected {
-                palette::intake_banner_border()
-            } else {
-                palette::divider_color()
+            move || card.with(|card| card.actor_badge.clone()),
+            move || {
+                if selected.get() {
+                    palette::intake_banner_border()
+                } else {
+                    palette::divider_color()
+                }
             },
-            if selected {
-                palette::card_bg()
-            } else {
-                palette::tag_pill_bg()
+            move || {
+                if selected.get() {
+                    palette::card_bg()
+                } else {
+                    palette::tag_pill_bg()
+                }
             },
         ))
 }
 
 // --- Sub-Tab Bar ------------------------------------------------------------------------
 
-fn detail_tab_bar(run: &WorkflowRunViewData, active_tab: &RunDetailTab) -> impl IntoElement {
-    let diff_count = run.diffs.len();
+/// A module's tab of the run view (`run.tab`), as the tab bar shows it.
+#[derive(Clone, Debug, PartialEq)]
+struct ModuleTabShown {
+    test_id: String,
+    tab: RunDetailTab,
+    title: String,
+    module_name: String,
+}
 
-    let mut bar = view()
+/// The run view's tabs (`wf-run-tabs`): Output, Diff with how many files the run changed, and the
+/// modules' tabs, each kept as the others come and go, and the one chosen marked in place.
+fn detail_tab_bar(run: Memo<WorkflowRunViewData>, active: Memo<RunDetailTab>) -> impl IntoElement {
+    let diff_count = computed(move || run.with(|run| run.diffs.len()));
+    // The modules' tabs (`run.tab`), each with the module icon and named for its module.
+    let module_tabs = computed(|| {
+        store::module_run_tabs()
+            .into_iter()
+            .filter(|tab| tab.available)
+            .map(|tab| ModuleTabShown {
+                test_id: factory_ui_common::module_chrome::chrome_test_id(
+                    "wf-tab-module",
+                    &tab.module_id,
+                    &tab.view_id,
+                ),
+                tab: RunDetailTab::Module(tab.reference()),
+                title: tab.title.clone(),
+                module_name: tab.module_name.clone(),
+            })
+            .collect::<Vec<_>>()
+    });
+    view()
+        .test_id("wf-run-tabs")
         .flex_row()
         .flex_wrap()
         .items_center()
@@ -1376,54 +1525,59 @@ fn detail_tab_bar(run: &WorkflowRunViewData, active_tab: &RunDetailTab) -> impl 
         .child(tab_button(
             "wf-tab-output".to_owned(),
             RunDetailTab::Output,
-            "Output".to_owned(),
-            *active_tab == RunDetailTab::Output,
+            || "Output".to_owned(),
+            active,
             None,
             None,
         ))
         .child(tab_button(
             "wf-tab-diff".to_owned(),
             RunDetailTab::Diff,
-            "Diff".to_owned(),
-            *active_tab == RunDetailTab::Diff,
+            || "Diff".to_owned(),
+            active,
             Some(diff_count),
             None,
-        ));
-    // The modules' tabs (`run.tab`), each with the module icon and named for its module.
-    for tab in store::module_run_tabs()
-        .into_iter()
-        .filter(|tab| tab.available)
-    {
-        let detail = RunDetailTab::Module(tab.reference());
-        bar = bar.child(tab_button(
-            factory_ui_common::module_chrome::chrome_test_id(
-                "wf-tab-module",
-                &tab.module_id,
-                &tab.view_id,
-            ),
-            detail.clone(),
-            tab.title.clone(),
-            *active_tab == detail,
-            None,
-            Some(tab.module_name.clone()),
-        ));
-    }
-    bar
+        ))
+        .child(each(
+            move || module_tabs.get(),
+            |tab: &ModuleTabShown| tab.test_id.clone(),
+            move |shown, _| {
+                let first = shown.get_untracked();
+                tab_button(
+                    first.test_id,
+                    first.tab,
+                    move || shown.with(|shown| shown.title.clone()),
+                    active,
+                    None,
+                    Some(first.module_name),
+                )
+            },
+        ))
 }
 
-/// A tab of the run view: Bruk's own, or a module's (`module_name`), which carries the module icon.
+/// A tab of the run view, marked while it's the one `active`: Bruk's own, or a module's
+/// (`module_name`), which carries the module icon.
 fn tab_button(
     test_id: String,
     tab: RunDetailTab,
-    label: String,
-    is_active: bool,
-    badge_count: Option<usize>,
+    label: impl Fn() -> String + Clone + 'static,
+    active: Memo<RunDetailTab>,
+    badge_count: Option<Memo<usize>>,
     module_name: Option<String>,
 ) -> impl IntoElement {
+    let is_active = {
+        let tab = tab.clone();
+        computed(move || active.with(|active| *active == tab))
+    };
     let is_module = module_name.is_some();
-    let accessibility_label = match &module_name {
-        Some(module) => format!("{label} ({module})"),
-        None => label.clone(),
+    let accessibility_label = {
+        let label = label.clone();
+        move || {
+            Some(SharedString::from(match &module_name {
+                Some(module) => format!("{} ({module})", label()),
+                None => label(),
+            }))
+        }
     };
     let mut row = view()
         .flex_row()
@@ -1433,18 +1587,18 @@ fn tab_button(
         .pt(px(2.0));
 
     if is_module {
-        row = row.child(icons::module_puzzle(
-            12.5,
-            if is_active {
+        row = row.child(icons::module_puzzle(12.5, move || {
+            if is_active.get() {
                 palette::text_primary()
             } else {
                 palette::text_muted()
-            },
-        ));
+            }
+        }));
     }
 
-    row = row.child(
-        text(label)
+    row = row.child(dynamic(move || {
+        let is_active = is_active.get();
+        text(label())
             .text_size(px(12.5))
             .font_weight(if is_active {
                 FontWeight::SEMIBOLD
@@ -1455,8 +1609,8 @@ fn tab_button(
                 palette::text_primary()
             } else {
                 palette::text_muted()
-            }),
-    );
+            })
+    }));
 
     if let Some(count) = badge_count {
         row = row.child(
@@ -1469,7 +1623,7 @@ fn tab_button(
                 .justify_center()
                 .bg(palette::queue_badge_bg())
                 .child(
-                    text(count.to_string())
+                    text(move || count.get().to_string())
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .tabular_nums()
@@ -1487,10 +1641,12 @@ fn tab_button(
         .child(
             view()
                 .child(row)
-                .child(view().h(px(2.0)).w_full().rounded_full().bg(if is_active {
-                    palette::text_primary()
-                } else {
-                    AdaptiveColor::TRANSPARENT
+                .child(view().h(px(2.0)).w_full().rounded_full().bg(move || {
+                    if is_active.get() {
+                        palette::text_primary()
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
                 })),
         )
 }
@@ -1512,227 +1668,86 @@ fn module_tab_content(module_tab: Memo<Option<String>>) -> impl IntoElement {
 
 // --- Output Tab -------------------------------------------------------------------------
 
+/// The Output tab of the run's step `step_index`: its transcript, each entry kept as others land
+/// and drawn again only when it changes itself, then what the step waits for, if anything.
 fn output_tab_view(
-    run: &WorkflowRunViewData,
-    step: &RunStepDetail,
+    run: Memo<WorkflowRunViewData>,
     step_index: usize,
-    attempt_open: bool,
-    attempt_details_open: Signal<bool>,
-    toggled_cards: &BTreeSet<CardKey>,
-    toggled_tool_cards: Signal<BTreeSet<CardKey>>,
+    ui: CanvasUi,
 ) -> impl IntoElement {
-    let mut stack = view().gap(px(12.0));
-
-    let badge_label = step
-        .transcript
-        .iter()
-        .find_map(|entry| match entry {
-            StepTranscriptEntry::AgentTurn { badge, .. } => Some(badge.clone()),
-            _ => None,
+    let step = move |run: &WorkflowRunViewData| run.steps.get(step_index).cloned();
+    let entries = computed(move || {
+        run.with(|run| {
+            run.steps
+                .get(step_index)
+                .map(|step| {
+                    step.transcript
+                        .iter()
+                        .cloned()
+                        .enumerate()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
         })
-        .unwrap_or_else(|| "Cx".to_owned());
-
-    let mut stream_col = view().flex_1().min_w(px(0.0)).gap(px(10.0));
-
-    for (entry_idx, entry) in step.transcript.iter().enumerate() {
-        match entry {
-            StepTranscriptEntry::AgentTurn {
-                attempt_banner,
-                body,
-                ..
-            } => {
-                if let Some(banner) = attempt_banner {
-                    let banner_summary = banner.summary.clone();
-                    let banner_details = banner.details.clone();
-                    stream_col = stream_col.child(
-                        view().gap(px(6.0)).child(
-                            view().flex_row().child(
-                                button()
-                                    .test_id("wf-attempt-banner")
-                                    .accessibility_label(banner_summary.clone())
-                                    .on_press(move || attempt_details_open.set(!attempt_open))
-                                    .px(px(9.0))
-                                    .py(px(3.5))
-                                    .rounded(px(6.0))
-                                    .bg(palette::attempt_banner_bg())
-                                    .border_1()
-                                    .border_color(palette::attempt_banner_border())
-                                    .hover(|s| s.opacity(0.88))
-                                    .child(
-                                        text(banner_summary)
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette::attempt_banner_text()),
-                                    ),
-                            ),
-                        ),
-                    );
-                    if attempt_open {
-                        stream_col = stream_col.child(
-                            view()
-                                .px(px(11.0))
-                                .py(px(8.0))
-                                .rounded(px(8.0))
-                                .bg(palette::attempt_banner_bg())
-                                .border_1()
-                                .border_color(palette::attempt_banner_border())
-                                .child(
-                                    text(banner_details)
-                                        .app_class("font-mono")
-                                        .text_size(px(11.5))
-                                        .text_color(palette::attempt_banner_text()),
-                                ),
-                        );
-                    }
-                }
-                stream_col = stream_col.child(
-                    text(body.clone())
-                        .text_size(px(13.0))
-                        .text_color(palette::text_primary()),
-                );
-            }
-            StepTranscriptEntry::ToolCall {
-                verb,
-                target,
-                status_text,
-                status_tone,
-                output_lines,
-                expanded,
-            } => {
-                let key = (step_index, entry_idx, 0);
-                let is_expanded = *expanded ^ toggled_cards.contains(&key);
-                stream_col = stream_col.child(tool_call_card(
-                    format!("wf-tool-card-{step_index}-{entry_idx}"),
-                    key,
-                    verb,
-                    target,
-                    status_text,
-                    *status_tone,
-                    output_lines,
-                    is_expanded,
-                    toggled_tool_cards,
-                ));
-            }
-            StepTranscriptEntry::Subagent { run } => {
-                stream_col = stream_col.child(subagent_card(
-                    (step_index, entry_idx),
-                    run,
-                    toggled_cards,
-                    toggled_tool_cards,
-                ));
-            }
-            StepTranscriptEntry::SubagentWait { wait } => {
-                stream_col = stream_col.child(subagent_wait_card(step_index, entry_idx, wait));
-            }
-            StepTranscriptEntry::McpProblem { problem } => {
-                stream_col = stream_col.child(factory_ui_common::mcp::mcp_problem_banner(
-                    problem.clone(),
-                    Some(run.project_name.clone()),
-                ));
-            }
-            StepTranscriptEntry::SecretProblem { problem } => {
-                stream_col = stream_col.child(factory_ui_common::secrets::secret_problem_banner(
-                    problem.clone(),
-                    Some(run.project_name.clone()),
-                ));
-            }
-            StepTranscriptEntry::Notice { message } => {
-                stream_col = stream_col.child(
-                    view()
-                        .test_id("wf-step-notice")
-                        .p(px(10.0))
-                        .rounded(px(9.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .gap(px(3.0))
-                        .child(
-                            text("Note")
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::warning_text()),
-                        )
-                        .child(
-                            text(message.clone())
-                                .text_size(px(12.5))
-                                .text_color(palette::text_primary()),
-                        ),
-                );
-            }
-            StepTranscriptEntry::UserSteering { message } => {
-                stream_col = stream_col.child(
-                    view()
-                        .p(px(10.0))
-                        .rounded(px(9.0))
-                        .border_1()
-                        .border_color(palette::intake_banner_border())
-                        .bg(palette::intake_banner_bg())
-                        .gap(px(3.0))
-                        .child(
-                            text("You steered this step")
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::link_blue()),
-                        )
-                        .child(
-                            text(message.clone())
-                                .text_size(px(12.5))
-                                .text_color(palette::text_primary()),
-                        ),
-                );
-            }
-        }
-    }
-
-    if !run.execution_state.is_terminal()
-        && let Some(gate) = store::active_run_start_gate(step_index)
-    {
-        stream_col = stream_col.child(start_gate_card(&gate));
-    }
-
-    if step.status == RunStepStatus::NeedsApproval
-        && !run.execution_state.is_terminal()
-        && (!run.execution_state.is_held()
-            || store::workflow_run_waiting_review_steps().contains(&step_index))
-    {
-        let mut answers = view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .pt(px(4.0));
-        if step.gate_choices.is_empty() {
-            answers = answers.child(gate_answer_button(
-                "wf-approve-gate-btn",
-                "Approve Review Gate",
-                "Approve & Continue",
-                move || store::approve_workflow_run_review_gate(step_index),
-            ));
+    });
+    let badge = computed(move || {
+        run.with(|run| {
+            run.steps
+                .get(step_index)
+                .and_then(|step| {
+                    step.transcript.iter().find_map(|entry| match entry {
+                        StepTranscriptEntry::AgentTurn { badge, .. } => Some(badge.clone()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_else(|| "Cx".to_owned())
+        })
+    });
+    let project_name = computed(move || run.with(|run| run.project_name.clone()));
+    let terminal = computed(move || run.with(|run| run.execution_state.is_terminal()));
+    let start_gate = computed(move || {
+        if terminal.get() {
+            None
         } else {
-            // A gate with choices of its own offers them in place of Approve (BRUK-171).
-            for choice in &step.gate_choices {
-                let id = choice.id.clone();
-                answers = answers.child(gate_answer_button(
-                    &format!("wf-gate-choice-{}", choice.id),
-                    &choice.label,
-                    &choice.label,
-                    move || store::choose_at_workflow_run_review_gate(step_index, &id),
-                ));
-            }
+            store::active_run_start_gate(step_index)
         }
-        stream_col = stream_col.child(answers);
-        // A gate that offers a parallel block's lanes (BRUK-178) shows what each would keep.
-        if step
-            .gate_choices
-            .iter()
-            .any(|choice| !choice.files.is_empty())
-        {
-            for choice in &step.gate_choices {
-                stream_col = stream_col.child(gate_choice_files(choice));
-            }
-        }
-    }
+    });
+    // The choices of the review gate the step waits at, none for Approve; `None` while it doesn't
+    // wait at one.
+    let review_gate = computed(move || {
+        let (state, step) = run.with(|run| (run.execution_state, step(run)));
+        let step = step?;
+        (step.status == RunStepStatus::NeedsApproval
+            && !state.is_terminal()
+            && (!state.is_held()
+                || store::workflow_run_waiting_review_steps().contains(&step_index)))
+        .then_some(step.gate_choices)
+    });
 
-    stack = stack.child(
+    let stream_col = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(10.0))
+        .child(each(
+            move || entries.get(),
+            |(index, _): &(usize, StepTranscriptEntry)| *index,
+            move |entry, _| transcript_entry(entry, step_index, project_name, ui),
+        ))
+        .child(dynamic(move || {
+            start_gate.with(|gate| {
+                gate.as_ref()
+                    .map(|gate| start_gate_card(gate).into_element())
+            })
+        }))
+        .child(dynamic(move || {
+            review_gate.with(|choices| {
+                choices
+                    .as_deref()
+                    .map(|choices| review_gate_answers(step_index, choices))
+            })
+        }));
+
+    view().gap(px(12.0)).child(
         view()
             .flex_row()
             .items_start()
@@ -1750,16 +1765,238 @@ fn output_tab_view(
                     .items_center()
                     .justify_center()
                     .child(
-                        text(badge_label)
+                        text(move || badge.get())
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_secondary()),
                     ),
             )
             .child(stream_col),
-    );
+    )
+}
 
-    stack
+/// An entry of a step's transcript, drawn again when it changes, or when one of its cards is
+/// opened or closed.
+fn transcript_entry(
+    entry: ReadSignal<(usize, StepTranscriptEntry)>,
+    step_index: usize,
+    project_name: Memo<String>,
+    ui: CanvasUi,
+) -> AnyElement {
+    let entry_idx = entry.with_untracked(|(index, _)| *index);
+    // The entry's cards people opened or closed.
+    let toggled = computed(move || {
+        ui.toggled_tool_cards.with(|cards| {
+            cards
+                .range((step_index, entry_idx, 0)..=(step_index, entry_idx, usize::MAX))
+                .copied()
+                .collect::<BTreeSet<_>>()
+        })
+    });
+    dynamic(move || {
+        entry.with(|(_, entry)| {
+            transcript_entry_view(
+                entry,
+                step_index,
+                entry_idx,
+                &toggled.get(),
+                project_name,
+                ui,
+            )
+        })
+    })
+}
+
+fn transcript_entry_view(
+    entry: &StepTranscriptEntry,
+    step_index: usize,
+    entry_idx: usize,
+    toggled_cards: &BTreeSet<CardKey>,
+    project_name: Memo<String>,
+    ui: CanvasUi,
+) -> AnyElement {
+    match entry {
+        StepTranscriptEntry::AgentTurn {
+            attempt_banner,
+            body,
+            ..
+        } => {
+            let mut turn = view().gap(px(10.0));
+            if let Some(banner) = attempt_banner {
+                let banner_summary = banner.summary.clone();
+                let banner_details = banner.details.clone();
+                let attempt_details_open = ui.attempt_details_open;
+                turn = turn
+                    .child(
+                        view().gap(px(6.0)).child(
+                            view().flex_row().child(
+                                button()
+                                    .test_id("wf-attempt-banner")
+                                    .accessibility_label(banner_summary.clone())
+                                    .on_press(move || {
+                                        attempt_details_open.update(|open| *open = !*open)
+                                    })
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .rounded(px(6.0))
+                                    .bg(palette::attempt_banner_bg())
+                                    .border_1()
+                                    .border_color(palette::attempt_banner_border())
+                                    .hover(|s| s.opacity(0.88))
+                                    .child(
+                                        text(banner_summary)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette::attempt_banner_text()),
+                                    ),
+                            ),
+                        ),
+                    )
+                    .child(when(
+                        move || attempt_details_open.get(),
+                        move || {
+                            view()
+                                .px(px(11.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(palette::attempt_banner_bg())
+                                .border_1()
+                                .border_color(palette::attempt_banner_border())
+                                .child(
+                                    text(banner_details.clone())
+                                        .app_class("font-mono")
+                                        .text_size(px(11.5))
+                                        .text_color(palette::attempt_banner_text()),
+                                )
+                        },
+                    ));
+            }
+            turn.child(
+                text(body.clone())
+                    .text_size(px(13.0))
+                    .text_color(palette::text_primary()),
+            )
+            .into_element()
+        }
+        StepTranscriptEntry::ToolCall {
+            verb,
+            target,
+            status_text,
+            status_tone,
+            output_lines,
+            expanded,
+        } => {
+            let key = (step_index, entry_idx, 0);
+            let is_expanded = *expanded ^ toggled_cards.contains(&key);
+            tool_call_card(
+                format!("wf-tool-card-{step_index}-{entry_idx}"),
+                key,
+                verb,
+                target,
+                status_text,
+                *status_tone,
+                output_lines,
+                is_expanded,
+                ui.toggled_tool_cards,
+            )
+            .into_element()
+        }
+        StepTranscriptEntry::Subagent { run } => subagent_card(
+            (step_index, entry_idx),
+            run,
+            toggled_cards,
+            ui.toggled_tool_cards,
+        )
+        .into_element(),
+        StepTranscriptEntry::SubagentWait { wait } => {
+            subagent_wait_card(step_index, entry_idx, wait).into_element()
+        }
+        StepTranscriptEntry::McpProblem { problem } => {
+            factory_ui_common::mcp::mcp_problem_banner(problem.clone(), Some(project_name.get()))
+                .into_element()
+        }
+        StepTranscriptEntry::SecretProblem { problem } => {
+            factory_ui_common::secrets::secret_problem_banner(
+                problem.clone(),
+                Some(project_name.get()),
+            )
+            .into_element()
+        }
+        StepTranscriptEntry::Notice { message } => view()
+            .test_id("wf-step-notice")
+            .p(px(10.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .gap(px(3.0))
+            .child(
+                text("Note")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::warning_text()),
+            )
+            .child(
+                text(message.clone())
+                    .text_size(px(12.5))
+                    .text_color(palette::text_primary()),
+            )
+            .into_element(),
+        StepTranscriptEntry::UserSteering { message } => view()
+            .p(px(10.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(palette::intake_banner_border())
+            .bg(palette::intake_banner_bg())
+            .gap(px(3.0))
+            .child(
+                text("You steered this step")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::link_blue()),
+            )
+            .child(
+                text(message.clone())
+                    .text_size(px(12.5))
+                    .text_color(palette::text_primary()),
+            )
+            .into_element(),
+    }
+}
+
+/// Under a step that waits at a review gate: Approve, or the gate's own `choices` (BRUK-171),
+/// with what each keeps for a gate that offers a parallel block's lanes (BRUK-178).
+fn review_gate_answers(step_index: usize, choices: &[GateChoice]) -> AnyElement {
+    let mut answers = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .pt(px(4.0));
+    if choices.is_empty() {
+        answers = answers.child(gate_answer_button(
+            "wf-approve-gate-btn",
+            "Approve Review Gate",
+            "Approve & Continue",
+            move || store::approve_workflow_run_review_gate(step_index),
+        ));
+    } else {
+        for choice in choices {
+            let id = choice.id.clone();
+            answers = answers.child(gate_answer_button(
+                &format!("wf-gate-choice-{}", choice.id),
+                &choice.label,
+                &choice.label,
+                move || store::choose_at_workflow_run_review_gate(step_index, &id),
+            ));
+        }
+    }
+    let mut area = view().gap(px(10.0)).child(answers);
+    if choices.iter().any(|choice| !choice.files.is_empty()) {
+        for choice in choices {
+            area = area.child(gate_choice_files(choice));
+        }
+    }
+    area.into_element()
 }
 
 /// Under a step that waits for the user before its session opens: what happened, and what the
@@ -2424,10 +2661,31 @@ fn terminal_output_row(line: &TerminalLine) -> impl IntoElement {
 
 // --- Diff Tab ---------------------------------------------------------------------------
 
+/// What the Diff tab shows of the run: what it changed, and in which worktree, and what each
+/// writing lane of a parallel block changed.
+#[derive(Clone, Debug, PartialEq)]
+struct RunDiffs {
+    diffs: Vec<DiffFileChange>,
+    lane_diffs: Vec<factory_workflows::workflow_run::LaneDiff>,
+    worktree_name: String,
+}
+
+/// The Diff tab, drawn again as what the run changed does, and as files are folded away.
 fn diff_tab_view(
-    run: &WorkflowRunViewData,
+    run: Memo<WorkflowRunViewData>,
     collapsed_files: Signal<BTreeSet<String>>,
 ) -> impl IntoElement {
+    let diffs = computed(move || {
+        run.with(|run| RunDiffs {
+            diffs: run.diffs.clone(),
+            lane_diffs: run.lane_diffs.clone(),
+            worktree_name: run.worktree_name.clone(),
+        })
+    });
+    dynamic(move || diffs.with(|run| diff_tab_body(run, collapsed_files)))
+}
+
+fn diff_tab_body(run: &RunDiffs, collapsed_files: Signal<BTreeSet<String>>) -> AnyElement {
     let total_add: usize = run.diffs.iter().map(|d| d.additions).sum();
     let total_del: usize = run.diffs.iter().map(|d| d.deletions).sum();
     let collapsed = collapsed_files.get();
@@ -2561,7 +2819,7 @@ fn diff_tab_view(
         }
     }
 
-    list
+    list.into_element()
 }
 
 fn diff_file_card(
@@ -2695,7 +2953,7 @@ fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
         .pt(px(8.0))
         .pb(px(14.0))
         .gap(px(6.0))
-        .child(dynamic(steering_target_picker))
+        .child(steering_target_picker())
         .child(
             view()
                 .flex_row()
@@ -2745,67 +3003,82 @@ fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
 }
 
 /// With several steps running at once (BRUK-175), which of them a steering note goes to: the
-/// selected one, picked here. Nothing while one step runs.
-fn steering_target_picker() -> AnyElement {
-    let run = store::active_workflow_run();
-    let running: Vec<(usize, String)> = run
-        .steps
-        .iter()
-        .enumerate()
-        .filter(|(_, step)| step.status == RunStepStatus::Running)
-        .map(|(index, step)| (index, step.title.clone()))
-        .collect();
-    if running.len() < 2 {
-        return view().into_element();
-    }
-    let selected = store::workflow_run_selected_step();
-    let picked = running.iter().any(|(index, _)| *index == selected);
-    let mut row = view()
-        .test_id("wf-run-steer-target")
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            text(if picked {
-                "Steer"
-            } else {
-                "Several steps are running. Steer"
-            })
-            .text_size(px(11.5))
-            .text_color(palette::text_muted()),
-        );
-    for (index, title) in running {
-        let is_selected = index == selected;
-        row = row.child(
-            button()
-                .test_id(&format!("wf-run-steer-target-{index}"))
-                .accessibility_label(format!("Steer {title}"))
-                .on_press(move || store::select_workflow_run_step(index))
-                .px(px(9.0))
-                .py(px(3.0))
-                .rounded_full()
-                .border_1()
-                .border_color(if is_selected {
-                    palette::link_blue()
-                } else {
-                    palette::border_color()
-                })
-                .bg(if is_selected {
-                    palette::card_selected_bg()
-                } else {
-                    palette::card_bg()
-                })
-                .active(|s| s.opacity(0.85))
+/// selected one, picked here, marked in place as another is picked. Nothing while one step runs.
+fn steering_target_picker() -> impl IntoElement {
+    let running = computed(|| {
+        store::active_workflow_run()
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.status == RunStepStatus::Running)
+            .map(|(index, step)| (index, step.title.clone()))
+            .collect::<Vec<_>>()
+    });
+    let selected = computed(store::workflow_run_selected_step);
+    let picked = computed(move || {
+        let selected = selected.get();
+        running.with(|running| running.iter().any(|(index, _)| *index == selected))
+    });
+    when(
+        move || running.with(|running| running.len() >= 2),
+        move || {
+            view()
+                .test_id("wf-run-steer-target")
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
                 .child(
-                    text(title)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        );
-    }
-    row.into_element()
+                    text(move || {
+                        if picked.get() {
+                            "Steer"
+                        } else {
+                            "Several steps are running. Steer"
+                        }
+                    })
+                    .text_size(px(11.5))
+                    .text_color(palette::text_muted()),
+                )
+                .child(each(
+                    move || running.get(),
+                    |(index, _): &(usize, String)| *index,
+                    move |target, _| {
+                        let (index, title) = target.get_untracked();
+                        let is_selected = computed(move || selected.get() == index);
+                        button()
+                            .test_id(&format!("wf-run-steer-target-{index}"))
+                            .accessibility_label(format!("Steer {title}"))
+                            .on_press(move || store::select_workflow_run_step(index))
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(move || {
+                                if is_selected.get() {
+                                    palette::link_blue()
+                                } else {
+                                    palette::border_color()
+                                }
+                            })
+                            .bg(move || {
+                                if is_selected.get() {
+                                    palette::card_selected_bg()
+                                } else {
+                                    palette::card_bg()
+                                }
+                            })
+                            .active(|s| s.opacity(0.85))
+                            .child(
+                                text(title)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::text_primary()),
+                            )
+                    },
+                ))
+        },
+    )
+    .otherwise(view)
 }
 
 // --- Right Step Inspector ---------------------------------------------------------------

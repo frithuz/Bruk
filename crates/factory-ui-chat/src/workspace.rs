@@ -73,6 +73,7 @@ pub fn workflow_workspace() -> impl IntoElement {
             || {
                 scroll().flex_1().child(
                     view()
+                        .test_id("workspace-page")
                         .p(px(18.0))
                         .gap(px(14.0))
                         .child(project_header_card())
@@ -412,9 +413,20 @@ fn list_card(test_id: &str, title: impl IntoElement, trailing: impl IntoElement)
 
 /// The project's items waiting in the Inbox, the one waiting longest first: pressing one opens
 /// the Inbox on it, and past the first few, a button says how many more there are and opens the
-/// Inbox (`workspace-inbox`, `workspace-inbox-empty`, `workspace-inbox-more`).
+/// Inbox (`workspace-inbox`, `workspace-inbox-empty`, `workspace-inbox-more`). The items keep
+/// their rows by id as others come and go.
 fn inbox_card() -> impl IntoElement {
     let items = computed(store::workspace_inbox_items);
+    let listed = computed(move || {
+        items.with(|items| {
+            items
+                .iter()
+                .take(LISTED_INBOX_ITEMS)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let more = computed(move || items.with(|items| items.len().saturating_sub(LISTED_INBOX_ITEMS)));
     list_card(
         "workspace-inbox",
         text(move || match items.with(Vec::len) {
@@ -426,53 +438,60 @@ fn inbox_card() -> impl IntoElement {
         .text_color(palette::text_primary()),
         view(),
     )
-    .child(dynamic(move || {
-        let items = items.get();
-        if items.is_empty() {
-            return text("Nothing from this project waits for you in the Inbox.")
+    .child(when(
+        move || items.with(Vec::is_empty),
+        || {
+            text("Nothing from this project waits for you in the Inbox.")
                 .test_id("workspace-inbox-empty")
                 .text_size(px(12.0))
                 .text_color(palette::text_muted())
-                .into_element();
-        }
-        let mut list = view().gap(px(6.0));
-        for item in items.iter().take(LISTED_INBOX_ITEMS) {
-            list = list.child(inbox_row(item));
-        }
-        let more = items.len().saturating_sub(LISTED_INBOX_ITEMS);
-        if more > 0 {
-            list = list.child(
-                button()
-                    .test_id("workspace-inbox-more")
-                    .accessibility_label("Open Inbox")
-                    .on_press(store::open_inbox)
-                    .hover(|s| s.opacity(0.8))
-                    .active(|s| s.opacity(0.65))
-                    .child(
-                        text(format!("{more} more in the Inbox"))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::link_blue()),
-                    ),
-            );
-        }
-        list.into_element()
-    }))
+        },
+    ))
+    .child(when(
+        move || !items.with(Vec::is_empty),
+        move || {
+            view()
+                .gap(px(6.0))
+                .child(each(
+                    move || listed.get(),
+                    |item: &store::WorkspaceInboxItem| item.id.clone(),
+                    |item, _| inbox_row(item),
+                ))
+                .child(when(
+                    move || more.get() > 0,
+                    move || {
+                        button()
+                            .test_id("workspace-inbox-more")
+                            .accessibility_label("Open Inbox")
+                            .on_press(store::open_inbox)
+                            .hover(|s| s.opacity(0.8))
+                            .active(|s| s.opacity(0.65))
+                            .child(
+                                text(move || format!("{} more in the Inbox", more.get()))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::link_blue()),
+                            )
+                    },
+                ))
+        },
+    ))
 }
 
 /// One of the project's items waiting in the Inbox: what kind it is, what it asks, where it
 /// comes from and how long it has waited. Pressing it opens the Inbox on it. Its test id is
 /// `workspace-inbox-item-<id>`.
-fn inbox_row(item: &store::WorkspaceInboxItem) -> impl IntoElement + use<> {
-    let id = item.id.clone();
-    let meta = if item.context.is_empty() {
-        format!("{} \u{b7} {}", item.kind, item.age)
-    } else {
-        format!("{} \u{b7} {} \u{b7} {}", item.kind, item.context, item.age)
-    };
+fn inbox_row(item: ReadSignal<store::WorkspaceInboxItem>) -> impl IntoElement {
+    let id = item.with_untracked(|item| item.id.clone());
+    let test_id = format!("workspace-inbox-item-{id}");
     button()
-        .test_id(&format!("workspace-inbox-item-{}", item.id))
-        .accessibility_label(format!("Open in Inbox: {}", item.title))
+        .test_id(&test_id)
+        .accessibility_label(move || {
+            Some(SharedString::from(format!(
+                "Open in Inbox: {}",
+                item.with(|item| item.title.clone())
+            )))
+        })
         .on_press(move || store::open_inbox_for_request(&id))
         .px(px(10.0))
         .py(px(8.0))
@@ -484,17 +503,25 @@ fn inbox_row(item: &store::WorkspaceInboxItem) -> impl IntoElement + use<> {
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .active(|s| s.opacity(0.85))
         .child(
-            text(item.title.clone())
+            text(move || item.with(|item| item.title.clone()))
                 .truncate()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         )
         .child(
-            text(meta)
-                .truncate()
-                .text_size(px(11.0))
-                .text_color(palette::workflow_now_amber()),
+            text(move || {
+                item.with(|item| {
+                    if item.context.is_empty() {
+                        format!("{} \u{b7} {}", item.kind, item.age)
+                    } else {
+                        format!("{} \u{b7} {} \u{b7} {}", item.kind, item.context, item.age)
+                    }
+                })
+            })
+            .truncate()
+            .text_size(px(11.0))
+            .text_color(palette::workflow_now_amber()),
         )
 }
 
@@ -611,9 +638,12 @@ fn chat_row(chat: ReadSignal<ChatSessionSummary>) -> impl IntoElement {
         )
 }
 
-/// The project's workflows, from its catalog, and Run… for the one selected.
+/// The project's workflows, from its catalog, and Run… for the one selected
+/// (`workspace-workflows`).
 fn workflow_selector_card() -> impl IntoElement {
+    let picker = computed(store::workspace_workflows);
     view()
+        .test_id("workspace-workflows")
         .p(px(16.0))
         .rounded(px(12.0))
         .border_1()
@@ -626,43 +656,109 @@ fn workflow_selector_card() -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         )
-        .child(dynamic(workflow_picker))
+        .child(workflow_picker(picker))
 }
 
 /// The selected project's workflows, from its catalog, each marked when it's switched off or held
 /// back, and the selected one's Run…, with a notice for a project with nothing that can run. The
 /// banners atop the page say what didn't load.
-fn workflow_picker() -> AnyElement {
-    let picker = store::workspace_workflows();
-    let mut body = view().gap(px(10.0));
-    if let Some(message) = picker.nothing_to_run_notice() {
-        body = body.child(notice_banner(
-            "workspace-nothing-to-run-banner",
-            "Nothing to run",
-            message,
-        ));
-    }
-    if !picker.workflows.is_empty() {
-        let mut list = view().flex_row().flex_wrap().items_start().gap(px(8.0));
-        for workflow in &picker.workflows {
-            let selected = picker.selected.as_deref() == Some(workflow.entry.id.as_str());
-            list = list.child(workflow_card(workflow, selected));
-        }
-        body = body.child(list);
-    }
-    if let Some(workflow) = picker.selected_workflow() {
-        body = body.child(selected_workflow_launcher(workflow));
-    }
-    body.into_element()
+///
+/// Each part reads only what it shows of `picker`, and the workflows keep their cards by id, so
+/// what changes elsewhere (a run ending, which draws the project's runs again) leaves the cards
+/// and Run… in place, and selecting a workflow changes only how the cards look (BRUK-256).
+fn workflow_picker(picker: Memo<store::WorkspaceWorkflows>) -> impl IntoElement {
+    let notice = computed(move || picker.with(store::WorkspaceWorkflows::nothing_to_run_notice));
+    let workflows = computed(move || picker.with(|picker| picker.workflows.clone()));
+    let selected = computed(move || picker.with(|picker| picker.selected.clone()));
+    view()
+        .gap(px(10.0))
+        .child(dynamic(move || {
+            notice.get().map(|message| {
+                notice_banner("workspace-nothing-to-run-banner", "Nothing to run", message)
+            })
+        }))
+        .child(when(
+            move || workflows.with(|workflows| !workflows.is_empty()),
+            move || {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(each(
+                        move || workflows.get(),
+                        |workflow: &store::WorkspaceWorkflow| workflow.entry.id.clone(),
+                        move |workflow, _| workflow_card(workflow, selected),
+                    ))
+            },
+        ))
+        .child(selected_workflow_launcher(picker))
 }
 
 /// A workflow of the project's catalog: its name, where it comes from, whether it's switched off
-/// or held back, and its description. Pressing it selects it. Its test id is
-/// `workspace-workflow-<id>`, its origin badge's `-origin` and its pills' `-off` and `-held`
-/// after it.
-fn workflow_card(workflow: &store::WorkspaceWorkflow, selected: bool) -> impl IntoElement + use<> {
+/// or held back, and its description, marked while it's `selected`. Pressing it selects it. Its
+/// test id is `workspace-workflow-<id>`, its origin badge's `-origin` and its pills' `-off` and
+/// `-held` after it.
+fn workflow_card(
+    workflow: ReadSignal<store::WorkspaceWorkflow>,
+    selected: Memo<Option<String>>,
+) -> impl IntoElement {
+    let id = workflow.with_untracked(|workflow| workflow.entry.id.clone());
+    let test_id = format!("workspace-workflow-{id}");
+    let is_selected = {
+        let id = id.clone();
+        move || selected.with(|selected| selected.as_deref() == Some(id.as_str()))
+    };
+    let (selected_border, selected_bg, selected_hover) =
+        (is_selected.clone(), is_selected.clone(), is_selected);
+    let select_id = id;
+    button()
+        .test_id(&test_id)
+        .accessibility_label(move || {
+            Some(SharedString::from(format!(
+                "Select workflow {}",
+                workflow.with(|workflow| workflow.entry.name.clone())
+            )))
+        })
+        .on_press(move || store::select_workspace_workflow(&select_id))
+        .w(px(250.0))
+        .p(px(10.0))
+        .gap(px(4.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(move || {
+            if selected_border() {
+                palette::card_selected_border()
+            } else {
+                palette::border_color()
+            }
+        })
+        .bg(move || {
+            if selected_bg() {
+                palette::card_selected_bg()
+            } else {
+                palette::card_inset_bg()
+            }
+        })
+        .hover(move |s| {
+            s.bg(move || {
+                if selected_hover() {
+                    palette::card_selected_bg()
+                } else {
+                    palette::subtle_surface_bg()
+                }
+            })
+        })
+        .active(|s| s.opacity(0.85))
+        .child(dynamic(move || {
+            workflow.with(|workflow| workflow_card_body(&test_id, workflow))
+        }))
+}
+
+/// What a workflow's card shows (see [`workflow_card`]): its title, with its origin badge and
+/// pills, over its description.
+fn workflow_card_body(test_id: &str, workflow: &store::WorkspaceWorkflow) -> [AnyElement; 2] {
     let entry = &workflow.entry;
-    let test_id = format!("workspace-workflow-{}", entry.id);
     // A name too long for the tile wraps onto more lines, and an origin badge too long for it,
     // such as a definition pack's with a long name, is cut with an ellipsis (BRUK-240).
     let mut title = view()
@@ -704,105 +800,157 @@ fn workflow_card(workflow: &store::WorkspaceWorkflow, selected: bool) -> impl In
     if let Some(hold) = &workflow.hold {
         title = title.child(held_back_pill(&format!("{test_id}-held"), hold));
     }
-    let id = entry.id.clone();
-    button()
-        .test_id(&test_id)
-        .accessibility_label(format!("Select workflow {}", entry.name))
-        .on_press(move || store::select_workspace_workflow(&id))
-        .w(px(250.0))
-        .p(px(10.0))
-        .gap(px(4.0))
-        .rounded(px(9.0))
-        .border_1()
-        .border_color(if selected {
-            palette::card_selected_border()
-        } else {
-            palette::border_color()
-        })
-        .bg(if selected {
-            palette::card_selected_bg()
-        } else {
-            palette::card_inset_bg()
-        })
-        .hover(move |s| {
-            if selected {
-                s
-            } else {
-                s.bg(palette::subtle_surface_bg())
-            }
-        })
-        .active(|s| s.opacity(0.85))
-        .child(title)
-        .child(
-            text(entry.description.clone())
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
-        )
+    [
+        title.into_element(),
+        text(entry.description.clone())
+            .text_size(px(11.5))
+            .text_color(palette::text_muted())
+            .into_element(),
+    ]
 }
 
 /// The selected workflow's Run…: a button that opens the form its inputs make, which waits while
 /// the workflow is switched off or held back, saying why (`workspace-run`, `workspace-run-card`,
 /// `workspace-off-banner`, `workspace-held-banner`).
-fn selected_workflow_launcher(workflow: &store::WorkspaceWorkflow) -> impl IntoElement + use<> {
-    let entry = &workflow.entry;
-    let blocked = !workflow.can_start();
-    let run_open = store::workspace_run_open(&entry.id);
-    let run_id = entry.id.clone();
-    let mut launcher = view().gap(px(10.0)).child(
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                text(entry.name.clone())
-                    .flex_1()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text_primary()),
-            )
-            .child(
-                button()
-                    .test_id("workspace-run")
-                    .accessibility_label("Run…")
-                    .disabled(blocked)
-                    .disabled_style(|s| s.opacity(0.45))
-                    .on_press(move || {
-                        if run_open {
-                            store::close_workspace_run_form();
-                        } else {
-                            store::open_workspace_run_form(&run_id);
-                        }
+///
+/// It's drawn again only when another workflow is selected: what keeps the workflow from starting
+/// changes Run… and the banners under it in place.
+fn selected_workflow_launcher(picker: Memo<store::WorkspaceWorkflows>) -> impl IntoElement {
+    let selected = computed(move || {
+        picker.with(|picker| {
+            picker
+                .selected_workflow()
+                .map(|workflow| workflow.entry.id.clone())
+        })
+    });
+    dynamic(move || {
+        selected.get().map(|id| {
+            let workflow = computed({
+                let id = id.clone();
+                move || {
+                    picker.with(|picker| {
+                        picker
+                            .workflows
+                            .iter()
+                            .find(|workflow| workflow.entry.id == id)
+                            .cloned()
                     })
-                    .px(px(14.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(palette::nav_active_bg())
-                    .active(|s| s.opacity(0.8))
-                    .child(
-                        text("Run…")
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::nav_active_fg()),
-                    ),
-            ),
-    );
-    if let Some(message) = workflow.switched_off_message() {
-        launcher = launcher.child(notice_banner("workspace-off-banner", "Off", message));
-    }
-    if let Some(hold) = &workflow.hold {
-        launcher = launcher.child(held_back_banner("workspace", hold, None));
-    }
-    if run_open {
-        launcher = launcher.child(run_form_card(
-            "workspace",
-            &entry.id,
-            &entry.name,
-            blocked,
-            store::close_workspace_run_form,
-        ));
-    }
-    launcher
+                }
+            });
+            workflow_launcher(id, workflow)
+        })
+    })
+}
+
+/// Run… for the workflow `id`, as `workflow` has it (see [`selected_workflow_launcher`]).
+fn workflow_launcher(
+    id: String,
+    workflow: Memo<Option<store::WorkspaceWorkflow>>,
+) -> impl IntoElement {
+    let name = computed(move || {
+        workflow.with(|workflow| {
+            workflow
+                .as_ref()
+                .map(|workflow| workflow.entry.name.clone())
+                .unwrap_or_default()
+        })
+    });
+    let blocked = computed(move || {
+        workflow.with(|workflow| {
+            !workflow
+                .as_ref()
+                .is_some_and(store::WorkspaceWorkflow::can_start)
+        })
+    });
+    let off_message = computed(move || {
+        workflow.with(|workflow| {
+            workflow
+                .as_ref()
+                .and_then(store::WorkspaceWorkflow::switched_off_message)
+        })
+    });
+    let hold = computed(move || {
+        workflow.with(|workflow| workflow.as_ref().and_then(|workflow| workflow.hold.clone()))
+    });
+    let run_open = computed({
+        let id = id.clone();
+        move || store::workspace_run_open(&id)
+    });
+    let inputs = computed({
+        let id = id.clone();
+        move || store::run_form_inputs(&id)
+    });
+    let run_id = id.clone();
+    view()
+        .gap(px(10.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    text(move || name.get())
+                        .flex_1()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    button()
+                        .test_id("workspace-run")
+                        .accessibility_label("Run…")
+                        .disabled(move || blocked.get())
+                        .disabled_style(|s| s.opacity(0.45))
+                        .on_press(move || {
+                            if run_open.get_untracked() {
+                                store::close_workspace_run_form();
+                            } else {
+                                store::open_workspace_run_form(&run_id);
+                            }
+                        })
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(palette::nav_active_bg())
+                        .active(|s| s.opacity(0.8))
+                        .child(
+                            text("Run…")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::nav_active_fg()),
+                        ),
+                ),
+        )
+        .child(dynamic(move || {
+            off_message
+                .get()
+                .map(|message| notice_banner("workspace-off-banner", "Off", message))
+        }))
+        .child(dynamic(move || {
+            hold.with(|hold| {
+                hold.as_ref()
+                    .map(|hold| held_back_banner("workspace", hold, None))
+            })
+        }))
+        .child(dynamic(move || {
+            if !run_open.get() {
+                return None;
+            }
+            let (name, blocked) = (name.get(), blocked.get());
+            inputs.with(|_| ());
+            // The form reads the catalog itself, which changes with more than its inputs: `inputs`
+            // draws it again when they change.
+            Some(untracked(|| {
+                run_form_card(
+                    "workspace",
+                    &id,
+                    &name,
+                    blocked,
+                    store::close_workspace_run_form,
+                )
+            }))
+        }))
 }
 
 /// The selected project's runs: those still going, those held before a step and its latest saved
@@ -959,8 +1107,14 @@ fn run_row(run: ReadSignal<store::ProjectRun>) -> impl IntoElement {
 /// says of itself, its issue and branch, when it started and how long it took, what it used, how
 /// far it got, why it's held and the gates it waits at, its steps, and what can be done with it
 /// (`workspace-inspector`, `workspace-inspector-empty` while none is selected).
+///
+/// It's drawn again only when another run is selected: as the run goes, what it says changes in
+/// place, and each of its actions comes and goes on its own, so the others stay (BRUK-256).
 fn run_inspector_panel() -> impl IntoElement {
     let inspected = computed(store::workspace_run_inspector);
+    let inspected_id = computed(move || {
+        inspected.with(|inspected| inspected.as_ref().map(|inspected| inspected.run.id.clone()))
+    });
     view()
         .test_id("workspace-inspector")
         .flex_1()
@@ -977,8 +1131,8 @@ fn run_inspector_panel() -> impl IntoElement {
                 .text_color(palette::text_primary()),
         )
         .child(scroll().flex_1().child(dynamic(move || {
-            match inspected.get() {
-                Some(run) => inspected_run(&run).into_element(),
+            match inspected_id.get() {
+                Some(id) => inspected_run(id, inspected).into_element(),
                 None => text("Select a run to see how it's going and what it waits for.")
                     .test_id("workspace-inspector-empty")
                     .text_size(px(12.5))
@@ -988,63 +1142,125 @@ fn run_inspector_panel() -> impl IntoElement {
         })))
 }
 
-/// What the inspector shows of `inspected`, each part with its test id:
+/// What the inspector says of the run it shows, before its actions.
+#[derive(Clone, Debug, PartialEq)]
+struct InspectorLines {
+    title: String,
+    status: String,
+    state: factory_workflows::RunExecutionState,
+    summary: String,
+    source: Option<String>,
+    timing: String,
+    usage: Option<String>,
+    progress: Option<String>,
+    /// Why it's held: its state's label and the message.
+    held: Option<(String, String)>,
+    waiting: Option<String>,
+    inbox: Option<String>,
+}
+
+impl InspectorLines {
+    fn of(inspected: &store::InspectedRun) -> Self {
+        let run = &inspected.run;
+        Self {
+            title: format!("Run #{} \u{b7} {}", run.run_number, run.workflow_name),
+            status: run.status_label().to_owned(),
+            state: run.state,
+            summary: run.summary.clone(),
+            source: run.source_label(),
+            timing: run.timing_label(current_unix_seconds()),
+            usage: run.usage_label(),
+            progress: inspected.progress_label(),
+            held: inspected
+                .held
+                .as_ref()
+                .map(|held| (held.state.label().to_owned(), held.message.clone())),
+            waiting: inspected.waiting_label(),
+            inbox: inspected
+                .inbox_request
+                .as_ref()
+                .map(|request| format!("Waiting in the Inbox: {}", request.title)),
+        }
+    }
+}
+
+/// What the inspector shows of run `id`, as `inspected` has it, each part with its test id:
 /// `workspace-inspector-title`, `-status`, `-summary`, `-source` (its issue and branch),
 /// `-timing`, `-usage`, `-progress`, `-held`, `-waiting`, `-inbox` and `-steps`, and its
 /// actions ([`inspector_actions`]).
-fn inspected_run(inspected: &store::InspectedRun) -> impl IntoElement + use<> {
-    let run = &inspected.run;
-    let mut body = view().gap(px(10.0)).child(
+fn inspected_run(id: String, inspected: Memo<Option<store::InspectedRun>>) -> impl IntoElement {
+    let lines =
+        computed(move || inspected.with(|inspected| inspected.as_ref().map(InspectorLines::of)));
+    let steps = computed(move || {
+        inspected.with(|inspected| {
+            inspected
+                .as_ref()
+                .map(|inspected| (inspected.steps.clone(), inspected.active_step))
+                .unwrap_or_default()
+        })
+    });
+    view()
+        .gap(px(10.0))
+        .child(dynamic(move || {
+            lines
+                .with(|lines| lines.as_ref().map(inspector_lines))
+                .unwrap_or_default()
+        }))
+        .child(inspector_actions(id, inspected))
+        .child(dynamic(move || {
+            steps.with(|(steps, active_step)| inspector_steps(steps, *active_step))
+        }))
+}
+
+/// What the inspector says of a run before its actions (see [`inspected_run`]).
+fn inspector_lines(lines: &InspectorLines) -> Vec<AnyElement> {
+    let mut body = vec![
         view()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .child(
-                text(format!(
-                    "Run #{} \u{b7} {}",
-                    run.run_number, run.workflow_name
-                ))
-                .test_id("workspace-inspector-title")
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::text_primary()),
+                text(lines.title.clone())
+                    .test_id("workspace-inspector-title")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary()),
             )
             .child(
-                text(run.status_label())
+                text(lines.status.clone())
                     .test_id("workspace-inspector-status")
                     .flex_shrink_0()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(run_status_color(run.state)),
-            ),
-    );
-    if !run.summary.is_empty() {
-        body = body.child(
-            text(run.summary.clone())
+                    .text_color(run_status_color(lines.state)),
+            )
+            .into_element(),
+    ];
+    if !lines.summary.is_empty() {
+        body.push(
+            text(lines.summary.clone())
                 .test_id("workspace-inspector-summary")
                 .selectable(true)
                 .text_size(px(12.0))
-                .text_color(palette::text_secondary()),
+                .text_color(palette::text_secondary())
+                .into_element(),
         );
     }
-    if let Some(source) = run.source_label() {
-        body = body.child(inspector_line("workspace-inspector-source", source));
+    if let Some(source) = &lines.source {
+        body.push(inspector_line("workspace-inspector-source", source.clone()).into_element());
     }
-    body = body.child(inspector_line(
-        "workspace-inspector-timing",
-        run.timing_label(current_unix_seconds()),
-    ));
-    if let Some(usage) = run.usage_label() {
-        body = body.child(inspector_line("workspace-inspector-usage", usage));
+    body.push(inspector_line("workspace-inspector-timing", lines.timing.clone()).into_element());
+    if let Some(usage) = &lines.usage {
+        body.push(inspector_line("workspace-inspector-usage", usage.clone()).into_element());
     }
-    if let Some(progress) = inspected.progress_label() {
-        body = body.child(inspector_line("workspace-inspector-progress", progress));
+    if let Some(progress) = &lines.progress {
+        body.push(inspector_line("workspace-inspector-progress", progress.clone()).into_element());
     }
-    if let Some(held) = &inspected.held {
-        body = body.child(
+    if let Some((state, message)) = &lines.held {
+        body.push(
             view()
                 .test_id("workspace-inspector-held")
                 .gap(px(4.0))
@@ -1055,56 +1271,59 @@ fn inspected_run(inspected: &store::InspectedRun) -> impl IntoElement + use<> {
                 .border_color(palette::pill_warning_border())
                 .bg(palette::pill_warning_bg())
                 .child(
-                    text(held.state.label())
+                    text(state.clone())
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::pill_warning_text()),
                 )
                 .child(
-                    text(held.message.clone())
+                    text(message.clone())
                         .selectable(true)
                         .text_size(px(12.0))
                         .text_color(palette::text_primary()),
-                ),
+                )
+                .into_element(),
         );
     }
-    if let Some(waiting) = inspected.waiting_label() {
-        body = body.child(
-            text(waiting)
+    if let Some(waiting) = &lines.waiting {
+        body.push(
+            text(waiting.clone())
                 .test_id("workspace-inspector-waiting")
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::workflow_now_amber()),
+                .text_color(palette::workflow_now_amber())
+                .into_element(),
         );
     }
-    if let Some(request) = &inspected.inbox_request {
-        body = body.child(inspector_line(
-            "workspace-inspector-inbox",
-            format!("Waiting in the Inbox: {}", request.title),
-        ));
-    }
-    body = body.child(inspector_actions(inspected));
-    if !inspected.steps.is_empty() {
-        let mut steps = view().test_id("workspace-inspector-steps").gap(px(3.0));
-        for (index, step) in inspected.steps.iter().enumerate() {
-            steps = steps.child(
-                text(format!(
-                    "{}. {} \u{b7} {}",
-                    index + 1,
-                    step.title,
-                    step.status.label()
-                ))
-                .text_size(px(12.0))
-                .text_color(if index == inspected.active_step {
-                    palette::text_primary()
-                } else {
-                    palette::text_secondary()
-                }),
-            );
-        }
-        body = body.child(steps);
+    if let Some(inbox) = &lines.inbox {
+        body.push(inspector_line("workspace-inspector-inbox", inbox.clone()).into_element());
     }
     body
+}
+
+/// The inspected run's steps, the one at `active_step` marked, while it has any.
+fn inspector_steps(steps: &[store::InspectedStep], active_step: usize) -> Option<AnyElement> {
+    if steps.is_empty() {
+        return None;
+    }
+    let mut list = view().test_id("workspace-inspector-steps").gap(px(3.0));
+    for (index, step) in steps.iter().enumerate() {
+        list = list.child(
+            text(format!(
+                "{}. {} \u{b7} {}",
+                index + 1,
+                step.title,
+                step.status.label()
+            ))
+            .text_size(px(12.0))
+            .text_color(if index == active_step {
+                palette::text_primary()
+            } else {
+                palette::text_secondary()
+            }),
+        );
+    }
+    Some(list.into_element())
 }
 
 /// A line of what the inspector says of the run selected, with test id `test_id`.
@@ -1116,17 +1335,64 @@ fn inspector_line(test_id: &str, line: String) -> impl IntoElement + use<> {
         .text_color(palette::text_secondary())
 }
 
-/// What can be done with the run selected: Open Run, which opens it in the run view; for one still
-/// going, Stop Run; for one held before a step, Resume (Retry Step for one held at its step),
-/// Restart Fresh and Stop Run, as its run view offers them, or Review Change and Resolve
-/// Conflict, which open it in the run view, where a change to the agents' settings and a merge
-/// conflict are looked at; and Review in Inbox, for one waiting there. Test ids
-/// `workspace-inspector-open`, `-stop`, `-resume`, `-retry-step`, `-restart-fresh`,
-/// `-review-change`, `-resolve-conflict` and `-review`.
-fn inspector_actions(inspected: &store::InspectedRun) -> impl IntoElement + use<> {
-    let run_id = inspected.run.id.clone();
-    let id = run_id.clone();
-    let mut actions = view()
+/// What can be done with a run in the inspector, beside Open Run, which always can.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct InspectorActions {
+    /// Resume's test id and label, while the run can resume: Retry Step for one held at its step.
+    resume: Option<(&'static str, &'static str)>,
+    review_change: bool,
+    resolve_conflict: bool,
+    restart_fresh: bool,
+    /// The Inbox item Review in Inbox opens, while one waits.
+    review: Option<String>,
+    stop: bool,
+}
+
+impl InspectorActions {
+    fn of(inspected: &store::InspectedRun) -> Self {
+        let held = inspected.held.as_ref();
+        Self {
+            resume: held.filter(|held| held.can_resume).map(|held| {
+                if held.retries_step {
+                    ("workspace-inspector-retry-step", "Retry Step")
+                } else {
+                    ("workspace-inspector-resume", "Resume")
+                }
+            }),
+            review_change: held.is_some_and(|held| held.offers_keep_or_undo),
+            resolve_conflict: held.is_some_and(|held| !held.keep_lane_versions.is_empty()),
+            restart_fresh: held.is_some_and(|held| held.offers_restart_fresh),
+            review: inspected
+                .inbox_request
+                .as_ref()
+                .map(|request| request.id.clone()),
+            stop: inspected.can_stop(),
+        }
+    }
+}
+
+/// What can be done with run `id`, as `inspected` has it: Open Run, which opens it in the run
+/// view; for one still going, Stop Run; for one held before a step, Resume (Retry Step for one held
+/// at its step), Restart Fresh and Stop Run, as its run view offers them, or Review Change and
+/// Resolve Conflict, which open it in the run view, where a change to the agents' settings and a
+/// merge conflict are looked at; and Review in Inbox, for one waiting there. Each comes and goes on
+/// its own, as the run changes. Test ids `workspace-inspector-open`, `-stop`, `-resume`,
+/// `-retry-step`, `-restart-fresh`, `-review-change`, `-resolve-conflict` and `-review`.
+fn inspector_actions(id: String, inspected: Memo<Option<store::InspectedRun>>) -> impl IntoElement {
+    let actions = computed(move || {
+        inspected.with(|inspected| {
+            inspected
+                .as_ref()
+                .map(InspectorActions::of)
+                .unwrap_or_default()
+        })
+    });
+    let resume = computed(move || actions.with(|actions| actions.resume));
+    let review = computed(move || actions.with(|actions| actions.review.clone()));
+    let run = move || id.clone();
+    let (open_id, resume_id, change_id, conflict_id, fresh_id, stop_id) =
+        (run(), run(), run(), run(), run(), run());
+    view()
         .flex_row()
         .flex_wrap()
         .items_center()
@@ -1135,71 +1401,76 @@ fn inspector_actions(inspected: &store::InspectedRun) -> impl IntoElement + use<
             "workspace-inspector-open",
             "Open Run",
             InspectorButton::Primary,
-            move || store::open_workspace_run(&id),
-        ));
-    if let Some(held) = &inspected.held {
-        if held.can_resume {
-            let (test_id, label) = if held.retries_step {
-                ("workspace-inspector-retry-step", "Retry Step")
-            } else {
-                ("workspace-inspector-resume", "Resume")
-            };
-            let id = run_id.clone();
-            actions = actions.child(inspector_button(
-                test_id,
-                label,
-                InspectorButton::Primary,
-                move || store::resume_held_run(&id),
-            ));
-        }
-        if held.offers_keep_or_undo {
-            let id = run_id.clone();
-            actions = actions.child(inspector_button(
-                "workspace-inspector-review-change",
-                "Review Change",
-                InspectorButton::Plain,
-                move || store::open_workspace_run(&id),
-            ));
-        }
-        if !held.keep_lane_versions.is_empty() {
-            let id = run_id.clone();
-            actions = actions.child(inspector_button(
-                "workspace-inspector-resolve-conflict",
-                "Resolve Conflict",
-                InspectorButton::Plain,
-                move || store::open_workspace_run(&id),
-            ));
-        }
-        if held.offers_restart_fresh {
-            let id = run_id.clone();
-            actions = actions.child(inspector_button(
-                "workspace-inspector-restart-fresh",
-                "Restart Fresh",
-                InspectorButton::Plain,
-                move || store::restart_held_run_fresh(&id),
-            ));
-        }
-    }
-    if let Some(request) = &inspected.inbox_request {
-        let request_id = request.id.clone();
-        actions = actions.child(inspector_button(
-            "workspace-inspector-review",
-            "Review in Inbox",
-            InspectorButton::Plain,
-            move || store::open_inbox_for_request(&request_id),
-        ));
-    }
-    if inspected.can_stop() {
-        actions = actions.child(inspector_button(
-            "workspace-inspector-stop",
-            "Stop Run",
-            InspectorButton::Destructive,
+            move || store::open_workspace_run(&open_id),
+        ))
+        .child(dynamic(move || {
+            resume.get().map(|(test_id, label)| {
+                let id = resume_id.clone();
+                inspector_button(test_id, label, InspectorButton::Primary, move || {
+                    store::resume_held_run(&id);
+                })
+            })
+        }))
+        .child(when(
+            move || actions.with(|actions| actions.review_change),
             move || {
-                store::stop_workflow_run_by_id(&run_id);
+                let id = change_id.clone();
+                inspector_button(
+                    "workspace-inspector-review-change",
+                    "Review Change",
+                    InspectorButton::Plain,
+                    move || store::open_workspace_run(&id),
+                )
             },
-        ));
-    }
-    actions
+        ))
+        .child(when(
+            move || actions.with(|actions| actions.resolve_conflict),
+            move || {
+                let id = conflict_id.clone();
+                inspector_button(
+                    "workspace-inspector-resolve-conflict",
+                    "Resolve Conflict",
+                    InspectorButton::Plain,
+                    move || store::open_workspace_run(&id),
+                )
+            },
+        ))
+        .child(when(
+            move || actions.with(|actions| actions.restart_fresh),
+            move || {
+                let id = fresh_id.clone();
+                inspector_button(
+                    "workspace-inspector-restart-fresh",
+                    "Restart Fresh",
+                    InspectorButton::Plain,
+                    move || store::restart_held_run_fresh(&id),
+                )
+            },
+        ))
+        .child(dynamic(move || {
+            review.get().map(|request_id| {
+                inspector_button(
+                    "workspace-inspector-review",
+                    "Review in Inbox",
+                    InspectorButton::Plain,
+                    move || store::open_inbox_for_request(&request_id),
+                )
+            })
+        }))
+        .child(when(
+            move || actions.with(|actions| actions.stop),
+            move || {
+                let id = stop_id.clone();
+                inspector_button(
+                    "workspace-inspector-stop",
+                    "Stop Run",
+                    InspectorButton::Destructive,
+                    move || {
+                        store::stop_workflow_run_by_id(&id);
+                    },
+                )
+            },
+        ))
 }
 
 /// How an inspector button looks.

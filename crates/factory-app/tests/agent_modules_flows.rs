@@ -2451,6 +2451,12 @@ fn a_chat_asks_before_reaching_a_host_the_project_doesnt_trust() {
     assert!(app.screen().shows("Claude is waiting for your answer…"));
     assert!(!app.screen().matches("id:chat-permission-warning").unwrap());
     assert!(!app.screen().shows("Always"));
+    // The chat changing around it leaves the question's buttons in place (BRUK-256).
+    app.keeps_pressables("id:chat-permission-prompt", |app| {
+        app.press("id:chat-context-btn").unwrap();
+        app.wait_for("id:chat-context-close").unwrap();
+    })
+    .unwrap();
     press_for(
         &mut app,
         "id:chat-permission-allow-once",
@@ -4730,10 +4736,9 @@ fn resume_and_finish(app: &mut App, message: &str, workflow: &str, steps: usize)
     app.wait_for_within(message, WAIT).unwrap();
     assert!(app.screen().matches("id:wf-held-restart-fresh").unwrap());
     // Turning an agent's module back on, or signing the agent in, checks it again, and the check
-    // can answer after the banner says the run can go on. Its answer draws the run view again,
-    // Resume with it, though the banner says the same, so a press as it landed went to a Resume
-    // that had just gone. The press waits for it to land.
-    app.press("id:wf-held-resume").unwrap();
+    // can answer after the banner says the run can go on. Its answer leaves Resume in place when
+    // the banner says the same (BRUK-256), so a press as it lands goes to it.
+    app.press_now("id:wf-held-resume").unwrap();
     app.wait_for_within(&format!("Completed '{workflow}' ({steps} steps)"), WAIT)
         .unwrap();
     app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
@@ -4835,9 +4840,9 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
     app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
     switch_agent_module(&mut app, "claude", "Claude", false);
     // Opening Settings checks Claude again, and the check can answer once the module is off and
-    // Settings has closed. Its answer draws the run view again, Approve with it, which the press
-    // waits for.
-    app.press("id:wf-approve-gate-btn").unwrap();
+    // Settings has closed. Its answer leaves Approve in place (BRUK-256), so a press as it lands
+    // goes to it.
+    app.press_now("id:wf-approve-gate-btn").unwrap();
     wait_held(
         &mut app,
         "Frozen",
@@ -5099,14 +5104,9 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
     // Held, its view can be rebuilt from the events saved as it went (BRUK-165).
     assert_view_rebuilds_from_history(&mut app, &db_path, &saved_run(&db_path, 1));
     // The turn counted Claude as signed out at once and had it checked again. That check's
-    // answer draws the banner again, so Sign In is pressed once it has landed: pressed meanwhile,
-    // it could reach the button the redraw replaced, and Preferences would never open.
-    wait_for_claude_check(&mut app, |check| {
-        matches!(check, AgentModuleCheck::SignedOut { .. })
-    });
-
-    // Sign In opens Claude's page; signed in there, Retry Step runs the step again.
-    app.press("id:wf-held-open-agent").unwrap();
+    // answer leaves the banner as it is (BRUK-256), so Sign In, pressed as it lands, still opens
+    // Claude's page; signed in there, Retry Step runs the step again.
+    app.press_now("id:wf-held-open-agent").unwrap();
     app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
         .unwrap();
     app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
@@ -5128,6 +5128,55 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
     assert_eq!(fake.prompt_texts(), ["Review built", "Review built"]);
     // And so can it once it has gone on and finished: its history has both.
     assert_view_rebuilds_from_history(&mut app, &db_path, &saved_run(&db_path, 1));
+}
+
+/// A check of Claude that lands while a run is held at its step, and finds Claude as the run's
+/// banner says, leaves the banner's buttons in place (BRUK-256), so Sign In, pressed as it lands,
+/// still opens Claude's page.
+#[test]
+fn a_check_that_finds_the_agent_as_the_held_banner_says_leaves_its_buttons_in_place() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("held-banner");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    let mut app = start_with_claude(db_path.clone());
+    wait_for_claude_check(&mut app, |check| *check == ready_as("me@example.com"));
+    link_project(&mut app, "held-banner", &repo_dir);
+
+    // Signed out in another app: the run finds out at its Claude step, and the check that starts
+    // then waits.
+    {
+        let mut state = fake.state();
+        state.login_gone = true;
+        state.hold_next_status = true;
+    }
+    start_run(&mut app, "review-it");
+    wait_held(
+        &mut app,
+        "Needs sign-in",
+        "Step 'Review' stopped: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to retry the step.",
+        "Needs sign-in \u{b7} step 2 of 3",
+    );
+    wait_until(&mut app, "checking Claude again", || fake.state().holding);
+
+    // The check finds Claude signed out, as the banner says: Sign In and Stop Run stay.
+    app.keeps_pressables("id:wf-held-banner", |app| {
+        fake.state().release_status = true;
+        wait_for_claude_check(app, |check| {
+            matches!(check, AgentModuleCheck::SignedOut { .. })
+        });
+    })
+    .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:wf-held-open-agent >> text:Sign In")
+            .unwrap()
+    );
+    app.press_now("id:wf-held-open-agent").unwrap();
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
 }
 
 /// Starts the project `name` at `repo_dir` with Claude checked and ready, and two workflows with a
@@ -6847,16 +6896,11 @@ fn a_chats_subagents_show_in_the_chat_and_stay_with_it() {
             app.screen()
                 .shows("Allow Claude's subagent Helper (helper-2) to reach api.example.com?")
         );
-        // Answered once Lead's first wait has returned (see `wait_for_first_wait`), and once the
-        // chat has drawn it, the last thing to come before the question is answered: drawn while
-        // Allow Once is pressed, it could redraw the question under the press.
-        app.wait_for_within("Got reports from Helper (helper-1)", WAIT)
-            .unwrap();
-        press_for(
-            &mut app,
-            "id:chat-permission-allow-once",
-            "Both parts are in.",
-        );
+        // Answered once Lead's first wait has returned (see `wait_for_first_wait`). The chat can
+        // draw it as Allow Once is pressed, and leaves the question in place (BRUK-256).
+        wait_for_first_wait(&mut app, &fake);
+        app.press_now("id:chat-permission-allow-once").unwrap();
+        app.wait_for_within("Both parts are in.", WAIT).unwrap();
 
         // Each wait says what it returned: the second part was still running at the first, and
         // reported at the next. Each run says how it ended and what it took, and the chat's totals

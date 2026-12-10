@@ -365,6 +365,75 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
     );
 }
 
+/// A workflow whose one shell step waits at `gate` until the test lets it go: `id` and `name`.
+fn gated_workflow(id: &str, name: &str, gate: &Gate) -> String {
+    format!(
+        "id: {id}\nname: {name}\ndescription: Waits for the test\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: read _ < {}\n",
+        gate.path().display()
+    )
+}
+
+/// A run ending draws its row, the run counts and the status line again, but nothing else on the
+/// Workspace page: the workflows, Run… and its form's Start, the runs' rows and the inspector of
+/// another run keep their buttons (BRUK-256). Start pressed at once as a run ends starts its run.
+#[test]
+fn a_run_ending_leaves_the_workspaces_buttons_in_place() {
+    let temp = TempDir::new().unwrap();
+    let first = Gate::new(temp.path().join("first-gate"));
+    let second = Gate::new(temp.path().join("second-gate"));
+    let payments = temp.path().join("payments");
+    project_with_workflows(
+        &payments,
+        &[
+            (
+                "tag.yaml",
+                "id: tag\nname: Tag\ndescription: Tags a release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: echo tagged\n",
+            ),
+            ("first.yaml", &gated_workflow("first", "First", &first)),
+            ("second.yaml", &gated_workflow("second", "Second", &second)),
+        ],
+    );
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    register_project(&mut app, "payments", &payments);
+    app.press("role:button[Open Workspace]").unwrap();
+    app.wait_for("id:workspace-runs-empty").unwrap();
+
+    // First waits at its gate while Tag runs and ends, and Tag's run is the one inspected.
+    run_from_workspace(&mut app, "first", "Started run #1 (First)");
+    app.press("id:sidebar-project-1").unwrap();
+    run_from_workspace(&mut app, "tag", "Completed 'Tag' (1 step)");
+    app.press("id:sidebar-project-1").unwrap();
+    app.press("id:workspace-run-row-2").unwrap();
+    app.wait_for("Run #2 \u{b7} Tag").unwrap();
+    app.press("id:workspace-workflow-tag").unwrap();
+    app.press("id:workspace-run").unwrap();
+    app.wait_for("id:workspace-run-start").unwrap();
+
+    // First's end changes its row in place, and leaves every button on the page where it was.
+    app.keeps_pressables("id:workspace-page", |app| {
+        first.open();
+        wait_for_run_saved(app, 1, factory_core::RunExecutionState::Succeeded);
+    })
+    .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:workspace-run-row-1 >> text:Done")
+            .unwrap()
+    );
+    assert!(app.screen().matches("id:workspace-run-card").unwrap());
+
+    // Start, pressed at once as Second ends, starts Tag's run all the same.
+    run_from_workspace(&mut app, "second", "Started run #3 (Second)");
+    app.press("id:sidebar-project-1").unwrap();
+    app.press("id:workspace-workflow-tag").unwrap();
+    app.press("id:workspace-run").unwrap();
+    app.wait_for("id:workspace-run-start").unwrap();
+    second.open();
+    app.press_now("id:workspace-run-start").unwrap();
+    wait_for_run_saved(&mut app, 4, factory_core::RunExecutionState::Succeeded);
+    wait_for_run_saved(&mut app, 3, factory_core::RunExecutionState::Succeeded);
+}
+
 /// Saves run #1 of the workflow Fix in the project at `root`, registered as `payments` in the
 /// database at `db_path`, as held before its step Plan, which Claude runs.
 fn save_held_run(db_path: &Path, root: &Path) {

@@ -171,9 +171,8 @@ const COST_CARD: &str = "id:module-view-acme-insights-cost";
 const GATE_CARD: &str = "id:module-view-acme-insights-gate";
 
 /// Opens run #42 of Release prep, and waits for the module view it shows to be drawn: the Agent
-/// cost panel, for its selected step, an agent task (BRUK-255). Each view a module draws on a
-/// worker thread draws the run's canvas again when it lands, step cards and tabs included, so what
-/// the test reads of the run next stays as it reads it.
+/// cost panel, for its selected step, an agent task (BRUK-255), so what the test reads next
+/// starts from a run view whose module views have landed.
 fn open_release_prep_run(app: &mut App) {
     app.press("id:sidebar-workflow-1-release-prep").unwrap();
     app.wait_for("api-gateway · Run #42").unwrap();
@@ -186,8 +185,8 @@ fn open_release_prep_run(app: &mut App) {
 }
 
 /// A wait that fails just after a press whose view the app drew again as it went says so, naming
-/// the press (BRUK-253): selecting a step draws its card again, as a redraw that lands as a press
-/// is sent would.
+/// the press (BRUK-253): Collapse all draws the Diff tab again, itself too, as a redraw that lands
+/// as a press is sent would.
 #[test]
 fn a_wait_that_fails_after_a_press_whose_view_was_drawn_again_names_the_press() {
     let (_modules, _insights) = with_run_insights();
@@ -195,17 +194,96 @@ fn a_wait_that_fails_after_a_press_whose_view_was_drawn_again_names_the_press() 
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     open_release_prep_run(&mut app);
 
-    app.press("id:wf-step-card-2").unwrap();
+    // Collapse all draws the Diff tab again, itself too.
+    app.press("id:wf-tab-diff").unwrap();
+    app.press("id:wf-run-diff-toggle-all").unwrap();
     let failure = app
         .wait_for_within("Nothing shows this", Duration::from_millis(100))
         .unwrap_err();
     assert!(
         failure.contains(
-            "The last step that acted, press(\"id:wf-step-card-2\"), went to a view the app drew \
-             again as the step went: `id:wf-step-card-2` names a new one now."
+            "The last step that acted, press(\"id:wf-run-diff-toggle-all\"), went to a view the \
+             app drew again as the step went: `id:wf-run-diff-toggle-all` names a new one now."
         ),
         "{failure}"
     );
+}
+
+/// A module's view landing leaves the run's canvas as it is (BRUK-256): its step cards, its tabs
+/// and the Output tab stay in place, and a press sent as the view lands goes where it was sent.
+/// Selecting a step changes how its card looks and which step the Output tab shows, and leaves the
+/// cards and tabs in place too.
+#[test]
+fn a_module_view_landing_leaves_the_runs_canvas_in_place() {
+    let (_modules, _insights) = with_run_insights();
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("demo.db"));
+    open_release_prep_run(&mut app);
+    app.wait_for(COVERAGE_TAB).unwrap();
+
+    let recount = format!("{COST_CARD}-action-recount");
+    let cost_drawn = |event: &AppEvent| {
+        *event
+            == AppEvent::ModuleViewDrawn {
+                view: "acme.insights/cost".to_owned(),
+            }
+    };
+    app.keeps_pressables("id:wf-run-canvas", |app| {
+        app.press(&recount).unwrap();
+        wait_for_event(app, cost_drawn);
+    })
+    .unwrap();
+    app.wait_for("Recounted 1 times").unwrap();
+
+    app.keeps_pressables("id:wf-run-diagram", |app| {
+        app.press("id:wf-step-card-2").unwrap();
+    })
+    .unwrap();
+    app.keeps_pressables("id:wf-run-tabs", |app| {
+        app.press("id:wf-step-card-3").unwrap();
+    })
+    .unwrap();
+    app.wait_for("Cost of Fix until tests pass").unwrap();
+
+    // Pressed as the view lands, the Diff tab opens.
+    app.press(&recount).unwrap();
+    app.press_now("id:wf-tab-diff").unwrap();
+    app.wait_for("id:wf-run-diff-toggle-all").unwrap();
+    app.wait_for("Recounted 2 times").unwrap();
+}
+
+/// A module's view landing leaves the command palette's rows in place (BRUK-256), so a row pressed
+/// as one lands runs its command.
+#[test]
+fn a_module_view_landing_leaves_the_command_palettes_rows_in_place() {
+    let (_modules, _insights) = with_run_insights();
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("demo.db"));
+    open_release_prep_run(&mut app);
+    app.wait_for(COVERAGE_TAB).unwrap();
+    app.press_key("mod+k").unwrap();
+    app.wait_for("id:palette-tab-acme-insights-coverage")
+        .unwrap();
+
+    let recount = format!("{COST_CARD}-action-recount");
+    app.keeps_pressables("id:command-palette", |app| {
+        app.press(&recount).unwrap();
+        wait_for_event(app, |event| {
+            *event
+                == AppEvent::ModuleViewDrawn {
+                    view: "acme.insights/cost".to_owned(),
+                }
+        });
+    })
+    .unwrap();
+    app.wait_for("Recounted 1 times").unwrap();
+
+    // Pressed as the view lands, Switch to Coverage tab opens the tab.
+    app.press(&recount).unwrap();
+    app.press_now("id:palette-tab-acme-insights-coverage")
+        .unwrap();
+    app.wait_for("Coverage at Fix until tests pass").unwrap();
+    app.wait_for("Recounted 2 times").unwrap();
 }
 
 #[test]
@@ -265,8 +343,8 @@ fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_ste
     // Selecting another step draws it again, for that step.
     app.press("id:wf-step-card-1").unwrap();
     app.wait_for("Coverage at Gather changes").unwrap();
-    // Selecting a step draws every view the window shows again. The command palette draws its rows
-    // again as each one lands, which the keys pressed next wait for.
+    // Selecting a step draws every view the window shows again. The command palette's rows stay in
+    // place as each one lands (BRUK-256).
 
     // Output (⌘1) leaves the tab; the command palette switches back to it.
     app.press_key("mod+1").unwrap();

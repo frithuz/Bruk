@@ -2,12 +2,13 @@
 //! acts on a view.
 
 use std::{
+    collections::{HashMap, HashSet},
     ops::{Deref, DerefMut},
     time::{Duration, Instant},
 };
 
 use nsh_core::{NodeId, PasteEvent, Point, Points};
-use nsh_testing::{Headless, Screen};
+use nsh_testing::{Headless, LayoutNode, Screen};
 
 /// How long a step waits for the app to be idle before it acts, as long as the tests wait for
 /// anything to show.
@@ -93,6 +94,64 @@ fn target(screen: &Screen, selector: &str, pressed: bool) -> Option<NodeId> {
         screen.press_target(selector).ok().flatten()
     } else {
         screen.id(selector).ok()
+    }
+}
+
+/// A view that takes presses, as [`App::keeps_pressables`] noted it.
+struct Pressable {
+    id: NodeId,
+    /// What names it in a failure: its test id, else the texts in it.
+    name: String,
+}
+
+/// The views of `screen` that take presses (and aren't disabled) in the view `within`, it
+/// included, in tree order.
+fn pressables(screen: &Screen, within: NodeId) -> Vec<Pressable> {
+    let nodes = screen.layout_nodes();
+    let mut children: HashMap<NodeId, Vec<&LayoutNode>> = HashMap::new();
+    for node in &nodes {
+        children.entry(node.parent).or_default().push(node);
+    }
+    let Some(root) = nodes.iter().find(|node| node.id == within) else {
+        return Vec::new();
+    };
+    // Tree order: a view, then what it holds.
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if screen.press_target(&format!("view:{}", node.id)) == Ok(Some(node.id)) {
+            found.push(Pressable {
+                id: node.id,
+                name: pressable_name(node, &children),
+            });
+        }
+        if let Some(held) = children.get(&node.id) {
+            stack.extend(held.iter().rev());
+        }
+    }
+    found
+}
+
+/// What names `node` in a failure: `id:<its test id>`, else the texts in it, quoted.
+fn pressable_name(node: &LayoutNode, children: &HashMap<NodeId, Vec<&LayoutNode>>) -> String {
+    if let Some(test_id) = &node.test_id {
+        return format!("id:{test_id}");
+    }
+    let mut texts = Vec::new();
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if let Some(text) = &node.text {
+            texts.push(text.text.text.trim().to_owned());
+        }
+        if let Some(held) = children.get(&node.id) {
+            stack.extend(held.iter().rev());
+        }
+    }
+    texts.retain(|text| !text.is_empty());
+    if texts.is_empty() {
+        format!("view:{}", node.id)
+    } else {
+        format!("{:?}", texts.join(" "))
     }
 }
 
@@ -315,6 +374,68 @@ impl App {
         fn press_window_close / press_window_close_now(id: &str) on none;
         /// [`Headless::back`].
         fn back / back_now() on none;
+    }
+
+    /// Notes the views that take presses in the part of the screen `within` names, it included,
+    /// runs `change`, which lets a change that part doesn't show land and waits for it (a check
+    /// of an agent, a run's end, a module's view drawn elsewhere), then waits for the app to be
+    /// idle and to have drawn what it changed, and fails if any of those views was drawn again or
+    /// taken away, naming each (BRUK-256). A press that came as one was drawn again would have
+    /// gone to a view that had just gone, and nothing would have heard it.
+    ///
+    /// Gives what `change` gives. Fails too when `within` names no view, or several, or holds no
+    /// view that takes presses, so the check always checks something.
+    pub fn keeps_pressables<T>(
+        &mut self,
+        within: &str,
+        change: impl FnOnce(&mut App) -> T,
+    ) -> Result<T, String> {
+        self.wait_until_idle()?;
+        let root = self.app.screen().id(within)?;
+        let noted = pressables(self.app.screen(), root);
+        if noted.is_empty() {
+            return Err(format!("`{within}` holds no view that takes presses"));
+        }
+        let changed = change(self);
+        self.wait_until_idle()?;
+        let screen = self.app.screen();
+        let on_screen: HashSet<NodeId> = screen.layout_nodes().iter().map(|node| node.id).collect();
+        let gone: Vec<&Pressable> = noted
+            .iter()
+            .filter(|pressable| !on_screen.contains(&pressable.id))
+            .collect();
+        if gone.is_empty() {
+            return Ok(changed);
+        }
+        // One of the same name on screen now was drawn again; with none, it was taken away.
+        let names_now: HashSet<String> = screen
+            .id(within)
+            .map(|root| pressables(screen, root))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|pressable| pressable.name)
+            .collect();
+        let listed: Vec<String> = gone
+            .iter()
+            .map(|pressable| {
+                let what = if names_now.contains(&pressable.name) {
+                    "drawn again"
+                } else {
+                    "taken away"
+                };
+                format!("{} ({what})", pressable.name)
+            })
+            .collect();
+        Err(format!(
+            "{} of the {} views that take presses in `{within}` didn't stay in place as a change \
+             it doesn't show landed: {}. A press as the change landed would have gone to a view \
+             that had just gone. Have each part read only what it shows (narrowing with \
+             `computed`), keep a list's rows by key (`each`), and change text and styles in \
+             place rather than drawing the part again.",
+            gone.len(),
+            noted.len(),
+            listed.join(", ")
+        ))
     }
 
     /// [`Headless::wait_for`], saying so when it fails after a step whose view has gone.

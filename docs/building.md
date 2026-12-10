@@ -140,6 +140,14 @@ in `factory_store::wait_outside`, which parks the work that made the call; where
 host held starting, which the jobs waiting on it keep busy), the test acts with the `_now` steps.
 A test reads what the app saved only once it is idle, its runs' histories and chats included.
 
+Waiting covers the test's own steps, not a person's: someone presses as work lands. So a part of the
+window draws again only what changed in what it shows. It reads Bruk's state through `computed`,
+narrowed to what it shows; it keeps a list's rows by key with `each`; and it changes text and
+styles in place rather than drawing itself again. `App::keeps_pressables` checks this. It notes
+the views that take presses inside a part of the window, lets a change that the part doesn't show
+land, and fails, naming each view, if any of them was drawn again or taken away. Steps that press
+as such a change lands use the `_now` forms, and they stay reliable under the stress runs.
+
 Each Bruk also says what it applied as it lands, as an `AppEvent` (see
 [Architecture](architecture.md#app-events)): a run saved as it ended, the module host started and
 its agents named, an agent's check landed, a label changed on an issue, a chat turn's end, settings
