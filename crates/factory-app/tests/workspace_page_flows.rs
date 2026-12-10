@@ -201,32 +201,6 @@ fn run_from_workspace(app: &mut App, id: &str, started: &str) {
     app.wait_for(started).unwrap();
 }
 
-/// Waits until run #`number` is saved in the database at `db_path` as `status`. A run stopped
-/// from the page shows as stopped at once, but it ends a moment later, once its step's command is
-/// gone. Only then is it saved, and the status line says how it ended in place of what it said
-/// before. The page also draws its workflows again, which the next step waits for: a press on Run…
-/// or Start that came at that moment would land on a button that has just gone.
-fn wait_for_saved_run(
-    app: &mut App,
-    db_path: &Path,
-    number: u32,
-    status: factory_core::RunExecutionState,
-) {
-    app.poll_until(
-        &format!("saving run #{number} as {status:?}"),
-        std::time::Duration::from_secs(10),
-        |_| {
-            factory_core::ProjectDatabase::open(db_path)
-                .unwrap()
-                .list_all_workflow_runs()
-                .unwrap()
-                .into_iter()
-                .any(|run| run.run_number == number && run.status == status)
-        },
-    )
-    .unwrap();
-}
-
 /// The Workspace page lists the project's runs: a run going says so until it ends (BRUK-221).
 /// Pressing one selects it, and the inspector shows it, its steps as SQLite saved them; Open Run
 /// there opens that one in the run view, an older run of a workflow as well as its latest
@@ -303,6 +277,11 @@ fn lists_the_projects_runs_and_opens_any_of_them() {
 /// From the Workspace page's inspector, Stop Run stops the run selected while it goes, and so does
 /// Run › Stop (⇧⌘.). A run waiting at an approval gate says so, Review in Inbox opens the Inbox
 /// on it, and Run › Approve Step (⌘↩) approves it there (BRUK-222).
+///
+/// A run stopped from the page shows as stopped at once, but it ends a moment later, once its
+/// step's command is gone: only then is it saved, the status line says how it ended, and the page
+/// draws its workflows again. Each step waits for that (BRUK-254), so a press on Run… or Start
+/// never lands on a button that has just gone.
 #[test]
 fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
     let temp = TempDir::new().unwrap();
@@ -342,12 +321,6 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
         std::time::Duration::from_secs(10),
     )
     .unwrap();
-    wait_for_saved_run(
-        &mut app,
-        &db_path,
-        1,
-        factory_core::RunExecutionState::Stopped,
-    );
 
     // Run › Stop stops the run selected.
     run_from_workspace(&mut app, "slow", "Started run #2 (Slow)");
@@ -358,12 +331,6 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
     app.press_key("mod+shift+.").unwrap();
     app.wait_for("id:workspace-run-row-2 >> text:Stopped")
         .unwrap();
-    wait_for_saved_run(
-        &mut app,
-        &db_path,
-        2,
-        factory_core::RunExecutionState::Stopped,
-    );
 
     // A run at its gate says so, and Review in Inbox opens its Inbox item.
     run_from_workspace(&mut app, "gate", "id:wf-approve-gate-btn");
@@ -387,11 +354,24 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
             .unwrap()
     );
 
-    wait_for_saved_run(
-        &mut app,
-        &db_path,
-        3,
-        factory_core::RunExecutionState::Succeeded,
+    // Each run was saved as it ended.
+    app.wait_until_idle().unwrap();
+    let mut saved: Vec<(u32, factory_core::RunExecutionState)> =
+        factory_core::ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap()
+            .into_iter()
+            .map(|run| (run.run_number, run.status))
+            .collect();
+    saved.sort_by_key(|(number, _)| *number);
+    assert_eq!(
+        saved,
+        [
+            (1, factory_core::RunExecutionState::Stopped),
+            (2, factory_core::RunExecutionState::Stopped),
+            (3, factory_core::RunExecutionState::Succeeded),
+        ]
     );
 }
 

@@ -72,6 +72,7 @@ use nsh_core::prelude::*;
 
 use crate::agent_pages::{refresh_agent_module_status, settle_kept_sign_out};
 use crate::chats::access::{ChatLock, ChatLockAction, FrozenChat, SignInNeeded};
+use crate::in_flight::work_in_flight;
 use crate::inbox::setup::{close_notifications, post_mcp_notifications};
 use crate::inbox::{Inbox, inbox};
 use crate::jobs::spawn_blocking_task;
@@ -83,6 +84,7 @@ use crate::runs::spawn::{
     RunInputs, clean_up_finished_run_worktree, held_run_start, resume_run, spawn_real_workflow_run,
 };
 use crate::runs::view::{RunViews, run_views};
+use crate::runs::work::run_name;
 use crate::shell::{ActiveView, shell};
 use crate::state::{AppStateMut, Core, core, update_app_state};
 use crate::work_queue::source::spawn_working_label_update;
@@ -1322,7 +1324,13 @@ fn end_held_run(
     let mut keep_failed = true;
     update_app_state(|s| {
         if let Some(db) = s.core.db.as_ref() {
-            history::save(db, &run_id, saved.project_id, vec![end]);
+            history::save(
+                db,
+                &run_id,
+                saved.project_id,
+                vec![end],
+                &run_name(saved.run_number, &saved.workflow_name),
+            );
         }
         if let Some(db) = s.core.db.as_ref()
             && let Ok(db) = db.lock()
@@ -1406,8 +1414,13 @@ fn end_held_run(
     // do: unless failed runs keep theirs.
     let copies = held_lane_copies(&run.record);
     if may_clean_up && !keep_failed && !copies.is_empty() {
+        let removing = work_in_flight().start(format!(
+            "{}: removing its lanes' copies",
+            run_name(saved.run_number, &saved.workflow_name)
+        ));
         Owner::detached().run(|| {
             spawn(async move {
+                let _removing = removing;
                 let _ =
                     spawn_blocking_task(move || factory_runner::remove_lane_copies(&copies)).await;
             });
@@ -1442,8 +1455,13 @@ fn end_held_run(
                 branch: resume.branch_name.clone(),
                 base_branch: base_branch.unwrap_or(default_branch),
             };
+            let removing = work_in_flight().start(format!(
+                "{}: removing its worktree",
+                run_name(saved.run_number, &saved.workflow_name)
+            ));
             Owner::detached().run(|| {
                 spawn(async move {
+                    let _removing = removing;
                     clean_up_finished_run_worktree(&run_id, checkout, ssh_auth_sock).await;
                 });
             });

@@ -37,6 +37,7 @@ fn finish_database_path_change_in_background(sweep: bool) {
         return;
     };
     run_in_background(
+        "moving Bruk's database",
         move || {
             match db.lock() {
                 Ok(guard) => migrate_secrets_after_path_change(&guard, store.as_ref()),

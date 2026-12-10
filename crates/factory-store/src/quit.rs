@@ -9,6 +9,7 @@ use crate::host::module_host_slot;
 use crate::runs::history;
 use crate::runs::registry::{ActiveRun, runner_registry};
 use crate::runs::view::run_views;
+use crate::runs::work::run_name;
 use crate::state::core;
 
 /// How long what Bruk started gets to exit after `SIGTERM` when Bruk quits or restarts for an
@@ -103,7 +104,7 @@ fn stop_runs_for_quit() -> usize {
         return 0;
     }
     for (_, run) in &runs {
-        run.control.stop();
+        run.stop();
     }
     let now = current_unix_seconds();
     let ended: Vec<(PersistedWorkflowRun, RunnerEvent)> = run_views().with_untracked(|s| {
@@ -125,7 +126,13 @@ fn stop_runs_for_quit() -> usize {
             .collect()
     });
     for (record, end) in &ended {
-        history::save(&db, &record.id, record.project_id, vec![end.clone()]);
+        history::save(
+            &db,
+            &record.id,
+            record.project_id,
+            vec![end.clone()],
+            &run_name(record.run_number, &record.workflow_name),
+        );
     }
     let Ok(db) = db.lock() else {
         return 0;

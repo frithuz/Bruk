@@ -389,8 +389,11 @@ impl Module for FakeModule {
             state.hold_init
         };
         if held {
-            self.0
-                .wait_until(Duration::from_secs(30), None, |state| state.release_init);
+            // Bruk's modules starting is parked meanwhile: the test lets it go.
+            factory_store::wait_outside(|| {
+                self.0
+                    .wait_until(Duration::from_secs(30), None, |state| state.release_init)
+            });
         }
         Ok(())
     }
@@ -405,12 +408,12 @@ struct FakeAgent(Fake);
 impl FakeAgent {
     /// Waits until the test lets the sign-in finish, or Cancel is pressed.
     fn wait_for_sign_in(&self, cancel: &CancelToken) -> Result<(), ModuleError> {
-        if self
-            .0
-            .wait_until(Duration::from_secs(30), Some(cancel), |state| {
-                state.finish_sign_in
-            })
-        {
+        if factory_store::wait_outside(|| {
+            self.0
+                .wait_until(Duration::from_secs(30), Some(cancel), |state| {
+                    state.finish_sign_in
+                })
+        }) {
             Ok(())
         } else {
             Err(ModuleError::Cancelled)
@@ -610,9 +613,12 @@ impl AgentProvider for FakeAgent {
             std::mem::take(&mut state.hold_next_status)
         };
         if hold {
+            // The check is parked meanwhile, so the test's steps don't wait for it.
             self.0.state().holding = true;
-            self.0
-                .wait_until(Duration::from_secs(30), None, |state| state.release_status);
+            factory_store::wait_outside(|| {
+                self.0
+                    .wait_until(Duration::from_secs(30), None, |state| state.release_status)
+            });
             self.0.state().holding = false;
         }
         Ok(status)
@@ -640,12 +646,13 @@ impl AgentProvider for FakeAgent {
             50 * 1024 * 1024,
             Some(100 * 1024 * 1024),
         ));
-        if !self
-            .0
-            .wait_until(Duration::from_secs(30), Some(cancel), |state| {
-                state.finish_install
-            })
-        {
+        // The install is parked meanwhile, so the test's steps don't wait for it.
+        if !factory_store::wait_outside(|| {
+            self.0
+                .wait_until(Duration::from_secs(30), Some(cancel), |state| {
+                    state.finish_install
+                })
+        }) {
             return Err(ModuleError::Cancelled);
         }
         {
@@ -1180,9 +1187,8 @@ fn add_origin(dir: &Path, origin: &Path) {
     git(dir, &["push", "-u", "origin", "main"]);
 }
 
-/// Presses `selector` once it shows and what the app's background jobs found has been drawn,
-/// and waits for `then` to show. Never while the fake holds a status check (see
-/// `App::settle_background_jobs`): press it with `press_now` then.
+/// Presses `selector` once it shows and the app is idle, with what its work found drawn, and
+/// waits for `then` to show.
 fn press_for(app: &mut App, selector: &str, then: &str) {
     app.wait_for_within(selector, WAIT).unwrap();
     app.press(selector).unwrap();
@@ -1657,7 +1663,7 @@ fn an_older_status_answer_doesnt_replace_a_newer_one() {
     let mut app = open_module_page(temp.path().join("factory.db"));
     app.wait_for_within("Not signed in", WAIT).unwrap();
     // The checks opening the page started land first, so the one the fake holds is Check Again's.
-    app.settle_background_jobs().unwrap();
+    app.wait_until_idle().unwrap();
 
     // A check that finds the agent signed out answers slowly...
     fake.state().hold_next_status = true;
@@ -1665,18 +1671,21 @@ fn an_older_status_answer_doesnt_replace_a_newer_one() {
     app.wait_for_within("Checking\u{2026}", WAIT).unwrap();
     wait_until(&mut app, "the slow check starting", || fake.state().holding);
 
-    // ...and is overtaken by one that finds it signed in. The fake holds the slow one, which a
-    // press would wait for.
+    // ...and is overtaken by one that finds it signed in. The fake holds the slow one, parked
+    // (`factory_store::wait_outside`), so the press doesn't wait for it.
     fake.state().account = Some("me@example.com".to_owned());
-    app.press_now(CHECK).unwrap();
+    app.press(CHECK).unwrap();
     app.wait_for_within("Verified Claude 1.2.0, signed in as me@example.com.", WAIT)
         .unwrap();
     app.wait_for_within("Ready", WAIT).unwrap();
 
-    // The slow answer lands last and is dropped.
+    // The slow answer lands last and is dropped. The check is parked until the fake lets it go,
+    // so that comes first; then the app is busy with it until its answer has landed.
     fake.state().release_status = true;
-    app.settle_background_jobs().unwrap();
-    assert!(!fake.state().holding);
+    wait_until(&mut app, "the slow check answering", || {
+        !fake.state().holding
+    });
+    app.wait_until_idle().unwrap();
     assert!(app.shows("Ready"));
     assert!(app.shows("Verified Claude 1.2.0, signed in as me@example.com."));
     assert!(!app.shows("Found Claude 1.2.0, but it isn\u{2019}t signed in."));
@@ -1695,8 +1704,8 @@ fn a_page_opened_during_the_launch_check_doesnt_check_the_agent_again() {
         fake.state().holding
     });
 
-    // The fake holds the check, which a key pressed would wait for.
-    app.press_key_now("mod+,").unwrap();
+    // The fake holds the check, parked, so the key pressed doesn't wait for it.
+    app.press_key("mod+,").unwrap();
     app.wait_for_within("A fake Claude for UI tests.", WAIT)
         .unwrap();
     app.wait_for_within("Checking\u{2026}", WAIT).unwrap();
@@ -2356,15 +2365,11 @@ fn an_issue_source_that_cant_be_read_isnt_read_again_and_again() {
     app.wait_for_within("id:ps-source-unavailable", WAIT)
         .unwrap();
 
-    // Every background job ends: none keeps reading the page. Waited for on a thread of its own,
-    // so a page read again and again fails the test rather than hanging it.
-    let (settled, done) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        factory_store::wait_for_background_jobs();
-        let _ = settled.send(());
-    });
-    done.recv_timeout(WAIT)
-        .expect("the source's page is read again and again");
+    // The app comes to be idle: nothing keeps reading the page. A page read again and again
+    // starts its next read before the last one ends, so the app is never idle.
+    if let Err(still) = app.work_in_flight().wait_until_idle(WAIT) {
+        panic!("the source's page is read again and again: {still}");
+    }
     app.catch_up();
     assert!(app.screen().matches("id:ps-source-unavailable").unwrap());
 }
@@ -3042,9 +3047,9 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
         .unwrap();
     factory_store::flush_chat_saves();
     assert!(db.list_chat_sessions().unwrap().is_empty());
-    // Its removal waits for the turn, which the fake holds, so it is looked at now rather than
-    // after the background jobs: one is that removal. The agent finding it still there once let
-    // go says it stayed.
+    // Its removal waits for the turn, which the fake holds, so it is looked at now rather than once
+    // the app is idle: that removal keeps it busy. The agent finding it still there once let go
+    // says it stayed.
     app.catch_up();
     assert!(worktree.is_dir());
     fake.state().release_turn = true;
@@ -4592,9 +4597,9 @@ fn a_chat_turn_that_finds_its_agent_signed_out_freezes_it_and_holds_back_its_wor
         saved_check(&db_path),
         Some(AgentModuleCheck::SignedOut { version, .. }) if version == "1.2.0"
     ));
-    // A workflow with a Claude step is held back too. The fake holds the check, which a press
-    // would wait for.
-    app.press_now("id:sidebar-workflows-1").unwrap();
+    // A workflow with a Claude step is held back too. The fake holds the check, parked, so the
+    // press doesn't wait for it.
+    app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for_within("id:wfo-row-review-it-held", WAIT)
         .unwrap();
     // The check finds it signed out as well.
@@ -5085,7 +5090,7 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
         factory_core::RunExecutionState::NeedsSignIn
     );
     // Held, its view can be rebuilt from the events saved as it went (BRUK-165).
-    assert_view_rebuilds_from_history(&db_path, &saved_run(&db_path, 1));
+    assert_view_rebuilds_from_history(&mut app, &db_path, &saved_run(&db_path, 1));
     // The turn saved Claude as signed out at once and had it checked again. The press on Sign In
     // waits for that check to land, and the banner it redraws: pressed meanwhile, it could reach
     // the button the redraw replaced, and Preferences would never open.
@@ -5116,7 +5121,7 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
     app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
     assert_eq!(fake.prompt_texts(), ["Review built", "Review built"]);
     // And so can it once it has gone on and finished: its history has both.
-    assert_view_rebuilds_from_history(&db_path, &saved_run(&db_path, 1));
+    assert_view_rebuilds_from_history(&mut app, &db_path, &saved_run(&db_path, 1));
 }
 
 /// Starts the project `name` at `repo_dir` with Claude checked and ready, and two workflows with a
@@ -5197,8 +5202,8 @@ fn a_sign_out_the_check_overturns_holds_only_the_run_whose_step_found_it() {
     ));
 
     // Run #1 isn't held for it: approved, it runs its Claude step and finishes before the check
-    // answers. The fake holds the check, which the presses would wait for.
-    app.act_now(approve_check_in_inbox);
+    // answers. The fake holds the check, parked, so the presses don't wait for it.
+    approve_check_in_inbox(&mut app);
     app.wait_for_within("Completed 'review-it' (4 steps)", WAIT)
         .unwrap();
     assert!(fake.state().holding, "the check hasn't answered yet");
@@ -5480,14 +5485,14 @@ fn a_held_runs_view_rebuilds_from_its_history_while_held_and_once_stopped() {
     open_held_run_from_inbox(&mut app, 1);
     let held = saved_run(&db_path, 1);
     assert_eq!(held.status, factory_core::RunExecutionState::Frozen);
-    assert_view_rebuilds_from_history(&db_path, &held);
+    assert_view_rebuilds_from_history(&mut app, &db_path, &held);
 
     app.press("id:wf-held-stop").unwrap();
     app.wait_for_within("Stopped 'review-it' while it was frozen", WAIT)
         .unwrap();
     let stopped = saved_run(&db_path, 1);
     assert_eq!(stopped.status, factory_core::RunExecutionState::Stopped);
-    assert_view_rebuilds_from_history(&db_path, &stopped);
+    assert_view_rebuilds_from_history(&mut app, &db_path, &stopped);
 }
 
 // ---- Workflows held back from new runs (BRUK-106) --------------------------------------------
@@ -7778,7 +7783,7 @@ fn the_reset_message_wraps_beside_reset_at_the_minimum_width() {
     app.press("id:prefs-reset-defaults").unwrap();
     let message = format!("Restored default settings. {REMOVAL_NOTE}");
     app.wait_for_within(&message, WAIT).unwrap();
-    app.settle_background_jobs().unwrap();
+    app.wait_until_idle().unwrap();
     resize_settings(&mut app, 760.0);
     let layout = Layout::of(app.screen());
 
@@ -7917,7 +7922,7 @@ fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
     );
     let reading = format!("{header} >> {}", text_reading(NAME));
     app.wait_for_within(&reading, WAIT).unwrap();
-    app.settle_background_jobs().unwrap();
+    app.wait_until_idle().unwrap();
     let layout = Layout::of(app.screen());
     layout.assert_inside(&reading, name);
 
@@ -7979,6 +7984,41 @@ fn settings_shows_the_name_and_badge_a_module_gives_its_agent_once_it_names_it()
     );
     app.wait_for_within(&text_reading("Remove Sentinel from Bruk?"), WAIT)
         .unwrap();
+}
+
+/// While a test's fake holds Bruk's modules starting, the module host starting is parked, as the
+/// fake waits outside the app, but what waits for it is busy: a wait for the app to be idle that
+/// runs out names that work. Once the modules have started, the app comes to be idle (BRUK-254).
+#[test]
+fn a_wait_for_the_app_to_be_idle_that_runs_out_names_what_is_still_busy() {
+    let fake = Fake::starting_as("acme-sentinel", "Sentinel");
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    add_agents(&db_path, &[AgentProviderId::from_static("acme-sentinel")]);
+    let app = start_with_db(db_path);
+    let still = app
+        .work_in_flight()
+        .wait_until_idle(Duration::from_millis(300))
+        .unwrap_err();
+    let waiting = "reading modules' agents once they start";
+    assert!(still.busy.iter().any(|label| label == waiting), "{still}");
+    assert!(
+        !still
+            .busy
+            .iter()
+            .any(|label| label == "Bruk's modules starting"),
+        "{still}"
+    );
+    assert!(
+        still.to_string().contains(&format!("\n- {waiting}")),
+        "{still}"
+    );
+
+    fake.finish_starting();
+    if let Err(still) = app.work_in_flight().wait_until_idle(WAIT) {
+        panic!("{still}");
+    }
 }
 
 /// A new chat's agent tiles drawn before the module host has started show an agent with the name

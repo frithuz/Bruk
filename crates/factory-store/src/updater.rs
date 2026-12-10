@@ -2,6 +2,7 @@
 
 use nsh_core::prelude::*;
 
+use crate::in_flight::work_in_flight;
 use crate::jobs::{flatten_worker_result, run_in_background, run_job, thread_channel};
 use crate::shell::shell;
 use crate::state::core;
@@ -95,6 +96,7 @@ pub fn check_for_updates() {
 fn run_update_check(silent: bool) {
     run_job(
         updater(),
+        "checking for an update to Bruk",
         |u| {
             if u.state.is_busy() {
                 return None;
@@ -159,9 +161,12 @@ pub fn download_available_update() {
         Finished(Result<std::path::PathBuf, String>),
     }
 
-    let (tx, rx) = thread_channel::<DownloadEvent>();
+    let (tx, rx) = thread_channel::<DownloadEvent>("an update's download reporting to the window");
     let worker_update = update.clone();
+    // Busy in this Bruk's work in flight until it has sent how it ended, which is on its way then.
+    let downloading = work_in_flight().start("downloading an update to Bruk");
     std::thread::spawn(move || {
+        let _downloading = downloading;
         let progress_tx = tx.clone();
         let result = factory_updater::download_update(&worker_update, move |received, total| {
             progress_tx.send(DownloadEvent::Progress { received, total });
@@ -172,7 +177,7 @@ pub fn download_available_update() {
 
     Owner::detached().run(|| {
         spawn(async move {
-            while let Some(event) = rx.next().await {
+            while let Some((event, _landing)) = rx.next().await {
                 match event {
                     DownloadEvent::Progress { received, total } => {
                         updater().update(|u| u.record_progress(received, total));
@@ -225,6 +230,7 @@ pub fn install_and_restart_update() {
     };
 
     run_in_background(
+        "installing an update to Bruk",
         move || {
             factory_updater::install_downloaded_update(
                 &archive_path,
@@ -273,6 +279,7 @@ pub fn stage_update_for_quit() {
 
     let v = version.clone();
     run_in_background(
+        "staging an update to Bruk for quit",
         move || factory_updater::stage_downloaded_update_for_quit(v, archive_path),
         move |result| {
             updater().update(|u| match flatten_worker_result(result) {

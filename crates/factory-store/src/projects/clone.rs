@@ -117,6 +117,7 @@ pub fn clone_and_register_project() {
         return;
     };
     run_in_background(
+        "cloning a project",
         move || clone_repository(&url, &destination),
         move |result| {
             let result = flatten_worker_result(result);

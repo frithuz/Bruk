@@ -2666,7 +2666,7 @@ mod its_a_plan {
         app.press("id:ps-source-itsaplan").unwrap();
         app.wait_for_within("id:ps-source-setting-project", WAIT)
             .unwrap();
-        app.settle_background_jobs().unwrap();
+        app.wait_until_idle().unwrap();
         assert!(!app.screen().matches("id:ps-update-link-pr").unwrap());
         // The pane has neither a server nor a key yet, so the page has none to fall back on.
         assert!(app.screen().shows(
@@ -2767,7 +2767,7 @@ mod its_a_plan {
 
         // Test & Sync asks the pane's server with the pane's key, and syncs. What the page's own
         // reads ask lands first, so it isn't counted as what the sync sent.
-        app.settle_background_jobs().unwrap();
+        app.wait_until_idle().unwrap();
         let before = plan.sent();
         app.press("id:ps-source-sync-btn").unwrap();
         app.wait_for_within(
@@ -2836,7 +2836,7 @@ mod its_a_plan {
                     .contains(&(PROJECTS.to_owned(), PROJECT_KEY.to_owned()))
             },
         );
-        app.settle_background_jobs().unwrap();
+        app.wait_until_idle().unwrap();
         assert!(app.screen().shows("Marketing \u{b7} acme.MKT"));
         let before = plan.sent();
         app.press("id:ps-source-sync-btn").unwrap();
@@ -2853,7 +2853,7 @@ mod its_a_plan {
         app.press("id:ps-source-github").unwrap();
         app.wait_for_within("id:ps-source-setting-repository", WAIT)
             .unwrap();
-        app.settle_background_jobs().unwrap();
+        app.wait_until_idle().unwrap();
         assert!(app.screen().matches("id:ps-update-link-pr").unwrap());
         app.type_text("id:ps-source-setting-repository", "acme/web")
             .unwrap();
@@ -3047,12 +3047,11 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
         .list_all_workflow_runs()
         .unwrap();
     assert_eq!(runs.len(), 1);
-    assert_view_rebuilds_from_history(&db_path, &runs[0]);
+    assert_view_rebuilds_from_history(&mut app, &db_path, &runs[0]);
     wait_until(&mut app, "the working label to come off #101", || {
         label_edits().len() == 2
     });
-    factory_store::wait_for_background_jobs();
-    app.catch_up();
+    app.wait_until_idle().unwrap();
     assert_eq!(
         label_edits(),
         [
@@ -4434,8 +4433,7 @@ fn projects_whose_issues_have_synced_check_for_new_ones_at_launch_without_being_
             .flatten()
             .is_some_and(|queue| queue.item(401).is_some())
     });
-    factory_store::wait_for_background_jobs();
-    app.catch_up();
+    app.wait_until_idle().unwrap();
     assert!(!searched("launch-gamma"));
     assert!(
         !app.screen()
@@ -4531,8 +4529,7 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
     release(302);
     app.wait_for_within("Run #2 succeeded", std::time::Duration::from_secs(30))
         .unwrap();
-    factory_store::wait_for_background_jobs();
-    app.catch_up();
+    app.wait_until_idle().unwrap();
     assert!(!started(303));
 
     // Back on, with the slot free, #303 starts at the project's next check.
@@ -4635,8 +4632,7 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
         !saved_settings().auto_start_matching_work
     });
     assert_eq!(counted(), [1, 2]);
-    factory_store::wait_for_background_jobs();
-    app.catch_up();
+    app.wait_until_idle().unwrap();
     assert!(!started(313));
 
     // The Inbox says why, naming both runs and their errors.
@@ -4704,8 +4700,7 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
         counted().is_empty()
     });
     assert!(!saved_settings().auto_start_matching_work);
-    factory_store::wait_for_background_jobs();
-    app.catch_up();
+    app.wait_until_idle().unwrap();
     assert!(!started(317));
 }
 
@@ -5250,7 +5245,7 @@ fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_
     assert_eq!(runs[0].workflow_id, "shell-and-approve");
     assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
     // Its view, gate and all, can be rebuilt from the events saved as it went (BRUK-165).
-    assert_view_rebuilds_from_history(&db_path, &runs[0]);
+    assert_view_rebuilds_from_history(&mut app, &db_path, &runs[0]);
 }
 
 /// Starting a run with Run… opens its run view in place of the page it was started from, form
@@ -5384,7 +5379,7 @@ fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
         .unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
-    assert_view_rebuilds_from_history(&db_path, &runs[0]);
+    assert_view_rebuilds_from_history(&mut app, &db_path, &runs[0]);
 }
 
 /// Starts two parallel gates at the given (zero-based) step indices, using shell steps
@@ -6443,8 +6438,7 @@ fn retry_step_takes_a_failed_runs_work_queue_item_back_to_in_progress_until_the_
     wait_until(&mut app, "the working label to come off #301 again", || {
         label_edits().len() == 4
     });
-    factory_store::wait_for_background_jobs();
-    app.catch_up();
+    app.wait_until_idle().unwrap();
     assert_eq!(
         label_edits(),
         [
@@ -6567,7 +6561,7 @@ fn a_runs_events_are_saved_in_order_and_rebuild_its_view() {
         ("long", factory_core::RunExecutionState::Stopped),
     ] {
         assert_eq!(run(id).status, status, "{id}");
-        assert_view_rebuilds_from_history(&db_path, run(id));
+        assert_view_rebuilds_from_history(&mut app, &db_path, run(id));
     }
 
     // In order, as received: numbered from 1, from the run's start to its end.
@@ -6774,7 +6768,8 @@ steps:
         .unwrap();
     assert_eq!(runs.len(), 1);
     assert!(!runs[0].view.diagram.is_empty());
-    assert_view_rebuilds_from_history(&db_path, &runs[0]);
+    // The app quit as it went, which wrote every event of the run's history.
+    assert_saved_view_rebuilds_from_history(&db_path, &runs[0]);
 
     // After a restart, the run's view draws the same.
     let mut app = start_with_db(db_path);

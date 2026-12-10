@@ -56,9 +56,10 @@ use serde_json::Value;
 
 use crate::{
     host::{SettingsSaves, module_host_slot, when_module_host_ready},
+    in_flight::{Activity, work_in_flight},
     jobs::{
-        ThreadChannelRx, ThreadChannelTx, WorkerPanicked, catch_worker_panic, run_in_background,
-        thread_channel,
+        Landing, ThreadChannelRx, ThreadChannelTx, WorkerPanicked, catch_worker_panic,
+        run_in_background, thread_channel,
     },
     preferences::preferences_window,
     secrets::secrets,
@@ -311,6 +312,7 @@ fn load_page(provider: &AgentProviderId, reading: Reading) {
     let id = provider.clone();
     let provider = provider.clone();
     run_in_background(
+        format!("{}'s page: reading it", id.as_str()),
         move || {
             let slug = id.as_str();
             let descriptor = host.agent(slug).map(|info| info.descriptor);
@@ -602,6 +604,7 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
     let id = provider.clone();
     let provider = provider.clone();
     run_in_background(
+        format!("{}'s page: checking its status", id.as_str()),
         move || {
             let slug = id.as_str();
             let forgot = forget_first.then(|| host.forget_secrets(slug));
@@ -851,6 +854,7 @@ fn reload_schema(provider: &AgentProviderId) {
     let id = provider.clone();
     let provider = provider.clone();
     run_in_background(
+        format!("{}'s page: reading its settings again", id.as_str()),
         move || {
             (
                 host.settings_schema(id.as_str()),
@@ -927,6 +931,7 @@ pub fn set_agent_module_setting(provider: &AgentProviderId, field_id: &str, valu
     saves.queue(key.clone(), values);
     let provider = provider.clone();
     run_in_background(
+        "an agent's page: saving a setting",
         move || {
             saves.save_newest(&key, |values| {
                 host.save_settings(&key, SettingsScope::Global, values)
@@ -971,6 +976,7 @@ pub fn run_agent_module_action(provider: &AgentProviderId, action_id: &str) {
     let id = provider.clone();
     let provider = provider.clone();
     run_in_background(
+        "an agent's page: running a setting action",
         move || host.invoke_setting_action(id.as_str(), &action_id, &values),
         move |outcome| {
             let provider = &provider;
@@ -999,9 +1005,10 @@ struct Followed<T> {
 }
 
 impl<T> Followed<T> {
-    /// What a call reports, and what [`follow`] waits on to show it.
-    fn new() -> (Arc<Self>, ThreadChannelRx<()>) {
-        let (changed, changes) = thread_channel();
+    /// What a call reports, and what [`follow`] waits on to show it, each report on its way to
+    /// the window in this Bruk's work in flight under `label`. Call it on the UI thread.
+    fn new(label: impl Into<String>) -> (Arc<Self>, ThreadChannelRx<()>) {
+        let (changed, changes) = thread_channel(label);
         let followed = Arc::new(Self {
             progress: Mutex::new(None),
             result: Mutex::new(None),
@@ -1047,18 +1054,27 @@ impl<T: Send> ProgressSink for FollowedProgress<T> {
 /// ([`Followed::wake`]) while it runs, and, with `countdown`, every [`COUNTDOWN_EVERY`] too, for
 /// the time left that the page shows. Then `done` with its answer, or with [`WorkerPanicked`] if
 /// the work panicked, so the install or sign-in the page shows ends either way.
+///
+/// `activity` is the work in this Bruk's work in flight until `done` has returned: busy for an
+/// install, parked for a sign-in, which waits for a person in the browser. A wait outside the app
+/// on the worker thread ([`crate::wait_outside`], a test's fake holding it) parks it too. What
+/// the work reports, its answer included, is busy on its way to the window ([`Followed::new`]).
+#[allow(clippy::too_many_arguments)]
 fn follow<T: Send + 'static>(
     followed: Arc<Followed<T>>,
     changes: ThreadChannelRx<()>,
     countdown: bool,
+    activity: Activity,
     work: impl FnOnce() -> T + Send + 'static,
     tick: impl Fn(&Followed<T>) + 'static,
     done: impl FnOnce(Result<T, WorkerPanicked>) + 'static,
 ) {
     let worker = followed.clone();
+    let mark = activity.mark();
     let spawned = std::thread::Builder::new()
         .name("bruk-agent-page".to_owned())
         .spawn(move || {
+            let _here = mark.enter();
             let result = catch_worker_panic(work);
             *worker.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
             worker.wake();
@@ -1069,12 +1085,14 @@ fn follow<T: Send + 'static>(
     }
     Owner::detached().run(|| {
         spawn(async move {
+            let _activity = activity;
             loop {
-                if countdown {
-                    changed_within(&changes, COUNTDOWN_EVERY).await;
+                // What woke it stays on its way to the window until it has been shown.
+                let _landing = if countdown {
+                    changed_within(&changes, COUNTDOWN_EVERY).await
                 } else {
-                    changes.next_batch().await;
-                }
+                    changes.next_batch().await.map(|(_, landing)| landing)
+                };
                 tick(&followed);
                 if let Some(result) = followed.take_result() {
                     done(result);
@@ -1085,19 +1103,21 @@ fn follow<T: Send + 'static>(
     });
 }
 
-/// Waits for something sent on `changes`, or for `limit` on the engine's clock, whichever comes
-/// first.
-async fn changed_within(changes: &ThreadChannelRx<()>, limit: Duration) {
+/// Waits for something sent on `changes`, giving its [`Landing`], or for `limit` on the engine's
+/// clock, whichever comes first.
+async fn changed_within(changes: &ThreadChannelRx<()>, limit: Duration) -> Option<Landing<()>> {
     let mut changed = pin!(changes.next_batch());
     let mut passed = pin!(timer(limit));
     std::future::poll_fn(|cx| {
-        if changed.as_mut().poll(cx).is_ready() || passed.as_mut().poll(cx).is_ready() {
-            Poll::Ready(())
+        if let Poll::Ready(sent) = changed.as_mut().poll(cx) {
+            Poll::Ready(sent.map(|(_, landing)| landing))
+        } else if passed.as_mut().poll(cx).is_ready() {
+            Poll::Ready(None)
         } else {
             Poll::Pending
         }
     })
-    .await;
+    .await
 }
 
 /// The install, update or update check running for each of this Bruk's agents, to cancel it. Each
@@ -1134,7 +1154,16 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(provider.as_str().to_owned(), cancel.clone());
-    let (followed, changes) = Followed::new();
+    let doing = if checking {
+        "checking for an update"
+    } else {
+        "installing it"
+    };
+    let (followed, changes) = Followed::new(format!(
+        "{}'s page: what {doing} reports, on its way",
+        provider.as_str()
+    ));
+    let installing = work_in_flight().start(format!("{}'s page: {doing}", provider.as_str()));
     let sink = FollowedProgress(followed.clone());
     let id = provider.clone();
     let ticking = provider.clone();
@@ -1143,6 +1172,7 @@ pub fn install_agent_module(provider: &AgentProviderId, request: InstallRequest)
         followed,
         changes,
         false,
+        installing,
         move || host.install_or_update(id.as_str(), request, &sink, &cancel),
         move |followed| {
             let progress = followed.progress();
@@ -1230,6 +1260,7 @@ pub fn pin_agent_module_version(provider: &AgentProviderId, version: Option<Stri
     let id = provider.clone();
     let provider = provider.clone();
     run_in_background(
+        format!("{}'s page: pinning its version", id.as_str()),
         move || host.pin_version(id.as_str(), version),
         move |result| {
             apply_install_change(&provider, host_answer(result));
@@ -1246,6 +1277,7 @@ pub fn rollback_agent_module_version(provider: &AgentProviderId) {
     let id = provider.clone();
     let provider = provider.clone();
     run_in_background(
+        format!("{}'s page: rolling it back", id.as_str()),
         move || host.rollback_version(id.as_str()),
         move |result| {
             apply_install_change(&provider, host_answer(result));
@@ -1427,9 +1459,17 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
         page.feedback = None;
     });
     let watcher = host.clone();
-    let (followed, changes) = Followed::new();
+    let (followed, changes) = Followed::new(format!(
+        "{}'s page: what signing in reports, on its way",
+        provider.as_str()
+    ));
     // Each page the sign-in asks to have opened, and each thing it shows, wakes it.
     open_pages_for(&followed.changed);
+    // It waits for a person in the browser: parked, until what it reports is on its way.
+    let signing_in = work_in_flight().start_parked(format!(
+        "{}'s page: signing in, waiting for the browser",
+        provider.as_str()
+    ));
     let events = followed.clone();
     let id = provider.clone();
     let ticking = provider.clone();
@@ -1438,6 +1478,7 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
         followed,
         changes,
         true,
+        signing_in,
         move || {
             host.sign_in(
                 id.as_str(),
@@ -1545,6 +1586,7 @@ pub fn sign_out_agent_module(provider: &AgentProviderId) {
     let id = provider.clone();
     let provider = provider.clone();
     run_in_background(
+        format!("{}'s page: signing it out", id.as_str()),
         move || host.sign_out(id.as_str()),
         move |result| {
             let provider = &provider;
@@ -1666,6 +1708,7 @@ fn forget_in_background(host: &Arc<ModuleHost>, providers: Vec<AgentProviderId>)
         let host = Arc::clone(host);
         let id = provider.clone();
         run_in_background(
+            format!("{}: forgetting what its module keeps", id.as_str()),
             move || host.forget_secrets(id.as_str()),
             move |result| settle_pending_forget(&provider, host_answer(result)),
         );
@@ -1949,6 +1992,7 @@ pub(crate) fn refresh_module_agents() {
 pub(crate) fn refresh_module_agents_once_modules_start() {
     let slot = module_host_slot();
     run_in_background(
+        "reading modules' agents once they start",
         move || slot.wait(HOST_START_LIMIT, &|| false).is_ok(),
         |started| {
             if started == Ok(true) {
@@ -2149,7 +2193,7 @@ mod tests {
     /// reading it again every so often.
     #[test]
     fn each_report_of_an_installs_progress_wakes_its_follow() {
-        let (followed, changes) = Followed::<()>::new();
+        let (followed, changes) = Followed::<()>::new("a test's follow");
         assert!(!woken(&changes));
         let report = ProgressReport::bytes("Downloading Claude 1.2.0", 10, Some(100));
         FollowedProgress(Arc::clone(&followed)).report(report.clone());
@@ -2164,7 +2208,7 @@ mod tests {
     fn a_page_a_sign_in_asks_to_open_wakes_the_sign_ins_followed() {
         const LOGIN: &str = "https://claude.ai/oauth/authorize?from=wake-test";
         let pages = Arc::new(SignInPages::default());
-        let (followed, changes) = Followed::<()>::new();
+        let (followed, changes) = Followed::<()>::new("a test's follow");
         pages.follow(&followed.changed);
         opening_in(Arc::clone(&pages)).open(LOGIN).unwrap();
         assert!(woken(&changes));
@@ -2172,7 +2216,7 @@ mod tests {
 
         // Followed no longer, it's let go once the next sign-in is followed.
         drop(changes);
-        let (next, next_changes) = Followed::<()>::new();
+        let (next, next_changes) = Followed::<()>::new("a test's follow");
         pages.follow(&next.changed);
         assert!(
             !pages
@@ -2194,8 +2238,8 @@ mod tests {
     fn a_page_opens_in_the_bruk_whose_sign_in_asked_for_it() {
         const LOGIN: &str = "https://claude.ai/oauth/authorize?from=two-bruks";
         let (ours, theirs) = (Runtime::default(), Runtime::default());
-        let (our_sign_in, our_changes) = Followed::<()>::new();
-        let (their_sign_in, their_changes) = Followed::<()>::new();
+        let (our_sign_in, our_changes) = Followed::<()>::new("a test's follow");
+        let (their_sign_in, their_changes) = Followed::<()>::new("a test's follow");
         let opener = {
             let _entered = ours.enter();
             open_pages_for(&our_sign_in.changed);

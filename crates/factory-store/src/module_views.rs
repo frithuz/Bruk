@@ -158,6 +158,7 @@ pub fn redraw_module_view(module: &str, view: &str) {
     capture_window();
     let request = ViewRequest::new(view_id, call_context());
     run_in_background(
+        "drawing a module's view",
         move || host.render_view(module_id.as_str(), request),
         move |answer| {
             state().update(|s| {
@@ -229,6 +230,7 @@ pub fn use_module_view_control(module: &str, view: &str, action_id: &str, value:
     });
     capture_window();
     run_in_background(
+        "answering a module view's control",
         move || host.view_action(module_id.as_str(), &shown, action),
         move |answer| {
             let mut message = None;
@@ -425,10 +427,11 @@ impl ViewRefreshSink for RefreshToWindow {
 /// module host sends them to. A burst of requests draws each view once; a view shown nowhere is
 /// left until it is shown.
 pub(crate) fn start_view_refreshes() -> std::sync::Arc<dyn ViewRefreshSink> {
-    let (tx, rx) = thread_channel::<(String, String)>();
+    let (tx, rx) =
+        thread_channel::<(String, String)>("modules' requests to draw a view again on their way");
     Owner::detached().run(|| {
         spawn(async move {
-            while let Some(batch) = rx.next_batch().await {
+            while let Some((batch, _landing)) = rx.next_batch().await {
                 let mut seen = std::collections::BTreeSet::new();
                 for (module, view) in batch {
                     if !seen.insert((module.clone(), view.clone())) {

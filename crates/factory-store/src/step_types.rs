@@ -71,6 +71,7 @@ pub(crate) fn refresh_step_types() {
 pub(crate) fn refresh_step_types_once_modules_start() {
     let slot = module_host_slot();
     run_in_background(
+        "reading modules' step types once they start",
         move || {
             slot.wait(factory_modules::HOST_START_LIMIT, &|| false)
                 .is_ok()

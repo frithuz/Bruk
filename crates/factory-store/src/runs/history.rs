@@ -12,6 +12,8 @@ use factory_runner::RunnerEvent;
 use factory_storage::ProjectDatabase;
 use factory_types::{ProjectId, current_unix_millis};
 
+use crate::in_flight::{Activity, work_in_flight};
+
 /// Events of a run waiting for the writer thread, with the database they go to.
 struct PendingEvents {
     db: Arc<Mutex<ProjectDatabase>>,
@@ -20,6 +22,8 @@ struct PendingEvents {
     /// When the store received them, in milliseconds since the Unix epoch.
     at_ms: i64,
     events: Vec<RunnerEvent>,
+    /// Busy in the Bruk's work in flight until they have been written.
+    _writing: Activity,
 }
 
 #[derive(Default)]
@@ -50,16 +54,20 @@ fn lock(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
 }
 
 /// Saves `events`, which the store has just received from run `run_id` of project
-/// `project_id`, at the end of the run's history in `db`, after what it was given before.
+/// `project_id`, at the end of the run's history in `db`, after what it was given before. They
+/// are busy in this Bruk's work in flight until written, as `run` (`run #2 (Slow)`) writing its
+/// history. Call it on the UI thread.
 pub(crate) fn save(
     db: &Arc<Mutex<ProjectDatabase>>,
     run_id: &str,
     project_id: ProjectId,
     events: Vec<RunnerEvent>,
+    run: &str,
 ) {
     if events.is_empty() {
         return;
     }
+    let writing = work_in_flight().start(format!("{run}: writing its history"));
     let history = run_history();
     let mut queue = lock(&history.queue);
     queue.pending.push_back(PendingEvents {
@@ -68,6 +76,7 @@ pub(crate) fn save(
         project_id,
         at_ms: current_unix_millis(),
         events,
+        _writing: writing,
     });
     if !queue.started {
         match std::thread::Builder::new()
@@ -121,6 +130,7 @@ fn write_one(pending: PendingEvents) {
         project_id,
         at_ms,
         events,
+        _writing,
     } = pending;
     let saved: Vec<String> = events
         .iter()
@@ -150,8 +160,9 @@ fn write_one(pending: PendingEvents) {
     }
 }
 
-/// Waits until every run event saved so far has been written. Never call it holding a
-/// database's lock: the writer needs it.
+/// Waits until every run event saved so far has been written, by any Bruk in the process: Bruk
+/// quitting waits for its own this way. Never call it holding a database's lock: the writer needs
+/// it.
 pub(crate) fn flush() {
     let history = run_history();
     let mut queue = lock(&history.queue);
@@ -179,6 +190,9 @@ mod tests {
 
     #[test]
     fn flushing_run_history_waits_for_every_event_saved_so_far() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let account = work_in_flight();
         let temp = TempDir::new().unwrap();
         let db = ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
         let repo = temp.path().join("repo");
@@ -186,14 +200,34 @@ mod tests {
         let project = db.register_project("api", &repo, "main", "").unwrap();
         let db = Arc::new(Mutex::new(db));
 
+        let db_lock = db.lock().unwrap();
         save(
             &db,
             "run-1",
             project.id,
             vec![servers_ready("claude"), servers_ready("codex")],
+            "run #1 (Fix)",
         );
-        save(&db, "run-1", project.id, vec![servers_ready("antigravity")]);
-        crate::flush_run_history();
+        save(
+            &db,
+            "run-1",
+            project.id,
+            vec![servers_ready("antigravity")],
+            "run #1 (Fix)",
+        );
+        // Each burst is busy in the Bruk's work in flight until written.
+        assert_eq!(
+            account.busy(),
+            [
+                "run #1 (Fix): writing its history",
+                "run #1 (Fix): writing its history"
+            ]
+        );
+        drop(db_lock);
+        account
+            .wait_until_idle(std::time::Duration::from_secs(10))
+            .unwrap();
+        flush();
 
         let saved = db.lock().unwrap().list_run_events("run-1").unwrap();
         let events: Vec<RunnerEvent> = saved

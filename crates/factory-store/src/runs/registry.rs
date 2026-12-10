@@ -12,6 +12,8 @@ use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{GateChoice, ProjectId, default_provider};
 use factory_workflows::{RunExecutionState, StepAgent, WorkflowRunViewData};
 
+use crate::runs::work::RunWork;
+
 #[derive(Default)]
 pub(crate) struct RunnerRegistry {
     /// Runs that are still going, by run id. A run's record is saved by whichever takes it out:
@@ -44,6 +46,16 @@ pub(crate) struct ActiveRun {
     pub(crate) access: RunAccess,
     /// The agent and model of every agent step of the run's workflow, which `access` covers.
     pub(crate) agents: Vec<StepAgent>,
+    /// What it's doing, in its Bruk's work in flight.
+    pub(crate) work: Arc<RunWork>,
+}
+
+impl ActiveRun {
+    /// Stops it: busy in its Bruk's work in flight until its end has been applied.
+    pub(crate) fn stop(&self) {
+        self.work.stopping();
+        self.control.stop();
+    }
 }
 
 /// What a run's record holds that its view doesn't, kept while the run goes: a run's record is

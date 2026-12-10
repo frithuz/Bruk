@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use factory_module_api::commands::SelectedStep;
 use factory_runner::{
-    GateDecision, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data, approval_gate_id,
+    GateDecision, RunnerEvent, apply_runner_event_to_view_data, approval_gate_id,
 };
 use factory_storage::PersistedWorkflowRun;
 use factory_types::{AgentProviderId, ProjectId};
@@ -17,7 +17,7 @@ use nsh_core::prelude::*;
 
 use crate::inbox::inbox;
 use crate::runs::hold::{held_runs, open_held_run, stop_held_run};
-use crate::runs::registry::runner_registry;
+use crate::runs::registry::{ActiveRun, runner_registry};
 use crate::runs::spawn::resolve_runner_gate_by_id;
 use crate::shell::{ActiveView, Shell, set_status_message, shell};
 use crate::state::{Core, core};
@@ -121,14 +121,14 @@ impl RunViews {
     }
 
     /// The control handle of the run the active run view shows, while that run is still going.
-    fn active_run_control(&self) -> Option<RunControlHandle> {
+    fn active_run(&self) -> Option<ActiveRun> {
         let run_id = self.workflow_run_slots.get(&self.active_workflow_run_key)?;
         runner_registry()
             .lock()
             .ok()?
             .active_runs
             .get(run_id)
-            .map(|run| run.control.clone())
+            .cloned()
     }
 
     /// The view of run `run_id`, of the workflow `key` names, while it goes: its workflow's run
@@ -526,9 +526,9 @@ pub fn stop_workflow_run_by_id(run_id: &str) -> bool {
             run.record.project_name.clone(),
             run.record.workflow_name.clone(),
         );
-        Some((key, run.record.run_number, run.control.clone()))
+        Some((key, run.record.run_number, run.clone()))
     });
-    let Some((key, run_no, control)) = going else {
+    let Some((key, run_no, run)) = going else {
         return false;
     };
     batch(|| {
@@ -549,7 +549,7 @@ pub fn stop_workflow_run_by_id(run_id: &str) -> bool {
         );
         set_status_message(format!("Stopped run #{run_no} ({workflow})"));
     });
-    control.stop();
+    run.stop();
     true
 }
 
@@ -568,7 +568,7 @@ pub fn stop_workflow_run() {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 run_views().update(|run_views| {
-                    control = run_views.active_run_control();
+                    control = run_views.active_run();
                     let (project, workflow) = run_views.active_workflow_run_key.clone();
                     let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
                     if run.stop() {
@@ -583,8 +583,8 @@ pub fn stop_workflow_run() {
             })
         })
     });
-    if let Some(handle) = control {
-        handle.stop();
+    if let Some(run) = control {
+        run.stop();
     }
 }
 
@@ -598,7 +598,7 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 run_views().update(|run_views| {
-                    let active_control = run_views.active_run_control();
+                    let active_control = run_views.active_run().map(|run| run.control);
                     let step_index = run_views.workflow_run_selected_step;
                     let (project, workflow) = run_views.active_workflow_run_key.clone();
                     let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);

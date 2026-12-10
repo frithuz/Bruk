@@ -59,6 +59,7 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
     });
     let slot = module_host_slot();
     run_in_background(
+        "updating an issue's working label",
         move || {
             let label = vec![AGENT_WORKING_LABEL.to_owned()];
             let (add_labels, remove_labels) = if add {
@@ -272,6 +273,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
     let pane_saves = crate::module_pages::pane_saves();
     let slot = module_host_slot();
     run_in_background(
+        "syncing a project's issues",
         move || {
             // What was just changed on the project's page, or on the pane of the source's module
             // (a server or key every project uses unless it has its own), is saved first.

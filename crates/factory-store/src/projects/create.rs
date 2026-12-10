@@ -179,6 +179,7 @@ pub fn create_local_repository_project() {
         return;
     };
     run_in_background(
+        "creating a project's repository",
         move || init_local_repository(&destination, &options),
         move |result| {
             let result = flatten_worker_result(result);

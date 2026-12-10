@@ -245,6 +245,7 @@ fn load_module_pane(module: &ModuleInfo) {
     update_pane(&id, |pane| pane.loading = true);
     let module = id.clone();
     run_in_background(
+        "Settings › Modules: reading a module's settings",
         move || {
             (
                 host.module_settings_schema(&module),
@@ -326,61 +327,65 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
     });
     let id = module.to_owned();
     let worker_host = Arc::clone(&host);
-    run_in_background(move || worker_host.set_module_enabled(&id, enabled), {
-        let module = module.to_owned();
-        move |answer| {
-            let switched = host_answer(answer);
-            update_pane(&module, |pane| {
-                pane.switching = false;
-                match &switched {
-                    Ok(()) => {
-                        pane.feedback = Some(if enabled {
-                            format!("Turned {} on.", info.manifest.name)
-                        } else {
-                            format!("Turned {} off.", info.manifest.name)
-                        });
+    run_in_background(
+        "Settings › Modules: turning a module on or off",
+        move || worker_host.set_module_enabled(&id, enabled),
+        {
+            let module = module.to_owned();
+            move |answer| {
+                let switched = host_answer(answer);
+                update_pane(&module, |pane| {
+                    pane.switching = false;
+                    match &switched {
+                        Ok(()) => {
+                            pane.feedback = Some(if enabled {
+                                format!("Turned {} on.", info.manifest.name)
+                            } else {
+                                format!("Turned {} off.", info.manifest.name)
+                            });
+                        }
+                        Err(err) => pane.error = Some(err.clone()),
                     }
-                    Err(err) => pane.error = Some(err.clone()),
-                }
-            });
-            if switched.is_ok() {
-                load_modules_page();
-                // What its agents' removal or Reset Settings left it to delete goes first
-                // (BRUK-157).
-                if enabled && !info.manifest.contributions.agent_providers.is_empty() {
-                    crate::agent_pages::forget_pending_agent_secrets();
-                }
-                // Its agents leave Settings › Providers while it's off, and come back when it's on;
-                // their chats freeze and unfreeze with it.
-                if !info.manifest.contributions.agent_providers.is_empty() {
-                    crate::agent_pages::refresh_module_agents();
-                }
-                // The agents' pages and rows say whether they can run now.
-                for agent in &info.manifest.contributions.agent_providers {
-                    crate::agent_pages::agent_module_switched(agent);
-                }
-                // Its agents, composites, workflows and skills join or leave every catalog.
-                if !info.manifest.contributions.definitions.is_empty() {
-                    crate::workflows_overview::reload_catalogs_for_modules();
-                }
-                // Its issue sources join or leave Project Settings › Issues & intake.
-                if !info.manifest.contributions.issue_sources.is_empty() {
-                    crate::issue_sources::refresh_issue_sources();
-                }
-                // Its step types join or leave the Workflow Editor's palette.
-                if !info.manifest.contributions.step_types.is_empty() {
-                    crate::step_types::refresh_step_types();
-                }
-                // Its commands, menu items, toolbar items and status bar items, and its views
-                // with the sidebar sections, run tabs and inspector panels that show them, join or
-                // leave the window.
-                let contributions = &info.manifest.contributions;
-                if contributions.has_chrome() || !contributions.views.is_empty() {
-                    crate::commands::refresh_module_commands();
+                });
+                if switched.is_ok() {
+                    load_modules_page();
+                    // What its agents' removal or Reset Settings left it to delete goes first
+                    // (BRUK-157).
+                    if enabled && !info.manifest.contributions.agent_providers.is_empty() {
+                        crate::agent_pages::forget_pending_agent_secrets();
+                    }
+                    // Its agents leave Settings › Providers while it's off, and come back when it's on;
+                    // their chats freeze and unfreeze with it.
+                    if !info.manifest.contributions.agent_providers.is_empty() {
+                        crate::agent_pages::refresh_module_agents();
+                    }
+                    // The agents' pages and rows say whether they can run now.
+                    for agent in &info.manifest.contributions.agent_providers {
+                        crate::agent_pages::agent_module_switched(agent);
+                    }
+                    // Its agents, composites, workflows and skills join or leave every catalog.
+                    if !info.manifest.contributions.definitions.is_empty() {
+                        crate::workflows_overview::reload_catalogs_for_modules();
+                    }
+                    // Its issue sources join or leave Project Settings › Issues & intake.
+                    if !info.manifest.contributions.issue_sources.is_empty() {
+                        crate::issue_sources::refresh_issue_sources();
+                    }
+                    // Its step types join or leave the Workflow Editor's palette.
+                    if !info.manifest.contributions.step_types.is_empty() {
+                        crate::step_types::refresh_step_types();
+                    }
+                    // Its commands, menu items, toolbar items and status bar items, and its views
+                    // with the sidebar sections, run tabs and inspector panels that show them, join or
+                    // leave the window.
+                    let contributions = &info.manifest.contributions;
+                    if contributions.has_chrome() || !contributions.views.is_empty() {
+                        crate::commands::refresh_module_commands();
+                    }
                 }
             }
-        }
-    });
+        },
+    );
 }
 
 /// This Bruk's saves of modules' settings panes, by module.
@@ -437,6 +442,7 @@ pub fn set_module_setting(module: &str, field_id: &str, value: Option<Value>) {
     let id = module.to_owned();
     let module = module.to_owned();
     run_in_background(
+        "Settings › Modules: saving a module's setting",
         move || saves.save_newest(&id, |values| host.save_module_settings(&id, values)),
         move |saved| {
             let saved = match saved {
@@ -500,6 +506,7 @@ pub fn run_module_setting_action(module: &str, action_id: &str) {
     let id = module.to_owned();
     let module = module.to_owned();
     run_in_background(
+        "Settings › Modules: running a module's setting action",
         move || host.invoke_module_setting_action(&id, &action_id, &values),
         move |outcome| {
             let outcome = host_answer(outcome);

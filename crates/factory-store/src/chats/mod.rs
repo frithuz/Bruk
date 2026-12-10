@@ -9,6 +9,7 @@ pub(crate) mod prune;
 pub(crate) mod saves;
 pub(crate) mod settings_change;
 pub(crate) mod turns;
+pub(crate) mod work;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -106,7 +107,19 @@ const CHAT_DELETE_TURN_WAIT: std::time::Duration = std::time::Duration::from_sec
 #[derive(Default)]
 pub(crate) struct ChatRegistry {
     pub(crate) active: BTreeMap<String, ChatTurnControl>,
+    /// What each running turn is doing, in its Bruk's work in flight, by chat id.
+    pub(crate) work: BTreeMap<String, Arc<work::TurnWork>>,
     seq: u64,
+}
+
+/// Chat `chat_id`'s running turn was stopped: it's busy in its Bruk's work in flight until its
+/// end has been applied.
+pub(crate) fn chat_turn_stopping(chat_id: &str) {
+    if let Ok(reg) = chat_registry().lock()
+        && let Some(work) = reg.work.get(chat_id)
+    {
+        work.stopping();
+    }
 }
 
 pub(crate) fn chat_registry() -> &'static Mutex<ChatRegistry> {
@@ -316,6 +329,7 @@ impl Chats {
         }
         let chat = self.chat_sessions.remove(id)?;
         if let Some(turn) = turn {
+            chat_turn_stopping(id);
             turn.stop();
             self.deleted_chat_turns.insert(id.to_owned(), chat.clone());
         }
@@ -850,6 +864,14 @@ pub fn answer_chat_permission(chat_id: &str, prompt_id: &str, answer: Permission
         return;
     }
     let taken = module_host().is_some_and(|host| host.answer_permission(prompt_id, answer));
+    // The turn whose agent took the answer is busy in its Bruk's work in flight until the agent
+    // says so.
+    if taken
+        && let Ok(reg) = chat_registry().lock()
+        && let Some(work) = reg.work.get(chat_id)
+    {
+        work.question_answered(prompt_id);
+    }
     log::info!(
         target: "bruk::chat",
         "chat.permission_answer chat_id={chat_id} id={prompt_id} answer={answer:?} taken={taken}"
@@ -1020,7 +1042,7 @@ pub fn delete_chat(id: &str) {
             )
         }
     };
-    run_in_background(removal, move |removed| {
+    run_in_background("deleting a chat's files", removal, move |removed| {
         if let Err(reason) = flatten_worker_result(removed) {
             log::warn!(
                 target: "bruk::chat",

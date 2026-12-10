@@ -128,12 +128,17 @@ needs a git setting sets it in its own repository. Headless tests don't start th
 run from a terminal with `RUST_LOG` set, the app also echoes matching log records to stderr.
 
 A UI test acts on the screen as its last look showed it, and the engine takes the step without
-answering, so a background job's answer that draws that part of the window again in between leaves
-the step on a view that has gone. The start helpers in `tests/common` give an `App` whose steps wait
-for the app's background jobs first, and whose failed waits say when the step before them went to
-a view that has gone. A test whose fake holds a job on purpose acts with the `_now` steps
-meanwhile. Runs, chat turns, installs and sign-ins aren't background jobs: a test waits for what
-they show.
+answering, so work that ends and draws that part of the window again in between leaves the step on
+a view that has gone. The start helpers in `tests/common` give an `App` whose steps first wait for
+the app to be idle, with nothing in its Bruk's work in flight busy, and for it to draw what that
+work changed (`App::wait_until_idle`; see [Architecture](architecture.md#work-in-flight)); a wait
+that runs out names what is still busy. Its failed waits also say when the step before them went
+to a view that has gone. Work parked on something outside the app doesn't hold a step up: a step's
+process, an agent replying, a gate waiting for a person. Such work can end as a step goes, so a
+test holds it at a gate of its own while it acts. A test's fake that holds a call on purpose waits
+in `factory_store::wait_outside`, which parks the work that made the call; where it can't (a module
+host held starting, which the jobs waiting on it keep busy), the test acts with the `_now` steps.
+A test reads what the app saved only once it is idle, its runs' histories and chats included.
 
 Workflow steps, chats and app flows are also tested end to end against Bruk's own agent module
 crates, loaded into a real module host with the fake ACP agent standing in for the agents they

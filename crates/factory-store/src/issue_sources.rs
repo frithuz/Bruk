@@ -174,6 +174,7 @@ pub(crate) fn refresh_issue_sources() {
 pub(crate) fn refresh_issue_sources_once_modules_start() {
     let slot = module_host_slot();
     run_in_background(
+        "reading issue sources once modules start",
         move || slot.wait(HOST_START_LIMIT, &|| false).is_ok(),
         |started| {
             if started == Ok(true) {
@@ -351,6 +352,7 @@ pub fn load_issue_source_page() {
     let id = source.clone();
     let project_id = issue_project.id;
     run_in_background(
+        "reading an issue source's settings",
         move || {
             (
                 host.issue_source_settings_schema(&id, &issue_project),
@@ -430,6 +432,7 @@ fn reload_issue_source_schema() {
     });
     let id = source.clone();
     run_in_background(
+        "reading an issue source's settings again",
         move || host.issue_source_settings_schema(&id, &issue_project),
         move |answer| {
             let schema = match answer {
@@ -515,6 +518,7 @@ pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
     let saves = source_saves();
     saves.queue(key.clone(), values);
     run_in_background(
+        "saving an issue source's setting",
         move || {
             saves.save_newest(&key, |values| {
                 host.save_issue_source_settings(&key.1, &issue_project, values)

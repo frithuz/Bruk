@@ -1,5 +1,5 @@
-//! The app a UI test drives: [`Headless`], waiting for the app's background jobs before each step
-//! that acts on a view.
+//! The app a UI test drives: [`Headless`], waiting for the app to be idle before each step that
+//! acts on a view.
 
 use std::{
     ops::{Deref, DerefMut},
@@ -9,26 +9,34 @@ use std::{
 use nsh_core::{NodeId, PasteEvent, Point, Points};
 use nsh_testing::{Headless, Screen};
 
-/// How long a step waits for the app's background jobs before it acts, as long as the tests wait
-/// for anything to show.
-const JOBS_WAIT: Duration = Duration::from_secs(10);
+/// How long a step waits for the app to be idle before it acts, as long as the tests wait for
+/// anything to show.
+const IDLE_WAIT: Duration = Duration::from_secs(10);
+
+/// How many times a step lets the app draw again before it acts, for an app that keeps drawing
+/// (an animation).
+const DRAWS: usize = 8;
 
 /// How long [`App::poll_until`] waits for the app to draw something between looks.
 const LOOK: Duration = Duration::from_millis(10);
 
 /// The app a UI test drives, which the start helpers give: [`Headless`], whose steps that act on a
-/// view (`press`, `press_key`, `type_text` and the rest) first wait for the app's background jobs
-/// to finish and for what they changed to be drawn ([`App::settle_background_jobs`]), then act.
+/// view (`press`, `press_key`, `type_text` and the rest) first wait for the app to be idle and for
+/// what its work changed to be drawn ([`App::wait_until_idle`]), then act.
 ///
 /// A step acts on the view the test's copy of the screen shows, and the engine gets it without
-/// answering. A background job's answer that draws that part of the window again in between leaves
-/// it acting on a view that has just gone, which nothing hears, and the test fails later on a wait
-/// that seems to have nothing to do with it. Waiting first leaves only what a test does itself to
-/// draw the screen again, and what isn't a background job: runs, chat turns, installs and
-/// sign-ins.
+/// answering. Work that ends and draws that part of the window again in between leaves it acting
+/// on a view that has just gone, which nothing hears, and the test fails later on a wait that
+/// seems to have nothing to do with it. So each step first waits until nothing in the app's work
+/// in flight is busy ([`factory_store::WorkInFlight`]): background jobs, runs and chat turns
+/// between their steps or saving their end, events on their way to the window, writes to the
+/// database, installs. Work parked on something outside the app doesn't hold a step up: a step's
+/// process, an agent replying, a gate or a question waiting for a person, a fake holding its call
+/// in [`factory_store::wait_outside`]. Such work can end as a step goes, so a test holds it at a
+/// gate of its own while it acts.
 ///
-/// Where a test's fake or gate holds a background job on purpose, the steps would wait for it:
-/// there the `_now` steps (`press_now`, `type_text_now`, …) act without waiting, and so does
+/// Where a test's fake or gate holds work on purpose without parking it, the steps would wait for
+/// it: there the `_now` steps (`press_now`, `type_text_now`, …) act without waiting, and so does
 /// every step a helper takes inside [`App::act_now`].
 ///
 /// A wait that fails just after a step whose view has gone from the screen says so, naming the
@@ -38,7 +46,9 @@ const LOOK: Duration = Duration::from_millis(10);
 /// It derefs to [`Headless`] for everything else.
 pub struct App {
     app: Headless,
-    /// Whether the steps wait for the app's background jobs before they act: all but those inside
+    /// The app's Bruk's account of its work in flight, for an app that runs one.
+    work: Option<factory_store::WorkInFlight>,
+    /// Whether the steps wait for the app to be idle before they act: all but those inside
     /// [`App::act_now`].
     waiting: bool,
     /// The last step that acted, and the view it went to, for a wait that fails after it.
@@ -80,7 +90,7 @@ fn target(screen: &Screen, selector: &str, pressed: bool) -> Option<NodeId> {
     }
 }
 
-/// Each step, waiting for the app's background jobs first, and its `_now` form, which acts at once.
+/// Each step, waiting for the app to be idle first, and its `_now` form, which acts at once.
 /// A step on a view names its selector and whether it presses it (`press`) or acts on the view it
 /// names (`view`); the others act on no view of their own (`none`).
 macro_rules! steps {
@@ -90,19 +100,19 @@ macro_rules! steps {
     )*) => {$(
         $(#[$doc])*
         ///
-        /// Waits for the app's background jobs first ([`App::settle_background_jobs`]).
+        /// Waits for the app to be idle first ([`App::wait_until_idle`]).
         pub fn $name(&mut self, $($arg: $ty),*) -> Result<(), String> {
             if self.waiting {
-                self.settle_background_jobs()
+                self.wait_until_idle()
                     .map_err(|err| format!("{}: {err}", stringify!($name)))?;
             }
             self.$now($($arg),*)
         }
 
         #[doc = concat!(
-            "[`App::", stringify!($name), "`] at once, without waiting for the app's background ",
-            "jobs, for a test whose fake or gate holds one on purpose: a step that waited would ",
-            "wait for it."
+            "[`App::", stringify!($name), "`] at once, without waiting for the app to be idle, ",
+            "for a test whose fake or gate holds work on purpose without parking it: a step that ",
+            "waited would wait for it."
         )]
         pub fn $now(&mut self, $($arg: $ty),*) -> Result<(), String> {
             steps!(@acting self, $name, $on);
@@ -123,44 +133,75 @@ macro_rules! steps {
 }
 
 impl App {
+    /// The app `app` runs, which runs no Bruk: its steps wait only for it to draw what changed.
     pub fn new(app: Headless) -> Self {
         Self {
             app,
+            work: None,
             waiting: true,
             acted: None,
         }
     }
 
-    /// Waits for the work the apps in this process run on worker threads to finish and apply their
-    /// answers (`factory_store::wait_for_background_jobs`: an agent's status check, a settings page
-    /// read or saved, secrets deleted), and for the app to draw what they changed, again while
-    /// drawing it starts more (a page that shows reads itself). What the test does next then acts
-    /// on the screen as it stays. Each step that acts on a view does this first; a test calls it
-    /// itself before it reads the screen.
+    /// The app `app` runs, whose Bruk keeps `work`, its account of its work in flight, which its
+    /// steps wait on.
+    pub fn with_work(app: Headless, work: factory_store::WorkInFlight) -> Self {
+        Self {
+            work: Some(work),
+            ..Self::new(app)
+        }
+    }
+
+    /// The app's Bruk's account of its work in flight.
+    pub fn work_in_flight(&self) -> &factory_store::WorkInFlight {
+        self.work
+            .as_ref()
+            .expect("the app runs a Bruk, which keeps an account of its work in flight")
+    }
+
+    /// Waits until the app is idle (nothing in its Bruk's work in flight is busy: a background
+    /// job, a run or chat turn between its steps or saving its end, events on their way to the
+    /// window, a write to the database) and has drawn what that work changed, again while drawing
+    /// it starts more (a page that shows reads itself). What the test does next then acts on the
+    /// screen as it stays. Each step that acts on a view does this first; a test calls it itself
+    /// before it reads the screen or what the app saved.
     ///
-    /// Fails once a job has run for 10 s, as one a test's fake or gate holds until the test lets
-    /// it go: act with the `_now` steps while one does.
-    pub fn settle_background_jobs(&mut self) -> Result<(), String> {
-        // Bounded, for an app that keeps drawing (an animation).
-        for _ in 0..8 {
-            if !factory_store::wait_for_background_jobs_within(JOBS_WAIT) {
-                return Err(format!(
-                    "a background job was still running after {}s. If the test holds one on \
-                     purpose (a fake or a gate), act with the `_now` steps until it lets it go",
-                    JOBS_WAIT.as_secs()
-                ));
+    /// Work parked on something outside the app doesn't count: a step's process, an agent
+    /// replying, a gate or a question waiting for a person, a fake holding its call in
+    /// [`factory_store::wait_outside`]. Fails, naming what's still busy, once the app has been busy
+    /// for 10 s, as with work a test's fake or gate holds without parking it: act with the `_now`
+    /// steps while it does.
+    pub fn wait_until_idle(&mut self) -> Result<(), String> {
+        let deadline = Instant::now() + IDLE_WAIT;
+        let mut draws = 0;
+        loop {
+            if let Some(work) = &self.work {
+                let left = deadline.saturating_duration_since(Instant::now());
+                work.wait_until_idle(left).map_err(|still| {
+                    format!(
+                        "{still}\nIf the test holds this work on purpose (a fake or a gate), have \
+                         the fake wait in `factory_store::wait_outside`, or act with the `_now` \
+                         steps until it lets it go"
+                    )
+                })?;
             }
             let applied = self.app.applied();
             self.app.settle();
-            if self.app.applied() == applied {
-                break;
+            let drew = self.app.applied() != applied;
+            draws += usize::from(drew);
+            let idle = self
+                .work
+                .as_ref()
+                .is_none_or(factory_store::WorkInFlight::is_idle);
+            // Bounded, for an app that keeps drawing (an animation).
+            if idle && (!drew || draws >= DRAWS) {
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     /// Runs `steps` with each step acting at once, as the `_now` steps do, for a helper's steps
-    /// while the test's fake or gate holds a background job on purpose.
+    /// while the test's fake or gate holds work on purpose without parking it.
     pub fn act_now<T>(&mut self, steps: impl FnOnce(&mut App) -> T) -> T {
         let waiting = std::mem::replace(&mut self.waiting, false);
         let done = steps(self);
@@ -319,8 +360,9 @@ impl App {
             "{failure}\n\nThe last step that acted, {step}, went to a view the app {what} as the \
              step went: `{selector}` {now}. If the step didn't {done} itself, the app did just \
              before the step reached it, so nothing heard the step: a lost step, not a slow app. \
-             Steps wait for the app's background jobs first, but not for runs, chat turns, \
-             installs or sign-ins."
+             Steps wait for the app to be idle first, but not for work parked on something \
+             outside the app (a step's process, an agent replying, a fake holding its call), \
+             which can end as a step goes."
         )
     }
 }

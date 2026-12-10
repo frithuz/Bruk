@@ -472,6 +472,7 @@ pub fn reload_active_project_catalog() {
 pub(crate) fn reload_catalogs_once_modules_start() {
     let slot = module_host_slot();
     run_in_background(
+        "reading workflow catalogs once modules start",
         move || {
             slot.wait(HOST_START_LIMIT, &|| false)
                 .is_ok_and(|host| !host.definitions().is_empty())
@@ -504,6 +505,7 @@ pub(crate) fn reload_catalogs_for_modules() {
     }
     let slot = module_host_slot();
     run_in_background(
+        "reading workflow catalogs again",
         move || {
             let modules = crate::host::module_definitions_in(&slot);
             projects

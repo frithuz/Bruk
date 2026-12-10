@@ -73,8 +73,7 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
     // The run's view shows the step running, as the quit saves it: the step's start comes to the
     // UI thread on its own, and can still be on its way.
     app.wait_for("id:wf-step-card-1 >> text:Running").unwrap();
-    factory_store::wait_for_background_jobs();
-    app.catch_up();
+    app.wait_until_idle().unwrap();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     assert!(db.list_all_workflow_runs().unwrap().is_empty());
 
@@ -106,7 +105,7 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
         Some((_, _, factory_core::RunnerEvent::RunFinished { summary, .. }))
             if *summary == run.summary
     ));
-    assert_view_rebuilds_from_history(&db_path, run);
+    assert_saved_view_rebuilds_from_history(&db_path, run);
 
     // What the step started went with Bruk, the background process included.
     gone.recv_timeout(Duration::from_secs(5))

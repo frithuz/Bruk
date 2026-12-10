@@ -9,6 +9,7 @@ pub mod agent_settings;
 pub mod appearance;
 pub mod child_process;
 pub mod model;
+pub mod outside;
 pub mod provider;
 pub mod secrets;
 pub mod subagents;

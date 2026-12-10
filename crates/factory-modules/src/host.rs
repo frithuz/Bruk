@@ -1348,9 +1348,12 @@ impl ModuleHost {
         let generations = Arc::clone(&self.status);
         let generation = generations.next(&agent.descriptor.id);
         let redactors = Arc::clone(&self.shared.redactors);
+        // The check is the work of what asked for it, which a wait outside the app parks.
+        let work = factory_types::outside::ThreadWork::current();
         thread::Builder::new()
             .name(format!("bruk-agent-status-{}", agent.descriptor.id))
             .spawn(move || {
+                let _here = work.map(factory_types::outside::ThreadWork::enter);
                 let result = guard("checking the agent's status", || {
                     agent.provider.status(&agent.ctx)
                 })

@@ -11,6 +11,7 @@ pub(crate) mod registry;
 pub(crate) mod retry;
 pub(crate) mod spawn;
 pub(crate) mod view;
+pub(crate) mod work;
 
 use crate::jobs::run_in_background;
 use crate::project_settings::project_settings;
@@ -18,14 +19,6 @@ use crate::runs::cleanup::{RunFolderSweep, sweep_run_folders};
 use crate::runs::registry::runner_registry;
 use crate::secrets::secrets;
 use crate::state::core;
-
-/// Waits until every event of a run's history saved so far has reached the database. Runs'
-/// histories are written on a thread of their own; Bruk waits for them as it quits, and tests
-/// wait for them before reading a history back. Never call it holding a database's lock: the
-/// writer needs it.
-pub fn flush_run_history() {
-    history::flush();
-}
 
 /// Deletes the run folders in the Bruk folder's `runs/` older than Settings › Advanced › Log
 /// retention, on a background thread at startup. A folder whose worktree has to stay (see
@@ -68,6 +61,7 @@ pub(crate) fn sweep_old_run_folders_async() {
     }
     let boot_span = factory_logging::boot_log::span("boot.async.sweep_run_folders");
     run_in_background(
+        "sweeping run folders older than Log retention",
         move || {
             let summaries = db
                 .as_ref()

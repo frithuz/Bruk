@@ -193,10 +193,10 @@ impl NotificationSink for NotificationsToWindow {
 /// to: a change to the Setup items reads them all again into the Inbox, and each notification to
 /// show goes out as a macOS notification, unless they're snoozed.
 pub(crate) fn start_module_notifications() -> Arc<dyn NotificationSink> {
-    let (tx, rx) = thread_channel::<Delivered>();
+    let (tx, rx) = thread_channel::<Delivered>("what modules posted on its way to the window");
     Owner::detached().run(|| {
         spawn(async move {
-            while let Some(batch) = rx.next_batch().await {
+            while let Some((batch, _landing)) = rx.next_batch().await {
                 let mut changed = false;
                 let mut shown = Vec::new();
                 for delivered in batch {
@@ -289,6 +289,7 @@ pub(crate) fn refresh_module_notices() {
 pub(crate) fn refresh_module_notices_once_modules_start() {
     let slot = module_host_slot();
     run_in_background(
+        "reading what modules posted once they start",
         move || {
             slot.wait(factory_modules::HOST_START_LIMIT, &|| false)
                 .is_ok()

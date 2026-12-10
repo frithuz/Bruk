@@ -324,6 +324,44 @@ such layouts with `Layout` (`factory-app/tests/common`): a view's edges, one vie
 a text that wraps, keeps to one line, shows each of its lines whole or is cut with an ellipsis, and
 a block that scrolls sideways to a view.
 
+## Work in flight
+
+Each Bruk keeps an account of its work in flight (`factory-store/src/in_flight.rs`, BRUK-254):
+every piece of work off the UI thread that ends by changing what the window shows, by a label that
+says what it is and what it does (`run #2 (Slow): saving its end`), and whether it is busy or
+parked. The account is one of the Bruk's nsh globals (`work_in_flight`), so the apps tests open
+side by side in one process each keep their own. What goes in it:
+
+- a background job (`run_in_background`, `run_job`), until its answer has been applied;
+- what a worker hands the UI thread through `thread_channel` or `forward_to_ui`, from when it is
+  sent until it has been applied (its `Landing` is dropped);
+- a run, from its start until its end has been saved and applied and its worktree has gone
+  (`runs/work.rs`), Retry Step's included, and a chat turn until its end has been applied
+  (`chats/work.rs`);
+- each burst of a run's history and each chat save, until written;
+- the module host starting, installs and sign-ins followed on an agent's page, an update's
+  download, and the cleanups of a stopped held run.
+
+Work is busy while it does something that ends by itself and then changes the window: a job
+running, events on their way, a run starting or going between its steps, a write. It is parked
+while it waits on something outside the app: a step's process or agent, a gate or a question
+waiting for a person, a loop waiting between its attempts, a sign-in waiting for the browser, a
+test's fake holding its call. Once that wait ends, the work is busy until what it led to has been
+applied: a gate or a question a person answered keeps its run or turn busy until the runner or the
+agent goes on, and a stopped run or turn stays busy until its end has landed. The app is idle when
+nothing is busy.
+
+Bruk sees a run only through its events, so `RunWork` follows them: a step runs from
+`StepStarted` until `StepFinished` or a final status, and gates and questions are known by id. The
+moment a step's process ends counts as when its next event reaches the thread that forwards the
+run's events; between the two, nothing is busy. A wait outside the app parks the work of the
+thread it runs on: that thread entered the work (`factory_types::outside::ThreadWork`), a thread
+started for the work carries it along (the module host's status check does), and
+`factory_store::wait_outside` parks it for as long as the wait lasts.
+
+`WorkInFlight::wait_until_idle` waits until nothing is busy, or says what still was when its time
+ran out. The UI tests wait for it before each step ([Building](building.md#tests)).
+
 ## Boundaries
 
 - `factory-module-api` depends on no other `factory-*` crate.

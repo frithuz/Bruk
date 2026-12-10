@@ -14,6 +14,7 @@ use factory_types::AgentProviderId;
 use factory_workflows::{BrukCatalog, ModuleDefinitions};
 use nsh_core::prelude::*;
 
+use crate::in_flight::work_in_flight;
 use crate::jobs::{WorkerPanicked, run_in_background, spawn_blocking_task};
 use crate::secrets::secrets;
 use crate::state::core;
@@ -67,9 +68,14 @@ pub(crate) fn start_module_host() {
     // they ask to have opened open in this window.
     let modules = crate::agent_pages::modules_to_load();
     let browser_opener = crate::agent_pages::browser_opener();
+    // Busy in this Bruk's work in flight until the host is up or has failed; a test's fake that
+    // holds a module's start parks it meanwhile (`wait_outside`).
+    let loading = work_in_flight().start("Bruk's modules starting");
     let spawned = std::thread::Builder::new()
         .name("bruk-module-host".to_owned())
         .spawn(move || {
+            let _here = loading.mark().enter();
+            let _loading = loading;
             let slot = starting;
             let mut config = match factory_modules::ModuleHostConfig::for_home(&home) {
                 Ok(config) => config,
@@ -221,6 +227,7 @@ pub(crate) fn when_module_host_ready(
 ) {
     let slot = module_host_slot();
     run_in_background(
+        "waiting for Bruk's modules to start",
         move || slot.wait(HOST_START_LIMIT, &|| false),
         move |started| then(started.unwrap_or_else(wait_panicked)),
     );

@@ -604,7 +604,7 @@ pub fn stop_work_queue_issue(issue_number: u32) {
             .find(|(_, item)| item.is(db.as_ref(), &project_name, issue_number))
             .map(|(run_id, _)| run_id.clone())?;
         reg.queue_items.remove(&run_id);
-        reg.active_runs.get(&run_id).map(|run| run.control.clone())
+        reg.active_runs.get(&run_id).cloned()
     });
     log::info!(
         target: "bruk::work_queue",
@@ -612,7 +612,7 @@ pub fn stop_work_queue_issue(issue_number: u32) {
         control.is_some()
     );
     match control {
-        Some(control) => control.stop(),
+        Some(run) => run.stop(),
         None => spawn_working_label_update(&project_name, issue_number, false),
     }
 }

@@ -19,6 +19,7 @@ use crate::chats::access::new_chat_refusal;
 use crate::chats::attachments::{pasted_attachments_dir, remove_pasted_attachment};
 use crate::chats::git::refresh_chat_git_status;
 use crate::chats::settings_change::{chat_working_dir, settings_change_refusal};
+use crate::chats::work::{TurnWork, TurnWorkDone};
 use crate::chats::{
     CHAT_PRUNING, CHAT_TRANSCRIPT_UNREADABLE, Chats, active_chat_id, chat_registry, chats,
 };
@@ -557,18 +558,31 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
         .map(|upload| upload.source.clone())
         .filter(|source| source.parent().and_then(Path::parent) == Some(pasted_dir.as_path()))
         .collect();
+    // The turn is in this Bruk's work in flight until its end has been applied.
+    let name = chats().with_untracked(|chats| {
+        chats.chat_sessions.get(&chat_id).map_or_else(
+            || format!("chat {chat_id}"),
+            |chat| format!("chat '{}'", chat.title),
+        )
+    });
+    let work = Arc::new(TurnWork::start(name.clone()));
     let (control, rx) = spawn_chat_turn(request);
     if let Ok(mut reg) = chat_registry().lock() {
         reg.active.insert(chat_id.clone(), control.clone());
+        reg.work.insert(chat_id.clone(), Arc::clone(&work));
     }
 
     // Pump turn events onto the store without blocking rendering: one thread waits on the turn's
     // events (`forward_to_ui`), and each burst of them, streamed text included, lands as one
     // update.
-    let events = forward_to_ui(rx);
+    let events = forward_to_ui(rx, format!("{name}: events on their way to the window"));
     Owner::detached().run(|| {
         spawn(async move {
-            while let Some(batch) = events.next_batch().await {
+            // Whatever ends the task, the turn's work is done then.
+            let _done = TurnWorkDone(Arc::clone(&work));
+            // Each burst is on its way to the window until it has been applied (`_landing`).
+            while let Some((batch, _landing)) = events.next_batch().await {
+                work.landed(&batch);
                 let finished = batch
                     .iter()
                     .any(|event| matches!(event, ChatEvent::TurnFinished { .. }));
@@ -749,13 +763,21 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
             for source in &pasted {
                 remove_pasted_attachment(&pasted_dir, source);
             }
-            if let Ok(mut reg) = chat_registry().lock()
-                && reg
+            if let Ok(mut reg) = chat_registry().lock() {
+                if reg
                     .active
                     .get(&chat_id)
                     .is_some_and(|active| active.is_same_turn(&control))
-            {
-                reg.active.remove(&chat_id);
+                {
+                    reg.active.remove(&chat_id);
+                }
+                if reg
+                    .work
+                    .get(&chat_id)
+                    .is_some_and(|turn| Arc::ptr_eq(turn, &work))
+                {
+                    reg.work.remove(&chat_id);
+                }
             }
             core().with_untracked(|core| {
                 chats().update(|chats| {
@@ -839,7 +861,10 @@ pub fn stop_active_chat() {
         .ok()
         .and_then(|reg| reg.active.get(&id).cloned());
     match control {
-        Some(control) => control.stop(),
+        Some(control) => {
+            crate::chats::chat_turn_stopping(&id);
+            control.stop();
+        }
         // Nothing is running it any more: settle it here.
         None => core().with_untracked(|core| {
             chats().update(|chats| {

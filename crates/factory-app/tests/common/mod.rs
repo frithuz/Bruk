@@ -4,7 +4,7 @@ use std::{
     cell::RefCell,
     ffi::OsString,
     path::PathBuf,
-    sync::{Arc, Mutex, Once, PoisonError},
+    sync::{Arc, Mutex, Once, PoisonError, mpsc},
 };
 
 use factory_module_api::Module;
@@ -54,13 +54,42 @@ pub fn use_modules(modules: Vec<Arc<dyn Module>>) -> ModulesInPlace {
 /// the test's own PATH): Bruk's real agent modules stay out, since their status checks reach the
 /// ACP Registry over the network. The app's engine puts them in place in its own Bruk before the
 /// app starts (a UI set's setup), so the apps other tests start meanwhile keep theirs.
-fn load_test_modules(config: &mut EngineConfig) {
+///
+/// It also has the app hand over its Bruk's account of its work in flight, for its steps to wait
+/// on: see [`bruk_app`].
+fn load_test_modules(config: &mut EngineConfig) -> WorkHandedOver {
     let modules = MODULES
         .with(|in_place| in_place.borrow().clone())
         .unwrap_or_else(factory_store::offline_builtin_modules);
     let mut modules_in_place = Registry::new();
     modules_in_place.setup(move || factory_store::replace_builtin_modules(modules.clone()));
     config.ui_sets.push(modules_in_place);
+    hand_over_work_in_flight(config)
+}
+
+/// Where the app a start helper starts hands over its Bruk's account of its work in flight.
+pub struct WorkHandedOver(mpsc::Receiver<factory_store::WorkInFlight>);
+
+/// Has the app `config` starts hand over its Bruk's account of its work in flight, which its
+/// engine reads in its own Bruk as the app starts (a UI set's setup).
+fn hand_over_work_in_flight(config: &mut EngineConfig) -> WorkHandedOver {
+    let (sent, handed_over) = mpsc::channel();
+    let mut handing_over = Registry::new();
+    handing_over.setup(move || {
+        let _ = sent.send(factory_store::work_in_flight());
+    });
+    config.ui_sets.push(handing_over);
+    WorkHandedOver(handed_over)
+}
+
+/// The app `app` runs, whose Bruk handed over its account of its work in flight to `work`, for
+/// its steps to wait on ([`App::wait_until_idle`]).
+fn bruk_app(app: Headless, work: WorkHandedOver) -> App {
+    let work = work
+        .0
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the app hands over its Bruk's work in flight as it starts");
+    App::with_work(app, work)
 }
 
 /// Looks for the relay's flag once, as the app's native module does first thing in the `main`
@@ -82,7 +111,8 @@ pub fn start_with_db(db_path: PathBuf) -> App {
 
 /// Starts the app on `db_path`, looking helper CLIs such as `gh` up on `path_env`.
 pub fn start_with_db_and_path_env(db_path: PathBuf, path_env: OsString) -> App {
-    let mut app = App::new(Headless::start(db_config(db_path, path_env)).unwrap());
+    let (config, work) = db_config(db_path, path_env);
+    let mut app = bruk_app(Headless::start(config).unwrap(), work);
     app.wait_for("Dashboard").unwrap();
     app
 }
@@ -94,32 +124,33 @@ pub fn start_with_db_and_secret_store(
     db_path: PathBuf,
     store: Arc<dyn factory_core::secrets::SecretStore>,
 ) -> App {
-    let mut config = db_config(db_path, OsString::new());
+    let (mut config, work) = db_config(db_path, OsString::new());
     let mut store_in_place = Registry::new();
     store_in_place.setup(move || factory_store::replace_secret_store(Arc::clone(&store)));
     config.ui_sets.push(store_in_place);
-    let mut app = App::new(Headless::start(config).unwrap());
+    let mut app = bruk_app(Headless::start(config).unwrap(), work);
     app.wait_for("Dashboard").unwrap();
     app
 }
 
 /// [`start_with_db`], recording the panics on the app's UI thread.
 pub fn start_with_db_watching_panics(db_path: PathBuf) -> (App, EnginePanics) {
-    let (mut app, panics) = EnginePanics::start(db_config(db_path, OsString::new()));
+    let (config, work) = db_config(db_path, OsString::new());
+    let (mut app, panics) = EnginePanics::start(config, work);
     app.wait_for("Dashboard").unwrap();
     (app, panics)
 }
 
-fn db_config(db_path: PathBuf, path_env: OsString) -> EngineConfig {
+fn db_config(db_path: PathBuf, path_env: OsString) -> (EngineConfig, WorkHandedOver) {
     look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
         db_path, path_env,
     ));
-    load_test_modules(&mut config);
+    let work = load_test_modules(&mut config);
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
-    config
+    (config, work)
 }
 
 /// The clock every app a test starts runs on: a manual one, standing at the time the test starts
@@ -144,9 +175,10 @@ thread_local! {
 }
 
 impl EnginePanics {
-    /// Starts `config`'s app, recording the panics on its engine thread. The apps other tests
-    /// start meanwhile have engine threads of their own, whose panics it leaves out.
-    pub fn start(config: EngineConfig) -> (App, EnginePanics) {
+    /// Starts `config`'s app, which hands over its Bruk's work in flight to `work`, recording the
+    /// panics on its engine thread. The apps other tests start meanwhile have engine threads of
+    /// their own, whose panics it leaves out.
+    pub fn start(config: EngineConfig, work: WorkHandedOver) -> (App, EnginePanics) {
         static HOOK: Once = Once::new();
         HOOK.call_once(|| {
             let previous = std::panic::take_hook();
@@ -167,7 +199,7 @@ impl EnginePanics {
             ApproxTextEngine
         })
         .unwrap();
-        (App::new(app), panics)
+        (bruk_app(app, work), panics)
     }
 
     /// The panics so far, as Rust prints them.
@@ -304,11 +336,11 @@ pub fn start_with_demo_db(db_path: PathBuf) -> App {
         db_path,
         OsString::new(),
     ));
-    load_test_modules(&mut config);
+    let work = load_test_modules(&mut config);
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
-    let mut app = App::new(Headless::start(config).unwrap());
+    let mut app = bruk_app(Headless::start(config).unwrap(), work);
     app.wait_for("Issues resolved").unwrap();
     app
 }
@@ -317,11 +349,11 @@ pub fn start_with_demo_db(db_path: PathBuf) -> App {
 pub fn start_menubar_popover(db_path: PathBuf) -> App {
     look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_menubar_popover(db_path));
-    load_test_modules(&mut config);
+    let work = load_test_modules(&mut config);
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
-    App::new(Headless::start(config).unwrap())
+    bruk_app(Headless::start(config).unwrap(), work)
 }
 
 /// Writes an executable script named `name` into `dir`, for a fake helper CLI such as `gh`.
@@ -354,11 +386,11 @@ pub fn start_with_home_environment(environment: factory_core::HomeEnvironment) -
         environment,
         OsString::new(),
     ));
-    load_test_modules(&mut config);
+    let work = load_test_modules(&mut config);
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
-    App::new(Headless::start(config).unwrap())
+    bruk_app(Headless::start(config).unwrap(), work)
 }
 
 /// Creates a git repository with one commit on `trunk` to clone from.
@@ -407,15 +439,25 @@ pub fn saved_run_history(
         .collect()
 }
 
-/// Asserts that the history the app at `db_path` saved of `run` rebuilds the view saved with it
+/// Asserts that the history `app`, on `db_path`, saved of `run` rebuilds the view saved with it
 /// (BRUK-165), but for what changed in each file of its diff, which the history leaves out. A
 /// run's events are written on a thread of their own, so its last ones can land just after its
-/// record: this waits for them first (`factory_store::flush_run_history`).
+/// record: this waits for the app to be idle first, which they count in.
 pub fn assert_view_rebuilds_from_history(
+    app: &mut App,
     db_path: &std::path::Path,
     run: &factory_core::PersistedWorkflowRun,
 ) {
-    factory_store::flush_run_history();
+    app.wait_until_idle().unwrap();
+    assert_saved_view_rebuilds_from_history(db_path, run);
+}
+
+/// [`assert_view_rebuilds_from_history`], for an app that has quit, which wrote every event of
+/// its runs' histories as it did.
+pub fn assert_saved_view_rebuilds_from_history(
+    db_path: &std::path::Path,
+    run: &factory_core::PersistedWorkflowRun,
+) {
     let mut saved = run.view.clone();
     saved.diffs = saved
         .diffs

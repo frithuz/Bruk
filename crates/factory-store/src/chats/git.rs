@@ -180,6 +180,7 @@ pub(crate) fn refresh_chat_git_status(chat_id: String) {
 fn spawn_chat_git_read(chat_id: String, job: ChatGitReadJob) {
     let (working_dir, default_branch, is_worktree) = job;
     run_in_background(
+        "reading a chat's changes",
         move || inspect_chat_git_status(&working_dir, Some(&default_branch), is_worktree),
         move |result| {
             let result = flatten_worker_result(result);
@@ -354,6 +355,7 @@ pub fn open_active_chat_pr(title: String, body: String, draft: bool) {
         return;
     };
     run_in_background(
+        "opening a pull request from a chat",
         move || {
             let (github_auth, redactor) =
                 resolve_github_auth_off_thread(auth_mode, pat_id.as_ref(), &resolver)?;
@@ -474,6 +476,7 @@ pub fn apply_active_chat_to_checkout() {
         return;
     };
     run_in_background(
+        "applying a chat's changes to the checkout",
         move || {
             apply_chat_worktree_to_checkout(
                 &project_root,

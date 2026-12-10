@@ -18,6 +18,7 @@ pub(crate) fn sweep_secret_tombstones_async() {
     };
     let boot_span = factory_logging::boot_log::span("boot.async.sweep_secret_tombstones");
     run_in_background(
+        "sweeping deleted secrets from the Keychain",
         move || sweep_tombstones(&db, secret_store.as_ref()),
         move |swept| match swept {
             Ok(swept) => boot_span.finish(format!("swept={swept}")),
@@ -29,7 +30,11 @@ pub(crate) fn sweep_secret_tombstones_async() {
 /// Deletes the Keychain items of deleted secrets on a worker thread.
 pub(crate) fn sweep_secret_tombstones_in_background() {
     if let Some((db, secret_store)) = tombstone_sweep_job() {
-        run_in_background(move || sweep_tombstones(&db, secret_store.as_ref()), |_| {});
+        run_in_background(
+            "sweeping deleted secrets from the Keychain",
+            move || sweep_tombstones(&db, secret_store.as_ref()),
+            |_| {},
+        );
     }
 }
 
@@ -87,7 +92,7 @@ pub(crate) fn run_keychain_save<T: Send + 'static, E: std::fmt::Display + Send +
     if !started {
         return;
     }
-    run_in_background(work, move |answer| {
+    run_in_background("saving a secret to the Keychain", work, move |answer| {
         let mut saved = false;
         update_app_state(|s| {
             s.secrets.keychain_saves.remove(&save);
@@ -146,6 +151,7 @@ pub(crate) fn delete_secrets_in_background(ids: Vec<SecretId>) {
         return;
     };
     run_in_background(
+        "deleting secrets from the Keychain",
         move || {
             for id in ids {
                 match db.delete_secret(store.as_ref(), &id) {

@@ -176,7 +176,7 @@ const GATE_CARD: &str = "id:module-view-acme-insights-gate";
 fn open_release_prep_run(app: &mut App) {
     app.press("id:sidebar-workflow-1-release-prep").unwrap();
     app.wait_for("api-gateway · Run #42").unwrap();
-    app.settle_background_jobs().unwrap();
+    app.wait_until_idle().unwrap();
 }
 
 /// A wait that fails just after a press whose view the app drew again as it went says so, naming

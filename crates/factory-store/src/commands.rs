@@ -532,6 +532,7 @@ pub fn run_module_command(reference: &str, source: CommandSource) {
     let title = command.title.clone();
     let reference = command.reference.clone();
     run_in_background(
+        "running a module's command",
         move || host.run_command(module.as_str(), request, &CancelToken::new()),
         move |answer| {
             state().update(|s| {
@@ -590,6 +591,7 @@ pub(crate) fn refresh_module_commands() {
 pub(crate) fn refresh_module_commands_once_modules_start() {
     let slot = module_host_slot();
     run_in_background(
+        "reading modules' commands once they start",
         move || {
             slot.wait(factory_modules::HOST_START_LIMIT, &|| false)
                 .is_ok()

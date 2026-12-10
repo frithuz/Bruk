@@ -41,6 +41,7 @@ use crate::runs::registry::{
     runner_registry,
 };
 use crate::runs::view::{RunStartGate, StartGateReason, run_views};
+use crate::runs::work::{RunWork, run_name};
 use crate::secrets::{Secrets, secrets};
 use crate::shell::shell;
 use crate::state::{Core, core, update_app_state};
@@ -81,12 +82,16 @@ fn nodes_require_agent(
     })
 }
 
-/// Returns whether the runner accepted the decision or a held run kept it for later.
+/// Returns whether the runner accepted the decision or a held run kept it for later. One the
+/// runner accepted keeps the run busy in its Bruk's work in flight until it has gone on.
 pub(crate) fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) -> bool {
     if let Ok(mut reg) = runner_registry().lock()
         && let Some(gate) = reg.gates_by_id.get(gate_id)
     {
         if gate.control.resolve_gate(gate_id, decision) {
+            if let Some(run) = reg.active_runs.get(&gate.run_id) {
+                run.work.gate_answered(gate_id);
+            }
             reg.gates_by_id.remove(gate_id);
             return true;
         }
@@ -856,6 +861,10 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     };
     let access = request.access.clone();
     let agents = workflow_agents(&request);
+    // The run is in this Bruk's work in flight until its end has been applied and its worktree
+    // has gone: busy, or parked while it waits on something outside the app.
+    let name = run_name(run_number, &wf_name);
+    let work = Arc::new(RunWork::start(name.clone()));
     let (control, rx) = spawn_workflow_run(request);
     if let Ok(mut reg) = runner_registry().lock() {
         reg.active_runs.insert(
@@ -865,6 +874,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                 record,
                 access,
                 agents,
+                work: Arc::clone(&work),
             },
         );
     }
@@ -906,10 +916,12 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     // Pump runner events onto the reactive store thread without blocking UI rendering: one
     // thread waits on the run's events (`forward_to_ui`), and each burst of them is applied in
     // one batch, whose changes the UI takes together.
-    let events = forward_to_ui(rx);
+    let events = forward_to_ui(rx, format!("{name}: events on their way to the window"));
     let control_for_gates = control;
     Owner::detached().run(|| {
         spawn(async move {
+            // Whatever ends the task, the run's work is done then.
+            let _done = RunWorkDone(Arc::clone(&work));
             let mut preflight_secret_problem: Option<SecretProblem> = None;
             // The run's own worktree, once it has one: the one it had, for a run that goes on.
             let mut run_checkout: Option<RunCheckout> = resume
@@ -929,6 +941,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
             // Applies one of the run's events. Once the run has ended, says so, with the worktree
             // to remove, if it goes.
             let mut apply_event = |event: RunnerEvent| -> Option<Option<RunCheckout>> {
+                work.landed(&event);
                 let is_finished = matches!(event, RunnerEvent::RunFinished { .. });
                 if let RunnerEvent::RunFailedAtStep { report } = &event {
                     retry_report = Some(report.clone());
@@ -1461,12 +1474,14 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                 }
                 None
             };
-            while let Some(burst) = events.next_batch().await {
+            // Each burst is on its way to the window until it has been applied (`_landing`).
+            while let Some((burst, _landing)) = events.next_batch().await {
                 // Stress runs pause a run's end before it's saved, with the burst it came in.
                 if burst
                     .iter()
                     .any(|event| matches!(event, RunnerEvent::RunFinished { .. }))
                 {
+                    work.ending();
                     jitter::pause_off_thread(jitter::Point::RunEnd).await;
                 }
                 // The run's history takes each burst as it comes, up to the run's end, while the
@@ -1481,12 +1496,13 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         .iter()
                         .position(|event| matches!(event, RunnerEvent::RunFinished { .. }))
                         .map_or(burst.len(), |at| at + 1);
-                    history::save(db, &run_id, project_id, burst[..end].to_vec());
+                    history::save(db, &run_id, project_id, burst[..end].to_vec(), &name);
                 }
                 let finished =
                     nsh_core::element::batch(|| burst.into_iter().find_map(&mut apply_event));
                 if let Some(worktree) = finished {
                     if let Some(checkout) = worktree {
+                        work.removing_worktree();
                         clean_up_finished_run_worktree(&run_id, checkout, ssh_auth_sock.clone())
                             .await;
                     }
@@ -1497,6 +1513,15 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     });
 
     launched
+}
+
+/// Has a run's work done ([`RunWork::done`]) once dropped.
+struct RunWorkDone(Arc<RunWork>);
+
+impl Drop for RunWorkDone {
+    fn drop(&mut self) {
+        self.0.done();
+    }
 }
 
 /// Removes the worktree of a run that just ended, and its branch when no commits go with it,

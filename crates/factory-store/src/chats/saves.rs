@@ -9,6 +9,8 @@ use std::{
 use factory_chat::ChatSession;
 use factory_storage::ProjectDatabase;
 
+use crate::in_flight::{Activity, work_in_flight};
+
 /// What to write of a chat.
 enum ChatWrite {
     Save(Box<ChatSession>),
@@ -20,6 +22,8 @@ struct PendingWrite {
     db: Arc<Mutex<ProjectDatabase>>,
     chat_id: String,
     write: ChatWrite,
+    /// Busy in the Bruk's work in flight until it has been written.
+    _writing: Activity,
 }
 
 #[derive(Default)]
@@ -49,13 +53,15 @@ fn lock(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
     queue.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Saves `session` to `db`. A save of the same chat still waiting is replaced by this one.
+/// Saves `session` to `db`. A save of the same chat still waiting is replaced by this one. Until
+/// it's written, it's busy in this Bruk's work in flight. Call it on the UI thread.
 pub(crate) fn save(db: &Arc<Mutex<ProjectDatabase>>, session: ChatSession) {
     let chat_id = session.id.clone();
     enqueue(db, chat_id, ChatWrite::Save(Box::new(session)));
 }
 
-/// Deletes the chat `chat_id` from `db`. Saves of it still waiting are dropped.
+/// Deletes the chat `chat_id` from `db`. Saves of it still waiting are dropped. Until it's done,
+/// it's busy in this Bruk's work in flight. Call it on the UI thread.
 pub(crate) fn delete(db: &Arc<Mutex<ProjectDatabase>>, chat_id: &str) {
     enqueue(db, chat_id.to_owned(), ChatWrite::Delete);
 }
@@ -74,18 +80,22 @@ fn enqueue(db: &Arc<Mutex<ProjectDatabase>>, chat_id: String, write: ChatWrite) 
                 *waiting = session;
                 return;
             }
+            let writing = work_in_flight().start(format!("saving chat {chat_id}"));
             queue.pending.push_back(PendingWrite {
                 db: Arc::clone(db),
                 chat_id,
                 write: ChatWrite::Save(session),
+                _writing: writing,
             });
         }
         ChatWrite::Delete => {
             queue.pending.retain(|pending| !same_chat(pending));
+            let writing = work_in_flight().start(format!("deleting chat {chat_id}"));
             queue.pending.push_back(PendingWrite {
                 db: Arc::clone(db),
                 chat_id,
                 write: ChatWrite::Delete,
+                _writing: writing,
             });
         }
     }
@@ -163,8 +173,9 @@ fn write_one(pending: PendingWrite) {
     }
 }
 
-/// Waits until every chat save and deletion asked for so far has been written. Never call it
-/// holding a database's lock: the writer needs it.
+/// Waits until every chat save and deletion asked for so far has been written, by any Bruk in the
+/// process: Bruk quitting waits for its own this way. Never call it holding a database's lock: the
+/// writer needs it.
 pub(crate) fn flush() {
     let saves = chat_saves();
     let mut queue = lock(&saves.queue);
@@ -220,14 +231,26 @@ mod tests {
 
     #[test]
     fn saves_land_in_order_and_the_latest_save_of_a_chat_wins() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let account = work_in_flight();
         let temp = TempDir::new().unwrap();
         let db = database(&temp);
         let first = chat(&db.lock().unwrap(), "chat-1", "one");
         let mut second = first.clone();
         second.push_user_message("two", 2);
-        save(&db, chat(&db.lock().unwrap(), "chat-2", "other"));
+        let other = chat(&db.lock().unwrap(), "chat-2", "other");
+        let held = db.lock().unwrap();
+        save(&db, other);
         save(&db, first);
         save(&db, second);
+        // Each chat's save is busy in the Bruk's work in flight until written; the save that
+        // replaced one waiting is the same.
+        assert_eq!(account.busy(), ["saving chat chat-2", "saving chat chat-1"]);
+        drop(held);
+        account
+            .wait_until_idle(std::time::Duration::from_secs(10))
+            .unwrap();
         flush();
 
         let saved = db.lock().unwrap().list_chat_sessions().unwrap();

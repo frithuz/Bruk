@@ -491,6 +491,9 @@ pub fn remove_project(id: ProjectId) {
         if let Ok(reg) = chat_registry().lock() {
             for chat_id in &removed_chats {
                 if let Some(control) = reg.active.get(chat_id) {
+                    if let Some(work) = reg.work.get(chat_id) {
+                        work.stopping();
+                    }
                     control.stop();
                 }
             }

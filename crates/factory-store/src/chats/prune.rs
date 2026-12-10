@@ -215,6 +215,7 @@ pub fn prune_merged_worktrees() {
     };
     let pruning: Vec<String> = candidates.iter().map(|c| c.chat_id.clone()).collect();
     run_in_background(
+        "pruning merged chat worktrees",
         move || {
             if let Err(err) =
                 fetch_base_branch(&project_root, &default_branch, ssh_auth_sock.as_deref())

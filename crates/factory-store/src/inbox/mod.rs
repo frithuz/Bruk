@@ -316,6 +316,16 @@ fn refuse_more_than_once() -> bool {
 fn answer_inbox_permission(id: &str, answer: PermissionAnswer) {
     let taken = module_host().is_some_and(|host| host.answer_permission(id, answer));
     if let Ok(mut reg) = runner_registry().lock() {
+        // The run whose agent took the answer is busy in its Bruk's work in flight until the
+        // agent says so.
+        if taken
+            && let Some(run) = reg
+                .live_permissions
+                .get(id)
+                .and_then(|run_id| reg.active_runs.get(run_id))
+        {
+            run.work.question_answered(id);
+        }
         reg.live_permissions.remove(id);
     }
     log::info!(

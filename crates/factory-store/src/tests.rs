@@ -48,7 +48,7 @@ use crate::demo::demo_mode_switch_waits;
 use crate::inbox::permissions::{PermissionContext, permission_attention_request};
 use crate::inbox::setup::AGENTS_MOVED_ID;
 use crate::jobs::{
-    BackgroundJob, WorkerPanicked, flatten_worker_result, forward_to_ui, spawn_blocking_task,
+    WorkerPanicked, flatten_worker_result, forward_to_ui, spawn_blocking_task, thread_channel,
 };
 use crate::mcp::McpServerError;
 use crate::quit::QUIT_GRACE;
@@ -4197,6 +4197,7 @@ fn demo_mode_waits_for_this_bruks_runs_and_chat_replies() {
         },
         access: factory_runner::RunAccess::new(),
         agents: Vec::new(),
+        work: Arc::new(crate::runs::work::RunWork::start("run #1 (Fix)".to_owned())),
     };
     let (ours, theirs) = ("run-demo-wait-ours", "run-demo-wait-theirs");
     let (replying, deleted, elsewhere) = (
@@ -4376,6 +4377,7 @@ fn a_bruk_tells_only_its_own_runs_which_agents_cant_run_a_step() {
         },
         access: factory_runner::RunAccess::new(),
         agents: vec![plan.clone()],
+        work: Arc::new(crate::runs::work::RunWork::start("run #1 (Fix)".to_owned())),
     };
     let ours = run_in(loaded.core.db.clone());
     let other_db = ProjectDatabase::open(temp.path().join("other.db")).unwrap();
@@ -4745,6 +4747,9 @@ fn going_fix_run(
         },
         access: factory_runner::RunAccess::new(),
         agents: Vec::new(),
+        work: Arc::new(crate::runs::work::RunWork::start(format!(
+            "run #{run_number} (Fix)"
+        ))),
     }
 }
 
@@ -5331,18 +5336,59 @@ fn the_workspace_inspects_the_run_selected_and_stops_it_by_id() {
     assert!(!gone);
 }
 
+/// A burst of events reaches the UI thread at once, from one thread, and is busy in the Bruk's
+/// work in flight until it has been applied (its landing dropped); the channel is parked while
+/// nothing is on its way.
 #[test]
-fn a_burst_of_events_reaches_the_ui_at_once_from_one_thread() {
+fn a_burst_of_events_reaches_the_ui_at_once_from_one_thread_and_is_busy_until_applied() {
+    const ON_ITS_WAY: &str = "run #1 (Fix): events on their way to the window";
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let account = crate::work_in_flight();
     let (tx, rx) = std::sync::mpsc::channel();
     for n in 0..5 {
         tx.send(n).unwrap();
     }
-    let events = forward_to_ui(rx);
-    assert_eq!(wait_for(events.next_batch()), Some(vec![0, 1, 2, 3, 4]));
+    let events = forward_to_ui(rx, ON_ITS_WAY);
+    let (burst, landing) = wait_for(events.next_batch()).unwrap();
+    assert_eq!(burst, [0, 1, 2, 3, 4]);
+    assert_eq!(account.busy(), [ON_ITS_WAY]);
+    drop(landing);
+    assert!(account.is_idle());
     tx.send(5).unwrap();
-    assert_eq!(wait_for(events.next_batch()), Some(vec![5]));
+    let (burst, landing) = wait_for(events.next_batch()).unwrap();
+    assert_eq!(burst, [5]);
+    assert_eq!(account.busy(), [ON_ITS_WAY]);
+    drop(landing);
     drop(tx);
-    assert_eq!(wait_for(events.next_batch()), None);
+    assert!(wait_for(events.next_batch()).is_none());
+    assert!(account.is_idle());
+}
+
+/// What a worker sends is busy from when it's sent until its landing is dropped, one item or
+/// several at a time; what was waiting when the receiver went is no longer on its way.
+#[test]
+fn what_a_thread_channel_carries_is_busy_until_its_landing_is_dropped() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let account = crate::work_in_flight();
+    let (tx, rx) = thread_channel::<u32>("a download reporting to the window");
+    assert!(account.is_idle(), "nothing is on its way");
+    tx.send(1);
+    tx.send(2);
+    assert_eq!(account.busy(), ["a download reporting to the window"]);
+    let (first, landing) = wait_for(rx.next()).unwrap();
+    assert_eq!(first, 1);
+    drop(landing);
+    assert!(!account.is_idle(), "the second is still on its way");
+    let (second, landing) = wait_for(rx.next()).unwrap();
+    assert_eq!(second, 2);
+    drop(landing);
+    assert!(account.is_idle());
+    tx.send(3);
+    drop(rx);
+    assert!(account.is_idle(), "nothing takes it any more");
+    assert!(tx.is_closed());
 }
 
 #[test]
@@ -5569,53 +5615,6 @@ fn a_worker_that_panics_still_answers_so_what_waits_on_it_can_finish() {
         panic!("a bug in the work")
     }));
     assert_eq!(answer, Err(WorkerPanicked));
-}
-
-/// Tests can wait for the background jobs running to settle: at once when none is, and until the
-/// last one running has ended, however many there are.
-#[test]
-fn waiting_for_background_jobs_lasts_until_the_last_one_running_ends() {
-    crate::wait_for_background_jobs();
-    let first = BackgroundJob::start();
-    let second = BackgroundJob::start();
-    let (settled, has_settled) = std::sync::mpsc::channel();
-    let waiter = std::thread::spawn(move || {
-        crate::wait_for_background_jobs();
-        settled.send(()).unwrap();
-    });
-    let pause = std::time::Duration::from_millis(100);
-    assert!(has_settled.recv_timeout(pause).is_err(), "two jobs run");
-    drop(first);
-    assert!(
-        has_settled.recv_timeout(pause).is_err(),
-        "one job still runs"
-    );
-    drop(second);
-    has_settled
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("the wait ends with the last job");
-    waiter.join().unwrap();
-}
-
-/// The wait for background jobs can be bounded, for a test whose fake may hold one: it says
-/// whether they all ended in time.
-#[test]
-fn a_bounded_wait_for_background_jobs_says_whether_they_ended_in_time() {
-    let pause = std::time::Duration::from_millis(100);
-    assert!(crate::wait_for_background_jobs_within(pause), "none runs");
-    let job = BackgroundJob::start();
-    assert!(!crate::wait_for_background_jobs_within(pause), "one runs");
-    let ender = std::thread::spawn(move || {
-        // A pause before the job ends: nothing is ever sent.
-        let (_unsent, nothing) = std::sync::mpsc::channel::<()>();
-        let _ = nothing.recv_timeout(pause);
-        drop(job);
-    });
-    assert!(
-        crate::wait_for_background_jobs_within(std::time::Duration::from_secs(5)),
-        "the job ends within the wait"
-    );
-    ender.join().unwrap();
 }
 
 #[test]

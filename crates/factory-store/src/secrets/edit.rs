@@ -669,6 +669,7 @@ pub fn switch_secret_to_agent_and_steps(id: &str) {
         return;
     };
     run_in_background(
+        "switching a secret to agent and steps",
         move || db.update_secret_metadata(store.as_ref(), record, proj_name.as_deref()),
         |res| {
             batch(|| {
@@ -739,6 +740,7 @@ pub fn update_app_secret_sharing(id: &str, sharing: Sharing) {
         return;
     };
     run_in_background(
+        "saving a secret's sharing",
         move || db.update_secret_metadata(store.as_ref(), record, None),
         |res| {
             core().with_untracked(|core| {
@@ -782,6 +784,7 @@ pub fn delete_secret_by_id(id: &str) {
     };
     let deleting = id.clone();
     run_in_background(
+        "deleting a secret",
         move || db.delete_secret(store.as_ref(), &deleting),
         move |res| {
             batch(|| {
