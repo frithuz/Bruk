@@ -3502,6 +3502,9 @@ fn antigravity_chats_stream_live_context_and_token_use() {
 
     let mut app = start_with_claude(db_path);
     open_chats_for(&mut app, "agy-chat-repo", &repo_dir);
+    // The Effort picker is drawn once Claude's settings page gives its levels, which can land
+    // after the form shows.
+    app.wait_for_within("id:chat-new-effort", WAIT).unwrap();
 
     // Only the agents on the list are offered, grouped above Model & Effort; Workspace &
     // Access and Agent sit in their own groups.
@@ -3544,6 +3547,9 @@ fn antigravity_chats_stream_live_context_and_token_use() {
         .unwrap();
     app.press("id:chat-send-btn").unwrap();
     app.wait_for_within("First reply.", WAIT).unwrap();
+    // The turn's end lands after its reply and usage, and the panel says Live until it has;
+    // Send is back once it has.
+    app.wait_for_within("id:chat-send-btn", WAIT).unwrap();
     app.wait_for("4.2K / 1M").unwrap();
     app.press("id:chat-context-btn").unwrap();
     app.wait_for("4.2K of 1M tokens").unwrap();
