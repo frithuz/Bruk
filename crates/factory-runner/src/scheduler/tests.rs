@@ -273,6 +273,144 @@ steps:
     assert_eq!(ending(&done(&graph, run, 1, "failed")), Ok(()));
 }
 
+/// A loop with `stop_conditions:` (BRUK-226): an attempt that fails with one of them holding
+/// fails the loop at once and runs its `on_failure:`; one that passes still passes, whatever its
+/// stop conditions say; and one that fails with none holding goes on to the next attempt.
+#[test]
+fn a_loops_stop_conditions_end_it_at_once_once_an_attempt_fails() {
+    let workflow = |exit_and_stop: &str| {
+        compile(
+            &format!(
+                "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    max_attempts: 3
+{exit_and_stop}    steps:
+      - {{ kind: shell_command, id: test, name: Test, command: make test }}
+    on_failure:
+      steps:
+        - {{ kind: comment_on_issue, id: report, name: Report failure, body: Gave up }}
+  - {{ kind: shell_command, id: after, name: After, command: echo after }}
+"
+            ),
+            &[],
+        )
+    };
+    let graph = workflow(
+        "    exit_conditions:
+      - { step: test, field: exit_code, operator: equals, expected: '0' }
+    stop_conditions:
+      any:
+        - { step: test, field: exit_code, operator: equals, expected: '127' }
+        - { step: test, field: stdout, operator: contains, expected: fatal }
+",
+    );
+
+    // Command not found: no second attempt, straight to the loop's on_failure.
+    let run = done(&graph, start(&graph, inputs(&[])), 127, "make: not found");
+    assert!(run.attempts.is_empty());
+    assert_eq!(step(&run), "report");
+    assert_eq!(
+        run.notices,
+        [
+            "'Fix' failed, so its on_failure steps run. Loop 'Fix' stopped after attempt 1: \
+             steps.test.exit_code = 127."
+        ]
+    );
+    let (_, position) = at(&run);
+    assert_eq!(position.loops, []);
+    assert_eq!(position.scope().loop_attempt, None);
+    assert_eq!(
+        ending(&done(&graph, run, 0, "commented")),
+        Err("loop 'Fix' stopped after attempt 1: steps.test.exit_code = 127".to_owned())
+    );
+
+    // Under `any`, the reason is the first condition that held.
+    let run = done(&graph, start(&graph, inputs(&[])), 1, "fatal: broken");
+    assert_eq!(step(&run), "report");
+    assert_eq!(
+        at(&run).1.failures[0].error,
+        "loop 'Fix' stopped after attempt 1: steps.test.stdout ~ fatal"
+    );
+
+    // Neither holds: another attempt, and the stop is judged again on it.
+    let run = done(&graph, start(&graph, inputs(&[])), 1, "1 failed");
+    assert_eq!(attempts(&graph, &run), ["fix#2"]);
+    assert_eq!(step(&run), "fix/test");
+    let run = done(&graph, run, 127, "not found");
+    assert_eq!(
+        at(&run).1.failures[0].error,
+        "loop 'Fix' stopped after attempt 2: steps.test.exit_code = 127"
+    );
+
+    // Exit conditions are judged first: an attempt that passes passes, though a stop holds.
+    let run = done(&graph, start(&graph, inputs(&[])), 0, "fatal-ish but fine");
+    assert_eq!(step(&run), "after");
+    assert!(run.attempts.is_empty());
+    assert_eq!(run_on(&graph, run), (vec!["after".to_owned()], Ok(())));
+
+    // A stop holding at the last attempt says so, rather than that the loop ran out.
+    let run = done(&graph, start(&graph, inputs(&[])), 1, "1 failed");
+    let run = done(&graph, run, 1, "1 failed");
+    let run = done(&graph, run, 127, "not found");
+    assert_eq!(
+        at(&run).1.failures[0].error,
+        "loop 'Fix' stopped after attempt 3: steps.test.exit_code = 127"
+    );
+
+    // Under `all` (a list), every condition has to hold, and the reason names them all.
+    let graph = workflow(
+        "    stop_conditions:
+      - { step: test, field: exit_code, operator: equals, expected: '127' }
+      - { step: test, field: stdout, operator: contains, expected: fatal }
+",
+    );
+    let run = done(&graph, start(&graph, inputs(&[])), 127, "not found");
+    assert_eq!(attempts(&graph, &run), ["fix#2"]);
+    let run = done(&graph, run, 127, "fatal: not found");
+    assert_eq!(
+        at(&run).1.failures[0].error,
+        "loop 'Fix' stopped after attempt 2: steps.test.exit_code = 127 && \
+         steps.test.stdout ~ fatal"
+    );
+}
+
+/// A loop of a fixed count never runs out of attempts, but its stop conditions still fail it,
+/// and its `on_failure:` runs (BRUK-226).
+#[test]
+fn a_fixed_count_loops_stop_conditions_reach_its_on_failure() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: thrice
+    name: Thrice
+    repeat: fixed_count
+    max_attempts: 3
+    stop_conditions:
+      - { step: again, field: exit_code, operator: equals, expected: '127' }
+    steps:
+      - { kind: shell_command, id: again, name: Again, command: 'true' }
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: report, name: Report failure, body: Gave up }
+",
+        &[],
+    );
+    let run = done(&graph, start(&graph, inputs(&[])), 1, "failed");
+    assert_eq!(attempts(&graph, &run), ["thrice#2"]);
+    let run = done(&graph, run, 127, "not found");
+    assert_eq!(step(&run), "report");
+    assert_eq!(
+        ending(&done(&graph, run, 0, "commented")),
+        Err("loop 'Thrice' stopped after attempt 2: steps.again.exit_code = 127".to_owned())
+    );
+}
+
 /// What a person picked at a gate (BRUK-171) is one of the outputs a loop's exit conditions read:
 /// the next attempt reads it as `loop.previous`, and the steps after the loop as
 /// `steps.<gate>.choice`.

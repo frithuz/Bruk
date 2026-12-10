@@ -195,10 +195,10 @@ pub enum StepOutputProblem {
         /// The name of the parallel block.
         block: String,
     },
-    /// A loop's exit condition on a step that isn't one of the loop's own: it checks only what
-    /// those gave in the attempt.
+    /// A loop's exit or stop condition on a step that isn't one of the loop's own: it checks only
+    /// what those gave in the attempt.
     #[error(
-        "loop '{lp}' has an exit condition on '{step}', which isn't one of its steps, so it reads nothing"
+        "loop '{lp}' has a condition on '{step}', which isn't one of its steps, so it reads nothing"
     )]
     ExitConditionStep {
         /// The loop's name.
@@ -451,7 +451,12 @@ impl WorkflowGraph {
                     // An output a condition names that isn't one every step gives must be one
                     // its step gives, as a module step's own are (BRUK-173).
                     let reader = format!("loop '{}'", def.name);
-                    for condition in &def.exit_conditions {
+                    let conditions = || {
+                        def.exit_conditions
+                            .iter()
+                            .chain(def.stop_conditions.conditions())
+                    };
+                    for condition in conditions() {
                         let ExitField::Named(name) = &condition.field else {
                             continue;
                         };
@@ -471,7 +476,7 @@ impl WorkflowGraph {
                     if check.references_only {
                         continue;
                     }
-                    for condition in &def.exit_conditions {
+                    for condition in conditions() {
                         if !own.contains(&condition.step) {
                             push(
                                 &mut found,

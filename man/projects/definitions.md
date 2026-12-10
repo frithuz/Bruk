@@ -183,7 +183,7 @@ workflow that runs it.
 | `shell_command` | `command`, `env`, `writes` | Runs `command` with `/bin/sh -c`, without a sandbox (see [A project's environment](environment.md)). Text a person or an agent wrote, such as `inputs.prompt`, an `issue` input or a step's output, goes in through `env`, as a variable the command reads (`"$PROMPT"`); a command that takes it directly doesn't load, nor does an `env` name with anything but letters, digits and `_`, or starting with a digit. `writes: false` says it doesn't change the run's files, which Bruk checks once it has run (see [Parallel blocks](#parallel-blocks)). |
 | `approval_gate` | `prompt`, `choices` | Waits for a person, in the Inbox and the run view (see [Approval gates](#approval-gates)). |
 | `composite` | `uses`, `with` | Runs a composite, with `with` as its inputs. |
-| `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes` | Runs `steps` again (see below). |
+| `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `stop_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes` | Runs `steps` again (see below). |
 | `branch` | `cases`, `else` | Runs the steps of the first case whose conditions hold, or `else`'s (see [Branches](#branches)). |
 | `parallel` | `lanes`, `join`, `on_lane_failure`, `pick`, `on_merge_conflict` | Runs its lanes' steps at once (see [Parallel blocks](#parallel-blocks)). |
 | `comment_on_issue` | `body` | Comments on the run's issue. |
@@ -202,8 +202,30 @@ as one a module step's type declares, or a branch's `case`) with `expected`, by 
 the loop's own steps, those of a branch directly in it included, and Validate warns about one on any
 other step, or on an output its step doesn't give. A step that fails inside a loop doesn't stop the attempt: the attempt goes on with the
 next step, and the conditions judge it; a failure inside a block in the loop (a composite or a
-branch) ends that block as failed, and the attempt goes on the same way. To cut an attempt short,
-put the later steps in a branch on the failed step's `status`. The loop's steps can read the attempt's number, `{{ loop.attempt }}`,
+branch) ends that block as failed, and the attempt goes on the same way. To skip the rest of an
+attempt, put the later steps in a branch on the failed step's `status`.
+
+`stop_conditions` end a loop early, when trying again won't help, such as a test command the shell
+can't find (exit code 127) or can't run (126). They're conditions like `exit_conditions`, on the
+loop's own steps, written as a [branch case's `when:`](#branches) is: a list, when all of them have
+to hold, or `{ any: [ … ] }`, when one is enough. Once an attempt's last step is done, its exit
+conditions are judged first, so an attempt that passes still passes. When it doesn't pass and its
+stop conditions hold, the loop fails at once, without its other attempts ("loop 'Fix until tests
+pass' stopped after attempt 1: steps.run_tests.exit_code = 127"), and that failure goes to its
+`on_failure:` as running out of attempts does. They work in a `fixed_count` loop too, and a loop
+without them never stops early. The built-in "Fix until tests pass" stops on 127 and 126:
+
+```yaml
+    stop_conditions:
+      any:
+        - { step: run_tests, field: exit_code, operator: equals, expected: "127" }
+        - { step: run_tests, field: exit_code, operator: equals, expected: "126" }
+```
+
+The run view shows them under the loop as **Stop when**, and the workflow editor's loop inspector
+edits them under **Stop early when**.
+
+The loop's steps can read the attempt's number, `{{ loop.attempt }}`,
 and the previous attempt's outputs, `{{ loop.previous.<id>.output }}`, which an agent step also gets
 in its prompt, unless `pass_previous_outputs` is `false`. `discard_file_changes: true` undoes an
 attempt's changes to tracked files before the next one starts, in a run's own worktree only; in the
@@ -214,7 +236,7 @@ before each attempt after the first, which its run view and the step's inspector
 of an attempt, even after Bruk restarted, starts it without waiting again. A loop that runs out of
 attempts fails ("loop 'Fix until tests pass' exhausted 5 attempts"), and that failure goes to its
 `on_failure:` (see below), or fails the run. A `fixed_count` loop never runs out of attempts, so
-Validate warns that its `on_failure:` steps never run.
+unless it has `stop_conditions`, Validate warns that its `on_failure:` steps never run.
 
 ### Approval gates
 

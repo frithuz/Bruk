@@ -27,6 +27,12 @@ steps:
         field: exit_code
         operator: equals
         expected: "0"
+    # A test command the shell can't find (127) or can't run (126) fails the same way every
+    # attempt: stop at once rather than spend the rest of them (BRUK-226).
+    stop_conditions:
+      any:
+        - { step: run_tests, field: exit_code, operator: equals, expected: "127" }
+        - { step: run_tests, field: exit_code, operator: equals, expected: "126" }
     steps:
       - kind: agent_task
         id: implement
@@ -41,11 +47,12 @@ steps:
         id: run_tests
         name: Run tests
         command: "{{ inputs.test_command }}"
-    # Once the loop runs out of attempts, report the latest test output on the issue, and fail.
+    # Once the loop runs out of attempts, or stops, report the latest test output on the issue,
+    # and fail.
     on_failure:
       steps:
         - kind: comment_on_issue
           id: report_failure
           name: Report failure
-          body: "Automated fix exhausted max attempts. Latest test output:\n\n{{ steps.run_tests.stderr }}"
+          body: "Automated fix stopped without passing tests. Latest test output:\n\n{{ steps.run_tests.stderr }}"
       then: fail

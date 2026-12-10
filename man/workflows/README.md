@@ -106,7 +106,8 @@ A run's view draws its workflow left to right, as it was when the run started, w
 over it. Each step's card says how the step went (done, running, waiting or failed) and selects it
 for the inspector; a step the run hasn't come to shows as **Queued**, with nothing to select. A loop
 is a box around its steps that says how many attempts it has ("Up to 5 attempts", or "Attempt 2 of
-5" once it starts) and when an attempt passes (**Exit when**). It shows its latest attempt, or the
+5" once it starts), when an attempt passes (**Exit when**) and, for a loop with `stop_conditions`,
+when a failed attempt stops it at once (**Stop when**). It shows its latest attempt, or the
 attempt of the step you selected; the numbered buttons beside it pick another attempt, selecting
 the selected step's run in it, or else its first step. A composite step is a box around its steps
 too. A branch is a box with a row for each of its cases, each saying when the branch takes it, and
@@ -344,7 +345,8 @@ A failed step fails the run, unless an `on_failure:` takes the failure: the step
 a composite, loop, branch or parallel block around it. Its steps run, and then the run goes on after what failed
 (`then: continue`) or the failure goes on outwards (`then: fail`), to the next `on_failure:` or
 the run's end. Inside a loop, a failed step doesn't stop the attempt, and the loop's exit conditions
-judge it; a loop that runs out of attempts fails. A step that fails in a branch's case fails the
+judge it; a loop that runs out of attempts fails, as does one whose `stop_conditions` hold once an
+attempt fails. A step that fails in a branch's case fails the
 branch, and directly in a loop the attempt goes on after it; to cut an attempt short, put its later
 steps in a branch on the failed step's `status`. See
 [When a step fails](../projects/definitions.md#when-a-step-fails).

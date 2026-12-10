@@ -315,8 +315,9 @@ impl<'c> Compiler<'c> {
         self.path.pop();
         self.region = outer;
 
-        // A loop of a fixed count passes at its last attempt: it never runs out.
-        let runs_out = lp.repeat != LoopRepeatMode::FixedCount;
+        // A loop of a fixed count passes at its last attempt: it never runs out, but its stop
+        // conditions can still fail it (BRUK-226).
+        let runs_out = lp.repeat != LoopRepeatMode::FixedCount || !lp.stop_conditions.is_empty();
         let fragment = Fragment {
             first: body.first.or(Some(check)),
             exits: vec![(check, EdgeKind::LoopExit)],

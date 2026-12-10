@@ -29,8 +29,8 @@ use factory_types::{
 };
 use factory_workflows::{
     definitions::{
-        BrukCatalog, ConditionDef, DefinitionOrigin, FailureHandlerDef, HandlerThen, LoopNodeDef,
-        ModuleStepDef, ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
+        BrukCatalog, CaseWhen, ConditionDef, DefinitionOrigin, FailureHandlerDef, HandlerThen,
+        LoopNodeDef, ModuleStepDef, ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
     },
     workflow_run::{
         RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone, WorkflowRunViewData,
@@ -531,6 +531,7 @@ fn a_failed_module_step_fails_the_run_unless_a_loop_around_it_decides() {
         wait_between: LoopWaitBetween::None,
         pass_previous_outputs: false,
         discard_file_changes: false,
+        stop_conditions: CaseWhen::default(),
         exit_conditions: vec![ConditionDef {
             step: "notify".to_owned(),
             field: ExitField::ExitCode,

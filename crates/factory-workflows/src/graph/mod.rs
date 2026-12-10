@@ -191,10 +191,11 @@ pub enum EdgeKind {
     /// last step of an `on_failure:` handler, where the run goes once the handler is done: after
     /// what it handles (`then: continue`), or on with the failure (`then: fail`).
     Next,
-    /// Where a step's failure goes, or a loop's once it runs out of attempts (BRUK-170): the first
-    /// step of the nearest `on_failure:` handler outwards; directly in a loop, what comes after
-    /// the step or block in the attempt, which goes on; with neither, the run's failed end. A
-    /// `fail` step has only this way on, and a loop that never runs out (`fixed_count`) none.
+    /// Where a step's failure goes, or a loop's once it runs out of attempts or stops (BRUK-170,
+    /// BRUK-226): the first step of the nearest `on_failure:` handler outwards; directly in a
+    /// loop, what comes after the step or block in the attempt, which goes on; with neither, the
+    /// run's failed end. A `fail` step has only this way on, and a loop that never runs out
+    /// (`fixed_count`) and has no `stop_conditions:` none.
     Failure,
     /// From a loop's check back to its first step, for its next attempt. A loop of one attempt
     /// has none.

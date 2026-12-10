@@ -768,6 +768,34 @@ fn diagram_block(
                 ),
         );
     }
+    if let BlockKind::Loop {
+        stops_when: Some(stops_when),
+        ..
+    } = &block.kind
+    {
+        frame = frame.child(
+            view()
+                .test_id("wf-run-loop-stop-when")
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(12.0))
+                .pb(px(10.0))
+                .child(icons::stop_square(palette::pill_error_text()))
+                .child(
+                    text("Stop when")
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::pill_error_text()),
+                )
+                .child(
+                    text(stops_when.clone())
+                        .app_class("font-mono")
+                        .text_size(px(11.0))
+                        .text_color(palette::text_secondary()),
+                ),
+        );
+    }
     if !block.pick.is_empty() {
         frame = frame.child(view().mx(px(12.0)).mb(px(12.0)).child(pick_handler(
             run,
@@ -786,6 +814,10 @@ fn diagram_block(
     }
     if let Some(handler) = &block.on_failure {
         let when = match block.kind {
+            BlockKind::Loop {
+                stops_when: Some(_),
+                ..
+            } => "If out of attempts or stopped",
             BlockKind::Loop { .. } => "If out of attempts",
             BlockKind::Composite { .. } | BlockKind::Branch { .. } | BlockKind::Parallel { .. } => {
                 "If it fails"

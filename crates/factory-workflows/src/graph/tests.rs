@@ -724,6 +724,20 @@ steps:
             "step 'Rescue' never runs: loop 'Lp' repeats a fixed number of times, so it never runs out of attempts"
         ]
     );
+
+    // With stop conditions, it can fail all the same, and its handler runs then (BRUK-226).
+    let (stopping, problems) = loop_edges(&format!(
+        "    repeat: fixed_count
+    stop_conditions:
+      - {{ step: work, field: exit_code, operator: equals, expected: \"127\" }}
+{}",
+        handler("")
+    ));
+    assert!(
+        stopping.contains(&"lp -Failure-> rescue".to_owned()),
+        "{stopping:?}"
+    );
+    assert_eq!(problems, Vec::<String>::new());
 }
 
 /// A failure goes to the nearest `on_failure:` outwards (BRUK-170): a step's own, then its
@@ -1095,8 +1109,8 @@ steps:
 }
 
 /// The diagram's items, each as one line: a step by its path, a block as `[kind path: …]` with
-/// its rows and a loop's `passes when`, a parallel block with its `on_merge_conflict:`, and each
-/// with its `on_failure:`.
+/// its rows and a loop's `passes when` (and `stops when`, with one), a parallel block with its
+/// `on_merge_conflict:`, and each with its `on_failure:`.
 fn draw(items: &[DiagramItem]) -> Vec<String> {
     items
         .iter()
@@ -1116,11 +1130,16 @@ fn draw(items: &[DiagramItem]) -> Vec<String> {
                     BlockKind::Loop {
                         max_attempts,
                         passes_when,
+                        stops_when,
                         ..
                     } => format!(
-                        "[loop {} max {max_attempts}, passes when {}: {}",
+                        "[loop {} max {max_attempts}, passes when {}{}: {}",
                         block.path,
                         passes_when.as_deref().unwrap_or("-"),
+                        stops_when
+                            .as_deref()
+                            .map(|stops| format!(", stops when {stops}"))
+                            .unwrap_or_default(),
                         rows.join(" | ")
                     ),
                     BlockKind::Composite { uses } => {
@@ -1206,7 +1225,8 @@ fn the_fix_issue_workflow_draws_its_composite_and_loops_as_blocks() {
         [
             "read_plan",
             "[composite fix_loop uses fix-until-tests-pass: [loop fix_loop/fix_loop max 5, passes \
-             when steps.run_tests.exit_code = 0: fix_loop/fix_loop/implement, \
+             when steps.run_tests.exit_code = 0, stops when steps.run_tests.exit_code = 127 || \
+             steps.run_tests.exit_code = 126: fix_loop/fix_loop/implement, \
              fix_loop/fix_loop/run_tests; on failure fix_loop/report_failure then Fail]]",
             "[loop review_loop max 3, passes when steps.review_gate.choice = approve: \
              review_loop/polish, review_loop/review_gate; on failure report_review then Fail]",
@@ -1296,6 +1316,78 @@ steps:
              Continue]",
             "[loop give_up max 3, passes when its last step succeeds: give_up/once]",
             "[loop thrice max 3, passes when -: thrice/again]",
+        ]
+    );
+}
+
+/// A loop's stop conditions read only its own steps, as its exit conditions do (BRUK-226): one on
+/// a step outside it reads nothing.
+#[test]
+fn a_stop_condition_on_a_step_outside_its_loop_reads_nothing() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - { kind: shell_command, id: setup, name: Setup, command: \"true\" }
+  - kind: loop
+    id: fix
+    name: Fix
+    stop_conditions:
+      any:
+        - { step: test, field: exit_code, operator: equals, expected: \"127\" }
+        - { step: setup, field: exit_code, operator: equals, expected: \"1\" }
+    steps:
+      - { kind: shell_command, id: test, name: Test, command: cargo test }
+",
+        &[],
+    );
+    assert_eq!(
+        messages(&graph),
+        [
+            "loop 'Fix' has a condition on 'setup', which isn't one of its steps, so it reads nothing"
+        ]
+    );
+}
+
+/// A loop's block says when a failed attempt stops it at once (BRUK-226): its stop conditions
+/// joined with `||` under `any`, with `&&` as a list; nothing without them.
+#[test]
+fn a_loops_block_says_when_a_failed_attempt_stops_it() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    exit_conditions:
+      - { step: test, field: exit_code, operator: equals, expected: \"0\" }
+    stop_conditions:
+      any:
+        - { step: test, field: exit_code, operator: equals, expected: \"127\" }
+        - { step: test, field: exit_code, operator: equals, expected: \"126\" }
+    steps:
+      - { kind: shell_command, id: test, name: Test, command: cargo test }
+  - kind: loop
+    id: thrice
+    name: Thrice
+    repeat: fixed_count
+    max_attempts: 3
+    stop_conditions:
+      - { step: again, field: exit_code, operator: equals, expected: \"127\" }
+      - { step: again, field: stderr, operator: contains, expected: fatal }
+    steps:
+      - { kind: shell_command, id: again, name: Again, command: \"true\" }
+",
+        &[],
+    );
+    assert_eq!(
+        draw(&graph.diagram().items),
+        [
+            "[loop fix max 3, passes when steps.test.exit_code = 0, stops when \
+             steps.test.exit_code = 127 || steps.test.exit_code = 126: fix/test]",
+            "[loop thrice max 3, passes when -, stops when steps.again.exit_code = 127 && \
+             steps.again.stderr ~ fatal: thrice/again]",
         ]
     );
 }

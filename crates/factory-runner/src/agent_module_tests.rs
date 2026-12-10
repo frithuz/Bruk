@@ -36,9 +36,9 @@ use factory_types::{
 };
 use factory_workflows::{
     definitions::{
-        AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, CompositeStepDef,
-        ConditionDef, DefinitionOrigin, FailureHandlerDef, LoopNodeDef, ShellCommandStepDef,
-        WorkflowDef, WorkflowNodeDef,
+        AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, CaseWhen,
+        CompositeStepDef, ConditionDef, DefinitionOrigin, FailureHandlerDef, LoopNodeDef,
+        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
     },
     step_context::TemplateContext,
     workflow_run::{
@@ -2271,6 +2271,7 @@ fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
                 wait_between: LoopWaitBetween::None,
                 pass_previous_outputs: true,
                 discard_file_changes: false,
+                stop_conditions: CaseWhen::default(),
                 exit_conditions: vec![ConditionDef {
                     step: "check".to_owned(),
                     field: ExitField::ExitCode,
@@ -2954,6 +2955,7 @@ fn a_run_holds_for_a_loops_on_failure_agent_only_once_it_goes_to_its_on_failure_
             wait_between: LoopWaitBetween::None,
             pass_previous_outputs: false,
             discard_file_changes: false,
+            stop_conditions: CaseWhen::default(),
             exit_conditions: Vec::new(),
             steps: vec![shell("test", "echo tested >> tested.txt; exit 1")],
             on_failure: Some(FailureHandlerDef {
@@ -3276,6 +3278,7 @@ fn a_run_stopped_inside_a_loop_goes_on_in_the_same_attempt() {
         wait_between: LoopWaitBetween::None,
         pass_previous_outputs: false,
         discard_file_changes: false,
+        stop_conditions: CaseWhen::default(),
         exit_conditions: Vec::new(),
         steps: vec![
             shell("count", "echo x >> count.txt"),
@@ -3430,6 +3433,7 @@ fn a_run_held_during_a_loops_wait_goes_straight_to_the_next_attempt_after_a_rest
         wait_between: LoopWaitBetween::FiveSeconds,
         pass_previous_outputs: false,
         discard_file_changes: false,
+        stop_conditions: CaseWhen::default(),
         exit_conditions: Vec::new(),
         steps: vec![agent_step("work", None, "Attempt {{ loop.attempt }}", &[])],
         on_failure: None,

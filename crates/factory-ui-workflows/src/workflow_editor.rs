@@ -1580,28 +1580,55 @@ fn loop_container_card(
                 .border_color(palette::editor_loop_divider())
                 .px(px(14.0))
                 .py(px(10.0))
-                .child(
-                    view().w_full().gap(px(5.0)).child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.5))
-                            .child(icons::check(palette::success_text()))
-                            .child(
-                                text("Exit when")
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::success_text()),
-                            )
-                            .child(
-                                text(block.exit_expression())
-                                    .app_class("font-mono")
-                                    .text_size(px(11.5))
-                                    .text_color(palette::text_secondary()),
-                            ),
-                    ),
-                ),
+                .child(loop_footer_rows(block)),
         )
+}
+
+/// What a loop's card says under its steps: when an attempt passes, and when a failed one stops
+/// the loop at once, when it can (BRUK-226).
+fn loop_footer_rows(block: &EditorLoopBlock) -> impl IntoElement {
+    let mut rows = view().w_full().gap(px(5.0)).child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.5))
+            .child(icons::check(palette::success_text()))
+            .child(
+                text("Exit when")
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::success_text()),
+            )
+            .child(
+                text(block.exit_expression())
+                    .app_class("font-mono")
+                    .text_size(px(11.5))
+                    .text_color(palette::text_secondary()),
+            ),
+    );
+    if let Some(stops_when) = block.stop_expression() {
+        rows = rows.child(
+            view()
+                .test_id("wfe-loop-stop-when")
+                .flex_row()
+                .items_center()
+                .gap(px(6.5))
+                .child(icons::stop_square(palette::pill_error_text()))
+                .child(
+                    text("Stop when")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::pill_error_text()),
+                )
+                .child(
+                    text(stops_when)
+                        .app_class("font-mono")
+                        .text_size(px(11.5))
+                        .text_color(palette::text_secondary()),
+                ),
+        );
+    }
+    rows
 }
 
 /// A branch on the canvas (BRUK-173): its name over its cases side by side, each saying when the
@@ -1950,6 +1977,7 @@ fn loop_inspector(loop_id: &str) -> impl IntoElement {
     let id_repeat = loop_id.to_owned();
     let id_conds = loop_id.to_owned();
     let id_add_cond = loop_id.to_owned();
+    let id_stop = loop_id.to_owned();
     let id_max_val = loop_id.to_owned();
     let id_max_chg = loop_id.to_owned();
     let id_wait = loop_id.to_owned();
@@ -2020,6 +2048,8 @@ fn loop_inspector(loop_id: &str) -> impl IntoElement {
                 .child(loop_repeat_section(id_repeat))
                 // Exit when condition builder
                 .child(loop_exit_when_section(id_conds, id_add_cond))
+                // Stop early when condition builder (BRUK-226)
+                .child(loop_stop_when_section(id_stop))
                 // Max attempts + Wait between (2-column)
                 .child(
                     view()
@@ -2158,11 +2188,91 @@ fn loop_exit_when_section(loop_id: String, loop_id_add: String) -> impl IntoElem
         )
 }
 
-/// Whose conditions a condition row edits: a loop's exit conditions, or those of a branch's
-/// cases (BRUK-173), which read the steps before the branch.
+/// The loop's stop conditions (BRUK-226): once an attempt fails, these end the loop at once as
+/// failed. It can have none.
+fn loop_stop_when_section(loop_id: String) -> impl IntoElement {
+    let host = CondHost::LoopStop(loop_id.clone());
+    let host_ids = host.clone();
+    let condition_ids = computed(move || host_ids.condition_ids(None));
+    let id_holds = loop_id.clone();
+    let id_add = loop_id;
+
+    view()
+        .gap(px(8.0))
+        .child(inspector_field_label("Stop early when"))
+        .child(dynamic(move || {
+            let ids = condition_ids.get();
+            let mut section = view().gap(px(7.0));
+            // Whether all or any must hold only matters with more than one.
+            if ids.len() > 1 {
+                section = section.child(loop_stop_holds(&id_holds));
+            }
+            for (idx, cond_id) in ids.into_iter().enumerate() {
+                section = section.child(exit_condition_row(
+                    host.clone(),
+                    cond_id,
+                    idx.to_string(),
+                    true,
+                ));
+            }
+            section
+        }))
+        .child(
+            button()
+                .test_id("wfe-stop-add-condition")
+                .accessibility_label("Add stop condition")
+                .on_press(move || store::add_workflow_editor_stop_condition(&id_add))
+                .py(px(2.0))
+                .hover(|s| s.opacity(0.8))
+                .active(|s| s.opacity(0.65))
+                .child(
+                    text("+ Add stop condition")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::link_blue()),
+                ),
+        )
+}
+
+/// Whether all of the loop's stop conditions must hold to stop it, or any one, as a branch's
+/// case says it.
+fn loop_stop_holds(loop_id: &str) -> impl IntoElement {
+    let mut holds = view().flex_row().items_center().gap(px(12.0));
+    for (any, title) in [(false, "All of these hold"), (true, "Any of these holds")] {
+        let id_check = loop_id.to_owned();
+        let id_press = loop_id.to_owned();
+        holds = holds.child(
+            button()
+                .test_id(if any { "wfe-stop-any" } else { "wfe-stop-all" })
+                .accessibility_label(format!("Stop when {}", title.to_lowercase()))
+                .on_press(move || store::set_workflow_editor_loop_stop_any(&id_press, any))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .active(|s| s.opacity(0.8))
+                .child(dynamic(move || {
+                    let selected = store::active_workflow_editor()
+                        .find_loop(&id_check)
+                        .is_some_and(|l| l.stop_any == any);
+                    radio_dot(selected)
+                }))
+                .child(
+                    text(title)
+                        .text_size(px(12.0))
+                        .text_color(palette::text_primary()),
+                ),
+        );
+    }
+    holds
+}
+
+/// Whose conditions a condition row edits: a loop's exit conditions, its stop conditions
+/// (BRUK-226), which read its steps too, or those of a branch's cases (BRUK-173), which read the
+/// steps before the branch.
 #[derive(Clone)]
 enum CondHost {
     Loop(String),
+    LoopStop(String),
     Branch(String),
 }
 
@@ -2172,6 +2282,7 @@ impl CondHost {
         let doc = store::active_workflow_editor();
         let conditions = match self {
             Self::Loop(id) => doc.find_loop(id).map(|l| l.exit_conditions.clone()),
+            Self::LoopStop(id) => doc.find_loop(id).map(|l| l.stop_conditions.clone()),
             Self::Branch(id) => doc
                 .find_branch(id)
                 .and_then(|b| b.cases.get(case.unwrap_or(0)))
@@ -2190,6 +2301,9 @@ impl CondHost {
             Self::Loop(id) => doc
                 .find_loop(id)
                 .and_then(|l| l.exit_conditions.iter().find(|c| c.id == cond_id).cloned()),
+            Self::LoopStop(id) => doc
+                .find_loop(id)
+                .and_then(|l| l.stop_conditions.iter().find(|c| c.id == cond_id).cloned()),
             Self::Branch(id) => doc.find_branch(id).and_then(|b| {
                 b.cases
                     .iter()
@@ -2205,7 +2319,7 @@ impl CondHost {
     fn steps(&self) -> Vec<(String, String)> {
         let doc = store::active_workflow_editor();
         let steps: Vec<&EditorStep> = match self {
-            Self::Loop(id) => doc
+            Self::Loop(id) | Self::LoopStop(id) => doc
                 .find_loop(id)
                 .map(|l| l.steps.iter().collect())
                 .unwrap_or_default(),
@@ -2254,6 +2368,9 @@ impl CondHost {
             Self::Loop(id) => store::update_workflow_editor_exit_condition(
                 id, cond_id, step_id, field, operator, expected,
             ),
+            Self::LoopStop(id) => store::update_workflow_editor_stop_condition(
+                id, cond_id, step_id, field, operator, expected,
+            ),
             Self::Branch(id) => store::update_workflow_editor_branch_condition(
                 id, cond_id, step_id, field, operator, expected,
             ),
@@ -2263,6 +2380,7 @@ impl CondHost {
     fn remove(&self, cond_id: &str) {
         match self {
             Self::Loop(id) => store::remove_workflow_editor_exit_condition(id, cond_id),
+            Self::LoopStop(id) => store::remove_workflow_editor_stop_condition(id, cond_id),
             Self::Branch(id) => store::remove_workflow_editor_branch_condition(id, cond_id),
         }
     }
@@ -2271,6 +2389,7 @@ impl CondHost {
     fn label(&self, part: &str) -> String {
         match self {
             Self::Loop(_) => format!("Exit condition {part}"),
+            Self::LoopStop(_) => format!("Stop condition {part}"),
             Self::Branch(_) => format!("Case condition {part}"),
         }
     }
@@ -2279,6 +2398,7 @@ impl CondHost {
     fn test_prefix(&self) -> &'static str {
         match self {
             Self::Loop(_) => "wfe-exit",
+            Self::LoopStop(_) => "wfe-stop",
             Self::Branch(_) => "wfe-case-cond",
         }
     }

@@ -42,7 +42,7 @@ use std::collections::BTreeMap;
 use factory_types::{ExitOperator, LoopRepeatMode};
 use factory_workflows::{
     definitions::{
-        ConditionDef, ELSE_CASE, JoinMode, LaneFailure, LoopNodeDef, ParallelNodeDef,
+        CaseWhen, ConditionDef, ELSE_CASE, JoinMode, LaneFailure, LoopNodeDef, ParallelNodeDef,
         WorkflowNodeDef,
     },
     graph::{
@@ -990,6 +990,9 @@ enum Judged {
     Again(u32),
     /// The attempt didn't pass, and it was the loop's last.
     OutOfAttempts,
+    /// The attempt didn't pass, and the loop's stop conditions held (BRUK-226): it fails at
+    /// once, at this attempt, for `reason`, the conditions that held as a diagram says them.
+    Stopped { attempt: u32, reason: String },
 }
 
 /// One move of a run's position through the graph, with the loop attempts it begins and what it
@@ -1289,6 +1292,11 @@ impl<'g> Mover<'g> {
                 Judged::OutOfAttempts => {
                     let lp = loop_def(graph, region);
                     self.failure = Some(Failure::new(&lp.name, loop_exhausted(lp)));
+                    edge(EdgeKind::Failure).unwrap_or(EdgeTarget::End(RunEnd::Failed))
+                }
+                Judged::Stopped { attempt, reason } => {
+                    let lp = loop_def(graph, region);
+                    self.failure = Some(Failure::new(&lp.name, loop_stopped(lp, attempt, &reason)));
                     edge(EdgeKind::Failure).unwrap_or(EdgeTarget::End(RunEnd::Failed))
                 }
             };
@@ -1673,7 +1681,9 @@ impl<'g> Mover<'g> {
     }
 
     /// Judges the attempt the loop of `region` is at, once its last step is done: by its exit
-    /// conditions, or its last step's exit code; a loop of a fixed count passes at its last.
+    /// conditions, or its last step's exit code; a loop of a fixed count passes at its last. An
+    /// attempt that doesn't pass stops the loop at once when its stop conditions hold (BRUK-226),
+    /// whatever its repeat mode, and even at its last attempt.
     fn judge(&mut self, region: RegionId) -> Judged {
         let lp = loop_def(self.graph, region);
         let max_attempts = lp.max_attempts.max(1);
@@ -1697,10 +1707,21 @@ impl<'g> Mover<'g> {
             .scopes
             .last_mut()
             .expect("a position always has the workflow's own scope");
+        let stop_reason = if passed || lp.stop_conditions.is_empty() {
+            None
+        } else {
+            stop_reason(&lp.stop_conditions, &attempt.outputs)
+        };
         if passed {
             scope.loop_attempt = None;
             scope.loop_previous.clear();
             Judged::Passed
+        } else if let Some(reason) = stop_reason {
+            scope.loop_attempt = None;
+            Judged::Stopped {
+                attempt: attempt.attempt,
+                reason,
+            }
         } else if attempt.attempt < max_attempts {
             let outputs = std::mem::take(&mut attempt.outputs);
             if lp.pass_previous_outputs {
@@ -1731,6 +1752,37 @@ fn loop_exhausted(lp: &LoopNodeDef) -> RunnerError {
         lp.name,
         lp.max_attempts.max(1)
     ))
+}
+
+/// Why a run fails when its loop `lp` stopped at `attempt` because its stop conditions held, as
+/// `reason` says them (BRUK-226).
+fn loop_stopped(lp: &LoopNodeDef, attempt: u32, reason: &str) -> RunnerError {
+    RunnerError::Process(format!(
+        "loop '{}' stopped after attempt {attempt}: {reason}",
+        lp.name
+    ))
+}
+
+/// Why `stop` stops a loop whose attempt gave `outputs`, as a diagram says conditions: the first
+/// that holds, when one is enough, or all of them; `None` when it doesn't hold. With none, it
+/// holds, so the caller checks [`CaseWhen::is_empty`] first.
+fn stop_reason(stop: &CaseWhen, outputs: &BTreeMap<String, String>) -> Option<String> {
+    match stop {
+        CaseWhen::Any(conditions) => conditions
+            .iter()
+            .find(|cond| condition_holds(cond, outputs))
+            .map(ConditionDef::text),
+        CaseWhen::All(conditions) => conditions
+            .iter()
+            .all(|cond| condition_holds(cond, outputs))
+            .then(|| {
+                conditions
+                    .iter()
+                    .map(ConditionDef::text)
+                    .collect::<Vec<_>>()
+                    .join(" && ")
+            }),
+    }
 }
 
 /// What `err` says went wrong, without the "process execution failed" every process error's

@@ -4588,10 +4588,11 @@ mod tests {
         EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, SecretSource, SecretState,
         SecretStore, SecretsMetadataSnapshot,
     };
-    use factory_types::{LoopRepeatMode, LoopWaitBetween};
+    use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
     use factory_workflows::definitions::{
-        ApprovalGateStepDef, CommentOnIssueStepDef, CompositeStepDef, FailStepDef,
-        FailureHandlerDef, OpenPullRequestStepDef, SetIssueStatusStepDef, ShellCommandStepDef,
+        ApprovalGateStepDef, CaseWhen, CommentOnIssueStepDef, CompositeStepDef, ConditionDef,
+        FailStepDef, FailureHandlerDef, OpenPullRequestStepDef, SetIssueStatusStepDef,
+        ShellCommandStepDef,
     };
     use factory_workflows::graph::{
         BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, HandlerThen,
@@ -4833,6 +4834,7 @@ mod tests {
                             repeat: LoopRepeatMode::UntilCheckPasses,
                             max_attempts: 3,
                             passes_when: Some("its last step succeeds".to_owned()),
+                            stops_when: None,
                         },
                         rows: vec![vec![DiagramItem::Step(DiagramStep {
                             path: path("again/review"),
@@ -5560,6 +5562,7 @@ mod tests {
                     wait_between: LoopWaitBetween::None,
                     pass_previous_outputs: true,
                     discard_file_changes: false,
+                    stop_conditions: CaseWhen::default(),
                     exit_conditions: vec![ConditionDef {
                         step: "decide".to_owned(),
                         field: ExitField::Choice,
@@ -5663,6 +5666,7 @@ mod tests {
                     wait_between: LoopWaitBetween::None,
                     pass_previous_outputs: true,
                     discard_file_changes: false,
+                    stop_conditions: CaseWhen::default(),
                     exit_conditions: Vec::new(),
                     steps: vec![
                         WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
@@ -6701,6 +6705,7 @@ mod tests {
             wait_between: LoopWaitBetween::None,
             pass_previous_outputs: false,
             discard_file_changes: true,
+            stop_conditions: CaseWhen::default(),
             exit_conditions: Vec::new(),
             steps: vec![shell_step(
                 "edit",
@@ -6800,6 +6805,7 @@ mod tests {
             wait_between,
             pass_previous_outputs: false,
             discard_file_changes: false,
+            stop_conditions: CaseWhen::default(),
             exit_conditions: Vec::new(),
             steps: vec![shell_step(
                 "check",
@@ -7016,6 +7022,7 @@ mod tests {
                 wait_between: LoopWaitBetween::None,
                 pass_previous_outputs: false,
                 discard_file_changes: false,
+                stop_conditions: CaseWhen::default(),
                 exit_conditions: Vec::new(),
                 steps: vec![shell_step("check", "exit 1")],
                 on_failure: Some(FailureHandlerDef {
@@ -7421,6 +7428,97 @@ mod tests {
         let rebuilt = run_view_from_history("repo", "Fix", 1, &events);
         assert_eq!(rebuilt.diagram, diagram);
         assert_eq!(shown(&rebuilt, 4), shown(&view, 4));
+    }
+
+    /// A loop shaped like the built-in "Fix until tests pass" whose test command isn't there
+    /// stops after its first attempt rather than spending all of them: its `on_failure:` step
+    /// comments on the issue, and the run fails saying which stop condition held (BRUK-226).
+    #[test]
+    fn a_loop_whose_test_command_is_not_found_stops_after_its_first_attempt() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let exit_code_is = |code: &str| ConditionDef {
+            step: "run_tests".to_owned(),
+            field: ExitField::ExitCode,
+            operator: ExitOperator::Equals,
+            expected: code.to_owned(),
+        };
+        let nodes = vec![
+            WorkflowNodeDef::Loop(LoopNodeDef {
+                id: "fix".to_owned(),
+                name: "Fix".to_owned(),
+                repeat: LoopRepeatMode::UntilCheckPasses,
+                max_attempts: 5,
+                wait_between: LoopWaitBetween::None,
+                pass_previous_outputs: true,
+                discard_file_changes: false,
+                exit_conditions: vec![exit_code_is("0")],
+                stop_conditions: CaseWhen::Any(vec![exit_code_is("127"), exit_code_is("126")]),
+                steps: vec![
+                    shell_step("implement", "echo implementing"),
+                    shell_step("run_tests", "definitely-not-a-command-bruk226"),
+                ],
+                on_failure: Some(FailureHandlerDef {
+                    steps: vec![report_failure_step()],
+                    then: None,
+                }),
+            }),
+            shell_step("after", "echo after > after.txt"),
+        ];
+        let mut req = tool_only_request(&repo, nodes, temp.path().join("rt"));
+        let issues = fake_issues(None, None);
+        let _host = with_issue_source(&mut req, temp.path(), Arc::clone(&issues));
+
+        let events = run_to_end(req);
+
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        let error = run_error(&events).unwrap_or_default();
+        assert!(
+            error
+                .starts_with("loop 'Fix' stopped after attempt 1: steps.run_tests.exit_code = 127"),
+            "{error}"
+        );
+        // One attempt's two steps, then the on_failure step, and nothing after it.
+        assert_eq!(steps_started(&events), 3, "{events:#?}");
+        assert_eq!(
+            *issues.calls.lock().unwrap(),
+            ["comment repo#7: Out of attempts"]
+        );
+        assert!(
+            !events.iter().any(
+                |e| matches!(e, RunnerEvent::StepStarted { step_id, .. } if step_id == "after")
+            ),
+            "the step after the loop ran"
+        );
+    }
+
+    /// The built-in "Fix until tests pass" stops at once when its test command isn't found (127)
+    /// or can't run (126) (BRUK-226).
+    #[test]
+    fn the_builtin_fix_until_tests_pass_stops_when_its_test_command_cannot_run() {
+        let temp = TempDir::new().unwrap();
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        let composite = catalog
+            .resolve_composite("fix-until-tests-pass")
+            .expect("the built-in composite loads");
+        let Some(WorkflowNodeDef::Loop(lp)) = composite.nodes.first() else {
+            panic!("its first step is a loop: {:?}", composite.nodes);
+        };
+        assert!(lp.stop_conditions.is_any());
+        let stops: Vec<String> = lp
+            .stop_conditions
+            .conditions()
+            .iter()
+            .map(ConditionDef::text)
+            .collect();
+        assert_eq!(
+            stops,
+            [
+                "steps.run_tests.exit_code = 127",
+                "steps.run_tests.exit_code = 126"
+            ]
+        );
     }
 
     /// An `on_failure:` step that fails goes on outwards: the run fails, and its error names both
@@ -7929,6 +8027,7 @@ mod tests {
             wait_between: LoopWaitBetween::None,
             pass_previous_outputs: true,
             discard_file_changes: false,
+            stop_conditions: CaseWhen::default(),
             exit_conditions: Vec::new(),
             steps: vec![shell_step("/../worktree", "true")],
             on_failure: None,

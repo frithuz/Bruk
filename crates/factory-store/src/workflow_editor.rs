@@ -597,6 +597,32 @@ pub fn update_workflow_editor_exit_condition(
     });
 }
 
+/// Adds a stop condition to the loop `loop_id` (BRUK-226).
+pub fn add_workflow_editor_stop_condition(loop_id: &str) {
+    change_workflow_editor(|doc| doc.add_loop_stop_condition(loop_id));
+}
+
+pub fn remove_workflow_editor_stop_condition(loop_id: &str, condition_id: &str) {
+    change_workflow_editor(|doc| doc.remove_loop_stop_condition(loop_id, condition_id));
+}
+
+pub fn update_workflow_editor_stop_condition(
+    loop_id: &str,
+    condition_id: &str,
+    step_id: Option<String>,
+    field: Option<ExitField>,
+    operator: Option<ExitOperator>,
+    expected: Option<String>,
+) {
+    change_workflow_editor(|doc| {
+        doc.update_loop_stop_condition(loop_id, condition_id, step_id, field, operator, expected)
+    });
+}
+
+pub fn set_workflow_editor_loop_stop_any(loop_id: &str, any: bool) {
+    change_workflow_editor(|doc| doc.set_loop_stop_any(loop_id, any));
+}
+
 /// Changes the open editor's workflow with `change`.
 fn change_workflow_editor(change: impl FnOnce(&mut WorkflowEditorDocument)) {
     core().with_untracked(|core| {

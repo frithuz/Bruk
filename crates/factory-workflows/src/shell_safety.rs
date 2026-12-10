@@ -257,8 +257,8 @@ mod tests {
 
     use super::*;
     use crate::definitions::{
-        BRUK_CONFIG_DIR, CommentOnIssueStepDef, CompositeStepDef, FailureHandlerDef, LoopNodeDef,
-        ShellCommandStepDef,
+        BRUK_CONFIG_DIR, CaseWhen, CommentOnIssueStepDef, CompositeStepDef, FailureHandlerDef,
+        LoopNodeDef, ShellCommandStepDef,
     };
     use factory_types::{LoopRepeatMode, LoopWaitBetween};
 
@@ -404,6 +404,7 @@ mod tests {
             wait_between: LoopWaitBetween::None,
             pass_previous_outputs: true,
             discard_file_changes: false,
+            stop_conditions: CaseWhen::default(),
             exit_conditions: Vec::new(),
             steps: vec![
                 shell("run", "cargo test"),

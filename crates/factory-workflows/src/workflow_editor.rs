@@ -390,6 +390,13 @@ pub struct EditorLoopBlock {
     pub name: String,
     pub repeat_mode: LoopRepeatMode,
     pub exit_conditions: Vec<LoopExitCondition>,
+    /// Its `stop_conditions:` (BRUK-226): once an attempt fails, these end the loop at once as
+    /// failed. None never stops it.
+    #[serde(default)]
+    pub stop_conditions: Vec<LoopExitCondition>,
+    /// Whether one stop condition holding is enough (`{ any: [ … ] }`), rather than all.
+    #[serde(default)]
+    pub stop_any: bool,
     pub max_attempts: u32,
     pub wait_between: LoopWaitBetween,
     pub pass_previous_outputs: bool,
@@ -412,7 +419,31 @@ impl EditorLoopBlock {
         if self.exit_conditions.is_empty() {
             return "no exit condition configured".to_owned();
         }
-        self.exit_conditions
+        self.conditions_text(&self.exit_conditions, " && ")
+    }
+
+    /// When a failed attempt stops it at once (BRUK-226), as its card says it: its stop
+    /// conditions joined with `&&`, or with `||` when one is enough; `None` with none.
+    pub fn stop_expression(&self) -> Option<String> {
+        if self.stop_conditions.is_empty() {
+            return None;
+        }
+        let joiner = if self.stop_any { " || " } else { " && " };
+        Some(self.conditions_text(&self.stop_conditions, joiner))
+    }
+
+    /// The stop conditions as the workflow it saves to writes them.
+    fn stop_when(&self) -> CaseWhen {
+        let conditions = self.stop_conditions.iter().map(condition_def).collect();
+        if self.stop_any {
+            CaseWhen::Any(conditions)
+        } else {
+            CaseWhen::All(conditions)
+        }
+    }
+
+    fn conditions_text(&self, conditions: &[LoopExitCondition], joiner: &str) -> String {
+        conditions
             .iter()
             .map(|cond| {
                 let step_slug = self
@@ -429,7 +460,14 @@ impl EditorLoopBlock {
                 )
             })
             .collect::<Vec<_>>()
-            .join(" && ")
+            .join(joiner)
+    }
+
+    /// Its exit and stop conditions, to change.
+    fn conditions_mut(&mut self) -> impl Iterator<Item = &mut LoopExitCondition> {
+        self.exit_conditions
+            .iter_mut()
+            .chain(self.stop_conditions.iter_mut())
     }
 }
 
@@ -867,6 +905,8 @@ impl WorkflowEditorDocument {
                         operator: ExitOperator::Equals,
                         expected: "0".to_owned(),
                     }],
+                    stop_conditions: Vec::new(),
+                    stop_any: false,
                     max_attempts: 5,
                     wait_between: LoopWaitBetween::None,
                     pass_previous_outputs: true,
@@ -1060,6 +1100,8 @@ impl WorkflowEditorDocument {
                             operator: ExitOperator::Equals,
                             expected: "0".to_owned(),
                         }],
+                        stop_conditions: Vec::new(),
+                        stop_any: false,
                         max_attempts: 5,
                         wait_between: LoopWaitBetween::None,
                         pass_previous_outputs: true,
@@ -1517,6 +1559,8 @@ impl WorkflowEditorDocument {
                     operator: ExitOperator::Equals,
                     expected: "0".to_owned(),
                 }],
+                stop_conditions: Vec::new(),
+                stop_any: false,
                 max_attempts: 3,
                 wait_between: LoopWaitBetween::None,
                 pass_previous_outputs: true,
@@ -1981,7 +2025,7 @@ impl WorkflowEditorDocument {
                         removed = true;
                         let fallback_step = block.steps.last().map(|s| s.id.clone());
                         if let Some(fallback_id) = fallback_step {
-                            for cond in &mut block.exit_conditions {
+                            for cond in block.conditions_mut() {
                                 if cond.step_id == step_id {
                                     cond.step_id = fallback_id.clone();
                                 }
@@ -2208,7 +2252,7 @@ impl WorkflowEditorDocument {
                 && let Some(block) = self.find_loop_mut(loop_id)
                 && let Some(last) = block.steps.last().map(|step| step.id.clone())
             {
-                for cond in &mut block.exit_conditions {
+                for cond in block.conditions_mut() {
                     if cond.step_id == id {
                         cond.step_id = last.clone();
                     }
@@ -2332,35 +2376,73 @@ impl WorkflowEditorDocument {
                 .exit_conditions
                 .iter_mut()
                 .find(|c| c.id == condition_id)
+            && update_condition(cond, step_id, field, operator, expected)
         {
-            let mut changed = false;
-            if let Some(sid) = step_id
-                && cond.step_id != sid
-            {
-                cond.step_id = sid;
-                changed = true;
-            }
-            if let Some(f) = field
-                && cond.field != f
-            {
-                cond.field = f;
-                changed = true;
-            }
-            if let Some(op) = operator
-                && cond.operator != op
-            {
-                cond.operator = op;
-                changed = true;
-            }
-            if let Some(exp) = expected
-                && cond.expected != exp
-            {
-                cond.expected = exp;
-                changed = true;
-            }
-            if changed {
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Adds a stop condition to the loop `loop_id` (BRUK-226): its last step's exit code being
+    /// 127, the shell's "command not found".
+    pub fn add_loop_stop_condition(&mut self, loop_id: &str) {
+        let next_id = self.next_id_counter;
+        self.next_id_counter += 1;
+        if let Some(block) = self.find_loop_mut(loop_id) {
+            let default_step_id = block
+                .steps
+                .last()
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| "step-1".to_owned());
+            block.stop_conditions.push(LoopExitCondition {
+                id: format!("stop-{next_id}"),
+                step_id: default_step_id,
+                field: ExitField::ExitCode,
+                operator: ExitOperator::Equals,
+                expected: "127".to_owned(),
+            });
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Removes a stop condition of the loop `loop_id`; unlike its exit conditions, it can be left
+    /// with none, when nothing stops it early.
+    pub fn remove_loop_stop_condition(&mut self, loop_id: &str, condition_id: &str) {
+        if let Some(block) = self.find_loop_mut(loop_id) {
+            let before = block.stop_conditions.len();
+            block.stop_conditions.retain(|c| c.id != condition_id);
+            if block.stop_conditions.len() != before {
                 self.has_unsaved_changes = true;
             }
+        }
+    }
+
+    pub fn update_loop_stop_condition(
+        &mut self,
+        loop_id: &str,
+        condition_id: &str,
+        step_id: Option<String>,
+        field: Option<ExitField>,
+        operator: Option<ExitOperator>,
+        expected: Option<String>,
+    ) {
+        if let Some(block) = self.find_loop_mut(loop_id)
+            && let Some(cond) = block
+                .stop_conditions
+                .iter_mut()
+                .find(|c| c.id == condition_id)
+            && update_condition(cond, step_id, field, operator, expected)
+        {
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Has one of the loop's stop conditions holding stop it (`any`), or all of them.
+    pub fn set_loop_stop_any(&mut self, loop_id: &str, any: bool) {
+        if let Some(block) = self.find_loop_mut(loop_id)
+            && block.stop_any != any
+        {
+            block.stop_any = any;
+            self.has_unsaved_changes = true;
         }
     }
 
@@ -2672,6 +2754,13 @@ impl WorkflowEditorDocument {
                         .enumerate()
                         .map(|(idx, cond)| editor_condition(format!("cond-{}", idx + 1), cond))
                         .collect();
+                    let stop_conditions = lp
+                        .stop_conditions
+                        .conditions()
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, cond)| editor_condition(format!("stop-{}", idx + 1), cond))
+                        .collect();
                     if default_selection.is_none() {
                         default_selection = Some(EditorSelection::Loop(lp.id.clone()));
                     }
@@ -2680,6 +2769,8 @@ impl WorkflowEditorDocument {
                         name: lp.name.clone(),
                         repeat_mode: lp.repeat,
                         exit_conditions,
+                        stop_conditions,
+                        stop_any: lp.stop_conditions.is_any(),
                         max_attempts: lp.max_attempts.max(1),
                         wait_between: lp.wait_between,
                         pass_previous_outputs: lp.pass_previous_outputs,
@@ -3485,6 +3576,42 @@ fn editor_condition(id: String, cond: &ConditionDef) -> LoopExitCondition {
     }
 }
 
+/// Sets what of `cond` is given; whether that changed it.
+fn update_condition(
+    cond: &mut LoopExitCondition,
+    step_id: Option<String>,
+    field: Option<ExitField>,
+    operator: Option<ExitOperator>,
+    expected: Option<String>,
+) -> bool {
+    let mut changed = false;
+    if let Some(sid) = step_id
+        && cond.step_id != sid
+    {
+        cond.step_id = sid;
+        changed = true;
+    }
+    if let Some(f) = field
+        && cond.field != f
+    {
+        cond.field = f;
+        changed = true;
+    }
+    if let Some(op) = operator
+        && cond.operator != op
+    {
+        cond.operator = op;
+        changed = true;
+    }
+    if let Some(exp) = expected
+        && cond.expected != exp
+    {
+        cond.expected = exp;
+        changed = true;
+    }
+    changed
+}
+
 /// `cond` as the workflow it saves to writes it.
 fn condition_def(cond: &LoopExitCondition) -> ConditionDef {
     ConditionDef {
@@ -3712,6 +3839,7 @@ fn editor_node_to_workflow_node(node: &EditorNode) -> WorkflowNodeDef {
             pass_previous_outputs: lp.pass_previous_outputs,
             discard_file_changes: lp.discard_file_changes,
             exit_conditions: lp.exit_conditions.iter().map(condition_def).collect(),
+            stop_conditions: lp.stop_when(),
             steps: lp.steps.iter().map(editor_step_to_workflow_node).collect(),
             on_failure: None,
         }),
@@ -4247,6 +4375,133 @@ steps:
             })
             .collect();
         assert_eq!(drawn, ["check", "route: ship | fix | ask", "after"]);
+    }
+
+    /// A loop's `stop_conditions:` (BRUK-226) load into the editor, all or any, and are saved
+    /// again once the loop is edited; its card says when they stop it. They're added, edited and
+    /// removed down to none, unlike its exit conditions.
+    #[test]
+    fn a_loops_stop_conditions_are_kept_and_edited() {
+        let catalog = BrukCatalog::builtin_only();
+        let original = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    exit_conditions:
+      - { step: test, field: exit_code, operator: equals, expected: '0' }
+    stop_conditions:
+      any:
+        - { step: test, field: exit_code, operator: equals, expected: '127' }
+        - { step: test, field: exit_code, operator: equals, expected: '126' }
+    steps:
+      - { kind: shell_command, id: test, name: Test, command: make test }
+  - kind: loop
+    id: poll
+    name: Poll
+    exit_conditions:
+      - { step: check, field: exit_code, operator: equals, expected: '0' }
+    stop_conditions:
+      - { step: check, field: exit_code, operator: equals, expected: '127' }
+      - { step: check, field: stderr, operator: contains, expected: fatal }
+    steps:
+      - { kind: shell_command, id: check, name: Check, command: curl }
+",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .unwrap();
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        assert_eq!(doc.to_workflow_def(), original);
+        let fix = doc.find_loop("fix").unwrap();
+        assert!(fix.stop_any);
+        assert_eq!(
+            fix.stop_conditions
+                .iter()
+                .map(|cond| cond.id.as_str())
+                .collect::<Vec<_>>(),
+            ["stop-1", "stop-2"]
+        );
+        assert_eq!(
+            fix.stop_expression().as_deref(),
+            Some("steps.test.exit_code = 127 || steps.test.exit_code = 126")
+        );
+        let poll = doc.find_loop("poll").unwrap();
+        assert!(!poll.stop_any);
+        assert_eq!(
+            poll.stop_expression().as_deref(),
+            Some("steps.check.exit_code = 127 && steps.check.stderr ~ fatal")
+        );
+
+        // Editing the loops saves them through the editor's model, stop conditions and all.
+        doc.set_loop_name("fix", "Fix it");
+        doc.set_loop_max_attempts("poll", 4);
+        let saved = doc.to_workflow_def();
+        let (WorkflowNodeDef::Loop(fix), WorkflowNodeDef::Loop(was_fix)) =
+            (&saved.nodes[0], &original.nodes[0])
+        else {
+            panic!("fix should stay a loop");
+        };
+        assert_eq!(fix.name, "Fix it");
+        assert_eq!(fix.stop_conditions, was_fix.stop_conditions);
+        let (WorkflowNodeDef::Loop(poll), WorkflowNodeDef::Loop(was_poll)) =
+            (&saved.nodes[1], &original.nodes[1])
+        else {
+            panic!("poll should stay a loop");
+        };
+        assert_eq!(poll.max_attempts, 4);
+        assert_eq!(poll.stop_conditions, was_poll.stop_conditions);
+
+        // Editing them: all rather than any, a condition changed, one removed, one added.
+        doc.set_loop_stop_any("fix", false);
+        doc.update_loop_stop_condition(
+            "fix",
+            "stop-2",
+            None,
+            Some(ExitField::Stdout),
+            Some(ExitOperator::Contains),
+            Some("not found".to_owned()),
+        );
+        doc.remove_loop_stop_condition("poll", "stop-2");
+        doc.remove_loop_stop_condition("poll", "stop-1");
+        assert_eq!(doc.find_loop("poll").unwrap().stop_expression(), None);
+        doc.add_loop_stop_condition("poll");
+        let poll = doc.find_loop("poll").unwrap();
+        assert_eq!(poll.stop_conditions.len(), 1);
+        assert_eq!(
+            poll.stop_expression().as_deref(),
+            Some("steps.check.exit_code = 127")
+        );
+        let saved = doc.to_workflow_def();
+        let WorkflowNodeDef::Loop(fix) = &saved.nodes[0] else {
+            panic!("fix should stay a loop");
+        };
+        assert_eq!(
+            fix.stop_conditions,
+            CaseWhen::All(vec![
+                ConditionDef {
+                    step: "test".to_owned(),
+                    field: ExitField::ExitCode,
+                    operator: ExitOperator::Equals,
+                    expected: "127".to_owned(),
+                },
+                ConditionDef {
+                    step: "test".to_owned(),
+                    field: ExitField::Stdout,
+                    operator: ExitOperator::Contains,
+                    expected: "not found".to_owned(),
+                },
+            ])
+        );
+
+        // A loop left with none saves without them.
+        doc.remove_loop_stop_condition("fix", "stop-1");
+        doc.remove_loop_stop_condition("fix", "stop-2");
+        let yaml = doc.to_workflow_def().to_yaml().unwrap();
+        assert_eq!(yaml.matches("stop_conditions:").count(), 1, "{yaml}");
     }
 
     /// A parallel block's `on_merge_conflict:` steps (BRUK-177) show under it on the editor's

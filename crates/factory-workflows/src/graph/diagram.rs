@@ -174,6 +174,10 @@ pub enum BlockKind {
         /// When an attempt passes, as the diagram says it (`steps.test.exit_code = 0`); `None`
         /// for a loop that repeats a fixed number of times.
         passes_when: Option<String>,
+        /// When a failed attempt stops it at once (BRUK-226), as the diagram says it; `None` for a
+        /// loop with no `stop_conditions:`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stops_when: Option<String>,
     },
     /// A composite step's composite, by the name its step uses.
     Composite { uses: String },
@@ -287,19 +291,21 @@ fn passes_when(lp: &LoopNodeDef) -> Option<String> {
     }
 }
 
+/// When a failed attempt of `lp` stops it at once, as its block says: its stop conditions joined
+/// with `&&`, or with `||` when one is enough; `None` with none.
+fn stops_when(lp: &LoopNodeDef) -> Option<String> {
+    match &lp.stop_conditions {
+        when if when.is_empty() => None,
+        CaseWhen::All(conditions) => Some(conditions_text(conditions, " && ")),
+        CaseWhen::Any(conditions) => Some(conditions_text(conditions, " || ")),
+    }
+}
+
 /// `conditions` as a block says them, joined with `joiner`: `steps.test.exit_code = 0`.
 fn conditions_text(conditions: &[ConditionDef], joiner: &str) -> String {
     conditions
         .iter()
-        .map(|condition| {
-            format!(
-                "steps.{}.{} {} {}",
-                condition.step,
-                condition.field.value(),
-                condition.operator.symbol(),
-                condition.expected
-            )
-        })
+        .map(ConditionDef::text)
         .collect::<Vec<_>>()
         .join(joiner)
 }
@@ -410,6 +416,7 @@ impl Layout<'_> {
                         repeat: def.repeat,
                         max_attempts: def.max_attempts.max(1),
                         passes_when: passes_when(def),
+                        stops_when: stops_when(def),
                     },
                     rows: vec![self.items(&steps)],
                     pick: Vec::new(),

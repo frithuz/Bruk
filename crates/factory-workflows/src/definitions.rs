@@ -819,6 +819,19 @@ pub struct ConditionDef {
     pub expected: String,
 }
 
+impl ConditionDef {
+    /// It as a diagram, the editor and a run's failure say it: `steps.test.exit_code = 0`.
+    pub fn text(&self) -> String {
+        format!(
+            "steps.{}.{} {} {}",
+            self.step,
+            self.field.value(),
+            self.operator.symbol(),
+            self.expected
+        )
+    }
+}
+
 /// When a branch's case holds (BRUK-173): written as a list, when every one of its conditions
 /// does (and always, with none); written `{ any: [ … ] }`, when one of them does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -839,6 +852,12 @@ impl CaseWhen {
         match self {
             Self::All(conditions) | Self::Any(conditions) => conditions,
         }
+    }
+
+    /// Whether it has no conditions. A branch's case with none always holds, but a loop's
+    /// `stop_conditions:` with none never stops it: check this first (BRUK-226).
+    pub fn is_empty(&self) -> bool {
+        self.conditions().is_empty()
     }
 
     /// Whether one condition holding is enough.
@@ -1373,9 +1392,14 @@ pub struct LoopNodeDef {
     pub discard_file_changes: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exit_conditions: Vec<ConditionDef>,
+    /// Conditions that, once an attempt fails, end the loop at once as failed (BRUK-226).
+    /// Written as a branch case's `when:` is; none never stops it.
+    #[serde(default, skip_serializing_if = "CaseWhen::is_empty")]
+    pub stop_conditions: CaseWhen,
     #[serde(default)]
     pub steps: Vec<WorkflowNodeDef>,
-    /// What runs once it fails, out of attempts, and how the run goes on after that (BRUK-170).
+    /// What runs once it fails, out of attempts or stopped, and how the run goes on after that
+    /// (BRUK-170).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<FailureHandlerDef>,
 }
@@ -6400,6 +6424,88 @@ steps:
         }
     }
 
+    /// A loop's `stop_conditions:` (BRUK-226) are written as a case's `when:` is, a list or
+    /// `{ any: [ … ] }`, and survive saving; a loop without them saves without the key, and
+    /// a misspelt key inside them keeps the workflow from loading.
+    #[test]
+    fn a_loops_stop_conditions_load_and_survive_saving() {
+        let raw = "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    stop_conditions:
+      any:
+        - { step: test, field: exit_code, operator: equals, expected: '127' }
+        - { step: test, field: exit_code, operator: equals, expected: '126' }
+    steps:
+      - { kind: shell_command, id: test, name: Test, command: make test }
+  - kind: loop
+    id: poll
+    name: Poll
+    stop_conditions:
+      - { step: check, field: stderr, operator: contains, expected: fatal }
+    steps:
+      - { kind: shell_command, id: check, name: Check, command: curl }
+  - kind: loop
+    id: plain
+    name: Plain
+    steps:
+      - { kind: shell_command, id: once, name: Once, command: 'true' }
+";
+        let workflow =
+            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        let loops: Vec<&LoopNodeDef> = workflow
+            .nodes
+            .iter()
+            .map(|node| match node {
+                WorkflowNodeDef::Loop(lp) => lp,
+                other => panic!("expected a loop, got {other:?}"),
+            })
+            .collect();
+        assert!(loops[0].stop_conditions.is_any());
+        assert_eq!(
+            loops[0]
+                .stop_conditions
+                .conditions()
+                .iter()
+                .map(ConditionDef::text)
+                .collect::<Vec<_>>(),
+            ["steps.test.exit_code = 127", "steps.test.exit_code = 126"]
+        );
+        assert!(!loops[1].stop_conditions.is_any());
+        assert_eq!(loops[1].stop_conditions.conditions().len(), 1);
+        assert!(loops[2].stop_conditions.is_empty());
+
+        let yaml = workflow.to_yaml().unwrap();
+        assert_eq!(yaml.matches("stop_conditions:").count(), 2, "{yaml}");
+        assert_eq!(yaml.matches("any:").count(), 1, "{yaml}");
+        let reparsed =
+            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        assert_eq!(reparsed, workflow);
+
+        let misspelt = "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    stop_conditions:
+      any:
+        - { step: test, field: exit_code, operator: equals, expectd: '127' }
+    steps:
+      - { kind: shell_command, id: test, name: Test, command: make test }
+";
+        assert!(
+            matches!(
+                WorkflowDef::parse_yaml("wf", misspelt, DefinitionOrigin::BuiltIn, "wf.yaml"),
+                Err(CatalogError::YamlParse { .. })
+            ),
+            "{misspelt}"
+        );
+    }
+
     /// A branch needs a case to load as a step a catalog can run.
     #[test]
     fn a_branch_without_cases_is_an_error() {
@@ -7385,7 +7491,7 @@ steps:
             of_wf.iter().map(|d| d.message.clone()).collect::<Vec<_>>(),
             [
                 "Step 'Plan' has `outputs`, which agent steps don't use: read its reply as '{{ steps.plan.output }}'".to_owned(),
-                "Loop 'Retry' has an exit condition on 'plan', which isn't one of its steps, so it reads nothing".to_owned(),
+                "Loop 'Retry' has a condition on 'plan', which isn't one of its steps, so it reads nothing".to_owned(),
                 format!("Step 'Note' reads '{{{{ steps.plan.verdict }}}}', which step 'Plan' doesn't give: {four}"),
                 "Step 'Note' reads '{{ steps.plna.output }}', but no step has the id 'plna'".to_owned(),
                 format!("Step 'Note' reads '{{{{ steps.plan.ouput }}}}', which step 'Plan' doesn't give: {four}"),
