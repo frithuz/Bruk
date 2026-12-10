@@ -20,7 +20,11 @@ use nsh_base::{button, input};
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{
+    icons,
+    long_text::{TextInRow, label_value_row},
+    palette,
+};
 
 const INSPECTOR_WIDTH: f32 = 286.0;
 /// The width of a step's card in the run's diagram.
@@ -2776,6 +2780,7 @@ fn step_inspector_panel() -> impl IntoElement {
             .and_then(|step| step.next_callout.clone())
     });
     view()
+        .test_id("wf-inspector-panel")
         .w(px(INSPECTOR_WIDTH))
         .flex_shrink_0()
         .border_l_1()
@@ -3071,24 +3076,31 @@ fn inspector_inputs_section(step: &RunStepDetail) -> impl IntoElement {
     );
 
     for binding in &step.inputs {
+        // The name and its source share a line when they fit. When they don't, the source takes
+        // the next line, and either one too long for a line of its own wraps inside the sidebar
+        // (BRUK-230), so a short name is never squeezed to make room for a long source.
         section = section.child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap_x(px(8.0))
+                .gap_y(px(2.0))
                 .px(px(9.0))
                 .py(px(5.5))
                 .rounded(px(6.5))
                 .bg(palette::subtle_surface_bg())
                 .child(
                     text(binding.name.clone())
+                        .shrink_and_wrap()
                         .app_class("font-mono")
                         .text_size(px(11.5))
                         .text_color(palette::text_primary()),
                 )
                 .child(
                     text(binding.source.clone())
+                        .shrink_and_wrap()
                         .text_size(px(11.0))
                         .text_color(palette::text_muted()),
                 ),
@@ -3108,6 +3120,10 @@ fn inspector_outputs_section(step: &RunStepDetail) -> impl IntoElement {
         };
         chips = chips.child(
             view()
+                // A chip wider than the sidebar shrinks to a line of its own, and its name wraps
+                // inside it (BRUK-230).
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .px(px(8.0))
                 .py(px(4.0))
                 .rounded(px(6.0))
@@ -3210,26 +3226,10 @@ fn next_callout_card(title: &str, body: &str) -> impl IntoElement {
         )
 }
 
+/// A step inspector row of `label` and its `value`, in the app's monospace font when `monospace`.
+/// A value too long for the room beside the label wraps there, inside the sidebar, instead of
+/// running past its edge (BRUK-230).
 fn inspector_kv_row(label: &'static str, value: String, monospace: bool) -> impl IntoElement {
-    let mut val_el = text(value)
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .tabular_nums()
-        .text_color(palette::text_primary());
-    if monospace {
-        val_el = val_el.app_class("font-mono").text_size(px(11.5));
-    }
-
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            text(label)
-                .flex_shrink_0()
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
-        )
-        .child(val_el)
+    let row = label_value_row(label, text(value));
+    if monospace { row.mono() } else { row }
 }

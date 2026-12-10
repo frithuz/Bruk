@@ -7050,3 +7050,95 @@ fn openrouters_item_about_a_missing_key_shows_in_the_inbox_until_a_key_is_picked
         .unwrap();
     assert!(app.screen().shows("All 0"));
 }
+
+// ---- Long values in the step inspector (BRUK-230) --------------------------------------------
+
+/// A folder whose name makes every path in it long: the repository's, and its runs' checkouts.
+const LONG_FOLDER: &str =
+    "a-folder-whose-long-name-makes-every-path-in-it-too-long-for-the-sidebar";
+
+/// A selector for the text that reads `text` exactly, also one that starts with a slash, such
+/// as a path, which a plain `text:` would take for a regex.
+fn text_reading(text: &str) -> String {
+    let mut pattern = String::new();
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    format!("text:/^{pattern}$/")
+}
+
+/// A step's long Config and Working dir wrap onto more lines beside their labels inside the step
+/// inspector, instead of running past its edge. The labels keep to one line, level with their
+/// values' first lines, and a short value still sits on one line at the right.
+#[test]
+fn a_steps_long_config_and_working_dir_wrap_inside_the_step_inspector() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join(LONG_FOLDER);
+    let db_path = root.join("factory.db");
+    let repo_dir = root.join("long-values");
+    let bruk = repo_dir.join(".agents/bruk");
+    std::fs::create_dir_all(bruk.join("skills")).unwrap();
+    std::fs::create_dir_all(bruk.join("workflows")).unwrap();
+    std::fs::write(
+        bruk.join("skills/keep-each-change-small-and-easy-to-review.md"),
+        "Keep each change small.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bruk.join("workflows/review.yaml"),
+        "id: review\nname: Review\nsteps:\n  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n    prompt: Review it\n    skills: [builtin/minimal-diffs, project/keep-each-change-small-and-easy-to-review]\n",
+    )
+    .unwrap();
+    init_repo(&repo_dir);
+    let mut app = start_with_claude(db_path.clone());
+    link_project(&mut app, "long-values", &repo_dir);
+
+    start_run(&mut app, "review");
+    app.wait_for_within("Completed 'Review' (1 step)", WAIT)
+        .unwrap();
+    let step = saved_run(&db_path, 1).view.steps.remove(0);
+    let (config, working_dir) = (step.agent.config, step.git.working_dir);
+    assert!(
+        config.contains("project/keep-each-change-small-and-easy-to-review"),
+        "{config}"
+    );
+    assert!(working_dir.contains(LONG_FOLDER), "{working_dir}");
+
+    app.press("id:wf-step-card-1").unwrap();
+    let inside = |selector: &str| format!("id:wf-inspector-panel >> {selector}");
+    let (config, working_dir) = (
+        inside(&text_reading(&config)),
+        inside(&text_reading(&working_dir)),
+    );
+    app.wait_for(&working_dir).unwrap();
+    let layout = Layout::of(app.screen());
+
+    for (label, value) in [("Config", &config), ("Working dir", &working_dir)] {
+        let label = inside(&format!("text:{label}"));
+        layout.assert_inside(value, "id:wf-inspector-panel");
+        layout.assert_wraps(value);
+        layout.assert_one_line(&label);
+        assert!(
+            layout.edges(value).left >= layout.edges(&label).right,
+            "{:?} {:?}",
+            layout.edges(value),
+            layout.edges(&label)
+        );
+        assert_eq!(layout.edges(value).top, layout.edges(&label).top);
+    }
+    // A short value sits on one line at the right edge the long ones wrap at.
+    let (machine_label, machine) = (inside("text:Machine"), inside("text:This Mac"));
+    layout.assert_one_line(&machine_label);
+    layout.assert_one_line(&machine);
+    assert!(layout.edges(&machine).left > layout.edges(&machine_label).right);
+    assert_eq!(layout.edges(&machine).right, layout.edges(&config).right);
+    assert_eq!(
+        layout.edges(&machine).right,
+        layout.edges(&working_dir).right
+    );
+}

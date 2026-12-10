@@ -247,6 +247,107 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     app.wait_for("Stopped · step 3 of 5").unwrap();
 }
 
+/// A long input name or source, and a long output name, stay inside the Workflow Run step
+/// inspector, wrapping onto more lines there. A name and source that don't fit on one line take a
+/// line each, and a short name and source still share one (BRUK-230).
+#[test]
+fn long_input_and_output_names_stay_inside_the_step_inspector() {
+    const LONG_NAME: &str = "release_notes_for_every_service_that_changed_since_the_last_tag";
+    const LONG_SOURCE: &str = "steps.collect_the_changes_from_every_service.outputs.release_notes";
+    const LONG_OUTPUT: &str = "summary_of_every_change_that_went_into_this_release_candidate";
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    std::fs::create_dir_all(&payments).unwrap();
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("payments", &payments, "main", "")
+            .unwrap();
+        let binding = |name: &str, source: &str| factory_core::StepIoBinding {
+            name: name.to_owned(),
+            source: source.to_owned(),
+        };
+        let mut view = factory_core::WorkflowRunViewData::empty("payments", "Release");
+        view.run_number = 1;
+        view.execution_state = factory_core::RunExecutionState::Succeeded;
+        view.steps = vec![factory_core::RunStepDetail {
+            number: 1,
+            title: "Write notes".to_owned(),
+            status: factory_core::RunStepStatus::Done,
+            inputs: vec![
+                binding(LONG_NAME, "Run input"),
+                binding("version", LONG_SOURCE),
+                binding("branch", "Step 1 output"),
+            ],
+            outputs: vec![factory_core::StepOutputChip {
+                name: LONG_OUTPUT.to_owned(),
+                pending: false,
+            }],
+            ..Default::default()
+        }];
+        db.save_workflow_run(&factory_core::PersistedWorkflowRun {
+            id: "run-release-1".to_owned(),
+            project_id: project.id,
+            project_name: project.name.clone(),
+            workflow_id: "release".to_owned(),
+            workflow_name: "Release".to_owned(),
+            run_number: 1,
+            status: factory_core::RunExecutionState::Succeeded,
+            provider: "Claude".to_owned(),
+            issue_number: None,
+            branch_name: String::new(),
+            total_tokens: 0,
+            total_cost_micros: 0,
+            duration_ms: 1_000,
+            summary: "Completed 'Release' (1 step)".to_owned(),
+            view,
+            started_at: 1_000,
+            finished_at: Some(1_001),
+        })
+        .unwrap();
+    }
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-row-1").unwrap();
+    app.press("id:runs-row-1").unwrap();
+    let inside = |selector: &str| format!("id:wf-inspector-panel >> {selector}");
+    app.wait_for(&inside(&format!("text:{LONG_OUTPUT}")))
+        .unwrap();
+    let layout = Layout::of(app.screen());
+
+    for value in [LONG_NAME, LONG_SOURCE, LONG_OUTPUT] {
+        let value = inside(&format!("text:{value}"));
+        layout.assert_inside(&value, "id:wf-inspector-panel");
+        layout.assert_wraps(&value);
+    }
+    // Beside a long name or source, the other takes the next line, whole.
+    for (first, second) in [(LONG_NAME, "Run input"), ("version", LONG_SOURCE)] {
+        let (first, second) = (
+            inside(&format!("text:{first}")),
+            inside(&format!("text:{second}")),
+        );
+        assert!(
+            layout.edges(&second).top >= layout.edges(&first).bottom,
+            "{:?} {:?}",
+            layout.edges(&second),
+            layout.edges(&first)
+        );
+    }
+    layout.assert_one_line(&inside("text:Run input"));
+    layout.assert_one_line(&inside("text:version"));
+    // A short name and source share a line, the source at the right.
+    let (name, source) = (inside("text:branch"), inside("text:Step 1 output"));
+    layout.assert_one_line(&name);
+    layout.assert_one_line(&source);
+    assert!(layout.edges(&source).left > layout.edges(&name).right);
+    assert!(layout.edges(&source).top < layout.edges(&name).bottom);
+    assert_eq!(
+        layout.edges(&source).right,
+        layout.edges(&inside(&format!("text:{LONG_SOURCE}"))).right
+    );
+}
+
 #[test]
 fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     let temp = TempDir::new().unwrap();
