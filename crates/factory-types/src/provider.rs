@@ -2,7 +2,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{PoisonError, RwLock},
+    sync::{
+        PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -37,14 +40,18 @@ pub fn is_retired_provider(id: &str) -> bool {
 /// What an agent's module calls it, by agent id.
 static AGENT_NAMES: RwLock<BTreeMap<String, AgentNames>> = RwLock::new(BTreeMap::new());
 
-#[derive(Debug, Clone)]
+/// How many times [`AGENT_NAMES`] has changed: see [`agent_names_version`].
+static AGENT_NAMES_VERSION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentNames {
     name: String,
     badge: String,
 }
 
 /// Keeps the name and badge an agent's module gives it (its descriptor's `name` and
-/// `short_badge`), for [`ProviderLabel`]. Blank ones are ignored.
+/// `short_badge`), for [`ProviderLabel`]. Blank ones are ignored, and so are the ones already kept,
+/// which leave [`agent_names_version`] as it is.
 pub fn remember_agent_names(id: &AgentProviderId, name: &str, badge: &str) {
     let (name, badge) = (name.trim(), badge.trim());
     if name.is_empty() {
@@ -55,16 +62,22 @@ pub fn remember_agent_names(id: &AgentProviderId, name: &str, badge: &str) {
     } else {
         badge.to_owned()
     };
-    AGENT_NAMES
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(
-            id.as_str().to_owned(),
-            AgentNames {
-                name: name.to_owned(),
-                badge,
-            },
-        );
+    let names = AgentNames {
+        name: name.to_owned(),
+        badge,
+    };
+    let mut remembered = AGENT_NAMES.write().unwrap_or_else(PoisonError::into_inner);
+    if remembered.get(id.as_str()) != Some(&names) {
+        remembered.insert(id.as_str().to_owned(), names);
+        AGENT_NAMES_VERSION.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Moves on each time a module names an agent, or gives it another name or badge
+/// ([`remember_agent_names`]). The names and badges an agent was shown with are out of date once
+/// this has moved on since they were read, so the UI follows it to draw them again (BRUK-251).
+pub fn agent_names_version() -> u64 {
+    AGENT_NAMES_VERSION.load(Ordering::SeqCst)
 }
 
 fn remembered(id: &str) -> Option<AgentNames> {
@@ -100,6 +113,9 @@ fn badge_from_name(name: &str) -> String {
 /// How an agent is shown to people. Its module names it ([`remember_agent_names`]); until a
 /// module has, the name is the id capitalised and the badge the name's first two letters, so an
 /// agent from any module reads sensibly without Bruk knowing it in advance.
+///
+/// Neither is a signal: a view that shows them reads them through `factory-store`'s
+/// `agent_label` and `agent_badge`, which follow modules naming their agents.
 pub trait ProviderLabel {
     /// The agent's name (`"Codex"`).
     fn label(&self) -> String;
@@ -276,6 +292,25 @@ mod tests {
             (named.label(), named.badge()),
             ("Renamed".to_owned(), "Re".to_owned())
         );
+    }
+
+    #[test]
+    fn naming_or_renaming_an_agent_moves_the_names_version_on() {
+        let agent = AgentProviderId::from_static("test-versioned-agent");
+        let before = agent_names_version();
+        remember_agent_names(&agent, "Versioned", "Vd");
+        let named = agent_names_version();
+        assert!(named > before, "naming an agent moves the version on");
+        // Other tests name agents of their own meanwhile, so the version may move on here too:
+        // only what this agent reads is checked to stay as it was.
+        remember_agent_names(&agent, "Versioned", "Vd");
+        remember_agent_names(&agent, " ", "Xx");
+        assert_eq!(
+            (agent.label(), agent.badge()),
+            ("Versioned".to_owned(), "Vd".to_owned())
+        );
+        remember_agent_names(&agent, "Versioned", "Vs");
+        assert!(agent_names_version() > named, "another badge moves it on");
     }
 
     #[test]

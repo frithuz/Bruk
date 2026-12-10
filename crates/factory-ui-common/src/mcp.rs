@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use factory_config::display_with_tilde;
 use factory_config::mcp::{McpProblem, McpServerDef, ProjectMcpFile, ProjectMcpState};
-use factory_types::{ProviderLabel, current_unix_seconds};
+use factory_types::current_unix_seconds;
 use nsh_base::button;
 use nsh_core::prelude::*;
 
@@ -422,7 +422,7 @@ fn server_error(error: &McpServerError) -> View {
                 .child(
                     text(format!(
                         "{} couldn't start it · {}",
-                        error.provider.label(),
+                        store::agent_label(&error.provider),
                         ago(error.at)
                     ))
                     .text_size(px(11.0))

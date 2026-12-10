@@ -6,9 +6,7 @@ use factory_config::{PreferencesTab, ProjectIntakeRule, ProjectSettingsTab, Sand
 use factory_module_api::issues::{
     DEFAULT_TRUSTED_AUTHORS, IssueFilterClause, IssueFilterQualifier, find_qualifier, standard,
 };
-use factory_types::{
-    AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, ProviderLabel,
-};
+use factory_types::{AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode};
 use factory_ui_common::{
     secrets::{SecretUpdateDrafts, update_secret_button, update_secret_form},
     settings_form::{SettingsForm, SettingsFormState},
@@ -2018,7 +2016,7 @@ fn providers_tab() -> impl IntoElement {
                 }
                 for provider in choices {
                     provider_picker = provider_picker.child(segment_button(
-                        provider.label(),
+                        store::agent_label(&provider),
                         settings.default_provider == provider,
                         move || store::set_project_default_provider(provider.clone()),
                     ));
@@ -2085,7 +2083,7 @@ fn providers_tab() -> impl IntoElement {
                         }
                         for account in accounts {
                             accounts_card = accounts_card.child(card_divider()).child(static_row(
-                                account.provider.label(),
+                                store::agent_label(&account.provider),
                                 format!(
                                     "{} · Inherited from Settings",
                                     prefs.agent_list_subtitle(account)

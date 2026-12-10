@@ -15,7 +15,6 @@
 use factory_config::PreferencesTab;
 use factory_module_api::{Capability, ModuleManifest, definitions::DefinitionsManifest};
 use factory_store::{self as store, ModuleInfo, ModulePane, ModulesPage};
-use factory_types::ProviderLabel;
 use factory_ui_common::settings_form::{
     SettingsForm, SettingsFormState, card, card_divider, row_label, secondary_button, switch,
     value_row,
@@ -555,7 +554,10 @@ fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
                 .agents
                 .iter()
                 .find(|descriptor| descriptor.id == *agent)
-                .map_or_else(|| agent.label(), |descriptor| descriptor.name.clone())
+                .map_or_else(
+                    || store::agent_label(agent),
+                    |descriptor| descriptor.name.clone(),
+                )
         })
         .collect();
     let mut any = false;

@@ -15,8 +15,8 @@ use factory_chat::{
 };
 use factory_storage::format_tokens;
 use factory_types::{
-    AgentProviderId, DiffFileChange, DiffLineKind, ProjectSandboxMode, ProviderLabel,
-    SubagentStatus, SubagentWait, current_unix_seconds, format_cost_cents,
+    AgentProviderId, DiffFileChange, DiffLineKind, ProjectSandboxMode, SubagentStatus,
+    SubagentWait, current_unix_seconds, format_cost_cents,
 };
 use nsh_base::{
     SelectItem, SelectValue, TextViewPart, TextViewParts, button, input, select, text_view,
@@ -703,7 +703,10 @@ fn provider_radio_option(provider: AgentProviderId, single: bool) -> impl IntoEl
 
     let tile = button()
         .test_id(&format!("chat-new-provider-{}", provider.as_str()))
-        .accessibility_label(provider.label())
+        .accessibility_label({
+            let provider = provider.clone();
+            move || Some(SharedString::from(store::agent_label(&provider)))
+        })
         .on_press({
             let provider = provider.clone();
             move || store::set_chat_new_provider(provider.clone())
@@ -740,6 +743,7 @@ fn provider_radio_option(provider: AgentProviderId, single: bool) -> impl IntoEl
         .child(dynamic(move || radio_circle(is_selected())))
         .child(
             view()
+                .test_id(&format!("chat-new-provider-{}-badge", provider.as_str()))
                 .w(px(22.0))
                 .h(px(22.0))
                 .rounded(px(5.5))
@@ -754,33 +758,39 @@ fn provider_radio_option(provider: AgentProviderId, single: bool) -> impl IntoEl
                     }
                 })
                 .child(
-                    text(provider.badge())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || {
-                            if is_selected_badge() {
-                                palette::nav_active_fg()
-                            } else {
-                                palette::text_secondary()
-                            }
-                        }),
+                    text({
+                        let provider = provider.clone();
+                        move || store::agent_badge(&provider)
+                    })
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || {
+                        if is_selected_badge() {
+                            palette::nav_active_fg()
+                        } else {
+                            palette::text_secondary()
+                        }
+                    }),
                 ),
         )
         // Shrinks to the room the tile leaves it beside the radio and the badge, and a long name
         // ends with an ellipsis inside the tile (BRUK-239).
         .child(
-            text(provider.label())
-                .test_id(&format!("chat-new-provider-{}-label", provider.as_str()))
-                .shrink_and_truncate()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if is_selected_text() {
-                        palette::text_primary()
-                    } else {
-                        palette::text_secondary()
-                    }
-                }),
+            text({
+                let provider = provider.clone();
+                move || store::agent_label(&provider)
+            })
+            .test_id(&format!("chat-new-provider-{}-label", provider.as_str()))
+            .shrink_and_truncate()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || {
+                if is_selected_text() {
+                    palette::text_primary()
+                } else {
+                    palette::text_secondary()
+                }
+            }),
         );
 
     if single {
@@ -2154,7 +2164,7 @@ fn context_body(context: ActiveChatContext) -> AnyElement {
     if !usage.has_breakdown {
         notes.push(format!(
             "{} reports how full the window is, not what fills it.",
-            context.provider.label()
+            store::agent_label(&context.provider)
         ));
     }
     if let Some(at) = usage.autocompact_at {
@@ -2623,7 +2633,7 @@ fn context_group(group: &factory_chat::ChatContextGroup) -> impl IntoElement {
 /// agent worked out at API rates itself.
 fn chat_meta_line(meta: &ActiveChatMeta) -> String {
     let mut parts = Vec::new();
-    let provider = meta.provider.label();
+    let provider = store::agent_label(&meta.provider);
     if meta.agent_label != provider {
         parts.push(meta.agent_label.clone());
     }
@@ -3205,7 +3215,7 @@ fn provider_badge(provider: AgentProviderId) -> impl IntoElement {
         .items_center()
         .justify_center()
         .child(
-            text(provider.badge())
+            text(move || store::agent_badge(&provider))
                 .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_secondary()),

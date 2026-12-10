@@ -7,7 +7,7 @@ use factory_machines::{
 };
 use factory_types::{
     AgentProviderId, AppearanceMode, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY,
-    FontPreference, ProviderLabel,
+    FontPreference,
 };
 use nsh_base::{button, input};
 use nsh_core::{
@@ -363,9 +363,9 @@ fn providers_left_rail(
                             for provider in offered {
                                 let added = prefs.agent_account_for(&provider).is_some();
                                 let label = if added {
-                                    format!("Show {}", provider.label())
+                                    format!("Show {}", store::agent_label(&provider))
                                 } else {
-                                    format!("Add {}", provider.label())
+                                    format!("Add {}", store::agent_label(&provider))
                                 };
                                 menu = menu.child(menu_option_button(label, move || {
                                     add_menu_open.set(false);
@@ -451,7 +451,7 @@ fn shown_agent_id(accounts: &[&AgentAccount], selected: &str) -> String {
 /// `agents`' names as a list ending in `conjunction`: `Claude, Codex or Antigravity`. `None`
 /// for no agents.
 fn agent_names(agents: &[AgentProviderId], conjunction: &str) -> Option<String> {
-    let names: Vec<String> = agents.iter().map(ProviderLabel::label).collect();
+    let names: Vec<String> = agents.iter().map(store::agent_label).collect();
     let (last, rest) = names.split_last()?;
     Some(if rest.is_empty() {
         last.clone()
@@ -470,9 +470,13 @@ fn agents_footer(offered: &[AgentProviderId]) -> String {
     }
 }
 
-/// An agent's name over its row in the list. A long name is cut with an ellipsis, so "· one
-/// account" stays whole beside it.
+/// An agent's name over its row in the list, which follows its module naming it while the row
+/// stays. A long name is cut with an ellipsis, so "· one account" stays whole beside it.
 fn provider_group_header(kind: &AgentProviderId) -> impl IntoElement {
+    let name = {
+        let kind = kind.clone();
+        move || store::agent_label(&kind)
+    };
     view()
         .test_id(&format!("prefs-provider-group-{}", kind.as_str()))
         .flex_row()
@@ -480,7 +484,7 @@ fn provider_group_header(kind: &AgentProviderId) -> impl IntoElement {
         .gap(px(4.0))
         .px(px(4.0))
         .child(
-            text(kind.label())
+            text(name)
                 .test_id(&format!("prefs-provider-group-{}-name", kind.as_str()))
                 .shrink_and_truncate()
                 .text_size(px(11.5))
@@ -506,6 +510,7 @@ fn provider_list_row(
         title,
         ..
     } = row.get_untracked();
+    let badge_id = format!("prefs-provider-row-{}-badge", provider.as_str());
     let selected = move || row.with(|row| row.selected);
     let title_color = move || {
         if selected() {
@@ -550,6 +555,7 @@ fn provider_list_row(
                 .gap(px(9.0))
                 .child(
                     view()
+                        .test_id(&badge_id)
                         .w(px(28.0))
                         .h(px(28.0))
                         .rounded(px(7.0))
@@ -564,7 +570,7 @@ fn provider_list_row(
                             }
                         })
                         .child(
-                            text(provider.badge())
+                            text(move || store::agent_badge(&provider))
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(title_color),
@@ -647,7 +653,7 @@ fn agents_empty_pane() -> impl IntoElement {
                         .text_color(palette::text_primary()),
                 )
                 .child(
-                    text(match agent_names(&store::offered_agents(), "or") {
+                    text(|| match agent_names(&store::offered_agents(), "or") {
                         Some(names) => format!(
                             "Choose Add Account, then {names}. Bruk installs the agent and signs it in from its page here."
                         ),
@@ -761,9 +767,12 @@ fn confirm_remove_agent(
         .min_w(px(0.0))
         .gap(px(4.0))
         .child(
-            text(format!("Remove {} from Bruk?", provider.label()))
-                .text_size(px(12.5))
-                .text_color(palette::text_primary()),
+            text({
+                let provider = provider.clone();
+                move || format!("Remove {} from Bruk?", store::agent_label(&provider))
+            })
+            .text_size(px(12.5))
+            .text_color(palette::text_primary()),
         )
         .child(dynamic(move || {
             removal_note.get().map(|note| {
@@ -846,7 +855,7 @@ fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .child(detail_badge(provider.badge()))
+        .child(detail_badge(provider))
         .child(
             view()
                 .flex_1()
@@ -925,8 +934,14 @@ fn module_readiness(provider: &AgentProviderId, state: String, ready: bool) -> i
         )
 }
 
-fn detail_badge(label: String) -> impl IntoElement {
+/// The agent's badge beside its name at the top of its page.
+fn detail_badge(provider: &AgentProviderId) -> impl IntoElement {
+    let badge = {
+        let provider = provider.clone();
+        move || store::agent_badge(&provider)
+    };
     view()
+        .test_id(&format!("prefs-{}-detail-badge", provider.as_str()))
         .w(px(36.0))
         .h(px(36.0))
         .rounded(px(8.0))
@@ -935,7 +950,7 @@ fn detail_badge(label: String) -> impl IntoElement {
         .justify_center()
         .bg(palette::provider_badge_bg())
         .child(
-            text(label)
+            text(badge)
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_secondary()),

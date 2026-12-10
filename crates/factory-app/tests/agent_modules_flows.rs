@@ -125,6 +125,10 @@ struct FakeState {
     release_turn: bool,
     /// The agent the fake stands in for, by id and name, when it isn't Claude.
     agent: Option<(&'static str, &'static str)>,
+    /// The module's start waits until `release_init` is set: the module host is still loading
+    /// it, so it hasn't named its agent.
+    hold_init: bool,
+    release_init: bool,
     /// The models the status lists.
     models: Vec<SelectChoice>,
     /// The models a session's model option offers; without any, it has no options.
@@ -210,6 +214,20 @@ impl Fake {
         let fake = Self::ready();
         fake.state().agent = Some((id, name));
         fake
+    }
+
+    /// [`Fake::ready_as`], with the module host held loading the module until the test lets it
+    /// go ([`Fake::finish_starting`]): until then the module hasn't named its agent, which reads
+    /// with the name and badge Bruk takes from its id.
+    fn starting_as(id: &'static str, name: &'static str) -> Self {
+        let fake = Self::ready_as(id, name);
+        fake.state().hold_init = true;
+        fake
+    }
+
+    /// Lets the module host finish loading the module [`Fake::starting_as`] held.
+    fn finish_starting(&self) {
+        self.state().release_init = true;
     }
 
     /// The agent the fake stands in for: its id and name.
@@ -365,7 +383,15 @@ impl Module for FakeModule {
     }
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
-        self.0.state().ctx = Some(ctx.clone());
+        let held = {
+            let mut state = self.0.state();
+            state.ctx = Some(ctx.clone());
+            state.hold_init
+        };
+        if held {
+            self.0
+                .wait_until(Duration::from_secs(30), None, |state| state.release_init);
+        }
         Ok(())
     }
 
@@ -7847,7 +7873,6 @@ fn a_long_module_homepage_is_cut_in_its_middle_inside_the_about_card() {
 /// list, and "· one account" stays whole beside it (BRUK-246).
 #[test]
 fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
-    use factory_core::ProviderLabel;
     use nsh_core::EllipsizeMode;
 
     const NAME: &str = "Acme Security Review Agent for Payments";
@@ -7857,13 +7882,8 @@ fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
     let db_path = temp.path().join("factory.db");
     add_agents(&db_path, &[AgentProviderId::from_static("acme-security")]);
     let mut app = start_with_db(db_path);
-    // Until the module host has started, the agent is named after its id, "Acme-security", and
-    // the header over its row keeps the name it was first drawn with: Settings opens once the
-    // fake's module has named the agent.
-    let agent = AgentProviderId::from_static("acme-security");
-    wait_until(&mut app, "the fake's module naming its agent", || {
-        agent.label() == NAME
-    });
+    // Settings may open before the module host has started and the fake's module has named the
+    // agent: the header over its row reads its name once the module gives it (BRUK-251).
     app.press_key("mod+,").unwrap();
     let (header, name) = (
         "id:prefs-provider-group-acme-security",
@@ -7882,4 +7902,80 @@ fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
     layout.assert_one_line(&account);
     layout.assert_inside(&account, header);
     assert!(layout.edges(name).right <= layout.edges(&account).left);
+}
+
+/// Waits for each view of `readings` to hold a text that reads its text.
+fn wait_for_readings(app: &mut Headless, readings: &[(&str, &str)]) {
+    for (view, reads) in readings {
+        app.wait_for_within(&format!("{view} >> {}", text_reading(reads)), WAIT)
+            .unwrap_or_else(|err| panic!("{view} never read {reads:?}: {err}"));
+    }
+}
+
+/// Settings opened before the module host has started shows an agent with the name and badge Bruk
+/// takes from its id, over its row, in it and at the top of its page, and asking whether to remove
+/// it. Each changes to the name and badge the agent's module gives once it names the agent, while
+/// Settings stays open (BRUK-251).
+#[test]
+fn settings_shows_the_name_and_badge_a_module_gives_its_agent_once_it_names_it() {
+    let fake = Fake::starting_as("acme-sentinel", "Sentinel");
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    add_agents(&db_path, &[AgentProviderId::from_static("acme-sentinel")]);
+    let mut app = start_with_db(db_path);
+    app.press_key("mod+,").unwrap();
+    let (header, row_badge, page_badge, remove) = (
+        "id:prefs-provider-group-acme-sentinel",
+        "id:prefs-provider-row-acme-sentinel-badge",
+        "id:prefs-acme-sentinel-detail-badge",
+        "id:prefs-acme-sentinel-remove",
+    );
+    app.wait_for_within(remove, WAIT).unwrap();
+    app.press(remove).unwrap();
+    wait_for_readings(
+        &mut app,
+        &[
+            (header, "Acme-sentinel"),
+            (row_badge, "Ac"),
+            (page_badge, "Ac"),
+        ],
+    );
+    app.wait_for_within(&text_reading("Remove Acme-sentinel from Bruk?"), WAIT)
+        .unwrap();
+
+    fake.finish_starting();
+    wait_for_readings(
+        &mut app,
+        &[(header, "Sentinel"), (row_badge, "Se"), (page_badge, "Se")],
+    );
+    app.wait_for_within(&text_reading("Remove Sentinel from Bruk?"), WAIT)
+        .unwrap();
+}
+
+/// A new chat's agent tiles drawn before the module host has started show an agent with the name
+/// and badge Bruk takes from its id, and the module's once it names the agent (BRUK-251).
+#[test]
+fn new_chat_agent_tiles_show_the_name_and_badge_a_module_gives_its_agent_once_it_names_it() {
+    let fake = Fake::starting_as("acme-scout", "Scout");
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("scout-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    add_agents(&db_path, &[AgentProviderId::from_static("acme-scout")]);
+    let mut app = start_with_db(db_path);
+    open_chats_for(&mut app, "scout-repo", &repo_dir);
+    let (tile, badge) = (
+        "id:chat-new-provider-acme-scout",
+        "id:chat-new-provider-acme-scout-badge",
+    );
+    wait_for_readings(&mut app, &[(tile, "Acme-scout"), (badge, "Ac")]);
+    assert!(app.screen().matches("label:Acme-scout").unwrap());
+
+    fake.finish_starting();
+    wait_for_readings(&mut app, &[(tile, "Scout"), (badge, "Sc")]);
+    // VoiceOver reads the tile by the same name.
+    assert!(app.screen().matches("label:Scout").unwrap());
+    assert!(!app.screen().matches("label:Acme-scout").unwrap());
 }

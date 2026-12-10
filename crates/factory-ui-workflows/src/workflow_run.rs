@@ -6,8 +6,7 @@
 use std::collections::BTreeSet;
 
 use factory_types::{
-    DiffFileChange, DiffLineKind, GateChoice, ProviderLabel, SubagentStatus, SubagentWait,
-    format_cost_micros,
+    DiffFileChange, DiffLineKind, GateChoice, SubagentStatus, SubagentWait, format_cost_micros,
 };
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_workflows::{
@@ -1849,7 +1848,7 @@ fn gate_answer_button(
 
 fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
     let step_index = gate.step_index;
-    let agent = gate.provider.label();
+    let agent = store::agent_label(&gate.provider);
     let quoted = |servers: &[String]| -> String {
         let names: Vec<String> = servers.iter().map(|server| format!("'{server}'")).collect();
         match names.split_last() {

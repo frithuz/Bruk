@@ -97,11 +97,11 @@ pub struct AgentModulePage {
 }
 
 impl AgentModulePage {
-    /// The agent's name, or the provider's when the module hasn't said yet.
+    /// The agent's name, or the provider's when the module hasn't said yet ([`agent_label`]).
     pub fn name(&self, provider: &AgentProviderId) -> String {
         self.descriptor
             .as_ref()
-            .map_or_else(|| provider.label(), |d| d.name.clone())
+            .map_or_else(|| agent_label(provider), |d| d.name.clone())
     }
 
     /// What sessions use in place of each value saved on the page that its field no longer
@@ -1928,16 +1928,21 @@ fn module_agents_in(host: &ModuleHost) -> ModuleAgents {
 }
 
 /// Reads what the host that is up says of the agents' modules, after it started or a module was
-/// turned on or off.
+/// turned on or off, and the names they give their agents: a module turned on names its agents
+/// only then. Views that follow both draw again once.
 pub(crate) fn refresh_module_agents() {
     let HostState::Ready(host) = module_host_slot().state() else {
         return;
     };
     let read = module_agents_in(&host);
-    let agents = global::<ModuleAgents>();
-    if agents.with_untracked(|agents| *agents != read) {
-        agents.update(|agents| *agents = read);
-    }
+    remember_agent_names(&host);
+    batch(|| {
+        let agents = global::<ModuleAgents>();
+        if agents.with_untracked(|agents| *agents != read) {
+            agents.update(|agents| *agents = read);
+        }
+        agent_names_changed();
+    });
 }
 
 /// Reads what the module host says of the agents' modules once it has started.
@@ -1955,8 +1960,57 @@ pub(crate) fn refresh_module_agents_once_modules_start() {
     );
 }
 
+/// The version of the names modules give their agents ([`factory_types::agent_names_version`])
+/// this Bruk's views last drew: from when a view first read a name, and moved on once modules name
+/// their agents ([`agent_names_changed`]). The names themselves aren't a signal, so a view that
+/// shows an agent's name or badge reads it through [`agent_label`] or [`agent_badge`], which follow
+/// this, and draws it again once the agent's module names it (BRUK-251). Views drawn before the
+/// module host has started otherwise kept the name Bruk takes from the agent's id.
+#[derive(Clone, Copy, PartialEq)]
+struct AgentNamesVersion(u64);
+
+impl Default for AgentNamesVersion {
+    fn default() -> Self {
+        Self(factory_types::agent_names_version())
+    }
+}
+
+/// The agent's name, as its module gives it ([`ProviderLabel::label`]). Read in a reactive
+/// closure, such as a `text`'s, a `computed` or a `dynamic`, it draws that again once the module
+/// names the agent, which it may do only after the view first showed.
+pub fn agent_label(provider: &AgentProviderId) -> String {
+    follow_agent_names();
+    provider.label()
+}
+
+/// The agent's badge, as its module gives it ([`ProviderLabel::badge`]), followed as
+/// [`agent_label`] follows its name.
+pub fn agent_badge(provider: &AgentProviderId) -> String {
+    follow_agent_names();
+    provider.badge()
+}
+
+/// Has the reactive closure reading an agent's names run again once modules name their agents:
+/// before it reads them, so a module naming an agent in between still does. Outside the UI (a
+/// unit test, or a worker thread), nothing follows them.
+fn follow_agent_names() {
+    if let Some(version) = try_global::<AgentNamesVersion>() {
+        version.with(|_| ());
+    }
+}
+
+/// Draws the agents' names and badges again where views show them, if modules have named their
+/// agents, or named them otherwise, since the views last read them. On the UI thread.
+fn agent_names_changed() {
+    let now = factory_types::agent_names_version();
+    let version = global::<AgentNamesVersion>();
+    if version.with_untracked(|version| version.0 != now) {
+        version.set(AgentNamesVersion(now));
+    }
+}
+
 /// Keeps the name and badge each agent's module gives it, so Bruk shows them everywhere it names
-/// the agent ([`ProviderLabel`]): the agents of the modules `host` loaded.
+/// the agent ([`ProviderLabel`], [`agent_label`]): the agents of the modules `host` loaded.
 pub(crate) fn remember_agent_names(host: &ModuleHost) {
     for agent in host.agents() {
         remember_names_of(&agent.descriptor);

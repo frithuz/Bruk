@@ -12,7 +12,7 @@ use factory_config::{
     ReviewDetail,
 };
 use factory_module_api::settings::Notice;
-use factory_types::{AgentProviderId, ProviderLabel};
+use factory_types::AgentProviderId;
 use nsh_base::{button, input};
 use nsh_core::{
     element::{KeyOptions, on_key_with},
@@ -867,10 +867,13 @@ fn agent_why_callout(
                 .items_center()
                 .justify_center()
                 .child(
-                    text(agent.badge())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_secondary()),
+                    text({
+                        let agent = agent.clone();
+                        move || store::agent_badge(&agent)
+                    })
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_secondary()),
                 ),
         );
     }

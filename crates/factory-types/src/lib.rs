@@ -31,8 +31,8 @@ pub use child_process::{
 pub use model::{Project, ProjectId};
 pub use provider::{
     AgentProviderId, ClaudeModelOption, DEFAULT_PROVIDER, ProviderLabel, RETIRED_PROVIDERS,
-    SSH_AUTH_SOCK_ENV, default_provider, is_retired_provider, model_family_from_id,
-    remember_agent_names,
+    SSH_AUTH_SOCK_ENV, agent_names_version, default_provider, is_retired_provider,
+    model_family_from_id, remember_agent_names,
 };
 pub use secrets::{
     AGENTS_MCP_CONFIG_PATH, CredentialKind, EnvScope, Exposure, InternalPurpose, ManagerId, McpFix,
