@@ -1226,3 +1226,292 @@ fn long_workflow_and_tracker_names_are_cut_inside_the_sidebars_rows() {
         layout.assert_one_line(&format!("{row} >> text:Work queue"));
     }
 }
+
+// ---- Long text on the Dashboard (BRUK-243) ------------------------------------------------------
+
+/// The "Projects worked on" table's numeric columns, by the key of their test ids, with the width
+/// each has while its row has room.
+const PROJECT_TABLE_COLUMNS: [(&str, f32); 6] = [
+    ("issues", 100.0),
+    ("prs", 84.0),
+    ("runs", 56.0),
+    ("chats", 56.0),
+    ("succeeded", 92.0),
+    ("cost", 76.0),
+];
+
+/// The selector of the row of "Projects worked on" that shows `project`.
+fn project_table_row(app: &nsh_testing::Headless, project: &str) -> String {
+    (0..)
+        .map(|index| format!("id:dashboard-project-{index}"))
+        .take_while(|row| app.screen().matches(row).unwrap())
+        .find(|row| {
+            app.screen()
+                .matches(&format!("{row} >> {}", text_reading(project)))
+                .unwrap()
+        })
+        .unwrap_or_else(|| panic!("no row of Projects worked on shows {project}"))
+}
+
+/// Asserts that `row` of "Projects worked on" lies inside the card with every column in it: the
+/// project's name, then its source, whole, in the Project column, and each numeric cell under its
+/// heading, on one line.
+fn assert_project_row_inside_its_card(layout: &Layout, row: &str) {
+    let card = "id:dashboard-projects";
+    layout.assert_inside(row, card);
+    let (project, name, source) = (
+        format!("{row}-project"),
+        format!("{row}-name"),
+        format!("{row}-source"),
+    );
+    let heading = layout.edges("id:dashboard-projects-heading-project");
+    assert_eq!(heading.left, layout.edges(&project).left, "{row}");
+    assert_eq!(heading.right, layout.edges(&project).right, "{row}");
+    layout.assert_inside(&name, &project);
+    layout.assert_inside(&source, &project);
+    layout.assert_one_line(&source);
+    assert!(layout.edges(&name).right <= layout.edges(&source).left);
+    let mut left = layout.edges(&project).right;
+    for (key, _) in PROJECT_TABLE_COLUMNS {
+        let (cell, heading) = (
+            format!("{row}-{key}"),
+            format!("id:dashboard-projects-heading-{key}"),
+        );
+        layout.assert_inside(&cell, row);
+        layout.assert_inside(&heading, card);
+        layout.assert_one_line(&cell);
+        let (cell, heading) = (layout.edges(&cell), layout.edges(&heading));
+        assert_eq!(heading.left, cell.left, "{row} {key}");
+        assert_eq!(heading.right, cell.right, "{row} {key}");
+        assert!(cell.left >= left, "{row} {key}");
+        left = cell.right;
+    }
+}
+
+/// "Projects worked on" cuts a long project name with an ellipsis before its source, which stays
+/// whole, in a window 1280 points wide, where its numeric columns keep their widths. At 1100
+/// points they give up room, the Project column keeping its least width, and every column stays in
+/// the card under its heading. A short name keeps to one line, uncut, at both widths (BRUK-243).
+#[test]
+fn a_long_project_name_is_cut_in_the_dashboards_projects_table() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_a_long_project_name(&temp, false);
+    let (long, short) = (
+        project_table_row(&app, LONG_PROJECT_NAME),
+        project_table_row(&app, "ledger"),
+    );
+    assert!(
+        app.screen()
+            .matches(&format!("{long} >> {}", text_reading("\u{b7} Local")))
+            .unwrap()
+    );
+
+    app.set_viewport(Size::new(px(1280.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    for row in [&long, &short] {
+        assert_project_row_inside_its_card(&layout, row);
+    }
+    layout.assert_truncated(&format!("{long}-name"), EllipsizeMode::Tail);
+    layout.assert_one_line(&format!("{short}-name"));
+    for (key, width) in PROJECT_TABLE_COLUMNS {
+        assert_eq!(
+            layout.edges(&format!("{long}-{key}")).width(),
+            width,
+            "{key}"
+        );
+        layout.assert_one_line(&format!("id:dashboard-projects-heading-{key}"));
+    }
+
+    // At 1100 points the numeric columns are narrower, and the Project column keeps its least
+    // width.
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    for row in [&long, &short] {
+        assert_project_row_inside_its_card(&layout, row);
+    }
+    layout.assert_truncated(&format!("{long}-name"), EllipsizeMode::Tail);
+    layout.assert_one_line(&format!("{short}-name"));
+    let project = layout.edges(&format!("{long}-project"));
+    assert!(project.width() >= 140.0, "{project:?}");
+    for (key, width) in PROJECT_TABLE_COLUMNS {
+        let cell = layout.edges(&format!("{long}-{key}"));
+        assert!(cell.width() < width, "{key}: {cell:?}");
+    }
+}
+
+/// Six projects that used tokens in the period, more than fit on one line beside "Tokens per day".
+const SIX_PROJECTS: [&str; 6] = [
+    "api-gateway",
+    "billing-service",
+    "checkout-web",
+    "data-pipeline",
+    "design-system",
+    "identity-provider",
+];
+
+/// With six projects that used tokens in the period, the "Tokens per day" legend goes on to more
+/// lines in a window 1280 points wide, each entry whole, inside the card and clear of the title,
+/// instead of running over it (BRUK-243).
+#[test]
+fn the_tokens_per_day_legend_stays_clear_of_its_title_with_six_projects() {
+    use nsh_core::prelude::{Size, px};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let started_at = in_last_week();
+        for (index, name) in SIX_PROJECTS.into_iter().enumerate() {
+            let project = db
+                .register_project(name, format!("/workspace/{name}"), "main", "")
+                .unwrap();
+            let run_number = index as u32 + 1;
+            db.save_workflow_run(&factory_core::PersistedWorkflowRun {
+                id: format!("run-{run_number}"),
+                project_id: project.id,
+                project_name: name.to_owned(),
+                workflow_id: "fix-issue".to_owned(),
+                workflow_name: "Fix issue".to_owned(),
+                run_number,
+                status: factory_core::RunExecutionState::Succeeded,
+                provider: "Claude".to_owned(),
+                issue_number: None,
+                branch_name: format!("agent/fix-issue-{run_number}"),
+                total_tokens: 1_000_000 * u64::from(run_number),
+                total_cost_micros: 1_000_000,
+                duration_ms: 600_000,
+                summary: "Fixed the issue".to_owned(),
+                view: factory_core::WorkflowRunViewData::empty(name, "Fix issue"),
+                started_at,
+                finished_at: Some(started_at + 600),
+            })
+            .unwrap();
+        }
+    }
+    let mut app = start_with_db(db_path);
+    app.set_viewport(Size::new(px(1280.0), px(920.0))).unwrap();
+    app.press("role:button[Previous period]").unwrap();
+    app.wait_for("Last week").unwrap();
+    let layout = Layout::of(app.screen());
+
+    let (card, title, legend) = (
+        "id:dashboard-tokens-per-day",
+        "id:dashboard-tokens-per-day-title",
+        "id:dashboard-tokens-legend",
+    );
+    layout.assert_one_line(title);
+    layout.assert_inside(title, card);
+    layout.assert_inside(legend, card);
+    layout.assert_inside("role:button[Show table]", card);
+    let title = layout.edges(title);
+    for index in 0..SIX_PROJECTS.len() {
+        let item = format!("id:dashboard-tokens-legend-{index}");
+        layout.assert_inside(&item, legend);
+        let item = layout.edges(&item);
+        assert!(item.left >= title.right, "{item:?} runs over {title:?}");
+    }
+    for name in SIX_PROJECTS {
+        layout.assert_one_line(&format!("{legend} >> {}", text_reading(name)));
+    }
+    // More than one line of entries.
+    let (first, last) = (
+        layout.edges("id:dashboard-tokens-legend-0"),
+        layout.edges(&format!(
+            "id:dashboard-tokens-legend-{}",
+            SIX_PROJECTS.len() - 1
+        )),
+    );
+    assert!(last.top >= first.bottom, "{last:?} is beside {first:?}");
+}
+
+/// The wait figures of "Time agents waited on you", by the key of their test ids.
+const WAIT_FIGURES: [&str; 3] = ["median", "longest", "total"];
+
+/// In Demo Mode the Dashboard's short values look as they did: the "Tokens per day" legend's three
+/// entries keep to one line, uncut, beside the title; each row of "Projects worked on" shows its
+/// name and source whole, with its numeric columns at their widths; and the wait figures keep to
+/// one line, uncut, in their card, which with "Worth a look" stays inside the Dashboard
+/// (BRUK-243).
+#[test]
+fn the_dashboards_short_values_keep_to_one_line_uncut() {
+    let temp = TempDir::new().unwrap();
+    let app = start_with_demo_db(temp.path().join("factory.db"));
+    let layout = Layout::of(app.screen());
+
+    let legend = "id:dashboard-tokens-legend";
+    let title = layout.edges("id:dashboard-tokens-per-day-title");
+    let first = layout.edges("id:dashboard-tokens-legend-0");
+    for index in 0..3 {
+        let item = format!("id:dashboard-tokens-legend-{index}");
+        layout.assert_inside(&item, legend);
+        let item = layout.edges(&item);
+        assert_eq!(item.top, first.top, "{index}");
+        assert!(item.left >= title.right);
+    }
+    for name in ["api-gateway", "marketing-site", "mobile-app"] {
+        layout.assert_one_line(&format!("{legend} >> {}", text_reading(name)));
+    }
+
+    for project in ["api-gateway", "marketing-site", "mobile-app"] {
+        let row = project_table_row(&app, project);
+        assert_project_row_inside_its_card(&layout, &row);
+        layout.assert_one_line(&format!("{row}-name"));
+        for (key, width) in PROJECT_TABLE_COLUMNS {
+            assert_eq!(
+                layout.edges(&format!("{row}-{key}")).width(),
+                width,
+                "{key}"
+            );
+        }
+    }
+
+    let card = "id:dashboard-wait-time";
+    for card in [card, "id:dashboard-worth-a-look"] {
+        assert!(layout.edges(card).right <= layout.edges("id:dashboard").right);
+    }
+    for figure in WAIT_FIGURES {
+        for part in ["value", "label"] {
+            let text = format!("id:dashboard-wait-{figure}-{part}");
+            layout.assert_one_line(&text);
+            layout.assert_inside(&text, card);
+        }
+    }
+}
+
+/// In Demo Mode, in a window 1000 points wide, "Time agents waited on you" and "Worth a look" give
+/// up room to stay inside the Dashboard, and the wait figures shrink inside their card, a label
+/// too long for its room cut with an ellipsis (BRUK-243).
+#[test]
+fn the_wait_figures_shrink_inside_their_card_in_a_narrow_window() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.set_viewport(Size::new(px(1000.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+
+    let card = "id:dashboard-wait-time";
+    for card in [card, "id:dashboard-worth-a-look"] {
+        let (edges, dashboard) = (layout.edges(card), layout.edges("id:dashboard"));
+        assert!(
+            edges.right <= dashboard.right,
+            "{card} {edges:?} runs past {dashboard:?}"
+        );
+    }
+    layout.assert_inside("id:dashboard-wait-stats", card);
+    for figure in WAIT_FIGURES {
+        layout.assert_inside(&format!("id:dashboard-wait-{figure}"), card);
+        for part in ["value", "label"] {
+            layout.assert_inside(&format!("id:dashboard-wait-{figure}-{part}"), card);
+        }
+    }
+    layout.assert_truncated("id:dashboard-wait-total-label", EllipsizeMode::Tail);
+}

@@ -12,12 +12,70 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 const RIGHT_COLUMN_WIDTH: f32 = 344.0;
 const CHART_PLOT_HEIGHT: f32 = 196.0;
 /// Fits y-axis labels such as "27.5M" on one line.
 const CHART_AXIS_WIDTH: f32 = 50.0;
+/// The least the "Projects worked on" table's Project column keeps in a narrow window: room for a
+/// project's dot, a source such as "· Local runner" and the start of its name. The column takes
+/// the room the numeric columns leave it, and past this least width they give up room instead
+/// (BRUK-243).
+const PROJECT_COLUMN_MIN_WIDTH: f32 = 140.0;
+
+/// One of the "Projects worked on" table's numeric columns, the same in its heading and in each
+/// row: `width` wide while the row has room, and in a narrower window giving up room down to
+/// `min_width`, room for the values it shows, so every column stays in the card beside the
+/// Project column (BRUK-243).
+#[derive(Clone, Copy)]
+struct NumericColumn {
+    heading: &'static str,
+    /// Ends the test ids of the column's heading and cells.
+    key: &'static str,
+    width: f32,
+    min_width: f32,
+}
+
+/// The "Projects worked on" table's numeric columns, left to right.
+const NUMERIC_COLUMNS: [NumericColumn; 6] = [
+    NumericColumn {
+        heading: "Issues resolved",
+        key: "issues",
+        width: 100.0,
+        min_width: 44.0,
+    },
+    NumericColumn {
+        heading: "PRs merged",
+        key: "prs",
+        width: 84.0,
+        min_width: 44.0,
+    },
+    NumericColumn {
+        heading: "Runs",
+        key: "runs",
+        width: 56.0,
+        min_width: 36.0,
+    },
+    NumericColumn {
+        heading: "Chats",
+        key: "chats",
+        width: 56.0,
+        min_width: 36.0,
+    },
+    NumericColumn {
+        heading: "Succeeded",
+        key: "succeeded",
+        width: 92.0,
+        min_width: 72.0,
+    },
+    NumericColumn {
+        heading: "Cost",
+        key: "cost",
+        width: 76.0,
+        min_width: 64.0,
+    },
+];
 
 /// Main scrollable Dashboard canvas matching the reference overview layout.
 pub fn dashboard_view() -> impl IntoElement {
@@ -35,6 +93,7 @@ pub fn dashboard_view() -> impl IntoElement {
         )
     });
     scroll()
+        .test_id("dashboard")
         .flex_1()
         .bg(palette::canvas_bg())
         .child(dynamic(move || {
@@ -65,6 +124,8 @@ pub fn dashboard_view() -> impl IntoElement {
                         .child(projects_worked_on_card(&snap))
                         .child(highest_token_runs_card(&snap)),
                 )
+                // Both cards give up room when the row is too narrow for what they hold, so they
+                // stay inside it and the wait figures shrink inside theirs (BRUK-243).
                 .child(
                     view()
                         .flex_row()
@@ -305,15 +366,21 @@ fn kpi_card(label: &'static str, value: String, subtitle: String) -> impl IntoEl
 // --- Row 2 Left: Tokens per day ---------------------------------------------------------
 
 fn tokens_per_day_card(snap: &DashboardSnapshot, show_table: bool) -> impl IntoElement {
+    // One entry for each project that used tokens in the period, however many: entries that
+    // don't fit beside the title go on to more lines, so the legend never runs over the title,
+    // and a name too long for a line of its own is cut with an ellipsis (BRUK-243).
     let mut legend = view()
+        .test_id("dashboard-tokens-legend")
         .flex_1()
         .min_w(px(0.0))
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_end()
-        .gap(px(12.0));
-    for project in &snap.project_tokens {
-        legend = legend.child(legend_item(&project.project_name, project.color));
+        .gap_x(px(12.0))
+        .gap_y(px(6.0));
+    for (index, project) in snap.project_tokens.iter().enumerate() {
+        legend = legend.child(legend_item(index, &project.project_name, project.color));
     }
 
     // A live period always has its days or weeks, used or not.
@@ -355,6 +422,7 @@ fn tokens_per_day_card(snap: &DashboardSnapshot, show_table: bool) -> impl IntoE
     }
 
     card()
+        .test_id("dashboard-tokens-per-day")
         .flex_1()
         .min_w(px(0.0))
         .p(px(16.0))
@@ -367,6 +435,7 @@ fn tokens_per_day_card(snap: &DashboardSnapshot, show_table: bool) -> impl IntoE
                 .gap(px(12.0))
                 .child(
                     text("Tokens per day")
+                        .test_id("dashboard-tokens-per-day-title")
                         .flex_shrink_0()
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -399,8 +468,12 @@ fn tokens_per_day_card(snap: &DashboardSnapshot, show_table: bool) -> impl IntoE
         })
 }
 
-fn legend_item(name: &str, color: ProjectColor) -> impl IntoElement {
+/// A project's entry in the "Tokens per day" legend, the `index`th: its dot and its name, which
+/// is cut with an ellipsis when the entry is alone on a line too narrow for it.
+fn legend_item(index: usize, name: &str, color: ProjectColor) -> impl IntoElement {
     view()
+        .test_id(&format!("dashboard-tokens-legend-{index}"))
+        .flex_shrink(1.0)
         .min_w(px(0.0))
         .flex_row()
         .items_center()
@@ -408,8 +481,7 @@ fn legend_item(name: &str, color: ProjectColor) -> impl IntoElement {
         .child(project_dot(color))
         .child(
             text(name.to_owned())
-                .min_w(px(0.0))
-                .truncate()
+                .shrink_and_truncate()
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
         )
@@ -828,11 +900,31 @@ fn projects_worked_on_card(snap: &DashboardSnapshot) -> impl IntoElement {
     } else {
         for (idx, row) in snap.project_rows.iter().enumerate() {
             let is_last = idx + 1 == snap.project_rows.len();
-            rows = rows.child(project_activity_row(row, is_last));
+            rows = rows.child(project_activity_row(row, idx, is_last));
         }
     }
 
+    // The headings line up with the rows' cells: the same side padding, and the same columns.
+    let mut header = view()
+        .test_id("dashboard-projects-header")
+        .flex_row()
+        .items_center()
+        .px(px(4.0))
+        .pb(px(8.0))
+        .border_b_1()
+        .border_color(palette::divider_color())
+        .child(
+            table_col_header("Project")
+                .test_id("dashboard-projects-heading-project")
+                .flex_1()
+                .min_w(px(PROJECT_COLUMN_MIN_WIDTH)),
+        );
+    for column in NUMERIC_COLUMNS {
+        header = header.child(table_num_header(column));
+    }
+
     card()
+        .test_id("dashboard-projects")
         .flex_1()
         .min_w(px(0.0))
         .p(px(16.0))
@@ -843,21 +935,7 @@ fn projects_worked_on_card(snap: &DashboardSnapshot) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .pb(px(8.0))
-                .border_b_1()
-                .border_color(palette::divider_color())
-                .child(table_col_header("Project").flex_1().min_w(px(0.0)))
-                .child(table_num_header("Issues resolved", 100.0))
-                .child(table_num_header("PRs merged", 84.0))
-                .child(table_num_header("Runs", 56.0))
-                .child(table_num_header("Chats", 56.0))
-                .child(table_num_header("Succeeded", 92.0))
-                .child(table_num_header("Cost", 76.0)),
-        )
+        .child(header)
         .child(rows)
 }
 
@@ -869,27 +947,35 @@ fn table_col_header(label: &'static str) -> Text {
         .truncate()
 }
 
-/// Fixed-width, right-aligned header over a numeric column.
-fn table_num_header(label: &'static str, width: f32) -> Text {
-    table_col_header(label)
-        .w(px(width))
-        .flex_shrink_0()
+/// Right-aligned heading over a numeric column, cut with an ellipsis when a narrow window leaves
+/// its column too little room for it.
+fn table_num_header(column: NumericColumn) -> Text {
+    numeric_column_width(table_col_header(column.heading), column)
+        .test_id(&format!("dashboard-projects-heading-{}", column.key))
         .text_right()
 }
 
-/// Fixed-width, right-aligned numeric cell in the projects table.
-fn table_num_cell(value: String, width: f32) -> Text {
-    text(value)
-        .w(px(width))
-        .flex_shrink_0()
-        .truncate()
+/// Right-aligned numeric cell in the projects table.
+fn table_num_cell(value: String, column: NumericColumn) -> Text {
+    numeric_column_width(text(value), column)
         .text_right()
         .tabular_nums()
         .text_size(px(12.5))
         .text_color(palette::text_primary())
 }
 
-fn project_activity_row(row: &ProjectActivityRow, is_last: bool) -> impl IntoElement {
+/// Gives a heading or cell of a numeric column the column's width: `column.width` while its row
+/// has room, shrinking down to `column.min_width` in a narrower window, and cut with an ellipsis
+/// when what it says is wider than that.
+fn numeric_column_width(cell: Text, column: NumericColumn) -> Text {
+    cell.shrink_and_truncate()
+        .basis(px(column.width))
+        .min_w(px(column.min_width))
+}
+
+/// A project's row in "Projects worked on", the `index`th: its name and source, and a cell for
+/// each numeric column. A long name is cut with an ellipsis before its source, which stays whole.
+fn project_activity_row(row: &ProjectActivityRow, index: usize, is_last: bool) -> impl IntoElement {
     let project_name = row.project_name.clone();
     let toggle_filter = move || {
         let current = store::dashboard_project_filter();
@@ -906,7 +992,9 @@ fn project_activity_row(row: &ProjectActivityRow, is_last: bool) -> impl IntoEle
         format!("{} · {}%", row.succeeded, row.success_rate_pct())
     };
 
+    let test_id = format!("dashboard-project-{index}");
     let mut container = button()
+        .test_id(&test_id)
         .accessibility_label(format!("Filter by {}", row.project_name))
         .on_press(toggle_filter)
         .flex_row()
@@ -918,37 +1006,41 @@ fn project_activity_row(row: &ProjectActivityRow, is_last: bool) -> impl IntoEle
         .active(|s| s.opacity(0.8))
         .child(
             view()
+                .test_id(&format!("{test_id}-project"))
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(PROJECT_COLUMN_MIN_WIDTH))
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
                 .child(project_dot(row.color))
                 .child(
                     text(row.project_name.clone())
-                        .min_w(px(0.0))
-                        .truncate()
+                        .test_id(&format!("{test_id}-name"))
+                        .shrink_and_truncate()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
                 )
                 .child(
                     text(format!("· {}", row.source))
-                        .min_w(px(0.0))
-                        .truncate()
+                        .test_id(&format!("{test_id}-source"))
+                        .flex_shrink_0()
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
-        )
-        .child(table_num_cell(row.issues_resolved.to_string(), 100.0))
-        .child(table_num_cell(row.prs_merged.to_string(), 84.0))
-        .child(table_num_cell(row.runs.to_string(), 56.0))
-        .child(table_num_cell(row.chats.to_string(), 56.0))
-        .child(table_num_cell(succeeded_text, 92.0))
-        .child(table_num_cell(
-            format_cost_cents(row.est_cost_cents, row.cost_is_estimate),
-            76.0,
-        ));
+        );
+    let values = [
+        row.issues_resolved.to_string(),
+        row.prs_merged.to_string(),
+        row.runs.to_string(),
+        row.chats.to_string(),
+        succeeded_text,
+        format_cost_cents(row.est_cost_cents, row.cost_is_estimate),
+    ];
+    for (column, value) in NUMERIC_COLUMNS.into_iter().zip(values) {
+        container = container
+            .child(table_num_cell(value, column).test_id(&format!("{test_id}-{}", column.key)));
+    }
 
     if !is_last {
         container = container
@@ -1089,7 +1181,9 @@ fn wait_time_card(snap: &DashboardSnapshot) -> impl IntoElement {
     };
 
     card()
+        .test_id("dashboard-wait-time")
         .flex_grow(1.18)
+        .flex_shrink(1.0)
         .min_w(px(0.0))
         .p(px(16.0))
         .gap(px(14.0))
@@ -1101,13 +1195,15 @@ fn wait_time_card(snap: &DashboardSnapshot) -> impl IntoElement {
         )
         .child(
             view()
+                .test_id("dashboard-wait-stats")
                 .flex_row()
                 .items_start()
                 .min_w(px(0.0))
                 .gap(px(32.0))
-                .child(wait_stat(median_display, "Median answer time"))
-                .child(wait_stat(longest_display, "Longest wait"))
+                .child(wait_stat("median", median_display, "Median answer time"))
+                .child(wait_stat("longest", longest_display, "Longest wait"))
                 .child(wait_stat(
+                    "total",
                     format_tenths_hours(wait.total_waiting_tenths_hours),
                     "Agent time spent waiting",
                 )),
@@ -1119,13 +1215,20 @@ fn wait_time_card(snap: &DashboardSnapshot) -> impl IntoElement {
         )
 }
 
-fn wait_stat(value: String, label: &'static str) -> impl IntoElement {
+/// A figure in "Time agents waited on you" and what it measures, `dashboard-wait-<key>`. In a card
+/// too narrow for the three side by side, each gives up room and is cut with an ellipsis
+/// (BRUK-243).
+fn wait_stat(key: &str, value: String, label: &'static str) -> impl IntoElement {
+    let test_id = format!("dashboard-wait-{key}");
     view()
+        .test_id(&test_id)
+        .flex_shrink(1.0)
         .min_w(px(0.0))
         .gap(px(3.0))
         .child(
             text(value)
-                .truncate()
+                .test_id(&format!("{test_id}-value"))
+                .shrink_and_truncate()
                 .text_size(px(21.0))
                 .font_weight(FontWeight::BOLD)
                 .tabular_nums()
@@ -1133,7 +1236,8 @@ fn wait_stat(value: String, label: &'static str) -> impl IntoElement {
         )
         .child(
             text(label)
-                .truncate()
+                .test_id(&format!("{test_id}-label"))
+                .shrink_and_truncate()
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
         )
@@ -1161,7 +1265,9 @@ fn worth_a_look_card(snap: &DashboardSnapshot) -> impl IntoElement {
     }
 
     card()
+        .test_id("dashboard-worth-a-look")
         .flex_grow(1.0)
+        .flex_shrink(1.0)
         .min_w(px(0.0))
         .p(px(16.0))
         .gap(px(12.0))
