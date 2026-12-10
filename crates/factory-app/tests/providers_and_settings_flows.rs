@@ -971,3 +971,371 @@ fn a_manager_secret_takes_a_new_reference_in_place() {
         }
     );
 }
+
+// ---- Long text in Settings › Secrets (BRUK-247) --------------------------------------------------
+
+/// An app secret's name that, with its manager's badge, its reference and its expiry date, is far
+/// too long for the room its buttons leave it.
+const LONG_APP_SECRET_NAME: &str = "GITHUB_PERSONAL_ACCESS_TOKEN";
+/// A reference into AWS Secrets Manager, with no place to break, too long for a line of its own
+/// beside the buttons at the Settings window's minimum width.
+const AWS_REFERENCE: &str =
+    "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/linear-AbCdEf";
+/// An app secret saved as "MCP servers only", whose Switch to Agent and Steps leaves its heading
+/// even less room.
+const UNDELIVERED_SECRET_NAME: &str = "LINEAR_TRIAGE_AGENT_API_KEY";
+/// A Bitwarden Secrets Manager reference: a UUID.
+const BWS_REFERENCE: &str = "4d9a7f1e-2b3c-4e5f-8a9b-0c1d2e3f4a5b";
+/// A credential's name too long for a line of its own beside Update… and Delete.
+const LONG_CREDENTIAL_NAME: &str = "Acme platform engineering release signing token for the production and staging deploy \
+     pipelines";
+/// The secret managers the Add Secret form offers as sources, more than fit on one line beside
+/// "Source:", with the arguments of the first too long for a line of the Secret Managers card.
+const LONG_SECRET_MANAGERS: [(&str, &str, &str, &[&str]); 5] = [
+    (
+        "aws",
+        "AWS Secrets Manager",
+        "aws",
+        &[
+            "secretsmanager",
+            "get-secret-value",
+            "--secret-id",
+            "{ref}",
+            "--query",
+            "SecretString",
+            "--output",
+            "text",
+            "--region",
+            "us-east-1",
+            "--profile",
+            "platform-engineering-prod",
+        ],
+    ),
+    (
+        "bws",
+        "Bitwarden Secrets Manager",
+        "bws",
+        &["secret", "get", "{ref}"],
+    ),
+    (
+        "pass",
+        "pass (Unix password store)",
+        "pass",
+        &["show", "{ref}"],
+    ),
+    (
+        "vault",
+        "HashiCorp Vault",
+        "vault",
+        &["kv", "get", "-field=value", "{ref}"],
+    ),
+    ("op", "1Password CLI", "op", &["read", "{ref}"]),
+];
+
+/// Opens Settings › Secrets in `app`, once `shows` is on it.
+fn open_settings_secrets(app: &mut nsh_testing::Headless, shows: &str) {
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-secrets").unwrap();
+    app.press("id:prefs-tab-secrets").unwrap();
+    app.wait_for(shows).unwrap();
+}
+
+/// Lays the Settings window out at its default width, 860 points, and at its minimum, 760, and
+/// has `check` look at it at each width.
+fn at_secrets_widths(app: &mut nsh_testing::Headless, check: impl Fn(&Layout<'_>, f32)) {
+    for width in [860.0, 760.0] {
+        resize_settings(app, width);
+        let layout = Layout::of(app.screen());
+        assert_eq!(layout.edges("id:prefs-surface").width(), width);
+        check(&layout, width);
+    }
+}
+
+/// Settings › Secrets keeps long names, references and commands clear of their rows' buttons at
+/// the window's default and minimum widths. An app secret with a long name, an AWS reference, an
+/// expiry date and the default sharing keeps its buttons whole inside its card: its heading goes
+/// on to more lines, its reference cut in its middle at 760 points, and its second line wraps,
+/// the broad exposure warning under who gets it. A secret saved as "MCP servers only" keeps its
+/// heading clear of Switch to Agent and Steps too, a credential's long name is cut with an
+/// ellipsis beside Update… and Delete, and a secret manager's long command wraps beside Remove,
+/// which stays whole. The Add Secret form's sources go on to more lines beside "Source:". Short
+/// values keep to one line, uncut (BRUK-247).
+#[test]
+fn long_secret_names_references_and_commands_stay_clear_of_their_buttons() {
+    use factory_core::{
+        AppPreferences, CommandManagerConfig, EnvScope, Exposure, InternalPurpose, SecretKind,
+        SecretRecord, Sharing,
+        secrets::{CredentialKind, format_expiry_date},
+    };
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("bruk.db");
+    let in_five_days = factory_core::secrets::local_today() + chrono::Days::new(5);
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let mut prefs = AppPreferences::empty();
+        for (id, name, program, args) in LONG_SECRET_MANAGERS {
+            prefs.secrets.command_managers.push(CommandManagerConfig {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                program: program.to_owned(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                timeout_secs: 30,
+                auth_env: Default::default(),
+                not_found_pattern: None,
+                enabled: true,
+            });
+        }
+        db.save_preferences(&prefs).unwrap();
+        let app_secret = |exposure| SecretKind::Env {
+            scope: EnvScope::App {
+                shared_with: Sharing::AllProjects,
+            },
+            exposure,
+        };
+        let mut long = SecretRecord::new_manager_ref(
+            LONG_APP_SECRET_NAME,
+            app_secret(Exposure::AgentAndSteps),
+            "aws",
+            AWS_REFERENCE,
+            100,
+        );
+        long.expires_on = Some(in_five_days);
+        db.insert_secret_row(&long).unwrap();
+        let undelivered = SecretRecord::new_manager_ref(
+            UNDELIVERED_SECRET_NAME,
+            app_secret(Exposure::RemovedMcpOnly),
+            "bws",
+            BWS_REFERENCE,
+            101,
+        );
+        db.insert_secret_row(&undelivered).unwrap();
+        let mut short =
+            SecretRecord::new_keychain("API_KEY", app_secret(Exposure::AgentAndSteps), 102);
+        short.preview = Some("\u{2026}3333".to_owned());
+        db.insert_secret_row(&short).unwrap();
+        let mut credential = SecretRecord::new_keychain(
+            LONG_CREDENTIAL_NAME,
+            SecretKind::Internal {
+                purpose: InternalPurpose::Credential {
+                    credential: CredentialKind::GitHubToken,
+                },
+            },
+            103,
+        );
+        credential.preview = Some("\u{2026}a1b2".to_owned());
+        credential.expires_on = Some(in_five_days);
+        db.insert_secret_row(&credential).unwrap();
+    }
+
+    let mut app = start_with_db(db_path);
+    open_settings_secrets(
+        &mut app,
+        &format!("id:prefs-secret-row-{LONG_APP_SECRET_NAME}"),
+    );
+    let expires = format!(
+        "Expires in 5 days \u{b7} {}",
+        format_expiry_date(in_five_days)
+    );
+    at_secrets_widths(&mut app, |layout, width| {
+        let surface = "id:prefs-surface";
+        // A short status keeps to one line in its pill, as it did.
+        let storage = "id:prefs-secrets-storage-card";
+        layout.assert_within_sides(storage, surface);
+        layout.assert_inside("id:prefs-secrets-store-status-pill", storage);
+        layout.assert_one_line("id:prefs-secrets-store-status");
+
+        // The long secret's heading goes on to more lines clear of its buttons, which stay whole
+        // inside the card.
+        let card = "id:prefs-secrets-app-card";
+        layout.assert_within_sides(card, surface);
+        let row = format!("id:prefs-secret-row-{LONG_APP_SECRET_NAME}");
+        let actions = format!("id:prefs-secret-actions-{LONG_APP_SECRET_NAME}");
+        let heading = format!("id:prefs-secret-heading-{LONG_APP_SECRET_NAME}");
+        let name = format!("id:prefs-secret-name-{LONG_APP_SECRET_NAME}");
+        let value = format!("id:prefs-secret-value-{LONG_APP_SECRET_NAME}");
+        let expiry = format!("id:prefs-secret-expiry-{LONG_APP_SECRET_NAME}");
+        layout.assert_within_sides(&row, card);
+        layout.assert_inside(&actions, &row);
+        for (button, label) in [
+            ("share", "All Projects"),
+            ("update", "Update\u{2026}"),
+            ("delete", "Delete"),
+        ] {
+            let button = format!("id:prefs-secret-{button}-{LONG_APP_SECRET_NAME}");
+            layout.assert_inside(&button, &actions);
+            layout.assert_one_line(&format!("{button} >> text:{label}"));
+        }
+        let badge = format!("{heading} >> text:aws");
+        let expiry_text = format!("{expiry} >> text:{expires}");
+        layout.assert_one_line(&name);
+        layout.assert_one_line(&badge);
+        layout.assert_one_line(&expiry_text);
+        for part in [&name, &badge, &value, &expiry] {
+            layout.assert_inside(part, &row);
+            assert!(
+                layout.edges(part).right <= layout.edges(&actions).left,
+                "{part} runs under the buttons at {width} points"
+            );
+        }
+        assert!(layout.edges(&value).top >= layout.edges(&name).bottom);
+        if width == 760.0 {
+            layout.assert_truncated(&value, EllipsizeMode::Middle);
+        }
+
+        // Who gets it wraps beside the broad exposure warning, which goes on to a line of its own
+        // at 760 points, both clear of the buttons.
+        let sharing = format!("id:prefs-secret-sharing-{LONG_APP_SECRET_NAME}");
+        let warning = format!("id:prefs-secret-broad-exposure-{LONG_APP_SECRET_NAME}");
+        for part in [&sharing, &warning] {
+            layout.assert_inside(part, &row);
+            assert!(
+                layout.edges(part).right <= layout.edges(&actions).left,
+                "{part} runs under the buttons at {width} points"
+            );
+        }
+        if width == 760.0 {
+            let (who, broad) = (layout.edges(&sharing), layout.edges(&warning));
+            assert!(broad.top >= who.bottom, "{broad:?} is beside {who:?}");
+        }
+
+        // A secret saved as "MCP servers only" keeps its heading and who gets it clear of Switch
+        // to Agent and Steps.
+        let row = format!("id:prefs-secret-row-{UNDELIVERED_SECRET_NAME}");
+        let actions = format!("id:prefs-secret-actions-{UNDELIVERED_SECRET_NAME}");
+        layout.assert_within_sides(&row, card);
+        layout.assert_inside(&actions, &row);
+        layout.assert_one_line(&format!(
+            "id:prefs-secret-deliver-{UNDELIVERED_SECRET_NAME} >> text:Switch to Agent and Steps"
+        ));
+        for part in ["name", "value", "sharing"] {
+            let part = format!("id:prefs-secret-{part}-{UNDELIVERED_SECRET_NAME}");
+            layout.assert_inside(&part, &row);
+            assert!(
+                layout.edges(&part).right <= layout.edges(&actions).left,
+                "{part} runs under the buttons at {width} points"
+            );
+        }
+
+        // A short secret keeps its heading on one line, uncut.
+        let (name, value) = (
+            "id:prefs-secret-name-API_KEY",
+            "id:prefs-secret-value-API_KEY",
+        );
+        layout.assert_one_line(name);
+        layout.assert_one_line(value);
+        assert!(layout.edges(value).top < layout.edges(name).bottom);
+
+        // The credential's long name is cut with an ellipsis clear of Update… and Delete.
+        let card = "id:prefs-secrets-credentials-card";
+        layout.assert_within_sides(card, surface);
+        let row = format!("id:prefs-credential-row-{LONG_CREDENTIAL_NAME}");
+        let actions = format!("id:prefs-credential-actions-{LONG_CREDENTIAL_NAME}");
+        let name = format!("id:prefs-credential-name-{LONG_CREDENTIAL_NAME}");
+        layout.assert_within_sides(&row, card);
+        layout.assert_inside(&actions, &row);
+        for (button, label) in [("update", "Update\u{2026}"), ("delete", "Delete")] {
+            layout.assert_one_line(&format!(
+                "id:prefs-credential-{button}-{LONG_CREDENTIAL_NAME} >> text:{label}"
+            ));
+        }
+        layout.assert_truncated(&name, EllipsizeMode::Tail);
+        for part in ["name", "value", "expiry"] {
+            let part = format!("id:prefs-credential-{part}-{LONG_CREDENTIAL_NAME}");
+            layout.assert_inside(&part, &row);
+            assert!(
+                layout.edges(&part).right <= layout.edges(&actions).left,
+                "{part} runs under the buttons at {width} points"
+            );
+        }
+
+        // The long command wraps beside Remove, which stays whole inside the card.
+        let card = "id:prefs-secrets-managers-card";
+        layout.assert_within_sides(card, surface);
+        let (row, command, remove) = (
+            "id:prefs-secrets-mgr-row-aws",
+            "id:prefs-secrets-mgr-command-aws",
+            "id:prefs-secrets-mgr-remove-aws",
+        );
+        layout.assert_within_sides(row, card);
+        layout.assert_inside(remove, row);
+        layout.assert_one_line(&format!("{remove} >> text:Remove"));
+        layout.assert_one_line("id:prefs-secrets-mgr-name-aws");
+        layout.assert_wraps(command);
+        layout.assert_inside(command, row);
+        assert!(layout.edges(command).right <= layout.edges(remove).left);
+    });
+
+    // The Add Secret form's sources go on to more lines beside "Source:", each whole inside it.
+    app.press("id:prefs-secrets-add-app-btn").unwrap();
+    app.wait_for("id:prefs-secrets-src-picker").unwrap();
+    at_secrets_widths(&mut app, |layout, _| {
+        let (form, row, picker) = (
+            "id:prefs-secrets-app-form",
+            "id:prefs-secrets-src-row",
+            "id:prefs-secrets-src-picker",
+        );
+        layout.assert_within_sides(form, "id:prefs-secrets-app-card");
+        layout.assert_inside(row, form);
+        layout.assert_inside(picker, row);
+        layout.assert_one_line(&format!("{row} >> text:Source:"));
+        let source = |id: &str| format!("id:prefs-secrets-src-{id}");
+        for (id, label) in [("keychain", "Keychain")].into_iter().chain(
+            LONG_SECRET_MANAGERS
+                .iter()
+                .map(|(id, name, _, _)| (*id, *name)),
+        ) {
+            layout.assert_inside(&source(id), picker);
+            layout.assert_one_line(&format!("{} >> text:{}", source(id), label));
+        }
+        let (first, last) = (
+            layout.edges(&source("keychain")),
+            layout.edges(&source("op")),
+        );
+        assert!(last.top >= first.bottom, "{last:?} is beside {first:?}");
+    });
+}
+
+/// An OS error saying why the Keychain can't be reached, as Linux's D-Bus gives, too long for one
+/// line of the Secret Storage card.
+const LONG_KEYCHAIN_ERROR: &str = "Platform secure storage failure: DBus error: \
+     org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.secrets was not provided \
+     by any .service files";
+
+/// A long Keychain error can be read in full on the Secret Storage card at the Settings window's
+/// default and minimum widths: it wraps inside the status pill, which stays inside the card, and
+/// the description keeps its room beside it (BRUK-247).
+#[test]
+fn a_long_keychain_error_wraps_inside_the_secret_storage_card() {
+    use factory_core::secrets::{MemoryStore, StoreStatus};
+
+    let temp = TempDir::new().unwrap();
+    let store = std::sync::Arc::new(MemoryStore::new());
+    store.set_status(StoreStatus::Unavailable(LONG_KEYCHAIN_ERROR.to_owned()));
+    let mut app = start_with_db_and_secret_store(temp.path().join("bruk.db"), store);
+    open_settings_secrets(&mut app, "id:prefs-secrets-store-status");
+    assert!(
+        app.screen()
+            .shows(&format!("Keychain unavailable: {LONG_KEYCHAIN_ERROR}"))
+    );
+    at_secrets_widths(&mut app, |layout, width| {
+        let (card, description, pill, status) = (
+            "id:prefs-secrets-storage-card",
+            "id:prefs-secrets-storage-description",
+            "id:prefs-secrets-store-status-pill",
+            "id:prefs-secrets-store-status",
+        );
+        layout.assert_within_sides(card, "id:prefs-surface");
+        layout.assert_inside(pill, card);
+        layout.assert_wraps(status);
+        layout.assert_inside(status, pill);
+        layout.assert_inside(description, card);
+        let (described, pilled) = (layout.edges(description), layout.edges(pill));
+        assert!(described.right <= pilled.left);
+        assert!(
+            described.width() >= pilled.width(),
+            "the description has {described:?} beside {pilled:?} at {width} points"
+        );
+    });
+}

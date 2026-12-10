@@ -85,6 +85,22 @@ pub fn start_with_db_and_path_env(db_path: PathBuf, path_env: OsString) -> Headl
     app
 }
 
+/// [`start_with_db`], with the app keeping its secrets in `store`, such as one that says why the
+/// Keychain can't be reached, in place of a new in-memory store of its own. The app's engine puts
+/// it in place in its own Bruk before the app starts (a UI set's setup), as it does the modules.
+pub fn start_with_db_and_secret_store(
+    db_path: PathBuf,
+    store: Arc<dyn factory_core::secrets::SecretStore>,
+) -> Headless {
+    let mut config = db_config(db_path, OsString::new());
+    let mut store_in_place = Registry::new();
+    store_in_place.setup(move || factory_store::replace_secret_store(Arc::clone(&store)));
+    config.ui_sets.push(store_in_place);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Dashboard").unwrap();
+    app
+}
+
 /// [`start_with_db`], recording the panics on the app's UI thread.
 pub fn start_with_db_watching_panics(db_path: PathBuf) -> (Headless, EnginePanics) {
     let (mut app, panics) = EnginePanics::start(db_config(db_path, OsString::new()));

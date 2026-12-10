@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use factory_config::{AppPreferences, BrukHome, HomeEnvironment};
-use factory_secrets::{MemoryStore, default_secret_store};
+use factory_secrets::{MemoryStore, SecretStore, default_secret_store};
 use factory_storage::ProjectDatabase;
 use factory_types::{AgentProviderId, CommandPath, ProjectId};
 use factory_workflows::FactoryState;
@@ -308,7 +308,7 @@ pub fn init_with_database_path_and_path_lookup(path: &Path, path_lookup: PathLoo
         ProjectDatabase::open(path),
         Some(BrukHome::with_database_path(path)),
         path_lookup,
-        Arc::new(MemoryStore::new()),
+        isolated_secret_store(),
         Vec::new(),
     );
     install_state(loaded);
@@ -320,8 +320,31 @@ pub fn init_with_home_environment(environment: HomeEnvironment, path_lookup: Pat
     install_state(AppState::from_environment(
         Ok(environment),
         path_lookup,
-        Arc::new(MemoryStore::new()),
+        isolated_secret_store(),
     ));
+}
+
+/// The secret store a test put in place of the in-memory one an isolated Bruk keeps its secrets
+/// in ([`replace_secret_store`]), if any.
+#[derive(Clone, Default)]
+struct ReplacedSecretStore(Option<Arc<dyn SecretStore>>);
+
+/// Has this Bruk keep its secrets in `store` instead of a new in-memory store when the store is
+/// next initialised against a database path or a home environment, as isolated tests start it.
+/// For headless UI tests whose Keychain says something of its own, such as why it can't be
+/// reached, called on the app's UI thread before it starts (a UI set's `Registry::setup`, which
+/// runs there before the app's root): other Bruks in the process (tests open several) keep their
+/// own.
+pub fn replace_secret_store(store: Arc<dyn SecretStore>) {
+    global::<ReplacedSecretStore>().set(ReplacedSecretStore(Some(store)));
+}
+
+/// The secret store an isolated Bruk keeps its secrets in: the one a test put in place
+/// ([`replace_secret_store`]), or else a new in-memory one that never reaches the Keychain.
+fn isolated_secret_store() -> Arc<dyn SecretStore> {
+    try_global::<ReplacedSecretStore>()
+        .and_then(|replaced| replaced.with_untracked(|r| r.0.clone()))
+        .unwrap_or_else(|| Arc::new(MemoryStore::new()))
 }
 
 /// Puts `loaded` in the domains' signals and starts what a newly opened Bruk folder runs.

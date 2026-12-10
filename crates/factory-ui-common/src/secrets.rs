@@ -15,7 +15,12 @@ use nsh_base::{
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
+
+/// The widest the Secret Storage card's status pill gets. A longer status, such as the OS error
+/// that says why the Keychain can't be reached, wraps inside it, and the description beside it
+/// keeps the rest of the row.
+const STORE_STATUS_MAX_WIDTH: f32 = 300.0;
 
 /// A banner for a secret problem (missing secret, locked Keychain, manager auth error, etc.).
 /// Red when it stopped a step or turn, amber otherwise.
@@ -205,7 +210,8 @@ fn store_status_card(
         ),
     };
 
-    let mut card = grouped_card("Secret Storage").child(card_divider()).child(
+    let mut card = grouped_card("Secret Storage").test_id("prefs-secrets-storage-card");
+    card = card.child(card_divider()).child(
         view()
             .px(px(16.0))
             .py(px(12.0))
@@ -218,6 +224,7 @@ fn store_status_card(
                     .gap(px(12.0))
                     .child(
                         view()
+                            .test_id("prefs-secrets-storage-description")
                             .flex_1()
                             .min_w(px(0.0))
                             .gap(px(2.0))
@@ -235,11 +242,19 @@ fn store_status_card(
                                 .text_color(palette::text_muted()),
                             ),
                     )
+                    // A long status, such as the OS error saying why the Keychain can't be
+                    // reached, wraps inside the pill, which keeps to its widest, so the
+                    // description keeps the rest of the row.
                     .child(
                         view()
+                            .test_id("prefs-secrets-store-status-pill")
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .max_w(px(STORE_STATUS_MAX_WIDTH))
                             .px(px(8.5))
                             .py(px(3.0))
-                            .rounded_full()
+                            // As round as a one-line pill's ends, and no rounder once it wraps.
+                            .rounded(px(10.0))
                             .bg(badge_bg)
                             .child(
                                 text(badge_text)
@@ -354,7 +369,8 @@ fn app_env_secrets_card(
             draft_expiry.set(String::new());
             add_open.update(|open| *open = !*open);
         }),
-    );
+    )
+    .test_id("prefs-secrets-app-card");
 
     if secrets.is_empty() {
         card = card.child(card_divider()).child(
@@ -403,24 +419,38 @@ fn app_env_secrets_card(
             }
         };
 
+        // The sources go on to more lines when they don't fit beside "Source:", and a source's
+        // name too long for a line of its own is cut with an ellipsis.
         let mut source_picker = view()
+            .test_id("prefs-secrets-src-picker")
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(6.0))
-            .child(pill_toggle(
-                "prefs-secrets-src-keychain",
-                "Keychain",
-                is_keychain,
-                move || draft_manager.set("keychain".to_owned()),
-            ));
+            .child(
+                pill_toggle(
+                    "prefs-secrets-src-keychain",
+                    "Keychain",
+                    is_keychain,
+                    move || draft_manager.set("keychain".to_owned()),
+                )
+                .flex_shrink(1.0)
+                .min_w(px(0.0)),
+            );
         for (mgr_id, mgr_label) in managers {
             let mid = mgr_id.clone();
             let label = mgr_label.clone();
             let active = selected_mgr == mid;
             let tid = format!("prefs-secrets-src-{mid}");
-            source_picker = source_picker.child(pill_toggle(&tid, &label, active, move || {
-                draft_manager.set(mid.clone());
-            }));
+            source_picker = source_picker.child(
+                pill_toggle(&tid, &label, active, move || {
+                    draft_manager.set(mid.clone());
+                })
+                .flex_shrink(1.0)
+                .min_w(px(0.0)),
+            );
         }
 
         let mut value_input = input()
@@ -447,16 +477,19 @@ fn app_env_secrets_card(
         }
 
         let mut form = view()
+            .test_id("prefs-secrets-app-form")
             .p(px(14.0))
             .gap(px(10.0))
             .bg(palette::card_inset_bg())
             .child(
                 view()
+                    .test_id("prefs-secrets-src-row")
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         text("Source:")
+                            .flex_shrink_0()
                             .text_size(px(11.5))
                             .text_color(palette::text_muted()),
                     )
@@ -621,12 +654,20 @@ fn app_secret_row(rec: &SecretRecord, updates: SecretUpdateDrafts) -> View {
         SecretSource::Manager { reference, .. } => reference.clone(),
     };
 
+    // The heading goes on to more lines where it doesn't fit beside the buttons, and a name or a
+    // reference too long for a line of its own is cut in its middle, so its start and its end
+    // both show. The source's badge and the expiry date stay whole.
     let mut heading = view()
+        .test_id(&format!("prefs-secret-heading-{}", rec.name))
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap(px(6.0))
+        .gap_x(px(6.0))
+        .gap_y(px(3.0))
         .child(
             text(rec.name.clone())
+                .test_id(&format!("prefs-secret-name-{}", rec.name))
+                .shrink_and_truncate_middle()
                 .app_class("font-mono")
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -635,6 +676,8 @@ fn app_secret_row(rec: &SecretRecord, updates: SecretUpdateDrafts) -> View {
         .child(source_badge(&rec.source.badge_label()))
         .child(
             text(value_label)
+                .test_id(&format!("prefs-secret-value-{}", rec.name))
+                .shrink_and_truncate_middle()
                 .app_class("font-mono")
                 .text_size(px(11.5))
                 .text_color(if rec.state == SecretState::NeedsValue {
@@ -644,40 +687,48 @@ fn app_secret_row(rec: &SecretRecord, updates: SecretUpdateDrafts) -> View {
                 }),
         );
     if let Some(note) = expiry_note(rec) {
-        heading = heading.child(note);
+        heading = heading.child(note.test_id(&format!("prefs-secret-expiry-{}", rec.name)));
+    }
+    // Who gets it wraps, and the broad exposure warning goes on to a line of its own where it
+    // doesn't fit beside it.
+    let mut sharing_line = view()
+        .test_id(&format!("prefs-secret-sharing-line-{}", rec.name))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(8.0))
+        .gap_y(px(3.0))
+        .child(
+            text(format!("{} · {}", sharing.label(), exposure.label()))
+                .test_id(&format!("prefs-secret-sharing-{}", rec.name))
+                .shrink_and_wrap()
+                .text_size(px(11.0))
+                .text_color(palette::text_muted()),
+        );
+    if broad_warning {
+        sharing_line = sharing_line.child(
+            view()
+                .test_id(&format!("prefs-secret-broad-exposure-{}", rec.name))
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(palette::pill_warning_bg())
+                .child(
+                    text("Broad exposure: every project's agents & shell steps")
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::pill_warning_text()),
+                ),
+        );
     }
     let mut left = view()
         .flex_1()
         .min_w(px(0.0))
         .gap(px(3.0))
         .child(heading)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    text(format!("{} · {}", sharing.label(), exposure.label()))
-                        .text_size(px(11.0))
-                        .text_color(palette::text_muted()),
-                )
-                .child(when(
-                    move || broad_warning,
-                    || {
-                        view()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(4.0))
-                            .bg(palette::pill_warning_bg())
-                            .child(
-                                text("Broad exposure: every project's agents & shell steps")
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette::pill_warning_text()),
-                            )
-                    },
-                )),
-        );
+        .child(sharing_line);
 
     if !exposure.is_delivered() {
         left = left.child(not_delivered_note());
@@ -688,7 +739,12 @@ fn app_secret_row(rec: &SecretRecord, updates: SecretUpdateDrafts) -> View {
         _ => Sharing::AllProjects,
     };
 
-    let mut actions = view().flex_row().items_center().gap(px(6.0));
+    let mut actions = view()
+        .test_id(&format!("prefs-secret-actions-{}", rec.name))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0));
     if !exposure.is_delivered() {
         actions = actions.child(small_action_button(
             &format!("prefs-secret-deliver-{}", rec.name),
@@ -728,6 +784,7 @@ fn app_secret_row(rec: &SecretRecord, updates: SecretUpdateDrafts) -> View {
 
     let mut row = view().px(px(16.0)).py(px(10.0)).gap(px(8.0)).child(
         view()
+            .test_id(&format!("prefs-secret-row-{}", rec.name))
             .flex_row()
             .items_center()
             .justify_between()
@@ -806,7 +863,8 @@ fn credentials_card(
                 add_open.update(|open| *open = !*open);
             },
         ),
-    );
+    )
+    .test_id("prefs-secrets-credentials-card");
 
     if credentials.is_empty() {
         card = card.child(card_divider()).child(
@@ -839,12 +897,20 @@ fn credential_row(credential: &SecretRecord, updates: SecretUpdateDrafts) -> Vie
     let kind = credential
         .credential_kind()
         .unwrap_or(CredentialKind::Other);
+    // The heading goes on to more lines where it doesn't fit beside the buttons. A name too long
+    // for a line of its own is cut with an ellipsis, and a reference in its middle, so its start
+    // and its end both show. The kind's badge and the expiry date stay whole.
     let mut heading = view()
+        .test_id(&format!("prefs-credential-heading-{}", credential.name))
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap(px(6.0))
+        .gap_x(px(6.0))
+        .gap_y(px(3.0))
         .child(
             text(credential.name.clone())
+                .test_id(&format!("prefs-credential-name-{}", credential.name))
+                .shrink_and_truncate()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_primary()),
@@ -852,6 +918,8 @@ fn credential_row(credential: &SecretRecord, updates: SecretUpdateDrafts) -> Vie
         .child(source_badge(kind.label()))
         .child(
             text(credential.display_preview())
+                .test_id(&format!("prefs-credential-value-{}", credential.name))
+                .shrink_and_truncate_middle()
                 .app_class("font-mono")
                 .text_size(px(11.5))
                 .text_color(if credential.state == SecretState::NeedsValue {
@@ -861,7 +929,8 @@ fn credential_row(credential: &SecretRecord, updates: SecretUpdateDrafts) -> Vie
                 }),
         );
     if let Some(note) = expiry_note(credential) {
-        heading = heading.child(note);
+        heading =
+            heading.child(note.test_id(&format!("prefs-credential-expiry-{}", credential.name)));
     }
     let mut left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(heading);
     if kind == CredentialKind::GitHubToken {
@@ -879,6 +948,7 @@ fn credential_row(credential: &SecretRecord, updates: SecretUpdateDrafts) -> Vie
     let delete_id = id.clone();
     let mut row = view().px(px(16.0)).py(px(10.0)).gap(px(8.0)).child(
         view()
+            .test_id(&format!("prefs-credential-row-{}", credential.name))
             .flex_row()
             .items_center()
             .justify_between()
@@ -886,6 +956,8 @@ fn credential_row(credential: &SecretRecord, updates: SecretUpdateDrafts) -> Vie
             .child(left)
             .child(
                 view()
+                    .test_id(&format!("prefs-credential-actions-{}", credential.name))
+                    .flex_shrink_0()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
@@ -1065,7 +1137,8 @@ fn secret_managers_card(
                 add_mgr_open.update(|open| *open = !*open);
             },
         ),
-    );
+    )
+    .test_id("prefs-secrets-managers-card");
 
     if settings.command_managers.is_empty() {
         card = card.child(card_divider()).child(
@@ -1077,27 +1150,34 @@ fn secret_managers_card(
         );
     }
 
-    // Configured Command Managers
+    // Configured Command Managers. A long name or command wraps in the room Remove leaves it, and
+    // Remove stays whole.
     for mgr in &settings.command_managers {
         let mid = mgr.id.clone();
         card = card.child(card_divider()).child(
             view()
+                .test_id(&format!("prefs-secrets-mgr-row-{}", mgr.id))
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(12.0))
                 .px(px(16.0))
                 .py(px(10.0))
                 .child(
                     view()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .gap(px(2.0))
                         .child(
                             text(format!("{} ({})", mgr.name, mgr.id))
+                                .test_id(&format!("prefs-secrets-mgr-name-{}", mgr.id))
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_primary()),
                         )
                         .child(
                             text(format!("{} {}", mgr.program, mgr.args.join(" ")))
+                                .test_id(&format!("prefs-secrets-mgr-command-{}", mgr.id))
                                 .app_class("font-mono")
                                 .text_size(px(11.0))
                                 .text_color(palette::text_muted()),
@@ -1107,6 +1187,7 @@ fn secret_managers_card(
                     button()
                         .test_id(&format!("prefs-secrets-mgr-remove-{}", mgr.id))
                         .on_press(move || store::remove_command_manager(&mid))
+                        .flex_shrink_0()
                         .px(px(8.0))
                         .py(px(3.0))
                         .rounded(px(5.0))
@@ -1742,12 +1823,14 @@ fn source_badge(label: &str) -> View {
         )
 }
 
+/// A choice among a few, shown as a pill. Its label is cut with an ellipsis if the pill is given
+/// less room than it needs, which only one that can shrink (`flex_shrink`) ever is.
 fn pill_toggle(
     test_id: &str,
     label: &str,
     active: bool,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> nsh_base::ButtonElement {
     button()
         .test_id(test_id)
         .on_press(on_press)
@@ -1768,6 +1851,7 @@ fn pill_toggle(
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(
             text(label.to_owned())
+                .shrink_and_truncate()
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if active {

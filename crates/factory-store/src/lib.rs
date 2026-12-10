@@ -285,7 +285,7 @@ pub use shell::{
 };
 pub use state::{
     PathLookup, init_default, init_with_database_path, init_with_database_path_and_path_lookup,
-    init_with_home_environment,
+    init_with_home_environment, replace_secret_store,
 };
 pub use step_types::{StepTypeInfo, module_step_type, module_step_types};
 pub use updater::{
