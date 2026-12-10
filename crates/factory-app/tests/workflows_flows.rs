@@ -6902,3 +6902,475 @@ fn startup_takes_the_history_of_an_old_run_that_never_ended_with_its_folder() {
     assert!(runs.join("unended-new").is_dir());
     assert_eq!(history_len("unended-new"), 1);
 }
+
+// ---- Long text in Project Settings (BRUK-244) ----------------------------------------------------
+
+/// Registers the project `name` at `<temp>/<name>`, has `setup` add to its settings and to Bruk's
+/// database, and opens its Project Settings on the tab whose test id is `tab` in a window 1100
+/// points wide.
+fn project_settings_at_1100(
+    temp: &TempDir,
+    name: &str,
+    tab: &str,
+    setup: impl FnOnce(
+        &factory_core::ProjectDatabase,
+        factory_core::ProjectId,
+        &mut factory_core::ProjectSettings,
+    ),
+) -> nsh_testing::Headless {
+    use nsh_core::prelude::{Size, px};
+
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join(name);
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db.register_project(name, &repo_dir, "main", "").unwrap();
+        let mut settings =
+            factory_core::ProjectSettings::empty(name, &repo_dir.display().to_string(), "main");
+        setup(&db, project.id, &mut settings);
+        db.save_project_settings(project.id, &settings).unwrap();
+    }
+    let mut app = start_with_db(db_path);
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for(&format!("{name} \u{b7} Issues & intake"))
+        .unwrap();
+    app.press(&format!("id:{tab}")).unwrap();
+    app
+}
+
+/// Three saved GitHub tokens, more than fit on one line of the token editor with their expiry
+/// notices. The first one's name is too long for the Sign-in row beside its buttons.
+const SAVED_TOKENS: [&str; 3] = [
+    "Acme platform team deploy token",
+    "Personal GitHub token",
+    "Release bot token",
+];
+
+/// General › Pull requests keeps long token names inside its card in a window 1100 points wide:
+/// the Sign-in summary of a project signed in with a long-named token wraps, clear of Update… and
+/// Use GitHub CLI, with its expiry pill whole beside it, and three saved tokens with expiry
+/// notices go on to more lines of the token editor's picker, where each can be seen and picked
+/// (BRUK-244).
+#[test]
+fn saved_tokens_and_a_long_sign_in_stay_inside_the_pull_requests_card() {
+    use factory_core::{
+        InternalPurpose, SecretKind, SecretRecord,
+        secrets::{CredentialKind, format_expiry_date},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let in_five_days = factory_core::secrets::local_today() + chrono::Days::new(5);
+    let mut app =
+        project_settings_at_1100(&temp, "long-tokens", "ps-tab-general", |db, _, settings| {
+            let ids: Vec<String> = SAVED_TOKENS
+                .iter()
+                .map(|name| {
+                    let mut token = SecretRecord::new_keychain(
+                        *name,
+                        SecretKind::Internal {
+                            purpose: InternalPurpose::Credential {
+                                credential: CredentialKind::GitHubToken,
+                            },
+                        },
+                        0,
+                    );
+                    token.expires_on = Some(in_five_days);
+                    token.preview = Some("\u{2026}a1b2".to_owned());
+                    db.insert_secret_row(&token).unwrap();
+                    token.id
+                })
+                .collect();
+            settings.github_auth_mode = factory_types::IssueSourceAuthMode::PersonalToken;
+            settings.github_pat_id = Some(ids[0].clone());
+        });
+    let signed_in_with = |name: &str| format!("Personal access token \u{b7} {name} (\u{2026}a1b2)");
+    app.wait_for(&signed_in_with(SAVED_TOKENS[0])).unwrap();
+    let layout = Layout::of(app.screen());
+
+    // The summary wraps, and the expiry pill and the buttons stay whole beside it in the row.
+    let (card, row) = ("id:ps-pull-requests-card", "id:ps-sign-in-row");
+    let (summary, pill, actions) = (
+        "id:ps-sign-in-summary",
+        "id:ps-sign-in-expiry",
+        "id:ps-sign-in-actions",
+    );
+    layout.assert_inside(row, card);
+    layout.assert_wraps(summary);
+    layout.assert_inside(summary, row);
+    layout.assert_inside(pill, row);
+    layout.assert_one_line(&format!(
+        "{pill} >> text:Expires in 5 days \u{b7} {}",
+        format_expiry_date(in_five_days)
+    ));
+    assert!(layout.edges(summary).right <= layout.edges(pill).left);
+    layout.assert_inside(actions, row);
+    for (button, label) in [
+        ("id:ps-update-token-btn", "Update\u{2026}"),
+        ("id:ps-use-gh-cli-btn", "Use GitHub CLI"),
+    ] {
+        layout.assert_inside(button, actions);
+        layout.assert_one_line(&format!("{button} >> text:{label}"));
+    }
+    assert!(layout.edges(pill).right <= layout.edges(actions).left);
+
+    // Update… shows the saved tokens, which go on to more lines, each whole inside the card.
+    app.press("id:ps-update-token-btn").unwrap();
+    app.wait_for("id:ps-saved-tokens").unwrap();
+    let layout = Layout::of(app.screen());
+    let picker = "id:ps-saved-tokens";
+    layout.assert_inside(picker, card);
+    for name in SAVED_TOKENS {
+        let button = format!("id:ps-select-pat-{name}");
+        layout.assert_inside(&button, picker);
+        layout.assert_one_line(&format!("{button} >> text:{name} \u{b7} Expires in 5 days"));
+    }
+    let token = |name: &str| layout.edges(&format!("id:ps-select-pat-{name}"));
+    let (first, last) = (token(SAVED_TOKENS[0]), token(SAVED_TOKENS[2]));
+    assert!(last.top >= first.bottom, "{last:?} is beside {first:?}");
+
+    // The last one can be picked.
+    app.press(&format!("id:ps-select-pat-{}", SAVED_TOKENS[2]))
+        .unwrap();
+    app.wait_for(&signed_in_with(SAVED_TOKENS[2])).unwrap();
+}
+
+/// An environment variable's key too long for the Variable column, which has no place to break.
+const LONG_ENV_KEY: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
+/// A project secret's name too long for the Variable column beside its source's badge.
+const LONG_PROJECT_SECRET: &str = "CLOUDFLARE_API_TOKEN_PRODUCTION";
+/// An app secret's name too long for its row beside its source and expiry date.
+const LONG_APP_SECRET: &str = "SENTRY_AUTH_TOKEN_FOR_RELEASES";
+
+/// Three secret managers, which with Keychain are more sources than fit on one line of the Add
+/// Variable form beside its hint.
+const SECRET_MANAGERS: [&str; 3] = [
+    "1Password CLI",
+    "Bitwarden Secrets Manager",
+    "HashiCorp Vault",
+];
+
+/// Environment › Environment & Secrets cuts a long variable key and a long project secret name in
+/// their middle inside the Variable column in a window 1100 points wide, the secret's badge whole
+/// beside it, and every row's Remove and Update… stay inside the card. An inherited app secret's
+/// long name is cut in its middle beside its source and expiry date, and Override, Exclude and
+/// Update… stay whole beside it. A short key keeps to one line, uncut. With three secret managers,
+/// the Add Variable form's hint wraps and its sources go on to more lines inside the form
+/// (BRUK-244).
+#[test]
+fn long_env_var_keys_and_secret_names_are_cut_inside_their_columns() {
+    use factory_core::{
+        EnvScope, Exposure, SecretKind, SecretRecord, Sharing, secrets::format_expiry_date,
+    };
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let in_five_days = factory_core::secrets::local_today() + chrono::Days::new(5);
+    let mut long_key_id = 0;
+    let mut app = project_settings_at_1100(
+        &temp,
+        "long-env",
+        "ps-tab-environment",
+        |db, project_id, settings| {
+            long_key_id = settings
+                .add_env_var(LONG_ENV_KEY, "http://localhost:4318", false)
+                .unwrap();
+            settings
+                .add_env_var("API_TIMEOUT_MS", "30000", false)
+                .unwrap();
+            let project_secret = SecretRecord::new_keychain(
+                LONG_PROJECT_SECRET,
+                SecretKind::Env {
+                    scope: EnvScope::Project(project_id),
+                    exposure: Exposure::AgentAndSteps,
+                },
+                0,
+            );
+            db.insert_secret_row(&project_secret).unwrap();
+            let mut app_secret = SecretRecord::new_keychain(
+                LONG_APP_SECRET,
+                SecretKind::Env {
+                    scope: EnvScope::App {
+                        shared_with: Sharing::AllProjects,
+                    },
+                    exposure: Exposure::AgentAndSteps,
+                },
+                0,
+            );
+            app_secret.expires_on = Some(in_five_days);
+            db.insert_secret_row(&app_secret).unwrap();
+            let mut prefs = factory_core::AppPreferences::empty();
+            for (i, name) in SECRET_MANAGERS.iter().enumerate() {
+                prefs
+                    .secrets
+                    .command_managers
+                    .push(factory_core::CommandManagerConfig {
+                        id: format!("manager-{i}"),
+                        name: (*name).to_owned(),
+                        program: "true".to_owned(),
+                        args: Vec::new(),
+                        timeout_secs: 30,
+                        auth_env: Default::default(),
+                        not_found_pattern: None,
+                        enabled: true,
+                    });
+            }
+            db.save_preferences(&prefs).unwrap();
+        },
+    );
+    app.wait_for(&format!("id:ps-inherited-row-{LONG_APP_SECRET}"))
+        .unwrap();
+    let layout = Layout::of(app.screen());
+    let card = "id:ps-env-vars-card";
+
+    // The long key is cut in its middle inside its column, and Remove stays whole in the card.
+    let row = format!("id:ps-env-row-{LONG_ENV_KEY}");
+    let key = format!("id:ps-env-key-{LONG_ENV_KEY}");
+    layout.assert_inside(&row, card);
+    layout.assert_truncated(&key, EllipsizeMode::Middle);
+    layout.assert_inside(&key, &format!("id:ps-env-key-column-{LONG_ENV_KEY}"));
+    let remove = format!("id:ps-env-remove-{long_key_id}");
+    layout.assert_inside(&remove, &row);
+    layout.assert_one_line(&format!("{remove} >> text:Remove"));
+    // A short key keeps to one line, uncut.
+    layout.assert_one_line("id:ps-env-key-API_TIMEOUT_MS");
+
+    // The long secret name is cut in its middle before its badge, which stays whole in the column,
+    // and Update… and Remove stay whole in the card.
+    let row = format!("id:ps-secret-row-{LONG_PROJECT_SECRET}");
+    let column = format!("id:ps-secret-name-column-{LONG_PROJECT_SECRET}");
+    let name = format!("id:ps-secret-name-{LONG_PROJECT_SECRET}");
+    let badge = format!("id:ps-secret-badge-{LONG_PROJECT_SECRET}");
+    layout.assert_inside(&row, card);
+    layout.assert_truncated(&name, EllipsizeMode::Middle);
+    layout.assert_inside(&name, &column);
+    layout.assert_inside(&badge, &column);
+    layout.assert_one_line(&format!("{badge} >> text:Keychain"));
+    assert!(layout.edges(&name).right <= layout.edges(&badge).left);
+    for (button, label) in [
+        (
+            format!("id:ps-secret-update-{LONG_PROJECT_SECRET}"),
+            "Update\u{2026}",
+        ),
+        (
+            format!("id:ps-secret-delete-{LONG_PROJECT_SECRET}"),
+            "Remove",
+        ),
+    ] {
+        layout.assert_inside(&button, &row);
+        layout.assert_one_line(&format!("{button} >> text:{label}"));
+    }
+
+    // The inherited secret's name is cut in its middle before its source and expiry date, which
+    // stay whole, and its buttons stay whole beside them in the card.
+    let card = "id:ps-env-inherited-card";
+    let row = format!("id:ps-inherited-row-{LONG_APP_SECRET}");
+    let name = format!("id:ps-inherited-name-{LONG_APP_SECRET}");
+    let actions = format!("id:ps-inherited-actions-{LONG_APP_SECRET}");
+    layout.assert_inside(&row, card);
+    layout.assert_truncated(&name, EllipsizeMode::Middle);
+    layout.assert_inside(&name, &row);
+    let source = format!("{row} >> text:Keychain");
+    let expiry = format!(
+        "{row} >> text:Expires in 5 days \u{b7} {}",
+        format_expiry_date(in_five_days)
+    );
+    for text in [&source, &expiry] {
+        layout.assert_one_line(text);
+        layout.assert_inside(text, &row);
+    }
+    assert!(layout.edges(&name).right <= layout.edges(&source).left);
+    assert!(layout.edges(&expiry).right <= layout.edges(&actions).left);
+    layout.assert_inside(&actions, &row);
+    for label in ["Override", "Exclude", "Update\u{2026}"] {
+        layout.assert_one_line(&format!("{actions} >> text:{label}"));
+    }
+
+    // Stored as a secret, the Add Variable form's hint wraps beside the sources, which go on to
+    // more lines, each whole inside the form.
+    app.press("id:ps-env-add-btn").unwrap();
+    app.wait_for("id:ps-env-secret-checkbox").unwrap();
+    app.press("id:ps-env-secret-checkbox").unwrap();
+    app.wait_for("id:ps-env-secret-sources").unwrap();
+    let layout = Layout::of(app.screen());
+    let (form, options, hint, sources) = (
+        "id:ps-env-add-form",
+        "id:ps-env-secret-options",
+        "id:ps-env-secret-hint",
+        "id:ps-env-secret-sources",
+    );
+    layout.assert_inside(options, form);
+    layout.assert_wraps(hint);
+    layout.assert_inside(hint, options);
+    layout.assert_inside(sources, options);
+    assert!(layout.edges(hint).right <= layout.edges(sources).left);
+    let source = |name: &str| format!("{sources} >> text:{name}");
+    for name in ["Keychain"].into_iter().chain(SECRET_MANAGERS) {
+        layout.assert_one_line(&source(name));
+        layout.assert_inside(&source(name), sources);
+    }
+    let (first, last) = (
+        layout.edges(&source("Keychain")),
+        layout.edges(&source(SECRET_MANAGERS[2])),
+    );
+    assert!(last.top >= first.bottom, "{last:?} is beside {first:?}");
+}
+
+/// A workflow name too long for the intake rules' Run workflow column beside Remove.
+const LONG_INTAKE_WORKFLOW: &str = "Triage and fix every issue the tracker sends us";
+/// A trusted host too long for its row beside Remove, with no place to break.
+const LONG_TRUSTED_HOST: &str =
+    "mirror-artifacts.build-cache.eu-central-1.internal.platform-engineering.example.com";
+
+/// In a window 1100 points wide a long workflow name is cut with an ellipsis inside the intake
+/// rules' Run workflow column, beside Remove, which stays whole, and a long trusted host is cut in
+/// its middle beside its Remove under Agents & limits. A short workflow name and host keep to one
+/// line, uncut. In a window 800 points wide an issue source's title is cut with an ellipsis inside
+/// its narrower card, beside its radio circle, which stays on the card (BRUK-244).
+#[test]
+fn a_long_intake_workflow_and_trusted_host_are_cut_inside_their_rows() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let (mut rule_id, mut fallback_id) = (0, 0);
+    let mut app = project_settings_at_1100(
+        &temp,
+        "long-rules",
+        "ps-tab-issues-intake",
+        |_, _, settings| {
+            settings.set_fallback_workflow("Fix issue");
+            rule_id = settings
+                .add_intake_rule("ship", LONG_INTAKE_WORKFLOW)
+                .unwrap();
+            fallback_id = settings
+                .intake_rules
+                .iter()
+                .find(|rule| rule.is_fallback())
+                .unwrap()
+                .id;
+            for host in [LONG_TRUSTED_HOST, "registry.npmjs.org"] {
+                settings.sandbox_network.add_trusted_host(host).unwrap();
+            }
+        },
+    );
+    // Remove shows on every rule but the last while a rule is being added.
+    app.wait_for("id:ps-add-rule-btn").unwrap();
+    app.press("id:ps-add-rule-btn").unwrap();
+    let remove = format!("id:ps-remove-rule-{rule_id}");
+    app.wait_for(&remove).unwrap();
+    let layout = Layout::of(app.screen());
+
+    let column = format!("id:ps-rule-workflow-column-{rule_id}");
+    let name = format!("id:ps-rule-workflow-{rule_id}");
+    layout.assert_inside(&column, "id:ps-intake-rules-table");
+    layout.assert_truncated(&name, EllipsizeMode::Tail);
+    layout.assert_inside(&name, &column);
+    layout.assert_inside(&remove, &column);
+    layout.assert_one_line(&format!("{remove} >> text:Remove"));
+    assert!(layout.edges(&name).right <= layout.edges(&remove).left);
+    layout.assert_one_line(&format!("id:ps-rule-workflow-{fallback_id}"));
+
+    // A source's title keeps to one line beside its radio circle in its card at 1100 points, and
+    // at 800 points it's cut with an ellipsis, the radio circle still on the card.
+    let (card, title, radio) = (
+        "id:ps-source-github",
+        "id:ps-source-github-title",
+        "id:ps-source-github-radio",
+    );
+    let check = |layout: &Layout| {
+        layout.assert_inside(title, card);
+        layout.assert_inside(radio, card);
+        assert!(layout.edges(title).right <= layout.edges(radio).left);
+    };
+    check(&layout);
+    layout.assert_one_line(title);
+    app.set_viewport(Size::new(px(800.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    check(&layout);
+    layout.assert_truncated(title, EllipsizeMode::Tail);
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+
+    app.press("id:ps-tab-agents-limits").unwrap();
+    app.wait_for("id:ps-trusted-host-row-1").unwrap();
+    let layout = Layout::of(app.screen());
+    let (row, host) = ("id:ps-trusted-host-row-0", "id:ps-trusted-host-0");
+    layout.assert_inside(row, "id:ps-network-card");
+    layout.assert_truncated(host, EllipsizeMode::Middle);
+    layout.assert_inside(host, row);
+    let remove = format!("{row} >> id:ps-trusted-host-remove");
+    layout.assert_inside(&remove, row);
+    layout.assert_one_line(&format!("{remove} >> text:Remove"));
+    assert!(layout.edges(host).right <= layout.edges(&remove).left);
+    layout.assert_one_line("id:ps-trusted-host-1");
+}
+
+/// An MCP server name too long for its row on the MCP servers tab.
+const LONG_MCP_SERVER: &str =
+    "acme-platform-engineering-observability-tracing-metrics-and-incident-response-gateway";
+
+/// In a window 1100 points wide a long MCP server name is cut with an ellipsis beside how it's
+/// reached on the MCP servers tab, and a variable the server needs, saved as "MCP servers only",
+/// keeps its name whole under Environment › Needed by MCP Servers while its status wraps beside
+/// Switch to Agent and Steps, which stays whole inside the card (BRUK-244).
+#[test]
+fn a_long_mcp_server_name_and_needed_status_stay_inside_their_rows() {
+    use factory_core::{EnvScope, Exposure, SecretKind, SecretRecord};
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let agents = temp.path().join("long-mcp/.agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("mcp_config.json"),
+        format!(
+            r#"{{"mcpServers":{{"{LONG_MCP_SERVER}":{{"command":"npx","env":{{"GITHUB_TOKEN":"${{GITHUB_TOKEN}}"}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let mut app = project_settings_at_1100(
+        &temp,
+        "long-mcp",
+        "ps-tab-mcp-servers",
+        |db, project_id, _| {
+            let token = SecretRecord::new_keychain(
+                "GITHUB_TOKEN",
+                SecretKind::Env {
+                    scope: EnvScope::Project(project_id),
+                    exposure: Exposure::RemovedMcpOnly,
+                },
+                0,
+            );
+            db.insert_secret_row(&token).unwrap();
+        },
+    );
+    let row = format!("id:ps-mcp-server-row-{LONG_MCP_SERVER}");
+    app.wait_for(&row).unwrap();
+    let layout = Layout::of(app.screen());
+    let title = format!("id:ps-mcp-server-title-{LONG_MCP_SERVER}");
+    let name = format!("id:ps-mcp-server-name-{LONG_MCP_SERVER}");
+    layout.assert_inside(&title, &row);
+    layout.assert_truncated(&name, EllipsizeMode::Tail);
+    layout.assert_inside(&name, &title);
+
+    app.press("id:ps-tab-environment").unwrap();
+    let row = "id:ps-mcp-needed-row-GITHUB_TOKEN";
+    app.wait_for(row).unwrap();
+    let layout = Layout::of(app.screen());
+    let (name, status, switch) = (
+        "id:ps-mcp-needed-name-GITHUB_TOKEN",
+        "id:ps-mcp-needed-status-GITHUB_TOKEN",
+        format!("{row} >> id:ps-mcp-needed-deliver"),
+    );
+    layout.assert_inside(row, "id:ps-env-mcp-needed-card");
+    layout.assert_one_line(name);
+    layout.assert_wraps(status);
+    layout.assert_inside(status, row);
+    assert!(layout.edges(name).right <= layout.edges(status).left);
+    layout.assert_inside(&switch, row);
+    layout.assert_one_line(&format!("{switch} >> text:Switch to Agent and Steps"));
+    assert!(layout.edges(status).right <= layout.edges(&switch).left);
+}

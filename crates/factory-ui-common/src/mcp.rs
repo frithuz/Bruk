@@ -11,7 +11,7 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 
 use factory_store::{self as store, McpServerError};
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 // --- Problem banner ---------------------------------------------------------------------
 
@@ -278,12 +278,16 @@ fn file_caption(mcp: &store::ProjectMcpView) -> String {
 /// (values only where they're written with `${VAR}`), whether it's disabled, and the last error
 /// each agent reported for it.
 fn server_row(server: &McpServerDef, errors: &[&McpServerError]) -> View {
+    // A long name is cut with an ellipsis beside its transport and Disabled, which stay whole.
     let mut title = view()
+        .test_id(&format!("ps-mcp-server-title-{}", server.name))
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .child(
             text(server.name.clone())
+                .test_id(&format!("ps-mcp-server-name-{}", server.name))
+                .shrink_and_truncate()
                 .app_class("font-mono")
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
@@ -295,6 +299,7 @@ fn server_row(server: &McpServerDef, errors: &[&McpServerError]) -> View {
         )
         .child(
             text(server.transport.kind_label())
+                .flex_shrink_0()
                 .text_size(px(10.5))
                 .text_color(palette::text_muted()),
         );
@@ -302,6 +307,7 @@ fn server_row(server: &McpServerDef, errors: &[&McpServerError]) -> View {
         title = title.child(
             text("Disabled")
                 .test_id("ps-mcp-server-disabled")
+                .flex_shrink_0()
                 .px(px(6.0))
                 .py(px(1.0))
                 .rounded(px(4.0))
@@ -383,6 +389,7 @@ fn server_row(server: &McpServerDef, errors: &[&McpServerError]) -> View {
         details = details.child(server_error(error));
     }
     view()
+        .test_id(&format!("ps-mcp-server-row-{}", server.name))
         .flex_row()
         .items_center()
         .gap(px(12.0))

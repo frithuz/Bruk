@@ -17,7 +17,7 @@ use nsh_base::{SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 /// Main-panel Project Settings split view: section rail on the left, settings content on the right.
 pub fn project_settings_view() -> impl IntoElement {
@@ -353,6 +353,7 @@ fn source_option_card(card: SourceCard) -> impl IntoElement {
         })
         .active(|s| s.opacity(0.9))
         .disabled_style(|s| s.opacity(0.65))
+        // A long title is cut with an ellipsis, so the radio circle stays on the card.
         .child(
             view()
                 .w_full()
@@ -362,6 +363,8 @@ fn source_option_card(card: SourceCard) -> impl IntoElement {
                 .gap(px(8.0))
                 .child(
                     view()
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
@@ -383,12 +386,14 @@ fn source_option_card(card: SourceCard) -> impl IntoElement {
                         )
                         .child(
                             text(title)
+                                .test_id(&format!("{test_id}-title"))
+                                .shrink_and_truncate()
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(title_color),
                         ),
                 )
-                .child(radio_circle(selected, disabled)),
+                .child(radio_circle(selected, disabled).test_id(&format!("{test_id}-radio"))),
         )
         .child(
             text(description)
@@ -406,7 +411,7 @@ fn source_option_card(card: SourceCard) -> impl IntoElement {
     body
 }
 
-fn radio_circle(selected: bool, disabled: bool) -> impl IntoElement {
+fn radio_circle(selected: bool, disabled: bool) -> View {
     let outer = view()
         .w(px(16.0))
         .h(px(16.0))
@@ -582,6 +587,7 @@ fn pull_requests_section(
         ))
         .child(
             view()
+                .test_id("ps-pull-requests-card")
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(palette::border_color())
@@ -649,7 +655,10 @@ fn pull_request_rows(
                         .filter(|_| auth_mode == IssueSourceAuthMode::PersonalToken)
                         .and_then(factory_ui_common::secrets::expiry_note);
 
+                    // A summary too long for the room beside the buttons, such as a long token
+                    // name's, wraps, and the expiry pill and the buttons stay whole.
                     view()
+                        .test_id("ps-sign-in-row")
                         .flex_row()
                         .items_center()
                         .justify_between()
@@ -664,10 +673,18 @@ fn pull_request_rows(
                                 .child(form_row_label("Sign-in"))
                                 .child(
                                     text(sign_in_summary)
+                                        .test_id("ps-sign-in-summary")
+                                        .shrink_and_wrap()
                                         .text_size(px(13.0))
                                         .text_color(palette::text_primary()),
                                 )
-                                .child(expiry_note.unwrap_or_else(view)),
+                                .child(
+                                    expiry_note
+                                        .map(|note| {
+                                            note.test_id("ps-sign-in-expiry").flex_shrink_0()
+                                        })
+                                        .unwrap_or_else(view),
+                                ),
                         )
                         .child(match auth_mode {
                             IssueSourceAuthMode::GitHubCli => secondary_button(
@@ -682,6 +699,8 @@ fn pull_request_rows(
                             )
                             .into_element(),
                             IssueSourceAuthMode::PersonalToken => view()
+                                .test_id("ps-sign-in-actions")
+                                .flex_shrink_0()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
@@ -724,11 +743,21 @@ fn pull_request_rows(
                         let current_pat_id = store::active_project_settings().github_pat_id;
                         let mut editor = view().pl(px(152.0)).gap(px(8.0));
                         if !existing_pats.is_empty() {
-                            let mut picker = view().flex_row().items_center().gap(px(6.0)).child(
-                                text("Saved tokens:")
-                                    .text_size(px(11.5))
-                                    .text_color(palette::text_muted()),
-                            );
+                            // The tokens go on to more lines when they don't fit, so each can be
+                            // picked, and a token's label too long for a line of its own is cut
+                            // with an ellipsis.
+                            let mut picker = view()
+                                .test_id("ps-saved-tokens")
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text("Saved tokens:")
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .text_color(palette::text_muted()),
+                                );
                             for pat in existing_pats {
                                 let pid = pat.id.clone();
                                 let selected = current_pat_id.as_deref() == Some(pid.as_str());
@@ -745,6 +774,8 @@ fn pull_request_rows(
                                             draft_token.set(String::new());
                                             token_editor_open.set(false);
                                         })
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
                                         .px(px(8.0))
                                         .py(px(3.5))
                                         .rounded(px(6.0))
@@ -761,6 +792,7 @@ fn pull_request_rows(
                                         })
                                         .child(
                                             text(label)
+                                                .shrink_and_truncate()
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if expiry.is_expired() {
@@ -1070,6 +1102,7 @@ fn intake_rules_section(
             let show_remove = add_rule_open.get();
 
             let mut table = view()
+                .test_id("ps-intake-rules-table")
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(palette::border_color())
@@ -1530,8 +1563,10 @@ fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) ->
                     .text_color(palette::text_primary()),
             ),
         )
+        // A long workflow name is cut with an ellipsis, so Remove stays whole in the column.
         .child(
             view()
+                .test_id(&format!("ps-rule-workflow-column-{rule_id}"))
                 .w(px(230.0))
                 .flex_shrink_0()
                 .flex_row()
@@ -1540,6 +1575,8 @@ fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) ->
                 .gap(px(8.0))
                 .child(
                     text(rule.workflow_name.clone())
+                        .test_id(&format!("ps-rule-workflow-{rule_id}"))
+                        .shrink_and_truncate()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
@@ -1552,6 +1589,7 @@ fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) ->
                             .test_id(&remove_id)
                             .accessibility_label(format!("Remove rule {order}"))
                             .on_press(move || store::remove_project_intake_rule(rule_id))
+                            .flex_shrink_0()
                             .px(px(7.0))
                             .py(px(2.5))
                             .rounded(px(5.0))
@@ -2195,6 +2233,7 @@ fn environment_tab() -> impl IntoElement {
                 let show_add = add_var_open.get();
 
                 let mut vars_card = view()
+                    .test_id("ps-env-vars-card")
                     .rounded(px(10.0))
                     .border_1()
                     .border_color(palette::border_color())
@@ -2239,8 +2278,11 @@ fn environment_tab() -> impl IntoElement {
                     for env_var in plain_vars {
                         let var_id = env_var.id;
                         let remove_id = format!("ps-env-remove-{var_id}");
+                        // A key too long for its column is cut in its middle, so its start and
+                        // end both show.
                         vars_card = vars_card.child(card_divider()).child(
                             view()
+                                .test_id(&format!("ps-env-row-{}", env_var.key))
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
@@ -2249,6 +2291,7 @@ fn environment_tab() -> impl IntoElement {
                                 .py(px(10.0))
                                 .child(
                                     view()
+                                        .test_id(&format!("ps-env-key-column-{}", env_var.key))
                                         .w(px(210.0))
                                         .flex_shrink_0()
                                         .flex_row()
@@ -2256,6 +2299,8 @@ fn environment_tab() -> impl IntoElement {
                                         .gap(px(6.0))
                                         .child(
                                             text(env_var.key.clone())
+                                                .test_id(&format!("ps-env-key-{}", env_var.key))
+                                                .shrink_and_truncate_middle()
                                                 .app_class("font-mono")
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::MEDIUM)
@@ -2308,14 +2353,18 @@ fn environment_tab() -> impl IntoElement {
                             }
                         };
 
+                        // A name too long for its column beside its source's badge is cut in its
+                        // middle, and the badge stays whole.
                         let mut sec_row = view().px(px(16.0)).py(px(10.0)).gap(px(8.0)).child(
                             view()
+                                .test_id(&format!("ps-secret-row-{}", sec.name))
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(12.0))
                                 .child(
                                     view()
+                                        .test_id(&format!("ps-secret-name-column-{}", sec.name))
                                         .w(px(210.0))
                                         .flex_shrink_0()
                                         .flex_row()
@@ -2323,6 +2372,8 @@ fn environment_tab() -> impl IntoElement {
                                         .gap(px(6.0))
                                         .child(
                                             text(sec.name.clone())
+                                                .test_id(&format!("ps-secret-name-{}", sec.name))
+                                                .shrink_and_truncate_middle()
                                                 .app_class("font-mono")
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::MEDIUM)
@@ -2330,6 +2381,8 @@ fn environment_tab() -> impl IntoElement {
                                         )
                                         .child(
                                             view()
+                                                .test_id(&format!("ps-secret-badge-{}", sec.name))
+                                                .flex_shrink_0()
                                                 .px(px(5.5))
                                                 .py(px(1.5))
                                                 .rounded(px(4.0))
@@ -2530,6 +2583,7 @@ fn environment_tab() -> impl IntoElement {
                     }
 
                     let mut add_form = view()
+                        .test_id("ps-env-add-form")
                         .p(px(14.0))
                         .rounded(px(10.0))
                         .border_1()
@@ -2620,19 +2674,29 @@ fn environment_tab() -> impl IntoElement {
                     }
 
                     if is_secret {
+                        // The hint and the sources share the form's width: the hint wraps, and the
+                        // sources go on to more lines when they don't fit.
                         let mut opts_row = view()
+                            .test_id("ps-env-secret-options")
                             .flex_row()
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
                             .child(
                                 text("The agent and workflow shell steps get it, and can read it.")
+                                    .test_id("ps-env-secret-hint")
+                                    .shrink_and_wrap()
                                     .text_size(px(11.5))
                                     .text_color(palette::text_muted()),
                             );
                         if !managers.is_empty() {
                             let mut src_row = view()
+                                .test_id("ps-env-secret-sources")
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
                                 .flex_row()
+                                .flex_wrap()
+                                .justify_end()
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(segment_button("Keychain", is_keychain, move || {
@@ -2701,7 +2765,8 @@ fn environment_tab() -> impl IntoElement {
 
                 // Inherited from app secrets
                 if !inherited.is_empty() {
-                    let mut inh_card = grouped_card("Inherited from App Secrets");
+                    let mut inh_card =
+                        grouped_card("Inherited from App Secrets").test_id("ps-env-inherited-card");
                     for item in inherited {
                         let rec = item.record;
                         let rec_id = rec.id.clone();
@@ -2717,8 +2782,11 @@ fn environment_tab() -> impl IntoElement {
                                 _ => "",
                             }
                         };
+                        // A long name is cut in its middle beside its source and expiry, which
+                        // stay whole, and the buttons stay whole beside them.
                         inh_card = inh_card.child(card_divider()).child(
                             view()
+                                .test_id(&format!("ps-inherited-row-{}", rec.name))
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
@@ -2737,6 +2805,11 @@ fn environment_tab() -> impl IntoElement {
                                                 .gap(px(6.0))
                                                 .child(
                                                     text(rec.name.clone())
+                                                        .test_id(&format!(
+                                                            "ps-inherited-name-{}",
+                                                            rec.name
+                                                        ))
+                                                        .shrink_and_truncate_middle()
                                                         .app_class("font-mono")
                                                         .text_size(px(12.5))
                                                         .font_weight(FontWeight::MEDIUM)
@@ -2748,11 +2821,13 @@ fn environment_tab() -> impl IntoElement {
                                                 )
                                                 .child(
                                                     text(rec.source.badge_label())
+                                                        .flex_shrink_0()
                                                         .text_size(px(10.5))
                                                         .text_color(palette::text_muted()),
                                                 )
                                                 .child(
                                                     factory_ui_common::secrets::expiry_note(&rec)
+                                                        .map(|note| note.flex_shrink_0())
                                                         .unwrap_or_else(view),
                                                 ),
                                         )
@@ -2764,6 +2839,8 @@ fn environment_tab() -> impl IntoElement {
                                 )
                                 .child(
                                     view()
+                                        .test_id(&format!("ps-inherited-actions-{}", rec.name))
+                                        .flex_shrink_0()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(6.0))
@@ -2809,7 +2886,8 @@ fn environment_tab() -> impl IntoElement {
 
                 // Needed by MCP servers
                 if !needed_mcp.is_empty() {
-                    let mut mcp_card = grouped_card("Needed by MCP Servers");
+                    let mut mcp_card =
+                        grouped_card("Needed by MCP Servers").test_id("ps-env-mcp-needed-card");
                     for item in needed_mcp {
                         let var_name = item.name.clone();
                         let servers_list = item.servers.join(", ");
@@ -2872,7 +2950,11 @@ fn environment_tab() -> impl IntoElement {
                                 true,
                             ),
                         };
+                        // The name and the status share the room the buttons leave, each giving up
+                        // room in proportion to its width: the name is cut in its middle, and the
+                        // status wraps.
                         let mut row = view()
+                            .test_id(&format!("ps-mcp-needed-row-{var_name}"))
                             .flex_row()
                             .items_center()
                             .justify_between()
@@ -2881,11 +2963,14 @@ fn environment_tab() -> impl IntoElement {
                             .py(px(9.0))
                             .child(
                                 view()
-                                    .flex_1()
+                                    .flex_grow(1.0)
+                                    .flex_shrink(1.0)
                                     .min_w(px(0.0))
                                     .gap(px(2.0))
                                     .child(
                                         text(item.name)
+                                            .test_id(&format!("ps-mcp-needed-name-{var_name}"))
+                                            .shrink_and_truncate_middle()
                                             .app_class("font-mono")
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
@@ -2899,6 +2984,8 @@ fn environment_tab() -> impl IntoElement {
                             )
                             .child(
                                 text(status_text)
+                                    .test_id(&format!("ps-mcp-needed-status-{var_name}"))
+                                    .shrink_and_wrap()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(status_color),
@@ -3180,16 +3267,20 @@ fn sandbox_network_card(
                 .text_color(palette::text_muted()),
         );
     }
-    for host in &policy.trusted_hosts {
+    // A host too long for its row is cut in its middle, so Remove stays whole beside it.
+    for (index, host) in policy.trusted_hosts.iter().enumerate() {
         let remove = host.clone();
         hosts = hosts.child(
             view()
+                .test_id(&format!("ps-trusted-host-row-{index}"))
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
                 .child(
                     text(host.clone())
+                        .test_id(&format!("ps-trusted-host-{index}"))
+                        .shrink_and_truncate_middle()
                         .selectable(true)
                         .app_class("font-mono")
                         .text_size(px(12.5))
@@ -3253,6 +3344,7 @@ fn sandbox_network_card(
         );
 
     grouped_card("Network & sandbox escapes")
+        .test_id("ps-network-card")
         .child(card_divider())
         .child(setting_row(
             "Other hosts",
