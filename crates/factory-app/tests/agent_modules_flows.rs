@@ -7847,6 +7847,7 @@ fn a_long_module_homepage_is_cut_in_its_middle_inside_the_about_card() {
 /// list, and "· one account" stays whole beside it (BRUK-246).
 #[test]
 fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
+    use factory_core::ProviderLabel;
     use nsh_core::EllipsizeMode;
 
     const NAME: &str = "Acme Security Review Agent for Payments";
@@ -7856,15 +7857,22 @@ fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
     let db_path = temp.path().join("factory.db");
     add_agents(&db_path, &[AgentProviderId::from_static("acme-security")]);
     let mut app = start_with_db(db_path);
+    // Until the module host has started, the agent is named after its id, "Acme-security", and
+    // the header over its row keeps the name it was first drawn with: Settings opens once the
+    // fake's module has named the agent.
+    let agent = AgentProviderId::from_static("acme-security");
+    wait_until(&mut app, "the fake's module naming its agent", || {
+        agent.label() == NAME
+    });
     app.press_key("mod+,").unwrap();
     let (header, name) = (
         "id:prefs-provider-group-acme-security",
         "id:prefs-provider-group-acme-security-name",
     );
-    app.wait_for_within(name, WAIT).unwrap();
+    let reading = format!("{header} >> {}", text_reading(NAME));
+    app.wait_for_within(&reading, WAIT).unwrap();
     settle_background_jobs(&mut app);
     let layout = Layout::of(app.screen());
-    let reading = format!("{header} >> {}", text_reading(NAME));
     layout.assert_inside(&reading, name);
 
     let account = format!("{header} >> text:\u{b7} one account");
