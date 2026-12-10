@@ -201,6 +201,38 @@ fn run_from_workspace(app: &mut nsh_testing::Headless, id: &str, started: &str) 
     app.wait_for(started).unwrap();
 }
 
+/// Waits until run #`number` is saved in the database at `db_path` as `status`, then for what that
+/// changed to be drawn. A run stopped from the page shows as stopped at once, but it ends a moment
+/// later, once its step's command is gone. Only then is it saved, and the status line says how it
+/// ended in place of what it said before. The page also draws its workflows again, so a press on
+/// Run… or Start that comes at that moment lands on a button that has just gone.
+fn wait_for_saved_run(
+    app: &mut nsh_testing::Headless,
+    db_path: &Path,
+    number: u32,
+    status: factory_core::RunExecutionState,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let saved = factory_core::ProjectDatabase::open(db_path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap()
+            .into_iter()
+            .any(|run| run.run_number == number && run.status == status);
+        if saved {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run #{number} was never saved as {status:?}"
+        );
+        app.next_change(std::time::Duration::from_millis(10))
+            .unwrap();
+    }
+    settle_background_jobs(app);
+}
+
 /// The Workspace page lists the project's runs: a run going says so until it ends (BRUK-221).
 /// Pressing one selects it, and the inspector shows it, its steps as SQLite saved them; Open Run
 /// there opens that one in the run view, an older run of a workflow as well as its latest
@@ -316,6 +348,12 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
         std::time::Duration::from_secs(10),
     )
     .unwrap();
+    wait_for_saved_run(
+        &mut app,
+        &db_path,
+        1,
+        factory_core::RunExecutionState::Stopped,
+    );
 
     // Run › Stop stops the run selected.
     run_from_workspace(&mut app, "slow", "Started run #2 (Slow)");
@@ -326,6 +364,12 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
     app.press_key("mod+shift+.").unwrap();
     app.wait_for("id:workspace-run-row-2 >> text:Stopped")
         .unwrap();
+    wait_for_saved_run(
+        &mut app,
+        &db_path,
+        2,
+        factory_core::RunExecutionState::Stopped,
+    );
 
     // A run at its gate says so, and Review in Inbox opens its Inbox item.
     run_from_workspace(&mut app, "gate", "id:wf-approve-gate-btn");
@@ -349,21 +393,12 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
             .unwrap()
     );
 
-    let statuses: Vec<(u32, factory_core::RunExecutionState)> =
-        factory_core::ProjectDatabase::open(&db_path)
-            .unwrap()
-            .list_all_workflow_runs()
-            .unwrap()
-            .into_iter()
-            .map(|run| (run.run_number, run.status))
-            .collect();
-    for (number, status) in [
-        (1, factory_core::RunExecutionState::Stopped),
-        (2, factory_core::RunExecutionState::Stopped),
-        (3, factory_core::RunExecutionState::Succeeded),
-    ] {
-        assert!(statuses.contains(&(number, status)), "{statuses:?}");
-    }
+    wait_for_saved_run(
+        &mut app,
+        &db_path,
+        3,
+        factory_core::RunExecutionState::Succeeded,
+    );
 }
 
 /// Saves run #1 of the workflow Fix in the project at `root`, registered as `payments` in the

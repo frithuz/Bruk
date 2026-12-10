@@ -170,9 +170,13 @@ const COVERAGE_CARD: &str = "id:module-view-acme-insights-coverage";
 const COST_CARD: &str = "id:module-view-acme-insights-cost";
 const GATE_CARD: &str = "id:module-view-acme-insights-gate";
 
+/// Opens run #42 of Release prep, and waits for the module views it shows to be drawn. Each view
+/// a module draws on a worker thread draws the run's canvas again when it lands, step cards and
+/// tabs included, so a press that comes meanwhile can land on a view that has just gone.
 fn open_release_prep_run(app: &mut nsh_testing::Headless) {
     app.press("id:sidebar-workflow-1-release-prep").unwrap();
     app.wait_for("api-gateway · Run #42").unwrap();
+    settle_background_jobs(app);
 }
 
 #[test]
@@ -232,6 +236,9 @@ fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_ste
     // Selecting another step draws it again, for that step.
     app.press("id:wf-step-card-1").unwrap();
     app.wait_for("Coverage at Gather changes").unwrap();
+    // Selecting a step draws every view the window shows again. The command palette draws its rows
+    // again as each one lands, so let them land before it opens.
+    settle_background_jobs(&mut app);
 
     // Output (⌘1) leaves the tab; the command palette switches back to it.
     app.press_key("mod+1").unwrap();
