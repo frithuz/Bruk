@@ -4729,6 +4729,12 @@ fn wait_held(app: &mut Headless, state: &str, message: &str, pill: &str) {
 fn resume_and_finish(app: &mut Headless, message: &str, workflow: &str, steps: usize) {
     app.wait_for_within(message, WAIT).unwrap();
     assert!(app.screen().matches("id:wf-held-restart-fresh").unwrap());
+    // Turning an agent's module back on, or signing the agent in, checks it again, and the check
+    // can answer after the banner says the run can go on. Its answer draws the run view again,
+    // Resume with it, though the banner says the same, so a press as it landed went to a Resume
+    // that had just gone. Let it land before pressing, until the wrapper from BRUK-253 waits
+    // before every press.
+    settle_background_jobs(app);
     app.press("id:wf-held-resume").unwrap();
     app.wait_for_within(&format!("Completed '{workflow}' ({steps} steps)"), WAIT)
         .unwrap();
@@ -4824,10 +4830,18 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
     write_held_workflow(&repo_dir, "review-it", true, None);
     let mut app = start_with_claude(db_path.clone());
     link_project(&mut app, "held-midway", &repo_dir);
+    // The module host starting, and Claude's check at launch once it has, can land as the
+    // Workflows page opens, each drawing it again, so a press as one landed went to a row or a
+    // Run… that had just gone. Let them land before starting the run.
+    settle_background_jobs(&mut app);
 
     start_run(&mut app, "review-it");
     app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
     switch_agent_module(&mut app, "claude", "Claude", false);
+    // Opening Settings checks Claude again, and the check can answer once the module is off and
+    // Settings has closed. Its answer draws the run view again, Approve with it, so let it land
+    // before approving.
+    settle_background_jobs(&mut app);
     app.press("id:wf-approve-gate-btn").unwrap();
     wait_held(
         &mut app,
@@ -4847,6 +4861,14 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
         .unwrap();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].1.before_step.title, "Review");
+    // The run's end lands after its banner shows: it says on the status line how the run
+    // stopped, and draws the run view again, Restart Fresh with it. A press before then went to a
+    // Restart Fresh that had just gone, or had what it said replaced, so wait for the end first.
+    app.wait_for_within(
+        "id:status-line >> text:Frozen before step 'Review': Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules",
+        WAIT,
+    )
+    .unwrap();
     // Restart Fresh starts no new run while the workflow can't run (BRUK-106): it says why,
     // and the frozen run stays as it is.
     app.press("id:wf-held-restart-fresh").unwrap();
