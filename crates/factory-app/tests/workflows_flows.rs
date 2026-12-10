@@ -3673,6 +3673,215 @@ fn a_long_workflow_name_wraps_beside_its_check_in_the_inspectors_picker() {
     layout.assert_one_line("role:button[Fix issue] >> text:Fix issue");
 }
 
+// ---- Long values on the Workflows page (BRUK-235) ----------------------------------------------
+
+/// A workflow name too long for the table's Workflow column and for one line of the inspector.
+const LONG_WORKFLOW_NAME: &str = "Triage and fix every issue the tracker sends us each week";
+/// A workflow id whose file's path, which the inspector's Edited row shows, is too long for one
+/// line there.
+const LONG_WORKFLOW_ID: &str = "triage-and-fix-every-issue-weekly";
+/// An input whose name has no place to break, too long for the table's Inputs column.
+const LONG_INPUT_NAME: &str = "issue_tracker_project_url";
+/// A loop whose name is too long for one line of its heading beside its condition.
+const LONG_LOOP_NAME: &str = "Fix the failing tests until every one of them passes";
+
+/// Starts the app with the project `name` at `<temp>/<name>` registered and opens its Workflows page.
+/// Its workflows are a long one, with a long name, id and input name, a long shell command and a
+/// long loop name, and a short one, CI (`ci`).
+fn workflows_page_with_long_values(temp: &TempDir, name: &str) -> nsh_testing::Headless {
+    let repo_dir = temp.path().join(name);
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join(format!("{LONG_WORKFLOW_ID}.yaml")),
+        format!(
+            "id: {LONG_WORKFLOW_ID}
+name: {LONG_WORKFLOW_NAME}
+description: Triages each issue and fixes it
+inputs:
+  {LONG_INPUT_NAME}:
+    required: true
+steps:
+  - kind: shell_command
+    id: test
+    name: Run tests
+    command: '{LONG_COMMAND}'
+  - kind: loop
+    id: fix
+    name: {LONG_LOOP_NAME}
+    max_attempts: 5
+    steps:
+      - {{ kind: shell_command, id: check, name: Check, command: echo ok }}
+"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        workflows.join("ci.yaml"),
+        "id: ci\nname: CI\ndescription: Runs the checks\ninputs:\n  version:\n    required: true\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+    )
+    .unwrap();
+    let db_path = temp.path().join("factory.db");
+    factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .register_project(name, &repo_dir, "main", "")
+        .unwrap();
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for(&format!("id:wfo-row-{LONG_WORKFLOW_ID}"))
+        .unwrap();
+    app
+}
+
+/// The Workflows inspector keeps a long workflow name, Edited path, shell command and loop name
+/// inside it: the name wraps onto more lines with its badge whole on the next, the path wraps
+/// beside its label, the command is cut with an ellipsis beside its step's name, which keeps to
+/// one line, and the loop's name wraps before its condition. A short name keeps its badge beside
+/// it, and a short path keeps to one line (BRUK-235).
+#[test]
+fn long_names_paths_and_commands_stay_inside_the_workflows_inspector() {
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let mut app = workflows_page_with_long_values(&temp, "long-inspector");
+    let inspector = "id:wfo-inspector";
+    let inside = |selector: &str| format!("{inspector} >> {selector}");
+    let loop_title = inside(&format!("text:{LONG_LOOP_NAME} \u{b7} max 5"));
+    app.press(&format!("id:wfo-row-{LONG_WORKFLOW_ID}"))
+        .unwrap();
+    app.wait_for(&loop_title).unwrap();
+    let layout = Layout::of(app.screen());
+
+    // The heading: the name wraps, and its badge is whole on the line after it.
+    let (name, badge) = (
+        inside(&format!("text:{LONG_WORKFLOW_NAME}")),
+        "id:wfo-inspector-origin",
+    );
+    layout.assert_inside(&name, inspector);
+    layout.assert_wraps(&name);
+    layout.assert_inside(badge, inspector);
+    layout.assert_one_line(&format!("{badge} >> text:Project"));
+    assert!(layout.edges(badge).top >= layout.edges(&name).bottom);
+
+    // The Edited row: the path wraps beside its label, which keeps to one line.
+    let edited = inside(&format!(
+        "text:.agents/bruk/workflows/{LONG_WORKFLOW_ID}.yaml"
+    ));
+    let label = inside("text:Edited");
+    layout.assert_inside(&edited, inspector);
+    layout.assert_wraps(&edited);
+    layout.assert_one_line(&label);
+    assert!(layout.edges(&label).right < layout.edges(&edited).left);
+
+    // The shell step: its command is cut beside its name, which keeps to one line.
+    let actor = inside(&format!(
+        "text:{}",
+        factory_workflows::shell_step_actor(LONG_COMMAND)
+    ));
+    let step = inside("text:Run tests");
+    layout.assert_inside(&actor, inspector);
+    layout.assert_truncated(&actor, EllipsizeMode::Tail);
+    layout.assert_one_line(&step);
+    assert!(layout.edges(&step).right <= layout.edges(&actor).left);
+
+    // The loop's heading: its name wraps before its condition, which keeps to one line.
+    let condition = inside("text:until pass");
+    layout.assert_inside(&loop_title, inspector);
+    layout.assert_wraps(&loop_title);
+    layout.assert_one_line(&condition);
+    assert!(layout.edges(&loop_title).right <= layout.edges(&condition).left);
+
+    // A short name keeps its badge beside it, and a short path keeps to one line.
+    app.press("id:wfo-row-ci").unwrap();
+    let name = inside("text:CI");
+    app.wait_for(&name).unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_one_line(&name);
+    let (name, badge) = (layout.edges(&name), layout.edges(badge));
+    assert!(
+        badge.left > name.right && badge.top < name.bottom,
+        "{badge:?} isn't beside {name:?}"
+    );
+    layout.assert_one_line(&inside("text:.agents/bruk/workflows/ci.yaml"));
+}
+
+/// The Workflows table cuts a long workflow name and a long input name with an ellipsis inside
+/// their columns, and puts the name's badge whole on the line after it; a short name and input
+/// keep to one line, uncut. Its columns keep their widths while the row has room, and in a window
+/// 1100 points wide with the inspector open every column stays in the table, the Workflow column
+/// keeping its least width and the others giving up room (BRUK-235).
+#[test]
+fn a_long_workflow_name_and_input_stay_inside_the_workflows_table() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let mut app = workflows_page_with_long_values(&temp, "long-table");
+    let (table, row) = ("id:wfo-table", format!("id:wfo-row-{LONG_WORKFLOW_ID}"));
+    let column = |name: &str| format!("{row}-{name}");
+    let name = format!("{} >> text:{LONG_WORKFLOW_NAME}", column("workflow"));
+    let input = format!(
+        "{} >> text:{LONG_INPUT_NAME} \u{b7} required",
+        column("inputs")
+    );
+    let badge = column("origin");
+    let check = |layout: &Layout| {
+        layout.assert_inside(&row, table);
+        let columns = ["workflow", "inputs", "runs", "now"];
+        for (i, name) in columns.iter().enumerate() {
+            let (cell, heading) = (column(name), format!("id:wfo-table-{name}"));
+            layout.assert_inside(&cell, &row);
+            layout.assert_inside(&heading, table);
+            // Each heading over its column.
+            assert_eq!(
+                layout.edges(&heading).left,
+                layout.edges(&cell).left,
+                "{name}"
+            );
+            assert_eq!(
+                layout.edges(&heading).right,
+                layout.edges(&cell).right,
+                "{name}"
+            );
+            if let Some(next) = columns.get(i + 1) {
+                assert!(layout.edges(&cell).right <= layout.edges(&column(next)).left);
+            }
+        }
+        layout.assert_inside(&name, &column("workflow"));
+        layout.assert_truncated(&name, EllipsizeMode::Tail);
+        layout.assert_inside(&badge, &column("workflow"));
+        layout.assert_one_line(&format!("{badge} >> text:Project"));
+        assert!(layout.edges(&badge).top >= layout.edges(&name).bottom);
+        layout.assert_inside(&input, &column("inputs"));
+        layout.assert_truncated(&input, EllipsizeMode::Tail);
+    };
+
+    // With room to spare the columns keep their widths, and a short name and input keep to one
+    // line.
+    let layout = Layout::of(app.screen());
+    check(&layout);
+    assert_eq!(layout.edges(&column("inputs")).width(), 152.0);
+    assert_eq!(layout.edges(&column("runs")).width(), 178.0);
+    assert_eq!(layout.edges(&column("now")).width(), 142.0);
+    layout.assert_one_line("id:wfo-row-ci-workflow >> text:CI");
+    layout.assert_one_line("id:wfo-row-ci-inputs >> text:version \u{b7} required");
+
+    // At 1100 points with the inspector open, every column stays in the table: the Workflow
+    // column keeps its least width, the others are narrower, and the last ten runs' squares
+    // still fit theirs.
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+    assert!(app.screen().matches("id:wfo-inspector").unwrap());
+    let layout = Layout::of(app.screen());
+    check(&layout);
+    let workflow = layout.edges(&column("workflow"));
+    assert!(workflow.width() >= 120.0, "{workflow:?}");
+    assert!(layout.edges(&column("inputs")).width() < 152.0);
+    assert!(layout.edges(&column("now")).width() < 142.0);
+    assert!(layout.edges(&column("runs")).width() >= 10.0 * 14.0 + 9.0 * 2.5);
+}
+
 /// A git repository named `name` in `dir` whose origin is `acme/<name>` on GitHub.
 #[cfg(unix)]
 fn github_repo_dir(dir: &std::path::Path, name: &str) -> std::path::PathBuf {

@@ -11,12 +11,38 @@ use nsh_base::{SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{
+    icons,
+    long_text::{TextInRow, label_value_row},
+    palette,
+};
 
 use crate::held_back::{held_back_banner, held_back_pill, notice_banner, state_pill};
 use crate::run_form::run_form_card;
 
 const INSPECTOR_WIDTH: f32 = 300.0;
+/// The least the table's Workflow column keeps in a narrow window: it takes the room the other
+/// columns leave it, and past this least width they give up room instead (BRUK-235).
+const WORKFLOW_COLUMN_MIN_WIDTH: f32 = 120.0;
+/// The table's Inputs column, as wide as this while its row has room.
+const INPUTS_COLUMN_WIDTH: f32 = 152.0;
+/// The least the Inputs column keeps in a narrow window, cutting its lines with an ellipsis.
+const INPUTS_COLUMN_MIN_WIDTH: f32 = 96.0;
+/// The table's Last 10 runs column, as wide as this while its row has room.
+const RUNS_COLUMN_WIDTH: f32 = 178.0;
+/// The width and height of a square in a workflow's last ten runs.
+const RUN_SQUARE_SIZE: f32 = 14.0;
+/// The room between two squares of a workflow's last ten runs.
+const RUN_SQUARE_GAP: f32 = 2.5;
+/// The least the Last 10 runs column keeps in a narrow window: room for its ten squares.
+const RUNS_COLUMN_MIN_WIDTH: f32 = 10.0 * RUN_SQUARE_SIZE + 9.0 * RUN_SQUARE_GAP;
+/// The table's Now column, as wide as this while its row has room.
+const NOW_COLUMN_WIDTH: f32 = 142.0;
+/// The least the Now column keeps in a narrow window, wrapping what it says there.
+const NOW_COLUMN_MIN_WIDTH: f32 = 88.0;
+/// The least a step's number and name keep in the inspector's step list beside a long actor, such
+/// as a shell command or an agent's id, which is cut with an ellipsis instead (BRUK-235).
+const STEP_NAME_MIN_WIDTH: f32 = 120.0;
 
 /// Header bar controls shown on the right when `ActiveView::Workflows` is active.
 pub fn workflows_header_controls() -> impl IntoElement {
@@ -602,6 +628,7 @@ fn workflows_table_card(
     selected_id: Option<&str>,
 ) -> impl IntoElement {
     let mut table = view()
+        .test_id("wfo-table")
         .rounded(px(10.0))
         .border_1()
         .border_color(palette::border_color())
@@ -634,36 +661,46 @@ fn table_header_row() -> impl IntoElement {
         .border_color(palette::border_color())
         .child(
             text("Workflow")
+                .test_id("wfo-table-workflow")
                 .flex_1()
-                .min_w(px(180.0))
+                .min_w(px(WORKFLOW_COLUMN_MIN_WIDTH))
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_muted()),
         )
         .child(
-            text("Inputs")
-                .w(px(152.0))
-                .flex_shrink_0()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_muted()),
+            table_column(INPUTS_COLUMN_WIDTH, INPUTS_COLUMN_MIN_WIDTH)
+                .test_id("wfo-table-inputs")
+                .child(column_heading("Inputs")),
         )
         .child(
-            text("Last 10 runs")
-                .w(px(178.0))
-                .flex_shrink_0()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_muted()),
+            table_column(RUNS_COLUMN_WIDTH, RUNS_COLUMN_MIN_WIDTH)
+                .test_id("wfo-table-runs")
+                .child(column_heading("Last 10 runs")),
         )
         .child(
-            text("Now")
-                .w(px(142.0))
-                .flex_shrink_0()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_muted()),
+            table_column(NOW_COLUMN_WIDTH, NOW_COLUMN_MIN_WIDTH)
+                .test_id("wfo-table-now")
+                .child(column_heading("Now")),
         )
+}
+
+/// A heading of the table's columns.
+fn column_heading(label: &'static str) -> Text {
+    text(label)
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette::text_muted())
+}
+
+/// One of the table's Inputs, Last 10 runs and Now columns, in its heading and each row: `width`
+/// wide while the row has room, and in a narrower window giving up room down to `min_width`, so
+/// every column stays in the table (BRUK-235).
+fn table_column(width: f32, min_width: f32) -> View {
+    view()
+        .basis(px(width))
+        .flex_shrink(1.0)
+        .min_w(px(min_width))
 }
 
 fn empty_table_state(no_workflows_yet: bool) -> impl IntoElement {
@@ -778,8 +815,11 @@ fn workflow_table_row(
     let name_for_a11y = workflow.name.clone();
 
     // Its inputs, an issue input marked with the work queue's icon: intake can run it for an
-    // issue when it takes issues.
-    let mut inputs_col = view().w(px(152.0)).flex_shrink_0().gap(px(3.5));
+    // issue when it takes issues. A line too long for the column, such as a long name that has no
+    // place to break, is cut with an ellipsis (BRUK-235).
+    let mut inputs_col = table_column(INPUTS_COLUMN_WIDTH, INPUTS_COLUMN_MIN_WIDTH)
+        .test_id(&format!("{row_test_id}-inputs"))
+        .gap(px(3.5));
     let mut issue_lines = workflow.inputs.iter().map(|input| input.issue);
     for line in workflow.input_lines() {
         let icon_el: AnyElement = if issue_lines.next().unwrap_or(false) {
@@ -795,13 +835,14 @@ fn workflow_table_row(
                 .child(icon_el)
                 .child(
                     text(line)
+                        .shrink_and_truncate()
                         .text_size(px(11.5))
                         .text_color(palette::text_secondary()),
                 ),
         );
     }
 
-    let mut dots_row = view().flex_row().items_center().gap(px(2.5));
+    let mut dots_row = view().flex_row().items_center().gap(px(RUN_SQUARE_GAP));
     for dot in &workflow.last_ten_runs {
         dots_row = dots_row.child(run_outcome_square(*dot));
     }
@@ -816,15 +857,26 @@ fn workflow_table_row(
         WorkflowNowTone::Muted => FontWeight::MEDIUM,
     };
 
-    let mut title_row = view().flex_row().items_center().gap(px(7.0)).child(
-        text(workflow.name.clone())
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(palette::text_primary()),
-    );
+    // A name too long for its column is cut with an ellipsis, and badges that don't fit beside it
+    // go on to the next line, whole (BRUK-235).
+    let mut title_row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(7.0))
+        .gap_y(px(4.0))
+        .child(
+            text(workflow.name.clone())
+                .shrink_and_truncate()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        );
     if let Some(badge) = workflow.origin_badge() {
         title_row = title_row.child(
             view()
+                .test_id(&format!("{row_test_id}-origin"))
+                .flex_shrink_0()
                 .px(px(6.0))
                 .py(px(1.0))
                 .rounded(px(4.5))
@@ -842,6 +894,7 @@ fn workflow_table_row(
     if workflow.is_draft {
         title_row = title_row.child(
             view()
+                .flex_shrink_0()
                 .px(px(5.5))
                 .py(px(1.0))
                 .rounded(px(4.5))
@@ -876,10 +929,13 @@ fn workflow_table_row(
         } else {
             AdaptiveColor::TRANSPARENT
         })
+        // Every column stays in the row: in a narrow window the Workflow column keeps its least
+        // width and the others give up room (BRUK-235).
         .child(
             view()
+                .test_id(&format!("{row_test_id}-workflow"))
                 .flex_1()
-                .min_w(px(180.0))
+                .min_w(px(WORKFLOW_COLUMN_MIN_WIDTH))
                 .gap(px(3.0))
                 .child(title_row)
                 .child(
@@ -890,9 +946,8 @@ fn workflow_table_row(
         )
         .child(inputs_col)
         .child(
-            view()
-                .w(px(178.0))
-                .flex_shrink_0()
+            table_column(RUNS_COLUMN_WIDTH, RUNS_COLUMN_MIN_WIDTH)
+                .test_id(&format!("{row_test_id}-runs"))
                 .gap(px(5.0))
                 .child(dots_row)
                 .child(
@@ -902,12 +957,15 @@ fn workflow_table_row(
                 ),
         )
         .child(
-            view().w(px(142.0)).flex_shrink_0().pt(px(1.0)).child(
-                text(workflow.now_label.clone())
-                    .text_size(px(12.0))
-                    .font_weight(now_weight)
-                    .text_color(now_color),
-            ),
+            table_column(NOW_COLUMN_WIDTH, NOW_COLUMN_MIN_WIDTH)
+                .test_id(&format!("{row_test_id}-now"))
+                .pt(px(1.0))
+                .child(
+                    text(workflow.now_label.clone())
+                        .text_size(px(12.0))
+                        .font_weight(now_weight)
+                        .text_color(now_color),
+                ),
         );
 
     if !is_last {
@@ -931,8 +989,8 @@ fn workflow_table_row(
 
 fn run_outcome_square(outcome: RunOutcomeDot) -> impl IntoElement {
     let base = view()
-        .w(px(14.0))
-        .h(px(14.0))
+        .w(px(RUN_SQUARE_SIZE))
+        .h(px(RUN_SQUARE_SIZE))
         .rounded(px(3.5))
         .flex_shrink_0()
         .items_center()
@@ -1084,6 +1142,7 @@ fn inspector_panel(
     edit_is_draft: Signal<bool>,
 ) -> impl IntoElement {
     view()
+        .test_id("wfo-inspector")
         .w(px(INSPECTOR_WIDTH))
         .flex_shrink_0()
         .bg(palette::card_bg())
@@ -1171,15 +1230,26 @@ fn inspector_header(
     let hold = store::workflow_hold(&workflow.id);
     let held = hold.is_some() || off.is_some();
 
-    let mut header_title = view().flex_row().items_center().gap(px(7.0)).child(
-        text(workflow.name.clone())
-            .text_size(px(15.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(palette::text_primary()),
-    );
+    // A name too long for the inspector wraps onto more lines, and the origin badge goes on to
+    // the next line when it doesn't fit beside the name, whole (BRUK-235).
+    let mut header_title = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(7.0))
+        .gap_y(px(4.0))
+        .child(
+            text(workflow.name.clone())
+                .shrink_and_wrap()
+                .text_size(px(15.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        );
     if let Some(badge) = workflow.origin_badge() {
         header_title = header_title.child(
             view()
+                .test_id("wfo-inspector-origin")
+                .flex_shrink_0()
                 .px(px(6.5))
                 .py(px(1.5))
                 .rounded(px(4.5))
@@ -1544,8 +1614,12 @@ fn inspector_steps_section(workflow: &WorkflowOverviewEntry) -> impl IntoElement
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(icons::loop_arrows(palette::link_blue()))
+                                // A long loop name wraps before the condition, as the branch
+                                // and parallel headings' names do (BRUK-235).
                                 .child(
                                     text(title.clone())
+                                        .flex_1()
+                                        .shrink_and_wrap()
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(palette::text_primary()),
@@ -1654,6 +1728,9 @@ fn inspector_steps_section(workflow: &WorkflowOverviewEntry) -> impl IntoElement
     list
 }
 
+/// A step in the inspector's list: its number and name, and who runs it. A long actor, such as a
+/// shell command or an agent's id, is cut with an ellipsis, so the step's name keeps at least
+/// [`STEP_NAME_MIN_WIDTH`] beside it (BRUK-235).
 fn step_row(step: &WorkflowStepPreview, indented: bool) -> impl IntoElement {
     view()
         .flex_row()
@@ -1666,7 +1743,7 @@ fn step_row(step: &WorkflowStepPreview, indented: bool) -> impl IntoElement {
         .child(
             view()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(STEP_NAME_MIN_WIDTH))
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
@@ -1686,7 +1763,7 @@ fn step_row(step: &WorkflowStepPreview, indented: bool) -> impl IntoElement {
         )
         .child(
             text(step.actor.clone())
-                .flex_shrink_0()
+                .shrink_and_truncate()
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
         )
@@ -1698,33 +1775,24 @@ fn inspector_metadata_section(workflow: &WorkflowOverviewEntry) -> impl IntoElem
         .border_t_1()
         .border_color(palette::divider_color())
         .gap(px(7.5))
-        .child(meta_kv_row(
+        // A value too long for the room beside its label, such as the path of the file a
+        // workflow was loaded from, wraps onto more lines there (BRUK-235).
+        .child(label_value_row(
             "Starts from",
-            workflow.starts_from_label().to_owned(),
+            text(workflow.starts_from_label()),
         ))
-        .child(meta_kv_row("Median run", workflow.median_run_label.clone()))
-        .child(meta_kv_row("Average cost", workflow.average_cost_display()))
-        .child(meta_kv_row("Edited", workflow.edited_label.clone()))
-}
-
-fn meta_kv_row(label: &'static str, value: String) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
-        )
-        .child(
-            text(value)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .tabular_nums()
-                .text_color(palette::text_primary()),
-        )
+        .child(label_value_row(
+            "Median run",
+            text(workflow.median_run_label.clone()),
+        ))
+        .child(label_value_row(
+            "Average cost",
+            text(workflow.average_cost_display()),
+        ))
+        .child(label_value_row(
+            "Edited",
+            text(workflow.edited_label.clone()),
+        ))
 }
 
 /// The workflow's latest runs, each opening the run pressed (`wfo-recent-run-<number>`), and
