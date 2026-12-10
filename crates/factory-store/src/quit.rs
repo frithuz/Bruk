@@ -43,9 +43,11 @@ impl Drop for OpenBruk {
 /// quit has. Runs still going stop and are saved as stopped by the quit ([`stop_runs_for_quit`]).
 /// Every open agent session, a run's or a chat's, is asked to stop its turn (`session/cancel`),
 /// then every process Bruk started, agents included, gets `SIGTERM` with its whole process
-/// group, and `SIGKILL` once [`QUIT_GRACE`] has passed. The sessions then close and the modules
-/// shut down, with no agent left to wait for. Chats need nothing saved: a turn cut short is
-/// settled when they next load.
+/// group, and `SIGKILL` once [`QUIT_GRACE`] has passed. A step's process that its run's own
+/// stop has just ended still gets the `SIGKILL`, with its group, so what it started goes too.
+/// The log names the processes signalled. The sessions then close and the modules shut down,
+/// with no agent left to wait for. Chats need nothing saved: a turn cut short is settled when
+/// they next load.
 ///
 /// While another Bruk in the same process is still open ([`OpenBruk`]), as in tests that run
 /// several side by side, the processes are left alone: they can be that Bruk's runs and calls,
@@ -54,8 +56,8 @@ pub fn shut_down_for_quit() {
     let saved = stop_runs_for_quit();
     let host = module_host_slot();
     let cancelled = host.cancel_all_sessions();
-    let killed = if OPEN_BRUKS.load(std::sync::atomic::Ordering::SeqCst) > 1 {
-        0
+    let children = if OPEN_BRUKS.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+        factory_types::TerminatedChildren::default()
     } else {
         factory_types::terminate_all_children(QUIT_GRACE)
     };
@@ -65,7 +67,11 @@ pub fn shut_down_for_quit() {
     history::flush();
     log::info!(
         target: "bruk::app",
-        "app.quit runs_saved={saved} sessions_cancelled={cancelled} children_killed={killed}"
+        "app.quit runs_saved={saved} sessions_cancelled={cancelled} children_killed={} children_signalled={:?} children_already_stopping={:?} children_reaped={:?}",
+        children.still_running.len(),
+        children.signalled,
+        children.already_stopping,
+        children.reaped
     );
 }
 

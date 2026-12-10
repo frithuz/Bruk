@@ -26,21 +26,58 @@ fn live() -> MutexGuard<'static, BTreeMap<u32, Weak<Supervised>>> {
     LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Stops every child started with [`ChildCommand`](super::ChildCommand) that is still running,
-/// for when Bruk quits: each process group gets `SIGTERM`, and whatever is left after `grace`
-/// gets `SIGKILL`. Blocks for up to `grace`, and returns how many children hadn't exited by
-/// then.
-pub fn terminate_all_children(grace: Duration) -> usize {
-    let children: Vec<Arc<Supervised>> = live().values().filter_map(Weak::upgrade).collect();
-    for child in &children {
-        child.terminate();
+/// Stops every child started with [`ChildCommand`](super::ChildCommand) that hasn't been reaped,
+/// for when Bruk quits: each process group gets `SIGTERM`, and `SIGKILL` once `grace` has
+/// passed. A child its owner has already stopped, such as a run's step that Stop ended, gets only
+/// the `SIGKILL`, even once it has exited and its owner has let go of it: it is kept unreaped
+/// until that `SIGKILL` is sent, so what it started in its group goes too. Blocks for up to
+/// `grace`, and says which children it signalled, for the quit's log.
+pub fn terminate_all_children(grace: Duration) -> TerminatedChildren {
+    let listed: Vec<Arc<Supervised>> = live().values().filter_map(Weak::upgrade).collect();
+    let mut terminated = TerminatedChildren::default();
+    let mut children = Vec::with_capacity(listed.len());
+    for child in listed {
+        let mut state = child.lock();
+        if state.reaped {
+            terminated.reaped.push(child.pid);
+            continue;
+        }
+        if state.term_sent.is_some() {
+            terminated.already_stopping.push(child.pid);
+        }
+        child.terminate_locked(&mut state);
+        drop(state);
+        terminated.signalled.push(child.pid);
+        children.push(child);
     }
     let deadline = Instant::now().checked_add(grace);
     for child in &children {
         let remaining = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let _ = child.wait_for_exit(remaining);
     }
-    children.iter().filter(|child| child.kill_now()).count()
+    terminated.still_running = children
+        .iter()
+        .filter(|child| child.kill_now())
+        .map(|child| child.pid)
+        .collect();
+    terminated
+}
+
+/// What [`terminate_all_children`] did, by pid.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminatedChildren {
+    /// The children whose process groups were sent `SIGTERM` and then `SIGKILL`, each by the
+    /// quit unless its owner had already sent it.
+    pub signalled: Vec<u32>,
+    /// Those of [`Self::signalled`] that their owner had already sent `SIGTERM`, as a run's Stop
+    /// or a timeout does, whether or not they had exited since.
+    pub already_stopping: Vec<u32>,
+    /// Those of [`Self::signalled`] still running once the grace period had passed.
+    pub still_running: Vec<u32>,
+    /// Children reaped between being listed and being signalled, which were left alone: their
+    /// pids may belong to other processes by then. A child reaped before the quit isn't listed
+    /// anywhere.
+    pub reaped: Vec<u32>,
 }
 
 /// How the child ended, as the waiter thread saw it.

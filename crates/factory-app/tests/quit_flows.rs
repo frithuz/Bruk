@@ -23,8 +23,10 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("runner-repo");
-    // The step starts a process in the background that waits at a gate the test never opens, and
-    // says its pid. The process holds a pipe open as long as it runs, so the test hears it end.
+    // The step starts a process in the background that waits at a gate the test never opens. The
+    // process holds a pipe open as long as it runs, so the test hears it end, and says its pid
+    // itself once it holds that pipe: told sooner, the test could quit before the process opened
+    // the pipe and then wait for an end it would never hear.
     let gate = Gate::new(temp.path().join("background.gate"));
     let (pid_pipe, gone_pipe) = (
         temp.path().join("background.pid"),
@@ -37,10 +39,10 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/long-check.yaml"),
         format!(
-            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: '(read _ < {}) > {} & echo $! > {}; wait'\n",
+            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: '/bin/sh -c ''echo $$ > {}; read _ < {}'' > {} & wait'\n",
+            pid_pipe.display(),
             gate.path().display(),
-            gone_pipe.display(),
-            pid_pipe.display()
+            gone_pipe.display()
         ),
     )
     .unwrap();
@@ -68,6 +70,9 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
         .expect("the shell step never started");
     let pid = pid.trim();
     assert!(running(pid));
+    // The run's view shows the step running, as the quit saves it: the step's start comes to the
+    // UI thread on its own, and can still be on its way.
+    app.wait_for("id:wf-step-card-1 >> text:Running").unwrap();
     factory_store::wait_for_background_jobs();
     app.catch_up();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();

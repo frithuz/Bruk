@@ -52,7 +52,7 @@ pub use login_shell::{
     LOGIN_SHELL_TIMEOUT, LoginShellPathError, RESOLVING_ENVIRONMENT_VAR, login_shell_path,
     query_login_shell_path, refresh_login_shell_path, user_login_shell,
 };
-pub use supervisor::terminate_all_children;
+pub use supervisor::{TerminatedChildren, terminate_all_children};
 
 use supervisor::{Supervised, Waited};
 use sys::Signal;
