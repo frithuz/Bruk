@@ -1077,7 +1077,8 @@ fn a_workflows_recent_runs_open_the_run_pressed_and_all_its_runs() {
     assert!(app.screen().matches("id:runs-row-1").unwrap());
 }
 
-/// A workflow name too long for the Run history's workflow filter.
+/// A workflow name too long for the Run history's workflow filter and for one line of a
+/// workflow's tile on the Workspace page.
 const LONG_WORKFLOW_NAME: &str = "Triage and fix every issue the tracker sends us each week";
 
 /// The Run history's workflow filter grows with a short workflow name, but stops at its widest
@@ -1142,5 +1143,74 @@ fn the_run_history_workflow_filter_cuts_a_long_workflow_name() {
         layout.edges(&long).right + 8.0 + 13.0 <= button.right - 10.0 + 0.5,
         "{:?} leaves no room for the chevron in {button:?}",
         layout.edges(&long)
+    );
+}
+
+/// A definition pack whose name makes its workflows' origin badge, `Definition pack · <name>`, too
+/// long for a workflow's tile on the Workspace page.
+const LONG_PACK_NAME: &str = "acme-platform-engineering-shared";
+
+/// The Workspace page keeps a workflow's long name and its long definition pack badge inside the
+/// workflow's tile: the name wraps onto more lines, and the badge, on the line after it, is cut
+/// with an ellipsis. A short name keeps its short badge beside it, both on one line, uncut
+/// (BRUK-240).
+#[test]
+fn a_long_workflow_name_and_pack_badge_stay_inside_their_workspace_tile() {
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let payments = temp.path().join("payments");
+    project_with_workflows(
+        &payments,
+        &[(
+            "ship.yaml",
+            "id: ship\nname: Ship\ndescription: Ships a release\nsteps:\n  - kind: shell_command\n    id: ship\n    name: Ship\n    command: echo shipped\n",
+        )],
+    );
+    let pack = temp.path().join(LONG_PACK_NAME);
+    std::fs::create_dir_all(pack.join("workflows")).unwrap();
+    std::fs::write(
+        pack.join("workflows/triage.yaml"),
+        format!(
+            "id: triage\nname: {LONG_WORKFLOW_NAME}\ndescription: Triages issues\nsteps:\n  - kind: shell_command\n    id: triage\n    name: Triage\n    command: echo triaged\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        payments.join(".agents/bruk/bruk.yaml"),
+        format!(
+            "schema_version: 1\nmodules:\n  - name: {LONG_PACK_NAME}\n    source:\n      path: {}\n",
+            pack.display()
+        ),
+    )
+    .unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    register_project(&mut app, "payments", &payments);
+    app.press("role:button[Open Workspace]").unwrap();
+    let tile = "id:workspace-workflow-triage";
+    app.wait_for(tile).unwrap();
+    let layout = Layout::of(app.screen());
+
+    // The long name wraps inside the tile, and the badge is cut on the line after it.
+    let name = format!("{tile} >> text:{LONG_WORKFLOW_NAME}");
+    let badge = format!("{tile}-origin");
+    let badge_text = format!("{badge} >> text:Definition pack \u{b7} {LONG_PACK_NAME}");
+    layout.assert_inside(&name, tile);
+    layout.assert_wraps(&name);
+    layout.assert_inside(&badge, tile);
+    layout.assert_inside(&badge_text, &badge);
+    layout.assert_truncated(&badge_text, EllipsizeMode::Tail);
+    assert!(layout.edges(&badge).top >= layout.edges(&name).bottom);
+
+    // A short name keeps its short badge beside it, both on one line, uncut.
+    let tile = "id:workspace-workflow-ship";
+    let (name, badge) = (format!("{tile} >> text:Ship"), format!("{tile}-origin"));
+    layout.assert_one_line(&name);
+    layout.assert_one_line(&format!("{badge} >> text:Project"));
+    layout.assert_inside(&badge, tile);
+    let (name, badge) = (layout.edges(&name), layout.edges(&badge));
+    assert!(
+        badge.left > name.right && badge.top < name.bottom,
+        "{badge:?} isn't beside {name:?}"
     );
 }

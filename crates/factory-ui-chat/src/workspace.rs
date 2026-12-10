@@ -9,7 +9,7 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 use factory_ui_workflows::held_back::{
     held_back_banner, held_back_pill, notice_banner, state_pill,
 };
@@ -658,10 +658,13 @@ fn workflow_picker() -> AnyElement {
 
 /// A workflow of the project's catalog: its name, where it comes from, whether it's switched off
 /// or held back, and its description. Pressing it selects it. Its test id is
-/// `workspace-workflow-<id>`, its pills' `-off` and `-held` after it.
+/// `workspace-workflow-<id>`, its origin badge's `-origin` and its pills' `-off` and `-held`
+/// after it.
 fn workflow_card(workflow: &store::WorkspaceWorkflow, selected: bool) -> impl IntoElement + use<> {
     let entry = &workflow.entry;
     let test_id = format!("workspace-workflow-{}", entry.id);
+    // A name too long for the tile wraps onto more lines, and an origin badge too long for it,
+    // such as a definition pack's with a long name, is cut with an ellipsis (BRUK-240).
     let mut title = view()
         .flex_row()
         .flex_wrap()
@@ -669,6 +672,7 @@ fn workflow_card(workflow: &store::WorkspaceWorkflow, selected: bool) -> impl In
         .gap(px(6.0))
         .child(
             text(entry.name.clone())
+                .shrink_and_wrap()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
@@ -676,6 +680,9 @@ fn workflow_card(workflow: &store::WorkspaceWorkflow, selected: bool) -> impl In
     if let Some(badge) = entry.origin_badge() {
         title = title.child(
             view()
+                .test_id(&format!("{test_id}-origin"))
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .px(px(6.0))
                 .py(px(1.0))
                 .rounded(px(4.5))
@@ -684,6 +691,7 @@ fn workflow_card(workflow: &store::WorkspaceWorkflow, selected: bool) -> impl In
                 .bg(palette::card_inset_bg())
                 .child(
                     text(badge)
+                        .shrink_and_truncate()
                         .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::text_secondary()),
