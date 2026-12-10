@@ -5772,6 +5772,156 @@ steps:
     );
 }
 
+/// A workflow id long enough that its run's branch, `agent/<id>-run-1 → main`, doesn't fit beside
+/// the tests' summary of its review gate's Inbox item in a narrow window.
+const LONG_GATE_WORKFLOW_ID: &str = "migrate-notification-preferences-to-settings";
+
+/// Files whose paths are too long for a review gate's file rows in a narrow window, each with the
+/// lines it gains.
+const LONG_REVIEW_PATHS: [(&str, u32); 2] = [
+    (
+        "packages/web/src/components/settings/notifications/NotificationPreferencesForm.tsx",
+        41,
+    ),
+    (
+        "packages/web/src/components/settings/notifications/__tests__/NotificationPreferencesForm.test.tsx",
+        17,
+    ),
+];
+
+/// A review gate's Inbox item keeps its long file paths, its long branch and its four choices
+/// inside the detail pane in a narrow window: each path is cut in its middle before its counts,
+/// which stay whole, the branch is cut in its middle before the tests' summary, which stays whole,
+/// and the choices go on to more lines beside Stop Run. A short path keeps to one line, uncut, and
+/// the short message in the bar at the pane's foot keeps to one line in a bar of the height it had
+/// (BRUK-241).
+#[test]
+fn a_review_gates_long_paths_branch_and_choices_stay_inside_the_inbox_detail_pane() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("notifications");
+    let dir = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(repo_dir.join("README.md"), "demo\n").unwrap();
+    let writes: Vec<String> = LONG_REVIEW_PATHS
+        .iter()
+        .map(|(path, lines)| {
+            let (parent, _) = path.rsplit_once('/').unwrap();
+            format!("mkdir -p {parent} && seq 1 {lines} > {path}")
+        })
+        .collect();
+    std::fs::write(
+        dir.join(format!("{LONG_GATE_WORKFLOW_ID}.yaml")),
+        format!(
+            "id: {LONG_GATE_WORKFLOW_ID}
+name: Notification Settings
+steps:
+  - kind: shell_command
+    id: change
+    name: Change
+    command: \"{} && echo more >> README.md\"
+  - kind: approval_gate
+    id: review
+    name: Review the change
+    prompt: Ship the change?
+    choices:
+      - {{ id: ship, label: Ship it to production }}
+      - {{ id: tests, label: Send it back for more tests }}
+      - {{ id: design, label: Ask the design team first }}
+      - {{ id: hold, label: Hold it until the next sprint }}
+",
+            writes.join(" && ")
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "init"]);
+
+    let mut app = start_with_db(db_path);
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "notifications").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'notifications'").unwrap();
+    let row = format!("id:wfo-row-{LONG_GATE_WORKFLOW_ID}");
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for(&row).unwrap();
+    app.press(&row).unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
+    app.wait_for("id:wf-gate-choice-ship").unwrap();
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for("id:inbox-gate-choice-ship").unwrap();
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    let pane = "id:inbox-detail-pane";
+
+    // Each long path is cut in its middle, before its counts, which stay whole.
+    for (path, lines) in LONG_REVIEW_PATHS {
+        let (path, count) = (format!("text:{path}"), format!("text:+{lines}"));
+        layout.assert_truncated(&path, EllipsizeMode::Middle);
+        layout.assert_inside(&path, pane);
+        layout.assert_one_line(&count);
+        layout.assert_inside(&count, pane);
+        assert!(layout.edges(&path).right <= layout.edges(&count).left);
+    }
+    layout.assert_one_line("text:README.md");
+
+    // The branch is cut in its middle, before the tests' summary, which stays whole.
+    let (branch, tests) = ("id:inbox-review-branch", "id:inbox-review-tests");
+    layout.assert_truncated(branch, EllipsizeMode::Middle);
+    layout.assert_one_line(tests);
+    layout.assert_inside(tests, pane);
+    assert!(layout.edges(branch).right <= layout.edges(tests).left);
+
+    // The choices go on to more lines beside Stop Run, which stays whole inside the pane.
+    let stop = "id:inbox-stop-review-run";
+    layout.assert_inside(stop, pane);
+    layout.assert_one_line(&format!("{stop} >> text:Stop Run"));
+    for choice in ["ship", "tests", "design", "hold"] {
+        let choice = format!("id:inbox-gate-choice-{choice}");
+        layout.assert_inside(&choice, pane);
+        assert!(layout.edges(&choice).right <= layout.edges(stop).left);
+    }
+    assert!(
+        layout.edges("id:inbox-gate-choice-hold").top
+            >= layout.edges("id:inbox-gate-choice-ship").bottom
+    );
+
+    // A short message keeps to one line, in a bar as tall as it was.
+    layout.assert_one_line("id:inbox-timeout-text");
+    assert_eq!(layout.edges("id:inbox-timeout-bar").height(), 40.0);
+
+    app.press("id:inbox-gate-choice-ship").unwrap();
+    app.wait_for("Completed 'Notification Settings' (2 steps)")
+        .unwrap();
+}
+
 #[test]
 fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     let temp = TempDir::new().unwrap();

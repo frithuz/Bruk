@@ -21,7 +21,7 @@ use nsh_core::{
 };
 
 use factory_store as store;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 /// Right-hand toolbar controls rendered in the main window header while viewing Inbox.
 pub fn inbox_header_controls() -> impl IntoElement {
@@ -541,6 +541,7 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
 
 fn inbox_detail_pane() -> impl IntoElement {
     view()
+        .test_id("inbox-detail-pane")
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
@@ -608,14 +609,18 @@ fn answered_detail_surface(item: &AnsweredInboxItem) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                // A long outcome is cut with an ellipsis beside the time, which stays whole.
                 .child(
                     view()
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .px(px(9.0))
                         .py(px(3.0))
                         .rounded_full()
                         .bg(palette::status_success_bg())
                         .child(
                             text(item.outcome.clone())
+                                .shrink_and_truncate()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::success_text()),
@@ -623,6 +628,7 @@ fn answered_detail_surface(item: &AnsweredInboxItem) -> impl IntoElement {
                 )
                 .child(
                     text(item.answered_ago.clone())
+                        .flex_shrink_0()
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
@@ -681,8 +687,10 @@ fn pending_detail_surface(req: &AttentionRequest) -> impl IntoElement {
     let mut body = view().p(px(26.0)).gap(px(16.0)).child(detail_header(req));
 
     if let Some(msg) = feedback {
+        // A long message wraps beside its icon, which stays level with its first line.
         body = body.child(
             view()
+                .test_id("inbox-feedback")
                 .px(px(12.0))
                 .py(px(8.0))
                 .rounded(px(8.0))
@@ -690,11 +698,13 @@ fn pending_detail_surface(req: &AttentionRequest) -> impl IntoElement {
                 .border_color(palette::intake_banner_border())
                 .bg(palette::intake_banner_bg())
                 .flex_row()
-                .items_center()
+                .items_start()
                 .gap(px(8.0))
                 .child(icons::info_circle(palette::link_blue()))
                 .child(
                     text(msg)
+                        .test_id("inbox-feedback-text")
+                        .shrink_and_wrap()
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::text_primary()),
@@ -767,13 +777,19 @@ fn detail_header(req: &AttentionRequest) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         )
+        // The pills and Open run go on to the next line when they don't fit, and a status too
+        // long for the pane, such as a step's long title, is cut with an ellipsis.
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
                     view()
+                        .test_id("inbox-status-pill")
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .px(px(9.0))
                         .py(px(3.5))
                         .rounded_full()
@@ -784,6 +800,8 @@ fn detail_header(req: &AttentionRequest) -> impl IntoElement {
                         .child(icons::pause(palette::attempt_banner_text()))
                         .child(
                             text(req.status_pill.clone())
+                                .test_id("inbox-status-pill-text")
+                                .shrink_and_truncate()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::attempt_banner_text()),
@@ -827,6 +845,7 @@ fn agent_why_callout(
     why_text: &str,
 ) -> impl IntoElement {
     let mut callout = view()
+        .test_id("inbox-why-callout")
         .px(px(14.0))
         .py(px(11.0))
         .rounded(px(9.0))
@@ -861,21 +880,24 @@ fn agent_why_callout(
             "inbox-why-module-badge",
         ));
     }
+    // A long reason wraps beside "Why:", which stays on one line.
     callout.child(
         view()
             .flex_1()
             .min_w(px(0.0))
             .flex_row()
-            .flex_wrap()
             .gap(px(4.0))
             .child(
                 text("Why:")
+                    .flex_shrink_0()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_primary()),
             )
             .child(
                 text(why_text.to_owned())
+                    .test_id("inbox-why-text")
+                    .shrink_and_wrap()
                     .text_size(px(12.5))
                     .text_color(palette::text_secondary()),
             ),
@@ -967,19 +989,12 @@ fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) 
                         .gap(px(5.0))
                         .child(
                             text("Run command")
+                                .flex_shrink_0()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_primary()),
                         )
-                        .child(
-                            text(format!(
-                                "on {} in {}",
-                                detail.machine_name, detail.working_dir
-                            ))
-                            .text_size(px(12.0))
-                            .text_color(palette::text_muted())
-                            .truncate(),
-                        ),
+                        .child(permission_location(detail)),
                 )
                 .child(
                     button()
@@ -1216,6 +1231,20 @@ fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) 
         .into_element()
 }
 
+/// Where a permission question's command runs, beside its card's heading: "on <machine> in <dir>".
+/// A working directory too long for the room left is cut in its middle, so the end of its path
+/// still shows.
+fn permission_location(detail: &PermissionDetail) -> Text {
+    text(format!(
+        "on {} in {}",
+        detail.machine_name, detail.working_dir
+    ))
+    .test_id("inbox-permission-location")
+    .shrink_and_truncate_middle()
+    .text_size(px(12.0))
+    .text_color(palette::text_muted())
+}
+
 /// An agent's live question about a network host or a sandbox escape: what it asks for in full,
 /// a warning when allowing it drops the sandbox, and only Allow Once and Deny. Nothing here
 /// allows it for longer, and the command can't be edited (the agent runs its own).
@@ -1277,19 +1306,12 @@ fn once_only_permission_section(detail: &PermissionDetail, risk_row: View) -> im
                 .gap(px(5.0))
                 .child(
                     text(heading)
+                        .flex_shrink_0()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
                 )
-                .child(
-                    text(format!(
-                        "on {} in {}",
-                        detail.machine_name, detail.working_dir
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(palette::text_muted())
-                    .truncate(),
-                ),
+                .child(permission_location(detail)),
         )
         .child(body);
 
@@ -1431,12 +1453,14 @@ fn question_detail_section(req: &AttentionRequest, detail: &QuestionDetail) -> i
                         .gap(px(8.0))
                         .child(
                             text(opt.label.clone())
+                                .shrink_and_wrap()
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_primary()),
                         )
                         .child(when(opt.recommended, || {
                             view()
+                                .flex_shrink_0()
                                 .px(px(7.0))
                                 .py(px(1.5))
                                 .rounded_full()
@@ -1525,6 +1549,7 @@ fn question_detail_section(req: &AttentionRequest, detail: &QuestionDetail) -> i
         )
         .child(
             text(format!("Default: {}", detail.default_if_unanswered))
+                .shrink_and_wrap()
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
         );
@@ -1570,14 +1595,21 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(12.0))
+                // A long branch is cut in its middle, so the base it goes into still shows beside
+                // the tests' summary, which stays whole.
                 .child(
                     view()
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
                         .child(icons::git_branch(palette::text_secondary()))
                         .child(
                             text(format!("{} → {}", detail.branch, detail.base_branch))
+                                .test_id("inbox-review-branch")
+                                .shrink_and_truncate_middle()
                                 .app_class("font-mono")
                                 .text_size(px(12.0))
                                 .text_color(palette::text_primary()),
@@ -1585,6 +1617,8 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
                 )
                 .child(
                     text(detail.tests_summary.clone())
+                        .test_id("inbox-review-tests")
+                        .flex_shrink_0()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::success_text()),
@@ -1603,8 +1637,15 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
         );
 
     // A gate with choices of its own offers them in place of Approve and Request Changes
-    // (BRUK-171), the first as the main one.
-    let mut answers = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+    // (BRUK-171), the first as the main one. They take the room Stop Run leaves them, and go on
+    // to more lines when they don't fit there.
+    let mut answers = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0));
     if detail.choices.is_empty() {
         answers = answers
             .child(review_answer_button(
@@ -1682,6 +1723,7 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
                 .test_id("inbox-stop-review-run")
                 .accessibility_label("Stop Run")
                 .on_press(store::inbox_stop_exhausted_run)
+                .flex_shrink_0()
                 .h(px(34.0))
                 .px(px(14.0))
                 .rounded(px(8.0))
@@ -1711,7 +1753,8 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
         ))
 }
 
-/// A file a review shows: its path, and how many lines it gained and lost.
+/// A file a review shows: its path, and how many lines it gained and lost. A path too long for
+/// the row is cut in its middle, so the file's name still shows, and the counts stay whole.
 fn review_file_row(path: &str, additions: u64, deletions: u64) -> impl IntoElement + use<> {
     view()
         .px(px(12.0))
@@ -1721,14 +1764,17 @@ fn review_file_row(path: &str, additions: u64, deletions: u64) -> impl IntoEleme
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(px(12.0))
         .child(
             text(path.to_owned())
+                .shrink_and_truncate_middle()
                 .app_class("font-mono")
                 .text_size(px(12.0))
                 .text_color(palette::text_primary()),
         )
         .child(
             view()
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
@@ -2453,11 +2499,15 @@ fn waiting_rules_panel() -> impl IntoElement {
         )
 }
 
+/// What happens if nobody answers, and Waiting rules. A long message wraps, and the bar grows
+/// taller for it, so Waiting rules stays beside it.
 fn detail_timeout_bar(timeout_footer: &str) -> impl IntoElement {
     view()
-        .h(px(40.0))
+        .test_id("inbox-timeout-bar")
+        .min_h(px(40.0))
         .flex_shrink_0()
         .px(px(22.0))
+        .py(px(8.0))
         .border_t_1()
         .border_color(palette::border_color())
         .bg(palette::card_inset_bg())
@@ -2475,9 +2525,10 @@ fn detail_timeout_bar(timeout_footer: &str) -> impl IntoElement {
                 .child(icons::clock_progress(13.5, palette::text_muted()))
                 .child(
                     text(timeout_footer.to_owned())
+                        .test_id("inbox-timeout-text")
+                        .shrink_and_wrap()
                         .text_size(px(12.0))
-                        .text_color(palette::text_muted())
-                        .truncate(),
+                        .text_color(palette::text_muted()),
                 ),
         )
         .child(
@@ -2485,6 +2536,7 @@ fn detail_timeout_bar(timeout_footer: &str) -> impl IntoElement {
                 .test_id("inbox-waiting-rules-btn")
                 .accessibility_label("Waiting rules")
                 .on_press(store::toggle_inbox_waiting_rules)
+                .flex_shrink_0()
                 .px(px(4.0))
                 .py(px(2.0))
                 .active(|s| s.opacity(0.75))

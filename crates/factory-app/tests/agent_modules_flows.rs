@@ -6607,6 +6607,105 @@ fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
     assert!(app.screen().shows("First part done."));
 }
 
+/// A step title long enough that a live permission request's reason wraps in the Inbox's Why
+/// callout, and its status pill is cut.
+const LONG_FETCH_STEP: &str = "Fetch the pricing data from the partner API and compare it with the numbers from the last two quarters of the year";
+
+/// Folders deep enough that the path of a project in them, where a live permission request's
+/// agent works, is too long for the permission card's heading.
+const LONG_PROJECT_DIRS: &str =
+    "clients/acme-platform-engineering/services/billing-and-invoicing/pricing-data-import";
+
+/// A live permission request's long messages and path stay inside the Inbox's detail pane at 1280
+/// points: what happens if nobody answers wraps, with Waiting rules whole beside it; the reason
+/// wraps beside "Why:", and the feedback beside its icon; the status pill with the step's long
+/// title is cut with an ellipsis; and the project's path is cut in its middle, so its end still
+/// shows (BRUK-241).
+#[test]
+fn a_live_permission_requests_long_messages_and_path_stay_inside_the_inbox_detail_pane() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join(LONG_PROJECT_DIRS);
+    let dir = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("fetch.yaml"),
+        format!(
+            "id: fetch\nname: Fetch\nsteps:\n  - kind: agent_task\n    id: fetch\n    name: {LONG_FETCH_STEP}\n    provider: claude\n    prompt: Please fetch the data.\n"
+        ),
+    )
+    .unwrap();
+    let mut app = start_with_claude(db_path.clone());
+    link_project(&mut app, "pricing", &repo_dir);
+    ask_about_untrusted_hosts(&mut app);
+    start_run(&mut app, "fetch");
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for_within("Allow Claude to reach api.example.com?", WAIT)
+        .unwrap();
+    app.set_viewport(Size::new(px(1280.0), px(920.0))).unwrap();
+    // Asked to allow it for the run, the Inbox says it can only be allowed once.
+    app.press_key("alt+mod+enter").unwrap();
+    app.wait_for("id:inbox-feedback").unwrap();
+    let layout = Layout::of(app.screen());
+    let pane = "id:inbox-detail-pane";
+
+    // What happens if nobody answers wraps in its bar, with Waiting rules whole beside it.
+    let (bar, timeout, rules) = (
+        "id:inbox-timeout-bar",
+        "id:inbox-timeout-text",
+        "id:inbox-waiting-rules-btn",
+    );
+    layout.assert_wraps(timeout);
+    layout.assert_inside(timeout, bar);
+    layout.assert_inside(bar, pane);
+    layout.assert_inside(rules, bar);
+    layout.assert_one_line(&format!("{rules} >> text:Waiting rules"));
+    assert!(layout.edges(timeout).right <= layout.edges(rules).left);
+
+    // The reason wraps beside "Why:", and the feedback beside its icon.
+    for (message, around) in [
+        ("id:inbox-why-text", "id:inbox-why-callout"),
+        ("id:inbox-feedback-text", "id:inbox-feedback"),
+    ] {
+        layout.assert_wraps(message);
+        layout.assert_inside(message, around);
+        layout.assert_inside(around, pane);
+    }
+    layout.assert_one_line("id:inbox-why-callout >> text:Why:");
+
+    // The status pill is cut with an ellipsis; the pill after it and Open run stay inside.
+    let (pill, status) = ("id:inbox-status-pill", "id:inbox-status-pill-text");
+    layout.assert_truncated(status, EllipsizeMode::Tail);
+    layout.assert_inside(status, pill);
+    layout.assert_inside(pill, pane);
+    layout.assert_one_line("text:Other runs keep going");
+    layout.assert_inside("text:Other runs keep going", pane);
+    layout.assert_inside("id:inbox-open-run", pane);
+
+    // The project's path is cut in its middle, so its end still shows.
+    let location = "id:inbox-permission-location";
+    layout.assert_truncated(location, EllipsizeMode::Middle);
+    layout.assert_inside(location, pane);
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.starts_with("on This Mac in ") && text.ends_with(LONG_PROJECT_DIRS)),
+        "{:?}",
+        app.screen().texts()
+    );
+
+    app.press("id:inbox-allow-once").unwrap();
+    wait_until(&mut app, "the run to end", || run_saved(&db_path, 1));
+}
+
 /// Sets how many subagents run at once in Preferences, for the app at `db_path`.
 fn set_subagents_at_once(db_path: &Path, limit: u32) {
     let db = ProjectDatabase::open(db_path).unwrap();
