@@ -15,11 +15,22 @@ use nsh_core::{LineHeight, prelude::*};
 
 use factory_store as store;
 use factory_ui_common::markdown::untrusted_markdown;
-use factory_ui_kit::{icons, long_text::label_value_row, palette};
+use factory_ui_kit::{
+    icons,
+    long_text::{TextInRow, label_value_row},
+    palette,
+};
 
 use crate::held_back::{held_back_banner, notice_banner};
 
 const INSPECTOR_WIDTH: f32 = 294.0;
+/// The list view's Workflow column, as wide as this while its row has room.
+const LIST_WORKFLOW_WIDTH: f32 = 170.0;
+/// The list view's Status column, as wide as this while its row has room.
+const LIST_STATUS_WIDTH: f32 = 180.0;
+/// The least a list row's or an unmatched issue's title keeps in a narrow window: past it, the
+/// columns, labels and reason beside it give up room instead (BRUK-233).
+const ROW_TITLE_MIN_WIDTH: f32 = 120.0;
 
 /// Main Work Queue split view (board/list canvas on left, contextual inspector on right).
 pub fn work_queue_view() -> impl IntoElement {
@@ -423,6 +434,7 @@ fn issue_card(
     };
 
     let mut card = view()
+        .test_id(&format!("wq-issue-card-{issue_number}"))
         .p(px(11.0))
         .rounded(px(10.0))
         .border_1()
@@ -444,6 +456,8 @@ fn issue_card(
             store::select_work_queue_issue(issue_number);
         })
         .gap(px(6.0))
+        // A label too long for the room beside the reference shrinks its pill, which cuts it with
+        // an ellipsis; the reference stays whole (BRUK-233).
         .child(
             view()
                 .flex_row()
@@ -453,6 +467,7 @@ fn issue_card(
                 .child(
                     view()
                         .flex_row()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(px(5.0))
                         .child(icons::issue_open(palette::text_muted()))
@@ -481,14 +496,17 @@ fn issue_card(
                 .items_center()
                 .gap(px(5.0))
                 .child(icons::workflow_branch(12.5, palette::text_muted()))
+                // Cut with an ellipsis at the card's edge (BRUK-233).
                 .child(
                     text(workflow_line)
+                        .shrink_and_truncate()
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
         )
     };
 
+    // The status takes the room Start Now or Review leaves it, which stay whole (BRUK-233).
     let mut footer = view()
         .flex_row()
         .items_center()
@@ -518,6 +536,7 @@ fn issue_card(
                 .disabled(held)
                 .disabled_style(|s| s.opacity(0.45))
                 .on_press(move || store::start_work_queue_issue(issue_number))
+                .flex_shrink_0()
                 .px(px(9.5))
                 .py(px(4.0))
                 .rounded(px(6.5))
@@ -543,6 +562,7 @@ fn issue_card(
                     workflow_picker_open.set(false);
                     store::select_work_queue_issue(issue_number);
                 })
+                .flex_shrink_0()
                 .px(px(9.5))
                 .py(px(4.0))
                 .rounded(px(6.5))
@@ -563,8 +583,12 @@ fn issue_card(
     card.child(select_body).child(footer)
 }
 
+/// An issue's label as a pill. In a row with too little room for it the pill shrinks, down to
+/// nothing if it must, and cuts the label with an ellipsis (BRUK-233).
 fn label_pill(label: &str) -> impl IntoElement {
     view()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
         .px(px(7.5))
         .py(px(1.5))
         .rounded_full()
@@ -573,6 +597,7 @@ fn label_pill(label: &str) -> impl IntoElement {
         .bg(palette::tag_pill_bg())
         .child(
             text(label.to_owned())
+                .shrink_and_truncate()
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_secondary()),
@@ -581,7 +606,8 @@ fn label_pill(label: &str) -> impl IntoElement {
 
 /// What an item waiting for its workflow says in place of its status: `"Frozen · held back"`
 /// (test id `<prefix>-held`) for a workflow held back from new runs, else `"Off · waiting"` or
-/// `"Can't take issues · waiting"` (`<prefix>-waits`).
+/// `"Can't take issues · waiting"` (`<prefix>-waits`). Too long for the room it has, it's cut with
+/// an ellipsis (BRUK-233).
 fn waiting_status(prefix: &str, wait: &store::QueueWait) -> impl IntoElement + use<> {
     let (test_id, status) = match wait.hold() {
         Some(hold) => (
@@ -601,12 +627,16 @@ fn waiting_status(prefix: &str, wait: &store::QueueWait) -> impl IntoElement + u
         .child(icons::alert_circle(palette::pill_warning_text()))
         .child(
             text(status)
+                .shrink_and_truncate()
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::pill_warning_text()),
         )
 }
 
+/// An item's status on its card and in its list row, after an icon for its stage. Too long for the
+/// room it has, such as a Needs setup reason, it's cut with an ellipsis; the inspector shows it
+/// whole (BRUK-233).
 fn status_indicator(stage: WorkQueueStage, status_text: &str) -> impl IntoElement {
     let status_owned = status_text.to_owned();
     let (icon, color, weight) = match stage {
@@ -644,6 +674,7 @@ fn status_indicator(stage: WorkQueueStage, status_text: &str) -> impl IntoElemen
         .child(icon)
         .child(
             text(status_owned)
+                .shrink_and_truncate()
                 .text_size(px(11.5))
                 .font_weight(weight)
                 .text_color(color),
@@ -788,31 +819,43 @@ fn list_issue_row(
                 .child(
                     text(item.title.clone())
                         .flex_1()
+                        .min_w(px(ROW_TITLE_MIN_WIDTH))
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::text_primary()),
                 )
                 .child(label_pill(&item.label))
-                // An issue the tracker completed ran no workflow here.
-                .child(if item.completed_in_tracker() {
-                    view().w(px(170.0))
-                } else {
-                    view()
-                        .w(px(170.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(icons::workflow_branch(12.0, palette::text_muted()))
-                        .child(
-                            text(workflow_line)
-                                .text_size(px(12.0))
-                                .text_color(palette::text_muted()),
-                        )
+                // The Workflow and Status columns cut what's too long for them with an ellipsis.
+                // In a window too narrow for them beside the title's least width, they give up
+                // room (BRUK-233).
+                .child({
+                    let column = list_column(LIST_WORKFLOW_WIDTH)
+                        .test_id(&format!("{list_row_id}-workflow"));
+                    // An issue the tracker completed ran no workflow here.
+                    if item.completed_in_tracker() {
+                        column
+                    } else {
+                        column
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(icons::workflow_branch(12.0, palette::text_muted()))
+                            .child(
+                                text(workflow_line)
+                                    .shrink_and_truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(palette::text_muted()),
+                            )
+                    }
                 })
-                .child(view().w(px(180.0)).child(match &wait {
-                    Some(wait) => waiting_status(&list_row_id, wait).into_element(),
-                    None => status_indicator(stage, &item.status_text).into_element(),
-                })),
+                .child(
+                    list_column(LIST_STATUS_WIDTH)
+                        .test_id(&format!("{list_row_id}-status"))
+                        .child(match &wait {
+                            Some(wait) => waiting_status(&list_row_id, wait).into_element(),
+                            None => status_indicator(stage, &item.status_text).into_element(),
+                        }),
+                ),
         )
         .child(match stage {
             WorkQueueStage::ReadyForAgents => button()
@@ -856,6 +899,11 @@ fn list_issue_row(
         });
 
     row
+}
+
+/// A column of a list row, `width` wide while the row has room, narrower in a row that hasn't.
+fn list_column(width: f32) -> View {
+    view().basis(px(width)).flex_shrink(1.0).min_w(px(0.0))
 }
 
 // --- Unmatched Issues Footer Disclosure -------------------------------------------------
@@ -923,13 +971,24 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
         row = row.border_b_1().border_color(palette::divider_color());
     }
 
-    let mut labels_row = view().flex_row().items_center().gap(px(5.0));
+    // Labels too many for the room beside the title go on to more lines (BRUK-233).
+    let mut labels_row = view()
+        .test_id(&format!("wq-unmatched-labels-{issue_number}"))
+        .flex_row()
+        .flex_wrap()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .items_center()
+        .gap(px(5.0));
     for label in &issue.labels {
         labels_row = labels_row.child(label_pill(label));
     }
 
+    // The title keeps its least width, and the labels and the reason shrink beside it, wrapping,
+    // so none of them reaches Queue (BRUK-233).
     row.child(
         view()
+            .test_id(&format!("wq-unmatched-{issue_number}"))
             .flex_1()
             .min_w(px(0.0))
             .flex_row()
@@ -945,12 +1004,14 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
             .child(
                 text(issue.title.clone())
                     .flex_1()
+                    .min_w(px(ROW_TITLE_MIN_WIDTH))
                     .text_size(px(12.5))
                     .text_color(palette::text_primary()),
             )
             .child(labels_row)
             .child(
                 text(issue.reason.clone())
+                    .shrink_and_wrap()
                     .text_size(px(11.5))
                     .text_color(palette::text_muted()),
             ),
@@ -1451,6 +1512,7 @@ fn inspector_actions(
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .px(px(8.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
@@ -1460,8 +1522,11 @@ fn inspector_actions(
                                 AdaptiveColor::TRANSPARENT
                             })
                             .hover(|s| s.bg(palette::sidebar_hover_bg()))
+                            // A name too long for the inspector wraps beside the check, which
+                            // stays whole (BRUK-233).
                             .child(
                                 text(wf_name)
+                                    .shrink_and_wrap()
                                     .text_size(px(12.0))
                                     .font_weight(if is_current {
                                         FontWeight::SEMIBOLD

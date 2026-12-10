@@ -5776,6 +5776,52 @@ fn an_issue_for_a_workflow_whose_module_is_off_waits_in_intake_and_starts_once_i
     wait_started_by_itself(&mut app, &db_path, &fake);
 }
 
+/// A workflow whose id and name are too long for a board card's line (BRUK-233).
+const LONG_WORKFLOW_ID: &str = "review-and-fix-every-issue-the-tracker-sends";
+
+/// A board card cuts a workflow name too long for it with an ellipsis, and the held status of an
+/// issue waiting for its workflow too, before Start Now, which stays whole inside the card, in a
+/// window as narrow as the one the Work Queue's cards were measured in (BRUK-233).
+#[test]
+fn a_long_workflow_name_and_a_held_status_stay_inside_their_board_card() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    let fake = Fake::ready();
+    let _modules = with_fake_and_issues(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("intake-long");
+    write_held_workflow(&repo_dir, LONG_WORKFLOW_ID, false, None);
+    add_intake_project(&db_path, "intake-long", &repo_dir, LONG_WORKFLOW_ID);
+    let mut app = start_with_claude(db_path);
+
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    sync_intake(&mut app);
+    let held = "id:wq-card-7-held >> text:Frozen \u{b7} held back";
+    app.wait_for_within(held, WAIT).unwrap();
+    app.set_viewport(Size::new(px(1280.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+
+    let (card, start) = ("id:wq-issue-card-7", "id:wq-card-start-7");
+    let workflow = format!("id:wq-card-7 >> text:{LONG_WORKFLOW_ID}");
+    for long in [workflow.as_str(), held] {
+        layout.assert_inside(long, card);
+        layout.assert_truncated(long, EllipsizeMode::Tail);
+    }
+    layout.assert_inside(start, card);
+    layout.assert_one_line(&format!("{start} >> text:Start Now"));
+    assert!(
+        layout.edges(held).right <= layout.edges(start).left,
+        "{:?} {:?}",
+        layout.edges(held),
+        layout.edges(start)
+    );
+    assert!(!app.screen().enabled(start).unwrap());
+}
+
 /// An issue intake sends to a workflow whose step uses a model the agent has stopped listing
 /// waits held back as Frozen, with nothing to press but waiting; once the agent lists the model
 /// again, it starts by itself.

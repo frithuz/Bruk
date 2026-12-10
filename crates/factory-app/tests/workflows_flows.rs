@@ -3409,6 +3409,270 @@ fn an_issues_description_shows_as_markdown_in_the_work_queue_inspector() {
     assert_eq!(plain_style.line_height.0, 0.0);
 }
 
+// ---- Long values in the Work Queue (BRUK-233) ------------------------------------------------
+
+/// A workflow name too long for a board card's line or the list's Workflow column.
+const LONG_WORKFLOW: &str = "Review and fix every issue the tracker sends us";
+/// A label too long for a board card's pill.
+const LONG_LABEL: &str = "area: workflow-engine-and-intake-rules";
+/// A Needs setup reason too long for the list's Status column.
+const LONG_NEEDS_SETUP: &str = "Needs setup: Couldn't start 'Fix issue': give it its required inputs 'target_branch', 'reviewer'";
+/// A status too long for the room Review leaves it on a board card.
+const LONG_REVIEW_STATUS: &str = "Claude \u{b7} addressing review feedback";
+/// The labels of an unmatched issue, too many for one line beside its title.
+const FOUR_LABELS: [&str; 4] = [
+    "area: workflow-engine",
+    "kind: architecture-decision",
+    "needs-design-review",
+    "priority: high",
+];
+
+/// Saves, for the project `name` at `repo_dir` in the app at `db_path`, a work queue whose values
+/// are too long for where they show: #1 next in queue, with a long label and a long workflow name,
+/// #2 in Needs setup for a long reason, #3 waiting for review with a long status, and #4 unmatched
+/// with four labels. The inspector's picker offers #1's workflow and a short one.
+fn save_queue_with_long_values(db_path: &std::path::Path, name: &str, repo_dir: &std::path::Path) {
+    use factory_core::{ProjectWorkQueue, UnmatchedIssue, WorkQueueItem, WorkQueueStage};
+
+    let item = |number: u32, stage, label: &str, workflow: &str, status: &str| WorkQueueItem {
+        issue_number: number,
+        key: None,
+        title: format!("Issue {number}"),
+        description: "Do it.".to_owned(),
+        label: label.to_owned(),
+        workflow_name: workflow.to_owned(),
+        matched_rule: format!("label {label} \u{2192} {workflow}"),
+        stage,
+        run_number: None,
+        status_text: status.to_owned(),
+        agent_provider: None,
+        issue_url: format!("https://github.com/acme/{name}/issues/{number}"),
+        completed_at: None,
+    };
+    let mut queue = ProjectWorkQueue::empty(name);
+    queue.tracker_name = "GitHub Issues".to_owned();
+    queue.repo_slug = format!("acme/{name}");
+    queue.workflows = [LONG_WORKFLOW, "Fix issue"]
+        .into_iter()
+        .map(|workflow| factory_core::ProjectWorkflowSummary {
+            name: workflow.to_owned(),
+            has_failed_run: false,
+        })
+        .collect();
+    queue.items = vec![
+        item(
+            1,
+            WorkQueueStage::ReadyForAgents,
+            LONG_LABEL,
+            LONG_WORKFLOW,
+            "Next in queue",
+        ),
+        item(
+            2,
+            WorkQueueStage::NeedsSetup,
+            "agent-ready",
+            LONG_WORKFLOW,
+            LONG_NEEDS_SETUP,
+        ),
+        WorkQueueItem {
+            run_number: Some(12),
+            ..item(
+                3,
+                WorkQueueStage::NeedsYou,
+                "agent-ready",
+                "Fix issue",
+                LONG_REVIEW_STATUS,
+            )
+        },
+    ];
+    queue.unmatched_issues = vec![UnmatchedIssue {
+        issue_number: 4,
+        key: None,
+        title: "Evaluate Envoy vs custom Rust ingress proxy".to_owned(),
+        labels: FOUR_LABELS
+            .iter()
+            .map(|label| (*label).to_owned())
+            .collect(),
+        reason: "Missing label agent-ready".to_owned(),
+    }];
+    let db = factory_core::ProjectDatabase::open(db_path).unwrap();
+    let project = db.register_project(name, repo_dir, "main", "").unwrap();
+    db.save_project_work_queue(project.id, &queue).unwrap();
+}
+
+/// Board cards keep a long label, workflow name and status inside them, each cut with an ellipsis,
+/// and Start Now and Review stay whole beside the status; short values keep to one line, uncut
+/// (BRUK-233).
+#[test]
+fn long_labels_workflow_names_and_statuses_stay_inside_their_board_cards() {
+    use nsh_core::EllipsizeMode;
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("long-board");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    save_queue_with_long_values(&db_path, "long-board", &repo_dir);
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-1").unwrap();
+    let layout = Layout::of(app.screen());
+
+    // #1: its label's pill shrinks beside the reference, which stays whole, and its workflow
+    // name is cut at the card's edge.
+    let card = "id:wq-issue-card-1";
+    let (label, workflow) = (
+        format!("id:wq-card-1 >> text:{LONG_LABEL}"),
+        format!("id:wq-card-1 >> text:{LONG_WORKFLOW}"),
+    );
+    for long in [&label, &workflow] {
+        layout.assert_inside(long, card);
+        layout.assert_truncated(long, EllipsizeMode::Tail);
+    }
+    layout.assert_one_line("id:wq-card-1 >> text:#1");
+    assert!(layout.edges("id:wq-card-1 >> text:#1").right < layout.edges(&label).left);
+    // Its short status keeps to one line beside Start Now, which is whole.
+    layout.assert_inside("id:wq-card-start-1", card);
+    layout.assert_one_line("id:wq-card-start-1 >> text:Start Now");
+    layout.assert_one_line(&format!("{card} >> text:Next in queue"));
+
+    // #3: its long status is cut before Review, which is whole.
+    let card = "id:wq-issue-card-3";
+    let status = format!("{card} >> text:{LONG_REVIEW_STATUS}");
+    layout.assert_inside(&status, card);
+    layout.assert_truncated(&status, EllipsizeMode::Tail);
+    layout.assert_inside("id:wq-card-review-3", card);
+    layout.assert_one_line("id:wq-card-review-3 >> text:Review");
+    assert!(
+        layout.edges(&status).right <= layout.edges("id:wq-card-review-3").left,
+        "{:?} {:?}",
+        layout.edges(&status),
+        layout.edges("id:wq-card-review-3")
+    );
+}
+
+/// The list's Workflow and Status columns cut a long workflow name and a long Needs setup reason
+/// with an ellipsis, inside their row, and keep their widths while the row has room. In a narrow
+/// window the columns give up room so the title keeps some (BRUK-233).
+#[test]
+fn a_long_workflow_name_and_needs_setup_reason_stay_inside_their_list_columns() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("long-list");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    save_queue_with_long_values(&db_path, "long-list", &repo_dir);
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-1").unwrap();
+    app.press("role:button[List]").unwrap();
+    app.wait_for("id:wq-list-row-2").unwrap();
+
+    let (row, workflow_column, status_column) = (
+        "id:wq-list-row-2",
+        "id:wq-list-row-2-workflow",
+        "id:wq-list-row-2-status",
+    );
+    let workflow = format!("{workflow_column} >> text:{LONG_WORKFLOW}");
+    let status = format!("{status_column} >> text:{LONG_NEEDS_SETUP}");
+    let check = |layout: &Layout| {
+        layout.assert_inside(&workflow, workflow_column);
+        layout.assert_truncated(&workflow, EllipsizeMode::Tail);
+        layout.assert_inside(&status, status_column);
+        layout.assert_truncated(&status, EllipsizeMode::Tail);
+        layout.assert_inside(workflow_column, row);
+        layout.assert_inside(status_column, row);
+        assert!(layout.edges(workflow_column).right <= layout.edges(status_column).left);
+    };
+    let layout = Layout::of(app.screen());
+    check(&layout);
+    // With room to spare the columns keep their widths, and #1's short status keeps to one line
+    // beside Start Now.
+    assert_eq!(layout.edges(workflow_column).width(), 170.0);
+    assert_eq!(layout.edges(status_column).width(), 180.0);
+    layout.assert_one_line("id:wq-list-row-1-status >> text:Next in queue");
+
+    // In a narrow window the columns are narrower, and the title keeps its least width.
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    check(&layout);
+    assert!(layout.edges(status_column).width() < 180.0);
+    let title = layout.edges("id:wq-list-row-2 >> text:Issue 2");
+    assert!(title.width() >= 120.0, "{title:?}");
+}
+
+/// An unmatched issue's four labels go on to more lines beside its title, which keeps some room,
+/// and none of them nor its reason reaches Queue (BRUK-233).
+#[test]
+fn an_unmatched_issues_many_labels_stay_clear_of_its_queue_button() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("long-unmatched");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    save_queue_with_long_values(&db_path, "long-unmatched", &repo_dir);
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-unmatched-toggle").unwrap();
+    app.press("id:wq-unmatched-toggle").unwrap();
+    app.wait_for("id:wq-queue-unmatched-4").unwrap();
+    let layout = Layout::of(app.screen());
+
+    let (row, queue) = ("id:wq-unmatched-4", "id:wq-queue-unmatched-4");
+    let labels = FOUR_LABELS.map(|label| format!("id:wq-unmatched-labels-4 >> text:{label}"));
+    let reason = format!("{row} >> text:Missing label agent-ready");
+    for part in labels.iter().chain([&reason]) {
+        layout.assert_inside(part, row);
+        assert!(
+            layout.edges(part).right <= layout.edges(queue).left,
+            "{part} {:?} {:?}",
+            layout.edges(part),
+            layout.edges(queue)
+        );
+    }
+    // The labels take more lines than one, and the title keeps its least width.
+    assert!(layout.edges(&labels[3]).top > layout.edges(&labels[0]).top);
+    let title = layout.edges(&format!(
+        "{row} >> text:Evaluate Envoy vs custom Rust ingress proxy"
+    ));
+    assert!(title.width() >= 120.0, "{title:?}");
+}
+
+/// The inspector's Use Another Workflow... picker wraps a workflow name too long for one line
+/// beside its check, inside the inspector (BRUK-233).
+#[test]
+fn a_long_workflow_name_wraps_beside_its_check_in_the_inspectors_picker() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("long-picker");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    save_queue_with_long_values(&db_path, "long-picker", &repo_dir);
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-1").unwrap();
+    app.press("id:wq-card-1").unwrap();
+    app.press("id:wq-inspector-use-another-workflow").unwrap();
+    app.wait_for("Assign workflow").unwrap();
+    let layout = Layout::of(app.screen());
+
+    let option = format!("role:button[{LONG_WORKFLOW}]");
+    let name = format!("{option} >> text:{LONG_WORKFLOW}");
+    layout.assert_inside(&option, "id:wq-inspector-panel");
+    layout.assert_inside(&name, &option);
+    layout.assert_wraps(&name);
+    // #1's workflow has the check after its name: 13 points wide, past an 8-point gap and inside
+    // the option's 8-point padding.
+    let (name, option) = (layout.edges(&name), layout.edges(&option));
+    assert!(
+        option.right - 8.0 - name.right >= 13.0 + 8.0,
+        "{name:?} {option:?}"
+    );
+    // A short name keeps to one line.
+    layout.assert_one_line("role:button[Fix issue] >> text:Fix issue");
+}
+
 /// A git repository named `name` in `dir` whose origin is `acme/<name>` on GitHub.
 #[cfg(unix)]
 fn github_repo_dir(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
