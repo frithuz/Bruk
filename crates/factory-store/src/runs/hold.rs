@@ -585,10 +585,14 @@ pub struct HeldRunBanner {
     pub keep_lane_versions: Vec<String>,
 }
 
-/// The runs held before a step, by run id.
+/// The runs held before a step, by run id, and the runs that failed at a step Retry Step can run
+/// again (BRUK-250), which aren't held: their records go on the same way.
 #[derive(Clone, Default)]
 pub(crate) struct HeldRuns {
     pub(crate) runs: BTreeMap<String, HeldRun>,
+    /// The runs that failed at a shell command, Open pull request or Comment on issue step, by run
+    /// id, with where that step started.
+    pub(crate) failed: BTreeMap<String, HeldRun>,
 }
 
 /// The signal that holds [`HeldRuns`].
@@ -597,17 +601,26 @@ pub(crate) fn held_runs() -> Signal<HeldRuns> {
 }
 
 impl HeldRuns {
-    /// The runs the database at `db` has held before a step.
+    /// The runs the database at `db` has held before a step, and those that failed at a step
+    /// Retry Step can run again.
     pub(crate) fn load(db: Option<&Arc<Mutex<ProjectDatabase>>>) -> Self {
-        let held = db
-            .and_then(|db| db.lock().ok())
-            .and_then(|db| db.list_held_workflow_runs().ok())
-            .unwrap_or_default();
-        Self {
-            runs: held
-                .into_iter()
+        let db = db.and_then(|db| db.lock().ok());
+        let by_id = |runs: Vec<(PersistedWorkflowRun, HeldRunRecord)>| {
+            runs.into_iter()
                 .map(|(saved, record)| (saved.id.clone(), HeldRun { saved, record }))
-                .collect(),
+                .collect()
+        };
+        Self {
+            runs: by_id(
+                db.as_ref()
+                    .and_then(|db| db.list_held_workflow_runs().ok())
+                    .unwrap_or_default(),
+            ),
+            failed: by_id(
+                db.as_ref()
+                    .and_then(|db| db.list_retryable_workflow_runs().ok())
+                    .unwrap_or_default(),
+            ),
         }
     }
 
@@ -627,12 +640,33 @@ impl HeldRuns {
         workflow_name: &str,
         run_number: u32,
     ) -> Option<&HeldRun> {
-        self.runs.values().find(|run| {
-            run.saved.project_name == project_name
-                && run.saved.workflow_name == workflow_name
-                && run.saved.run_number == run_number
-        })
+        find_run(&self.runs, project_name, workflow_name, run_number)
     }
+
+    /// The run that failed at a step Retry Step can run again that is run `run_number` of
+    /// `workflow_name` in `project_name` (BRUK-250).
+    pub(crate) fn find_failed(
+        &self,
+        project_name: &str,
+        workflow_name: &str,
+        run_number: u32,
+    ) -> Option<&HeldRun> {
+        find_run(&self.failed, project_name, workflow_name, run_number)
+    }
+}
+
+/// The run of `runs` that is run `run_number` of `workflow_name` in `project_name`.
+fn find_run<'r>(
+    runs: &'r BTreeMap<String, HeldRun>,
+    project_name: &str,
+    workflow_name: &str,
+    run_number: u32,
+) -> Option<&'r HeldRun> {
+    runs.values().find(|run| {
+        run.saved.project_name == project_name
+            && run.saved.workflow_name == workflow_name
+            && run.saved.run_number == run_number
+    })
 }
 
 impl Core {

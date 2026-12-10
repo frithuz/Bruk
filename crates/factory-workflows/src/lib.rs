@@ -49,8 +49,9 @@ pub use run_diagram::{LoopAttempts, RunPath};
 pub use run_hold::{
     AgentStepRef, ConflictFile, ConflictLane, GateAnswer, HandledFailure, HeldRunRecord, HeldStep,
     LaneCopy, LaneEnd, LanePick, LaneStatus, LoopAttempt, LoopStepCapture, MergeConflict,
-    RunPosition, RunResume, StepAgent, StepAgentDefaults, StepSettingsChange, agent_steps,
-    case_agent_steps, definite_agent_steps, definite_agent_steps_from_start, visit_agent_steps,
+    RetryableStep, RunPosition, RunResume, StepAgent, StepAgentDefaults, StepSettingsChange,
+    agent_steps, case_agent_steps, definite_agent_steps, definite_agent_steps_from_start,
+    visit_agent_steps,
 };
 pub use run_status::{RunHold, RunStatusEvent, RunStatusRefused};
 pub use shell_safety::{

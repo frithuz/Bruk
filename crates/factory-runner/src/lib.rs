@@ -45,9 +45,9 @@ use factory_workflows::{
     },
     node_path::NodePath,
     run_hold::{
-        AgentStepRef, GateAnswer, HeldStep, LaneCopy, LaneStatus, MergeConflict, RunPosition,
-        RunResume, StepAgent, StepAgentDefaults, StepSettingsChange, definite_agent_steps,
-        definite_agent_steps_from_start,
+        AgentStepRef, GateAnswer, HeldStep, LaneCopy, LaneStatus, MergeConflict, RetryableStep,
+        RunPosition, RunResume, StepAgent, StepAgentDefaults, StepSettingsChange,
+        definite_agent_steps, definite_agent_steps_from_start,
     },
     run_status::{RunHold, RunStatusEvent},
     shell_safety::workflow_shell_step_problems,
@@ -327,6 +327,16 @@ impl RunHoldReport {
     pub fn state(&self) -> RunExecutionState {
         self.held_as().state()
     }
+}
+
+/// What a run that failed at a step that can run again reports ([`RunnerEvent::RunFailedAtStep`],
+/// BRUK-250): the step, and where Retry Step runs it again from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRetryReport {
+    /// The step it failed at: its run-view row, its name and its place in the workflow.
+    pub step: HeldStep,
+    /// Where the run was as the step started ([`RunResume::failed_step`] says what step it is).
+    pub resume: RunResume,
 }
 
 /// Timed out when the step went quiet, a merge conflict when a parallel block's lanes' changes
@@ -1342,12 +1352,22 @@ pub enum RunnerEvent {
     RunHeld {
         report: Box<RunHoldReport>,
     },
+    /// The run failed at a step that can run again (BRUK-250): a shell command, Open pull request
+    /// or Comment on issue step whose failure no `on_failure:` took, or whose handler went on with
+    /// `then: fail`. Its [`RunnerEvent::RunFinished`] follows, failed. Retry Step runs the step
+    /// again from the report's `resume`.
+    RunFailedAtStep {
+        report: Box<RunRetryReport>,
+    },
     /// A run that stopped before a step goes on from it, in its own checkout.
     RunResumed {
         step_index: usize,
         /// Where the step it goes on from is in the workflow; empty for a run an older Bruk held.
         node_path: NodePath,
         branch_name: String,
+        /// It failed at that step, and Retry Step runs it again (BRUK-250).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retried: bool,
     },
     RunFinished {
         status: RunExecutionState,
@@ -1394,6 +1414,7 @@ impl RunnerEvent {
             | Self::RunResumed { node_path, .. } => Some(node_path),
             Self::SecretProblem { node_path, .. } => node_path.as_ref(),
             Self::RunHeld { report } => Some(&report.before.path),
+            Self::RunFailedAtStep { report } => Some(&report.step.path),
             Self::RunStarted { .. }
             | Self::McpServersReady { .. }
             | Self::DiffUpdated { .. }
@@ -1550,19 +1571,34 @@ pub fn execute_workflow_blocking(
                 branch_name,
                 is_isolated_worktree,
             );
+            let step_index = resume
+                .positions
+                .first()
+                .and_then(|p| p.step_index)
+                .unwrap_or(resume.next_step_index);
+            let node_path = resume
+                .positions
+                .first()
+                .map(|position| position.node.clone())
+                .unwrap_or_default();
+            let retried = resume.retries_failed_step();
             let _ = tx.send(RunnerEvent::RunResumed {
-                step_index: resume
-                    .positions
-                    .first()
-                    .and_then(|p| p.step_index)
-                    .unwrap_or(resume.next_step_index),
-                node_path: resume
-                    .positions
-                    .first()
-                    .map(|position| position.node.clone())
-                    .unwrap_or_default(),
+                step_index,
+                node_path: node_path.clone(),
                 branch_name: branch_name.clone(),
+                retried,
             });
+            // The step it failed at runs again in its own row, after what it said the last time
+            // (BRUK-250).
+            if retried {
+                let _ = tx.send(RunnerEvent::TranscriptAppended {
+                    step_index,
+                    node_path,
+                    entry: StepTranscriptEntry::Notice {
+                        message: RETRY_STEP_NOTICE.to_owned(),
+                    },
+                });
+            }
         }
         None => {
             log::info!(
@@ -1652,6 +1688,7 @@ pub fn execute_workflow_blocking(
             .as_ref()
             .map(|r| r.lane_copies.clone())
             .unwrap_or_default(),
+        retry: None,
     };
 
     // Start-of-run AST secret preflight (`9): resolve all required workflow secrets in one batch
@@ -1807,6 +1844,7 @@ pub fn execute_workflow_blocking(
             gate_answers: control.kept_gate_answers(),
             other_settings,
             lane_copies: std::mem::take(&mut run.left_copies),
+            failed_step: None,
         };
         let _ = tx.send(RunnerEvent::RunHeld {
             report: Box::new(RunHoldReport {
@@ -1822,6 +1860,57 @@ pub fn execute_workflow_blocking(
                 merge_conflict,
                 resume: Some(resume),
             }),
+        });
+    }
+
+    // A run that failed at a step that can run again keeps where that step started (BRUK-250),
+    // for Retry Step to run it again in the same checkout, with what the steps before it gave.
+    if status == RunExecutionState::Failed
+        && let Some(position) = run.retry.take()
+        && let Some(step) = graph
+            .node_at(&position.node)
+            .and_then(|node| graph.node(node).step())
+        && let Some(failed_step) = RetryableStep::of(step)
+    {
+        log::info!(
+            "workflow.run.retryable run_id={} step={:?} step_index={:?}",
+            request.run_id,
+            step.id(),
+            position.step_index,
+        );
+        let (pending_settings, other_settings) = run.settings_to_keep();
+        let report = RunRetryReport {
+            step: HeldStep {
+                index: position.step_index.unwrap_or_default(),
+                title: step.name().to_owned(),
+                path: position.node.clone(),
+            },
+            resume: RunResume {
+                working_dir: working_dir.clone(),
+                branch_name: branch_name.clone(),
+                is_isolated_worktree,
+                diff_base_commit: run.env.diff_base.commit.clone(),
+                diff_base_snapshot: run.env.diff_base.snapshot.clone(),
+                positions: vec![position],
+                next_step_index: run.next_step_index,
+                total_tokens,
+                total_cost_micros,
+                cost_is_estimate,
+                estimated_cost_micros,
+                cost_unreported,
+                elapsed_ms: total_duration_ms,
+                held_at_step: Some(RunStepStatus::Failed),
+                pending_settings,
+                gate_answers: BTreeMap::new(),
+                other_settings,
+                // The copies its lanes left go with the run's end, unless they stay as its
+                // worktree does.
+                lane_copies: if copies_go { Vec::new() } else { copies },
+                failed_step: Some(failed_step),
+            },
+        };
+        let _ = tx.send(RunnerEvent::RunFailedAtStep {
+            report: Box::new(report),
         });
     }
 
@@ -2131,6 +2220,10 @@ struct GraphRun<'a> {
     /// a kept lane's goes once its changes are merged, and the others stay until the run ends,
     /// stopped lanes' among them.
     left_copies: Vec<PathBuf>,
+    /// Where the step whose failure the run fails with was as it started, with its run-view row,
+    /// once it fails with the failure of a step that can run again (BRUK-250): Retry Step runs it
+    /// again from there.
+    retry: Option<RunPosition>,
 }
 
 /// A step that runs, on a thread of its own (BRUK-175).
@@ -2343,6 +2436,13 @@ impl<'a> GraphRun<'a> {
         match end {
             Some(Ending::Succeeded) => self.end_as(RunEnding::Succeeded),
             Some(Ending::Failed(error)) => self.end_with(error),
+            // Only the failure the run ends with leaves somewhere to run again from.
+            Some(Ending::FailedAt(error, at)) => {
+                if !matches!(self.ending, Some(RunEnding::Failed(_) | RunEnding::Stopped)) {
+                    self.retry = Some(*at);
+                }
+                self.end_with(error);
+            }
             None => {}
         }
     }
@@ -2650,12 +2750,21 @@ impl<'a> GraphRun<'a> {
                 self.held.push(position);
             }
             Err(RunnerError::Stopped) => self.end_as(RunEnding::Stopped),
+            // A shell command, Open pull request or Comment on issue step can run again, in the
+            // same row, should the run fail with its failure (BRUK-250).
             Err(error) => {
-                self.take(scheduler::advance(
-                    self.graph,
-                    position,
-                    StepEnd::Failed(error),
-                ));
+                let retryable = self
+                    .graph
+                    .node(node)
+                    .step()
+                    .and_then(RetryableStep::of)
+                    .is_some();
+                let end = if retryable {
+                    StepEnd::Retryable { error, row: index }
+                } else {
+                    StepEnd::Failed(error)
+                };
+                self.take(scheduler::advance(self.graph, position, end));
             }
         }
         self.clear_secrets_at_gates();
@@ -4051,6 +4160,10 @@ fn planned_step(path: &NodePath, step: &WorkflowNodeDef) -> PlannedStepSummary {
     }
 }
 
+/// What the transcript of a step a run failed at says as Retry Step runs it again (BRUK-250), after
+/// what it said the last time.
+const RETRY_STEP_NOTICE: &str = "Retry Step runs this step again.";
+
 /// The step callout shown while the step's agent waits for a permission answer.
 const PERMISSION_CALLOUT: &str = "Waiting for your answer";
 
@@ -4507,19 +4620,31 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             }
             view.attempt_summary = None;
         }
+        // The step a run failed at that can run again is the one Retry Step runs (BRUK-250).
+        RunnerEvent::RunFailedAtStep { report } => {
+            if report.step.index < view.steps.len() {
+                view.active_step_index = report.step.index;
+            }
+        }
         RunnerEvent::RunResumed {
             step_index,
             branch_name,
+            retried,
             ..
         } => {
-            let _ = view.change_status(RunStatusEvent::Resumed);
+            let (event, went_on) = if *retried {
+                (RunStatusEvent::Retried, "Retrying a step")
+            } else {
+                (RunStatusEvent::Resumed, "Resumed")
+            };
+            let _ = view.change_status(event);
             if *step_index < view.steps.len() {
                 view.active_step_index = *step_index;
             }
             view.subtitle = if branch_name.is_empty() {
-                "Resumed".to_owned()
+                went_on.to_owned()
             } else {
-                format!("Resumed on {branch_name}")
+                format!("{went_on} on {branch_name}")
             };
         }
         RunnerEvent::RunFinished {
@@ -5305,6 +5430,7 @@ mod tests {
                 step_index: 1,
                 node_path: path("review"),
                 branch_name: "bruk/fix".to_owned(),
+                retried: false,
             },
             finished(RunExecutionState::Failed),
         ] {
@@ -6409,6 +6535,275 @@ mod tests {
                 "GitHub Personal Access Token is not selected in Project Settings › General › Pull requests"
             ),
             "{error}"
+        );
+    }
+
+    /// What a run that failed at a step that can run again reports (BRUK-250), if it does.
+    fn retry_report(events: &[RunnerEvent]) -> Option<RunRetryReport> {
+        events.iter().find_map(|e| match e {
+            RunnerEvent::RunFailedAtStep { report } => Some((**report).clone()),
+            _ => None,
+        })
+    }
+
+    /// Where `report` says Retry Step runs its step again from, as a Bruk that opened again since
+    /// the run failed reads it back.
+    fn saved_and_read(report: &RunRetryReport) -> RunResume {
+        serde_json::from_str(&serde_json::to_string(&report.resume).unwrap()).unwrap()
+    }
+
+    /// An Open pull request step whose commit a `pre-commit` hook refused fails the run with
+    /// somewhere to run it again from (BRUK-250). Once the hook is fixed, Retry Step commits,
+    /// pushes and opens the pull request in the run's worktree, as the same step of the run view,
+    /// and the run succeeds without running the steps before it again.
+    #[test]
+    fn retry_step_runs_a_pull_request_step_that_failed_at_its_commit_again_and_the_run_succeeds() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        let hooks = repo.join(".git/hooks");
+        write_fake_cli(
+            &hooks,
+            "pre-commit",
+            "#!/bin/sh\necho 'lint: status.txt is broken' >&2\nexit 1\n",
+        );
+        let bin = temp.path().join("bin");
+        let gh_log = temp.path().join("gh.log");
+        write_fake_cli(
+            &bin,
+            "gh",
+            &format!(
+                "#!/bin/sh\necho called >> '{}'\necho https://github.com/acme/repo/pull/9\n",
+                gh_log.display()
+            ),
+        );
+        let fixes = temp.path().join("fixes.log");
+        let fix = format!("echo fixed > status.txt; echo ran >> '{}'", fixes.display());
+        let mut req = tool_only_request(
+            &repo,
+            vec![shell_step("fix", &fix), pr_step()],
+            temp.path().join("rt"),
+        );
+        req.command_path = login_shell_path_with(bin);
+
+        let failed = run_to_end(req.clone());
+        assert_eq!(
+            run_status(&failed),
+            Some(RunExecutionState::Failed),
+            "{failed:#?}"
+        );
+        let error = run_error(&failed).unwrap_or_default();
+        assert!(error.contains("git commit"), "{error}");
+        assert!(!gh_log.exists(), "gh was called after the commit failed");
+        let report = retry_report(&failed).expect("Retry Step is offered");
+        assert_eq!(report.step.index, 1);
+        assert_eq!(report.step.title, "Open PR");
+        assert_eq!(report.step.path.to_string(), "pr");
+        assert_eq!(
+            report.resume.failed_step,
+            Some(RetryableStep::OpenPullRequest)
+        );
+        assert_eq!(report.resume.held_at_step, Some(RunStepStatus::Failed));
+        assert_eq!(report.resume.positions.len(), 1);
+        assert_eq!(report.resume.positions[0].step_index, Some(1));
+        assert!(report.resume.working_dir.is_dir());
+
+        // Fixed, the hook lets the commit through.
+        write_fake_cli(&hooks, "pre-commit", "#!/bin/sh\nexit 0\n");
+        req.resume = Some(saved_and_read(&report));
+        let retried = run_to_end(req);
+        assert_eq!(
+            run_status(&retried),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&retried)
+        );
+        assert!(retried.iter().any(|e| matches!(
+            e,
+            RunnerEvent::RunResumed {
+                step_index: 1,
+                retried: true,
+                ..
+            }
+        )));
+        let started: Vec<usize> = retried
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::StepStarted { step_index, .. } => Some(*step_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [1]);
+        assert_eq!(fs::read_to_string(&fixes).unwrap(), "ran\n");
+        assert_eq!(
+            step_finished(&retried, 1),
+            Some((
+                RunStepStatus::Done,
+                "https://github.com/acme/repo/pull/9".to_owned()
+            ))
+        );
+        assert_eq!(
+            git_ok(&origin, &["log", "-1", "--format=%s", "agent/fix-run-1"]),
+            "Fix status"
+        );
+        assert!(retry_report(&retried).is_none());
+
+        // Its view goes from failed back to running, and ends succeeded, with one Open PR step
+        // whose transcript says where the second attempt began.
+        let mut view = WorkflowRunViewData::empty("repo", "Fix");
+        for event in &failed {
+            apply_runner_event_to_view_data(&mut view, event);
+        }
+        assert_eq!(view.execution_state, RunExecutionState::Failed);
+        assert_eq!(view.active_step_index, 1);
+        for event in &retried {
+            apply_runner_event_to_view_data(&mut view, event);
+        }
+        assert_eq!(view.execution_state, RunExecutionState::Succeeded);
+        assert_eq!(view.steps.len(), 2);
+        assert_eq!(view.steps[1].status, RunStepStatus::Done);
+        assert!(view.steps[1].transcript.iter().any(|entry| matches!(
+            entry,
+            StepTranscriptEntry::Notice { message } if message == RETRY_STEP_NOTICE
+        )));
+    }
+
+    /// A shell step the run failed at runs again with Retry Step once what it checks is fixed, in
+    /// its own row, from where a Bruk that opened again since reads it (BRUK-250). Its
+    /// `on_failure:` step, which ran when it failed, doesn't run again, and the run goes on after
+    /// it.
+    #[test]
+    fn retry_step_runs_a_failed_shell_step_again_and_the_run_goes_on_past_its_handler() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let marker = temp.path().join("fixed");
+        let notes = temp.path().join("notes.log");
+        let check = WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+            id: "check".to_owned(),
+            name: "Check".to_owned(),
+            command: format!("test -f '{}'", marker.display()),
+            env: BTreeMap::new(),
+            on_failure: Some(FailureHandlerDef {
+                steps: vec![shell_step(
+                    "note",
+                    &format!("echo noted >> '{}'", notes.display()),
+                )],
+                then: None,
+            }),
+            writes: None,
+        });
+        let mut req = tool_only_request(
+            &repo,
+            vec![
+                shell_step("prepare", "echo ready"),
+                check,
+                shell_step("after", "echo after > after.txt"),
+            ],
+            temp.path().join("rt"),
+        );
+
+        let failed = run_to_end(req.clone());
+        assert_eq!(run_status(&failed), Some(RunExecutionState::Failed));
+        assert_eq!(step_status(&failed, 2), Some(RunStepStatus::Done));
+        let report = retry_report(&failed).expect("Retry Step is offered");
+        assert_eq!(report.step.index, 1);
+        assert_eq!(report.step.title, "Check");
+        assert_eq!(report.resume.failed_step, Some(RetryableStep::ShellCommand));
+        assert_eq!(report.resume.next_step_index, 3);
+
+        fs::write(&marker, "").unwrap();
+        req.resume = Some(saved_and_read(&report));
+        let retried = run_to_end(req);
+        assert_eq!(
+            run_status(&retried),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&retried)
+        );
+        let started: Vec<(usize, String)> = retried
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::StepStarted {
+                    step_index,
+                    step_id,
+                    ..
+                } => Some((*step_index, step_id.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [(1, "check".to_owned()), (3, "after".to_owned())]);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "noted\n");
+        assert_eq!(step_notices(&retried, 1), [RETRY_STEP_NOTICE]);
+        assert!(report.resume.working_dir.join("after.txt").exists());
+    }
+
+    /// A run that fails at a `fail` step, or as a loop runs out of attempts, has no step for Retry
+    /// Step to run again (BRUK-250), even when the step that failed in the loop was a shell
+    /// command.
+    #[test]
+    fn retry_step_isnt_offered_for_a_fail_step_or_a_loop_out_of_attempts() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let fail = WorkflowNodeDef::Fail(FailStepDef {
+            id: "stop".to_owned(),
+            name: "Stop".to_owned(),
+            message: "Not today".to_owned(),
+            on_failure: None,
+        });
+        let events = run_to_end(tool_only_request(
+            &repo,
+            vec![shell_step("build", "echo built"), fail],
+            temp.path().join("rt"),
+        ));
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        assert!(retry_report(&events).is_none());
+
+        let events = run_to_end(tool_only_request(
+            &repo,
+            loop_with_handler(report_failure_step()),
+            temp.path().join("rt-loop"),
+        ));
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        assert!(retry_report(&events).is_none());
+    }
+
+    /// A pull request step that runs again after it opened its pull request (Retry Step,
+    /// BRUK-250) takes the one `gh` finds open for the branch already, and says so.
+    #[test]
+    fn a_pull_request_step_takes_the_pull_request_open_for_its_branch_already() {
+        let temp = TempDir::new().unwrap();
+        let (_origin, repo) = repo_with_origin(temp.path());
+        let bin = temp.path().join("bin");
+        write_fake_cli(
+            &bin,
+            "gh",
+            "#!/bin/sh\necho 'a pull request for branch \"agent/fix-run-1\" into branch \"main\" already exists:' >&2\necho https://github.com/acme/repo/pull/9 >&2\nexit 1\n",
+        );
+        let mut req = tool_only_request(
+            &repo,
+            vec![shell_step("fix", "echo fixed > status.txt"), pr_step()],
+            temp.path().join("rt"),
+        );
+        req.command_path = login_shell_path_with(bin);
+
+        let events = run_to_end(req);
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(
+            step_finished(&events, 1),
+            Some((
+                RunStepStatus::Done,
+                "https://github.com/acme/repo/pull/9".to_owned()
+            ))
+        );
+        assert_eq!(
+            step_notices(&events, 1),
+            ["A pull request for this branch is open already: https://github.com/acme/repo/pull/9"]
         );
     }
 

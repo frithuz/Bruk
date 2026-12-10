@@ -1,5 +1,5 @@
-//! Workflow runs: the ones still going, their views, starting them, the run folders they leave,
-//! and a project's Run history.
+//! Workflow runs: the ones still going, their views, starting them, Retry Step on one that failed,
+//! the run folders they leave, and a project's Run history.
 
 pub(crate) mod cleanup;
 pub(crate) mod held_back;
@@ -8,6 +8,7 @@ pub(crate) mod hold;
 pub(crate) mod overview;
 pub(crate) mod project_runs;
 pub(crate) mod registry;
+pub(crate) mod retry;
 pub(crate) mod spawn;
 pub(crate) mod view;
 

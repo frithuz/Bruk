@@ -83,6 +83,9 @@ pub fn workflow_run_view() -> impl IntoElement {
                                     canvas = canvas
                                         .child(held_run_banner(banner, collapsed_settings_files));
                                 }
+                                if let Some(banner) = store::active_failed_run_banner() {
+                                    canvas = canvas.child(failed_run_banner(banner));
+                                }
                                 canvas = canvas
                                     .child(run_diagram(&run, selected_idx))
                                     .child(detail_tab_bar(&run, &active_tab));
@@ -417,6 +420,64 @@ fn held_run_banner(
             &banner.settings_diffs,
             collapsed_settings_files,
         ))
+        .child(actions)
+}
+
+/// Says that the run failed at a step Retry Step can run again (BRUK-250): a shell command, Open
+/// pull request or Comment on issue step. It offers Retry Step while the run's checkout is there,
+/// and once it's gone, says why it doesn't.
+fn failed_run_banner(banner: store::FailedRunBanner) -> impl IntoElement {
+    let mut actions = view().flex_row().items_center().gap(px(8.0));
+    if banner.can_retry {
+        let run_id = banner.run_id.clone();
+        actions = actions.child(
+            button()
+                .test_id("wf-failed-retry-step")
+                .accessibility_label("Retry Step")
+                .on_press(move || store::retry_failed_run(&run_id))
+                .px(px(14.0))
+                .py(px(7.0))
+                .rounded(px(7.5))
+                .bg(palette::nav_active_bg())
+                .active(|s| s.opacity(0.85))
+                .child(
+                    text("Retry Step")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::nav_active_fg()),
+                ),
+        );
+    }
+    view()
+        .test_id("wf-failed-banner")
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::pill_error_border())
+        .bg(palette::pill_error_bg())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icons::alert_circle(palette::pill_error_text()))
+                .child(
+                    text(format!("Failed at '{}'", banner.step))
+                        .test_id("wf-failed-step")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::pill_error_text()),
+                ),
+        )
+        .child(
+            text(banner.message)
+                .test_id("wf-failed-message")
+                .selectable(true)
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        )
         .child(actions)
 }
 

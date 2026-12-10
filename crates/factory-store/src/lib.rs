@@ -248,6 +248,7 @@ pub use runs::overview::{
 pub use runs::project_runs::{
     InspectedRun, InspectedStep, ProjectRun, ProjectRunKind, WaitingRequest,
 };
+pub use runs::retry::{FailedRunBanner, active_failed_run_banner, retry_failed_run};
 pub use runs::view::{
     RunStartGate, StartGateReason, active_run_start_gate, active_workflow_run,
     active_workflow_run_key, active_workflow_run_state, approve_selected_workflow_run_review_gate,

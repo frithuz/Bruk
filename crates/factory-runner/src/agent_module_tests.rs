@@ -3551,6 +3551,7 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
             gate_answers: BTreeMap::new(),
             other_settings: Vec::new(),
             lane_copies: Vec::new(),
+            failed_step: None,
         });
         let events = run_with(req, |_, _| {});
         let (status, error, _, _) = run_finished(&events);

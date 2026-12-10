@@ -188,7 +188,7 @@ workflow that runs it.
 | `parallel` | `lanes`, `join`, `on_lane_failure`, `pick`, `on_merge_conflict` | Runs its lanes' steps at once (see [Parallel blocks](#parallel-blocks)). |
 | `comment_on_issue` | `body` | Comments on the run's issue. |
 | `set_issue_status` | `add_labels`, `remove_labels`, `status` | Changes the run's issue's labels, and its state in the tracker's own words (GitHub: `open`, `closed` or `not_planned`). |
-| `open_pull_request` | `title`, `body`, `draft` | Opens a pull request from the run's branch with your `gh`, found on the `PATH` shell steps get (see [A project's environment](environment.md#what-commands-get)), titled with the workflow's name and run number when `title` is empty; `draft` goes over Project Settings' **Open pull requests as drafts by default**. Its output is the pull request's address. |
+| `open_pull_request` | `title`, `body`, `draft` | Opens a pull request from the run's branch with your `gh`, found on the `PATH` shell steps get (see [A project's environment](environment.md#what-commands-get)), titled with the workflow's name and run number when `title` is empty; `draft` goes over Project Settings' **Open pull requests as drafts by default**. When the branch has an open pull request already, the step takes that one, and says so in its transcript. Its output is the pull request's address. |
 | `fail` | `message` | Fails on purpose, with `message` filled in as the reason ("step '<name>' failed on purpose" when it's empty); its failure goes to the nearest `on_failure:` as any step's does (see [When a step fails](#when-a-step-fails)). |
 | `module_step` | `uses`, `with` | Runs a step type a module adds (see [Module steps](../workflows/module-steps.md)). |
 
@@ -509,7 +509,9 @@ whatever `then:` says: the loop judges the attempt, and Validate warns that `the
 effect. A step that reads an output of one whose `on_failure:` goes on with `then: continue` may
 read nothing, as it may have failed, and Validate warns about it. Stopping a run, or a run held
 before a step (see [Held runs](../workflows/held-runs.md)), runs no `on_failure:` steps; a run held
-before one of them goes on there with the failure it handles.
+before one of them goes on there with the failure it handles. A run that failed at a shell
+command, Open pull request or Comment on issue step, with or without `on_failure:` steps running
+after it, can run that step again (see [Retry Step on a failed run](../workflows/README.md#retry-step-on-a-failed-run)).
 
 A `fail` step fails on purpose, so a workflow can decide at run time to fail, or, inside an
 `on_failure:` with `then: continue` around it, to go on. Older files with `nodes:`, a

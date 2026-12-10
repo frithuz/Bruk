@@ -284,6 +284,20 @@ starts at the graph's entry. A held run saves its positions in `RunResume`, and 
 Step go on from them once `scheduler::resume` finds the workflow still has each one's step in the
 same blocks; a run held by a Bruk that walked workflows saved none and can't go on.
 
+A run that fails at a shell command, Open pull request or Comment on issue step
+(`RetryableStep::of`) can run that step again (BRUK-250). The runner ends such a step with
+`StepEnd::Retryable`, and the scheduler's `Failure` carries where it started (`Failure::retry`,
+its row included) through the `on_failure:` handlers around it (`HandledFailure::retry`), so the
+run still fails with `Ending::FailedAt` when a handler's own step fails after it; `then: continue`
+drops it, as does a lane, a loop, a merge-conflict handler or a pick. The runner then sends
+`RunFailedAtStep` with a `RunResume` of that one position (`RunResume::failed_step`), and the
+store saves it with the failed run, in `hold_json` as a held run's record (`HeldRuns::failed`,
+`list_retryable_workflow_runs`). Retry Step resumes the run from it, which runs the step again in
+its row, with `RunStatusEvent::Retried` taking the run from Failed back to Running and its work
+queue item back to In progress (`ProjectWorkQueue::retry_item_run`). Saving the run again clears
+the record unless the run is held, so a run that fails again keeps one only when the runner sends a
+new one.
+
 A graph draws as a `WorkflowDiagram` (`WorkflowGraph::diagram`, BRUK-168): its steps in order, and
 each loop and composite a block of its steps in a row, a branch a row for each case and a parallel
 block one for each lane, drawn side by side, with its `on_merge_conflict:` steps under them, a loop's block with its attempts and when one passes, and each step and block with its
@@ -342,7 +356,7 @@ it without quitting.
 A run's status (`RunExecutionState`) changes only through `RunExecutionState::after`
 (`factory-workflows/src/run_status.rs`, BRUK-166), which takes the state a run is in and what
 happened to it (`RunStatusEvent`) and gives the state it goes to, or refuses a change that makes no
-sense. A run that succeeded or failed takes nothing; a stopped one takes only the end its runner
+sense. A run that succeeded takes nothing, and a failed one only Retry Step (`Retried`); a stopped one takes only the end its runner
 reports, since the run view stops a run at once and its runner may have ended otherwise before it
 saw the stop; a held one only goes on, starts, stops or is held another way. The runner works out
 how a run ended through it. The fold of a run's events, the ends the store gives a run Bruk quits

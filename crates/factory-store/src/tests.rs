@@ -3201,6 +3201,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                 gate_answers: BTreeMap::new(),
                 other_settings: Vec::new(),
                 lane_copies: Vec::new(),
+                failed_step: None,
             }),
             quiet_secs: None,
             quiet_subagents: Vec::new(),
@@ -4474,6 +4475,143 @@ fn the_active_runs_state_is_its_views_without_copying_it() {
     same(&s);
 }
 
+/// A run that failed at a step Retry Step can run again is still there after Bruk restarts, failed
+/// rather than held: no Inbox item, and its run view offers Retry Step while its checkout is there,
+/// warning that a Comment on issue step may post its comment again; once the checkout is gone, it
+/// says why it can't (BRUK-250). A failed run without such a record offers nothing.
+#[test]
+fn a_run_that_failed_at_a_step_that_can_run_again_offers_retry_step_after_a_restart() {
+    use factory_workflows::{HeldRunRecord, HeldStep, RetryableStep, RunPosition, RunResume};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let worktree = temp.path().join("runs/run-retry-7/worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    for (id, number) in [("run-retry-6", 6), ("run-retry-7", 7)] {
+        db.save_workflow_run(&ended_fix_run(
+            id,
+            &project,
+            number,
+            RunExecutionState::Failed,
+            10,
+        ))
+        .unwrap();
+    }
+    let path = factory_workflows::NodePath::new().child("report");
+    db.save_workflow_run_hold(
+        "run-retry-7",
+        Some(&HeldRunRecord {
+            task: "Fix".to_owned(),
+            issue_number: None,
+            inputs: BTreeMap::new(),
+            workflow: workflow_from(
+                "id: fix
+name: Fix
+steps:
+  - kind: comment_on_issue
+    id: report
+    name: Report
+    body: Done.\n",
+            ),
+            before_step: HeldStep {
+                index: 0,
+                title: "Report".to_owned(),
+                path: path.clone(),
+            },
+            ahead: Vec::new(),
+            resume: Some(RunResume {
+                working_dir: worktree.clone(),
+                branch_name: "agent/fix-run-7".to_owned(),
+                is_isolated_worktree: true,
+                diff_base_commit: None,
+                diff_base_snapshot: None,
+                positions: vec![RunPosition {
+                    node: path,
+                    scopes: vec![Default::default()],
+                    loops: Vec::new(),
+                    failures: Vec::new(),
+                    step_index: Some(0),
+                    last_output: String::new(),
+                    lane_end: None,
+                    copies: Vec::new(),
+                    conflict: None,
+                    resolving: Vec::new(),
+                    picking: Vec::new(),
+                }],
+                next_step_index: 1,
+                total_tokens: 0,
+                total_cost_micros: 0,
+                cost_is_estimate: false,
+                estimated_cost_micros: 0,
+                cost_unreported: false,
+                elapsed_ms: 1_000,
+                held_at_step: Some(factory_workflows::RunStepStatus::Failed),
+                pending_settings: None,
+                gate_answers: BTreeMap::new(),
+                other_settings: Vec::new(),
+                lane_copies: Vec::new(),
+                failed_step: Some(RetryableStep::CommentOnIssue),
+            }),
+            quiet_secs: None,
+            quiet_subagents: Vec::new(),
+            signed_out: false,
+            moved: None,
+            settings_changed: false,
+            merge_conflict: None,
+        }),
+    )
+    .unwrap();
+    drop(db);
+
+    let mut s = state_for(&db_path);
+    assert!(s.held.runs.is_empty());
+    assert_eq!(s.held.failed.keys().collect::<Vec<_>>(), ["run-retry-7"]);
+    assert!(
+        !s.inbox
+            .inbox
+            .pending
+            .iter()
+            .any(|req| req.id.contains("run-retry")),
+        "a failed run files no Inbox item"
+    );
+
+    // Its run view offers Retry Step; #6's offers nothing.
+    let fix = ("web".to_owned(), "Fix".to_owned());
+    s.run_views.active_workflow_run_key = fix.clone();
+    let mut view = WorkflowRunViewData::empty("web", "Fix");
+    view.execution_state = RunExecutionState::Failed;
+    view.run_number = 6;
+    s.run_views
+        .workflow_runs_detail
+        .insert(fix.clone(), view.clone());
+    assert!(s.run_views.shown_failed_run(&s.held).is_none());
+    view.run_number = 7;
+    s.run_views.workflow_runs_detail.insert(fix, view);
+    let run = s.run_views.shown_failed_run(&s.held).expect("retryable");
+    assert_eq!(
+        run.failed_banner(),
+        crate::FailedRunBanner {
+            run_id: "run-retry-7".to_owned(),
+            step: "Report".to_owned(),
+            message: "Step 'Report' failed. Retry Step runs it again in the run's worktree, with what the steps before it gave, and the run goes on from there. If its comment was posted before it failed, Retry Step posts it again.".to_owned(),
+            can_retry: true,
+        }
+    );
+
+    // Once its worktree is gone, it says why it can't run the step again.
+    std::fs::remove_dir_all(&worktree).unwrap();
+    let banner = run.failed_banner();
+    assert!(!banner.can_retry);
+    assert_eq!(
+        banner.message,
+        "Step 'Report' failed, and it can't run again: the run's worktree is gone. Bruk removes a failed run's worktree when Keep failed git worktrees is off in Settings \u{203a} Advanced, and a run's folder once it's older than Log retention."
+    );
+}
+
 /// Run `run_number` of web's workflow Fix in `project`, as SQLite saves it once it ended
 /// `status`, having started at `started_at` and taken 1:12.
 fn ended_fix_run(
@@ -4836,6 +4974,7 @@ fn any_run_opens_by_its_id_wherever_it_is() {
         step_index: 0,
         node_path: factory_workflows::NodePath::new(),
         branch_name: "agent/fix-3".to_owned(),
+        retried: false,
     };
 
     // #4 comes forward; #3 goes on in the background, where its events go.

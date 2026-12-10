@@ -65,6 +65,9 @@ pub enum RunStatusEvent {
     Started,
     /// It goes on from where it was held: Resume or Retry Step, then its runner.
     Resumed,
+    /// It failed at a step that can run again, and Retry Step runs that step again (BRUK-250),
+    /// then its runner goes on from there.
+    Retried,
     /// One of its steps started.
     StepStarted,
     /// Someone paused it in the run view, or its step waits for them before its session opens
@@ -115,7 +118,8 @@ impl RunExecutionState {
     /// The state a run in this state goes to when `event` happens, or why it can't: the one
     /// function that changes a run's status.
     ///
-    /// - A run that succeeded or failed is over: nothing changes it.
+    /// - A run that succeeded or failed is over: nothing changes it, except Retry Step running
+    ///   again the step a run failed at, when that step can run again (BRUK-250).
     /// - A run that is running, paused or waiting for approval takes what its runner says it does
     ///   next. A pause someone asked for in the run view doesn't hold the run up, so its runner's
     ///   next word ends it.
@@ -134,6 +138,7 @@ impl RunExecutionState {
                 Some(State::Running)
             }
             Event::Resumed if going || self.is_held() => Some(State::Running),
+            Event::Retried if going || self == State::Failed => Some(State::Running),
             Event::StepStarted if live => Some(State::Running),
             Event::Paused if going => Some(State::Paused),
             Event::Unpaused if going => Some(State::Running),
@@ -244,6 +249,7 @@ mod tests {
             // Running, Paused, NeedsApproval, Succeeded, Failed, Stopped, then the five held.
             E::Started => [R, R, NO, NO, NO, R, R, R, R, R, R],
             E::Resumed => [R, R, NO, NO, NO, NO, R, R, R, R, R],
+            E::Retried => [R, R, NO, NO, R, NO, NO, NO, NO, NO, NO],
             E::StepStarted => [R, R, R, NO, NO, NO, NO, NO, NO, NO, NO],
             E::Paused => [P, P, NO, NO, NO, NO, NO, NO, NO, NO, NO],
             E::Unpaused => [R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO],
@@ -261,9 +267,10 @@ mod tests {
     }
 
     /// Every event, each hold included.
-    const EVENTS: [E; 15] = [
+    const EVENTS: [E; 16] = [
         E::Started,
         E::Resumed,
+        E::Retried,
         E::StepStarted,
         E::Paused,
         E::Unpaused,
@@ -299,12 +306,17 @@ mod tests {
         }
     }
 
-    /// A run that succeeded or failed is over, and nothing changes it: it doesn't run again.
+    /// A run that succeeded or failed is over, and nothing changes it: it doesn't run again. Only
+    /// Retry Step runs a failed run's step again (BRUK-250).
     #[test]
     fn a_run_that_is_over_takes_nothing() {
         for state in [S::Succeeded, S::Failed] {
             assert!(state.is_terminal());
             for event in EVENTS {
+                if state == S::Failed && event == E::Retried {
+                    assert_eq!(state.after(event), Ok(S::Running));
+                    continue;
+                }
                 assert!(state.after(event).is_err(), "{state:?} on {event:?}");
             }
         }

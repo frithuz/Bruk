@@ -351,6 +351,31 @@ branch, and directly in a loop the attempt goes on after it; to cut an attempt s
 steps in a branch on the failed step's `status`. See
 [When a step fails](../projects/definitions.md#when-a-step-fails).
 
+### Retry Step on a failed run
+
+A run that failed at a shell command, Open pull request or Comment on issue step, such as an Open
+pull request whose `git commit` a pre-commit hook stopped, stays failed: its work queue item is
+done, and the slot it took is free. Its run view says which step it failed at and offers **Retry
+Step**, after Bruk restarts too. Once you've fixed what failed it, Retry Step runs that step again
+in the run's worktree (or the project's checkout, for a run that works there), as the same step of
+the run view and with what the steps before it gave, and its transcript keeps each attempt. The
+run is running again, with the workflow it started with, and its work queue item is in progress
+again, with the issue's working label when the project adds it. The run goes on from there and ends as any run does: it can
+succeed, and if the step fails again, it fails again and still offers Retry Step. The `on_failure:`
+steps that ran after the step failed don't run again, unless it fails again.
+
+An Open pull request step is safe to run again: one whose branch has a pull request open already,
+as when `gh pr create` failed after another try opened one, takes that pull request. A Comment on
+issue step isn't: one whose comment was posted before it failed posts it again, and the run view
+says so.
+
+A run that failed anywhere else offers no Retry Step: at an agent step, a module step or a `fail`
+step, in a loop (a loop out of attempts is what fails the run) or a parallel block's lane, or later
+than a step whose failure an `on_failure:` took with `then: continue`. Neither does a run that failed
+before Bruk offered Retry Step. A run whose worktree is gone, because Settings › Advanced › **Keep
+failed git worktrees** was off or its run folder was older than **Log retention**, says so instead
+of offering it.
+
 ## Sending work back from a review
 
 **Request Changes** at an approval gate fails the gate, with the note sent with it as the reason

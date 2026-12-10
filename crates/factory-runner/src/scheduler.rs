@@ -19,6 +19,13 @@
 //! failure goes on outwards (`then: fail`); a handler step that fails goes on outwards too, and
 //! the run's error names both failures.
 //!
+//! A step that can run again ([`StepEnd::Retryable`]: a shell command, Open pull request or
+//! Comment on issue step) fails with where the run was as it started, its run-view row included
+//! (BRUK-250). That place goes with its failure through the `on_failure:` handlers it goes to, and
+//! a run that fails with it ends [`Ending::FailedAt`] there, for Retry Step to run the step again.
+//! A loop's attempt that goes on past it, a lane that ends with it, a handler that goes on with
+//! `then: continue`, or an `on_merge_conflict:` or `pick:` step's failure drops it.
+//!
 //! A parallel block's fork gives a position for each of its lanes. A lane that ends, done or
 //! failed, waits at the block's join ([`RunPosition::lane_end`]); [`settle`] says, from the lanes
 //! that ended, which of the block's other lanes the runner stops (under `on_lane_failure: cancel`
@@ -77,6 +84,10 @@ pub(crate) enum StepEnd {
     },
     /// It failed, or couldn't run.
     Failed(RunnerError),
+    /// It failed, and it is a step that can run again (BRUK-250), in run-view row `row`: should
+    /// the run fail with its failure, it ends where the step was as it started
+    /// ([`Ending::FailedAt`]), for Retry Step to run it again in the same row.
+    Retryable { error: RunnerError, row: usize },
 }
 
 /// Where a run goes on from, as the scheduler gives it.
@@ -166,6 +177,9 @@ pub(crate) struct AttemptStart {
 pub(crate) enum Ending {
     Succeeded,
     Failed(RunnerError),
+    /// It fails with the failure of a step that can run again (BRUK-250): where the run was as
+    /// that step started, its run-view row in [`RunPosition::step_index`], for Retry Step.
+    FailedAt(RunnerError, Box<RunPosition>),
 }
 
 /// A failure on its way through the graph, until an `on_failure:` handler takes it, a loop's
@@ -182,6 +196,9 @@ struct Failure {
     /// Whether the run says so once a loop's attempt goes on past it: not for a step that ran to
     /// its end with a non-zero exit code, whose own transcript says so.
     noted: bool,
+    /// For the failure of a step that can run again (BRUK-250): where the run was as it started,
+    /// with its run-view row, for Retry Step should the run fail with it.
+    retry: Option<Box<RunPosition>>,
 }
 
 impl Failure {
@@ -191,6 +208,7 @@ impl Failure {
             message: process_failure(&error),
             error: Some(error),
             noted: true,
+            retry: None,
         }
     }
 
@@ -321,26 +339,39 @@ pub(crate) fn advance(graph: &WorkflowGraph, position: RunPosition, end: StepEnd
     let (id, name) = graph_node
         .step()
         .map_or(("", ""), |step| (step.id(), step.name()));
+    let failed = |mut mover: Mover<'_>, error: RunnerError, retry: Option<Box<RunPosition>>| {
+        // The steps after it, its `on_failure:` steps first, read that it failed, and why.
+        let reason = error.to_string();
+        if !id.is_empty() {
+            mover
+                .position
+                .scope_mut()
+                .step_outputs
+                .extend(step_outputs(id, 1, "", &reason, ""));
+        }
+        // A step directly in a loop that failed is a failed step of its attempt.
+        let capture = LoopStepCapture {
+            exit_code: 1,
+            stderr: reason,
+            ..LoopStepCapture::default()
+        };
+        mover.give_attempt(graph_node.region, id, capture);
+        mover.position.last_output = process_failure(&error);
+        let failure = Failure {
+            retry,
+            ..Failure::new(name, error)
+        };
+        mover.fail(node, failure)
+    };
     match end {
-        StepEnd::Failed(error) => {
-            // The steps after it, its `on_failure:` steps first, read that it failed, and why.
-            let reason = error.to_string();
-            if !id.is_empty() {
-                mover
-                    .position
-                    .scope_mut()
-                    .step_outputs
-                    .extend(step_outputs(id, 1, "", &reason, ""));
-            }
-            // A step directly in a loop that failed is a failed step of its attempt.
-            let capture = LoopStepCapture {
-                exit_code: 1,
-                stderr: reason,
-                ..LoopStepCapture::default()
+        StepEnd::Failed(error) => failed(mover, error, None),
+        // A step that can run again fails with where the run was as it started (BRUK-250).
+        StepEnd::Retryable { error, row } => {
+            let at = RunPosition {
+                step_index: Some(row),
+                ..mover.position.clone()
             };
-            mover.give_attempt(graph_node.region, id, capture);
-            mover.position.last_output = process_failure(&error);
-            mover.fail(node, Failure::new(name, error))
+            failed(mover, error, Some(Box::new(at)))
         }
         StepEnd::Done { capture, outputs } => {
             // What a person picked at a gate (BRUK-171) is for its loop's exit conditions too, as
@@ -1185,11 +1216,16 @@ impl<'g> Mover<'g> {
                 }
                 EdgeTarget::End(RunEnd::Succeeded) => return self.end(Ending::Succeeded),
                 EdgeTarget::End(RunEnd::Failed) => {
-                    let error = match self.failure.take() {
-                        Some(failure) => failure.into_error(),
-                        None => RunnerError::Process("the run failed".to_owned()),
+                    let Some(mut failure) = self.failure.take() else {
+                        let error = RunnerError::Process("the run failed".to_owned());
+                        return self.end(Ending::Failed(error));
                     };
-                    return self.end(Ending::Failed(error));
+                    let retry = failure.retry.take();
+                    let error = failure.into_error();
+                    return self.end(match retry {
+                        Some(at) => Ending::FailedAt(error, at),
+                        None => Ending::Failed(error),
+                    });
                 }
             };
             for &region in &entered[common..] {
@@ -1338,9 +1374,9 @@ impl<'g> Mover<'g> {
             }
             RegionKind::Handler { handles, .. } => {
                 let step = graph.handled_name(*handles).to_owned();
-                let message = match self.failure.take() {
-                    Some(failure) => failure.message,
-                    None => format!("'{step}' failed"),
+                let (message, retry) = match self.failure.take() {
+                    Some(failure) => (failure.message, failure.retry),
+                    None => (format!("'{step}' failed"), None),
                 };
                 self.notices.push(format!(
                     "'{step}' failed, so its on_failure steps run. {}",
@@ -1349,6 +1385,7 @@ impl<'g> Mover<'g> {
                 self.position.failures.push(HandledFailure {
                     step,
                     error: message,
+                    retry,
                 });
             }
             RegionKind::ConflictHandler => {
@@ -1480,6 +1517,7 @@ impl<'g> Mover<'g> {
                         );
                         failure.error = None;
                         failure.noted = true;
+                        failure.retry = None;
                         self.position
                             .scope_mut()
                             .step_outputs
@@ -1501,6 +1539,7 @@ impl<'g> Mover<'g> {
                         );
                         failure.error = None;
                         failure.noted = true;
+                        failure.retry = None;
                         self.position
                             .scope_mut()
                             .step_outputs
@@ -1533,6 +1572,8 @@ impl<'g> Mover<'g> {
                     ..LoopStepCapture::default()
                 }
             }
+            // Retry Step runs again the step whose failure the handler handled, if it can (BRUK-250),
+            // whichever of the handler's steps failed after it.
             RegionKind::Handler { then, .. } => {
                 let handled = self.position.failures.pop();
                 self.failure = match (self.failure.take(), handled) {
@@ -1544,12 +1585,14 @@ impl<'g> Mover<'g> {
                         step: handled.step,
                         error: None,
                         noted: true,
+                        retry: handled.retry,
                     }),
                     (None, Some(handled)) if *then == HandlerThen::Fail => Some(Failure {
                         step: handled.step,
                         message: handled.error,
                         error: None,
                         noted: true,
+                        retry: handled.retry,
                     }),
                     (failure, _) => failure,
                 };

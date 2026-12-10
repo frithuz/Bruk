@@ -403,6 +403,19 @@ pub struct RunResume {
     /// worktree would.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lane_copies: Vec<PathBuf>,
+    /// For a run that failed at a step that can run again (BRUK-250): what that step is. Its one
+    /// position is where the run was as the step started, and going on runs the step again
+    /// (Retry Step); [`Self::held_at_step`] is `Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_step: Option<RetryableStep>,
+}
+
+impl RunResume {
+    /// Whether going on runs again the step the run failed at (Retry Step, BRUK-250), rather than
+    /// going on from where it was held.
+    pub fn retries_failed_step(&self) -> bool {
+        self.failed_step.is_some()
+    }
 }
 
 /// An answer given at an approval gate while its run was held there (BRUK-175), kept for the
@@ -647,6 +660,47 @@ pub struct HandledFailure {
     pub step: String,
     /// What went wrong, as the run's error says it.
     pub error: String,
+    /// For the failure of a step that can run again ([`RetryableStep`], BRUK-250): where the run
+    /// was as that step started, with its run-view row. Should the run fail with this failure once
+    /// the handler is done, Retry Step runs the step again from there, and the handler's steps run
+    /// again only if it fails again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<Box<RunPosition>>,
+}
+
+/// A step that Retry Step can run again once its run failed at it (BRUK-250): a shell command, an
+/// Open pull request or a Comment on issue step. It runs again in the run's checkout, as the same
+/// step of the run view and with what the steps before it gave, and the run goes on from there.
+/// Agent steps, gates, `fail` steps, module steps and the steps that change an issue's labels or
+/// status aren't.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryableStep {
+    ShellCommand,
+    OpenPullRequest,
+    /// Running it again posts its comment again, if the issue source took it before the step
+    /// failed.
+    CommentOnIssue,
+}
+
+impl RetryableStep {
+    /// What `step` is as a step Retry Step can run again, or `None` for one it can't.
+    pub fn of(step: &WorkflowNodeDef) -> Option<Self> {
+        match step {
+            WorkflowNodeDef::ShellCommand(_) => Some(Self::ShellCommand),
+            WorkflowNodeDef::OpenPullRequest(_) => Some(Self::OpenPullRequest),
+            WorkflowNodeDef::CommentOnIssue(_) => Some(Self::CommentOnIssue),
+            WorkflowNodeDef::AgentTask(_)
+            | WorkflowNodeDef::ApprovalGate(_)
+            | WorkflowNodeDef::Composite(_)
+            | WorkflowNodeDef::Loop(_)
+            | WorkflowNodeDef::SetIssueStatus(_)
+            | WorkflowNodeDef::Fail(_)
+            | WorkflowNodeDef::ModuleStep(_)
+            | WorkflowNodeDef::Branch(_)
+            | WorkflowNodeDef::Parallel(_) => None,
+        }
+    }
 }
 
 impl RunPosition {
@@ -977,6 +1031,19 @@ steps:
                     failures: vec![HandledFailure {
                         step: "Run tests".to_owned(),
                         error: "exit code 1".to_owned(),
+                        retry: Some(Box::new(RunPosition {
+                            node: "fix/test".parse().unwrap(),
+                            scopes: vec![TemplateContext::default()],
+                            loops: Vec::new(),
+                            failures: Vec::new(),
+                            step_index: Some(2),
+                            last_output: String::new(),
+                            lane_end: None,
+                            copies: Vec::new(),
+                            conflict: None,
+                            resolving: Vec::new(),
+                            picking: Vec::new(),
+                        })),
                     }],
                     step_index: None,
                     last_output: String::new(),
@@ -1022,6 +1089,7 @@ steps:
                 gate_answers: BTreeMap::new(),
                 other_settings: Vec::new(),
                 lane_copies: vec![PathBuf::from("/tmp/run/lane-checks-codex")],
+                failed_step: Some(RetryableStep::OpenPullRequest),
             }),
             quiet_secs: Some(1_800),
             quiet_subagents: vec!["Reviewer (reviewer-1)".to_owned()],
@@ -1137,10 +1205,62 @@ steps:
         let resume = older.resume.unwrap();
         assert!(resume.lane_copies.is_empty() && resume.other_settings.is_empty());
         assert!(resume.positions[0].copies.is_empty());
+        // And one saved before BRUK-250 as one that didn't fail at a step Retry Step runs again,
+        // whose handled failures have nowhere to run again from.
+        let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(older["resume"]["failed_step"], "open_pull_request");
+        let resume = older["resume"].as_object_mut().unwrap();
+        resume.remove("failed_step");
+        resume["positions"][0]["failures"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("retry");
+        let resume = serde_json::from_value::<HeldRunRecord>(older)
+            .unwrap()
+            .resume
+            .unwrap();
+        assert!(!resume.retries_failed_step());
+        assert_eq!(resume.positions[0].failures[0].retry, None);
         // Where the workflow's file is isn't saved with it.
         let mut expected = record;
         expected.workflow.origin = read.workflow.origin.clone();
         assert_eq!(read, expected);
+    }
+
+    /// Retry Step runs again a shell command, Open pull request or Comment on issue step a run
+    /// failed at, and no other step (BRUK-250).
+    #[test]
+    fn only_shell_pull_request_and_comment_steps_can_run_again() {
+        let step = |value: serde_json::Value| {
+            RetryableStep::of(&serde_json::from_value::<WorkflowNodeDef>(value).unwrap())
+        };
+        assert_eq!(
+            step(
+                serde_json::json!({ "kind": "shell_command", "id": "t", "name": "T", "command": "make" })
+            ),
+            Some(RetryableStep::ShellCommand)
+        );
+        assert_eq!(
+            step(
+                serde_json::json!({ "kind": "open_pull_request", "id": "pr", "name": "PR", "title": "Fix" })
+            ),
+            Some(RetryableStep::OpenPullRequest)
+        );
+        assert_eq!(
+            step(
+                serde_json::json!({ "kind": "comment_on_issue", "id": "c", "name": "C", "body": "Hi" })
+            ),
+            Some(RetryableStep::CommentOnIssue)
+        );
+        for other in [
+            serde_json::json!({ "kind": "agent_task", "id": "a", "name": "A" }),
+            serde_json::json!({ "kind": "fail", "id": "f", "name": "F", "message": "No" }),
+            serde_json::json!({ "kind": "approval_gate", "id": "g", "name": "G" }),
+            serde_json::json!({ "kind": "set_issue_status", "id": "s", "name": "S" }),
+            serde_json::json!({ "kind": "module_step", "id": "m", "name": "M", "uses": "acme.chat/post" }),
+        ] {
+            assert_eq!(step(other.clone()), None, "{other}");
+        }
     }
 
     /// A merge conflict says each file with the lanes that changed it, the files alone, and which

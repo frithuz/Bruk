@@ -4700,6 +4700,292 @@ fn a_runs_worktree_goes_after_it_succeeds_and_stays_after_it_fails_by_default() 
     assert!(branches.contains(&failed.branch_name), "{branches}");
 }
 
+/// A run that failed at a shell step offers Retry Step in its view (BRUK-250), also after Bruk
+/// restarts, while a run that failed at a `fail` step offers none. Once what failed it is fixed,
+/// Retry Step runs the step again in the run's worktree, as the same step of the run view and with
+/// what the steps before it gave, and the run goes on to succeed, its step's transcript keeping
+/// both attempts. A failed run whose worktree is gone says why it can't run the step again.
+#[cfg(unix)]
+#[test]
+fn retry_step_runs_a_failed_shell_step_again_also_after_a_restart_and_the_run_succeeds() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("retry-repo");
+    let fixed = temp.path().join("fixed");
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/bruk/workflows/ship.yaml"),
+        format!(
+            "id: ship\nname: Ship\ndescription: Builds, checks and releases\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built > build.txt\n  - kind: shell_command\n    id: check\n    name: Check\n    command: test -f '{}' && cat build.txt\n  - kind: shell_command\n    id: release\n    name: Release\n    command: echo released\n",
+            fixed.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/bruk/workflows/give-up.yaml"),
+        "id: give-up\nname: Give up\ndescription: Fails on purpose\nsteps:\n  - kind: fail\n    id: stop\n    name: Stop\n    message: Not today\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "init"]);
+    let ship_failed =
+        "Failed 'Ship': process execution failed: shell step 'Check' exited with status 1";
+    let retry_message = "Step 'Check' failed. Retry Step runs it again in the run's worktree, with what the steps before it gave, and the run goes on from there.";
+
+    {
+        let mut app = start_with_db(db_path.clone());
+        app.press("id:dashboard-empty-register-project").unwrap();
+        app.wait_for("Add a project").unwrap();
+        app.press("id:register-mode-link").unwrap();
+        app.type_text("text:Project name", "retry-repo").unwrap();
+        app.type_text("text:Repository path", &repo_dir.display().to_string())
+            .unwrap();
+        app.press("role:button[Link Project]").unwrap();
+        app.wait_for("Registered project 'retry-repo'").unwrap();
+
+        run_workflow_from_its_page(
+            &mut app,
+            "give-up",
+            "Give up",
+            "Failed 'Give up': Not today",
+        );
+        assert!(!app.screen().matches("id:wf-failed-banner").unwrap());
+
+        run_workflow_from_its_page(&mut app, "ship", "Ship", ship_failed);
+        app.wait_for("id:wf-failed-retry-step").unwrap();
+        assert!(app.screen().shows(retry_message));
+        assert!(
+            app.screen()
+                .matches("id:wf-failed-banner >> text:Failed at 'Check'")
+                .unwrap()
+        );
+    }
+
+    // After a restart, the run (#2: run numbers are the project's) still offers Retry Step, which runs Check again once it can pass.
+    let mut app = start_with_db(db_path.clone());
+    app.wait_for("id:sidebar-workflows-1").unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-ship").unwrap();
+    app.press("id:wfo-row-ship").unwrap();
+    app.wait_for("id:wfo-recent-run-2").unwrap();
+    app.press("id:wfo-recent-run-2").unwrap();
+    app.wait_for("id:wf-failed-retry-step").unwrap();
+    assert!(app.screen().shows(retry_message));
+    std::fs::write(&fixed, "").unwrap();
+    app.press("id:wf-failed-retry-step").unwrap();
+    app.wait_for("Completed 'Ship' (3 steps)").unwrap();
+    assert!(!app.screen().matches("id:wf-failed-banner").unwrap());
+    let runs = saved_runs_once(&mut app, &db_path, "the run to succeed", |runs| {
+        runs.iter().any(|run| {
+            run.workflow_id == "ship" && run.status == factory_core::RunExecutionState::Succeeded
+        })
+    });
+    let run = runs.iter().find(|run| run.workflow_id == "ship").unwrap();
+    // Check ran again as the same step, after Build, whose file it read, and kept both attempts.
+    let titles: Vec<&str> = run
+        .view
+        .steps
+        .iter()
+        .map(|step| step.title.as_str())
+        .collect();
+    assert_eq!(titles, ["Build", "Check", "Release"]);
+    let check = &run.view.steps[1];
+    assert_eq!(check.status, factory_core::RunStepStatus::Done);
+    let notices: Vec<&str> = check
+        .transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            factory_core::StepTranscriptEntry::Notice { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.contains(&"Retry Step runs this step again."),
+        "{notices:?}"
+    );
+    let runs_of_check: Vec<&str> = check
+        .transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            factory_core::StepTranscriptEntry::ToolCall { status_text, .. } => {
+                Some(status_text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        runs_of_check,
+        ["exit 1", "exit 0"],
+        "{:?}",
+        check.transcript
+    );
+    assert!(
+        format!("{:?}", check.transcript).contains("text: \"built\""),
+        "{:?}",
+        check.transcript
+    );
+
+    // A failed run whose worktree is gone says why it can't run its step again.
+    std::fs::remove_file(&fixed).unwrap();
+    run_workflow_from_its_page(&mut app, "ship", "Ship", ship_failed);
+    app.wait_for("id:wf-failed-retry-step").unwrap();
+    let runs = saved_runs_once(&mut app, &db_path, "the second run to fail", |runs| {
+        runs.iter().filter(|run| run.workflow_id == "ship").count() == 2
+    });
+    let failed = runs
+        .iter()
+        .find(|run| {
+            run.status == factory_core::RunExecutionState::Failed && run.workflow_id == "ship"
+        })
+        .unwrap();
+    std::fs::remove_dir_all(temp.path().join("runs").join(&failed.id).join("worktree")).unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-ship").unwrap();
+    app.press("id:wfo-row-ship").unwrap();
+    app.wait_for("id:wfo-recent-run-3").unwrap();
+    app.press("id:wfo-recent-run-3").unwrap();
+    app.wait_for("id:wf-failed-banner").unwrap();
+    assert!(!app.screen().matches("id:wf-failed-retry-step").unwrap());
+    assert!(app.screen().shows(
+        "Step 'Check' failed, and it can't run again: the run's worktree is gone. Bruk removes a failed run's worktree when Keep failed git worktrees is off in Settings \u{203a} Advanced, and a run's folder once it's older than Log retention."
+    ));
+}
+
+/// Retry Step on a run that failed for a work queue item takes the item back to In progress, with
+/// the issue's working label, and it ends as the run ends this time (BRUK-250): here Done, as
+/// the run succeeds. Its project and issue have names of their own: runs going are known across
+/// the tests that run at once.
+#[cfg(unix)]
+#[test]
+fn retry_step_takes_a_failed_runs_work_queue_item_back_to_in_progress_until_the_run_ends() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = github_repo_dir(temp.path(), "invoice-api");
+    let bin_dir = temp.path().join("bin");
+    let gh_log = temp.path().join("gh.log");
+    let fixed = temp.path().join("fixed");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    // A stand-in for the builtin Fix issue workflow whose one shell step fails until `fixed` is
+    // there, then waits at a gate.
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let gate = Gate::new(temp.path().join("fix-issue.gate"));
+    std::fs::write(
+        workflows.join("fix-issue.yaml"),
+        format!(
+            "id: fix-issue\nname: Fix issue\ndescription: Stand-in for the builtin\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: test -f '{}' && read _ < '{}'\n",
+            fixed.display(),
+            gate.path().display()
+        ),
+    )
+    .unwrap();
+    let search = temp.path().join("search.json");
+    std::fs::write(&search, issue_search_json("invoice-api", &[301])).unwrap();
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            "#!/bin/sh\necho \"ARGS=$*\" >> \"{}\"\nif [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            gh_log.display(),
+            search.display()
+        ),
+    );
+    let label_edits = || -> Vec<String> {
+        std::fs::read_to_string(&gh_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("issue edit"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "invoice-api").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'invoice-api'").unwrap();
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("invoice-api · Issues & intake").unwrap();
+    app.press("id:ps-add-filter-btn").unwrap();
+    app.wait_for("id:ps-filter-value").unwrap();
+    app.type_text("id:ps-filter-value", "agent-ready").unwrap();
+    app.press("id:ps-filter-save").unwrap();
+    app.wait_for("Query: label:agent-ready").unwrap();
+    app.type_text("id:ps-fallback-workflow", "Fix issue")
+        .unwrap();
+    app.press("id:ps-source-sync-btn").unwrap();
+    app.wait_for("Connected · 1 open issues · synced just now")
+        .unwrap();
+
+    // #301's run fails at its step, which leaves the item done and takes the working label off.
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("invoice-api · GitHub Issues · acme/invoice-api")
+        .unwrap();
+    app.press("id:wq-inspector-start-now").unwrap();
+    app.wait_for("Run #1 failed").unwrap();
+    wait_until(&mut app, "the working label to come off #301", || {
+        label_edits().len() == 2
+    });
+
+    // Retry Step runs it again: the item is in progress, with the working label, until it ends.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-fix-issue").unwrap();
+    app.press("id:wfo-row-fix-issue").unwrap();
+    app.wait_for("id:wfo-recent-run-1").unwrap();
+    app.press("id:wfo-recent-run-1").unwrap();
+    app.wait_for("id:wf-failed-retry-step").unwrap();
+    std::fs::write(&fixed, "").unwrap();
+    app.press("id:wf-failed-retry-step").unwrap();
+    app.wait_for("Retrying step 'Work' of run #1").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("Run #1 · retrying a step").unwrap();
+    wait_until(&mut app, "the working label to go back on #301", || {
+        label_edits().len() == 3
+    });
+    gate.open();
+    app.wait_for("Run #1 succeeded").unwrap();
+    wait_until(&mut app, "the working label to come off #301 again", || {
+        label_edits().len() == 4
+    });
+    factory_store::wait_for_background_jobs();
+    app.catch_up();
+    assert_eq!(
+        label_edits(),
+        [
+            "ARGS=issue edit 301 --repo acme/invoice-api --add-label agent-working",
+            "ARGS=issue edit 301 --repo acme/invoice-api --remove-label agent-working",
+            "ARGS=issue edit 301 --repo acme/invoice-api --add-label agent-working",
+            "ARGS=issue edit 301 --repo acme/invoice-api --remove-label agent-working",
+        ]
+    );
+    let runs = saved_runs_once(&mut app, &db_path, "the run to succeed", |runs| {
+        runs.iter()
+            .any(|run| run.status == factory_core::RunExecutionState::Succeeded)
+    });
+    assert_eq!(runs.len(), 1);
+}
+
 /// Every event of a run is saved as Bruk receives it, in order (BRUK-165), and the view saved with
 /// the run's record can be rebuilt from them, whether the run succeeds, fails or is stopped. A
 /// diff is saved with each file's path and line counts, without what changed in it, which only the

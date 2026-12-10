@@ -834,8 +834,9 @@ impl ProjectDatabase {
     }
 
     /// Schema version 6: what a run held before a step keeps to go on from there (BRUK-105), as
-    /// JSON in `hold_json`: `NULL` for every other run. An older Bruk reads a held run's status as
-    /// stopped, and leaves the column as it was.
+    /// JSON in `hold_json`: `NULL` for every other run, but one that failed at a step Retry Step
+    /// can run again (BRUK-250). An older Bruk reads a held run's status as stopped, and leaves the
+    /// column as it was.
     fn keep_held_runs_where_they_stopped(&self) -> Result<(), StorageError> {
         self.add_column_if_missing("workflow_runs", "hold_json", "TEXT")
     }
@@ -1417,7 +1418,8 @@ impl ProjectDatabase {
 
     /// Saves what run `id` keeps while it is held before a step, to go on from there or start
     /// again (BRUK-105), or forgets it (`None`). Saving the run in any other state forgets it
-    /// too.
+    /// too. A run that failed at a step that can run again keeps it the same way, saved once the
+    /// run is saved as failed, for Retry Step to run that step again from (BRUK-250).
     pub fn save_workflow_run_hold(
         &self,
         id: &str,
@@ -1436,6 +1438,24 @@ impl ProjectDatabase {
     pub fn list_held_workflow_runs(
         &self,
     ) -> Result<Vec<(PersistedWorkflowRun, HeldRunRecord)>, StorageError> {
+        self.list_workflow_runs_keeping(RunExecutionState::is_held)
+    }
+
+    /// Every run that failed at a step Retry Step can run again (BRUK-250), with what it keeps to
+    /// run it again from, newest first. A record that doesn't read is left out, and says so in the
+    /// log.
+    pub fn list_retryable_workflow_runs(
+        &self,
+    ) -> Result<Vec<(PersistedWorkflowRun, HeldRunRecord)>, StorageError> {
+        self.list_workflow_runs_keeping(|status| status == RunExecutionState::Failed)
+    }
+
+    /// Every run in a state `keeps` takes that keeps a record to go on from, with it, newest
+    /// first.
+    fn list_workflow_runs_keeping(
+        &self,
+        keeps: impl Fn(RunExecutionState) -> bool,
+    ) -> Result<Vec<(PersistedWorkflowRun, HeldRunRecord)>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
                     status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
@@ -1450,7 +1470,7 @@ impl ProjectDatabase {
         let mut out = Vec::new();
         for row in rows {
             let (run, hold_json) = row?;
-            if !run.status.is_held() {
+            if !keeps(run.status) {
                 continue;
             }
             match serde_json::from_str::<HeldRunRecord>(&hold_json) {
@@ -5126,10 +5146,30 @@ mod tests {
         // It goes on, and ends: it no longer keeps anything.
         let succeeded = PersistedWorkflowRun {
             status: RunExecutionState::Succeeded,
-            ..frozen
+            ..frozen.clone()
         };
         db.save_workflow_run(&succeeded).unwrap();
         assert!(db.list_held_workflow_runs().unwrap().is_empty());
+
+        // A run that failed at a step Retry Step can run again keeps where to run it from, across
+        // a restart, and isn't held (BRUK-250).
+        let failed = PersistedWorkflowRun {
+            id: "run-4".to_owned(),
+            run_number: 4,
+            status: RunExecutionState::Failed,
+            started_at: 40,
+            ..frozen
+        };
+        db.save_workflow_run(&failed).unwrap();
+        db.save_workflow_run_hold("run-4", Some(&hold)).unwrap();
+        assert!(db.list_held_workflow_runs().unwrap().is_empty());
+        let retryable = db.list_retryable_workflow_runs().unwrap();
+        assert_eq!(retryable.len(), 1);
+        assert_eq!(retryable[0].0, failed);
+        assert_eq!(retryable[0].1, hold);
+        // Retried, and failed again where nothing can run again, it keeps nothing.
+        db.save_workflow_run(&failed).unwrap();
+        assert!(db.list_retryable_workflow_runs().unwrap().is_empty());
     }
 
     /// Runs and chat turns saved before Bruk kept whether their cost covers only some of what they

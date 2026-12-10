@@ -13,7 +13,7 @@ use factory_github::github::{GH_DEBUG_ENV_VARS, GitHubAuth, GitHubError, resolve
 use factory_types::{ChildCommand, IssueSourceAuthMode};
 use factory_workflows::{
     definitions::OpenPullRequestStepDef,
-    workflow_run::{RunStepStatus, StepAgentInfo},
+    workflow_run::{RunStepStatus, StepAgentInfo, StepTranscriptEntry},
 };
 
 use super::{
@@ -88,8 +88,26 @@ fn open_pull_request(
 
     let resolved_auth = resolve_github_auth(env)?;
     let pr_result = create_pull_request(env, step, &title, &body, resolved_auth.as_ref())
-        .map(|url| env.redactor.redact(&url))
+        .map(|opened| PullRequest {
+            url: env.redactor.redact(&opened.url),
+            ..opened
+        })
         .map_err(|err| env.redactor.redact(&err));
+    // A step that runs again after it opened its pull request (Retry Step, BRUK-250) takes that one.
+    if let Ok(PullRequest {
+        url,
+        already_open: true,
+    }) = &pr_result
+    {
+        let _ = env.tx.send(RunnerEvent::TranscriptAppended {
+            step_index,
+            node_path: node_path.clone(),
+            entry: StepTranscriptEntry::Notice {
+                message: format!("A pull request for this branch is open already: {url}"),
+            },
+        });
+    }
+    let pr_result = pr_result.map(|opened| opened.url);
 
     let duration_ms = started.elapsed().as_millis() as u64;
     if pr_result.is_err() && env.control.is_stopped() {
@@ -147,17 +165,27 @@ fn open_pull_request(
     }
 }
 
+/// The pull request an Open pull request step opened, or found open already.
+struct PullRequest {
+    /// Its URL, as `gh` printed it.
+    url: String,
+    /// `gh pr create` found one open for the branch already, and the step takes it.
+    already_open: bool,
+}
+
 /// Pushes the run's branch and opens the pull request with `gh pr create`, returning what `gh`
 /// printed (the pull request's URL), or why it couldn't, unredacted. `gh` is looked for first,
 /// so a step that can't find it commits and pushes nothing. Stopping the run ends whichever call
-/// is running, and the two that wait on GitHub have deadlines.
+/// is running, and the two that wait on GitHub have deadlines. When `gh` won't open another for
+/// the branch because one is open already, as when the step runs again after it opened one
+/// (Retry Step, BRUK-250), it takes that one.
 fn create_pull_request(
     env: &StepEnv<'_>,
     step: &OpenPullRequestStepDef,
     title: &str,
     body: &str,
     auth: Option<&GitHubAuth>,
-) -> Result<String, String> {
+) -> Result<PullRequest, String> {
     let (path_source, path) = gh_path(env);
     let gh_bin =
         resolve_gh_binary(Some(OsStr::new(&path))).map_err(|_| gh_not_found(path_source, &path))?;
@@ -190,10 +218,33 @@ fn create_pull_request(
         .run_with_cancel(env.control.agent_cancel())
         .map_err(|err| format!("failed to run gh pr create: {err}"))?;
     if output.success() {
-        Ok(output.stdout_text().trim().to_owned())
-    } else {
-        Err(output.stderr_text().trim().to_owned())
+        return Ok(PullRequest {
+            url: output.stdout_text().trim().to_owned(),
+            already_open: false,
+        });
     }
+    let stderr = output.stderr_text().trim().to_owned();
+    match open_pull_request_url(&stderr) {
+        Some(url) => Ok(PullRequest {
+            url,
+            already_open: true,
+        }),
+        None => Err(stderr),
+    }
+}
+
+/// The URL of the pull request `gh pr create` found open for the branch already, from why it
+/// wouldn't open another (`a pull request for branch "x" into branch "main" already exists:`,
+/// then the URL); `None` for any other error.
+fn open_pull_request_url(stderr: &str) -> Option<String> {
+    if !stderr.contains("already exists") {
+        return None;
+    }
+    stderr
+        .split_whitespace()
+        .rev()
+        .find(|word| word.starts_with("https://") || word.starts_with("http://"))
+        .map(str::to_owned)
 }
 
 /// The `PATH` `gh` is looked for on and runs with, and where it comes from: the one a shell step

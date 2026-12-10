@@ -106,7 +106,7 @@ fn ending(schedule: &Schedule) -> Result<(), String> {
     );
     match schedule.end.as_ref().expect("the run ended") {
         Ending::Succeeded => Ok(()),
-        Ending::Failed(error) => Err(error.to_string()),
+        Ending::Failed(error) | Ending::FailedAt(error, _) => Err(error.to_string()),
     }
 }
 
@@ -626,6 +626,7 @@ steps:
         [HandledFailure {
             step: "Fix".to_owned(),
             error: "loop 'Fix' exhausted 2 attempts".to_owned(),
+            retry: None,
         }]
     );
     assert_eq!(position.scope().step_outputs["test.output"], "failed again");
@@ -695,6 +696,7 @@ steps:
         [HandledFailure {
             step: "Build".to_owned(),
             error: "it broke".to_owned(),
+            retry: None,
         }]
     );
     let run = done(&graph, run, 0, "told");
@@ -790,12 +792,138 @@ steps:
         [HandledFailure {
             step: "Review".to_owned(),
             error: "check broke".to_owned(),
+            retry: None,
         }]
     );
     assert_eq!(
         run_on(&graph, run),
         (vec!["tell".to_owned()], Err("check broke".to_owned()))
     );
+}
+
+/// A step that can run again fails with where the run was as it started, its run-view row
+/// included (BRUK-250). Its handler keeps that place while its steps run, and once it goes on with
+/// `then: fail` the run ends there, whichever of its steps failed after it. Going on from there runs
+/// the step again: done, the run goes on past it without its handler; failed again, its handler's
+/// steps run again. A handler that goes on with `then: continue`, or a loop's attempt that goes on
+/// past it, drops it.
+#[test]
+fn a_step_that_can_run_again_ends_a_failed_run_where_it_started() {
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - { kind: shell_command, id: build, name: Build, command: make }
+  - kind: open_pull_request
+    id: pr
+    name: Open PR
+    title: Fix
+    body: Body
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: tell, name: Tell, body: Opening the PR failed }
+",
+        &[],
+    );
+    let commit_failed = || StepEnd::Retryable {
+        error: RunnerError::Process("git commit: pre-commit hook failed".to_owned()),
+        row: 1,
+    };
+    let run = done(&graph, start(&graph, inputs(&[])), 0, "built");
+    let started = RunPosition {
+        step_index: Some(1),
+        ..at(&run).1.clone()
+    };
+    let run = advance(&graph, only_position(run), commit_failed());
+    assert_eq!(step(&run), "tell");
+    assert_eq!(at(&run).1.failures[0].retry.as_deref(), Some(&started));
+    let ended = done(&graph, run, 0, "told");
+    assert_eq!(
+        ending(&ended),
+        Err("git commit: pre-commit hook failed".to_owned())
+    );
+    let Some(Ending::FailedAt(_, retry)) = ended.end else {
+        panic!("the run ends where the step started: {:?}", ended.end);
+    };
+    assert_eq!(*retry, started);
+
+    // Going on from there runs the step again, in its row, and past it once it's done.
+    let again = resume(&graph, vec![(*retry).clone()]).unwrap();
+    assert_eq!(step(&again), "pr");
+    assert_eq!(at(&again).1.step_index, Some(1));
+    assert_eq!(at(&again).1.scope().step_outputs["build.output"], "built");
+    assert_eq!(run_on(&graph, again), (vec!["pr".to_owned()], Ok(())));
+    // Failed again, its handler runs again, and a handler step that fails ends the run where the
+    // step started too.
+    let again = resume(&graph, vec![(*retry).clone()]).unwrap();
+    let again = advance(&graph, only_position(again), commit_failed());
+    assert_eq!(step(&again), "tell");
+    let ended = failed(&graph, again, "the tracker is down");
+    let Some(Ending::FailedAt(_, retry)) = ended.end else {
+        panic!("the run ends where the step started: {:?}", ended.end);
+    };
+    assert_eq!(*retry, started);
+
+    // A handler that goes on drops it.
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: shell_command
+    id: build
+    name: Build
+    command: make
+    on_failure:
+      steps:
+        - { kind: comment_on_issue, id: tell, name: Tell, body: Build failed }
+      then: continue
+  - { kind: fail, id: stop, name: Stop, message: Never }
+",
+        &[],
+    );
+    let run = start(&graph, inputs(&[]));
+    let run = advance(
+        &graph,
+        only_position(run),
+        StepEnd::Retryable {
+            error: RunnerError::Process("make failed".to_owned()),
+            row: 0,
+        },
+    );
+    let run = done(&graph, run, 0, "told");
+    assert_eq!(step(&run), "stop");
+    assert_eq!(at(&run).1.failures, []);
+    let ended = failed(&graph, run, "Never");
+    assert!(matches!(ended.end, Some(Ending::Failed(_))));
+
+    // So does a loop's attempt that goes on past it: a loop out of attempts fails as itself.
+    let graph = compile(
+        "id: wf
+name: Wf
+steps:
+  - kind: loop
+    id: fix
+    name: Fix
+    max_attempts: 1
+    steps:
+      - { kind: shell_command, id: test, name: Test, command: make test }
+",
+        &[],
+    );
+    let run = start(&graph, inputs(&[]));
+    let ended = advance(
+        &graph,
+        only_position(run),
+        StepEnd::Retryable {
+            error: RunnerError::Process("make test failed".to_owned()),
+            row: 0,
+        },
+    );
+    assert_eq!(
+        ending(&ended),
+        Err("process execution failed: loop 'Fix' exhausted 1 attempts".to_owned())
+    );
+    assert!(matches!(ended.end, Some(Ending::Failed(_))));
 }
 
 /// A `fail` step fails with its message, which goes to the nearest handler as any failure does
@@ -1405,7 +1533,7 @@ impl<'g> Lanes<'g> {
             assert!(self.end.is_none(), "the run ended twice");
             self.end = Some(match end {
                 Ending::Succeeded => Ok(()),
-                Ending::Failed(error) => Err(error.to_string()),
+                Ending::Failed(error) | Ending::FailedAt(error, _) => Err(error.to_string()),
             });
         }
     }
@@ -1990,6 +2118,7 @@ fn a_failing_on_merge_conflict_step_fails_the_block() {
         [HandledFailure {
             step: "Checks".to_owned(),
             error: "parallel block 'Checks' had a merge conflict, and its on_merge_conflict step 'Resolve' failed: can't tell which to keep".to_owned(),
+            retry: None,
         }]
     );
     run.start_all();
@@ -2207,6 +2336,7 @@ fn a_pick_that_names_no_lane_that_succeeded_fails_the_block() {
         [HandledFailure {
             step: "Checks".to_owned(),
             error: "parallel block 'Checks' couldn't pick a lane: its pick steps named 'Both are good, but the first one is cleaner.…', which isn't 'lint' or 'test'".to_owned(),
+            retry: None,
         }]
     );
 

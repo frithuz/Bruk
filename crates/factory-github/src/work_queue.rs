@@ -1880,6 +1880,32 @@ impl ProjectWorkQueue {
         true
     }
 
+    /// Takes the item run `run_number` failed for back to In progress as Retry Step runs again the
+    /// step the run failed at (BRUK-250): it ends as the run ends this time
+    /// ([`Self::finish_item_run`]). Returns whether it took one back: an item in Done for that run,
+    /// and not because the tracker completed it. One Re-queue Issue sent back since, or another
+    /// run took, stays as it is.
+    pub fn retry_item_run(&mut self, issue_number: u32, run_number: u32) -> bool {
+        let completed = self.tracker_completed(issue_number);
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| item.issue_number == issue_number)
+        else {
+            return false;
+        };
+        if item.stage != WorkQueueStage::DoneThisWeek
+            || item.run_number != Some(run_number)
+            || completed
+        {
+            return false;
+        }
+        item.stage = WorkQueueStage::InProgress;
+        item.status_text = format!("Run #{run_number} · retrying a step");
+        self.refresh_ready_labels();
+        true
+    }
+
     /// Moves items left In progress by a run that is no longer going (Bruk quit during it) back to
     /// Ready for agents, and returns their issue numbers.
     pub fn requeue_interrupted_runs(&mut self, still_running: impl Fn(u32) -> bool) -> Vec<u32> {
@@ -2332,6 +2358,45 @@ mod tests {
         // Only an item still In progress moves.
         assert!(!queue.finish_item_run(done, 7, QueueRunOutcome::Failed));
         assert_eq!(item(&queue, done).status_text, "Run #7 succeeded");
+    }
+
+    /// Retry Step on the run an item failed with takes the item back to In progress, and it ends
+    /// as the run ends this time (BRUK-250). An item another run took since, or one Re-queue Issue
+    /// sent back, stays as it is.
+    #[test]
+    fn retrying_a_failed_runs_step_takes_its_item_back_to_in_progress() {
+        let mut queue = queue_with_started_issues(2);
+        let (retried, requeued) = (1, 2);
+        let run = |queue: &ProjectWorkQueue, n: u32| queue.item(n).unwrap().run_number.unwrap();
+        let (retried_run, requeued_run) = (run(&queue, retried), run(&queue, requeued));
+        assert!(queue.finish_item_run(retried, retried_run, QueueRunOutcome::Failed));
+        assert!(queue.finish_item_run(requeued, requeued_run, QueueRunOutcome::Failed));
+        assert_eq!(queue.busy_slots(), 0);
+
+        // Only the run the item is for takes it back.
+        assert!(!queue.retry_item_run(retried, retried_run + 10));
+        assert!(queue.retry_item_run(retried, retried_run));
+        let item = queue.item(retried).unwrap();
+        assert_eq!(item.stage, WorkQueueStage::InProgress);
+        assert_eq!(item.run_number, Some(retried_run));
+        assert_eq!(
+            item.status_text,
+            format!("Run #{retried_run} · retrying a step")
+        );
+        assert_eq!(queue.busy_slots(), 1);
+        assert!(!queue.retry_item_run(retried, retried_run));
+        assert!(queue.finish_item_run(retried, retried_run, QueueRunOutcome::Succeeded));
+        assert_eq!(
+            queue.item(retried).unwrap().status_text,
+            format!("Run #{retried_run} succeeded")
+        );
+
+        queue.requeue_issue(requeued).unwrap();
+        assert!(!queue.retry_item_run(requeued, requeued_run));
+        assert_eq!(
+            queue.item(requeued).unwrap().stage,
+            WorkQueueStage::ReadyForAgents
+        );
     }
 
     /// The inspector says when a queued issue starts (BRUK-141): when Start Now is pressed while

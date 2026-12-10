@@ -7,8 +7,8 @@ use factory_config::{FailedRun, ProjectSettings};
 use factory_github::{QueueRunOutcome, issue_input_values, issue_task_prompt, one_line};
 use factory_module_api::issues::{Issue, issue_reference};
 use factory_runner::{
-    GateDecision, RunAccess, RunHoldReport, RunnerEvent, SubagentSettings, WorkflowRunRequest,
-    approval_gate_id, spawn_workflow_run,
+    GateDecision, RunAccess, RunHoldReport, RunRetryReport, RunnerEvent, SubagentSettings,
+    WorkflowRunRequest, approval_gate_id, spawn_workflow_run,
 };
 use factory_secrets::{SecretFix, SecretProblem};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
@@ -16,9 +16,9 @@ use factory_types::{
     AgentProviderId, Project, ProviderLabel, current_unix_seconds, default_provider,
 };
 use factory_workflows::{
-    BrukCatalog, HeldRunRecord, RecentRunStatus, RunExecutionState, RunOutcomeDot, RunStatusEvent,
-    RunStepStatus, StepAgent, StepAgentDefaults, WorkflowDef, WorkflowNodeDef, WorkflowRunViewData,
-    agent_steps,
+    BrukCatalog, HeldRunRecord, RecentRunStatus, RunExecutionState, RunOutcomeDot, RunResume,
+    RunStatusEvent, RunStepStatus, StepAgent, StepAgentDefaults, WorkflowDef, WorkflowNodeDef,
+    WorkflowRunViewData, agent_steps,
 };
 use nsh_core::prelude::*;
 
@@ -692,9 +692,16 @@ pub(crate) fn held_issue_key(record: &HeldRunRecord) -> Option<String> {
 /// Goes on with held run `held` from where it stopped, in its own checkout and with what its
 /// steps gave, in the run view; or starts it, when it was held before it started. It goes on
 /// with the workflow it was started with, and the project's settings as they are now. The work
-/// queue item it is for is its own again.
+/// queue item it is for is its own again. A run that failed at a step that can run again goes on
+/// the same way, running that step again (Retry Step, BRUK-250): its work queue item goes back to
+/// in progress, with the issue's working label.
 pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
     let saved = held.saved.clone();
+    let retried = held
+        .record
+        .resume
+        .as_ref()
+        .is_some_and(RunResume::retries_failed_step);
     let launch = core().with_untracked(|core| {
         project_settings().with_untracked(|settings_state| {
             workflows().with_untracked(|workflows| {
@@ -720,8 +727,16 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                     request.resume = held.record.resume.clone();
                     let view = request.resume.as_ref().map(|_| {
                         let mut view = saved.view.clone();
-                        let _ = view.change_status(RunStatusEvent::Resumed);
-                        view.subtitle = format!("Resuming run #{}…", saved.run_number);
+                        if retried {
+                            let _ = view.change_status(RunStatusEvent::Retried);
+                            view.subtitle = format!(
+                                "Retrying step '{}' of run #{}…",
+                                held.record.before_step.title, saved.run_number
+                            );
+                        } else {
+                            let _ = view.change_status(RunStatusEvent::Resumed);
+                            view.subtitle = format!("Resuming run #{}…", saved.run_number);
+                        }
                         view
                     });
                     Some(RunLaunch {
@@ -742,13 +757,17 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
         ));
     };
     if let Some(issue) = held.record.issue_number {
-        let queued = queues().with_untracked(|queues| {
-            queues
-                .work_queues
-                .get(&saved.project_name)
-                .and_then(|queue| queue.item(issue))
-                .is_some_and(|item| item.run_number == Some(saved.run_number))
-        });
+        let queued = if retried {
+            retry_queue_item(&saved.project_name, issue, saved.run_number)
+        } else {
+            queues().with_untracked(|queues| {
+                queues
+                    .work_queues
+                    .get(&saved.project_name)
+                    .and_then(|queue| queue.item(issue))
+                    .is_some_and(|item| item.run_number == Some(saved.run_number))
+            })
+        };
         if queued && let Ok(mut reg) = runner_registry().lock() {
             reg.queue_items.insert(
                 saved.id.clone(),
@@ -758,13 +777,35 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
     }
     log::info!(
         target: "bruk::workflow",
-        "workflow.run.resume_requested run_id={} run_number={} started={}",
+        "workflow.run.resume_requested run_id={} run_number={} started={} retried={retried}",
         saved.id,
         saved.run_number,
         held.record.resume.is_some()
     );
     launch_run(launch, true);
     Ok(())
+}
+
+/// Takes the work queue item of issue `issue` in `project_name`, which run `run_number` failed
+/// for, back to in progress as Retry Step runs the step the run failed at again (BRUK-250), with
+/// the issue's working label. Returns whether it took one back.
+fn retry_queue_item(project_name: &str, issue: u32, run_number: u32) -> bool {
+    let mut taken = false;
+    core().with_untracked(|core| {
+        queues().update(|queues| {
+            taken = queues
+                .work_queues
+                .get_mut(project_name)
+                .is_some_and(|queue| queue.retry_item_run(issue, run_number));
+            if taken {
+                queues.persist_work_queue_by_name(core, project_name);
+            }
+        });
+    });
+    if taken {
+        spawn_working_label_update(project_name, issue, true);
+    }
+    taken
 }
 
 /// Starts `launch`'s run on the runner and applies what it reports back as it goes. Only a run
@@ -782,6 +823,8 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     let held_workflow = request.workflow.clone();
     let held_inputs = request.inputs.clone();
     let resume = request.resume.clone();
+    // Whether Retry Step runs again the step the run failed at (BRUK-250).
+    let retried = resume.as_ref().is_some_and(RunResume::retries_failed_step);
     let run_id = request.run_id.clone();
     let run_number = request.run_number;
     let launched = (run_id.clone(), run_number);
@@ -880,10 +923,15 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
             let mut worktree_goes = false;
             // Where the run stopped, when it stopped before a step.
             let mut held_report: Option<Box<RunHoldReport>> = None;
+            // Where the step it failed at started, when Retry Step can run it again (BRUK-250).
+            let mut retry_report: Option<Box<RunRetryReport>> = None;
             // Applies one of the run's events. Once the run has ended, says so, with the worktree
             // to remove, if it goes.
             let mut apply_event = |event: RunnerEvent| -> Option<Option<RunCheckout>> {
                 let is_finished = matches!(event, RunnerEvent::RunFinished { .. });
+                if let RunnerEvent::RunFailedAtStep { report } = &event {
+                    retry_report = Some(report.clone());
+                }
                 if let RunnerEvent::RunHeld { report } = &event {
                     held_report = Some(report.clone());
                     // Its step found its agent signed out (BRUK-117): its chats and the workflows
@@ -1189,16 +1237,47 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     merge_conflict: report.merge_conflict,
                                 },
                             });
+                        // A run that failed at a step that can run again keeps where that step
+                        // started, for Retry Step (BRUK-250), but isn't held.
+                        let retryable = retry_report
+                            .take()
+                            .filter(|_| status == RunExecutionState::Failed && record_is_ours)
+                            .map(|report| HeldRun {
+                                saved: persisted.clone(),
+                                record: HeldRunRecord {
+                                    task: task.clone(),
+                                    issue_number,
+                                    inputs: held_inputs.clone(),
+                                    workflow: held_workflow.clone(),
+                                    before_step: report.step,
+                                    ahead: Vec::new(),
+                                    resume: Some(report.resume),
+                                    quiet_secs: None,
+                                    quiet_subagents: Vec::new(),
+                                    signed_out: false,
+                                    moved: None,
+                                    settings_changed: false,
+                                    merge_conflict: None,
+                                },
+                            });
                         if record_is_ours
-                            && let Some(held) = &held
+                            && let Some(kept) = held.as_ref().or(retryable.as_ref())
                             && let Some(db_arc) = s.core.db.as_ref()
                             && let Ok(db) = db_arc.lock()
-                            && let Err(err) = db.save_workflow_run_hold(&run_id, Some(&held.record))
+                            && let Err(err) = db.save_workflow_run_hold(&run_id, Some(&kept.record))
                         {
                             log::error!(
                                 target: "bruk::storage",
                                 "db.save_workflow_run_hold_failed run_id={run_id} err={err}"
                             );
+                        }
+                        if let Some(run) = retryable {
+                            log::info!(
+                                target: "bruk::workflow",
+                                "workflow.run.retryable run_id={run_id} run_number={run_number} step={:?}",
+                                run.record.before_step.title
+                            );
+                            s.held.failed.insert(run_id.clone(), run);
                         }
                         s.dashboard.refresh_dashboard_dataset(s.core, s.chats);
                         s.workspace.saved_run_changed(s.core, project_id);
@@ -1300,7 +1379,10 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         );
                         // Runs that fail in a row turn automatic starting off (BRUK-153). A run
                         // held, stopped, or stopped by Bruk as it quits counts for nothing.
-                        let auto_start_off = if record_is_ours && held.is_none() {
+                        // A run Retry Step ran again counted toward the runs that failed in a row
+                        // when it first failed (BRUK-250).
+                        let counts = !(retried && status == RunExecutionState::Failed);
+                        let auto_start_off = if record_is_ours && held.is_none() && counts {
                             count_run_end(s.core, s.settings, s.inbox, &proj_name, status, || {
                                 FailedRun {
                                     run_number,
