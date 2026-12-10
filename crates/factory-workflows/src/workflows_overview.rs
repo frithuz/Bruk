@@ -1714,14 +1714,7 @@ fn actor_label_for_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> String
                 .as_ref()
                 .map_or_else(|| "Agent".to_owned(), ProviderLabel::label)
         }
-        WorkflowNodeDef::ShellCommand(step) => {
-            let cmd = step.command.trim();
-            if cmd.is_empty() {
-                "Shell".to_owned()
-            } else {
-                format!("Shell · {cmd}")
-            }
-        }
+        WorkflowNodeDef::ShellCommand(step) => shell_step_actor(&step.command),
         WorkflowNodeDef::ApprovalGate(_) => "You".to_owned(),
         WorkflowNodeDef::Composite(step) => format!("Composite · {}", step.uses),
         WorkflowNodeDef::Loop(_) => "Loop".to_owned(),
@@ -1739,6 +1732,29 @@ fn actor_label_for_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> String
 /// How a module step's actor reads (`Module · acme.chat/post`).
 pub fn module_step_actor(uses: &str) -> String {
     format!("Module · {}", uses.trim())
+}
+
+/// How many characters of its command a shell step's actor keeps.
+const SHELL_ACTOR_COMMAND_CHARS: usize = 42;
+
+/// How a shell step's actor reads (`Shell · npm test`) wherever it shows: the run view, the
+/// workflow editor and the Workflows page. It stays one short line, so a long or multi-line
+/// command doesn't stretch a step's card or list row: the command's first line that isn't blank,
+/// cut to 42 characters, with an ellipsis when anything was left out, a later line or the rest of
+/// a long one. A command with nothing in it reads `Shell`.
+pub fn shell_step_actor(command: &str) -> String {
+    let mut lines = command
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return "Shell".to_owned();
+    };
+    let mut shown: String = first.chars().take(SHELL_ACTOR_COMMAND_CHARS).collect();
+    if shown.len() < first.len() || lines.next().is_some() {
+        shown.push('…');
+    }
+    format!("Shell · {shown}")
 }
 
 #[cfg(test)]
@@ -1935,5 +1951,65 @@ steps:
             issue_problem(&[needs_more[0].clone(), needs_more[2].clone()]),
             None
         );
+    }
+
+    /// A shell step's actor is one short line: its command's first line that isn't blank, cut as
+    /// the run view cuts it, with an ellipsis when anything was left out.
+    #[test]
+    fn a_shell_steps_actor_is_one_short_line_of_its_command() {
+        assert_eq!(shell_step_actor("npm test"), "Shell · npm test");
+        assert_eq!(shell_step_actor("  cargo test  \n"), "Shell · cargo test");
+        assert_eq!(shell_step_actor(""), "Shell");
+        assert_eq!(shell_step_actor(" \n\t\n"), "Shell");
+        // 42 characters fit; one more is cut, as the run view always cut it.
+        let fits = "a".repeat(42);
+        assert_eq!(shell_step_actor(&fits), format!("Shell · {fits}"));
+        assert_eq!(
+            shell_step_actor(&format!("{fits}b")),
+            format!("Shell · {fits}…")
+        );
+        assert_eq!(
+            shell_step_actor(
+                "cargo fmt --all -- --check && cargo clippy --workspace -- -D warnings"
+            ),
+            "Shell · cargo fmt --all -- --check && cargo clippy…"
+        );
+        // A script shows its first line, and says there's more.
+        assert_eq!(
+            shell_step_actor("\n  set -e\n  npm ci\n  npm test\n"),
+            "Shell · set -e…"
+        );
+        // Characters, not bytes, are counted.
+        let wide = "é".repeat(43);
+        assert_eq!(
+            shell_step_actor(&wide),
+            format!("Shell · {}…", "é".repeat(42))
+        );
+    }
+
+    /// The Workflows page lists a shell step of a long, multi-line command by one short line of it.
+    #[test]
+    fn the_workflows_page_lists_a_multi_line_shell_command_on_one_short_line() {
+        let workflow = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf
+name: Wf
+steps:
+  - kind: shell_command
+    id: check
+    name: Check
+    command: |
+      cargo fmt --all -- --check
+      cargo clippy --workspace --all-targets -- -D warnings
+",
+            crate::definitions::DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .unwrap();
+        let entry = workflow_entry_from_def(&workflow, &BrukCatalog::builtin_only());
+        let WorkflowStepGroup::Single(check) = &entry.step_groups[0] else {
+            panic!("a step: {:?}", entry.step_groups);
+        };
+        assert_eq!(check.actor, "Shell · cargo fmt --all -- --check…");
     }
 }

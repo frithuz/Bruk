@@ -309,6 +309,17 @@ steps over the diagram: each step at its path's last run in the attempt its loop
 attempts split where its steps come again. The workflow editor lays out its spine from its
 workflow's diagram too (`WorkflowEditorDocument::spine`).
 
+## Long text in views
+
+nsh lays out as React Native does: a view in a row keeps the width its content asks for unless it's
+told to shrink (`flex_shrink` is 0 by default), so `.truncate()` alone cuts nothing, and text
+breaks lines only where Unicode allows a break. `factory-ui-kit`'s `long_text` holds what the views
+share for text that can be longer than its room (BRUK-231): `TextInRow`, which makes a text shrink
+before it wraps or is cut at its end or in its middle; `label_value_row`, the label and value rows
+of inspectors and settings; and `mono_block`, monospace lines that scroll sideways instead of
+wrapping. The app's headless tests check such layouts with `Layout` (`factory-app/tests/common`):
+a view's edges, one view inside another, a text that wraps or keeps to one line.
+
 ## Boundaries
 
 - `factory-module-api` depends on no other `factory-*` crate.

@@ -2780,46 +2780,34 @@ fn a_long_blocked_by_message_wraps_inside_the_work_queue_inspector() {
     app.wait_for(&in_inspector(&format!("text:{message}")))
         .unwrap();
 
-    let screen = app.screen();
-    let nodes = screen.layout_nodes();
-    // Where layout put the one view `selector` names, as (left, top, right, bottom).
-    let edges = |selector: &str| {
-        let id = screen.id(selector).unwrap();
-        let bounds = nodes.iter().find(|node| node.id == id).unwrap().bounds;
-        let (left, top) = (bounds.origin.x.0, bounds.origin.y.0);
-        (
-            left,
-            top,
-            left + bounds.size.width.0,
-            top + bounds.size.height.0,
-        )
-    };
-    let panel = edges("id:wq-inspector-panel");
-    let blocked_label = edges(&in_inspector("text:Blocked by"));
-    let blocked = edges(&in_inspector(&format!("text:{message}")));
-    let workflow_label = edges(&in_inspector("text:Workflow"));
-    let workflow = edges(&in_inspector("text:Triage"));
-    let line = workflow.3 - workflow.1;
-    assert!(line > 0.0, "{workflow:?}");
+    let layout = Layout::of(app.screen());
+    let (blocked_label, blocked) = (
+        in_inspector("text:Blocked by"),
+        in_inspector(&format!("text:{message}")),
+    );
+    let (workflow_label, workflow) = (in_inspector("text:Workflow"), in_inspector("text:Triage"));
 
     // The whole message is inside the sidebar, beside its label, over more lines than one.
+    layout.assert_inside(&blocked, "id:wq-inspector-panel");
+    layout.assert_wraps(&blocked);
     assert!(
-        blocked.0 >= blocked_label.2 && blocked.2 <= panel.2,
-        "message {blocked:?}, label {blocked_label:?}, sidebar {panel:?}"
-    );
-    assert!(
-        blocked.3 - blocked.1 >= 2.0 * line,
-        "message {blocked:?}, one line {line}"
+        layout.edges(&blocked).left >= layout.edges(&blocked_label).right,
+        "{:?} {:?}",
+        layout.edges(&blocked),
+        layout.edges(&blocked_label)
     );
     // The labels keep to one line, as the short value does, which sits at the right edge the
     // message wraps at.
-    assert_eq!(blocked_label.3 - blocked_label.1, line);
-    assert_eq!(workflow_label.3 - workflow_label.1, line);
+    layout.assert_one_line(&blocked_label);
+    layout.assert_one_line(&workflow_label);
+    layout.assert_one_line(&workflow);
     assert!(
-        workflow.0 > workflow_label.2,
-        "{workflow:?} {workflow_label:?}"
+        layout.edges(&workflow).left > layout.edges(&workflow_label).right,
+        "{:?} {:?}",
+        layout.edges(&workflow),
+        layout.edges(&workflow_label)
     );
-    assert_eq!(workflow.2, blocked.2);
+    assert_eq!(layout.edges(&workflow).right, layout.edges(&blocked).right);
 }
 
 /// An issue's description shows in the Work Queue inspector as Markdown: its heading, bold and
@@ -2933,32 +2921,10 @@ fn an_issues_description_shows_as_markdown_in_the_work_queue_inspector() {
     );
 
     // The paragraph wraps onto more lines inside the sidebar.
-    let nodes = screen.layout_nodes();
-    // Where layout put the one view `selector` names, as (left, top, right, bottom).
-    let edges = |selector: &str| {
-        let id = screen.id(selector).unwrap();
-        let bounds = nodes.iter().find(|node| node.id == id).unwrap().bounds;
-        let (left, top) = (bounds.origin.x.0, bounds.origin.y.0);
-        (
-            left,
-            top,
-            left + bounds.size.width.0,
-            top + bounds.size.height.0,
-        )
-    };
-    let panel = edges("id:wq-inspector-panel");
-    let wrapped = edges(&in_inspector(&format!("text:{paragraph}")));
-    let item = edges(&in_inspector("text:Log each retry"));
-    let line = item.3 - item.1;
-    assert!(line > 0.0, "{item:?}");
-    assert!(
-        wrapped.0 >= panel.0 && wrapped.2 <= panel.2,
-        "paragraph {wrapped:?}, sidebar {panel:?}"
-    );
-    assert!(
-        wrapped.3 - wrapped.1 >= 2.0 * line,
-        "paragraph {wrapped:?}, one line {line}"
-    );
+    let layout = Layout::of(screen);
+    let wrapped = in_inspector(&format!("text:{paragraph}"));
+    layout.assert_inside(&wrapped, "id:wq-inspector-panel");
+    layout.assert_wraps(&wrapped);
 
     // Its link opens in the browser only once it is pressed.
     assert!(!screen.opened_urls().iter().any(|url| url == guide));

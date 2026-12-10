@@ -1,0 +1,248 @@
+//! The pieces `factory-ui-kit` shares for long text (BRUK-231), each laid out on its own in a
+//! headless app: a text in a row shrinks before it wraps or cuts, a label and value row keeps its
+//! label on one line and wraps its value, and a monospace block keeps each line whole and scrolls
+//! sideways.
+
+mod common;
+
+use factory_ui_kit::long_text::{TextInRow, label_value_row, mono_block};
+use nsh_core::{EllipsizeMode, element::Root, platform::Os, prelude::*};
+use nsh_engine::EngineConfig;
+use nsh_testing::Headless;
+
+#[allow(unused_imports)]
+use common::*;
+
+const MESSAGE: &str = "Needs setup: Could not resolve workflow 'Triage' for 'wrap-api'";
+const PATH: &str = "~/Projects/acme/services/billing-api/config/production.yaml";
+const HASH: &str =
+    "sha512-Zq3X0v9c8mD7kP2rT5wY1uB4nE6aH0jL3sG9fQ2xV8bN7mK1pR5tW4yU6iO0eA3dC9gF2hJ8lS7zX1cV5bN==";
+
+/// Each sample in a box of its own, `width` wide, under the test id `id`.
+fn sample(id: &str, width: f32, content: impl IntoElement) -> impl IntoElement {
+    view().test_id(id).w(px(width)).child(content)
+}
+
+/// A row as the screens draw them: a short text beside the one a sample is about.
+fn row(content: impl IntoElement) -> View {
+    view()
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
+        .child(text("Status").flex_shrink_0())
+        .child(content)
+}
+
+#[component]
+fn Samples() -> impl IntoElement {
+    view()
+        .gap(px(16.0))
+        .child(sample(
+            "plain",
+            240.0,
+            row(text(MESSAGE).truncate().test_id("plain-text")),
+        ))
+        .child(sample(
+            "wrap",
+            240.0,
+            row(text(MESSAGE).shrink_and_wrap().test_id("wrap-text")),
+        ))
+        .child(sample(
+            "tail",
+            240.0,
+            row(text(MESSAGE).shrink_and_truncate().test_id("tail-text")),
+        ))
+        .child(sample(
+            "middle",
+            240.0,
+            row(text(PATH)
+                .shrink_and_truncate_middle()
+                .test_id("middle-text")),
+        ))
+        .child(sample(
+            "inspector",
+            260.0,
+            view()
+                .gap(px(8.0))
+                .child(label_value_row("Blocked by", text(MESSAGE)))
+                .child(label_value_row("Workflow", text("Triage")).mono()),
+        ))
+        .child(sample(
+            "settings-wide",
+            600.0,
+            label_value_row("Working directory", text(PATH)).label_width(148.0),
+        ))
+        .child(sample(
+            "settings-narrow",
+            240.0,
+            view()
+                .gap(px(8.0))
+                .child(label_value_row("Working directory", text(PATH)).label_width(148.0))
+                .child(label_value_row("Host", text("build-01")).label_width(148.0)),
+        ))
+        .child(sample(
+            "mono",
+            200.0,
+            view().overflow_hidden().child(
+                mono_block(
+                    view()
+                        .child(view().test_id("mono-hash-line").child(text(HASH)))
+                        .child(
+                            view()
+                                .test_id("mono-short-line")
+                                .bg(rgb(0xE6FFEC))
+                                .child(text("+ lockfileVersion: 9")),
+                        ),
+                )
+                .test_id("mono-block"),
+            ),
+        ))
+}
+
+fn start() -> Headless {
+    let mut config = EngineConfig::new(Root::new::<Samples>(|| ()));
+    config.environment.os = Os::MacOs;
+    config.viewport = Size::new(px(800.0), px(1200.0));
+    config.clock = manual_clock();
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("id:mono-block").unwrap();
+    app
+}
+
+/// Plain `.truncate()` in a row cuts nothing: the text keeps its whole width and runs past its
+/// row. Each helper shrinks the text to the room its row leaves it first, then wraps it, or cuts
+/// it at its end or in its middle.
+#[test]
+fn a_text_in_a_row_shrinks_before_it_wraps_or_is_cut() {
+    let app = start();
+    let layout = Layout::of(app.screen());
+
+    assert!(
+        layout.edges("id:plain-text").right > layout.edges("id:plain").right,
+        "{:?} {:?}",
+        layout.edges("id:plain-text"),
+        layout.edges("id:plain")
+    );
+
+    layout.assert_inside("id:wrap-text", "id:wrap");
+    layout.assert_wraps("id:wrap-text");
+
+    for (text, around) in [("id:tail-text", "id:tail"), ("id:middle-text", "id:middle")] {
+        layout.assert_inside(text, around);
+        assert_eq!(layout.lines(text), 1, "{text}");
+        assert!(layout.edges(text).width() > 100.0, "{text}");
+    }
+    let ellipsis = |selector: &str| {
+        let id = app.screen().id(selector).unwrap();
+        let node = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|node| node.id == id)
+            .unwrap();
+        let text = node.text.unwrap().text;
+        (text.max_lines, text.ellipsize)
+    };
+    assert_eq!(ellipsis("id:tail-text"), (1, EllipsizeMode::Tail));
+    assert_eq!(ellipsis("id:middle-text"), (1, EllipsizeMode::Middle));
+}
+
+/// In an inspector, a label and value row keeps its label on one line and wraps a long value
+/// beside it inside its box, level with the label, and a short value sits at the right edge.
+#[test]
+fn a_label_and_value_row_wraps_its_value_beside_its_label() {
+    let app = start();
+    let layout = Layout::of(app.screen());
+    let inside = |selector: &str| format!("id:inspector >> {selector}");
+    let (label, value) = (
+        inside("text:Blocked by"),
+        inside(&format!("text:{MESSAGE}")),
+    );
+
+    layout.assert_one_line(&label);
+    layout.assert_wraps(&value);
+    layout.assert_inside(&value, "id:inspector");
+    assert!(layout.edges(&value).left >= layout.edges(&label).right);
+    assert_eq!(layout.edges(&value).top, layout.edges(&label).top);
+
+    let (short_label, short) = (inside("text:Workflow"), inside("text:Triage"));
+    layout.assert_one_line(&short);
+    assert!(layout.edges(&short).left > layout.edges(&short_label).right);
+    assert_eq!(
+        layout.edges(&short).right,
+        layout.edges("id:inspector").right
+    );
+    let mono = app.screen().span_style(&inside("text:/^Triage$/")).unwrap();
+    assert!(mono.font_family.is_some());
+}
+
+/// With a label column, the labels line up in a column as wide as asked where the row has room,
+/// and each value starts after it. In a narrow row the column takes a third of the row, but never
+/// less than its label needs to stay on one line, and the value wraps in the rest.
+#[test]
+fn a_label_column_gives_up_room_in_a_narrow_row() {
+    let app = start();
+    let layout = Layout::of(app.screen());
+
+    let wide = |selector: &str| format!("id:settings-wide >> {selector}");
+    let (label, value) = (
+        wide("text:Working directory"),
+        wide(&format!("text:{PATH}")),
+    );
+    assert_eq!(layout.edges(&label).width(), 148.0);
+    assert_eq!(layout.edges(&value).left, layout.edges(&label).left + 158.0);
+    layout.assert_one_line(&value);
+
+    let narrow = |selector: &str| format!("id:settings-narrow >> {selector}");
+    let (label, value) = (
+        narrow("text:Working directory"),
+        narrow(&format!("text:{PATH}")),
+    );
+    layout.assert_one_line(&label);
+    assert!(layout.edges(&label).width() < 148.0);
+    layout.assert_inside(&value, "id:settings-narrow");
+    layout.assert_wraps(&value);
+    assert!(layout.edges(&value).left >= layout.edges(&label).right);
+
+    let short_label = narrow("text:Host");
+    layout.assert_one_line(&short_label);
+    let third = (240.0 - 10.0) / 3.0;
+    assert!(
+        (layout.edges(&short_label).width() - third).abs() < 0.5,
+        "{:?}",
+        layout.edges(&short_label)
+    );
+}
+
+/// A monospace block keeps a line with a long unbroken run on one line, whole, and scrolls
+/// sideways to it, and a short line's background reaches as far as the long line.
+#[test]
+fn a_mono_block_keeps_each_line_whole_and_scrolls_sideways() {
+    let app = start();
+    let layout = Layout::of(app.screen());
+    let hash = format!("text:{HASH}");
+
+    layout.assert_one_line(&hash);
+    layout.assert_inside("id:mono-block", "id:mono");
+    assert!(layout.edges(&hash).right > layout.edges("id:mono-block").right);
+    assert_eq!(
+        layout.edges("id:mono-short-line").right,
+        layout.edges("id:mono-hash-line").right
+    );
+
+    let screen = app.screen();
+    let id = screen.id("id:mono-block").unwrap();
+    let block = screen
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.id == id)
+        .unwrap();
+    let scroll = block.scroll.expect("a scroll view");
+    assert!(scroll.horizontal);
+    let content = scroll.content_size.expect("its content is laid out");
+    assert!(
+        content.width.0 >= layout.edges(&hash).width(),
+        "{content:?}"
+    );
+    assert!(screen.span_style(&hash).unwrap().font_family.is_some());
+}

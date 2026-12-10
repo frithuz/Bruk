@@ -200,6 +200,46 @@ fn a_shell_step_runs_on_its_own_and_gives_back_what_the_steps_after_it_read() {
     assert_eq!(finished(&events), [(3, RunStepStatus::Done)]);
 }
 
+/// A shell step's actor in the run view is one short line of the command it ran, rendered: a
+/// script's first line, or a long line's first 42 characters, as the workflow editor and the
+/// Workflows page show it.
+#[test]
+fn a_shell_steps_actor_is_one_short_line_of_its_rendered_command() {
+    let dir = TempDir::new().unwrap();
+    let request = request(&dir);
+    let actor = |events: &[RunnerEvent]| {
+        events
+            .iter()
+            .find_map(|event| match event {
+                RunnerEvent::StepStarted { actor_badge, .. } => Some(actor_badge.clone()),
+                _ => None,
+            })
+            .expect("the step started")
+    };
+
+    let script = shell_step("check", "Check", "echo {{ inputs.name }}\necho done\n");
+    let (_, _, events) = run_alone(
+        &request,
+        &script,
+        0,
+        None,
+        &inputs(&[("name", "Bruk")]),
+        |_, _| {},
+    );
+    assert_eq!(actor(&events), "Shell · echo Bruk…");
+
+    let long = shell_step(
+        "long",
+        "Long",
+        "true --one --two --three --four --five --six",
+    );
+    let (_, _, events) = run_alone(&request, &long, 0, None, &inputs(&[]), |_, _| {});
+    assert_eq!(
+        actor(&events),
+        "Shell · true --one --two --three --four --five --s…"
+    );
+}
+
 /// A shell step that fails fails the run outside a loop, and inside one gives back how it went for
 /// the loop to judge.
 #[test]

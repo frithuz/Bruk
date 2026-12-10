@@ -15,6 +15,7 @@ use factory_workflows::{
         RunStepStatus, StepAgentInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
         ToolStatusTone,
     },
+    workflows_overview::shell_step_actor,
 };
 
 use super::{
@@ -61,7 +62,7 @@ fn run_shell_step(
         node_path: node_path.clone(),
         step_id: step.id.clone(),
         title: step.name.clone(),
-        actor_badge: format!("Shell · {}", truncate_for_prompt(&rendered_cmd, 42)),
+        actor_badge: shell_step_actor(&rendered_cmd),
         attempt,
         max_attempts,
         agent_info: Box::new(StepAgentInfo {

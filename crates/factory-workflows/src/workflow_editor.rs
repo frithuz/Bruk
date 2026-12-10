@@ -23,7 +23,7 @@ use crate::{
     shell_safety::{ShellStepProblem, workflow_shell_step_problems},
     workflows_overview::{
         WorkflowCasePreview, WorkflowOverviewEntry, WorkflowStepGroup, WorkflowStepPreview,
-        module_step_actor,
+        module_step_actor, shell_step_actor,
     },
 };
 
@@ -1646,7 +1646,7 @@ impl WorkflowEditorDocument {
                 let mut step = palette_step(id, StepTypeKind::ShellCommand);
                 step.name = name.to_owned();
                 step.detail = command.to_owned();
-                step.actor_badge = format!("Shell · {command}");
+                step.actor_badge = shell_step_actor(command);
                 step.read_only = true;
                 step
             };
@@ -2461,12 +2461,7 @@ impl WorkflowEditorDocument {
         {
             step.detail = detail.to_owned();
             if step.kind == StepTypeKind::ShellCommand {
-                let cmd = detail.trim();
-                step.actor_badge = if cmd.is_empty() {
-                    "Shell".to_owned()
-                } else {
-                    format!("Shell · {cmd}")
-                };
+                step.actor_badge = shell_step_actor(detail);
             }
             self.has_unsaved_changes = true;
         }
@@ -3385,27 +3380,20 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
                 read_only: false,
             }
         }
-        WorkflowNodeDef::ShellCommand(step) => {
-            let cmd = step.command.trim();
-            EditorStep {
-                id: step.id.clone(),
-                name: step.name.clone(),
-                kind: StepTypeKind::ShellCommand,
-                actor_badge: if cmd.is_empty() {
-                    "Shell".to_owned()
-                } else {
-                    format!("Shell · {cmd}")
-                },
-                subtitle: None,
-                detail: step.command.clone(),
-                agent_ref: None,
-                composite_ref: None,
-                skills: Vec::new(),
-                mcp: Vec::new(),
-                module_step: None,
-                read_only: !step.writes(),
-            }
-        }
+        WorkflowNodeDef::ShellCommand(step) => EditorStep {
+            id: step.id.clone(),
+            name: step.name.clone(),
+            kind: StepTypeKind::ShellCommand,
+            actor_badge: shell_step_actor(&step.command),
+            subtitle: None,
+            detail: step.command.clone(),
+            agent_ref: None,
+            composite_ref: None,
+            skills: Vec::new(),
+            mcp: Vec::new(),
+            module_step: None,
+            read_only: !step.writes(),
+        },
         WorkflowNodeDef::ApprovalGate(step) => EditorStep {
             id: step.id.clone(),
             name: step.name.clone(),
@@ -4243,6 +4231,40 @@ mod tests {
         };
         assert_eq!(step.command, "printf '%s\\n' \"$PROMPT\"");
         assert_eq!(step.env, env);
+    }
+
+    /// A shell step's card names a long or multi-line command by one short line of it, opened
+    /// and as it's edited, while the step keeps the whole command.
+    #[test]
+    fn a_shell_steps_card_names_its_command_on_one_short_line() {
+        let catalog = BrukCatalog::builtin_only();
+        let script = "set -e\nnpm ci\nnpm test\n";
+        let original = shell_workflow(vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+            id: "run".to_owned(),
+            name: "Run".to_owned(),
+            command: script.to_owned(),
+            env: BTreeMap::new(),
+            on_failure: None,
+            writes: None,
+        })]);
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        let badge =
+            |doc: &WorkflowEditorDocument| doc.find_step("run").unwrap().actor_badge.clone();
+        assert_eq!(badge(&doc), "Shell · set -e…");
+
+        let long = "pnpm exec playwright test --project=chromium --reporter=line --retries=2";
+        doc.update_step_detail("run", long);
+        assert_eq!(
+            badge(&doc),
+            "Shell · pnpm exec playwright test --project=chromi…"
+        );
+        doc.update_step_detail("run", "  ");
+        assert_eq!(badge(&doc), "Shell");
+        doc.update_step_detail("run", script);
+        let WorkflowNodeDef::ShellCommand(step) = &doc.to_workflow_def().nodes[0] else {
+            panic!("run should stay a shell step");
+        };
+        assert_eq!(step.command, script);
     }
 
     /// The editor doesn't show a gate's own choices (BRUK-171), so editing the gate keeps them.

@@ -17,6 +17,11 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
+mod layout;
+// Not every test file reads the layout.
+#[allow(unused_imports)]
+pub use layout::{Edges, Layout};
+
 thread_local! {
     /// The modules the apps this test starts load in place of Bruk's built-in ones, while it holds
     /// the [`ModulesInPlace`] that put them there.

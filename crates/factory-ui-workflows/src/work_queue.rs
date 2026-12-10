@@ -15,7 +15,7 @@ use nsh_core::{LineHeight, prelude::*};
 
 use factory_store as store;
 use factory_ui_common::markdown::untrusted_markdown;
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::label_value_row, palette};
 
 use crate::held_back::{held_back_banner, notice_banner};
 
@@ -1316,49 +1316,23 @@ impl MarkdownPlugin for LineBreaks {
     }
 }
 
+/// An inspector row of `label` and its `value`, which wraps beside the label inside the sidebar
+/// instead of running past its edge (BRUK-201).
 fn metadata_row(
     label: &'static str,
     value: String,
     value_color: AdaptiveColor,
 ) -> impl IntoElement {
-    labeled_row(label, text(value).text_color(value_color))
+    label_value_row(label, text(value)).value_color(value_color)
 }
 
 /// When the selected queued issue starts: when Start Now is pressed, when a run finishes, or at
 /// the next check of the project's issue source (`wq-inspector-starts`).
 fn starts_row() -> impl IntoElement {
-    labeled_row(
+    label_value_row(
         "Starts",
-        text(store::work_queue_starts_label)
-            .test_id("wq-inspector-starts")
-            .text_color(palette::text_primary()),
+        text(store::work_queue_starts_label).test_id("wq-inspector-starts"),
     )
-}
-
-/// An inspector row of `label` on one line at the left and `value` at the right. A value too
-/// long for the room beside the label shrinks to that room and wraps onto more lines inside the
-/// sidebar instead of running past its edge (views don't shrink unless told to), and the label
-/// stays level with its first line (BRUK-201).
-fn labeled_row(label: &'static str, value: Text) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_start()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            text(label)
-                .flex_shrink_0()
-                .text_size(px(12.0))
-                .text_color(palette::text_muted()),
-        )
-        .child(
-            value
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .tabular_nums(),
-        )
 }
 
 fn inspector_actions(

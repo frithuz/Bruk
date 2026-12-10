@@ -79,5 +79,5 @@ pub use workflows_overview::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, WorkflowCasePreview, WorkflowNowTone,
     WorkflowOverviewEntry, WorkflowRecentRun, WorkflowStepGroup, WorkflowStepPreview,
     WorkflowTemplateKind, WorkflowsFilter, WorkflowsOverviewError, WorkflowsSort,
-    module_step_actor, new_workflow_prompt_input,
+    module_step_actor, new_workflow_prompt_input, shell_step_actor,
 };
