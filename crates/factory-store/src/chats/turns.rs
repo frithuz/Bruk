@@ -24,6 +24,7 @@ use crate::chats::{
     CHAT_PRUNING, CHAT_TRANSCRIPT_UNREADABLE, Chats, active_chat_id, chat_registry, chats,
 };
 use crate::dashboard::dashboard;
+use crate::events::{AppEvent, publish};
 use crate::inbox::inbox;
 use crate::inbox::setup::{McpProblemContext, close_notifications, post_mcp_notifications};
 use crate::jobs::forward_to_ui;
@@ -266,6 +267,7 @@ impl Chats {
                     );
                 }
                 self.persist_chat(core, &chat_id);
+                turn_ended(&chat_id, ChatSessionStatus::Failed);
                 Err(message)
             }
         }
@@ -476,6 +478,7 @@ impl Chats {
                     );
                 }
                 self.persist_chat(core, chat_id);
+                turn_ended(chat_id, ChatSessionStatus::Failed);
                 Err(message)
             }
         }
@@ -581,11 +584,19 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
             // Whatever ends the task, the turn's work is done then.
             let _done = TurnWorkDone(Arc::clone(&work));
             // Each burst is on its way to the window until it has been applied (`_landing`).
+            // How the turn said it ended, for a chat deleted while it replied.
+            let mut ended = None;
             while let Some((batch, _landing)) = events.next_batch().await {
                 work.landed(&batch);
-                let finished = batch
+                ended = batch
                     .iter()
-                    .any(|event| matches!(event, ChatEvent::TurnFinished { .. }));
+                    .rev()
+                    .find_map(|event| match event {
+                        ChatEvent::TurnFinished { status, .. } => Some(*status),
+                        _ => None,
+                    })
+                    .or(ended);
+                let finished = ended.is_some();
                 let persist = finished
                     || batch
                         .iter()
@@ -779,14 +790,37 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                     reg.work.remove(&chat_id);
                 }
             }
-            core().with_untracked(|core| {
-                chats().update(|chats| {
-                    chats.settle_ended_chat_turn(core, &chat_id, current_unix_seconds())
-                })
-            });
+            turn_over(&chat_id, ended);
             // Messages sent while it replied that the agent didn't take mid-turn: the next turn.
             send_messages_left_for_next_turn(&chat_id, control.take_messages());
         });
+    });
+}
+
+/// Settles chat `chat_id` once its turn's task is over, its end applied: one deleted while it
+/// replied goes for good, and one the turn left running fails. Then it says the turn ended
+/// ([`turn_ended`]), leaving the chat as it is now, or as `finished` said for a chat that has gone.
+/// On the UI thread.
+pub(crate) fn turn_over(chat_id: &str, finished: Option<ChatSessionStatus>) {
+    let mut left = None;
+    core().with_untracked(|core| {
+        chats().update(|chats| {
+            chats.settle_ended_chat_turn(core, chat_id, current_unix_seconds());
+            left = chats.chat_sessions.get(chat_id).map(|chat| chat.status);
+        })
+    });
+    turn_ended(
+        chat_id,
+        left.or(finished).unwrap_or(ChatSessionStatus::Failed),
+    );
+}
+
+/// Says a turn of chat `chat_id` ended, leaving it `status`, to this Bruk's subscribers
+/// ([`AppEvent::ChatTurnEnded`]). On the UI thread, once the turn's end has been applied.
+fn turn_ended(chat_id: &str, status: ChatSessionStatus) {
+    publish(AppEvent::ChatTurnEnded {
+        chat_id: chat_id.to_owned(),
+        status,
     });
 }
 
@@ -879,6 +913,7 @@ pub fn stop_active_chat() {
                         current_unix_seconds(),
                     );
                     chats.persist_chat(core, &id);
+                    turn_ended(&id, ChatSessionStatus::Stopped);
                 }
             })
         }),

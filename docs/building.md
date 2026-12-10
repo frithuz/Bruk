@@ -140,6 +140,18 @@ in `factory_store::wait_outside`, which parks the work that made the call; where
 host held starting, which the jobs waiting on it keep busy), the test acts with the `_now` steps.
 A test reads what the app saved only once it is idle, its runs' histories and chats included.
 
+Each Bruk also says what it applied as it lands, as an `AppEvent` (see
+[Architecture](architecture.md#app-events)): a run saved as it ended, the module host started and
+its agents named, an agent's check landed, a label changed on an issue, a chat turn's end, settings
+saved, a module's view drawn. `wait_for_event` in `tests/common` waits for one, an event that came
+already counting, then lets the engine finish the change it came with, so the test's copy of the
+screen shows it; `wait_for_run_saved` waits for a run's. Wait for an event where the screen shows
+the work's end before it's done, or doesn't show it at all: a stopped run's row reads Stopped before
+the run is saved, and an agent's check, a label taken off an issue or a module host starting may
+change nothing on screen. Wait for something on screen where that is what the test checks: a
+banner, a status line, the text of a view. A test doesn't read the database or a fake's log to learn
+that work an event names ended; it waits for the event, and reads them after it for what they hold.
+
 Workflow steps, chats and app flows are also tested end to end against Bruk's own agent module
 crates, loaded into a real module host with the fake ACP agent standing in for the agents they
 install: `factory_modules::testing`, behind `factory-modules`' `testing` feature, which the

@@ -20,6 +20,7 @@ use nsh_testing::Headless;
 mod app;
 mod layout;
 pub use app::App;
+pub use factory_store::AppEvent;
 // Not every test file reads the layout.
 #[allow(unused_imports)]
 pub use layout::{Edges, Layout, text_reading};
@@ -56,40 +57,79 @@ pub fn use_modules(modules: Vec<Arc<dyn Module>>) -> ModulesInPlace {
 /// app starts (a UI set's setup), so the apps other tests start meanwhile keep theirs.
 ///
 /// It also has the app hand over its Bruk's account of its work in flight, for its steps to wait
-/// on: see [`bruk_app`].
-fn load_test_modules(config: &mut EngineConfig) -> WorkHandedOver {
+/// on, and a feed of its events, for [`wait_for_event`]: see [`bruk_app`].
+fn load_test_modules(config: &mut EngineConfig) -> BrukHandedOver {
     let modules = MODULES
         .with(|in_place| in_place.borrow().clone())
         .unwrap_or_else(factory_store::offline_builtin_modules);
     let mut modules_in_place = Registry::new();
     modules_in_place.setup(move || factory_store::replace_builtin_modules(modules.clone()));
     config.ui_sets.push(modules_in_place);
-    hand_over_work_in_flight(config)
+    hand_over_bruk(config)
 }
 
-/// Where the app a start helper starts hands over its Bruk's account of its work in flight.
-pub struct WorkHandedOver(mpsc::Receiver<factory_store::WorkInFlight>);
+/// Where the app a start helper starts hands over its Bruk's account of its work in flight, and a
+/// feed of its Bruk's events.
+pub struct BrukHandedOver(mpsc::Receiver<(factory_store::WorkInFlight, factory_store::EventFeed)>);
 
-/// Has the app `config` starts hand over its Bruk's account of its work in flight, which its
-/// engine reads in its own Bruk as the app starts (a UI set's setup).
-fn hand_over_work_in_flight(config: &mut EngineConfig) -> WorkHandedOver {
+/// Has the app `config` starts hand over its Bruk's account of its work in flight, and a feed of
+/// its events, which its engine makes in its own Bruk as the app starts (a UI set's setup): before
+/// anything has happened, so the feed hears every event the app publishes.
+fn hand_over_bruk(config: &mut EngineConfig) -> BrukHandedOver {
     let (sent, handed_over) = mpsc::channel();
     let mut handing_over = Registry::new();
     handing_over.setup(move || {
-        let _ = sent.send(factory_store::work_in_flight());
+        let _ = sent.send((
+            factory_store::work_in_flight(),
+            factory_store::app_events().feed(),
+        ));
     });
     config.ui_sets.push(handing_over);
-    WorkHandedOver(handed_over)
+    BrukHandedOver(handed_over)
 }
 
-/// The app `app` runs, whose Bruk handed over its account of its work in flight to `work`, for
-/// its steps to wait on ([`App::wait_until_idle`]).
-fn bruk_app(app: Headless, work: WorkHandedOver) -> App {
-    let work = work
+/// The app `app` runs, whose Bruk handed over to `bruk` its account of its work in flight, for its
+/// steps to wait on ([`App::wait_until_idle`]), and a feed of its events ([`wait_for_event`]).
+fn bruk_app(app: Headless, bruk: BrukHandedOver) -> App {
+    let (work, events) = bruk
         .0
         .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("the app hands over its Bruk's work in flight as it starts");
-    App::with_work(app, work)
+        .expect("the app hands over its Bruk's work in flight and events as it starts");
+    App::of_bruk(app, work, events)
+}
+
+/// Waits for the app to publish an event `matches` takes, one that came already counting, then for
+/// the engine to finish the change it came with, so what it changed is on the test's copy of the
+/// screen: [`App::wait_for_event`]. Gives the event, and fails the test, saying what came instead,
+/// when none does within 10 s.
+///
+/// Wait for an event where what the test waits for is work whose end the screen shows before it is
+/// done, or doesn't show at all: a run saved as it ended, an agent's check landing, a label changed
+/// on an issue, the module host starting. Wait for the screen where it is what the test checks.
+pub fn wait_for_event(app: &mut App, matches: impl FnMut(&AppEvent) -> bool) -> AppEvent {
+    app.wait_for_event(matches)
+        .unwrap_or_else(|failure| panic!("{failure}"))
+}
+
+/// Waits for the app to save run #`number` as `status` ([`AppEvent::RunSaved`]), as it does once
+/// the run's end has landed, and for what that changed to be drawn ([`wait_for_event`]). Gives the
+/// run's id.
+pub fn wait_for_run_saved(
+    app: &mut App,
+    number: u32,
+    status: factory_core::RunExecutionState,
+) -> String {
+    let saved = wait_for_event(app, |event| {
+        matches!(
+            event,
+            AppEvent::RunSaved { number: saved, status: saved_as, .. }
+                if *saved == number && *saved_as == status
+        )
+    });
+    let AppEvent::RunSaved { run_id, .. } = saved else {
+        unreachable!("the wait takes only a run saved");
+    };
+    run_id
 }
 
 /// Looks for the relay's flag once, as the app's native module does first thing in the `main`
@@ -141,7 +181,7 @@ pub fn start_with_db_watching_panics(db_path: PathBuf) -> (App, EnginePanics) {
     (app, panics)
 }
 
-fn db_config(db_path: PathBuf, path_env: OsString) -> (EngineConfig, WorkHandedOver) {
+fn db_config(db_path: PathBuf, path_env: OsString) -> (EngineConfig, BrukHandedOver) {
     look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
         db_path, path_env,
@@ -175,10 +215,10 @@ thread_local! {
 }
 
 impl EnginePanics {
-    /// Starts `config`'s app, which hands over its Bruk's work in flight to `work`, recording the
-    /// panics on its engine thread. The apps other tests start meanwhile have engine threads of
-    /// their own, whose panics it leaves out.
-    pub fn start(config: EngineConfig, work: WorkHandedOver) -> (App, EnginePanics) {
+    /// Starts `config`'s app, which hands over its Bruk's work in flight and events to `bruk`,
+    /// recording the panics on its engine thread. The apps other tests start meanwhile have engine
+    /// threads of their own, whose panics it leaves out.
+    pub fn start(config: EngineConfig, bruk: BrukHandedOver) -> (App, EnginePanics) {
         static HOOK: Once = Once::new();
         HOOK.call_once(|| {
             let previous = std::panic::take_hook();
@@ -199,7 +239,7 @@ impl EnginePanics {
             ApproxTextEngine
         })
         .unwrap();
-        (bruk_app(app, work), panics)
+        (bruk_app(app, bruk), panics)
     }
 
     /// The panics so far, as Rust prints them.

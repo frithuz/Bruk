@@ -139,16 +139,18 @@ fn stop_runs_for_quit() -> usize {
     };
     ended
         .iter()
-        .filter(|(record, _)| match db.save_workflow_run(record) {
-            Ok(()) => true,
-            Err(err) => {
-                log::error!(
-                    target: "bruk::storage",
-                    "db.save_workflow_run_failed run_id={} err={err}",
-                    record.id
-                );
-                false
-            }
-        })
+        .filter(
+            |(record, _)| match crate::runs::save_run_record(&db, record) {
+                Ok(()) => true,
+                Err(err) => {
+                    log::error!(
+                        target: "bruk::storage",
+                        "db.save_workflow_run_failed run_id={} err={err}",
+                        record.id
+                    );
+                    false
+                }
+            },
+        )
         .count()
 }

@@ -55,6 +55,7 @@ use nsh_core::prelude::*;
 use serde_json::Value;
 
 use crate::{
+    events::{AppEvent, publish},
     host::{SettingsSaves, module_host_slot, when_module_host_ready},
     in_flight::{Activity, work_in_flight},
     jobs::{
@@ -798,7 +799,9 @@ fn model_options(models: &[SelectChoice]) -> Vec<ClaudeModelOption> {
 /// Keeps what a check found in Preferences, for the agent's row and the next launch, and puts the
 /// models and effort levels the module listed, as the agent's sessions offer them, in the agent's
 /// pickers, which Validate and running steps check subagents' models against too (BRUK-138). It
-/// is saved, the lists with it, when it changed, and after every check the user asked for.
+/// is saved, the lists with it, when it changed, and after every check the user asked for. Then it
+/// says the check landed to this Bruk's subscribers ([`AppEvent::AgentCheckLanded`]), whether it
+/// changed anything or not.
 fn record_check(
     provider: &AgentProviderId,
     check: AgentModuleCheck,
@@ -824,7 +827,12 @@ fn record_check(
                 account.is_some_and(|account| &account.available_efforts != efforts)
             })
     });
+    let landed = AppEvent::AgentCheckLanded {
+        agent: provider.clone(),
+        status: check.clone(),
+    };
     if !differs && !explicit {
+        publish(landed);
         return;
     }
     batch(|| {
@@ -845,6 +853,7 @@ fn record_check(
             })
         })
     });
+    publish(landed);
 }
 
 fn reload_schema(provider: &AgentProviderId) {
@@ -1985,6 +1994,7 @@ pub(crate) fn refresh_module_agents() {
             agents.update(|agents| *agents = read);
         }
         agent_names_changed();
+        publish(AppEvent::AgentsNamed);
     });
 }
 
@@ -1996,12 +2006,20 @@ pub(crate) fn refresh_module_agents_once_modules_start() {
         move || slot.wait(HOST_START_LIMIT, &|| false).is_ok(),
         |started| {
             if started == Ok(true) {
-                // What Reset Settings left for the modules to forget goes as they load.
-                forget_pending_agent_secrets();
-                refresh_module_agents();
+                modules_started();
             }
         },
     );
+}
+
+/// What the window does once the module host has started: it says so to this Bruk's subscribers
+/// ([`AppEvent::ModuleHostStarted`]), has the modules forget what Reset Settings left them to,
+/// and reads what the host says of the agents' modules and their names. On the UI thread.
+pub(crate) fn modules_started() {
+    publish(AppEvent::ModuleHostStarted);
+    // What Reset Settings left for the modules to forget goes as they load.
+    forget_pending_agent_secrets();
+    refresh_module_agents();
 }
 
 /// The version of the names modules give their agents ([`factory_types::agent_names_version`])
@@ -2084,6 +2102,44 @@ mod tests {
     use nsh_core::element::Runtime;
 
     use super::*;
+
+    /// Each check that lands says so to the Bruk's subscribers, with what it found, whether it
+    /// changed the agent's last check or not (BRUK-255).
+    #[test]
+    fn an_agent_check_landed_says_what_it_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let state = crate::tests::state_for(&temp.path().join("factory.db"));
+        crate::state::update_app_state(|s| s.set(state));
+        let feed = crate::app_events().feed();
+        let claude = AgentProviderId::from_static("claude");
+        let ready = AgentModuleCheck::Ready {
+            version: "2.1.0".to_owned(),
+            account: Some("me@example.com".to_owned()),
+            plan: None,
+        };
+        record_check(&claude, ready.clone(), Offered::default(), false);
+        // The same again changes nothing, and still landed.
+        record_check(&claude, ready.clone(), Offered::default(), false);
+        let landed = AppEvent::AgentCheckLanded {
+            agent: claude.clone(),
+            status: ready.clone(),
+        };
+        // The first was saved, as it changed the agent's last check.
+        assert_eq!(
+            feed.heard(),
+            [AppEvent::SettingsSaved, landed.clone(), landed]
+        );
+        assert_eq!(
+            core().with_untracked(|core| core
+                .preferences
+                .agent_modules
+                .last_check("claude")
+                .cloned()),
+            Some(ready)
+        );
+    }
 
     #[test]
     fn the_agents_on_offer_come_from_the_modules_manifests() {

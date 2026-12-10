@@ -13,12 +13,31 @@ pub(crate) mod spawn;
 pub(crate) mod view;
 pub(crate) mod work;
 
+use factory_storage::{PersistedWorkflowRun, ProjectDatabase, StorageError};
+
+use crate::events::{AppEvent, publish};
 use crate::jobs::run_in_background;
 use crate::project_settings::project_settings;
 use crate::runs::cleanup::{RunFolderSweep, sweep_run_folders};
 use crate::runs::registry::runner_registry;
 use crate::secrets::secrets;
 use crate::state::core;
+
+/// Saves `run`'s record in `db`, as the status its view was left in, and says so to this Bruk's
+/// subscribers ([`AppEvent::RunSaved`]). On the UI thread, where a run's record is saved: as its end
+/// lands, as Stop Run ends it while it's held, and as Bruk quits during it.
+pub(crate) fn save_run_record(
+    db: &ProjectDatabase,
+    run: &PersistedWorkflowRun,
+) -> Result<(), StorageError> {
+    db.save_workflow_run(run)?;
+    publish(AppEvent::RunSaved {
+        run_id: run.id.clone(),
+        number: run.run_number,
+        status: run.status,
+    });
+    Ok(())
+}
 
 /// Deletes the run folders in the Bruk folder's `runs/` older than Settings › Advanced › Log
 /// retention, on a background thread at startup. A folder whose worktree has to stay (see

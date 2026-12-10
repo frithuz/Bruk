@@ -1334,7 +1334,7 @@ fn end_held_run(
         }
         if let Some(db) = s.core.db.as_ref()
             && let Ok(db) = db.lock()
-            && let Err(err) = db.save_workflow_run(&saved)
+            && let Err(err) = crate::runs::save_run_record(&db, &saved)
         {
             log::error!(
                 target: "bruk::storage",

@@ -20,6 +20,10 @@ const DRAWS: usize = 8;
 /// How long [`App::poll_until`] waits for the app to draw something between looks.
 const LOOK: Duration = Duration::from_millis(10);
 
+/// How long [`App::wait_for_event`] waits for an event, as long as the tests wait for anything to
+/// show.
+const EVENT_WAIT: Duration = Duration::from_secs(10);
+
 /// The app a UI test drives, which the start helpers give: [`Headless`], whose steps that act on a
 /// view (`press`, `press_key`, `type_text` and the rest) first wait for the app to be idle and for
 /// what its work changed to be drawn ([`App::wait_until_idle`]), then act.
@@ -48,6 +52,8 @@ pub struct App {
     app: Headless,
     /// The app's Bruk's account of its work in flight, for an app that runs one.
     work: Option<factory_store::WorkInFlight>,
+    /// The events the app's Bruk published since it started, for an app that runs one.
+    events: Option<factory_store::EventFeed>,
     /// Whether the steps wait for the app to be idle before they act: all but those inside
     /// [`App::act_now`].
     waiting: bool,
@@ -138,18 +144,51 @@ impl App {
         Self {
             app,
             work: None,
+            events: None,
             waiting: true,
             acted: None,
         }
     }
 
     /// The app `app` runs, whose Bruk keeps `work`, its account of its work in flight, which its
-    /// steps wait on.
-    pub fn with_work(app: Headless, work: factory_store::WorkInFlight) -> Self {
+    /// steps wait on, and publishes the events `events` heard from its start.
+    pub fn of_bruk(
+        app: Headless,
+        work: factory_store::WorkInFlight,
+        events: factory_store::EventFeed,
+    ) -> Self {
         Self {
             work: Some(work),
+            events: Some(events),
             ..Self::new(app)
         }
+    }
+
+    /// The events the app's Bruk published since it started.
+    pub fn events(&self) -> &factory_store::EventFeed {
+        self.events
+            .as_ref()
+            .expect("the app runs a Bruk, which publishes its events")
+    }
+
+    /// Waits for the app's Bruk to publish an event `matches` takes, one that came already
+    /// counting, and gives it; then lets the engine finish the change it came with, so what that
+    /// changed is on the test's copy of the screen. An event is published on the UI thread during
+    /// the change it names, so one settle is enough. The wait takes the event: the next wait for the
+    /// same event waits for another ([`factory_store::EventFeed::wait_for`]).
+    ///
+    /// Fails once 10 s have passed without one, saying what came instead, and when the last step
+    /// went to a view that has gone ([`App::explained`]).
+    pub fn wait_for_event(
+        &mut self,
+        matches: impl FnMut(&factory_store::AppEvent) -> bool,
+    ) -> Result<factory_store::AppEvent, String> {
+        let event = self
+            .events()
+            .wait_for(EVENT_WAIT, matches)
+            .map_err(|none| self.explained(none.to_string()))?;
+        self.app.settle();
+        Ok(event)
     }
 
     /// The app's Bruk's account of its work in flight.

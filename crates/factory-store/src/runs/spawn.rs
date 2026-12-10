@@ -1222,7 +1222,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         if record_is_ours
                             && let Some(db_arc) = s.core.db.as_ref()
                             && let Ok(db) = db_arc.lock()
-                            && let Err(err) = db.save_workflow_run(&persisted)
+                            && let Err(err) = crate::runs::save_run_record(&db, &persisted)
                         {
                             log::error!(
                                 target: "bruk::storage",

@@ -280,8 +280,9 @@ fn lists_the_projects_runs_and_opens_any_of_them() {
 ///
 /// A run stopped from the page shows as stopped at once, but it ends a moment later, once its
 /// step's command is gone: only then is it saved, the status line says how it ended, and the page
-/// draws its workflows again. Each step waits for that (BRUK-254), so a press on Run… or Start
-/// never lands on a button that has just gone.
+/// draws its workflows again. The test waits for each run to be saved as it ended (BRUK-255), and
+/// each step for the app to be idle (BRUK-254), so a press on Run… or Start never lands on a button
+/// that has just gone.
 #[test]
 fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
     let temp = TempDir::new().unwrap();
@@ -300,7 +301,7 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
             ),
         ],
     );
-    let mut app = start_with_db(db_path.clone());
+    let mut app = start_with_db(db_path);
     register_project(&mut app, "payments", &payments);
     app.press("role:button[Open Workspace]").unwrap();
     app.wait_for("id:workspace-inspector-empty").unwrap();
@@ -314,13 +315,13 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
     app.wait_for("Step 1 of 1 \u{b7} Wait \u{b7} Running")
         .unwrap();
     app.press("id:workspace-inspector-stop").unwrap();
-    app.wait_for("id:workspace-run-row-1 >> text:Stopped")
-        .unwrap();
-    app.wait_for_gone(
-        "id:workspace-inspector-stop",
-        std::time::Duration::from_secs(10),
-    )
-    .unwrap();
+    wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Stopped);
+    assert!(
+        app.screen()
+            .matches("id:workspace-run-row-1 >> text:Stopped")
+            .unwrap()
+    );
+    assert!(!app.screen().matches("id:workspace-inspector-stop").unwrap());
 
     // Run › Stop stops the run selected.
     run_from_workspace(&mut app, "slow", "Started run #2 (Slow)");
@@ -329,8 +330,12 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
     app.wait_for("Run #2 \u{b7} Slow").unwrap();
     app.wait_for("id:workspace-inspector-stop").unwrap();
     app.press_key("mod+shift+.").unwrap();
-    app.wait_for("id:workspace-run-row-2 >> text:Stopped")
-        .unwrap();
+    wait_for_run_saved(&mut app, 2, factory_core::RunExecutionState::Stopped);
+    assert!(
+        app.screen()
+            .matches("id:workspace-run-row-2 >> text:Stopped")
+            .unwrap()
+    );
 
     // A run at its gate says so, and Review in Inbox opens its Inbox item.
     run_from_workspace(&mut app, "gate", "id:wf-approve-gate-btn");
@@ -347,31 +352,16 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
     app.press("id:sidebar-project-1").unwrap();
     app.wait_for("Run #3 \u{b7} Gate").unwrap();
     app.press_key("mod+enter").unwrap();
-    app.wait_for("id:workspace-run-row-3 >> text:Done").unwrap();
+    wait_for_run_saved(&mut app, 3, factory_core::RunExecutionState::Succeeded);
+    assert!(
+        app.screen()
+            .matches("id:workspace-run-row-3 >> text:Done")
+            .unwrap()
+    );
     assert!(
         !app.screen()
             .matches("id:workspace-inspector-waiting")
             .unwrap()
-    );
-
-    // Each run was saved as it ended.
-    app.wait_until_idle().unwrap();
-    let mut saved: Vec<(u32, factory_core::RunExecutionState)> =
-        factory_core::ProjectDatabase::open(&db_path)
-            .unwrap()
-            .list_all_workflow_runs()
-            .unwrap()
-            .into_iter()
-            .map(|run| (run.run_number, run.status))
-            .collect();
-    saved.sort_by_key(|(number, _)| *number);
-    assert_eq!(
-        saved,
-        [
-            (1, factory_core::RunExecutionState::Stopped),
-            (2, factory_core::RunExecutionState::Stopped),
-            (3, factory_core::RunExecutionState::Succeeded),
-        ]
     );
 }
 

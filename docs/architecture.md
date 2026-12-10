@@ -362,6 +362,20 @@ started for the work carries it along (the module host's status check does), and
 `WorkInFlight::wait_until_idle` waits until nothing is busy, or says what still was when its time
 ran out. The UI tests wait for it before each step ([Building](building.md#tests)).
 
+## App events
+
+Each Bruk says what it applied as an `AppEvent` (`factory-store/src/events.rs`, BRUK-255), to
+any number of subscribers (`app_events`, one of the Bruk's nsh globals, as its work in flight is):
+a run's record saved with the status `RunExecutionState::after` left it in, the module host
+started, the names modules give their agents kept, an agent's check landed, an issue's label changed
+through its source, a chat turn's end applied, Preferences saved, a module's view drawn. It is the
+store's account of what it applied, not the runner's: what a run reported is its `RunnerEvent`s and
+its saved history. Each event is published on the UI thread during the change it names, so a
+subscriber off that thread that has it needs only the engine to finish what it was running for the
+window to show the change. Subscribers are called in the middle of that change, so they only keep
+or pass on what they are given. The UI tests wait on them through an `EventFeed`, which keeps each
+event from the moment the app starts ([Building](building.md#tests)).
+
 ## Boundaries
 
 - `factory-module-api` depends on no other `factory-*` crate.

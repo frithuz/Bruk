@@ -21,8 +21,9 @@ use nsh_core::prelude::*;
 
 use crate::{
     commands::{call_context, command_context, selected_step},
+    events::{AppEvent, publish},
     host::module_host_slot,
-    jobs::{ThreadChannelTx, run_in_background, thread_channel},
+    jobs::{ThreadChannelTx, WorkerPanicked, run_in_background, thread_channel},
     shell::set_status_message,
     workspace_read::capture_window,
 };
@@ -160,24 +161,39 @@ pub fn redraw_module_view(module: &str, view: &str) {
     run_in_background(
         "drawing a module's view",
         move || host.render_view(module_id.as_str(), request),
-        move |answer| {
-            state().update(|s| {
-                let slot = s.slots.entry(reference).or_default();
-                if slot.generation != generation {
-                    return;
-                }
-                slot.loading = false;
-                match answer {
-                    Ok(Ok(document)) => {
-                        slot.document = Some(document);
-                        slot.error = None;
-                    }
-                    Ok(Err(err)) => slot.error = Some(err.to_string()),
-                    Err(panicked) => slot.error = Some(panicked.to_string()),
-                }
-            });
-        },
+        move |answer| view_drawn(reference, generation, answer),
     );
+}
+
+/// What a module drew of its view `reference` (`<module id>/<view id>`), for drawing
+/// `generation`, landed: the view shows it, or why it couldn't draw it, and says so to this Bruk's
+/// subscribers ([`AppEvent::ModuleViewDrawn`]). Unless the view was asked to draw again since,
+/// which leaves it to the newer drawing. On the UI thread.
+pub(crate) fn view_drawn<E: std::fmt::Display>(
+    reference: String,
+    generation: u64,
+    answer: Result<Result<ViewDocument, E>, WorkerPanicked>,
+) {
+    let mut drawn = false;
+    state().update(|s| {
+        let slot = s.slots.entry(reference.clone()).or_default();
+        if slot.generation != generation {
+            return;
+        }
+        slot.loading = false;
+        match answer {
+            Ok(Ok(document)) => {
+                slot.document = Some(document);
+                slot.error = None;
+            }
+            Ok(Err(err)) => slot.error = Some(err.to_string()),
+            Err(panicked) => slot.error = Some(panicked.to_string()),
+        }
+        drawn = true;
+    });
+    if drawn {
+        publish(AppEvent::ModuleViewDrawn { view: reference });
+    }
 }
 
 /// Draws again every module view the window shows now.
@@ -234,8 +250,9 @@ pub fn use_module_view_control(module: &str, view: &str, action_id: &str, value:
         move || host.view_action(module_id.as_str(), &shown, action),
         move |answer| {
             let mut message = None;
+            let mut drawn = false;
             state().update(|s| {
-                let slot = s.slots.entry(reference).or_default();
+                let slot = s.slots.entry(reference.clone()).or_default();
                 slot.action_running = None;
                 let current = slot.generation == generation;
                 match answer {
@@ -243,6 +260,7 @@ pub fn use_module_view_control(module: &str, view: &str, action_id: &str, value:
                         if current && let Some(document) = outcome.document {
                             slot.document = Some(document);
                             slot.error = None;
+                            drawn = true;
                         }
                         message = outcome.message.filter(|m| !m.trim().is_empty());
                     }
@@ -252,6 +270,10 @@ pub fn use_module_view_control(module: &str, view: &str, action_id: &str, value:
             });
             if let Some(message) = message {
                 set_status_message(message);
+            }
+            // The module drew the view again as it answered the control.
+            if drawn {
+                publish(AppEvent::ModuleViewDrawn { view: reference });
             }
         },
     );

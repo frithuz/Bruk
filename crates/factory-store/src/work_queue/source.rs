@@ -7,6 +7,7 @@ use factory_modules::{HOST_START_LIMIT, HostError, ModuleHostSlot};
 use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
 
+use crate::events::{AppEvent, publish};
 use crate::host::module_host_slot;
 use crate::issue_sources::{host_error, issue_project, issue_source_unavailable};
 use crate::jobs::{flatten_worker_result, run_in_background};
@@ -58,6 +59,7 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
         )
     });
     let slot = module_host_slot();
+    let project_name = project_name.to_owned();
     run_in_background(
         "updating an issue's working label",
         move || {
@@ -79,16 +81,44 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
             })
         },
         move |result| {
-            if let Err(err) = flatten_worker_result(result) {
-                let verb = if add { "add" } else { "remove" };
-                shell().update(|shell| {
-                    shell.status_message = Some(format!(
-                        "Could not {verb} '{AGENT_WORKING_LABEL}' label on {issue}: {err}"
-                    ));
-                });
-            }
+            working_label_updated(
+                &project_name,
+                issue_number,
+                &issue,
+                add,
+                flatten_worker_result(result),
+            );
         },
     );
+}
+
+/// The call to project `project_name`'s issue source that added the working label to issue
+/// `issue_number` (`issue`, as the project refers to it) or removed it returned `result`: it
+/// says so to this Bruk's subscribers ([`AppEvent::IssueLabelChanged`]), or why it didn't on the
+/// status line. On the UI thread.
+pub(crate) fn working_label_updated(
+    project_name: &str,
+    issue_number: u32,
+    issue: &str,
+    add: bool,
+    result: Result<(), String>,
+) {
+    match result {
+        Ok(()) => publish(AppEvent::IssueLabelChanged {
+            project: project_name.to_owned(),
+            issue: issue_number,
+            label: AGENT_WORKING_LABEL.to_owned(),
+            added: add,
+        }),
+        Err(err) => {
+            let verb = if add { "add" } else { "remove" };
+            shell().update(|shell| {
+                shell.status_message = Some(format!(
+                    "Could not {verb} '{AGENT_WORKING_LABEL}' label on {issue}: {err}"
+                ));
+            });
+        }
+    }
 }
 
 pub fn sync_work_queue() {

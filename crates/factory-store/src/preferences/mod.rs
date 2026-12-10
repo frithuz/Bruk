@@ -13,6 +13,7 @@ use factory_types::{AgentProviderId, AppearanceSettings, ProviderLabel, expand_t
 use nsh_core::prelude::*;
 
 use crate::agent_pages::refresh_agent_module_status;
+use crate::events::{AppEvent, publish};
 use crate::host::{check_agents_async, module_host_slot};
 use crate::preferences::appearance::apply_appearance_settings;
 use crate::secrets::keychain::delete_secrets_in_background;
@@ -37,6 +38,8 @@ pub(crate) fn preferences_window() -> Signal<PreferencesWindow> {
 }
 
 impl Core {
+    /// Saves Preferences in the database, and says so to this Bruk's subscribers
+    /// ([`AppEvent::SettingsSaved`]), or shows why it couldn't.
     pub(crate) fn persist_preferences(
         &mut self,
         prefs_window: &mut PreferencesWindow,
@@ -59,14 +62,23 @@ impl Core {
             self.preferences.clone()
         };
 
+        let mut saved = false;
         if let Some(db_arc) = self.db.as_ref()
             && let Ok(db) = db_arc.lock()
-            && let Err(err) = db.save_preferences(&to_save)
         {
-            log::error!(target: "bruk::storage", "db.save_preferences_failed err={err}");
-            prefs_window.preferences_error = Some(format!("Could not save preferences: {err}"));
+            match db.save_preferences(&to_save) {
+                Ok(()) => saved = true,
+                Err(err) => {
+                    log::error!(target: "bruk::storage", "db.save_preferences_failed err={err}");
+                    prefs_window.preferences_error =
+                        Some(format!("Could not save preferences: {err}"));
+                }
+            }
         }
         secrets.refresh_secrets_state(self);
+        if saved {
+            publish(AppEvent::SettingsSaved);
+        }
     }
 }
 

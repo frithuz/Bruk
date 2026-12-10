@@ -170,13 +170,19 @@ const COVERAGE_CARD: &str = "id:module-view-acme-insights-coverage";
 const COST_CARD: &str = "id:module-view-acme-insights-cost";
 const GATE_CARD: &str = "id:module-view-acme-insights-gate";
 
-/// Opens run #42 of Release prep, and waits for the module views it shows to be drawn. Each view
-/// a module draws on a worker thread draws the run's canvas again when it lands, step cards and
-/// tabs included, so what the test reads of the run next stays as it reads it.
+/// Opens run #42 of Release prep, and waits for the module view it shows to be drawn: the Agent
+/// cost panel, for its selected step, an agent task (BRUK-255). Each view a module draws on a
+/// worker thread draws the run's canvas again when it lands, step cards and tabs included, so what
+/// the test reads of the run next stays as it reads it.
 fn open_release_prep_run(app: &mut App) {
     app.press("id:sidebar-workflow-1-release-prep").unwrap();
     app.wait_for("api-gateway · Run #42").unwrap();
-    app.wait_until_idle().unwrap();
+    wait_for_event(app, |event| {
+        *event
+            == AppEvent::ModuleViewDrawn {
+                view: "acme.insights/cost".to_owned(),
+            }
+    });
 }
 
 /// A wait that fails just after a press whose view the app drew again as it went says so, naming
@@ -619,10 +625,14 @@ fn a_module_view_stays_inside_the_sidebar_in_its_normal_and_compact_widths() {
         db.save_preferences(&prefs).unwrap();
         drop(db);
         let mut app = start_with_demo_db(db_path);
-        open_release_prep_run(&mut app);
+        // On a run's page, which shows no view of the Review Radar's but its section.
+        app.press("id:sidebar-workflow-1-release-prep").unwrap();
+        app.wait_for("api-gateway · Run #42").unwrap();
         let in_section = |text: &str| format!("{RADAR_SECTION} >> text:{text}");
         app.wait_for_within(&in_section(BUTTON_LABEL), Duration::from_secs(10))
             .unwrap();
+        // Opening the run draws the section's view again: the layout is read once it has landed.
+        app.wait_until_idle().unwrap();
         let layout = Layout::of(app.screen());
         let sidebar = "id:sidebar";
         assert_eq!(layout.edges(sidebar).width(), width, "compact: {compact}");

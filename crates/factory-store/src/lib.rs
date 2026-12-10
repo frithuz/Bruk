@@ -11,6 +11,7 @@ mod commands;
 mod dashboard;
 mod database_move;
 mod demo;
+mod events;
 mod github_auth;
 mod home;
 mod host;
@@ -109,6 +110,7 @@ pub use database_move::{
     confirm_database_cloned, confirm_database_moved, delete_legacy_databases_now,
 };
 pub use demo::{demo_mode, set_demo_mode, toggle_demo_mode};
+pub use events::{AppEvent, AppEvents, EventFeed, NoEvent, Subscription, app_events};
 /// The built-in modules that reach nothing until asked to (GitHub Issues), which isolated tests
 /// load in place of every built-in module.
 pub use factory_modules::offline_builtin_modules;

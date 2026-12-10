@@ -4650,7 +4650,7 @@ steps:
 
 /// Run `run_number` of web's workflow Fix in `project`, as SQLite saves it once it ended
 /// `status`, having started at `started_at` and taken 1:12.
-fn ended_fix_run(
+pub(crate) fn ended_fix_run(
     id: &str,
     project: &Project,
     run_number: u32,

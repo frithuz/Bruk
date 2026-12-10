@@ -1200,6 +1200,18 @@ fn wait_until(app: &mut App, what: &str, mut done: impl FnMut() -> bool) {
     app.poll_until(what, WAIT, |_| done()).unwrap();
 }
 
+/// Waits for a check of Claude to land that found what `found` takes
+/// ([`AppEvent::AgentCheckLanded`]), and for what it changed to be drawn.
+fn wait_for_claude_check(app: &mut App, found: impl Fn(&AgentModuleCheck) -> bool) {
+    wait_for_event(app, |event| {
+        matches!(
+            event,
+            AppEvent::AgentCheckLanded { agent, status }
+                if agent.as_str() == "claude" && found(status)
+        )
+    });
+}
+
 /// What Preferences has saved about the last check of Claude's module.
 fn saved_check(db_path: &Path) -> Option<AgentModuleCheck> {
     let db = ProjectDatabase::open(db_path).ok()?;
@@ -5062,14 +5074,13 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
     let repo_dir = temp.path().join("held-at-sign-in");
     write_held_workflow(&repo_dir, "review-it", false, None);
     let mut app = start_with_claude(db_path.clone());
-    wait_until(&mut app, "checking Claude at launch", || {
-        saved_check(&db_path) == Some(ready_as("me@example.com"))
-    });
+    wait_for_claude_check(&mut app, |check| *check == ready_as("me@example.com"));
     link_project(&mut app, "held-at-sign-in", &repo_dir);
 
     // Signed out in another app: the run starts, and finds out at its Claude step.
     fake.state().login_gone = true;
     start_run(&mut app, "review-it");
+    wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::NeedsSignIn);
     wait_held(
         &mut app,
         "Needs sign-in",
@@ -5085,19 +5096,14 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
             .matches("id:wf-held-open-agent >> text:Sign In")
             .unwrap()
     );
-    assert_eq!(
-        saved_run(&db_path, 1).status,
-        factory_core::RunExecutionState::NeedsSignIn
-    );
     // Held, its view can be rebuilt from the events saved as it went (BRUK-165).
     assert_view_rebuilds_from_history(&mut app, &db_path, &saved_run(&db_path, 1));
-    // The turn saved Claude as signed out at once and had it checked again. The press on Sign In
-    // waits for that check to land, and the banner it redraws: pressed meanwhile, it could reach
-    // the button the redraw replaced, and Preferences would never open.
-    assert!(matches!(
-        saved_check(&db_path),
-        Some(AgentModuleCheck::SignedOut { .. })
-    ));
+    // The turn counted Claude as signed out at once and had it checked again. That check's
+    // answer draws the banner again, so Sign In is pressed once it has landed: pressed meanwhile,
+    // it could reach the button the redraw replaced, and Preferences would never open.
+    wait_for_claude_check(&mut app, |check| {
+        matches!(check, AgentModuleCheck::SignedOut { .. })
+    });
 
     // Sign In opens Claude's page; signed in there, Retry Step runs the step again.
     app.press("id:wf-held-open-agent").unwrap();
@@ -5116,9 +5122,9 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
     .unwrap();
     assert!(!app.screen().matches("id:wf-held-restart-fresh").unwrap());
     app.press("id:wf-held-retry-step").unwrap();
-    app.wait_for_within("Completed 'review-it' (3 steps)", WAIT)
-        .unwrap();
-    app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
+    wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
+    assert!(app.screen().shows("Completed 'review-it' (3 steps)"));
+    assert!(!app.screen().matches("id:wf-held-banner").unwrap());
     assert_eq!(fake.prompt_texts(), ["Review built", "Review built"]);
     // And so can it once it has gone on and finished: its history has both.
     assert_view_rebuilds_from_history(&mut app, &db_path, &saved_run(&db_path, 1));
@@ -6384,14 +6390,6 @@ fn ask_about_untrusted_hosts(app: &mut App) {
     app.press("id:ps-network-requests-ask").unwrap();
 }
 
-/// Whether the app at `db_path` has saved run `number`, as it does once the run ends.
-fn run_saved(db_path: &Path, number: u32) -> bool {
-    ProjectDatabase::open(db_path)
-        .ok()
-        .and_then(|db| db.list_all_workflow_runs().ok())
-        .is_some_and(|runs| runs.iter().any(|run| run.run_number == number))
-}
-
 /// Lead and its subagent Helper, as the fake answers them (BRUK-113). Lead says what it's about to
 /// do, asks before starting Helper (as Antigravity asks about every call; Bruk answers), starts
 /// Helper on two parts (one at a time, so the second waits its turn), waits for both (the first
@@ -6579,7 +6577,9 @@ fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
         assert!(!screen.shows("bruk_delegate_to_helper"));
         wait_for_first_wait(&mut app, &fake);
         app.press("id:inbox-allow-once").unwrap();
-        wait_until(&mut app, "the run to end", || run_saved(&db_path, 1));
+        wait_for_event(&mut app, |event| {
+            matches!(event, AppEvent::RunSaved { number: 1, .. })
+        });
 
         // Back in the run: each wait says what it returned, so the second part was still running
         // at the first wait, and reported at the next.
@@ -6767,7 +6767,9 @@ fn a_live_permission_requests_long_messages_and_path_stay_inside_the_inbox_detai
     );
 
     app.press("id:inbox-allow-once").unwrap();
-    wait_until(&mut app, "the run to end", || run_saved(&db_path, 1));
+    wait_for_event(&mut app, |event| {
+        matches!(event, AppEvent::RunSaved { number: 1, .. })
+    });
 }
 
 /// Sets how many subagents run at once in Preferences, for the app at `db_path`.
@@ -7027,7 +7029,9 @@ fn a_running_step_agrees_with_validate_about_its_subagents_models() {
     app.press("id:wfe-header-run").unwrap();
     app.wait_for("id:wfe-run-start").unwrap();
     app.press("id:wfe-run-start").unwrap();
-    wait_until(&mut app, "the run to end", || run_saved(&db_path, 1));
+    wait_for_event(&mut app, |event| {
+        matches!(event, AppEvent::RunSaved { number: 1, .. })
+    });
     let sessions = fake.state().sessions.clone();
     let [lead, helper, checker] = sessions.as_slice() else {
         panic!("{sessions:#?}");
@@ -7913,16 +7917,17 @@ fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
     let db_path = temp.path().join("factory.db");
     add_agents(&db_path, &[AgentProviderId::from_static("acme-security")]);
     let mut app = start_with_db(db_path);
-    // Settings may open before the module host has started and the fake's module has named the
-    // agent: the header over its row reads its name once the module gives it (BRUK-251).
+    // Settings opens once the module host has started and the fake's module has named the agent
+    // (BRUK-255), so the header over its row reads its name from the start.
+    wait_for_event(&mut app, |event| *event == AppEvent::AgentsNamed);
     app.press_key("mod+,").unwrap();
     let (header, name) = (
         "id:prefs-provider-group-acme-security",
         "id:prefs-provider-group-acme-security-name",
     );
-    let reading = format!("{header} >> {}", text_reading(NAME));
-    app.wait_for_within(&reading, WAIT).unwrap();
+    app.wait_for_within(name, WAIT).unwrap();
     app.wait_until_idle().unwrap();
+    let reading = format!("{header} >> {}", text_reading(NAME));
     let layout = Layout::of(app.screen());
     layout.assert_inside(&reading, name);
 

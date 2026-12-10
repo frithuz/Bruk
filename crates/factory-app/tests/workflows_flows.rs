@@ -1933,7 +1933,8 @@ exit 0
         app.press("id:wq-inspector-start-now").unwrap();
         // The issue's workflow really runs (as run #1), and when it ends the issue leaves In
         // progress. The one-step run finishes at once, so its "Started" message is soon replaced.
-        app.wait_for("Run #1 succeeded").unwrap();
+        wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
+        assert!(app.screen().shows("Run #1 succeeded"));
         assert!(app.screen().shows("Fix issue · run #1"));
 
         // The issue input quotes the issue's title and body as data; the run's title names the
@@ -1971,15 +1972,11 @@ exit 0
 
         // #101's run has ended, so a background job takes the working label off it through `gh`.
         // Wait for it while the app is still open: closing the app first can leave it undone.
-        wait_until(&mut app, "the working label to come off #101", || {
-            std::fs::read_to_string(&gh_log)
-                .unwrap_or_default()
-                .contains("issue edit 101 --repo acme/billing-api --remove-label agent-working")
-        });
+        wait_for_working_label(&mut app, "billing-api", 101, false);
     }
 
-    // Confirm `gh` received the issue search and `issue edit --add-label agent-working`, and
-    // nothing for #102.
+    // Confirm `gh` received the issue search, `issue edit --add-label agent-working` and
+    // `--remove-label agent-working`, and nothing for #102.
     let log = std::fs::read_to_string(&gh_log).unwrap();
     assert!(
         log.contains(
@@ -1989,6 +1986,10 @@ exit 0
     );
     assert!(
         log.contains("issue edit 101 --repo acme/billing-api --add-label agent-working"),
+        "{log}"
+    );
+    assert!(
+        log.contains("issue edit 101 --repo acme/billing-api --remove-label agent-working"),
         "{log}"
     );
     assert!(!log.contains("issue edit 102"), "{log}");
@@ -2891,8 +2892,44 @@ fn wait_until(app: &mut App, what: &str, ready: impl Fn() -> bool) {
         .unwrap();
 }
 
-/// The workflow runs saved in `db_path`, once `ready` holds for them, waiting up to ten seconds
-/// and applying what `app` draws between looks.
+/// Waits for the app to have added the working label to issue `issue` of project `project`, or
+/// taken it off (`added`), through the project's issue source ([`AppEvent::IssueLabelChanged`]).
+/// Each wait takes one such change, so two waits for the same change wait for it twice.
+fn wait_for_working_label(app: &mut App, project: &str, issue: u32, added: bool) {
+    wait_for_event(app, |event| {
+        *event
+            == AppEvent::IssueLabelChanged {
+                project: project.to_owned(),
+                issue,
+                label: "agent-working".to_owned(),
+                added,
+            }
+    });
+}
+
+/// The workflow runs saved in `db_path`, once the app has saved a run `saved` takes by its number
+/// and status ([`AppEvent::RunSaved`]), as it does once the run's end lands, and drawn what that
+/// changed ([`wait_for_event`]).
+fn runs_once_saved(
+    app: &mut App,
+    db_path: &std::path::Path,
+    saved: impl Fn(u32, factory_core::RunExecutionState) -> bool,
+) -> Vec<factory_core::PersistedWorkflowRun> {
+    wait_for_event(app, |event| {
+        matches!(
+            event,
+            AppEvent::RunSaved { number, status, .. } if saved(*number, *status)
+        )
+    });
+    factory_core::ProjectDatabase::open(db_path)
+        .unwrap()
+        .list_all_workflow_runs()
+        .unwrap()
+}
+
+/// The workflow runs saved in `db_path`, once `ready` holds for them and what the app did around
+/// them, waiting up to ten seconds and applying what `app` draws between looks: for what follows
+/// a run's end off the UI thread, such as its worktree going.
 fn saved_runs_once(
     app: &mut App,
     db_path: &std::path::Path,
@@ -3042,16 +3079,13 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
     app.wait_for("Stopped 'Fix issue' by operator").unwrap();
     // Stopped from the work queue rather than its view, its view can still be rebuilt from the
     // events saved as it went (BRUK-165).
-    let runs = factory_core::ProjectDatabase::open(&db_path)
-        .unwrap()
-        .list_all_workflow_runs()
-        .unwrap();
+    let runs = runs_once_saved(&mut app, &db_path, |number, status| {
+        number == 1 && status == factory_core::RunExecutionState::Stopped
+    });
     assert_eq!(runs.len(), 1);
     assert_view_rebuilds_from_history(&mut app, &db_path, &runs[0]);
-    wait_until(&mut app, "the working label to come off #101", || {
-        label_edits().len() == 2
-    });
-    app.wait_until_idle().unwrap();
+    wait_for_working_label(&mut app, "billing-api", 101, true);
+    wait_for_working_label(&mut app, "billing-api", 101, false);
     assert_eq!(
         label_edits(),
         [
@@ -5599,9 +5633,7 @@ steps:
         .unwrap();
     app.press("id:inbox-gate-choice-done").unwrap();
 
-    let runs = saved_runs_once(&mut app, &db_path, "the run to finish", |runs| {
-        !runs.is_empty()
-    });
+    let runs = runs_once_saved(&mut app, &db_path, |number, _| number == 1);
     assert_eq!(runs.len(), 1, "the run finished");
     assert_eq!(
         runs[0].status,
@@ -5729,9 +5761,7 @@ steps:
     assert!(!app.screen().matches("id:inbox-approve-review").unwrap());
     app.press("id:inbox-gate-choice-second").unwrap();
 
-    let runs = saved_runs_once(&mut app, &db_path, "the run to finish", |runs| {
-        !runs.is_empty()
-    });
+    let runs = runs_once_saved(&mut app, &db_path, |number, _| number == 1);
     assert_eq!(runs.len(), 1, "the run finished");
     assert_eq!(
         runs[0].status,
@@ -5925,11 +5955,8 @@ fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
         app.wait_for("Review required").unwrap();
     }
 
-    let finished_runs = |app: &mut App, count: usize| {
-        saved_runs_once(app, &db_path, &format!("{count} finished run(s)"), |runs| {
-            runs.len() >= count
-        })
-    };
+    let finished_runs =
+        |app: &mut App, run: u32| runs_once_saved(app, &db_path, |number, _| number == run);
 
     // Both gates are named "Final approval" and offer the same Approve, whichever run's they are,
     // so the run number in an item's breadcrumb, on its row and over the item shown, says whose
@@ -6050,9 +6077,9 @@ fn shell_steps_find_tools_on_the_login_shells_path_until_the_project_turns_that_
         "Test suite",
         "Failed 'Test suite': process execution failed: shell step 'Test' exited with status 127",
     );
-    let runs = saved_runs_once(&mut app, &db_path, "both runs to be saved", |runs| {
-        runs.len() == 2
-    });
+    runs_once_saved(&mut app, &db_path, |number, _| number == 1);
+    let runs = runs_once_saved(&mut app, &db_path, |number, _| number == 2);
+    assert_eq!(runs.len(), 2);
     let failed = runs
         .iter()
         .find(|run| run.status == factory_core::RunExecutionState::Failed)
@@ -6261,10 +6288,8 @@ fn retry_step_runs_a_failed_shell_step_again_also_after_a_restart_and_the_run_su
     app.press("id:wf-failed-retry-step").unwrap();
     app.wait_for("Completed 'Ship' (3 steps)").unwrap();
     assert!(!app.screen().matches("id:wf-failed-banner").unwrap());
-    let runs = saved_runs_once(&mut app, &db_path, "the run to succeed", |runs| {
-        runs.iter().any(|run| {
-            run.workflow_id == "ship" && run.status == factory_core::RunExecutionState::Succeeded
-        })
+    let runs = runs_once_saved(&mut app, &db_path, |number, status| {
+        number == 2 && status == factory_core::RunExecutionState::Succeeded
     });
     let run = runs.iter().find(|run| run.workflow_id == "ship").unwrap();
     // Check ran again as the same step, after Build, whose file it read, and kept both attempts.
@@ -6315,8 +6340,8 @@ fn retry_step_runs_a_failed_shell_step_again_also_after_a_restart_and_the_run_su
     std::fs::remove_file(&fixed).unwrap();
     run_workflow_from_its_page(&mut app, "ship", "Ship", ship_failed);
     app.wait_for("id:wf-failed-retry-step").unwrap();
-    let runs = saved_runs_once(&mut app, &db_path, "the second run to fail", |runs| {
-        runs.iter().filter(|run| run.workflow_id == "ship").count() == 2
+    let runs = runs_once_saved(&mut app, &db_path, |number, status| {
+        number == 3 && status == factory_core::RunExecutionState::Failed
     });
     let failed = runs
         .iter()
@@ -6414,9 +6439,8 @@ fn retry_step_takes_a_failed_runs_work_queue_item_back_to_in_progress_until_the_
         .unwrap();
     app.press("id:wq-inspector-start-now").unwrap();
     app.wait_for("Run #1 failed").unwrap();
-    wait_until(&mut app, "the working label to come off #301", || {
-        label_edits().len() == 2
-    });
+    wait_for_working_label(&mut app, "invoice-api", 301, true);
+    wait_for_working_label(&mut app, "invoice-api", 301, false);
 
     // Retry Step runs it again: the item is in progress, with the working label, until it ends.
     app.press("id:sidebar-workflows-1").unwrap();
@@ -6430,15 +6454,10 @@ fn retry_step_takes_a_failed_runs_work_queue_item_back_to_in_progress_until_the_
     app.wait_for("Retrying step 'Work' of run #1").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("Run #1 · retrying a step").unwrap();
-    wait_until(&mut app, "the working label to go back on #301", || {
-        label_edits().len() == 3
-    });
+    wait_for_working_label(&mut app, "invoice-api", 301, true);
     gate.open();
     app.wait_for("Run #1 succeeded").unwrap();
-    wait_until(&mut app, "the working label to come off #301 again", || {
-        label_edits().len() == 4
-    });
-    app.wait_until_idle().unwrap();
+    wait_for_working_label(&mut app, "invoice-api", 301, false);
     assert_eq!(
         label_edits(),
         [
@@ -6448,9 +6467,8 @@ fn retry_step_takes_a_failed_runs_work_queue_item_back_to_in_progress_until_the_
             "ARGS=issue edit 301 --repo acme/invoice-api --remove-label agent-working",
         ]
     );
-    let runs = saved_runs_once(&mut app, &db_path, "the run to succeed", |runs| {
-        runs.iter()
-            .any(|run| run.status == factory_core::RunExecutionState::Succeeded)
+    let runs = runs_once_saved(&mut app, &db_path, |number, status| {
+        number == 1 && status == factory_core::RunExecutionState::Succeeded
     });
     assert_eq!(runs.len(), 1);
 }
@@ -6551,9 +6569,10 @@ fn a_runs_events_are_saved_in_order_and_rebuild_its_view() {
         }
     }
 
-    let runs = saved_runs_once(&mut app, &db_path, "the three runs to be saved", |runs| {
-        runs.len() == 3
-    });
+    runs_once_saved(&mut app, &db_path, |number, _| number == 1);
+    runs_once_saved(&mut app, &db_path, |number, _| number == 2);
+    let runs = runs_once_saved(&mut app, &db_path, |number, _| number == 3);
+    assert_eq!(runs.len(), 3);
     let run = |id: &str| runs.iter().find(|r| r.workflow_id == id).unwrap();
     for (id, status) in [
         ("notes", factory_core::RunExecutionState::Succeeded),
