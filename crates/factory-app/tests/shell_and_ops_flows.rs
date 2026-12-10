@@ -1515,3 +1515,150 @@ fn the_wait_figures_shrink_inside_their_card_in_a_narrow_window() {
     }
     layout.assert_truncated("id:dashboard-wait-total-label", EllipsizeMode::Tail);
 }
+
+// ---- Long text on the Add a project screen (BRUK-245) -------------------------------------------
+
+/// The window's width in the narrow-window checks of Add a project.
+const NARROW_WINDOW_WIDTH: f32 = 800.0;
+
+/// A Bruk folder whose path is too long for one line beside Tracked projects in a window
+/// [`NARROW_WINDOW_WIDTH`] wide, wherever the test's temporary folder is.
+const LONG_BRUK_FOLDER: &str =
+    "bruk-folder-of-the-payments-platform-team/kept-in-a-folder-with-a-rather-long-name";
+
+/// Registers `names` in the database at `db_path`, each with a folder of its own in `temp`,
+/// starts the app on it, and opens Add a project. The Bruk folder is the database's folder.
+fn open_add_a_project(
+    temp: &TempDir,
+    db_path: std::path::PathBuf,
+    names: &[&str],
+) -> nsh_testing::Headless {
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    for name in names {
+        let dir = temp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        db.register_project(name, &dir, "main", "").unwrap();
+    }
+    drop(db);
+    let mut app = start_with_db(db_path);
+    app.press("role:button[Register Project]").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app
+}
+
+/// Add a project's header keeps the line under its title to one line beside Open Workspace at the
+/// window's usual width, as before. In a window 800 points wide the line wraps instead, and Open
+/// Workspace stays whole beside it, inside the window (BRUK-245).
+#[test]
+fn add_a_project_keeps_open_workspace_inside_a_narrow_window() {
+    use nsh_core::prelude::{Size, px};
+
+    let temp = TempDir::new().unwrap();
+    let mut app = open_add_a_project(&temp, temp.path().join("factory.db"), &["ledger"]);
+    let (header, subtitle, open) = (
+        "id:register-header",
+        "id:register-header-subtitle",
+        "id:register-open-workspace",
+    );
+    let label = format!("{open} >> text:Open Workspace");
+
+    // At the usual width the line and the Bruk folder keep to one line, uncut.
+    {
+        let layout = Layout::of(app.screen());
+        layout.assert_one_line(subtitle);
+        layout.assert_one_line(&label);
+        layout.assert_inside(open, header);
+        assert!(layout.edges(subtitle).right <= layout.edges(open).left);
+        layout.assert_one_line("id:register-tracked-projects-folder");
+        layout.assert_one_line("id:register-tracked-project-1-name");
+    }
+
+    app.set_viewport(Size::new(px(NARROW_WINDOW_WIDTH), px(920.0)))
+        .unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_wraps(subtitle);
+    layout.assert_inside(subtitle, header);
+    layout.assert_one_line(&label);
+    layout.assert_inside(open, header);
+    assert!(layout.edges(subtitle).right <= layout.edges(open).left);
+    let edges = layout.edges(open);
+    assert!(
+        edges.right <= NARROW_WINDOW_WIDTH,
+        "{open} {edges:?} runs past the window's edge"
+    );
+}
+
+/// In a window 800 points wide, a tracked project's name too long for its row is cut with an
+/// ellipsis before its badge, which stays whole, as do Open and Remove, and its path stays under
+/// it, beside them. A long Bruk folder path wraps beside Tracked projects. All of it stays inside
+/// the Tracked projects card, and a short name keeps to one line, uncut (BRUK-245).
+#[test]
+fn a_long_project_name_and_bruk_folder_stay_inside_tracked_projects() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join(LONG_BRUK_FOLDER).join("factory.db");
+    let mut app = open_add_a_project(&temp, db_path, &[LONG_PROJECT_NAME, "ledger"]);
+    app.set_viewport(Size::new(px(NARROW_WINDOW_WIDTH), px(920.0)))
+        .unwrap();
+    let layout = Layout::of(app.screen());
+
+    let card = "id:register-tracked-projects";
+    let edges = layout.edges(card);
+    assert!(
+        edges.right <= NARROW_WINDOW_WIDTH,
+        "{card} {edges:?} runs past the window's edge"
+    );
+
+    // The Bruk folder wraps beside the card's title, which stays whole.
+    let (title, folder) = (
+        format!("{card} >> text:Tracked projects"),
+        "id:register-tracked-projects-folder",
+    );
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.starts_with("Bruk folder: ") && text.ends_with(LONG_BRUK_FOLDER))
+    );
+    layout.assert_one_line(&title);
+    layout.assert_wraps(folder);
+    layout.assert_inside(folder, card);
+    assert!(layout.edges(&title).right <= layout.edges(folder).left);
+
+    // The long name is cut before its badge; the badge, Open and Remove stay whole.
+    let row = "id:register-tracked-project-1";
+    let (name, badge, path, actions) = (
+        format!("{row}-name"),
+        format!("{row}-badge"),
+        format!("{row}-path"),
+        format!("{row}-actions"),
+    );
+    assert!(
+        app.screen()
+            .matches(&format!("{row} >> text:{LONG_PROJECT_NAME}"))
+            .unwrap()
+    );
+    layout.assert_inside(row, card);
+    layout.assert_truncated(&name, EllipsizeMode::Tail);
+    layout.assert_inside(&name, row);
+    layout.assert_one_line(&format!("{badge} >> text:External clone"));
+    layout.assert_inside(&badge, row);
+    assert!(layout.edges(&name).right <= layout.edges(&badge).left);
+    layout.assert_inside(&path, row);
+    for label in ["Open", "Remove"] {
+        layout.assert_one_line(&format!("{actions} >> text:{label}"));
+    }
+    layout.assert_inside(&actions, row);
+    assert!(layout.edges(&badge).right <= layout.edges(&actions).left);
+    assert!(layout.edges(&path).right <= layout.edges(&actions).left);
+
+    // A short name keeps to one line, uncut.
+    let row = "id:register-tracked-project-2";
+    layout.assert_one_line(&format!("{row}-name"));
+    layout.assert_inside(row, card);
+}

@@ -6,7 +6,7 @@ use nsh_base::{button, input, theme};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
 
 use factory_store as store;
-use factory_ui_kit::palette;
+use factory_ui_kit::{long_text::TextInRow, palette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RegisterMode {
@@ -27,13 +27,20 @@ pub fn register_project_view() -> impl IntoElement {
             .flex_1()
             .p(px(18.0))
             .gap(px(16.0))
+            // The title and the line under it take the room Open Workspace leaves them, and the
+            // line wraps there, so the button stays whole and in the window however narrow it is
+            // (BRUK-245).
             .child(
                 view()
+                    .test_id("register-header")
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
                     .child(
                         view()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .gap(px(2.0))
                             .child(
                                 text("Add a project")
@@ -43,6 +50,7 @@ pub fn register_project_view() -> impl IntoElement {
                             )
                             .child(
                                 text("Clone a repository, create a new local repository, or link a clone you already have.")
+                                    .test_id("register-header-subtitle")
                                     .text_size(px(12.5))
                                     .text_color(palette::text_muted()),
                             ),
@@ -51,6 +59,8 @@ pub fn register_project_view() -> impl IntoElement {
                         || !store::tracked_project_ids().is_empty(),
                         || {
                             button()
+                                .test_id("register-open-workspace")
+                                .flex_shrink_0()
                                 .on_press(store::open_workspace)
                                 .px(px(12.0))
                                 .py(px(6.5))
@@ -525,6 +535,7 @@ fn link_card() -> impl IntoElement {
 
 fn tracked_projects_card() -> impl IntoElement {
     view()
+        .test_id("register-tracked-projects")
         .p(px(16.0))
         .rounded(px(12.0))
         .border_1()
@@ -539,12 +550,16 @@ fn tracked_projects_card() -> impl IntoElement {
                 .gap(px(12.0))
                 .child(
                     text("Tracked projects")
+                        .flex_shrink_0()
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
                 )
+                // A long path wraps beside the title, at its slashes, inside the card (BRUK-245).
                 .child(
                     text(move || format!("Bruk folder: {}", store::home_root_display()))
+                        .test_id("register-tracked-projects-folder")
+                        .shrink_and_wrap()
                         .text_size(px(11.5))
                         .text_color(palette::text_muted()),
                 ),
@@ -564,8 +579,12 @@ fn tracked_projects_card() -> impl IntoElement {
         ))
 }
 
+/// A tracked project's row: its name, where its clone is, and its path, with Open and Remove
+/// beside them. A name too long for the room they leave is cut with an ellipsis before its badge,
+/// and the path wraps under it, so the badge and the buttons stay whole inside the row (BRUK-245).
 fn tracked_project_row(id: ProjectId) -> impl IntoElement {
     view()
+        .test_id(&format!("register-tracked-project-{id}"))
         .flex_row()
         .items_center()
         .justify_between()
@@ -578,6 +597,7 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
         .child(
             view()
                 .flex_1()
+                .min_w(px(0.0))
                 .gap(px(2.0))
                 .child(
                     view()
@@ -588,12 +608,16 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                             text(move || {
                                 store::project_by_id(id).map(|p| p.name).unwrap_or_default()
                             })
+                            .test_id(&format!("register-tracked-project-{id}-name"))
+                            .shrink_and_truncate()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_primary()),
                         )
                         .child(
                             view()
+                                .test_id(&format!("register-tracked-project-{id}-badge"))
+                                .flex_shrink_0()
                                 .px(px(6.0))
                                 .py(px(1.5))
                                 .rounded(px(5.0))
@@ -618,12 +642,15 @@ fn tracked_project_row(id: ProjectId) -> impl IntoElement {
                             .map(|p| p.root_path.display().to_string())
                             .unwrap_or_default()
                     })
+                    .test_id(&format!("register-tracked-project-{id}-path"))
                     .text_size(px(11.5))
                     .text_color(palette::text_muted()),
                 ),
         )
         .child(
             view()
+                .test_id(&format!("register-tracked-project-{id}-actions"))
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
