@@ -5,7 +5,9 @@
 //! that fails shows its error in its own card while the rest of the window carries on.
 //!
 //! Each app a test starts loads a fake Run Insights module of its own beside Bruk's offline
-//! built-in modules, so the tests here run side by side.
+//! built-in modules, so the tests here run side by side. The tests of the narrowest places a module
+//! shows in, the sidebar and the Workflow Editor's inspector, load a fake Review Radar module
+//! instead, whose view and step form are full of text longer than those places have room for.
 
 mod common;
 
@@ -15,12 +17,22 @@ use std::{
 };
 
 use factory_module_api::{
-    Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest, ViewId,
+    CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
+    StepTypeId, ViewId,
     commands::When,
-    steps::StepKind,
+    settings::{
+        Field, FieldKind, InfoRow, Link, Notice, NoticeTone, SelectChoice, SettingAction,
+        SettingsSchema, SettingsSection,
+    },
+    steps::{
+        StepExecOutcome, StepExecRequest, StepKind, StepLogSink, StepPort, StepTypeDescriptor,
+        WorkflowStepHandler,
+    },
     views::{
-        Button, InspectorPanelContribution, RunTabContribution, SidebarSectionContribution, Text,
-        ViewAction, ViewActionOutcome, ViewContribution, ViewDocument, ViewProvider, ViewRequest,
+        Badge, Button, CodeBlock, ColumnAlign, InspectorPanelContribution, KeyValue, KeyValueList,
+        Metric, Metrics, ProgressBar, RunTabContribution, Select, SidebarSectionContribution,
+        Stack, Table, TableColumn, TableRow, Text, Toggle, Tone, ViewAction, ViewActionOutcome,
+        ViewContribution, ViewDocument, ViewProvider, ViewRequest,
     },
 };
 use tempfile::TempDir;
@@ -355,5 +367,426 @@ fn preferences_say_where_a_module_shows_its_views() {
     assert!(app.screen().shows("Shown in"));
     assert!(app.screen().shows(
         "Sidebar: Deploys · Run view: Coverage · Step inspector: Agent cost (agent tasks), Gate notes (approval gates)"
+    ));
+}
+
+// ---- The narrowest places a module shows in (BRUK-248) -----------------------------------------
+
+/// The Review Radar view's title, too long for the sidebar beside the module's badge.
+const RADAR_TITLE: &str = "Open pull requests awaiting your review";
+/// A key-value list's value, one word: wider than the room a 120-point key column leaves it in the
+/// sidebar.
+const LAST_DEPLOY: &str = "Succeeded";
+/// A monospace value with places to break only at its slashes and dashes.
+const BRANCH: &str = "release/2026-12-ledger-sync-for-multi-currency";
+/// Cells of a three-column table, too long for their column in the sidebar.
+const PR_TITLE: &str = "#4821 Ledger sync for multi-currency invoices";
+const PR_AUTHOR: &str = "payments-release-bot";
+const TOGGLE_LABEL: &str = "Only show pull requests assigned to me";
+const SELECT_LABEL: &str = "Show pull requests from";
+/// The option the pop-up menu shows, too long for it in the sidebar.
+const TEAM: &str = "Everyone on the payments and billing team";
+const PROGRESS_LABEL: &str = "Indexing repository 1,234 / 5,678";
+const METRIC_DETAIL: &str = "Across payments-platform and ledger-service";
+const BADGE_TEXT: &str = "Needs review from the payments platform team";
+const STACK_TEXT: &str = "Synced with GitHub two minutes ago";
+const BUTTON_LABEL: &str = "Request review from everyone on the payments team";
+/// A line of code with a hash that has no place to break.
+const CODE: &str = "git checkout 3f9c2a1b7e4d5c6a8b9f0e1d2c3b4a5f6e7d8c9b";
+
+/// The Review Radar step form's labels.
+const STEP_LABELS: [&str; 4] = [
+    "Environment",
+    "Deploy configuration file",
+    "Inference profile",
+    "API key",
+];
+/// What the API key's pop-up shows while no secret is picked, too long for it in the inspector.
+const SECRET_PLACEHOLDER: &str = "Choose the Bedrock API key for this deploy";
+/// An inference profile's description, too long to sit beside its label in the inspector.
+const PROFILE_DESCRIPTION: &str = "Cross-region \u{b7} us-east-1, us-west-2 \u{b7} on demand";
+/// A value typed in for the inference profile: an ARN, with no place to break.
+const PROFILE_ARN: &str =
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6";
+/// A path typed in for the deploy configuration, as long as the box.
+const CONFIG_PATH: &str = "deploy/environments/production-eu-central-1/bedrock.yaml";
+const ENDPOINT: &str = "https://bedrock-runtime.us-east-1.amazonaws.com/model/invoke";
+const QUOTA_LINK: &str = "Read about Bedrock quotas for application inference profiles";
+
+struct RadarViews;
+
+impl ViewProvider for RadarViews {
+    fn render_view(
+        &self,
+        _ctx: &ModuleContext,
+        _request: &ViewRequest,
+    ) -> Result<ViewDocument, ModuleError> {
+        Ok(ViewDocument::new()
+            .with_node(
+                KeyValueList::new()
+                    .with_item(KeyValue::new("Last deploy", LAST_DEPLOY).with_tone(Tone::Success))
+                    .with_item(KeyValue::new("Branch", BRANCH).with_monospace(true)),
+            )
+            .with_node(
+                Table::new([
+                    TableColumn::new("Pull request"),
+                    TableColumn::new("Author"),
+                    TableColumn::new("Checks").with_align(ColumnAlign::Trailing),
+                ])
+                .with_row(TableRow::new([PR_TITLE, PR_AUTHOR, "Passed"])),
+            )
+            .with_node(Toggle::new("mine", TOGGLE_LABEL, false))
+            .with_node(
+                Select::new(
+                    "team",
+                    SELECT_LABEL,
+                    [
+                        SelectChoice::new("payments", TEAM),
+                        SelectChoice::new("everyone", "Everyone"),
+                    ],
+                )
+                .with_selected("payments"),
+            )
+            .with_node(ProgressBar::new(PROGRESS_LABEL, 1_234, 5_678))
+            .with_node(
+                Metrics::new().with_item(Metric::new("Open", "12").with_detail(METRIC_DETAIL)),
+            )
+            .with_node(
+                Stack::horizontal()
+                    .with_child(Badge::new(BADGE_TEXT).with_tone(Tone::Warning))
+                    .with_child(Text::new(STACK_TEXT)),
+            )
+            .with_node(Button::new("request", BUTTON_LABEL))
+            .with_node(CodeBlock::new(CODE).with_language("sh")))
+    }
+
+    fn on_view_action(
+        &self,
+        _ctx: &ModuleContext,
+        _action: ViewAction,
+    ) -> Result<ViewActionOutcome, ModuleError> {
+        Ok(ViewActionOutcome::refresh())
+    }
+}
+
+/// The Review Radar's *Deploy with Bedrock* step type, whose form has a text box, a path with
+/// Choose…, a pop-up that takes a value typed in, a secret picker, a read-only row, a callout with
+/// a link and a destructive button.
+struct RadarDeploy;
+
+impl WorkflowStepHandler for RadarDeploy {
+    fn descriptor(&self) -> StepTypeDescriptor {
+        StepTypeDescriptor::new(
+            StepTypeId::from_static("deploy"),
+            "Deploy with Bedrock",
+            "DB",
+        )
+        .with_subtitle("Deploys the release through an inference profile")
+        .with_input(StepPort::text("environment", STEP_LABELS[0]))
+        .with_input(StepPort::text("config", STEP_LABELS[1]))
+        .with_input(StepPort::text("profile", STEP_LABELS[2]))
+        .with_input(StepPort::text("api_key", STEP_LABELS[3]))
+    }
+
+    fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        let profiles = vec![
+            SelectChoice::new("sonnet", "Claude Sonnet").with_description(PROFILE_DESCRIPTION),
+            SelectChoice::new("haiku", "Claude Haiku"),
+        ];
+        Ok(SettingsSchema::new().with_section(
+            SettingsSection::new("deploy", "Deploy")
+                .with_item(Field::new("environment", STEP_LABELS[0], FieldKind::text()))
+                .with_item(Field::new(
+                    "config",
+                    STEP_LABELS[1],
+                    FieldKind::Path {
+                        pick_directory: false,
+                    },
+                ))
+                .with_item(Field::new(
+                    "profile",
+                    STEP_LABELS[2],
+                    FieldKind::Choice {
+                        options: profiles,
+                        allow_custom: true,
+                    },
+                ))
+                .with_item(Field::new(
+                    "api_key",
+                    STEP_LABELS[3],
+                    FieldKind::SecretPicker {
+                        placeholder: Some(SECRET_PLACEHOLDER.to_owned()),
+                    },
+                ))
+                .with_item(InfoRow::new("endpoint", "Endpoint", ENDPOINT).with_monospace(true))
+                .with_item(
+                    Notice::new("quota", NoticeTone::Info, "Bedrock quotas apply", "")
+                        .with_link(Link::new(QUOTA_LINK, "https://example.com/quotas")),
+                )
+                .with_item(
+                    SettingAction::new("forget", "Remove Saved API Key").with_destructive(true),
+                ),
+        ))
+    }
+
+    fn execute(
+        &self,
+        _ctx: &ModuleContext,
+        _request: StepExecRequest,
+        _log: &dyn StepLogSink,
+        _cancel: &CancelToken,
+    ) -> Result<StepExecOutcome, ModuleError> {
+        Ok(StepExecOutcome::succeeded("Deployed"))
+    }
+}
+
+/// A module whose sidebar section and step form hold text longer than the room they're given.
+struct ReviewRadar;
+
+impl Module for ReviewRadar {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.radar"), "Review Radar", "1.0.0")
+            .with_view(ViewContribution::new(view("pulls"), RADAR_TITLE))
+            .with_sidebar_section(SidebarSectionContribution::new(view("pulls")))
+            .with_step_type(StepTypeId::from_static("deploy"))
+    }
+
+    fn view_provider(&self) -> Option<Arc<dyn ViewProvider>> {
+        Some(Arc::new(RadarViews))
+    }
+
+    fn step_handlers(&self) -> Vec<Arc<dyn WorkflowStepHandler>> {
+        vec![Arc::new(RadarDeploy)]
+    }
+}
+
+/// Puts a Review Radar module beside Bruk's offline built-in modules in the apps this test starts
+/// while it holds what this returns.
+fn with_review_radar() -> ModulesInPlace {
+    let mut modules = factory_store::offline_builtin_modules();
+    modules.push(Arc::new(ReviewRadar));
+    use_modules(modules)
+}
+
+const RADAR_SECTION: &str = "id:module-sidebar-acme-radar-pulls";
+const RADAR_VIEW: &str = "id:module-view-acme-radar-pulls";
+
+/// In the sidebar, normal and compact, the Review Radar's long title is cut beside its badge, and
+/// each part of its view stays inside the sidebar: the key-value list's values beside their keys,
+/// the table's cells cut in their columns, the toggle's and the select's labels wrapping beside
+/// their controls, the pop-up's text cut, the progress label, metric, badge, stack and button
+/// shrinking to the sidebar, and the code's line whole, to scroll to (BRUK-248).
+#[test]
+fn a_module_view_stays_inside_the_sidebar_in_its_normal_and_compact_widths() {
+    use nsh_core::EllipsizeMode;
+
+    for (compact, width) in [(false, 210.0), (true, 188.0)] {
+        let _modules = with_review_radar();
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("demo.db");
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let mut prefs = factory_core::AppPreferences::empty();
+        prefs.appearance.compact_sidebar = compact;
+        db.save_preferences(&prefs).unwrap();
+        drop(db);
+        let mut app = start_with_demo_db(db_path);
+        open_release_prep_run(&mut app);
+        let in_section = |text: &str| format!("{RADAR_SECTION} >> text:{text}");
+        app.wait_for_within(&in_section(BUTTON_LABEL), Duration::from_secs(10))
+            .unwrap();
+        let layout = Layout::of(app.screen());
+        let sidebar = "id:sidebar";
+        assert_eq!(layout.edges(sidebar).width(), width, "compact: {compact}");
+        layout.assert_within_sides(RADAR_SECTION, sidebar);
+
+        // The title is cut with an ellipsis before the module's badge, both inside the header.
+        let (header, toggle, title, badge) = (
+            format!("{RADAR_SECTION}-header"),
+            format!("{RADAR_SECTION}-toggle"),
+            format!("{RADAR_SECTION}-title"),
+            format!("{RADAR_SECTION}-badge"),
+        );
+        layout.assert_truncated(&title, EllipsizeMode::Tail);
+        layout.assert_inside(&title, &toggle);
+        layout.assert_inside(&badge, &header);
+        layout.assert_inside(&header, RADAR_SECTION);
+        assert!(layout.edges(&toggle).right <= layout.edges(&badge).left);
+
+        // Each part of the view, inside the section.
+        let parts = [
+            in_section("Last deploy"),
+            in_section(LAST_DEPLOY),
+            in_section(BRANCH),
+            in_section(PR_TITLE),
+            in_section(PR_AUTHOR),
+            in_section("Passed"),
+            in_section(TOGGLE_LABEL),
+            format!("{RADAR_VIEW}-action-mine"),
+            in_section(SELECT_LABEL),
+            format!("{RADAR_VIEW}-action-team"),
+            in_section(PROGRESS_LABEL),
+            in_section(METRIC_DETAIL),
+            in_section(BADGE_TEXT),
+            in_section(STACK_TEXT),
+            format!("{RADAR_VIEW}-action-request"),
+        ];
+        for part in &parts {
+            layout.assert_inside(part, RADAR_SECTION);
+        }
+
+        // A key keeps to one line, and a one-word value fits beside it.
+        layout.assert_one_line(&in_section("Last deploy"));
+        layout.assert_one_line(&in_section(LAST_DEPLOY));
+        assert!(
+            layout.edges(&in_section("Last deploy")).right
+                <= layout.edges(&in_section(LAST_DEPLOY)).left
+        );
+        // Long cells are cut in their columns, which don't overlap.
+        layout.assert_truncated(&in_section(PR_TITLE), EllipsizeMode::Tail);
+        layout.assert_truncated(&in_section(PR_AUTHOR), EllipsizeMode::Tail);
+        assert!(
+            layout.edges(&in_section(PR_TITLE)).right <= layout.edges(&in_section(PR_AUTHOR)).left
+        );
+        assert!(
+            layout.edges(&in_section(PR_AUTHOR)).right <= layout.edges(&in_section("Passed")).left
+        );
+        // The toggle's label wraps beside its switch, the select's beside its pop-up, whose text is
+        // cut.
+        layout.assert_wraps(&in_section(TOGGLE_LABEL));
+        assert!(
+            layout.edges(&in_section(TOGGLE_LABEL)).right
+                <= layout.edges(&format!("{RADAR_VIEW}-action-mine")).left
+        );
+        let pop_up = format!("{RADAR_VIEW}-action-team");
+        layout.assert_truncated(&format!("{pop_up} >> text:{TEAM}"), EllipsizeMode::Tail);
+        assert!(layout.edges(&in_section(SELECT_LABEL)).right <= layout.edges(&pop_up).left);
+        // The badge's text is cut, and the button's label wraps inside it.
+        layout.assert_truncated(&in_section(BADGE_TEXT), EllipsizeMode::Tail);
+        layout.assert_wraps(&in_section(BUTTON_LABEL));
+        layout.assert_inside(
+            &in_section(BUTTON_LABEL),
+            &format!("{RADAR_VIEW}-action-request"),
+        );
+        // The code's line is whole, starting inside the section, to scroll to its end.
+        layout.assert_lines_whole(&in_section(CODE));
+        assert!(layout.edges(&in_section(CODE)).left >= layout.edges(RADAR_SECTION).left);
+    }
+}
+
+/// In the Workflow Editor's inspector, a Review Radar step's form puts each control under its
+/// label, inside the card: the text box with Save, the path's with Save and Choose…, the pop-up
+/// showing a long inference profile ARN cut in its middle, its options' long descriptions, the
+/// secret picker with its long placeholder cut, the read-only row, the callout's link and the
+/// destructive button's question (BRUK-248).
+#[test]
+fn a_module_steps_settings_form_stays_inside_the_workflow_editors_inspector() {
+    use nsh_core::EllipsizeMode;
+
+    let wait = Duration::from_secs(10);
+    let _modules = with_review_radar();
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("demo.db"));
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-inspector-edit").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("Unsaved changes").unwrap();
+    let palette_card = "id:wfe-palette-module-step-acme-radar-deploy";
+    app.wait_for_within(palette_card, wait).unwrap();
+    app.press(palette_card).unwrap();
+    app.wait_for("id:wfe-module-step-environment").unwrap();
+    app.type_text("id:wfe-module-step-environment", "production-eu-central-1")
+        .unwrap();
+    app.type_text("id:wfe-module-step-config", CONFIG_PATH)
+        .unwrap();
+    app.wait_for("id:wfe-module-step-environment-save").unwrap();
+    app.wait_for("id:wfe-module-step-config-save").unwrap();
+
+    let (inspector, card) = ("id:wfe-inspector", "id:wfe-module-step-section-deploy");
+    let control = |id: &str| format!("id:wfe-module-step-{id}");
+    let in_card = |text: &str| format!("{card} >> text:{text}");
+    let layout = Layout::of(app.screen());
+    layout.assert_within_sides(card, inspector);
+    // Each label on one line, its control under it, all inside the card.
+    for (label, id) in STEP_LABELS
+        .iter()
+        .zip(["environment", "config", "profile", "api_key"])
+    {
+        layout.assert_one_line(&in_card(label));
+        layout.assert_inside(&in_card(label), card);
+        layout.assert_inside(&control(id), card);
+        assert!(
+            layout.edges(&in_card(label)).bottom <= layout.edges(&control(id)).top,
+            "{label} isn't above its control"
+        );
+    }
+    for id in ["environment-save", "config-save", "config-choose"] {
+        layout.assert_inside(&control(id), card);
+    }
+    assert!(
+        layout.edges(&control("environment")).right
+            <= layout.edges(&control("environment-save")).left
+    );
+    assert!(layout.edges(&control("config")).right <= layout.edges(&control("config-save")).left);
+    assert!(
+        layout.edges(&control("config-save")).right <= layout.edges(&control("config-choose")).left
+    );
+    // The secret picker's placeholder is cut inside its pop-up.
+    let placeholder = format!("{} >> text:{SECRET_PLACEHOLDER}", control("api_key"));
+    layout.assert_truncated(&placeholder, EllipsizeMode::Tail);
+    layout.assert_inside(&placeholder, &control("api_key"));
+    // The read-only row's label keeps to one line and its value wraps beside it; the callout's link
+    // wraps inside the callout.
+    let info = control("info-endpoint");
+    layout.assert_inside(&info, card);
+    layout.assert_one_line(&format!("{info} >> text:Endpoint"));
+    layout.assert_inside(&format!("{info} >> text:{ENDPOINT}"), &info);
+    let notice = control("notice-quota");
+    layout.assert_inside(&notice, card);
+    layout.assert_wraps(&format!("{notice} >> text:{QUOTA_LINK}"));
+    layout.assert_inside(&format!("{notice} >> text:{QUOTA_LINK}"), &notice);
+
+    // The pop-up's options: a long description shares the row with its label, inside the card.
+    app.press(&control("profile")).unwrap();
+    app.wait_for(&control("profile-custom")).unwrap();
+    let option = control("profile-option-sonnet");
+    let layout = Layout::of(app.screen());
+    layout.assert_inside(&option, card);
+    layout.assert_inside(&format!("{option} >> text:Claude Sonnet"), &option);
+    layout.assert_inside(&format!("{option} >> text:{PROFILE_DESCRIPTION}"), &option);
+    assert!(
+        layout
+            .edges(&format!("{option} >> text:Claude Sonnet"))
+            .right
+            <= layout
+                .edges(&format!("{option} >> text:{PROFILE_DESCRIPTION}"))
+                .left
+    );
+    layout.assert_inside(&control("profile-custom-use"), card);
+
+    // A value typed in, an ARN, is cut in its middle inside the pop-up.
+    app.type_text(&control("profile-custom"), PROFILE_ARN)
+        .unwrap();
+    app.press(&control("profile-custom-use")).unwrap();
+    let arn = format!("{} >> text:{PROFILE_ARN}", control("profile"));
+    app.wait_for(&arn).unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_truncated(&arn, EllipsizeMode::Middle);
+    layout.assert_inside(&arn, &control("profile"));
+    layout.assert_inside(&control("profile"), card);
+
+    // The destructive button's question and its buttons go on to more lines inside the card.
+    app.press(&control("action-forget")).unwrap();
+    app.wait_for(&control("action-forget-confirm")).unwrap();
+    let layout = Layout::of(app.screen());
+    let confirmation = control("action-forget-confirmation");
+    layout.assert_inside(&confirmation, card);
+    layout.assert_inside(&control("action-forget-confirm"), &confirmation);
+    layout.assert_inside(
+        &format!("{confirmation} >> text:Remove Saved API Key? This can't be undone."),
+        &confirmation,
+    );
+    layout.assert_one_line(&format!(
+        "{} >> text:Remove Saved API Key",
+        control("action-forget-confirm")
     ));
 }

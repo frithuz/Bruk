@@ -3826,6 +3826,8 @@ fn module_step_inputs(step_id: String) -> impl IntoElement {
                     module.with.clone().into_iter().collect(),
                     form,
                 )
+                // The inspector is too narrow for a control beside its label (BRUK-248).
+                .stacked()
                 .secret_choices(store::pickable_secrets())
                 .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
                 .on_change(move |field: &str, value| {

@@ -5,13 +5,14 @@
 //! module's badge, its errors kept inside it, and tells the store while it shows, so the view is
 //! drawn when it appears and again while it shows when what it is for changes.
 //!
-//! Test ids: a sidebar section is `module-sidebar-<module>-<view>`, its fold button `-toggle` and
-//! its badge `-badge`; its view's controls and error are the view's own
+//! Test ids: a sidebar section is `module-sidebar-<module>-<view>`, the row of its title and badge
+//! `-header`, its fold button `-toggle`, its title `-title` and its badge `-badge`; its view's
+//! controls and error are the view's own
 //! (`module-view-<module>-<view>-…`). A run tab's content and an inspector panel are the view's
 //! card, `module-view-<module>-<view>`.
 
 use factory_store::{self as store, ModuleViewPlace};
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 use nsh_base::button;
 use nsh_core::prelude::*;
 
@@ -79,6 +80,8 @@ fn sidebar_section(place: ModuleViewPlace) -> impl IntoElement {
         }))
         .child(
             text(place.title.clone())
+                .test_id(&format!("{id}-title"))
+                .shrink_and_truncate()
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_muted()),
@@ -92,8 +95,11 @@ fn sidebar_section(place: ModuleViewPlace) -> impl IntoElement {
         .gap(px(8.0))
         .border_t_1()
         .border_color(palette::divider_color())
+        // The title takes the room the module's badge leaves it and is cut with an ellipsis
+        // there; the badge keeps its width up to its share of the row (`module_badge`).
         .child(
             view()
+                .test_id(&format!("{id}-header"))
                 .flex_row()
                 .items_center()
                 .justify_between()

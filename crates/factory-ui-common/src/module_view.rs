@@ -20,7 +20,11 @@ use factory_module_api::views::{
     ViewDocument, ViewNode,
 };
 use factory_store::{self as store, ModuleView};
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{
+    icons,
+    long_text::{TextInRow, label_value_row, mono_block},
+    palette,
+};
 use nsh_base::button;
 use nsh_core::{
     element::desktop::{MenuItem, popup_menu},
@@ -30,8 +34,19 @@ use nsh_core::{
 use crate::{
     markdown::untrusted_markdown,
     module_chrome::chrome_test_id,
-    settings_form::{card_divider, primary_button, secondary_button, switch},
+    settings_form::{CONTROL_MAX_SHARE, card_divider, primary_button, secondary_button, switch},
 };
+
+/// The most of its row a module badge takes beside a title, so the title keeps some room in a
+/// narrow place such as the sidebar, where a long module name is cut with an ellipsis instead.
+const BADGE_MAX_SHARE: f32 = 0.6;
+
+/// The width of a key-value list's key column where the list has room. In a narrow place, such as
+/// the sidebar, the column gives up room so the values keep some ([`label_value_row`]).
+const KEY_WIDTH: f32 = 120.0;
+
+/// The most of its row a progress bar's amount takes beside its label, wrapping past it.
+const AMOUNT_MAX_SHARE: f32 = 0.5;
 
 /// The test id of the module `module`'s view `view`'s card.
 pub fn module_view_test_id(module: &str, view: &str) -> String {
@@ -101,11 +116,16 @@ fn header(shown: &ModuleView, id: &str) -> impl IntoElement {
 
 /// Bruk's module badge: the module's name beside the module icon, so people can tell what a
 /// module drew from what Bruk does itself.
+///
+/// It keeps its whole width beside a title, up to [`BADGE_MAX_SHARE`] of its row: a module name
+/// too long for that is cut with an ellipsis, so a title beside it, which takes the rest of the
+/// row, keeps some room even in the sidebar.
 pub fn module_badge(module_name: &str, test_id: &str) -> impl IntoElement {
     view()
         .test_id(test_id)
         .accessible(true)
         .label(format!("From the {module_name} module"))
+        .max_w(relative(BADGE_MAX_SHARE))
         .flex_row()
         .items_center()
         .gap(px(4.0))
@@ -116,6 +136,7 @@ pub fn module_badge(module_name: &str, test_id: &str) -> impl IntoElement {
         .child(icons::module_puzzle(10.0, palette::text_muted()))
         .child(
             text(module_name.to_owned())
+                .shrink_and_truncate()
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_secondary()),
@@ -252,14 +273,25 @@ impl Draw {
     }
 
     fn stack(self: &Rc<Self>, stack: &Stack) -> AnyElement {
-        let mut container = match stack.axis {
-            Axis::Horizontal => view().flex_row().flex_wrap().items_center().gap(px(10.0)),
-            _ => view().gap(px(8.0)),
-        };
-        for child in &stack.children {
-            container = container.child(self.node(child));
+        if !matches!(stack.axis, Axis::Horizontal) {
+            let mut column = view().gap(px(8.0));
+            for child in &stack.children {
+                column = column.child(self.node(child));
+            }
+            return column.into_element();
         }
-        container.into_element()
+        // The children go on to more lines when they don't fit beside each other, and one too wide
+        // for a line of its own shrinks to the line, its text wrapping or cut there.
+        let mut row = view().flex_row().flex_wrap().items_center().gap(px(10.0));
+        for child in &stack.children {
+            row = row.child(
+                view()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .child(self.node(child)),
+            );
+        }
+        row.into_element()
     }
 
     fn toggle(self: &Rc<Self>, toggle: &Toggle) -> AnyElement {
@@ -272,8 +304,10 @@ impl Draw {
             .items_center()
             .justify_between()
             .gap(px(12.0))
+            // A long label wraps beside the switch, which keeps its size.
             .child(
                 text(toggle.label.clone())
+                    .shrink_and_wrap()
                     .text_size(px(12.5))
                     .text_color(palette::text_primary()),
             )
@@ -292,10 +326,13 @@ impl Draw {
             ButtonStyle::Destructive => destructive_button(b.label.clone(), press),
             _ => secondary_button(b.label.clone(), press),
         };
+        // A label too long for the row wraps inside the button, which shrinks to the row.
         view()
             .flex_row()
             .child(
                 control
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .test_id(&self.control_id(&b.action_id))
                     .accessibility_label(b.label.clone())
                     .disabled(b.disabled || self.busy),
@@ -338,6 +375,9 @@ impl Draw {
                     .collect();
                 drop(popup_menu(items));
             })
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .max_w(relative(CONTROL_MAX_SHARE))
             .flex_row()
             .items_center()
             .gap(px(6.0))
@@ -352,11 +392,14 @@ impl Draw {
             .disabled_style(|s| s.opacity(0.5))
             .child(
                 text(shown)
+                    .shrink_and_truncate()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette::text_primary()),
             )
             .child(icons::chevron_down(palette::text_muted()));
+        // The label takes the room the pop-up leaves it and wraps there; the pop-up keeps its
+        // width up to its share of the row, past which its text is cut and its chevron stays.
         view()
             .flex_row()
             .items_center()
@@ -364,6 +407,8 @@ impl Draw {
             .gap(px(12.0))
             .child(
                 text(select.label.clone())
+                    .shrink_and_wrap()
+                    .flex_1()
                     .text_size(px(12.5))
                     .text_color(palette::text_primary()),
             )
@@ -433,30 +478,23 @@ fn text_node(t: &Text) -> AnyElement {
     }
 }
 
+/// Each key beside its value, the keys in a column [`KEY_WIDTH`] wide where there's room. In a
+/// narrow place the column gives up room, down to a third of the row or its key on one line, and a
+/// value too long for the rest wraps onto more lines.
 fn key_values(list: &KeyValueList) -> AnyElement {
     let mut rows = view().gap(px(6.0));
     for item in &list.items {
-        let mut value = text(item.value.clone())
-            .text_size(px(12.5))
-            .text_color(tone_text(item.tone));
+        let mut row = label_value_row(item.key.clone(), text(item.value.clone()))
+            .label_width(KEY_WIDTH)
+            .value_color(tone_text(item.tone));
         if item.monospace {
-            value = value.app_class("font-mono");
+            row = row.mono();
         }
         rows = rows.child(
             view()
                 .accessible(true)
                 .label(format!("{}: {}", item.key, item.value))
-                .flex_row()
-                .items_start()
-                .gap(px(12.0))
-                .child(
-                    view().w(px(120.0)).flex_shrink_0().child(
-                        text(item.key.clone())
-                            .text_size(px(12.5))
-                            .text_color(palette::text_muted()),
-                    ),
-                )
-                .child(view().flex_1().min_w(px(0.0)).child(value)),
+                .child(row),
         );
     }
     rows.into_element()
@@ -466,7 +504,10 @@ fn metrics_row(metrics: &Metrics) -> AnyElement {
     let mut row = view().flex_row().flex_wrap().gap(px(8.0));
     for metric in &metrics.items {
         let mut said = format!("{}: {}", metric.label, metric.value);
+        // A tile too wide for its line shrinks to it, no narrower than 92 points, and its texts
+        // wrap there.
         let mut tile = view()
+            .flex_shrink(1.0)
             .min_w(px(92.0))
             .gap(px(2.0))
             .px(px(11.0))
@@ -500,21 +541,28 @@ fn metrics_row(metrics: &Metrics) -> AnyElement {
     row.into_element()
 }
 
+/// A table whose columns share its width. A cell's text too long for its column keeps to one line,
+/// cut with an ellipsis: at its end, or in its middle in a monospace column, whose values (paths,
+/// hashes, ids) have no place to break and whose ends matter. The row says every cell whole to
+/// VoiceOver.
 fn table_view(table: &Table) -> AnyElement {
     let cell =
         |content: String, align: ColumnAlign, monospace: bool, color: AdaptiveColor, bold| {
             let mut shown = text(content).text_size(px(12.0)).text_color(color);
+            shown = if monospace {
+                shown.shrink_and_truncate_middle().app_class("font-mono")
+            } else {
+                shown.shrink_and_truncate()
+            };
             if bold {
                 shown = shown.font_weight(FontWeight::SEMIBOLD);
             }
-            if monospace {
-                shown = shown.app_class("font-mono");
-            }
-            let mut holder = view().flex_1().min_w(px(0.0)).flex_row();
+            // The text is as wide as its column, so it's cut at the column's edge, and a trailing
+            // column's text sits at its right.
             if align == ColumnAlign::Trailing {
-                holder = holder.justify_end();
+                shown = shown.text_right();
             }
-            holder.child(shown)
+            view().flex_1().min_w(px(0.0)).child(shown)
         };
     let mut header = view()
         .flex_row()
@@ -593,6 +641,8 @@ fn progress_bar(progress: &ProgressBar) -> AnyElement {
         .role(AccessibilityRole::Progressbar)
         .label(format!("{}, {amount}", progress.label))
         .gap(px(5.0))
+        // The label takes the room the amount leaves it and wraps there; the amount keeps to its
+        // share of the row, wrapping past it.
         .child(
             view()
                 .flex_row()
@@ -601,11 +651,16 @@ fn progress_bar(progress: &ProgressBar) -> AnyElement {
                 .gap(px(10.0))
                 .child(
                     text(progress.label.clone())
+                        .shrink_and_wrap()
+                        .flex_1()
                         .text_size(px(12.0))
                         .text_color(palette::text_primary()),
                 )
                 .child(
                     text(amount)
+                        .shrink_and_wrap()
+                        .max_w(relative(AMOUNT_MAX_SHARE))
+                        .text_right()
                         .text_size(px(11.5))
                         .tabular_nums()
                         .text_color(palette::text_muted()),
@@ -638,13 +693,22 @@ fn badge_pill(badge: &Badge) -> impl IntoElement {
         Tone::Info => (palette::status_running_bg(), palette::link_blue()),
         _ => (palette::tag_pill_bg(), palette::text_secondary()),
     };
+    // A text too long for the row is cut with an ellipsis inside the pill, which shrinks to it.
     view().flex_row().child(
-        view().px(px(8.0)).py(px(2.0)).rounded_full().bg(bg).child(
-            text(badge.text.clone())
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color),
-        ),
+        view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded_full()
+            .bg(bg)
+            .child(
+                text(badge.text.clone())
+                    .shrink_and_truncate()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color),
+            ),
     )
 }
 
@@ -708,19 +772,21 @@ fn markdown_node(markdown: &Markdown) -> AnyElement {
     untrusted_markdown(markdown.markdown.clone()).into_element()
 }
 
+/// Code with each of its lines whole: a line wider than the block, such as one with a hash, a URL
+/// or a token that has no place to break, scrolls sideways rather than being cut off.
 fn code_block(code: &CodeBlock) -> AnyElement {
     view()
-        .px(px(10.0))
-        .py(px(8.0))
         .rounded(px(8.0))
         .bg(palette::card_inset_bg())
         .border_1()
         .border_color(palette::border_color())
-        .child(
-            text(code.code.clone())
-                .text_size(px(12.0))
-                .app_class("font-mono")
-                .text_color(palette::text_primary()),
-        )
+        .overflow_hidden()
+        .child(mono_block(
+            view().px(px(10.0)).py(px(8.0)).child(
+                text(code.code.clone())
+                    .text_size(px(12.0))
+                    .text_color(palette::text_primary()),
+            ),
+        ))
         .into_element()
 }

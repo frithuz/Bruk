@@ -32,7 +32,11 @@ use factory_module_api::settings::{
     Field, FieldKind, FieldProblem, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
     SettingsItem, SettingsMap, SettingsSchema, SettingsSection,
 };
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{
+    icons,
+    long_text::{TextInRow, label_value_row},
+    palette,
+};
 use nsh_base::{button, input};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
 use serde_json::Value;
@@ -72,6 +76,26 @@ impl Default for SettingsFormState {
 /// sign-in method or an effort level, are read at a glance.
 pub const FILTER_FROM: usize = 8;
 
+/// The most of its row a control takes beside its label, so the label keeps some room however
+/// long what the control shows: past it, a pop-up's text is cut with an ellipsis and a text box
+/// shrinks.
+pub(crate) const CONTROL_MAX_SHARE: f32 = 0.6;
+
+/// The width of a one-line text box where it has room; it shrinks where it hasn't.
+const TEXT_BOX_WIDTH: f32 = 220.0;
+
+/// The width of a read-only row's label column where the row has room ([`label_value_row`]).
+const INFO_LABEL_WIDTH: f32 = 148.0;
+
+/// Where a field's control sits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlPlace {
+    /// At the right of its label, taking at most [`CONTROL_MAX_SHARE`] of the row.
+    Beside,
+    /// Under its label and description ([`SettingsForm::stacked`]).
+    Under,
+}
+
 type OnChange = Rc<dyn Fn(&str, Option<Value>)>;
 type OnAction = Rc<dyn Fn(&str)>;
 type OnManageSecrets = Rc<dyn Fn()>;
@@ -90,6 +114,7 @@ pub struct SettingsForm {
     on_action: OnAction,
     secret_choices: Vec<SelectChoice>,
     on_manage_secrets: Option<OnManageSecrets>,
+    stacked: bool,
 }
 
 impl SettingsForm {
@@ -113,7 +138,16 @@ impl SettingsForm {
             on_action: Rc::new(|_| {}),
             secret_choices: Vec::new(),
             on_manage_secrets: None,
+            stacked: false,
         }
+    }
+
+    /// Puts each field's control under its label and description rather than beside them, for a
+    /// form in a narrow place such as the workflow editor's inspector, where a label beside a text
+    /// box would have almost no room. A switch stays beside its label, which wraps there.
+    pub fn stacked(mut self) -> Self {
+        self.stacked = true;
+        self
     }
 
     /// The secrets a secret picker field offers: each choice's value is the reference the field
@@ -189,6 +223,15 @@ impl SettingsForm {
         format!("{}-{rest}", self.prefix)
     }
 
+    /// Where the form puts its fields' controls, a switch aside.
+    fn control_place(&self) -> ControlPlace {
+        if self.stacked {
+            ControlPlace::Under
+        } else {
+            ControlPlace::Beside
+        }
+    }
+
     fn key(&self, field: &str) -> String {
         format!("{}/{field}", self.prefix)
     }
@@ -228,26 +271,25 @@ impl SettingsForm {
         card
     }
 
+    /// A read-only row: its label in a column [`INFO_LABEL_WIDTH`] wide where the row has room,
+    /// which gives up room in a narrow form so the value keeps some, and its value beside it,
+    /// wrapping onto more lines when it's too long for the rest.
     fn info_row(&self, row: &InfoRow) -> AnyElement {
-        let mut value = text(row.value.clone())
-            .text_size(px(12.5))
-            .text_color(match row.tone {
-                Some(NoticeTone::Warning) => palette::warning_text(),
-                Some(NoticeTone::Error) => palette::destructive_text(),
-                _ => palette::text_primary(),
-            });
+        let mut shown = label_value_row(row.label.clone(), text(row.value.clone()))
+            .label_width(INFO_LABEL_WIDTH);
+        match row.tone {
+            Some(NoticeTone::Warning) => shown = shown.value_color(palette::warning_text()),
+            Some(NoticeTone::Error) => shown = shown.value_color(palette::destructive_text()),
+            _ => {}
+        }
         if row.monospace {
-            value = value.app_class("font-mono");
+            shown = shown.mono();
         }
         view()
             .test_id(&self.id(&format!("info-{}", row.id)))
-            .flex_row()
-            .items_center()
-            .gap(px(12.0))
             .px(px(16.0))
             .py(px(11.0))
-            .child(row_label(&row.label))
-            .child(view().flex_1().min_w(px(0.0)).child(value))
+            .child(shown)
             .into_element()
     }
 
@@ -286,6 +328,7 @@ impl SettingsForm {
         let on_confirm = self.on_action.clone();
         let confirm_label = action.label.clone();
         let confirm_test = self.id(&format!("action-{id}-confirm"));
+        let confirm_row_test = self.id(&format!("action-{id}-confirmation"));
         view()
             .px(px(16.0))
             .py(px(10.0))
@@ -304,18 +347,23 @@ impl SettingsForm {
                             .disabled(self.disabled || any_busy),
                     ),
             )
+            // The question and the buttons go on to more lines when they don't fit beside each
+            // other: the question wraps, and the buttons stay whole.
             .child(when(
                 move || confirming.get().as_deref() == Some(confirm_key.as_str()),
                 move || {
                     let on_confirm = on_confirm.clone();
                     let confirm_id = confirm_id.clone();
                     view()
+                        .test_id(&confirm_row_test)
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap(px(8.0))
                         .child(
                             text(format!("{confirm_label}? This can't be undone."))
+                                .shrink_and_wrap()
                                 .text_size(px(12.0))
                                 .text_color(palette::text_secondary()),
                         )
@@ -350,23 +398,27 @@ impl SettingsForm {
 
     fn field(self: &Rc<Self>, field: &Field, value: Option<&Value>) -> AnyElement {
         let note = self.note_for(field);
-        let control = match &field.kind {
-            FieldKind::Bool => return self.bool_field(field, value, note),
+        match &field.kind {
+            FieldKind::Bool => self.bool_field(field, value, note),
             FieldKind::Choice {
                 options,
                 allow_custom,
-            } => return self.choice_field(field, options, *allow_custom, value, note),
+            } => self.choice_field(field, options, *allow_custom, value, note),
             FieldKind::Text {
                 multiline: true, ..
             }
             | FieldKind::StringList
-            | FieldKind::Json { .. } => return self.multiline_field(field, value, note),
+            | FieldKind::Json { .. } => self.multiline_field(field, value, note),
             FieldKind::SecretPicker { placeholder } => {
-                return self.secret_field(field, placeholder.as_deref(), value, note);
+                self.secret_field(field, placeholder.as_deref(), value, note)
             }
-            _ => self.inline_text_control(field, value),
-        };
-        field_row(field, control, note)
+            _ => {
+                let errors = self.state.errors;
+                let error = local_error(errors, self.key(&field.id));
+                let control = self.inline_text_control(field, value);
+                field_row(field, control, error, note, self.control_place())
+            }
+        }
     }
 
     fn bool_field(&self, field: &Field, value: Option<&Value>, note: Option<Note>) -> AnyElement {
@@ -378,7 +430,7 @@ impl SettingsForm {
         })
         .test_id(&self.id(&field.id))
         .disabled(self.disabled);
-        field_row(field, control, note)
+        field_row(field, control, view(), note, ControlPlace::Beside)
     }
 
     fn choice_field(
@@ -390,19 +442,15 @@ impl SettingsForm {
         note: Option<Note>,
     ) -> AnyElement {
         let current = value.and_then(Value::as_str).unwrap_or_default().to_owned();
-        let shown = options
-            .iter()
-            .find(|option| option.value == current)
-            .map_or_else(
-                || {
-                    if current.is_empty() {
-                        "Choose\u{2026}".to_owned()
-                    } else {
-                        current.clone()
-                    }
-                },
-                |option| option.label.clone(),
-            );
+        let chosen = options.iter().find(|option| option.value == current);
+        let shown = match chosen {
+            Some(option) => text(option.label.clone()).shrink_and_truncate(),
+            None if current.is_empty() => text("Choose\u{2026}").shrink_and_truncate(),
+            // A value typed in that isn't one of the choices, such as a model id or an inference
+            // profile's ARN, often has no place to break and ends with what tells it apart: it's
+            // cut in its middle, so its start and its end both show.
+            None => text(current.clone()).shrink_and_truncate_middle(),
+        };
         let open = self.state.open_choice;
         let key = self.key(&field.id);
         // Nothing to choose and nothing to type: the field's description says why.
@@ -412,6 +460,9 @@ impl SettingsForm {
             .accessibility_label(field.label.clone())
             .disabled(self.disabled || nothing_to_choose)
             .on_press(self.toggle_pop_up(key.clone()))
+            // Shrinks to the room its row gives it, cutting its text, and its caret stays whole.
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .flex_row()
             .items_center()
             .gap(px(6.0))
@@ -425,7 +476,7 @@ impl SettingsForm {
             .active(|s| s.opacity(0.8))
             .disabled_style(|s| s.opacity(0.5))
             .child(
-                text(shown)
+                shown
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette::text_primary()),
@@ -437,7 +488,7 @@ impl SettingsForm {
         let options = options.to_vec();
         let list_key = key.clone();
         view()
-            .child(field_row(field, pop_up, note))
+            .child(field_row(field, pop_up, view(), note, self.control_place()))
             .child(when(
                 move || open.get().as_deref() == Some(list_key.as_str()),
                 move || form.choice_list(&field_for_list, &options, allow_custom, &current),
@@ -629,7 +680,9 @@ impl SettingsForm {
         rows.into_element()
     }
 
-    /// One option of a pop-up list: a check beside the chosen one, its label, its description.
+    /// One option of a pop-up list: a check beside the chosen one, its label, its description at
+    /// the right. Too long to sit side by side, the label and the description share the row and
+    /// each wraps in its part.
     fn option_row(
         self: &Rc<Self>,
         field: &Field,
@@ -660,6 +713,7 @@ impl SettingsForm {
             )))
             .child(
                 text(option.label.clone())
+                    .shrink_and_wrap()
                     .text_size(px(12.5))
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
@@ -671,6 +725,8 @@ impl SettingsForm {
         if let Some(description) = &option.description {
             row = row.child(view().flex_1()).child(
                 text(description.clone())
+                    .shrink_and_wrap()
+                    .text_right()
                     .text_size(px(11.5))
                     .text_color(palette::text_muted()),
             );
@@ -719,6 +775,10 @@ impl SettingsForm {
             .accessibility_label(field.label.clone())
             .disabled(self.disabled)
             .on_press(self.toggle_pop_up(key.clone()))
+            // Shrinks to the room its row gives it, cutting the secret's name, and its icons stay
+            // whole.
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .flex_row()
             .items_center()
             .gap(px(6.0))
@@ -734,6 +794,7 @@ impl SettingsForm {
             .child(icons::lock_permission(palette::text_muted()))
             .child(
                 text(shown)
+                    .shrink_and_truncate()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if missing {
@@ -748,7 +809,7 @@ impl SettingsForm {
         let field_for_list = field.clone();
         let list_key = key.clone();
         view()
-            .child(field_row(field, pop_up, note))
+            .child(field_row(field, pop_up, view(), note, self.control_place()))
             .child(when(
                 move || open.get().as_deref() == Some(list_key.as_str()),
                 move || form.secret_list(&field_for_list, &current),
@@ -816,8 +877,9 @@ impl SettingsForm {
         list.into_element()
     }
 
-    /// A one-line text box beside the label, with Save while what's typed differs from what's
-    /// saved (and Choose… for paths).
+    /// A one-line text box, with Save while what's typed differs from what's saved (and Choose…
+    /// for paths). The box is [`TEXT_BOX_WIDTH`] wide where there's room and shrinks where there
+    /// isn't, and the buttons stay whole beside it.
     fn inline_text_control(self: &Rc<Self>, field: &Field, value: Option<&Value>) -> AnyElement {
         let saved = text_of(&field.kind, value);
         let key = self.key(&field.id);
@@ -850,7 +912,9 @@ impl SettingsForm {
             })
             .on_submit(move |_: &str| submit())
             .placeholder(placeholder)
-            .w(px(220.0))
+            .w(px(TEXT_BOX_WIDTH))
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .disabled(self.disabled);
         if matches!(
             field.kind,
@@ -859,6 +923,8 @@ impl SettingsForm {
             box_ = box_.app_class("font-mono");
         }
         let mut row = view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .flex_row()
             .items_center()
             .gap(px(8.0))
@@ -901,13 +967,7 @@ impl SettingsForm {
                 .disabled(self.disabled),
             );
         }
-        let errors = self.state.errors;
-        view()
-            .gap(px(4.0))
-            .items_end()
-            .child(row)
-            .child(local_error(errors, key))
-            .into_element()
+        row.into_element()
     }
 
     /// A text box under the label, for long text, lists (one per line) and JSON.
@@ -1199,10 +1259,22 @@ enum Note {
     Hint(String),
 }
 
-/// A field's label and description on the left, its control on the right, and what's wrong
-/// with it, or a hint, underneath.
-fn field_row(field: &Field, control: impl IntoElement, note: Option<Note>) -> AnyElement {
-    let mut left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
+/// A field's label and description, its control, and underneath what's wrong with what was typed
+/// (`error`), what's wrong with its saved value, or a hint.
+///
+/// Beside the label ([`ControlPlace::Beside`]), the control sits at the right and keeps its width
+/// up to [`CONTROL_MAX_SHARE`] of the row, shrinking past it, and the label and description take
+/// the rest and wrap there; `error` is at the right under the control, wrapping across the row
+/// rather than widening the control. Under the label ([`ControlPlace::Under`]), the control keeps
+/// its width up to the row's, shrinking past it.
+fn field_row(
+    field: &Field,
+    control: impl IntoElement,
+    error: impl IntoElement,
+    note: Option<Note>,
+    place: ControlPlace,
+) -> AnyElement {
+    let mut left = view().gap(px(2.0)).child(
         text(field.label.clone())
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
@@ -1215,20 +1287,35 @@ fn field_row(field: &Field, control: impl IntoElement, note: Option<Note>) -> An
                 .text_color(palette::text_muted()),
         );
     }
-    view()
-        .px(px(16.0))
-        .py(px(12.0))
-        .gap(px(6.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(16.0))
-                .child(left)
-                .child(control),
-        )
-        .child(note_text(note))
+    let row = view().px(px(16.0)).py(px(12.0)).gap(px(6.0));
+    let (row, error) = match place {
+        ControlPlace::Beside => (
+            row.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(left.flex_1().min_w(px(0.0)))
+                    .child(
+                        view()
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .max_w(relative(CONTROL_MAX_SHARE))
+                            .flex_row()
+                            .justify_end()
+                            .child(control),
+                    ),
+            ),
+            view().items_end().child(error),
+        ),
+        ControlPlace::Under => (
+            row.child(left).child(view().flex_row().child(control)),
+            view().child(error),
+        ),
+    };
+    // The error and the note are one child, so a field with neither is as tall as it was.
+    row.child(view().child(error).child(note_text(note)))
         .into_element()
 }
 
@@ -1409,8 +1496,10 @@ pub fn notice_banner(notice: &Notice, test_id: &str) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
+                // A long link wraps, and its icon stays whole after it.
                 .child(
                     text(link.label.clone())
+                        .shrink_and_wrap()
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::link_blue()),
