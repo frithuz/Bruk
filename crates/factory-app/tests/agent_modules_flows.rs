@@ -5350,11 +5350,26 @@ fn a_cloud_sign_out_the_check_cant_verify_holds_the_run_until_retry_step() {
     ));
     open_held_run_from_inbox(&mut app, 1);
     app.wait_for_within(&refused, WAIT).unwrap();
+    // Opening the run checks Claude again, as its sign-out comes from the last check. The check's
+    // answer draws the run view again, its banner and Retry Step with it, though the sign-out
+    // stands, so a press as it landed went to a Retry Step that had just gone. Let the check land
+    // before pressing, until the wrapper from BRUK-253 waits before every press.
+    settle_background_jobs(&mut app);
 
-    // Retry Step tries Claude again, and the run finishes.
+    // Retry Step tries Claude again, and the run finishes. Should it not, what the fake was sent
+    // and what was saved tell a Retry Step that held the run again from one that never ran.
     app.press("id:wf-held-retry-step").unwrap();
     app.wait_for_within("Completed 'check-it' (3 steps)", WAIT)
-        .unwrap();
+        .unwrap_or_else(|err| {
+            let run = saved_run(&db_path, 1);
+            panic!(
+                "{err}\nthe fake was sent {:?}, run #1 is saved as {:?} ({}), and Claude's last check is {:?}",
+                fake.prompt_texts(),
+                run.status,
+                run.summary,
+                saved_check(&db_path),
+            )
+        });
     app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
     assert_eq!(fake.prompt_texts().len(), 2);
     assert_eq!(saved_check(&db_path), Some(ready_as("me@example.com")));
