@@ -209,3 +209,38 @@ pub fn wrapping_mono_block(gap: f32, lines: impl IntoIterator<Item = impl IntoEl
     }
     scroll().horizontal().child(column)
 }
+
+/// A text in paragraphs, for a [`wrapping_mono_block`] that shows a text with line breaks, such as a
+/// license or what a tool gave back, a text for each paragraph. Each paragraph is its run of lines
+/// with the blank lines before it, so that a blank line stays a line of the paragraph after it, and
+/// the paragraphs joined with line breaks are the text again, but for the blank lines at its end.
+/// A paragraph with a run too long to wrap is as wide as that run, and the others still wrap at the
+/// block's width.
+pub fn paragraphs(text: &str) -> Vec<&str> {
+    let text = text.trim_end();
+    let mut paragraphs = Vec::new();
+    // Where the paragraph being read starts, and where its last line with text ends.
+    let (mut start, mut text_end) = (0, None);
+    // Whether a blank line came after that line.
+    let mut blank_since_text = false;
+    let mut at = 0;
+    for line in text.split('\n') {
+        let end = at + line.len();
+        if line.trim().is_empty() {
+            blank_since_text = text_end.is_some();
+        } else {
+            if let Some(text_end) = text_end
+                && blank_since_text
+            {
+                paragraphs.push(&text[start..text_end]);
+                // After the line break that ends the paragraph's last line.
+                start = text_end + 1;
+            }
+            text_end = Some(end);
+            blank_since_text = false;
+        }
+        at = end + 1;
+    }
+    paragraphs.push(&text[start..]);
+    paragraphs
+}

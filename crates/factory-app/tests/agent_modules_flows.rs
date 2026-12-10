@@ -7186,3 +7186,365 @@ fn a_steps_long_config_and_working_dir_wrap_inside_the_step_inspector() {
         layout.edges(&working_dir).right
     );
 }
+
+// ---- Long text in chats (BRUK-239) -----------------------------------------------------------
+
+/// A chat title too long for the chat header beside its controls.
+const LONG_CHAT_TITLE: &str =
+    "Find out why the payments integration tests time out on CI and make them pass again";
+/// A worktree branch too long for the chat header's worktree button.
+const LONG_BRANCH: &str = "agent/chat-find-out-why-the-payments-integration-tests-time-out";
+/// The narrowest the chat header's worktree button gets: its icon and an ellipsis.
+const WORKTREE_BUTTON_MIN_WIDTH: f32 = 48.0;
+/// A lockfile's hash, with no place to break, too long for a line of the Changes panel or of a
+/// tool call's details.
+const LOCKFILE_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855e3b0c44298fc1c149afbf4c8996fb924";
+
+/// A chat with Claude, saved for the app to open.
+struct SavedChat {
+    id: &'static str,
+    title: &'static str,
+    /// The branch of its worktree, when it works in one.
+    branch: Option<&'static str>,
+    entries: Vec<factory_core::ChatEntry>,
+}
+
+/// Registers the repository at `repo_dir` as the project `name` in the database at `db_path`, and
+/// saves `chats` in it.
+fn save_chats(db_path: &Path, name: &str, repo_dir: &Path, chats: Vec<SavedChat>) {
+    let db = ProjectDatabase::open(db_path).unwrap();
+    let project = db.register_project(name, repo_dir, "main", "").unwrap();
+    for saved in chats {
+        let mut chat = factory_core::ChatSession::new(
+            saved.id,
+            project.id,
+            name,
+            AgentProviderId::from_static("claude"),
+            None,
+            None,
+            factory_core::ProjectSandboxMode::WorkspaceWrite,
+            factory_core::current_unix_seconds(),
+        );
+        chat.title = saved.title.to_owned();
+        chat.entries = saved.entries;
+        if let Some(branch) = saved.branch {
+            chat.workspace = factory_core::ChatWorkspace::Worktree;
+            chat.worktree = Some(factory_core::ChatWorktree {
+                path: repo_dir.with_file_name(format!("{}-worktree", saved.id)),
+                branch: branch.to_owned(),
+                pruned: false,
+            });
+        }
+        db.save_chat_session(&chat).unwrap();
+    }
+}
+
+/// Opens the chats of the app's only project, and in them the chat `id`, titled `title`.
+fn open_saved_chat(app: &mut Headless, id: &str, title: &str) {
+    app.press("id:sidebar-chats-1").unwrap();
+    let row = format!("id:chat-row-{id}");
+    app.wait_for_within(&row, WAIT).unwrap();
+    app.press(&row).unwrap();
+    app.wait_for(&format!("id:chat-header >> text:{title}"))
+        .unwrap();
+}
+
+/// A frozen worktree chat's header keeps every control whole and on screen in a window 1100 points
+/// wide: its long branch name gives up its room first, down to the button's icon and an ellipsis,
+/// and then its long title, cut with an ellipsis. In a wider window the title keeps the room the
+/// branch name gave up, and a short title and branch show whole, as they did. While a delete waits
+/// for confirmation, its question takes the title's room, and wraps beside Delete and Cancel,
+/// which stay whole, in the narrowest window (BRUK-239).
+#[test]
+fn a_frozen_worktree_chats_header_keeps_its_controls_in_a_narrow_window() {
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    // Claude isn't on the agent list, so its chats are frozen.
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("payments");
+    init_repo(&repo_dir);
+    save_chats(
+        &db_path,
+        "payments",
+        &repo_dir,
+        vec![
+            SavedChat {
+                id: "chat-long",
+                title: LONG_CHAT_TITLE,
+                branch: Some(LONG_BRANCH),
+                entries: Vec::new(),
+            },
+            SavedChat {
+                id: "chat-short",
+                title: "Tidy the README",
+                branch: Some("agent/chat-tidy"),
+                entries: Vec::new(),
+            },
+        ],
+    );
+    let mut app = start_with_db(db_path);
+    let (header, button) = ("id:chat-header", "id:chat-worktree-btn");
+
+    // Short values show whole, as they did.
+    open_saved_chat(&mut app, "chat-short", "Tidy the README");
+    let layout = Layout::of(app.screen());
+    layout.assert_one_line(&format!("{header} >> text:Tidy the README"));
+    layout.assert_one_line(&format!("{button} >> text:agent/chat-tidy"));
+
+    // In the window the app opens in, the branch name has given up its room before the title.
+    open_saved_chat(&mut app, "chat-long", LONG_CHAT_TITLE);
+    app.wait_for("id:chat-locked-pill >> text:Frozen").unwrap();
+    let (title, branch) = (
+        format!("{header} >> text:{LONG_CHAT_TITLE}"),
+        format!("{button} >> text:{LONG_BRANCH}"),
+    );
+    let layout = Layout::of(app.screen());
+    layout.assert_truncated(&branch, EllipsizeMode::Tail);
+    layout.assert_inside(&branch, button);
+    assert_eq!(layout.edges(button).width(), WORKTREE_BUTTON_MIN_WIDTH);
+    layout.assert_truncated(&title, EllipsizeMode::Tail);
+    assert!(
+        layout.edges(&title).width() > 200.0,
+        "{title} {:?}",
+        layout.edges(&title)
+    );
+
+    // At 1100 points, the title has given up its room too, and every control is whole, in order,
+    // inside the header.
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    assert_eq!(layout.edges(header).right, 1100.0);
+    layout.assert_truncated(&title, EllipsizeMode::Tail);
+    layout.assert_truncated(&branch, EllipsizeMode::Tail);
+    let mut before = layout.edges(&title).right;
+    for control in [
+        "id:chat-locked-pill",
+        button,
+        "id:chat-changes-btn",
+        "id:chat-context-btn",
+        "id:chat-access",
+        "id:chat-archive-btn",
+        "id:chat-delete-btn",
+    ] {
+        layout.assert_inside(control, header);
+        let edges = layout.edges(control);
+        assert!(
+            edges.left >= before,
+            "{control} {edges:?} runs into what's before it, up to {before}"
+        );
+        before = edges.right;
+    }
+    layout.assert_one_line("id:chat-locked-pill >> text:Frozen");
+    layout.assert_one_line("id:chat-access >> text:Workspace write");
+
+    // A delete's question takes the title's room; in the narrowest window it wraps beside Delete
+    // and Cancel.
+    app.press("id:chat-delete-btn").unwrap();
+    let question = "id:chat-delete-question";
+    app.wait_for(question).unwrap();
+    let (delete, cancel) = ("id:chat-delete-confirm", "id:chat-delete-cancel");
+    let layout = Layout::of(app.screen());
+    layout.assert_truncated(&title, EllipsizeMode::Tail);
+    for inside in [question, delete, cancel] {
+        layout.assert_inside(inside, header);
+    }
+    app.set_viewport(Size::new(px(960.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    assert_eq!(layout.edges(header).right, 960.0);
+    layout.assert_wraps(question);
+    for inside in [question, delete, cancel] {
+        layout.assert_inside(inside, header);
+    }
+    layout.assert_one_line(&format!("{delete} >> text:Delete"));
+    layout.assert_one_line(&format!("{cancel} >> text:Cancel"));
+    assert!(layout.edges(question).right <= layout.edges(delete).left);
+}
+
+/// With the Changes panel open, a subagent's line with a long name and status cuts both with an
+/// ellipsis, inside the transcript, and in a narrower window a failed tool call's error in what it
+/// did shrinks below its cap. A line of a tool call's output, and a diff line in the Changes panel,
+/// with a run too long to wrap, show whole in blocks that scroll sideways to their ends
+/// (BRUK-239).
+#[cfg(unix)]
+#[test]
+fn a_long_subagent_line_stays_inside_the_transcript_beside_the_changes_panel() {
+    use factory_core::{ChatEntry, ChatToolStatus};
+    use factory_types::{SubagentRun, SubagentStatus};
+    use nsh_core::{
+        EllipsizeMode,
+        prelude::{Size, px},
+    };
+
+    /// The widest a failed tool call's error gets in what a subagent did.
+    const ERROR_MAX_WIDTH: f32 = 220.0;
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("payments");
+    init_repo(&repo_dir);
+    // An uncommitted change for the Changes panel to show.
+    std::fs::write(
+        repo_dir.join("README.md"),
+        format!("demo\n{LOCKFILE_HASH}\n"),
+    )
+    .unwrap();
+    let error = "Permission denied: the sandbox keeps the agent out of ~/.ssh/known_hosts";
+    let subagent = SubagentRun {
+        child_id: "security-reviewer-2".to_owned(),
+        subagent_id: "security-reviewer".to_owned(),
+        name: "Security reviewer".to_owned(),
+        task: "Review the change for injection risks and secrets in logs".to_owned(),
+        status: SubagentStatus::Stopped,
+        entries: vec![ChatEntry::Tool {
+            tool_id: None,
+            verb: "Read".to_owned(),
+            target: "~/.ssh/known_hosts".to_owned(),
+            status: ChatToolStatus::Failed,
+            detail: error.to_owned(),
+            input: String::new(),
+            output: String::new(),
+        }],
+        duration_ms: Some(64_000),
+        tokens_unreported: true,
+        ..SubagentRun::default()
+    };
+    save_chats(
+        &db_path,
+        "payments",
+        &repo_dir,
+        vec![SavedChat {
+            id: "chat-review",
+            title: "Review the change",
+            branch: None,
+            entries: vec![
+                ChatEntry::User {
+                    text: "Review the change.".to_owned(),
+                    sent_at: 0,
+                    attachments: Vec::new(),
+                },
+                ChatEntry::Subagent { run: subagent },
+                ChatEntry::Tool {
+                    tool_id: None,
+                    verb: "Bash".to_owned(),
+                    target: "cat Cargo.lock".to_owned(),
+                    status: ChatToolStatus::Succeeded,
+                    detail: String::new(),
+                    input: "cat Cargo.lock".to_owned(),
+                    output: format!(
+                        "[[package]]\nname = \"serde\"\nchecksum = \"{LOCKFILE_HASH}\"\n"
+                    ),
+                },
+            ],
+        }],
+    );
+    let mut app = start_with_db(db_path);
+    app.set_viewport(Size::new(px(1280.0), px(920.0))).unwrap();
+    open_saved_chat(&mut app, "chat-review", "Review the change");
+    app.press("id:chat-changes-btn").unwrap();
+    let panel = "id:chat-changes-panel";
+    app.wait_for(panel).unwrap();
+    wait_for_chat_git_status(&mut app);
+    let diff_line = format!("text:+{LOCKFILE_HASH}");
+    app.wait_for(&diff_line).unwrap();
+
+    // The subagent's line cuts its name and its status inside it, and ends before the panel.
+    let line = "id:chat-subagent-1";
+    let (name, status) = (
+        format!("{line} >> text:Security reviewer (security-reviewer-2)"),
+        format!("{line} >> text:stopped before it reported its tokens \u{b7} 1:04"),
+    );
+    let layout = Layout::of(app.screen());
+    for cut in [&name, &status] {
+        layout.assert_truncated(cut, EllipsizeMode::Tail);
+        layout.assert_inside(cut, line);
+    }
+    layout.assert_one_line(&format!("{line} >> text:Subagent"));
+    assert!(
+        layout.edges(line).right <= layout.edges(panel).left,
+        "{line} {:?} runs into {panel} {:?}",
+        layout.edges(line),
+        layout.edges(panel)
+    );
+
+    // The diff line stays whole on one line, and the file's lines scroll sideways to its end.
+    let lines = "id:chat-diff-lines";
+    layout.assert_one_line(&diff_line);
+    layout.assert_scrolls_sideways_to(lines, &diff_line);
+    layout.assert_inside(lines, panel);
+
+    // In a narrower window, the failed call's error in what the subagent did gives up room below
+    // its cap, inside the list.
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+    app.press(line).unwrap();
+    let activity = "id:chat-subagent-1-activity";
+    let error = format!("{activity} >> text:{error}");
+    app.wait_for(&error).unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_truncated(&error, EllipsizeMode::Tail);
+    layout.assert_inside(&error, activity);
+    assert!(layout.edges(&error).width() < ERROR_MAX_WIDTH);
+
+    // The output's paragraph with the hash is as wide as the hash, and its block scrolls sideways
+    // to it.
+    app.press("id:chat-tool-2").unwrap();
+    let output = "id:chat-tool-2-output-block";
+    app.wait_for(output).unwrap();
+    let hash = format!("{output} >> text:/{LOCKFILE_HASH}/");
+    let layout = Layout::of(app.screen());
+    layout.assert_scrolls_sideways_to(output, &hash);
+    assert!(layout.edges(&hash).right > layout.edges(output).right);
+    layout.assert_inside(output, "id:chat-tool-2-details");
+}
+
+/// Agents with names too long for their tiles in a new chat's setup: each name is cut with an
+/// ellipsis inside its tile, as three of them share the row (BRUK-239).
+#[test]
+fn long_agent_names_are_cut_inside_the_new_chats_provider_tiles() {
+    use nsh_core::EllipsizeMode;
+
+    const AGENTS: [(&str, &str); 3] = [
+        ("acme-security", "Acme Security Review Agent for Payments"),
+        ("acme-docs", "Acme Documentation Writer for Payments"),
+        ("acme-tests", "Acme Integration Test Fixer for Payments"),
+    ];
+    let fakes = AGENTS.map(|(id, name)| Fake::ready_as(id, name));
+    let _modules = with_fakes(&fakes.iter().collect::<Vec<_>>());
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("tiles");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    add_agents(
+        &db_path,
+        &AGENTS.map(|(id, _)| AgentProviderId::from_static(id)),
+    );
+    let mut app = start_with_db(db_path);
+    open_chats_for(&mut app, "tiles", &repo_dir);
+    for (id, _) in AGENTS {
+        app.wait_for_within(&format!("id:chat-new-provider-{id}"), WAIT)
+            .unwrap();
+    }
+
+    let layout = Layout::of(app.screen());
+    for (id, name) in AGENTS {
+        let (tile, label) = (
+            format!("id:chat-new-provider-{id}"),
+            format!("id:chat-new-provider-{id}-label"),
+        );
+        assert!(
+            app.screen()
+                .matches(&format!("{tile} >> text:{name}"))
+                .unwrap(),
+            "{tile} doesn't read {name}"
+        );
+        layout.assert_truncated(&label, EllipsizeMode::Tail);
+        layout.assert_inside(&label, &tile);
+        layout.assert_inside(&tile, "id:chat-new-provider-group");
+    }
+}

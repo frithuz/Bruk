@@ -14,7 +14,7 @@
 use factory_licenses::{
     Embedded, FONTS, LicenseGroup, LicenseText, Notice, STANDARD_TEXT_NOTE, STD_TITLE,
 };
-use factory_ui_kit::long_text::wrapping_mono_block;
+use factory_ui_kit::long_text::{paragraphs, wrapping_mono_block};
 use nsh_base::button;
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
@@ -572,38 +572,6 @@ fn license_card(
     .into_element()
 }
 
-/// A license's text in paragraphs, for [`license_card`]: each paragraph is its run of lines with the
-/// blank lines before it, so that a blank line stays a line of the paragraph after it, and the
-/// paragraphs joined with line breaks are the text again, but for the blank lines at its end.
-fn paragraphs(license: &str) -> Vec<&str> {
-    let license = license.trim_end();
-    let mut paragraphs = Vec::new();
-    // Where the paragraph being read starts, and where its last line with text ends.
-    let (mut start, mut text_end) = (0, None);
-    // Whether a blank line came after that line.
-    let mut blank_since_text = false;
-    let mut at = 0;
-    for line in license.split('\n') {
-        let end = at + line.len();
-        if line.trim().is_empty() {
-            blank_since_text = text_end.is_some();
-        } else {
-            if let Some(text_end) = text_end
-                && blank_since_text
-            {
-                paragraphs.push(&license[start..text_end]);
-                // After the line break that ends the paragraph's last line.
-                start = text_end + 1;
-            }
-            text_end = Some(end);
-            blank_since_text = false;
-        }
-        at = end + 1;
-    }
-    paragraphs.push(&license[start..]);
-    paragraphs
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,25 +590,6 @@ mod tests {
     fn crates_are_counted_in_words() {
         assert_eq!(crates_label(1), "1 crate");
         assert_eq!(crates_label(346), "346 crates");
-    }
-
-    #[test]
-    fn a_license_is_split_into_paragraphs_that_keep_the_blank_lines_before_them() {
-        let license = "Copyright 2020\n\n\n----\nTITLE\n----\n\nPREAMBLE\nThe goals\n";
-        assert_eq!(
-            paragraphs(license),
-            [
-                "Copyright 2020",
-                "\n\n----\nTITLE\n----",
-                "\nPREAMBLE\nThe goals"
-            ]
-        );
-        assert_eq!(paragraphs(license).join("\n"), license.trim_end());
-
-        // Blank lines before the first paragraph stay with it, as do lines of spaces.
-        assert_eq!(paragraphs("\n  \nOne\n  \nTwo"), ["\n  \nOne", "  \nTwo"]);
-        assert_eq!(paragraphs("One line"), ["One line"]);
-        assert_eq!(paragraphs(""), [""]);
     }
 
     #[test]

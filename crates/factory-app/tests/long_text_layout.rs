@@ -1,11 +1,14 @@
 //! The pieces `factory-ui-kit` shares for long text (BRUK-231), each laid out on its own in a
 //! headless app: a text in a row shrinks before it wraps or cuts, a label and value row keeps its
 //! label on one line and wraps its value, a monospace block keeps each line whole and scrolls
-//! sideways, and a wrapping one wraps its lines and scrolls sideways only to a run that can't.
+//! sideways, and a wrapping one wraps its lines and scrolls sideways only to a run that can't, a
+//! text split into paragraphs for it.
 
 mod common;
 
-use factory_ui_kit::long_text::{TextInRow, label_value_row, mono_block, wrapping_mono_block};
+use factory_ui_kit::long_text::{
+    TextInRow, label_value_row, mono_block, paragraphs, wrapping_mono_block,
+};
 use nsh_core::{EllipsizeMode, element::Root, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -316,4 +319,26 @@ fn a_wrapping_mono_block_wraps_its_lines_and_scrolls_to_a_run_that_cant() {
             .font_family
             .is_some()
     );
+}
+
+/// A text with line breaks splits into paragraphs for a wrapping monospace block, each with the
+/// blank lines before it, which joined with line breaks are the text again, but for the blank lines
+/// at its end.
+#[test]
+fn a_text_is_split_into_paragraphs_that_keep_the_blank_lines_before_them() {
+    let license = "Copyright 2020\n\n\n----\nTITLE\n----\n\nPREAMBLE\nThe goals\n";
+    assert_eq!(
+        paragraphs(license),
+        [
+            "Copyright 2020",
+            "\n\n----\nTITLE\n----",
+            "\nPREAMBLE\nThe goals"
+        ]
+    );
+    assert_eq!(paragraphs(license).join("\n"), license.trim_end());
+
+    // Blank lines before the first paragraph stay with it, as do lines of spaces.
+    assert_eq!(paragraphs("\n  \nOne\n  \nTwo"), ["\n  \nOne", "  \nTwo"]);
+    assert_eq!(paragraphs("One line"), ["One line"]);
+    assert_eq!(paragraphs(""), [""]);
 }

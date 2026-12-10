@@ -28,7 +28,11 @@ use factory_store::{
     self as store, self, ActiveChatChanges, ActiveChatContext, ActiveChatMeta, ChatEntryRow,
     PendingChatAttachment,
 };
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{
+    icons,
+    long_text::{TextInRow, mono_block, paragraphs, wrapping_mono_block},
+    palette,
+};
 
 const LIST_WIDTH: f32 = 252.0;
 const TRANSCRIPT_MAX_WIDTH: f32 = 780.0;
@@ -42,6 +46,15 @@ const CONTEXT_PANEL_WIDTH: f32 = 300.0;
 const CHANGES_PANEL_WIDTH: f32 = 380.0;
 /// Items of a context group listed before "+N more".
 const CONTEXT_GROUP_SHOWN: usize = 8;
+/// The widest the header's worktree button grows with its branch name.
+const WORKTREE_BUTTON_MAX_WIDTH: f32 = 220.0;
+/// The narrowest the header's worktree button gets in a header short of room: its branch icon and
+/// an ellipsis (BRUK-239).
+const WORKTREE_BUTTON_MIN_WIDTH: f32 = 48.0;
+/// The share of a header's missing room that what gives way first takes, against 1 for the rest:
+/// a view gives up room in proportion to this times its width, so the others give up hardly any
+/// until it's as narrow as it gets (BRUK-239).
+const GIVES_WAY_FIRST: f32 = 1000.0;
 
 /// The Chats canvas for the selected project.
 pub fn chat_view() -> impl IntoElement {
@@ -753,9 +766,12 @@ fn provider_radio_option(provider: AgentProviderId, single: bool) -> impl IntoEl
                         }),
                 ),
         )
+        // Shrinks to the room the tile leaves it beside the radio and the badge, and a long name
+        // ends with an ellipsis inside the tile (BRUK-239).
         .child(
             text(provider.label())
-                .truncate()
+                .test_id(&format!("chat-new-provider-{}-label", provider.as_str()))
+                .shrink_and_truncate()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
@@ -768,7 +784,7 @@ fn provider_radio_option(provider: AgentProviderId, single: bool) -> impl IntoEl
         );
 
     if single {
-        tile.min_w(px(164.0))
+        tile.min_w(px(164.0)).flex_shrink(1.0)
     } else {
         tile.flex_1().min_w(px(0.0))
     }
@@ -1299,25 +1315,42 @@ fn transcript(
         )
 }
 
+/// The open chat's title and meta line at the left, its controls at the right. In a header too
+/// narrow for all of them, the worktree's branch name gives up room first, down to the button's
+/// icon, then the title and the meta line, cut with an ellipsis, so the controls stay whole and on
+/// screen (BRUK-239). While a delete waits for confirmation, its question takes the room: the
+/// title gives way first, then the question wraps.
 fn chat_header(
     meta: Memo<Option<ActiveChatMeta>>,
     lock: Memo<Option<store::ChatLock>>,
 ) -> impl IntoElement {
     let confirming_delete = signal(false);
+    let controls_shown =
+        move || !confirming_delete.get() && meta.get().is_some_and(|m| m.archived_at.is_none());
 
     view()
+        .test_id("chat-header")
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(8.0))
         .px(px(22.0))
         .py(px(10.0))
         .border_b_1()
         .border_color(palette::divider_color())
         .child(
             view()
-                .flex_1()
+                // As wide as its text, and the room the controls leave it.
+                .flex_grow(1.0)
+                .flex_shrink(move || {
+                    if confirming_delete.get() {
+                        GIVES_WAY_FIRST
+                    } else {
+                        1.0
+                    }
+                })
                 .min_w(px(0.0))
+                .mr(px(4.0))
                 .gap(px(2.0))
                 .child(
                     text(move || meta.get().map(|m| m.title).unwrap_or_default())
@@ -1333,136 +1366,127 @@ fn chat_header(
                         .text_color(palette::text_muted()),
                 ),
         )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                // While a delete waits for confirmation, its question takes the room.
-                .child(when(
-                    move || {
-                        !confirming_delete.get()
-                            && meta.get().is_some_and(|m| m.archived_at.is_some())
-                    },
-                    archived_pill,
-                ))
-                .child(when(
-                    move || {
-                        !confirming_delete.get()
-                            && meta.get().is_some_and(|m| m.archived_at.is_none())
-                    },
-                    move || {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(dynamic(move || match lock.get() {
-                                Some(lock) => {
-                                    lock_badge("chat-locked-pill", &lock, false).into_element()
+        .child(when(
+            move || !confirming_delete.get() && meta.get().is_some_and(|m| m.archived_at.is_some()),
+            archived_pill,
+        ))
+        // The header's own children (a region adds no view), so the worktree button gives up its
+        // room before the title does. While a delete waits for confirmation, its question takes
+        // their room.
+        .child(when(controls_shown, move || {
+            [
+                dynamic(move || {
+                    lock.get()
+                        .map(|lock| lock_badge("chat-locked-pill", &lock, false).into_element())
+                }),
+                dynamic(move || {
+                    meta.get()
+                        .and_then(|m| m.worktree)
+                        .map(|worktree| worktree_button(worktree.branch, worktree.path))
+                }),
+                when(
+                    move || meta.get().is_some_and(|m| m.is_git_repo),
+                    move || changes_button(meta),
+                )
+                .into_element(),
+                context_button(meta).into_element(),
+                sandbox_picker(
+                    "chat-access",
+                    move || meta.get().map(|m| m.sandbox).unwrap_or_default(),
+                    store::set_active_chat_sandbox,
+                )
+                .into_element(),
+            ]
+        }))
+        .child(dynamic(move || {
+            if confirming_delete.get() {
+                let has_worktree = meta.get_untracked().is_some_and(|m| {
+                    m.workspace == ChatWorkspace::Worktree && m.worktree.is_some()
+                });
+                view()
+                    // Gives up room once the title has: its question wraps, beside Delete and
+                    // Cancel, which stay whole.
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        text(if has_worktree {
+                            "Delete the chat and its worktree? Uncommitted changes there are lost."
+                        } else {
+                            "Delete this chat?"
+                        })
+                        .test_id("chat-delete-question")
+                        .shrink_and_wrap()
+                        .text_size(px(11.5))
+                        .text_color(palette::text_secondary()),
+                    )
+                    .child(
+                        button()
+                            .test_id("chat-delete-confirm")
+                            .accessibility_label("Delete")
+                            .on_press(move || {
+                                confirming_delete.set(false);
+                                if let Some(meta) = meta.get_untracked() {
+                                    store::delete_chat(&meta.id);
                                 }
-                                None => view().into_element(),
-                            }))
-                            .child(dynamic(move || match meta.get().and_then(|m| m.worktree) {
-                                Some(worktree) => {
-                                    worktree_button(worktree.branch, worktree.path).into_element()
-                                }
-                                None => view().into_element(),
-                            }))
-                            .child(when(
-                                move || meta.get().is_some_and(|m| m.is_git_repo),
-                                move || changes_button(meta),
-                            ))
-                            .child(context_button(meta))
-                            .child(sandbox_picker(
-                                "chat-access",
-                                move || meta.get().map(|m| m.sandbox).unwrap_or_default(),
-                                store::set_active_chat_sandbox,
-                            ))
-                    },
-                ))
-                .child(dynamic(move || {
-                    if confirming_delete.get() {
-                        let has_worktree = meta
-                            .get_untracked()
-                            .is_some_and(|m| m.workspace == ChatWorkspace::Worktree && m.worktree.is_some());
-                        view()
-                            .flex_row()
+                            })
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .rounded(px(6.0))
+                            .bg(palette::pill_error_bg())
+                            .border_1()
+                            .border_color(palette::pill_error_border())
+                            .active(|s| s.opacity(0.8))
+                            .child(
+                                text("Delete")
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::pill_error_text()),
+                            ),
+                    )
+                    .child(
+                        button()
+                            .test_id("chat-delete-cancel")
+                            .accessibility_label("Cancel")
+                            .on_press(move || confirming_delete.set(false))
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(palette::subtle_surface_bg()))
+                            .child(
+                                text("Cancel")
+                                    .text_size(px(11.5))
+                                    .text_color(palette::text_secondary()),
+                            ),
+                    )
+                    .into_element()
+            } else {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(when(
+                        move || meta.get().is_some_and(|m| m.archived_at.is_none()),
+                        move || archive_button(meta),
+                    ))
+                    .child(
+                        button()
+                            .test_id("chat-delete-btn")
+                            .accessibility_label("Delete chat")
+                            .on_press(move || confirming_delete.set(true))
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(7.0))
                             .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                text(if has_worktree {
-                                    "Delete the chat and its worktree? Uncommitted changes there are lost."
-                                } else {
-                                    "Delete this chat?"
-                                })
-                                .text_size(px(11.5))
-                                .text_color(palette::text_secondary()),
-                            )
-                            .child(
-                                button()
-                                    .test_id("chat-delete-confirm")
-                                    .accessibility_label("Delete")
-                                    .on_press(move || {
-                                        confirming_delete.set(false);
-                                        if let Some(meta) = meta.get_untracked() {
-                                            store::delete_chat(&meta.id);
-                                        }
-                                    })
-                                    .px(px(9.0))
-                                    .py(px(4.5))
-                                    .rounded(px(6.0))
-                                    .bg(palette::pill_error_bg())
-                                    .border_1()
-                                    .border_color(palette::pill_error_border())
-                                    .active(|s| s.opacity(0.8))
-                                    .child(
-                                        text("Delete")
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette::pill_error_text()),
-                                    ),
-                            )
-                            .child(
-                                button()
-                                    .accessibility_label("Cancel")
-                                    .on_press(move || confirming_delete.set(false))
-                                    .px(px(9.0))
-                                    .py(px(4.5))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                    .child(
-                                        text("Cancel")
-                                            .text_size(px(11.5))
-                                            .text_color(palette::text_secondary()),
-                                    ),
-                            )
-                            .into_element()
-                    } else {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(when(
-                                move || meta.get().is_some_and(|m| m.archived_at.is_none()),
-                                move || archive_button(meta),
-                            ))
-                            .child(
-                                button()
-                                    .test_id("chat-delete-btn")
-                                    .accessibility_label("Delete chat")
-                                    .on_press(move || confirming_delete.set(true))
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded(px(7.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                    .child(icons::close_x(palette::text_muted())),
-                            )
-                            .into_element()
-                    }
-                })),
-        )
+                            .justify_center()
+                            .hover(|s| s.bg(palette::subtle_surface_bg()))
+                            .child(icons::close_x(palette::text_muted())),
+                    )
+                    .into_element()
+            }
+        }))
 }
 
 fn archived_pill() -> impl IntoElement {
@@ -1844,7 +1868,9 @@ fn archived_note_at(
     }
 }
 
-/// The chat's worktree branch; pressing it shows the folder in Finder.
+/// The chat's worktree branch; pressing it shows the folder in Finder. A long branch name ends in
+/// an ellipsis inside the button's width cap, and in a header short of room the button gives up
+/// room first, down to its icon and an ellipsis (BRUK-239).
 fn worktree_button(branch: String, path: std::path::PathBuf) -> impl IntoElement {
     button()
         .test_id("chat-worktree-btn")
@@ -1865,7 +1891,9 @@ fn worktree_button(branch: String, path: std::path::PathBuf) -> impl IntoElement
         .items_center()
         .gap(px(5.0))
         .h(px(28.0))
-        .max_w(px(220.0))
+        .flex_shrink(GIVES_WAY_FIRST)
+        .min_w(px(WORKTREE_BUTTON_MIN_WIDTH))
+        .max_w(px(WORKTREE_BUTTON_MAX_WIDTH))
         .px(px(9.0))
         .rounded(px(7.0))
         .border_1()
@@ -1878,12 +1906,11 @@ fn worktree_button(branch: String, path: std::path::PathBuf) -> impl IntoElement
                 .flex_shrink_0()
                 .child(icons::git_branch(palette::text_muted())),
         )
-        // Shrinks inside the button's width cap so a long branch name ends in an ellipsis.
+        // Shrinks inside the button's width so a long branch name ends in an ellipsis.
         .child(
             text(branch)
                 .flex_1()
-                .min_w(px(0.0))
-                .truncate()
+                .shrink_and_truncate()
                 .app_class("font-mono")
                 .text_size(px(11.0))
                 .text_color(palette::text_secondary()),
@@ -2696,7 +2723,8 @@ fn subagent_status_icon(status: SubagentStatus) -> AnyElement {
 
 /// A subagent the agent started (BRUK-113), where its start call was: a folded line naming it,
 /// saying how it stands and what it took, that opens to its task, what it did (its replies,
-/// reasoning, tool calls and notices) and its report.
+/// reasoning, tool calls and notices) and its report. A line too long for the transcript cuts its
+/// name and its status with an ellipsis, so it stays inside (BRUK-239).
 fn subagent_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
     let open = signal(false);
     let first = row.get_untracked();
@@ -2721,7 +2749,7 @@ fn subagent_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
         )
         .child(
             text(move || run().label())
-                .flex_shrink_0()
+                .shrink_and_truncate()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_primary()),
@@ -2737,9 +2765,11 @@ fn subagent_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
         .child(
             view()
                 .test_id(&format!("chat-subagent-status-{child_id}"))
-                .flex_shrink_0()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .child(
                     text(move || run().status_line())
+                        .shrink_and_truncate()
                         .tabular_nums()
                         .text_size(px(11.5))
                         .text_color(move || subagent_status_color(run().status)),
@@ -2768,7 +2798,12 @@ fn subagent_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
                     .border_color(palette::divider_color())
                     .bg(palette::card_inset_bg())
                     .overflow_hidden()
-                    .child(step_section(|| "Task", move || run().task, false))
+                    .child(step_section(
+                        &format!("chat-subagent-{index}-task-block"),
+                        || "Task",
+                        move || run().task,
+                        false,
+                    ))
                     .child(dynamic(move || {
                         subagent_activity(index, &run()).into_element()
                     }))
@@ -2777,7 +2812,12 @@ fn subagent_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
                         move || {
                             view()
                                 .test_id(&format!("chat-subagent-{index}-report"))
-                                .child(step_section(|| "Report", move || run().report, true))
+                                .child(step_section(
+                                    &format!("chat-subagent-{index}-report-block"),
+                                    || "Report",
+                                    move || run().report,
+                                    true,
+                                ))
                         },
                     ))
             },
@@ -2859,11 +2899,12 @@ fn subagent_activity(index: usize, run: &ChatSubagentRun) -> impl IntoElement {
                             .text_size(px(11.5))
                             .text_color(palette::text_muted()),
                     );
+                // Shrinks below its cap in a narrow transcript (BRUK-239).
                 if *status == ChatToolStatus::Failed && !detail.is_empty() {
                     line = line.child(
                         text(detail.clone())
+                            .shrink_and_truncate()
                             .max_w(px(220.0))
-                            .truncate()
                             .text_size(px(11.0))
                             .text_color(palette::destructive_text()),
                     );
@@ -3228,10 +3269,11 @@ fn tool_call_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
                 let tool = tool();
                 tool.status == ChatToolStatus::Failed && !tool.detail.is_empty()
             },
+            // Shrinks below its cap in a narrow transcript (BRUK-239).
             move || {
                 text(move || tool().detail)
+                    .shrink_and_truncate()
                     .max_w(px(260.0))
-                    .truncate()
                     .text_size(px(11.0))
                     .text_color(palette::destructive_text())
             },
@@ -3260,6 +3302,7 @@ fn tool_call_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
                     .bg(palette::card_inset_bg())
                     .overflow_hidden()
                     .child(step_section(
+                        &format!("chat-tool-{index}-input-block"),
                         move || {
                             if is_command_tool(&tool().verb) {
                                 "Command"
@@ -3281,6 +3324,7 @@ fn tool_call_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
                         false,
                     ))
                     .child(step_section(
+                        &format!("chat-tool-{index}-output-block"),
                         || "Output",
                         move || {
                             let tool = tool();
@@ -3424,8 +3468,17 @@ fn step_header(
         .child(summary)
 }
 
-/// A labelled block of a step's details, monospaced and selectable so it can be copied.
+/// A labelled block of a step's details, monospaced and selectable so it can be copied, under
+/// the test id `test_id`.
+///
+/// Its text wraps at the block's width, but a line with a run too long to wrap (a lockfile hash, a
+/// base64 string, a long URL) can't, and the details' `overflow_hidden` would cut its end off
+/// (BRUK-239). So the text is in a wrapping monospace block, a text for each of its paragraphs: a
+/// paragraph with such a run is as wide as the run, and the block scrolls sideways to it, while
+/// the others still wrap at the block's width. The paragraphs select together, and a copy gives the
+/// text as it is.
 fn step_section(
+    test_id: &str,
     title: impl Fn() -> &'static str + 'static,
     body: impl Fn() -> String + 'static,
     divided: bool,
@@ -3436,6 +3489,7 @@ fn step_section(
     } else {
         section
     };
+    let test_id = test_id.to_owned();
     section
         .child(
             text(title)
@@ -3443,15 +3497,18 @@ fn step_section(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_muted()),
         )
-        .child(
-            text(body)
-                .w_full()
-                .min_w(px(0.0))
-                .selectable(true)
-                .app_class("font-mono")
-                .text_size(px(11.5))
-                .text_color(palette::text_primary()),
-        )
+        .child(view().selectable(true).child(dynamic(move || {
+            let body = body();
+            wrapping_mono_block(
+                0.0,
+                paragraphs(&body).into_iter().map(|paragraph| {
+                    text(paragraph.to_owned())
+                        .text_size(px(11.5))
+                        .text_color(palette::text_primary())
+                }),
+            )
+            .test_id(&test_id)
+        })))
 }
 
 /// A notice; the error of a turn whose agent didn't open the session in time has Try Again,
@@ -3676,6 +3733,8 @@ fn permission_prompt_card(
     )
 }
 
+/// "<agent> is working…" under the transcript while a reply runs. A long agent name in a narrow
+/// transcript wraps the line (BRUK-239).
 fn working_indicator(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
     view()
         .flex_row()
@@ -3692,6 +3751,7 @@ fn working_indicator(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
                     format!("{name} is waiting for your answer…")
                 }
             })
+            .shrink_and_wrap()
             .text_size(px(12.0))
             .text_color(palette::text_muted()),
         )
@@ -4388,6 +4448,8 @@ fn changes_panel_body(
     };
 
     let file_noun = if diffs.len() == 1 { "file" } else { "files" };
+    // A summary too long for the panel beside Collapse all, as a large diff's counts make it, is
+    // cut with an ellipsis before them; the counts and the button stay whole (BRUK-239).
     body = body.child(
         view()
             .flex_row()
@@ -4397,17 +4459,21 @@ fn changes_panel_body(
             .pt(px(2.0))
             .child(
                 view()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
                     .child(
                         text(format!("{section_label} · {} {file_noun}", diffs.len()))
+                            .shrink_and_truncate()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_subdued()),
                     )
                     .child(
                         text(format!("+{add_total}"))
+                            .flex_shrink_0()
                             .app_class("font-mono")
                             .tabular_nums()
                             .text_size(px(11.0))
@@ -4416,6 +4482,7 @@ fn changes_panel_body(
                     )
                     .child(
                         text(format!("−{del_total}"))
+                            .flex_shrink_0()
                             .app_class("font-mono")
                             .tabular_nums()
                             .text_size(px(11.0))
@@ -4983,10 +5050,7 @@ fn chat_diff_file_card(
         );
 
     if !collapsed {
-        let mut lines_col = view()
-            .border_t_1()
-            .border_color(palette::divider_color())
-            .py(px(5.0));
+        let mut lines_col = view();
         if !file.hunk_header.is_empty() {
             lines_col = lines_col.child(
                 text(file.hunk_header.clone())
@@ -5015,7 +5079,15 @@ fn chat_diff_file_card(
                 ),
             );
         }
-        card = card.child(lines_col);
+        // Each line stays whole, a lockfile's hash or a minified line too, and the lines scroll
+        // sideways to the end of one wider than the card (BRUK-239).
+        card = card.child(
+            view()
+                .border_t_1()
+                .border_color(palette::divider_color())
+                .py(px(5.0))
+                .child(mono_block(lines_col).test_id("chat-diff-lines")),
+        );
     }
 
     card
