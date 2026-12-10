@@ -124,7 +124,9 @@ pub(crate) fn pasted_attachments_dir() -> std::path::PathBuf {
 pub(crate) const PASTED_ATTACHMENT_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 
 /// Saves pasted bytes as `dir/<now>-<seq>/<name>` (a folder of its own keeps the file's name,
-/// which the chat shows), unless there are more of them than an attachment may have.
+/// which the chat shows), unless there are more of them than an attachment may have. Every Bruk
+/// on the machine shares `dir` and counts `seq` from 1, so when another has that folder already
+/// the bytes go in `dir/<now>-<seq>-<n>` instead, with the first `n` from 1 that is free.
 pub(crate) fn save_pasted_attachment(
     dir: &std::path::Path,
     name: &str,
@@ -143,16 +145,39 @@ pub(crate) fn save_pasted_attachment(
             format_bytes(CHAT_ATTACHMENT_MAX_BYTES)
         ));
     }
-    let folder = dir.join(format!("{now}-{seq}"));
+    let failed = |err: std::io::Error| format!("Couldn't attach the pasted {name}: {err}");
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    // The folder is this Bruk's only when this is the call that makes it: another Bruk that
+    // pasted in the same second may be using one of the same name, and deletes it once its
+    // message has taken the file.
+    let mut taken = 0;
+    let folder = loop {
+        let folder = match taken {
+            0 => dir.join(format!("{now}-{seq}")),
+            n => dir.join(format!("{now}-{seq}-{n}")),
+        };
+        match std::fs::create_dir(&folder) {
+            Ok(()) => break folder,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    && taken < PASTED_ATTACHMENT_MAX_TAKEN_FOLDERS =>
+            {
+                taken += 1;
+            }
+            Err(err) => return Err(failed(err)),
+        }
+    };
     let path = folder.join(&name);
-    std::fs::create_dir_all(&folder)
-        .and_then(|()| std::fs::write(&path, data))
-        .map_err(|err| {
-            let _ = std::fs::remove_dir_all(&folder);
-            format!("Couldn't attach the pasted {name}: {err}")
-        })?;
+    std::fs::write(&path, data).map_err(|err| {
+        let _ = std::fs::remove_dir_all(&folder);
+        failed(err)
+    })?;
     Ok(path)
 }
+
+/// How many folders of the same `<now>-<seq>` a paste passes over, taken by other Bruks, before it
+/// gives up rather than look further.
+const PASTED_ATTACHMENT_MAX_TAKEN_FOLDERS: u32 = 1000;
 
 /// Deletes a pasted file once nothing needs it (taken out of the composer, or copied into its
 /// chat), with the folder it was saved in. Files anywhere else are left alone.

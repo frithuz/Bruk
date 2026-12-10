@@ -3909,6 +3909,40 @@ fn pasted_files_are_limited_and_cleaned_up() {
     assert!(other.exists());
 }
 
+#[test]
+fn pasted_files_from_two_bruks_in_the_same_second_keep_their_own_folders() {
+    // Every Bruk shares the folder and counts from 1, so two that paste in the same second save
+    // with the same `now` and `seq`.
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("bruk-pasted");
+    let now = 1_000_000;
+
+    let mine = save_pasted_attachment(&dir, "image.png", b"mine", now, 1).unwrap();
+    let theirs = save_pasted_attachment(&dir, "image.png", b"theirs", now, 1).unwrap();
+    let third = save_pasted_attachment(&dir, "image.png", b"third", now, 1).unwrap();
+    assert_eq!(mine, dir.join(format!("{now}-1")).join("image.png"));
+    assert_eq!(theirs, dir.join(format!("{now}-1-1")).join("image.png"));
+    assert_eq!(third, dir.join(format!("{now}-1-2")).join("image.png"));
+    assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
+
+    // Sending one deletes its folder and leaves the other's file.
+    remove_pasted_attachment(&dir, &mine);
+    assert!(!mine.parent().unwrap().exists());
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
+    remove_pasted_attachment(&dir, &third);
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
+
+    // A folder freed is used again.
+    let again = save_pasted_attachment(&dir, "image.png", b"again", now, 1).unwrap();
+    assert_eq!(again, mine);
+
+    // Their time is read from the folder's name like any other's, to clear them a day on.
+    remove_stale_pasted_attachments(&dir, now + PASTED_ATTACHMENT_MAX_AGE_SECS + 1, &[]);
+    assert!(!theirs.exists());
+    assert!(!again.exists());
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .args(args)
