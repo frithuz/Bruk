@@ -702,3 +702,161 @@ fn the_catch_up_banners_long_changes_wrap_inside_it() {
     }
     layout.assert_wraps("id:machine-catch-up-change-1");
 }
+
+// ---- Long text in Settings › Machines (BRUK-246) -------------------------------------------------
+
+/// A machine name of 49 characters, too long for the detail header of Settings › Machines.
+const LONG_PREFS_MACHINE_NAME: &str = "build-mac-mini-02.platform-engineering.example.io";
+/// A jump host too long for its row beside Change..., with no place to break.
+const LONG_JUMP_HOST: &str = "deploy@bastion-01.prod.us-east-1.compute.example.com";
+/// A Keychain label too long for its row beside Change..., such as an email address.
+const LONG_KEY_LABEL: &str = "platform-build-runner@engineering.example.io";
+
+/// Lays the Settings window out at its default width, 860 points, and at its minimum, 760, and
+/// has `check` look at it at each width.
+fn at_settings_widths(app: &mut nsh_testing::Headless, check: impl Fn(&Layout<'_>, f32)) {
+    for width in [860.0, 760.0] {
+        resize_settings(app, width);
+        let layout = Layout::of(app.screen());
+        assert_eq!(layout.edges("id:prefs-surface").width(), width);
+        check(&layout, width);
+    }
+}
+
+/// A machine with a 49-character name, a long jump host and a long Keychain label keeps them
+/// inside the detail column of Settings › Machines at the window's default and minimum widths: the
+/// name is cut with an ellipsis before the status and Test Connection, which stay whole, the jump
+/// host is cut in its middle, and the key and the core update policy wrap, each value clear of its
+/// button. Sign Out... and Remove Machine... ask with a question that wraps beside their buttons,
+/// which stay whole inside the column. A short user keeps to one line, uncut (BRUK-246).
+#[test]
+fn long_machine_values_and_confirmations_stay_inside_settings_machines() {
+    use nsh_core::EllipsizeMode;
+
+    factory_flags::testing::enable(Flag::Machines);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-machines").unwrap();
+    app.press("id:prefs-tab-machines").unwrap();
+    app.wait_for("Ubuntu 24.04.1 LTS").unwrap();
+
+    // A machine with a long name, then a long jump host and SSH key.
+    app.press("id:prefs-machine-add").unwrap();
+    app.wait_for("id:prefs-new-machine-name").unwrap();
+    app.type_text("id:prefs-new-machine-name", LONG_PREFS_MACHINE_NAME)
+        .unwrap();
+    app.type_text("id:prefs-new-machine-ipv4", "10.0.4.88")
+        .unwrap();
+    app.press("id:prefs-new-machine-submit").unwrap();
+    app.wait_for(&format!("Added machine '{LONG_PREFS_MACHINE_NAME}'."))
+        .unwrap();
+    app.press("id:prefs-machine-edit-jump-host").unwrap();
+    app.wait_for("id:prefs-inline-input").unwrap();
+    app.type_text("id:prefs-inline-input", LONG_JUMP_HOST)
+        .unwrap();
+    app.press("role:button[Save Jump Host]").unwrap();
+    app.wait_for(&format!("Jump host set to '{LONG_JUMP_HOST}'."))
+        .unwrap();
+    app.press("id:prefs-machine-change-ssh-key").unwrap();
+    app.wait_for("id:prefs-inline-input").unwrap();
+    app.clear("id:prefs-inline-input").unwrap();
+    app.type_text("id:prefs-inline-input", LONG_KEY_LABEL)
+        .unwrap();
+    app.press("role:button[Save Key]").unwrap();
+    app.wait_for(&format!("SSH key set to '{LONG_KEY_LABEL}'."))
+        .unwrap();
+
+    let detail = "id:prefs-machine-detail";
+    at_settings_widths(&mut app, |layout, width| {
+        layout.assert_within_sides(detail, "id:prefs-surface");
+
+        // The name is cut before the status and Test Connection, which stay whole.
+        let (header, name, actions) = (
+            "id:prefs-machine-header",
+            "id:prefs-machine-name",
+            "id:prefs-machine-header-actions",
+        );
+        layout.assert_within_sides(header, detail);
+        layout.assert_truncated(name, EllipsizeMode::Tail);
+        layout.assert_inside(actions, header);
+        layout.assert_one_line(&format!("{actions} >> text:Connected"));
+        layout.assert_one_line("id:prefs-machine-test-connection >> text:Test Connection");
+        assert!(layout.edges(name).right <= layout.edges(actions).left);
+
+        // Each value stays clear of its button, which stays whole inside the column.
+        for (value, button) in [
+            ("id:prefs-machine-user", "id:prefs-machine-change-user"),
+            (
+                "id:prefs-machine-jump-host",
+                "id:prefs-machine-edit-jump-host",
+            ),
+            (
+                "id:prefs-machine-ssh-key",
+                "id:prefs-machine-change-ssh-key",
+            ),
+            (
+                "id:prefs-machine-data-schema",
+                "id:prefs-machine-check-core",
+            ),
+            (
+                "id:prefs-machine-core-updates",
+                "id:prefs-machine-change-core-updates",
+            ),
+        ] {
+            layout.assert_within_sides(button, detail);
+            assert!(
+                layout.edges(value).right <= layout.edges(button).left,
+                "{value} runs under {button} at {width} points"
+            );
+        }
+        layout.assert_one_line("id:prefs-machine-user");
+        layout.assert_truncated("id:prefs-machine-jump-host", EllipsizeMode::Middle);
+        layout.assert_wraps("id:prefs-machine-ssh-key");
+        layout.assert_wraps("id:prefs-machine-core-updates");
+    });
+
+    // Signing Claude Code out asks first, beside Cancel and Sign Out.
+    app.press("id:prefs-machine-claude-auth").unwrap();
+    let banner = "id:prefs-machine-claude-signout-confirmation";
+    app.wait_for(banner).unwrap();
+    at_settings_widths(&mut app, |layout, _| {
+        let question = "id:prefs-machine-claude-signout-question";
+        layout.assert_within_sides(banner, detail);
+        layout.assert_wraps(question);
+        layout.assert_inside(question, banner);
+        for (button, label) in [
+            ("id:prefs-machine-claude-signout-cancel", "Cancel"),
+            ("id:prefs-machine-claude-signout-confirm", "Sign Out"),
+        ] {
+            layout.assert_inside(button, banner);
+            layout.assert_one_line(&format!("{button} >> text:{label}"));
+            assert!(layout.edges(question).right <= layout.edges(button).left);
+        }
+    });
+    app.press("id:prefs-machine-claude-signout-cancel").unwrap();
+    app.wait_for_gone(banner, std::time::Duration::from_secs(10))
+        .unwrap();
+
+    // Removing the machine asks first, beside Cancel and Remove Machine.
+    app.press("id:prefs-machine-remove").unwrap();
+    let banner = "id:prefs-machine-remove-confirmation";
+    app.wait_for(banner).unwrap();
+    at_settings_widths(&mut app, |layout, _| {
+        let question = "id:prefs-machine-remove-question";
+        layout.assert_within_sides(banner, detail);
+        layout.assert_wraps(question);
+        layout.assert_inside(question, banner);
+        for (button, label) in [
+            ("id:prefs-machine-remove-cancel", "Cancel"),
+            ("id:prefs-machine-remove-confirm", "Remove Machine"),
+        ] {
+            layout.assert_inside(button, banner);
+            layout.assert_one_line(&format!("{button} >> text:{label}"));
+            assert!(layout.edges(question).right <= layout.edges(button).left);
+        }
+    });
+    app.press("id:prefs-machine-remove-confirm").unwrap();
+    app.wait_for(&format!("Removed machine '{LONG_PREFS_MACHINE_NAME}'."))
+        .unwrap();
+}

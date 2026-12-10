@@ -24,7 +24,7 @@ use factory_ui_common::settings_form::{
     SettingsForm, SettingsFormState, card, card_divider, notice_banner, primary_button,
     secondary_button, value_row,
 };
-use factory_ui_kit::palette;
+use factory_ui_kit::{long_text::TextInRow, palette};
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 
@@ -506,6 +506,7 @@ fn download_consent(
             .clone()
             .unwrap_or_else(|| "License".to_owned());
         let row = match preview.license_url.clone() {
+            // A long name is cut with an ellipsis inside the row.
             Some(url) => view()
                 .flex_row()
                 .items_center()
@@ -518,8 +519,11 @@ fn download_consent(
                         .test_id(&id(provider, "license"))
                         .accessibility_label(license.clone())
                         .on_press(move || store::open_agent_module_sign_in_url(&url))
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .child(
                             text(license)
+                                .shrink_and_truncate()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::link_blue()),
@@ -566,6 +570,8 @@ fn install_progress(
         .px(px(16.0))
         .py(px(12.0))
         .gap(px(8.0))
+        // A long phase wraps beside Cancel, which stays whole, so the install can always be
+        // cancelled.
         .child(
             view()
                 .flex_row()
@@ -574,6 +580,8 @@ fn install_progress(
                 .gap(px(12.0))
                 .child(
                     text(phase)
+                        .test_id(&id(provider, "install-phase"))
+                        .shrink_and_wrap()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::text_primary()),
@@ -591,6 +599,7 @@ fn install_progress(
                         },
                     )
                     .test_id(&id(provider, "install-cancel"))
+                    .flex_shrink_0()
                     .disabled(activity.stopping),
                 ),
         );
@@ -1184,9 +1193,12 @@ fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> An
                 .text_size(px(12.5))
                 .text_color(palette::text_secondary()),
             )
+            // A sign-in link's query has no place to break: it keeps to one line, cut with an
+            // ellipsis, and Copy Link copies all of it.
             .child(
                 text(url.clone())
                     .test_id(&id(provider, "sign-in-url"))
+                    .shrink_and_truncate()
                     .app_class("font-mono")
                     .text_size(px(12.0))
                     .text_color(palette::text_primary()),

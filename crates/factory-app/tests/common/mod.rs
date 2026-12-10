@@ -209,6 +209,12 @@ pub fn resize_window_holding(app: &mut Headless, selector: &str, size: Size<Poin
     app.settle();
 }
 
+/// Lays the Settings window out `width` points wide, at its usual height, as when the user resizes
+/// it ([`resize_window_holding`]): it opens 860 points wide and goes down to 760.
+pub fn resize_settings(app: &mut Headless, width: f32) {
+    resize_window_holding(app, "id:prefs-surface", Size::new(px(width), px(740.0)));
+}
+
 /// Presses an agent's row in Preferences, once the launch-time agent checks have landed, and waits
 /// for that agent's detail pane to show `pane`.
 pub fn select_provider(app: &mut Headless, row: &str, pane: &str) {

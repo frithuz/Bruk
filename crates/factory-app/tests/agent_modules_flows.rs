@@ -97,7 +97,11 @@ struct FakeState {
     /// through Amazon Bedrock): the status says so ([`CLOUD_FIX`]).
     cloud_sign_in: bool,
     finish_install: bool,
+    /// What an install says it's doing, in place of downloading the agent.
+    install_phase: Option<String>,
     finish_sign_in: bool,
+    /// The page a browser sign-in opens, in place of [`LOGIN_URL`].
+    login_url: Option<String>,
     redetected: u32,
     /// How often the host asked for the status.
     status_calls: u32,
@@ -599,8 +603,14 @@ impl AgentProvider for FakeAgent {
             self.0.state().available_update = Some("1.3.0".to_owned());
             return Ok(self.0.install_status());
         }
+        let phase = self
+            .0
+            .state()
+            .install_phase
+            .clone()
+            .unwrap_or_else(|| "Downloading claude-agent-acp".to_owned());
         progress.report(ProgressReport::bytes(
-            "Downloading claude-agent-acp",
+            phase,
             50 * 1024 * 1024,
             Some(100 * 1024 * 1024),
         ));
@@ -653,7 +663,8 @@ impl AgentProvider for FakeAgent {
         self.0.state().key_login = false;
         match request.method_id.as_str() {
             "browser" => {
-                events.emit(AuthEvent::open_url(LOGIN_URL));
+                let url = self.0.state().login_url.clone();
+                events.emit(AuthEvent::open_url(url.as_deref().unwrap_or(LOGIN_URL)));
                 events.emit(AuthEvent::Status {
                     message: "Waiting for the browser\u{2026}".to_owned(),
                 });
@@ -7646,4 +7657,221 @@ fn long_agent_names_are_cut_inside_the_new_chats_provider_tiles() {
         layout.assert_inside(&label, &tile);
         layout.assert_inside(&tile, "id:chat-new-provider-group");
     }
+}
+
+// ---- Long text in Settings › Providers, Modules and Advanced (BRUK-246) ------------------------
+
+/// What an agent installed with npm says while it installs: too long for the room Cancel leaves.
+const LONG_INSTALL_PHASE: &str =
+    "Installing @agentclientprotocol/claude-agent-acp 0.113.0 with pnpm 10.x";
+
+/// At the Settings window's minimum width, a long install phase wraps beside Cancel, which stays
+/// whole inside the Installation card and still stops the install. Before installing, the short
+/// license link keeps to one line, uncut (BRUK-246).
+#[test]
+fn a_long_install_phase_wraps_beside_cancel_at_the_minimum_width() {
+    let fake = Fake::default();
+    fake.state().install_phase = Some(LONG_INSTALL_PHASE.to_owned());
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+    let card = "id:prefs-claude-module-install";
+
+    app.wait_for_within("id:prefs-claude-module-download-preview", WAIT)
+        .unwrap();
+    resize_settings(&mut app, 760.0);
+    {
+        let layout = Layout::of(app.screen());
+        assert_eq!(layout.edges("id:prefs-surface").width(), 760.0);
+        let license = "id:prefs-claude-module-license";
+        layout.assert_inside(license, card);
+        layout.assert_one_line(&format!("{license} >> text:Apache-2.0"));
+    }
+
+    press_for(
+        &mut app,
+        "id:prefs-claude-module-install-button",
+        LONG_INSTALL_PHASE,
+    );
+    resize_settings(&mut app, 760.0);
+    let layout = Layout::of(app.screen());
+    let (progress, phase, cancel) = (
+        "id:prefs-claude-module-install-progress",
+        "id:prefs-claude-module-install-phase",
+        "id:prefs-claude-module-install-cancel",
+    );
+    layout.assert_within_sides(card, "id:prefs-surface");
+    layout.assert_inside(progress, card);
+    layout.assert_wraps(phase);
+    layout.assert_inside(phase, progress);
+    layout.assert_inside(cancel, progress);
+    layout.assert_one_line(&format!("{cancel} >> text:Cancel"));
+    assert!(layout.edges(phase).right <= layout.edges(cancel).left);
+
+    app.press(cancel).unwrap();
+    app.wait_for_within("Stopped installing Claude.", WAIT)
+        .unwrap();
+    assert!(fake.state().installed.is_none());
+}
+
+/// At the Settings window's minimum width, the message after Reset Settings to Defaults, which
+/// says what Claude's module deletes, wraps beside the button, which stays whole inside the window
+/// (BRUK-246).
+#[test]
+fn the_reset_message_wraps_beside_reset_at_the_minimum_width() {
+    let fake = Fake::installed("1.2.0");
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+
+    app.press("id:prefs-tab-advanced").unwrap();
+    app.wait_for_within("id:prefs-reset-defaults", WAIT)
+        .unwrap();
+    app.press("id:prefs-reset-defaults").unwrap();
+    let message = format!("Restored default settings. {REMOVAL_NOTE}");
+    app.wait_for_within(&message, WAIT).unwrap();
+    settle_background_jobs(&mut app);
+    resize_settings(&mut app, 760.0);
+    let layout = Layout::of(app.screen());
+
+    let (row, feedback, reset) = (
+        "id:prefs-reset-row",
+        "id:prefs-feedback",
+        "id:prefs-reset-defaults",
+    );
+    assert!(app.screen().matches(&text_reading(&message)).unwrap());
+    layout.assert_inside(&text_reading(&message), feedback);
+    layout.assert_within_sides(row, "id:prefs-surface");
+    layout.assert_wraps(feedback);
+    layout.assert_inside(feedback, row);
+    layout.assert_inside(reset, row);
+    layout.assert_one_line(&format!("{reset} >> text:Reset Settings to Defaults"));
+    assert!(layout.edges(feedback).right <= layout.edges(reset).left);
+}
+
+/// A sign-in page whose query has no place to break, as an OAuth sign-in's has.
+const LONG_LOGIN_URL: &str = "https://fake.example.com/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Ffake.example.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference&code_challenge=Y2hhbGxlbmdlLWNoYWxsZW5nZS1jaGFsbGVuZ2U&code_challenge_method=S256&state=c3RhdGUtc3RhdGUtc3RhdGU";
+
+/// A long sign-in link keeps to one line inside the Account card, cut with an ellipsis, and Copy
+/// Link copies all of it (BRUK-246).
+#[test]
+fn a_long_sign_in_link_is_cut_with_an_ellipsis_and_copied_whole() {
+    use nsh_core::EllipsizeMode;
+
+    let fake = Fake::installed("1.2.0");
+    fake.state().login_url = Some(LONG_LOGIN_URL.to_owned());
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+    app.wait_for_within("Not signed in", WAIT).unwrap();
+
+    press_for(
+        &mut app,
+        "id:prefs-claude-module-sign-in-browser",
+        "id:prefs-claude-module-sign-in-url",
+    );
+    let (progress, url) = (
+        "id:prefs-claude-module-sign-in-progress",
+        "id:prefs-claude-module-sign-in-url",
+    );
+    assert!(app.screen().matches(&text_reading(LONG_LOGIN_URL)).unwrap());
+    let layout = Layout::of(app.screen());
+    layout.assert_inside(&text_reading(LONG_LOGIN_URL), url);
+    layout.assert_within_sides(progress, "id:prefs-surface");
+    layout.assert_truncated(url, EllipsizeMode::Tail);
+    layout.assert_inside(url, progress);
+
+    app.press("id:prefs-claude-module-sign-in-copy").unwrap();
+    assert_eq!(app.screen().clipboard(), Some(LONG_LOGIN_URL));
+    app.press("id:prefs-claude-module-sign-in-cancel").unwrap();
+    app.wait_for_within("Sign-in cancelled.", WAIT).unwrap();
+}
+
+/// A module's homepage too long for the Website row of its About card.
+const LONG_HOMEPAGE: &str = "https://github.com/acme/bruk-modules/tree/main/deploy-status";
+
+/// A module with nothing but a manifest that names its homepage.
+struct HomepageModule;
+
+impl Module for HomepageModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(
+            ModuleId::from_static("acme.deploys"),
+            "Deploy Status",
+            "0.1.0",
+        )
+        .with_homepage_url(LONG_HOMEPAGE)
+    }
+}
+
+/// At the Settings window's minimum width, a module's long homepage is cut in its middle inside
+/// its About card, so its host and its end both show, and pressing it still opens all of it
+/// (BRUK-246).
+#[test]
+fn a_long_module_homepage_is_cut_in_its_middle_inside_the_about_card() {
+    use nsh_core::EllipsizeMode;
+
+    let fake = Fake::installed("1.2.0");
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(HomepageModule),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-acme-deploys", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-row-acme-deploys").unwrap();
+    let (card, link) = (
+        "id:prefs-module-acme-deploys-about",
+        "id:prefs-module-acme-deploys-homepage",
+    );
+    app.wait_for_within(link, WAIT).unwrap();
+    resize_settings(&mut app, 760.0);
+    let layout = Layout::of(app.screen());
+
+    let url = format!("{link} >> {}", text_reading(LONG_HOMEPAGE));
+    layout.assert_within_sides(card, "id:prefs-surface");
+    layout.assert_inside(link, card);
+    layout.assert_truncated(&url, EllipsizeMode::Middle);
+    layout.assert_inside(&url, link);
+
+    app.press(link).unwrap();
+    app.wait_until("the homepage opened", WAIT, |screen| {
+        screen.opened_urls().iter().any(|url| url == LONG_HOMEPAGE)
+    })
+    .unwrap();
+}
+
+/// An agent's long name over its row in Settings › Providers is cut with an ellipsis inside the
+/// list, and "· one account" stays whole beside it (BRUK-246).
+#[test]
+fn a_long_agent_name_is_cut_over_its_row_in_the_providers_list() {
+    use nsh_core::EllipsizeMode;
+
+    const NAME: &str = "Acme Security Review Agent for Payments";
+    let fake = Fake::ready_as("acme-security", NAME);
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    add_agents(&db_path, &[AgentProviderId::from_static("acme-security")]);
+    let mut app = start_with_db(db_path);
+    app.press_key("mod+,").unwrap();
+    let (header, name) = (
+        "id:prefs-provider-group-acme-security",
+        "id:prefs-provider-group-acme-security-name",
+    );
+    app.wait_for_within(name, WAIT).unwrap();
+    settle_background_jobs(&mut app);
+    let layout = Layout::of(app.screen());
+    let reading = format!("{header} >> {}", text_reading(NAME));
+    layout.assert_inside(&reading, name);
+
+    let account = format!("{header} >> text:\u{b7} one account");
+    layout.assert_inside(header, "id:prefs-providers-rail");
+    layout.assert_truncated(name, EllipsizeMode::Tail);
+    layout.assert_inside(name, header);
+    layout.assert_one_line(&account);
+    layout.assert_inside(&account, header);
+    assert!(layout.edges(name).right <= layout.edges(&account).left);
 }

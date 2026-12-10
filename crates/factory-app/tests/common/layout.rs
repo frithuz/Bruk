@@ -89,6 +89,17 @@ impl<'a> Layout<'a> {
         );
     }
 
+    /// Asserts that the view `inner` names runs past neither side of the one `outer` names, whatever
+    /// it does above or below them: for a view a scroll view can move past the other's top or
+    /// bottom, such as a card in a window too short to show all of a page.
+    pub fn assert_within_sides(&self, inner: &str, outer: &str) {
+        let (inside, around) = (self.edges(inner), self.edges(outer));
+        assert!(
+            inside.left >= around.left && inside.right <= around.right,
+            "{inner} {inside:?} runs past the sides of {outer} {around:?}"
+        );
+    }
+
     /// How many lines the text view `selector` names is broken onto at the width layout gave it,
     /// with the engine headless apps lay text out with (`ApproxTextEngine`). Its own line breaks
     /// count, and a line limit caps it.

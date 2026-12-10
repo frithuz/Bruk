@@ -17,7 +17,7 @@ use nsh_core::{
 };
 
 use factory_store::{self as store, GeneralFlag};
-use factory_ui_kit::{icons, palette};
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 use crate::agent_module_page::{AgentModulePageUi, agent_module_page, readiness};
 
@@ -84,6 +84,7 @@ fn preferences_surface() -> impl IntoElement {
     current_window().on_focus_change(store::set_preferences_focused);
 
     view()
+        .test_id("prefs-surface")
         .flex_1()
         .min_h(px(0.0))
         .bg(palette::canvas_bg())
@@ -258,6 +259,7 @@ fn providers_left_rail(
     let rows = computed(agent_rows);
     let listed = computed(move || rows.with(|rows| !rows.is_empty()));
     view()
+        .test_id("prefs-providers-rail")
         .w(px(236.0))
         .flex_shrink_0()
         .gap(px(10.0))
@@ -468,20 +470,26 @@ fn agents_footer(offered: &[AgentProviderId]) -> String {
     }
 }
 
+/// An agent's name over its row in the list. A long name is cut with an ellipsis, so "· one
+/// account" stays whole beside it.
 fn provider_group_header(kind: &AgentProviderId) -> impl IntoElement {
     view()
+        .test_id(&format!("prefs-provider-group-{}", kind.as_str()))
         .flex_row()
         .items_center()
         .gap(px(4.0))
         .px(px(4.0))
         .child(
             text(kind.label())
+                .test_id(&format!("prefs-provider-group-{}-name", kind.as_str()))
+                .shrink_and_truncate()
                 .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_primary()),
         )
         .child(
             text("· one account")
+                .flex_shrink_0()
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
         )
@@ -1677,6 +1685,7 @@ fn machines_detail_column(
     draft_add_platform: Signal<MachinePlatform>,
 ) -> impl IntoElement {
     view()
+        .test_id("prefs-machine-detail")
         .flex_1()
         .min_w(px(0.0))
         .gap(px(14.0))
@@ -2042,6 +2051,8 @@ fn machine_prefs_detail_pane(
                         .child(row_label("User"))
                         .child(
                             text(machine.ssh_user.clone())
+                                .test_id("prefs-machine-user")
+                                .shrink_and_wrap()
                                 .app_class("font-mono")
                                 .text_size(px(12.5))
                                 .text_color(palette::text_primary()),
@@ -2080,20 +2091,17 @@ fn machine_prefs_detail_pane(
             },
         ));
 
-    let jump_value_el = {
-        let mut t = text(
-            machine
-                .jump_host
-                .clone()
-                .unwrap_or_else(|| "None".to_owned()),
-        )
-        .text_size(px(12.5))
-        .text_color(palette::text_primary());
-        if has_jump {
-            t = t.app_class("font-mono");
-        }
-        t
-    };
+    let jump_value_el = match machine.jump_host.clone() {
+        // A host has no place to break and its end matters: it keeps to one line beside its
+        // button, cut in its middle.
+        Some(host) => text(host)
+            .shrink_and_truncate_middle()
+            .app_class("font-mono"),
+        None => text("None").shrink_and_wrap(),
+    }
+    .test_id("prefs-machine-jump-host")
+    .text_size(px(12.5))
+    .text_color(palette::text_primary());
 
     let jump_row = view()
         .gap(px(8.0))
@@ -2255,6 +2263,8 @@ fn machine_prefs_detail_pane(
                         .child(row_label("Key in use"))
                         .child(
                             text(machine.ssh_key_in_use_label())
+                                .test_id("prefs-machine-ssh-key")
+                                .shrink_and_wrap()
                                 .text_size(px(12.5))
                                 .text_color(palette::text_primary()),
                         ),
@@ -2321,6 +2331,8 @@ fn machine_prefs_detail_pane(
                 .child(row_label("Data schema"))
                 .child(
                     text(machine.data_schema_detail(bruk_schema))
+                        .test_id("prefs-machine-data-schema")
+                        .shrink_and_wrap()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(schema_color),
@@ -2352,6 +2364,8 @@ fn machine_prefs_detail_pane(
                         .child(row_label("Core updates"))
                         .child(
                             text(machine.core_update_policy.label())
+                                .test_id("prefs-machine-core-updates")
+                                .shrink_and_wrap()
                                 .text_size(px(12.5))
                                 .text_color(palette::text_primary()),
                         ),
@@ -2636,19 +2650,25 @@ fn machine_prefs_detail_pane(
         .child(projects_row);
 
     // --- Detail Header ---
+    // A long name is cut with an ellipsis, so the status and Test Connection stay whole.
     let header_row = view()
+        .test_id("prefs-machine-header")
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(12.0))
         .child(
             text(machine.name.clone())
+                .test_id("prefs-machine-name")
+                .shrink_and_truncate()
                 .text_size(px(16.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(palette::text_primary()),
         )
         .child(
             view()
+                .test_id("prefs-machine-header-actions")
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
@@ -2704,10 +2724,12 @@ fn machine_prefs_detail_pane(
                         ),
                 ),
             )
+            // The question wraps beside Cancel and Remove Machine, which stay whole.
             .child(when(
                 move || is_confirming_remove,
                 move || {
                     view()
+                        .test_id("prefs-machine-remove-confirmation")
                         .flex_row()
                         .items_center()
                         .justify_between()
@@ -2722,17 +2744,23 @@ fn machine_prefs_detail_pane(
                                 "Remove '{}' from Bruk? Sessions on the host will keep running.",
                                 machine_name_for_remove
                             ))
+                            .test_id("prefs-machine-remove-question")
+                            .shrink_and_wrap()
                             .text_size(px(12.5))
                             .text_color(palette::text_primary()),
                         )
                         .child(
                             view()
+                                .flex_shrink_0()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(secondary_button("Cancel", move || {
-                                    active_editor.set(None);
-                                }))
+                                .child(
+                                    secondary_button("Cancel", move || {
+                                        active_editor.set(None);
+                                    })
+                                    .test_id("prefs-machine-remove-cancel"),
+                                )
                                 .child(
                                     button()
                                         .test_id("prefs-machine-remove-confirm")
@@ -2896,17 +2924,20 @@ fn core_update_policy_picker(
     options
 }
 
+/// Asks whether to sign the agent out on the machine. The question wraps beside Cancel and Sign
+/// Out, which stay whole.
 fn agent_signout_confirm_banner(
     machine_id: u64,
     agent: MachineAgentKind,
     machine_name: String,
     active_editor: Signal<Option<MachinePrefsEditor>>,
 ) -> impl IntoElement {
-    let confirm_id = match agent {
-        MachineAgentKind::ClaudeCode => "prefs-machine-claude-signout-confirm",
-        MachineAgentKind::Codex => "prefs-machine-codex-signout-confirm",
+    let id = match agent {
+        MachineAgentKind::ClaudeCode => "prefs-machine-claude-signout",
+        MachineAgentKind::Codex => "prefs-machine-codex-signout",
     };
     view()
+        .test_id(&format!("{id}-confirmation"))
         .flex_row()
         .items_center()
         .justify_between()
@@ -2922,20 +2953,26 @@ fn agent_signout_confirm_banner(
                 agent.label(),
                 machine_name
             ))
+            .test_id(&format!("{id}-question"))
+            .shrink_and_wrap()
             .text_size(px(12.0))
             .text_color(palette::text_primary()),
         )
         .child(
             view()
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(secondary_button("Cancel", move || {
-                    active_editor.set(None);
-                }))
+                .child(
+                    secondary_button("Cancel", move || {
+                        active_editor.set(None);
+                    })
+                    .test_id(&format!("{id}-cancel")),
+                )
                 .child(
                     button()
-                        .test_id(confirm_id)
+                        .test_id(&format!("{id}-confirm"))
                         .on_press(move || {
                             store::set_prefs_machine_agent_signed_in(machine_id, agent, false);
                             active_editor.set(None);
@@ -3187,15 +3224,25 @@ fn advanced_tab() -> impl IntoElement {
                                 ),
                             ))
                     })
+                    // The message, such as what Reset deleted, wraps in the room Reset leaves it,
+                    // and Reset stays whole beside it.
                     .child(
                         view()
+                            .test_id("prefs-reset-row")
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(preferences_feedback_caption())
+                            .gap(px(16.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(preferences_feedback_caption()),
+                            )
                             .child(
                                 button()
                                     .test_id("prefs-reset-defaults")
+                                    .flex_shrink_0()
                                     .on_press(store::reset_preferences_to_defaults)
                                     .px(px(12.0))
                                     .py(px(6.0))
@@ -3618,6 +3665,7 @@ fn preferences_feedback_caption() -> impl IntoElement {
         || store::preferences_feedback().is_some(),
         || {
             text(move || store::preferences_feedback().unwrap_or_default())
+                .test_id("prefs-feedback")
                 .text_size(px(12.0))
                 .text_color(palette::text_muted())
         },

@@ -20,7 +20,7 @@ use factory_ui_common::settings_form::{
     SettingsForm, SettingsFormState, card, card_divider, row_label, secondary_button, switch,
     value_row,
 };
-use factory_ui_kit::palette;
+use factory_ui_kit::{long_text::TextInRow, palette};
 use nsh_base::button;
 use nsh_core::prelude::*;
 
@@ -438,6 +438,8 @@ fn about_card(manifest: &ModuleManifest) -> impl IntoElement {
         .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
     {
         let shown = url.clone();
+        // An address too long for the row is cut in its middle, so its host and its end both
+        // show.
         card = card.child(card_divider()).child(
             view()
                 .flex_row()
@@ -451,8 +453,11 @@ fn about_card(manifest: &ModuleManifest) -> impl IntoElement {
                         .test_id(&id(module_id, "homepage"))
                         .accessibility_label(shown.clone())
                         .on_press(move || drop(nsh_core::element::open_url(url.clone())))
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .child(
                             text(shown)
+                                .shrink_and_truncate_middle()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::link_blue()),
