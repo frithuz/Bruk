@@ -107,9 +107,7 @@ pub use dashboard::{
     set_dashboard_granularity, set_dashboard_project_filter, step_dashboard_period,
     toggle_tokens_show_table, tokens_show_table,
 };
-pub use database_move::{
-    confirm_database_cloned, confirm_database_moved, delete_legacy_databases_now,
-};
+pub use database_move::{confirm_database_cloned, confirm_database_moved};
 pub use demo::{demo_mode, set_demo_mode, toggle_demo_mode};
 pub use events::{AppEvent, AppEvents, EventFeed, NoEvent, Subscription, app_events};
 /// The built-in modules that reach nothing until asked to (GitHub Issues), which isolated tests
@@ -117,9 +115,8 @@ pub use events::{AppEvent, AppEvents, EventFeed, NoEvent, Subscription, app_even
 pub use factory_modules::offline_builtin_modules;
 pub use home::{
     complete_home_setup, db_path_display, home_paths_display, home_root, home_root_display,
-    home_setup_error, home_setup_import_legacy, home_setup_legacy_database, home_setup_root_input,
-    home_setup_target_has_database, needs_home_setup, project_is_managed,
-    set_home_setup_root_input, toggle_home_setup_import_legacy,
+    home_setup_error, home_setup_root_input, home_setup_target_has_database, needs_home_setup,
+    project_is_managed, set_home_setup_root_input,
 };
 pub use host::{module_host, module_host_slot};
 pub use in_flight::{StillBusy, WorkInFlight, wait_outside, work_in_flight};
@@ -276,9 +273,9 @@ pub use secrets::{
     InheritedAppSecretView, NeededMcpVarStatus, NeededMcpVarView, active_project_env_secrets,
     active_project_github_sign_in, active_project_inherited_app_secrets,
     active_project_needed_mcp_vars, app_env_secrets, apply_secret_fix, clear_secrets_messages,
-    credentials, db_path_change_pending, github_token_credentials, legacy_db_files_found,
-    projects_using_github_token, secrets_error, secrets_feedback, secrets_store_status,
-    take_secrets_prefill, var_resolves_to_inherited_app_secret,
+    credentials, db_path_change_pending, github_token_credentials, projects_using_github_token,
+    secrets_error, secrets_feedback, secrets_store_status, take_secrets_prefill,
+    var_resolves_to_inherited_app_secret,
 };
 pub use shell::{
     ActiveView, active_view, close_menubar_popover, menubar_anchor_bounds, menubar_popover_open,

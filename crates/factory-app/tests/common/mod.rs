@@ -412,11 +412,6 @@ pub fn isolated_home_environment(temp: &std::path::Path) -> factory_core::HomeEn
         env_override: None,
         default_root: temp.join("home").join("Bruk"),
         locator_path: temp.join("support").join("Bruk").join("location"),
-        legacy_database_paths: vec![
-            temp.join("support")
-                .join("software-factory")
-                .join("factory.db"),
-        ],
     }
 }
 

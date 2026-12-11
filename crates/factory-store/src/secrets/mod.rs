@@ -16,7 +16,6 @@ use factory_secrets::{
 use factory_storage::ProjectDatabase;
 use nsh_core::prelude::*;
 
-use crate::database_move::delete_legacy_databases_now;
 use crate::preferences::open_preferences_tab;
 use crate::project_settings::{open_project_settings_tab, project_settings};
 use crate::state::{Core, core};
@@ -30,8 +29,6 @@ pub(crate) struct Secrets {
     pub(crate) secrets: Vec<SecretRecord>,
     pub(crate) secrets_store_status: StoreStatus,
     pub(crate) db_path_change_pending: Option<(std::path::PathBuf, std::path::PathBuf)>,
-    pub(crate) legacy_db_files_found: Vec<std::path::PathBuf>,
-    pub(crate) legacy_database_paths: Vec<std::path::PathBuf>,
     pub(crate) secrets_feedback: Option<String>,
     pub(crate) secrets_error: Option<String>,
     /// Keychain saves running on worker threads, by what they save (`run_keychain_save`).
@@ -54,8 +51,6 @@ impl Default for Secrets {
             secret_store,
             secrets: Vec::new(),
             db_path_change_pending: None,
-            legacy_db_files_found: Vec::new(),
-            legacy_database_paths: Vec::new(),
             secrets_feedback: None,
             secrets_error: None,
             keychain_saves: BTreeSet::new(),
@@ -206,10 +201,6 @@ pub fn clear_secrets_messages() {
 
 pub fn db_path_change_pending() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     secrets().with(|s| s.db_path_change_pending.clone())
-}
-
-pub fn legacy_db_files_found() -> Vec<std::path::PathBuf> {
-    secrets().with(|s| s.legacy_db_files_found.clone())
 }
 
 pub fn take_secrets_prefill() -> (Option<String>, Option<EnvScope>) {
@@ -572,9 +563,6 @@ pub fn apply_secret_fix(project_name: Option<&str>, fix: &SecretFix) {
         }
         SecretFix::ResumeQueuedWork { project_id } => {
             resume_queued_work_for_project(*project_id);
-        }
-        SecretFix::DeleteLegacyDatabases { .. } => {
-            delete_legacy_databases_now();
         }
         SecretFix::None => {}
     }

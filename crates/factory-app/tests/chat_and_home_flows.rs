@@ -10,24 +10,14 @@ use tempfile::TempDir;
 use common::*;
 
 #[test]
-fn first_launch_sets_up_custom_bruk_folder_imports_legacy_data_and_remembers_it() {
+fn first_launch_sets_up_custom_bruk_folder_and_remembers_it() {
     let temp = TempDir::new().unwrap();
     let environment = isolated_home_environment(temp.path());
-    let legacy_db = environment.legacy_database_paths[0].clone();
-    {
-        let db = factory_core::ProjectDatabase::open(&legacy_db).unwrap();
-        db.register_project("legacy-api", "/workspace/legacy-api", "main", "")
-            .unwrap();
-    }
     let custom_root = temp.path().join("Data").join("Bruk");
 
     {
         let mut app = start_with_home_environment(environment.clone());
         app.wait_for("Welcome to Bruk").unwrap();
-        assert!(
-            app.screen()
-                .shows("Import existing projects and preferences")
-        );
         assert!(app.screen().shows("Create Bruk Folder"));
 
         app.clear("id:home-setup-root").unwrap();
@@ -35,13 +25,11 @@ fn first_launch_sets_up_custom_bruk_folder_imports_legacy_data_and_remembers_it(
             .unwrap();
         app.press("id:home-setup-continue").unwrap();
         app.wait_for(&format!(
-            "Bruk folder ready at {} · imported projects and preferences from {}",
+            "Bruk folder ready at {}",
             factory_core::display_with_tilde(&custom_root),
-            factory_core::display_with_tilde(&legacy_db),
         ))
         .unwrap();
-        app.wait_for("legacy-api").unwrap();
-        assert!(!app.screen().shows("Welcome to Bruk"));
+        assert!(!app.screen().shows("Create Bruk Folder"));
     }
 
     assert!(custom_root.join("bruk.db").is_file());
@@ -54,25 +42,49 @@ fn first_launch_sets_up_custom_bruk_folder_imports_legacy_data_and_remembers_it(
         custom_root.display().to_string()
     );
     assert!(!environment.default_root.exists());
-    assert!(legacy_db.is_file(), "legacy database must be left in place");
 
     // Relaunching opens the remembered folder directly.
+    factory_core::ProjectDatabase::open(custom_root.join("bruk.db"))
+        .unwrap()
+        .register_project("billing-api", "/workspace/billing-api", "main", "")
+        .unwrap();
     let mut reopened = start_with_home_environment(environment);
-    reopened.wait_for("legacy-api").unwrap();
-    assert!(!reopened.screen().shows("Welcome to Bruk"));
+    reopened.wait_for("billing-api").unwrap();
+    assert!(!reopened.screen().shows("Create Bruk Folder"));
 }
 
 #[test]
-fn first_launch_default_folder_without_legacy_data_skips_import() {
+fn first_launch_uses_a_folder_that_already_has_a_database_as_it_is() {
+    let temp = TempDir::new().unwrap();
+    let environment = isolated_home_environment(temp.path());
+    let existing_root = temp.path().join("Data").join("Bruk");
+    factory_core::ProjectDatabase::open(existing_root.join("bruk.db"))
+        .unwrap()
+        .register_project("billing-api", "/workspace/billing-api", "main", "")
+        .unwrap();
+
+    let mut app = start_with_home_environment(environment);
+    app.wait_for("Welcome to Bruk").unwrap();
+    app.clear("id:home-setup-root").unwrap();
+    app.type_text("id:home-setup-root", &existing_root.display().to_string())
+        .unwrap();
+    app.wait_for("Use This Folder").unwrap();
+    app.press("id:home-setup-continue").unwrap();
+    app.wait_for(&format!(
+        "Using existing Bruk folder at {}",
+        factory_core::display_with_tilde(&existing_root),
+    ))
+    .unwrap();
+    app.wait_for("billing-api").unwrap();
+}
+
+#[test]
+fn first_launch_sets_up_the_default_folder() {
     let temp = TempDir::new().unwrap();
     let environment = isolated_home_environment(temp.path());
 
     let mut app = start_with_home_environment(environment.clone());
     app.wait_for("Welcome to Bruk").unwrap();
-    assert!(
-        !app.screen()
-            .shows("Import existing projects and preferences")
-    );
     app.press("id:home-setup-continue").unwrap();
     app.wait_for("Dashboard").unwrap();
 

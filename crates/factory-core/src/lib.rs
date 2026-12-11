@@ -20,8 +20,7 @@ pub mod secrets {
     pub use factory_secrets::*;
     pub use factory_storage::secrets_migration as migration;
     pub use factory_storage::secrets_migration::{
-        LEGACY_DATABASE_SIDE_EXTENSIONS, MigrationReport, PathChangeResolution,
-        delete_legacy_database_files, find_legacy_database_files, migrate_plaintext_secrets,
+        MigrationReport, PathChangeResolution, migrate_plaintext_secrets,
     };
 }
 
@@ -110,10 +109,9 @@ pub use secrets::{
     SecretProblem, SecretRecord, SecretRedactor, SecretResolver, SecretSource, SecretState,
     SecretStore, SecretsMetadataSnapshot, SecretsSettings, Sharing, StoreStatus, StreamingRedactor,
     WorkflowSecretRequirements, collect_workflow_secret_requirements, compute_preview,
-    contains_env_reference, default_secret_store, delete_legacy_database_files,
-    find_legacy_database_files, has_surrounding_whitespace, is_ambient_credential_var_name,
-    looks_like_secret_key, migrate_plaintext_secrets, sanitize_env_segment, validate_env_name,
-    validate_secret_value,
+    contains_env_reference, default_secret_store, has_surrounding_whitespace,
+    is_ambient_credential_var_name, looks_like_secret_key, migrate_plaintext_secrets,
+    sanitize_env_segment, validate_env_name, validate_secret_value,
 };
 pub use step_context::{
     StepContextBundle, StepContextError, SubagentContextSpec, TemplateContext,

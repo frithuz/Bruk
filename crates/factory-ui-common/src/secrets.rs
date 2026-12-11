@@ -145,13 +145,10 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
                 let prefs = store::preferences();
                 let managers = store::available_secret_managers();
                 let path_change = store::db_path_change_pending();
-                let legacy_files = store::legacy_db_files_found();
 
-                let mut root = view().gap(px(16.0)).child(store_status_card(
-                    &status,
-                    path_change,
-                    legacy_files,
-                ));
+                let mut root = view()
+                    .gap(px(16.0))
+                    .child(store_status_card(&status, path_change));
 
                 root = root
                     .child(app_env_secrets_card(
@@ -190,7 +187,6 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
 fn store_status_card(
     status: &StoreStatus,
     path_change: Option<(std::path::PathBuf, std::path::PathBuf)>,
-    legacy_files: Vec<std::path::PathBuf>,
 ) -> View {
     let (badge_bg, badge_fg, badge_text) = match status {
         StoreStatus::Available => (
@@ -309,35 +305,6 @@ fn store_status_card(
                             "This Is a Copy / Clone",
                             store::confirm_database_cloned,
                         )),
-                ),
-        );
-    }
-
-    if !legacy_files.is_empty() {
-        let joined = legacy_files
-            .iter()
-            .map(|p| display_with_tilde(p))
-            .collect::<Vec<_>>()
-            .join(", ");
-        card = card.child(card_divider()).child(
-            view()
-                .px(px(16.0))
-                .py(px(11.0))
-                .gap(px(8.0))
-                .bg(palette::pill_warning_bg())
-                .child(
-                    text(format!(
-                        "Legacy database files remain on disk ({joined}) and may still contain older plaintext secrets."
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(palette::text_primary()),
-                )
-                .child(
-                    view().flex_row().child(secondary_button(
-                        "prefs-secrets-delete-legacy",
-                        "Delete Legacy Files",
-                        store::delete_legacy_databases_now,
-                    )),
                 ),
         );
     }

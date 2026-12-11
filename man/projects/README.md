@@ -26,9 +26,6 @@ Removing a project (**Remove**, which doesn't ask first) never deletes its files
 Bruk made, the status line says where it still is. Its run history, chats and project secrets go
 with it.
 
-Data from the old location (`~/Library/Application Support/software-factory/factory.db`) is
-offered for a one-time import during setup; the original file is left untouched.
-
 Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
 
 - [Issues and intake](issues.md): taking a project's work from an issue tracker.

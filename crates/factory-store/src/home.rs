@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use factory_config::{BrukHome, HomeEnvironment, display_with_tilde};
-use factory_storage::ProjectDatabase;
 use factory_types::{ProjectId, expand_tilde};
 
 use crate::secrets::secrets;
@@ -15,8 +14,6 @@ use crate::state::{AppState, core, install_state};
 pub(crate) struct HomeSetupDraft {
     pub(crate) environment: HomeEnvironment,
     pub(crate) root_input: String,
-    pub(crate) legacy_database: Option<std::path::PathBuf>,
-    pub(crate) import_legacy: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -52,27 +49,6 @@ pub fn home_setup_target_has_database() -> bool {
     })
 }
 
-pub fn home_setup_legacy_database() -> Option<String> {
-    shell().with(|s| {
-        s.home_setup
-            .as_ref()
-            .and_then(|d| d.legacy_database.as_deref())
-            .map(display_with_tilde)
-    })
-}
-
-pub fn home_setup_import_legacy() -> bool {
-    shell().with(|s| s.home_setup.as_ref().is_some_and(|d| d.import_legacy))
-}
-
-pub fn toggle_home_setup_import_legacy() {
-    shell().update(|s| {
-        if let Some(draft) = s.home_setup.as_mut() {
-            draft.import_legacy = !draft.import_legacy;
-        }
-    });
-}
-
 pub fn home_setup_error() -> Option<String> {
     shell().with(|s| s.home_setup.as_ref().and_then(|d| d.error.clone()))
 }
@@ -94,33 +70,21 @@ pub fn complete_home_setup() {
     }) else {
         return;
     };
-    let legacy_paths = draft.environment.legacy_database_paths.clone();
-    match draft.environment.set_up_with_importer(
-        &draft.root_input,
-        draft.import_legacy,
-        ProjectDatabase::copy_database,
-    ) {
+    match draft.environment.set_up(&draft.root_input) {
         Ok(setup) => {
             let root_display = display_with_tilde(setup.home.root());
             log::info!(
                 target: "bruk::app",
-                "home_setup.completed root={root_display} adopted_existing={} imported_legacy={}",
-                setup.adopted_existing,
-                setup.imported_from.is_some()
+                "home_setup.completed root={root_display} adopted_existing={}",
+                setup.adopted_existing
             );
-            let mut loaded =
-                AppState::from_home(setup.home, path_lookup, secret_store, legacy_paths);
+            let mut loaded = AppState::from_home(setup.home, path_lookup, secret_store);
             if loaded.shell.status_message.is_none() {
-                loaded.shell.status_message = Some(
-                    match (&setup.imported_from, setup.adopted_existing) {
-                        (Some(legacy), _) => format!(
-                            "Bruk folder ready at {root_display} · imported projects and preferences from {}",
-                            display_with_tilde(legacy)
-                        ),
-                        (None, true) => format!("Using existing Bruk folder at {root_display}"),
-                        (None, false) => format!("Bruk folder ready at {root_display}"),
-                    },
-                );
+                loaded.shell.status_message = Some(if setup.adopted_existing {
+                    format!("Using existing Bruk folder at {root_display}")
+                } else {
+                    format!("Bruk folder ready at {root_display}")
+                });
             }
             install_state(loaded);
         }

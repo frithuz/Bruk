@@ -12,17 +12,12 @@
 //! 6. Structured JSON transcript scrubbing (`workflow_runs`, `chat_sessions`, `chat_usage`), run
 //!    before Steps 1-3 clear any plaintext
 //! 7. `DROP TABLE project_secrets`, `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM`, `secrets_migration_v1`
-//! 8. Legacy `factory.db` + `-wal`/`-shm` scanner & user-confirmed deletion helper
-//! 9. Rotation notice metadata ([`MigrationReport`])
+//! 8. Rotation notice metadata ([`MigrationReport`])
 //!
 //! It also gives, once, the notice about secrets saved as "MCP servers only", which Bruk no
 //! longer delivers ([`take_mcp_only_secrets_for_notice`]).
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::{Path, PathBuf},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use secrecy::SecretString;
 use zeroize::Zeroize;
@@ -53,9 +48,6 @@ pub const MCP_ONLY_SECRETS_NOTICE_V1_KEY: &str = "mcp_only_secrets_notice_v1";
 /// Description of the env secrets Step 2 makes, which also marks a row an interrupted run of it
 /// left behind.
 const MIGRATED_ENV_DESCRIPTION: &str = "Migrated from project secret variable";
-
-/// Sidecar suffixes scanned alongside legacy `factory.db`.
-pub const LEGACY_DATABASE_SIDE_EXTENSIONS: &[&str] = &["", "-wal", "-shm"];
 
 /// Resolution chosen by the user when `bruk.db` was opened at a new filesystem path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -668,50 +660,6 @@ fn note_removed_mcp_server(server: &McpServerDef, label: String, report: &mut Mi
     if !inline_mcp_secrets(server).is_empty() {
         report.removed_mcp_servers.push(label);
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Step 8: Legacy database & WAL/SHM scanner + user-confirmed deletion
-// ---------------------------------------------------------------------------------------------
-
-/// Scans all `legacy_database_paths` for `factory.db` and any `-wal` / `-shm` sidecars.
-pub fn find_legacy_database_files(legacy_database_paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for db_path in legacy_database_paths {
-        let base = db_path.as_os_str().to_string_lossy();
-        for ext in LEGACY_DATABASE_SIDE_EXTENSIONS {
-            let candidate = PathBuf::from(format!("{base}{ext}"));
-            if candidate.is_file() && !found.contains(&candidate) {
-                found.push(candidate);
-            }
-        }
-    }
-    found
-}
-
-/// Deletes user-confirmed legacy `factory.db` files and their `-wal` / `-shm` sidecars.
-pub fn delete_legacy_database_files(paths: &[PathBuf]) -> Result<usize, std::io::Error> {
-    let mut removed = 0usize;
-    for path in paths {
-        if path.is_file() {
-            fs::remove_file(path)?;
-            removed += 1;
-        }
-        // Also remove any sidecars if the caller passed only the main `.db` path.
-        if let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && ext == "db"
-        {
-            let base = path.as_os_str().to_string_lossy();
-            for suffix in ["-wal", "-shm"] {
-                let side = Path::new(&format!("{base}{suffix}")).to_path_buf();
-                if side.is_file() {
-                    fs::remove_file(&side)?;
-                    removed += 1;
-                }
-            }
-        }
-    }
-    Ok(removed)
 }
 
 #[cfg(test)]
@@ -1362,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_project_writes_tombstones_strips_sharing_and_copy_database_resets_instance() {
+    fn delete_project_writes_tombstones_strips_sharing_and_a_cloned_database_resets_instance() {
         let temp = TempDir::new().unwrap();
         let src_path = temp.path().join("src.db");
         let copy_path = temp.path().join("copy.db");
@@ -1411,9 +1359,18 @@ mod tests {
             )
             .unwrap();
 
-        // Copy database before deleting p1: copy must reset db_instance_id and mark Keychain rows needs_value.
-        ProjectDatabase::copy_database(&src_path, &copy_path).unwrap();
+        // Copy the database before deleting p1, closed so that its file holds everything. Saying
+        // the copy is a clone must reset db_instance_id and mark Keychain rows needs_value.
+        drop(db);
+        std::fs::copy(&src_path, &copy_path).unwrap();
+        let db = ProjectDatabase::open(&src_path).unwrap();
         let copied_db = ProjectDatabase::open(&copy_path).unwrap();
+        assert_eq!(
+            copied_db.check_database_path_change().unwrap(),
+            Some((src_path, copy_path))
+        );
+        copied_db.confirm_database_cloned().unwrap();
+        assert_eq!(copied_db.check_database_path_change().unwrap(), None);
         assert_ne!(
             db.ensure_db_instance_id().unwrap(),
             copied_db.ensure_db_instance_id().unwrap()
@@ -1444,24 +1401,5 @@ mod tests {
         let swept = db.sweep_secret_tombstones(&store, true).unwrap();
         assert_eq!(swept, 1);
         assert!(db.list_tombstones().unwrap().is_empty());
-    }
-
-    #[test]
-    fn finds_and_deletes_legacy_database_and_wal_shm_sidecars() {
-        let temp = TempDir::new().unwrap();
-        let legacy = temp.path().join("factory.db");
-        let wal = temp.path().join("factory.db-wal");
-        let shm = temp.path().join("factory.db-shm");
-        fs::write(&legacy, b"db").unwrap();
-        fs::write(&wal, b"wal").unwrap();
-        fs::write(&shm, b"shm").unwrap();
-
-        let found = find_legacy_database_files(std::slice::from_ref(&legacy));
-        assert_eq!(found.len(), 3);
-        let removed = delete_legacy_database_files(&found).unwrap();
-        assert_eq!(removed, 3);
-        assert!(!legacy.exists());
-        assert!(!wal.exists());
-        assert!(!shm.exists());
     }
 }

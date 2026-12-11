@@ -1,10 +1,9 @@
-//! Confirming what happened to the database after the Bruk folder's path changed: moved, cloned, or
-//! with old database files to remove.
+//! Confirming what happened to the database after the Bruk folder's path changed: moved or cloned.
 
 use std::sync::Arc;
 
-use factory_secrets::{SecretFix, SecretStore};
-use factory_storage::{ProjectDatabase, delete_legacy_database_files, migrate_plaintext_secrets};
+use factory_secrets::SecretStore;
+use factory_storage::{ProjectDatabase, migrate_plaintext_secrets};
 use nsh_core::prelude::*;
 
 use crate::inbox::inbox;
@@ -151,42 +150,4 @@ pub fn confirm_database_cloned() {
     if confirmed {
         finish_database_path_change_in_background(false);
     }
-}
-
-pub fn delete_legacy_databases_now() {
-    batch(|| {
-        inbox().update(|inbox| {
-            secrets().update(|secrets| {
-                let paths = secrets.legacy_db_files_found.clone();
-                if paths.is_empty() {
-                    return;
-                }
-                match delete_legacy_database_files(&paths) {
-                    Ok(removed) => {
-                        log::info!(
-                            target: "bruk::secrets",
-                            "secrets.legacy_databases_deleted count={removed}"
-                        );
-                        secrets.legacy_db_files_found.clear();
-                        let cleared = inbox.inbox.clear_secret_problems(|p| {
-                            matches!(p.fix, SecretFix::DeleteLegacyDatabases { .. })
-                        });
-                        close_notifications(cleared);
-                        inbox.sync_inbox_selection_and_drafts();
-                        secrets.secrets_error = None;
-                        secrets.secrets_feedback =
-                            Some(format!("Deleted {removed} legacy database file(s)."));
-                    }
-                    Err(err) => {
-                        log::error!(
-                            target: "bruk::secrets",
-                            "secrets.legacy_databases_delete_failed err={err}"
-                        );
-                        secrets.secrets_error =
-                            Some(format!("Could not delete legacy files: {err}"));
-                    }
-                }
-            })
-        })
-    });
 }

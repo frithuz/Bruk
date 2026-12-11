@@ -113,7 +113,6 @@ pub fn set_demo_mode(enabled: bool) {
         let prev_prefs_tab = s.prefs_window.preferences_tab;
         let path_lookup = s.core.path_lookup.clone();
         let secret_store = Arc::clone(&s.secrets.secret_store);
-        let legacy_database_paths = s.secrets.legacy_database_paths.clone();
 
         let persisted_projects = db
             .as_ref()
@@ -156,7 +155,6 @@ pub fn set_demo_mode(enabled: bool) {
             path_lookup,
             home,
             secret_store,
-            legacy_database_paths,
         );
         next.shell.sidebar_visible = prev_sidebar_visible;
         next.prefs_window.preferences_open = prev_prefs_open;

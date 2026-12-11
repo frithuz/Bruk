@@ -517,8 +517,6 @@ pub fn has_surrounding_whitespace(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     #[test]
@@ -744,9 +742,6 @@ mod tests {
             SecretFix::OpenManagerSettings("bws".to_owned()),
             SecretFix::OpenSecretsSettings,
             SecretFix::ResumeQueuedWork { project_id: 3 },
-            SecretFix::DeleteLegacyDatabases {
-                paths: vec![PathBuf::from("/tmp/factory.db")],
-            },
             SecretFix::None,
         ];
         for fix in fixes {

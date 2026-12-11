@@ -1,6 +1,6 @@
 //! Secret and MCP problem/identifier value types shared across crates.
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -324,6 +324,7 @@ pub struct SecretProblem {
     #[serde(default)]
     pub project_id: Option<ProjectId>,
     pub reason: String,
+    #[serde(deserialize_with = "saved_secret_fix")]
     pub fix: SecretFix,
     /// True whenever an existing secret record failed to resolve or a required secret is missing.
     pub blocking: bool,
@@ -371,9 +372,6 @@ pub enum SecretFix {
     ResumeQueuedWork {
         project_id: ProjectId,
     },
-    DeleteLegacyDatabases {
-        paths: Vec<PathBuf>,
-    },
     None,
 }
 
@@ -386,10 +384,27 @@ impl SecretFix {
             Self::OpenManagerSettings(_) => Some("Open Manager Settings"),
             Self::OpenSecretsSettings => Some("Open Secrets Settings"),
             Self::ResumeQueuedWork { .. } => Some("Resume Queued Work"),
-            Self::DeleteLegacyDatabases { .. } => Some("Delete Legacy Files…"),
             Self::None => None,
         }
     }
+}
+
+/// Reads back the fix of a saved [`SecretProblem`]. One that no longer exists loads as
+/// [`SecretFix::None`], so what the problem was saved with still loads.
+fn saved_secret_fix<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SecretFix, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SavedSecretFix {
+        Known(SecretFix),
+        Removed(serde::de::IgnoredAny),
+    }
+
+    Ok(match SavedSecretFix::deserialize(deserializer)? {
+        SavedSecretFix::Known(fix) => fix,
+        SavedSecretFix::Removed(_) => SecretFix::None,
+    })
 }
 
 /// Which tracked file a project's MCP servers came from.
@@ -572,6 +587,24 @@ mod tests {
         assert_eq!(agent, Exposure::AgentAndSteps);
         assert!(agent.is_delivered());
         assert_eq!(Exposure::default(), Exposure::AgentAndSteps);
+    }
+
+    #[test]
+    fn secret_problems_saved_with_a_removed_fix_still_load() {
+        let saved = r#"{"reason":"r","fix":{"action":"delete_legacy_databases","data":{"paths":["/tmp/old.db"]}},"blocking":false}"#;
+        let problem: SecretProblem = serde_json::from_str(saved).unwrap();
+        assert_eq!(problem.reason, "r");
+        assert_eq!(problem.fix, SecretFix::None);
+
+        let current = SecretProblem {
+            fix: SecretFix::ResumeQueuedWork { project_id: 3 },
+            ..problem
+        };
+        let json = serde_json::to_string(&current).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SecretProblem>(&json).unwrap(),
+            current
+        );
     }
 
     #[test]

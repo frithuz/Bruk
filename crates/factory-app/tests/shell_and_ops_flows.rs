@@ -221,7 +221,7 @@ fn inbox_view_updates_sidebar_badges() {
 #[test]
 fn registers_project_in_sqlite_and_reloads_on_restart() {
     let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("software-factory").join("factory.db");
+    let db_path = temp.path().join("Bruk").join("bruk.db");
 
     {
         let mut app = start_with_db(db_path.clone());

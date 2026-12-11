@@ -52,8 +52,6 @@ pub const HOME_MODULES_DIR: &str = "modules";
 
 const LOCATOR_APP_DIR: &str = "Bruk";
 const LOCATOR_FILE: &str = "location";
-const LEGACY_APP_DIR: &str = "software-factory";
-const LEGACY_DATABASE_FILE: &str = "factory.db";
 
 /// Errors raised while resolving or preparing the Bruk folder.
 #[derive(Debug, Error)]
@@ -80,8 +78,6 @@ pub enum HomeError {
         #[source]
         source: io::Error,
     },
-    #[error("failed to import data from '{path}': {message}")]
-    Import { path: PathBuf, message: String },
 }
 
 /// A resolved Bruk folder and the paths Bruk uses inside it.
@@ -197,8 +193,6 @@ pub enum HomeResolution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeSetup {
     pub home: BrukHome,
-    /// Legacy database whose contents were copied into the new folder, if any.
-    pub imported_from: Option<PathBuf>,
     /// The chosen folder already contained a Bruk database and was adopted as-is.
     pub adopted_existing: bool,
 }
@@ -213,8 +207,6 @@ pub struct HomeEnvironment {
     pub default_root: PathBuf,
     /// File that remembers a non-default folder chosen during setup.
     pub locator_path: PathBuf,
-    /// Pre-`~/Bruk` database locations, checked in order, offered for one-time import.
-    pub legacy_database_paths: Vec<PathBuf>,
 }
 
 impl HomeEnvironment {
@@ -228,23 +220,10 @@ impl HomeEnvironment {
             .filter(|value| !value.trim().is_empty())
             .map(|value| expand_tilde(&value));
 
-        let mut legacy_database_paths = Vec::new();
-        if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
-            && !xdg.trim().is_empty()
-        {
-            legacy_database_paths.push(
-                PathBuf::from(xdg.trim())
-                    .join(LEGACY_APP_DIR)
-                    .join(LEGACY_DATABASE_FILE),
-            );
-        }
-        legacy_database_paths.push(config_dir.join(LEGACY_APP_DIR).join(LEGACY_DATABASE_FILE));
-
         Ok(Self {
             env_override,
             default_root: home_dir.join(DEFAULT_HOME_DIR_NAME),
             locator_path: config_dir.join(LOCATOR_APP_DIR).join(LOCATOR_FILE),
-            legacy_database_paths,
         })
     }
 
@@ -281,22 +260,8 @@ impl HomeEnvironment {
         }
     }
 
-    /// The first legacy database that exists on disk.
-    pub fn legacy_database(&self) -> Option<PathBuf> {
-        self.legacy_database_paths
-            .iter()
-            .find(|path| path.is_file())
-            .cloned()
-    }
-
-    /// Completes first-launch setup for the folder typed or picked by the user, delegating
-    /// legacy database copying to `copy_database` (typically `ProjectDatabase::copy_database`).
-    pub fn set_up_with_importer<E: std::fmt::Display>(
-        &self,
-        root_input: &str,
-        import_legacy: bool,
-        copy_database: impl FnOnce(&Path, &Path) -> Result<(), E>,
-    ) -> Result<HomeSetup, HomeError> {
+    /// Completes first-launch setup for the folder typed or picked by the user.
+    pub fn set_up(&self, root_input: &str) -> Result<HomeSetup, HomeError> {
         let trimmed = root_input.trim();
         if trimmed.is_empty() {
             return Err(HomeError::EmptyPath);
@@ -313,28 +278,13 @@ impl HomeEnvironment {
         let adopted_existing = home.is_initialized();
         home.ensure_layout()?;
 
-        let mut imported_from = None;
-        if import_legacy
-            && !adopted_existing
-            && let Some(legacy) = self.legacy_database()
-        {
-            copy_database(&legacy, home.database_path()).map_err(|err| HomeError::Import {
-                path: legacy.clone(),
-                message: err.to_string(),
-            })?;
-            imported_from = Some(legacy);
-        }
-
         self.remember_root(&root)?;
         log::info!(
-            "bruk_home.set_up root={} adopted_existing={} imported_legacy={}",
-            root.display(),
-            adopted_existing,
-            imported_from.is_some()
+            "bruk_home.set_up root={} adopted_existing={adopted_existing}",
+            root.display()
         );
         Ok(HomeSetup {
             home,
-            imported_from,
             adopted_existing,
         })
     }
@@ -866,11 +816,6 @@ mod tests {
             env_override: None,
             default_root: temp.join("home").join("Bruk"),
             locator_path: temp.join("support").join("Bruk").join("location"),
-            legacy_database_paths: vec![
-                temp.join("support")
-                    .join("software-factory")
-                    .join("factory.db"),
-            ],
         }
     }
 
@@ -895,7 +840,6 @@ mod tests {
                 suggested_root: env.default_root.clone()
             }
         );
-        assert_eq!(env.legacy_database(), None);
     }
 
     #[test]
@@ -909,23 +853,12 @@ mod tests {
         );
     }
 
-    fn copy_file_for_test(src: &Path, dst: &Path) -> Result<(), io::Error> {
-        fs::copy(src, dst).map(|_| ())
-    }
-
     #[test]
     fn default_folder_setup_writes_no_locator_and_resolves_afterwards() {
         let temp = TempDir::new().unwrap();
         let env = test_environment(temp.path());
 
-        let setup = env
-            .set_up_with_importer(
-                &env.default_root.display().to_string(),
-                true,
-                copy_file_for_test,
-            )
-            .unwrap();
-        assert_eq!(setup.imported_from, None);
+        let setup = env.set_up(&env.default_root.display().to_string()).unwrap();
         assert!(!setup.adopted_existing);
         for dir in ["projects", "runs", "chats"] {
             assert!(env.default_root.join(dir).is_dir(), "{dir} missing");
@@ -941,46 +874,27 @@ mod tests {
     }
 
     #[test]
-    fn custom_folder_is_remembered_and_imports_legacy_database_once() {
+    fn custom_folder_is_remembered_and_used_as_it_is_once_it_has_a_database() {
         let temp = TempDir::new().unwrap();
         let env = test_environment(temp.path());
-        let legacy_path = env.legacy_database_paths[0].clone();
-        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
-        fs::write(&legacy_path, b"legacy-db-contents").unwrap();
-        assert_eq!(env.legacy_database(), Some(legacy_path.clone()));
 
         let custom = temp.path().join("Data").join("Bruk");
-        let setup = env
-            .set_up_with_importer(&custom.display().to_string(), true, copy_file_for_test)
-            .unwrap();
-        assert_eq!(setup.imported_from, Some(legacy_path.clone()));
+        let setup = env.set_up(&custom.display().to_string()).unwrap();
+        assert!(!setup.adopted_existing);
         assert_eq!(env.remembered_root(), Some(custom.clone()));
+        fs::write(setup.home.database_path(), b"db").unwrap();
         assert_eq!(
             env.resolve(),
             HomeResolution::Ready(BrukHome::at(custom.clone()))
         );
 
-        assert_eq!(
-            fs::read(setup.home.database_path()).unwrap(),
-            b"legacy-db-contents"
-        );
-        // The legacy database is left in place.
-        assert!(legacy_path.is_file());
-
-        // Choosing the same folder again adopts it instead of re-importing.
-        let again = env
-            .set_up_with_importer(&custom.display().to_string(), true, copy_file_for_test)
-            .unwrap();
+        // Choosing the same folder again adopts its database, unchanged.
+        let again = env.set_up(&custom.display().to_string()).unwrap();
         assert!(again.adopted_existing);
-        assert_eq!(again.imported_from, None);
+        assert_eq!(fs::read(again.home.database_path()).unwrap(), b"db");
 
         // Switching back to the default folder clears the locator.
-        env.set_up_with_importer(
-            &env.default_root.display().to_string(),
-            false,
-            copy_file_for_test,
-        )
-        .unwrap();
+        env.set_up(&env.default_root.display().to_string()).unwrap();
         assert!(!env.locator_path.exists());
     }
 
@@ -1003,18 +917,15 @@ mod tests {
     fn rejects_empty_relative_and_file_paths() {
         let temp = TempDir::new().unwrap();
         let env = test_environment(temp.path());
+        assert!(matches!(env.set_up("  "), Err(HomeError::EmptyPath)));
         assert!(matches!(
-            env.set_up_with_importer("  ", false, copy_file_for_test),
-            Err(HomeError::EmptyPath)
-        ));
-        assert!(matches!(
-            env.set_up_with_importer("relative/Bruk", false, copy_file_for_test),
+            env.set_up("relative/Bruk"),
             Err(HomeError::RelativePath(_))
         ));
         let file_path = temp.path().join("file.txt");
         fs::write(&file_path, "x").unwrap();
         assert!(matches!(
-            env.set_up_with_importer(&file_path.display().to_string(), false, copy_file_for_test),
+            env.set_up(&file_path.display().to_string()),
             Err(HomeError::NotADirectory(_))
         ));
     }

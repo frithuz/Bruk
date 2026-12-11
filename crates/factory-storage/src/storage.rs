@@ -2,15 +2,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     sync::Mutex,
 };
 
 use chrono::NaiveDate;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -317,14 +316,6 @@ pub enum StorageError {
         #[source]
         source: std::io::Error,
     },
-    #[error("'{0}' already exists")]
-    DestinationExists(PathBuf),
-    #[error("failed to write '{path}': {source}")]
-    WriteFile {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("preferences serialization error: {0}")]
@@ -342,61 +333,6 @@ impl ProjectDatabase {
     pub fn open_home(home: &BrukHome) -> Result<Self, StorageError> {
         home.ensure_layout()?;
         Self::open(home.database_path())
-    }
-
-    /// Copies the database at `source` into a new file at `destination`, changing neither
-    /// `source` nor a `destination` that already exists.
-    ///
-    /// `source` is opened read-only; one in WAL mode still needs its `-wal` and `-shm` files,
-    /// or a folder SQLite can create them in. `VACUUM INTO` writes a snapshot of it, pending WAL
-    /// contents included, to a `.partial` file beside `destination`. That file is scrubbed of
-    /// what ties it to the source's Keychain items, flushed to disk, and only then renamed to
-    /// `destination`, so a copy that fails or is cut short never leaves a half-written database
-    /// where a Bruk folder's belongs.
-    pub fn copy_database(source: &Path, destination: &Path) -> Result<(), StorageError> {
-        if destination.exists() {
-            return Err(StorageError::DestinationExists(destination.to_path_buf()));
-        }
-        if let Some(parent) = destination.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|source| StorageError::CreateDir {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        let partial = partial_copy_path(destination);
-        // Left behind by a copy that was cut short; `VACUUM INTO` won't write over it.
-        remove_database_files(&partial)?;
-        let copied = (|| -> Result<(), StorageError> {
-            {
-                let source_conn = Connection::open_with_flags(
-                    source,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )?;
-                source_conn.execute(
-                    "VACUUM INTO ?1",
-                    params![partial.to_string_lossy().into_owned()],
-                )?;
-            }
-            scrub_copied_database(&partial)?;
-            fs::File::open(&partial)
-                .and_then(|file| file.sync_all())
-                .map_err(|source| StorageError::WriteFile {
-                    path: partial.clone(),
-                    source,
-                })?;
-            fs::rename(&partial, destination).map_err(|source| StorageError::WriteFile {
-                path: destination.to_path_buf(),
-                source,
-            })
-        })();
-        if copied.is_err()
-            && let Err(err) = remove_database_files(&partial)
-        {
-            log::warn!("db.copy_cleanup_failed err={err}");
-        }
-        copied
     }
 
     /// Opens (creating parent directories and schema if needed) a SQLite database at `path`.
@@ -3005,71 +2941,6 @@ fn delete_tombstoned_item<D: TwoStoreSecrets + ?Sized>(
     }
 }
 
-/// Where [`ProjectDatabase::copy_database`] writes the copy before it's complete:
-/// `<destination>.partial`.
-fn partial_copy_path(destination: &Path) -> PathBuf {
-    let mut name = destination
-        .file_name()
-        .map(OsString::from)
-        .unwrap_or_else(|| OsString::from("database"));
-    name.push(".partial");
-    destination.with_file_name(name)
-}
-
-/// Deletes the database at `path` with its `-journal`, `-wal` and `-shm` files, whichever
-/// exist.
-fn remove_database_files(path: &Path) -> Result<(), StorageError> {
-    for suffix in ["", "-journal", "-wal", "-shm"] {
-        let mut file = path.as_os_str().to_os_string();
-        file.push(suffix);
-        let file = PathBuf::from(file);
-        match fs::remove_file(&file) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(StorageError::WriteFile { path: file, source }),
-        }
-    }
-    Ok(())
-}
-
-/// Clears the Keychain namespace (`secret_store_instance_id`), the recorded path and the
-/// tombstones of a copied database, and marks its Keychain secrets `needs_value`, so the copy
-/// can't change or delete the original's Keychain items. Tables an older database doesn't have
-/// are skipped.
-fn scrub_copied_database(path: &Path) -> Result<(), StorageError> {
-    let conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA secure_delete = ON")?;
-    if table_exists(&conn, "app_settings")? {
-        conn.execute(
-            "DELETE FROM app_settings WHERE key IN (?1, ?2, ?3)",
-            params![
-                SECRET_STORE_INSTANCE_ID_KEY,
-                SECRET_STORE_LAST_PATH_KEY,
-                KEYCHAIN_RELABEL_PENDING_KEY
-            ],
-        )?;
-    }
-    if table_exists(&conn, "secret_tombstones")? {
-        conn.execute("DELETE FROM secret_tombstones", [])?;
-    }
-    if table_exists(&conn, "secrets")? {
-        conn.execute(
-            "UPDATE secrets SET state = 'needs_value' WHERE detail_json LIKE '%\"source\":\"keychain\"%'",
-            [],
-        )?;
-    }
-    conn.close().map_err(|(_, err)| StorageError::Sqlite(err))
-}
-
-/// Whether the database on `conn` has a table named `name`.
-fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        params![name],
-        |row| row.get(0),
-    )
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SecretDetailJson {
     kind: SecretKind,
@@ -3249,6 +3120,15 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// Whether the database on `conn` has a table named `name`.
+    fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![name],
+            |row| row.get(0),
+        )
+    }
 
     #[test]
     fn persists_chat_sessions_and_drops_them_with_their_project() {
@@ -3482,11 +3362,7 @@ mod tests {
     #[test]
     fn creates_nested_dir_and_persists_projects_across_reopen() {
         let temp = TempDir::new().unwrap();
-        let db_path = temp
-            .path()
-            .join("config")
-            .join("software-factory")
-            .join("factory.db");
+        let db_path = temp.path().join("config").join("Bruk").join("bruk.db");
 
         {
             let db = ProjectDatabase::open(&db_path).unwrap();
@@ -3599,7 +3475,7 @@ mod tests {
     }
 
     #[test]
-    fn opens_bruk_db_inside_home_and_copies_databases() {
+    fn opens_bruk_db_inside_home() {
         let temp = TempDir::new().unwrap();
         let home = BrukHome::at(temp.path().join("Bruk"));
         {
@@ -3611,13 +3487,8 @@ mod tests {
         assert!(home.projects_dir().is_dir());
         assert!(home.runs_dir().is_dir());
 
-        let copy_path = temp.path().join("copy").join("bruk.db");
-        ProjectDatabase::copy_database(home.database_path(), &copy_path).unwrap();
-        let copy = ProjectDatabase::open(&copy_path).unwrap();
-        assert_eq!(copy.list_projects().unwrap()[0].name, "web-app");
-        // The source is untouched and still opens.
-        let original = ProjectDatabase::open(home.database_path()).unwrap();
-        assert_eq!(original.list_projects().unwrap().len(), 1);
+        let reopened = ProjectDatabase::open_home(&home).unwrap();
+        assert_eq!(reopened.list_projects().unwrap()[0].name, "web-app");
     }
 
     #[test]
@@ -5483,123 +5354,6 @@ mod tests {
             (header.message_count(), header.preview()),
             (2, "Second".to_owned())
         );
-    }
-
-    #[test]
-    fn copying_reads_the_source_without_changing_it_and_skips_tables_it_lacks() {
-        let temp = TempDir::new().unwrap();
-        let legacy = temp.path().join("factory.db");
-        {
-            // A database from before secrets were kept in it.
-            let conn = Connection::open(&legacy).unwrap();
-            conn.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 CREATE TABLE projects (
-                     id             INTEGER PRIMARY KEY AUTOINCREMENT,
-                     name           TEXT NOT NULL,
-                     root_path      TEXT NOT NULL UNIQUE,
-                     default_branch TEXT NOT NULL DEFAULT 'main',
-                     description    TEXT NOT NULL DEFAULT '',
-                     created_at     INTEGER NOT NULL DEFAULT (unixepoch())
-                 );
-                 INSERT INTO projects (name, root_path) VALUES ('legacy-api', '/work/legacy-api');",
-            )
-            .unwrap();
-        }
-        let before = fs::read(&legacy).unwrap();
-
-        let destination = temp.path().join("Bruk").join("bruk.db");
-        ProjectDatabase::copy_database(&legacy, &destination).unwrap();
-
-        assert_eq!(fs::read(&legacy).unwrap(), before);
-        assert!(!partial_copy_path(&destination).exists());
-        let copy = ProjectDatabase::open(&destination).unwrap();
-        assert_eq!(copy.list_projects().unwrap()[0].name, "legacy-api");
-    }
-
-    /// The source is opened read-only: a connection that could write would checkpoint the
-    /// source's WAL into it as it closed, and delete the `-wal`.
-    #[test]
-    fn copying_leaves_a_source_with_uncheckpointed_wal_frames_as_it_was() {
-        let temp = TempDir::new().unwrap();
-        let live = temp.path().join("live");
-        let legacy = temp.path().join("old").join("factory.db");
-        let legacy_wal = temp.path().join("old").join("factory.db-wal");
-        fs::create_dir_all(&live).unwrap();
-        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        {
-            let writer = Connection::open(live.join("factory.db")).unwrap();
-            writer
-                .execute_batch(
-                    "PRAGMA journal_mode = WAL;
-                     CREATE TABLE projects (
-                         id             INTEGER PRIMARY KEY AUTOINCREMENT,
-                         name           TEXT NOT NULL,
-                         root_path      TEXT NOT NULL UNIQUE,
-                         default_branch TEXT NOT NULL DEFAULT 'main',
-                         description    TEXT NOT NULL DEFAULT '',
-                         created_at     INTEGER NOT NULL DEFAULT (unixepoch())
-                     );
-                     INSERT INTO projects (name, root_path) VALUES ('legacy-api', '/work/legacy-api');",
-                )
-                .unwrap();
-            // Taken while the writer is open, so its frames aren't checkpointed yet, and with
-            // no connection open to the copy.
-            fs::copy(live.join("factory.db"), &legacy).unwrap();
-            fs::copy(live.join("factory.db-wal"), &legacy_wal).unwrap();
-        }
-        let before = fs::read(&legacy).unwrap();
-        let wal_before = fs::read(&legacy_wal).unwrap();
-        assert!(!wal_before.is_empty());
-
-        let destination = temp.path().join("Bruk").join("bruk.db");
-        ProjectDatabase::copy_database(&legacy, &destination).unwrap();
-
-        assert!(fs::read(&legacy).unwrap() == before, "the source changed");
-        assert!(
-            fs::read(&legacy_wal).unwrap() == wal_before,
-            "the source's WAL changed"
-        );
-        let copy = ProjectDatabase::open(&destination).unwrap();
-        assert_eq!(copy.list_projects().unwrap()[0].name, "legacy-api");
-    }
-
-    #[test]
-    fn a_copy_that_fails_leaves_no_database_where_it_was_going() {
-        let temp = TempDir::new().unwrap();
-        let destination = temp.path().join("Bruk").join("bruk.db");
-
-        let not_a_database = temp.path().join("factory.db");
-        fs::write(&not_a_database, vec![7u8; 8192]).unwrap();
-        assert!(ProjectDatabase::copy_database(&not_a_database, &destination).is_err());
-        assert!(!destination.exists());
-        assert!(!partial_copy_path(&destination).exists());
-
-        // What a copy cut short leaves behind is replaced by the next one.
-        let source = temp.path().join("source.db");
-        ProjectDatabase::open(&source)
-            .unwrap()
-            .register_project("api", "/work/api", "main", "")
-            .unwrap();
-        fs::write(partial_copy_path(&destination), b"half a database").unwrap();
-        ProjectDatabase::copy_database(&source, &destination).unwrap();
-        assert!(!partial_copy_path(&destination).exists());
-        let copied = fs::read(&destination).unwrap();
-        assert_eq!(
-            ProjectDatabase::open(&destination)
-                .unwrap()
-                .list_projects()
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // An existing database is never written over.
-        assert!(matches!(
-            ProjectDatabase::copy_database(&source, &destination),
-            Err(StorageError::DestinationExists(path)) if path == destination
-        ));
-        assert_eq!(fs::read(&destination).unwrap().len(), copied.len());
     }
 
     #[test]

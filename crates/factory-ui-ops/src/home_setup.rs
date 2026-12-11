@@ -117,10 +117,6 @@ fn setup_card() -> impl IntoElement {
                 ),
         )
         .child(when(
-            || store::home_setup_legacy_database().is_some(),
-            legacy_import_row,
-        ))
-        .child(when(
             || store::home_setup_error().is_some(),
             || {
                 text(move || store::home_setup_error().unwrap_or_default())
@@ -153,67 +149,6 @@ fn setup_card() -> impl IntoElement {
                         .text_color(palette::nav_active_fg()),
                     ),
             ),
-        )
-}
-
-fn legacy_import_row() -> impl IntoElement {
-    button()
-        .test_id("home-setup-import-legacy")
-        .accessibility_label("Import existing projects and preferences")
-        .on_press(store::toggle_home_setup_import_legacy)
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .p(px(12.0))
-        .rounded(px(9.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_inset_bg())
-        .child(
-            view()
-                .w(px(16.0))
-                .h(px(16.0))
-                .flex_shrink_0()
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .items_center()
-                .justify_center()
-                .bg(move || {
-                    if store::home_setup_import_legacy() {
-                        palette::nav_active_bg()
-                    } else {
-                        palette::control_bg()
-                    }
-                })
-                .child(when(store::home_setup_import_legacy, || {
-                    text("✓")
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(palette::nav_active_fg())
-                })),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap(px(2.0))
-                .child(
-                    text("Import existing projects and preferences")
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    text(move || {
-                        format!(
-                            "Copies {} into the new folder. The original is left in place.",
-                            store::home_setup_legacy_database().unwrap_or_default()
-                        )
-                    })
-                    .text_size(px(11.5))
-                    .text_color(palette::text_muted()),
-                ),
         )
 }
 

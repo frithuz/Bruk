@@ -309,7 +309,6 @@ pub fn init_with_database_path_and_path_lookup(path: &Path, path_lookup: PathLoo
         Some(BrukHome::with_database_path(path)),
         path_lookup,
         isolated_secret_store(),
-        Vec::new(),
     );
     install_state(loaded);
 }

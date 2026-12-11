@@ -1371,7 +1371,6 @@ fn an_mcp_servers_last_error_stays_until_that_agent_starts_it() {
         Some(BrukHome::with_database_path(&db_path)),
         PathLookup::ExplicitPath(OsString::new()),
         Arc::new(MemoryStore::new()),
-        Vec::new(),
     );
     let error = |provider, reason: &str, at| McpServerError {
         server: "docs".to_owned(),
@@ -1477,7 +1476,6 @@ fn a_chats_mcp_banner_offers_to_start_without_a_server_its_agent_couldnt_start()
         Some(BrukHome::with_database_path(&db_path)),
         PathLookup::ExplicitPath(OsString::new()),
         Arc::new(MemoryStore::new()),
-        Vec::new(),
     );
     let problem = |blocking| factory_config::mcp::McpProblem {
         server: Some("docs".to_owned()),
@@ -1550,7 +1548,6 @@ fn a_chat_stopped_by_servers_that_failed_offers_to_start_without_each_or_all_of_
         Some(BrukHome::with_database_path(&db_path)),
         PathLookup::ExplicitPath(OsString::new()),
         Arc::new(MemoryStore::new()),
-        Vec::new(),
     );
     let failed = |server: &str| factory_config::mcp::McpProblem {
         server: Some(server.to_owned()),
@@ -1615,7 +1612,6 @@ fn a_chat_adds_back_a_server_it_left_out() {
         Some(BrukHome::with_database_path(&db_path)),
         PathLookup::ExplicitPath(OsString::new()),
         Arc::new(MemoryStore::new()),
-        Vec::new(),
     );
     let mut chat = ChatSession::new(
         "chat-1",
@@ -1670,7 +1666,6 @@ fn a_chat_whose_agent_didnt_open_the_session_offers_to_try_again() {
         Some(BrukHome::with_database_path(&db_path)),
         PathLookup::ExplicitPath(OsString::new()),
         Arc::new(MemoryStore::new()),
-        Vec::new(),
     );
     let mut chat = ChatSession::new(
         "chat-1",
@@ -1733,7 +1728,6 @@ fn a_new_chat_offers_the_effort_levels_its_agents_settings_page_has() {
         Some(BrukHome::with_database_path(&db_path)),
         PathLookup::ExplicitPath(OsString::new()),
         Arc::new(MemoryStore::new()),
-        Vec::new(),
     );
     let levels = |pairs: &[(&str, &str)]| -> Vec<SelectChoice> {
         pairs
@@ -3661,7 +3655,6 @@ pub(crate) fn state_for(db_path: &Path) -> AppState {
         Some(BrukHome::with_database_path(db_path)),
         PathLookup::ExplicitPath(OsString::new()),
         Arc::new(MemoryStore::new()),
-        Vec::new(),
     )
 }
 
@@ -3742,7 +3735,6 @@ fn build_for_mode_toggles_between_empty_and_demo_without_losing_real_projects() 
         Some(BrukHome::with_database_path(&db_path)),
         PathLookup::ExplicitPath(OsString::new()),
         Arc::new(MemoryStore::new()),
-        Vec::new(),
     );
     assert!(!clean.core.demo_mode);
     assert!(clean.core.factory.projects().is_empty());
@@ -3761,7 +3753,6 @@ fn build_for_mode_toggles_between_empty_and_demo_without_losing_real_projects() 
         Some(BrukHome::with_database_path(&db_path)),
         PathLookup::ExplicitPath(OsString::new()),
         Arc::new(MemoryStore::new()),
-        Vec::new(),
     );
     assert!(demo.core.demo_mode);
     assert!(demo.core.using_sample_projects);
@@ -3797,7 +3788,6 @@ fn build_for_mode_toggles_between_empty_and_demo_without_losing_real_projects() 
         Some(BrukHome::with_database_path(&db_path)),
         PathLookup::ExplicitPath(OsString::new()),
         Arc::new(MemoryStore::new()),
-        Vec::new(),
     );
     assert!(!restored.core.demo_mode);
     assert!(!restored.core.using_sample_projects);
@@ -5949,7 +5939,6 @@ fn every_folders_resolver_keeps_what_it_reads_for_the_rest_of_the_launch() {
             Some(BrukHome::with_database_path(&db_path)),
             PathLookup::ExplicitPath(OsString::new()),
             Arc::clone(&store) as Arc<dyn SecretStore>,
-            Vec::new(),
         )
     };
     let first = open("first.db");

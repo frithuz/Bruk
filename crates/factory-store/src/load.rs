@@ -16,8 +16,8 @@ use factory_secrets::{
 };
 use factory_storage::{
     DashboardDataset, DashboardGranularity, PersistedWorkflowRun, ProjectDatabase, StorageError,
-    WorkflowRunSummary, find_legacy_database_files, mcp_only_secrets_notice_body,
-    migrate_plaintext_secrets, take_mcp_only_secrets_for_notice,
+    WorkflowRunSummary, mcp_only_secrets_notice_body, migrate_plaintext_secrets,
+    take_mcp_only_secrets_for_notice,
 };
 use factory_types::{Project, ProjectId, default_provider};
 use factory_workflows::{
@@ -57,7 +57,6 @@ impl AppState {
     ) -> Self {
         match environment {
             Ok(environment) => {
-                let legacy_paths = environment.legacy_database_paths.clone();
                 let resolve_span = factory_logging::boot_log::span("boot.store.home_resolve");
                 let resolution = environment.resolve();
                 resolve_span.finish(match &resolution {
@@ -65,9 +64,7 @@ impl AppState {
                     HomeResolution::NeedsSetup { .. } => "resolution=needs_setup",
                 });
                 match resolution {
-                    HomeResolution::Ready(home) => {
-                        Self::from_home(home, path_lookup, secret_store, legacy_paths)
-                    }
+                    HomeResolution::Ready(home) => Self::from_home(home, path_lookup, secret_store),
                     HomeResolution::NeedsSetup { suggested_root } => Self::awaiting_home_setup(
                         environment,
                         &suggested_root,
@@ -83,7 +80,6 @@ impl AppState {
                     None,
                     path_lookup,
                     secret_store,
-                    Vec::new(),
                 )
             }
         }
@@ -93,7 +89,6 @@ impl AppState {
         home: BrukHome,
         path_lookup: PathLookup,
         secret_store: Arc<dyn SecretStore>,
-        legacy_database_paths: Vec<std::path::PathBuf>,
     ) -> Self {
         let db_span = factory_logging::boot_log::span("boot.store.db_open");
         let result = ProjectDatabase::open_home(&home);
@@ -102,13 +97,7 @@ impl AppState {
         } else {
             db_span.finish_error("ok=false");
         }
-        Self::from_database_result_with_path(
-            result,
-            Some(home),
-            path_lookup,
-            secret_store,
-            legacy_database_paths,
-        )
+        Self::from_database_result_with_path(result, Some(home), path_lookup, secret_store)
     }
 
     fn awaiting_home_setup(
@@ -117,7 +106,6 @@ impl AppState {
         path_lookup: PathLookup,
         secret_store: Arc<dyn SecretStore>,
     ) -> Self {
-        let legacy_paths = environment.legacy_database_paths.clone();
         let mut state = Self::build_for_mode(
             None,
             "Not set up yet".to_owned(),
@@ -129,13 +117,9 @@ impl AppState {
             path_lookup,
             None,
             secret_store,
-            legacy_paths,
         );
-        let legacy_database = environment.legacy_database();
         state.shell.home_setup = Some(HomeSetupDraft {
             root_input: display_with_tilde(suggested_root),
-            import_legacy: legacy_database.is_some(),
-            legacy_database,
             environment,
             error: None,
         });
@@ -147,7 +131,6 @@ impl AppState {
         home: Option<BrukHome>,
         path_lookup: PathLookup,
         secret_store: Arc<dyn SecretStore>,
-        legacy_database_paths: Vec<std::path::PathBuf>,
     ) -> Self {
         let (db, db_path_display, persisted_projects, persisted_prefs, status_message, reg_error) =
             match result {
@@ -225,7 +208,6 @@ impl AppState {
             path_lookup,
             home,
             secret_store,
-            legacy_database_paths,
         )
     }
 
@@ -241,7 +223,6 @@ impl AppState {
         path_lookup: PathLookup,
         home: Option<BrukHome>,
         secret_store: Arc<dyn SecretStore>,
-        legacy_database_paths: Vec<std::path::PathBuf>,
     ) -> Self {
         let build_span = factory_logging::boot_log::span("boot.store.build_for_mode");
         let secrets_store_status = {
@@ -258,7 +239,6 @@ impl AppState {
         let mut db_path_change_pending = None;
         let mut startup_secret_problems: Vec<(String, SecretProblem)> = Vec::new();
         let mut secrets_error = None;
-        let mut legacy_db_files_found = Vec::new();
 
         if !demo_mode
             && let Some(db_arc) = db.as_ref()
@@ -382,41 +362,7 @@ impl AppState {
                 }
             }
 
-            let legacy_found = {
-                let span = factory_logging::boot_log::span("boot.store.find_legacy_databases");
-                let found = find_legacy_database_files(&legacy_database_paths);
-                span.finish(format!("count={}", found.len()));
-                found
-            };
-            if !legacy_found.is_empty() {
-                let paths_list = legacy_found
-                    .iter()
-                    .map(|p| display_with_tilde(p))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                startup_secret_problems.push((
-                    "App".to_owned(),
-                    SecretProblem {
-                        project_id: None,
-                        secret_id: None,
-                        secret_name: None,
-                        manager_id: None,
-                        reason: format!(
-                            "Old Bruk database files remain on disk ({paths_list}) and may still contain unmigrated plaintext credentials."
-                        ),
-                        fix: SecretFix::DeleteLegacyDatabases {
-                            paths: legacy_found.clone(),
-                        },
-                        blocking: false,
-                    },
-                ));
-                legacy_db_files_found = legacy_found;
-            }
-            checks_span.finish(format!(
-                "path_changed={} legacy_files={}",
-                db_path_change_pending.is_some(),
-                legacy_db_files_found.len()
-            ));
+            checks_span.finish(format!("path_changed={}", db_path_change_pending.is_some()));
         }
         let (preferences, saved_real_preferences) = if demo_mode {
             let mut real_copy = persisted_prefs.clone();
@@ -895,8 +841,6 @@ impl AppState {
                 secrets,
                 secrets_store_status,
                 db_path_change_pending,
-                legacy_db_files_found,
-                legacy_database_paths,
                 secrets_feedback: None,
                 secrets_error,
                 keychain_saves: BTreeSet::new(),

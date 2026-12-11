@@ -121,11 +121,6 @@ pub fn root_with_home_environment(
         env_override: environment.env_override.map(path_string),
         default_root: path_string(environment.default_root),
         locator_path: path_string(environment.locator_path),
-        legacy_database_paths: environment
-            .legacy_database_paths
-            .into_iter()
-            .map(path_string)
-            .collect(),
         path_env_override: path_env.to_string_lossy().into_owned(),
     };
     Root::new::<AppWithHome>(move || props.clone())
@@ -140,7 +135,6 @@ struct AppWithHomeProps {
     env_override: Option<String>,
     default_root: String,
     locator_path: String,
-    legacy_database_paths: Vec<String>,
     path_env_override: String,
 }
 
@@ -151,11 +145,6 @@ fn AppWithHome(props: AppWithHomeProps) -> impl IntoElement {
             env_override: props.env_override.as_ref().map(PathBuf::from),
             default_root: PathBuf::from(&props.default_root),
             locator_path: PathBuf::from(&props.locator_path),
-            legacy_database_paths: props
-                .legacy_database_paths
-                .iter()
-                .map(PathBuf::from)
-                .collect(),
         },
         store::PathLookup::ExplicitPath(OsString::from(&props.path_env_override)),
     );
