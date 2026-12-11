@@ -78,6 +78,7 @@ pub use chats::git::{
 pub use chats::prune::{
     can_prune_merged_worktrees, prune_merged_worktrees, pruning_merged_worktrees,
 };
+pub use chats::refusal::{ChatSendFix, ChatSendRefusal, chat_send_blocked, chat_send_refusal};
 pub use chats::settings_change::{
     ChatSettingsChange, active_chat_settings_change, keep_chat_settings_change,
     undo_chat_settings_change,

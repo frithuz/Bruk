@@ -241,9 +241,9 @@ pub fn ask_agent_to_commit_active_chat() -> bool {
             &[],
             now,
         ));
-        if let Some(Err(message)) = &prepared {
-            s.chats.chat_git_errors.insert(chat_id, message.clone());
-            s.shell.status_message = Some(message.clone());
+        if let Some(Err(refusal)) = &prepared {
+            s.chats.chat_git_errors.insert(chat_id, refusal.message());
+            s.shell.status_message = Some(refusal.message());
         } else {
             s.shell.status_message = None;
         }

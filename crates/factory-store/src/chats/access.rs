@@ -213,8 +213,8 @@ impl ChatLock {
         }
     }
 
-    /// Why the chat can't be sent to and what gives it back, as its banner and the status line
-    /// say it: `"Claude isn't signed in. Sign in on its page in Settings › Providers to keep
+    /// Why the chat can't be sent to and what gives it back, as its banner
+    /// says it: `"Claude isn't signed in. Sign in on its page in Settings › Providers to keep
     /// chatting."`, with why it needs signing in between when its module says.
     pub fn message(&self) -> String {
         let cause = self.explained_cause();
@@ -249,8 +249,9 @@ impl ChatLock {
         }
     }
 
-    /// Why a new chat with this agent and model can't start, as the status line says it.
-    fn new_chat_message(&self) -> String {
+    /// Why a new chat with this agent and model can't start, as its composer says it beside what
+    /// [`ChatLock::action`] offers.
+    pub(crate) fn new_chat_message(&self) -> String {
         let cause = self.explained_cause();
         match self {
             // The model may have been picked for another agent before this one took over.
@@ -268,7 +269,7 @@ impl ChatLock {
                 ),
                 SignInNeeded::Installing => format!("{cause}. Chat with it once it's installed."),
                 SignInNeeded::Refused => format!(
-                    "{cause}. Once that's fixed, Try Again in a chat with it, or sign in again on its page in Settings \u{203a} Providers."
+                    "{cause}. Try Again once that's fixed, or sign in again on its page in Settings \u{203a} Providers."
                 ),
             },
         }
@@ -449,17 +450,6 @@ impl Core {
             )
             .find(can_run)
     }
-}
-
-/// Why a new chat with `provider` and `model` can't start, if it can't: it would be locked from
-/// its first message.
-pub(crate) fn new_chat_refusal(
-    core: &Core,
-    provider: &AgentProviderId,
-    model: Option<&str>,
-) -> Option<String> {
-    core.chat_lock(provider, model)
-        .map(|lock| lock.new_chat_message())
 }
 
 /// Why the open chat can't be sent to, if it can't. An archived chat has a banner of its own.

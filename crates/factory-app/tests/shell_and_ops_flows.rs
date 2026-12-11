@@ -1086,17 +1086,25 @@ fn registered_project_without_demo_mode_shows_clean_empty_project_views() {
     assert!(!app.screen().shows("acme/my-service"));
     assert!(!app.screen().shows("Add health-check telemetry"));
 
-    // Chats need an agent: with none added, the new chat says where to add one, and sending
-    // starts no chat.
+    // Chats need an agent: with none added, the new chat says where to add one, and so does its
+    // composer, with Send disabled, and Return starts no chat (BRUK-266).
     app.press("id:sidebar-chats-1").unwrap();
     app.wait_for("Chat with an agent in my-service").unwrap();
     app.wait_for("id:chat-new-no-agents").unwrap();
     assert!(app.screen().matches("id:chat-new-add-agent").unwrap());
     app.type_text("id:chat-composer-input", "Hello there")
         .unwrap();
-    app.press("id:chat-send-btn").unwrap();
-    app.wait_for("Add an agent in Settings \u{203a} Providers to start a chat")
-        .unwrap();
+    let no_agent =
+        "id:chat-send-refusal >> text:Add an agent in Settings \u{203a} Providers to start a chat.";
+    app.wait_for(no_agent).unwrap();
+    assert!(!app.screen().enabled("id:chat-send-btn").unwrap());
+    assert!(
+        app.screen()
+            .matches("id:chat-send-fix >> text:Add an Agent")
+            .unwrap()
+    );
+    app.submit("id:chat-composer-input").unwrap();
+    assert!(app.screen().matches(no_agent).unwrap());
     assert!(!app.screen().matches("role:button[Hello there]").unwrap());
 
     // Workflows overview inherits built-in catalog workflows with zero fake runs or demo items.

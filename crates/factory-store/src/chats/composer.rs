@@ -69,7 +69,7 @@ pub enum NoChatAgent {
 }
 
 impl NoChatAgent {
-    /// What to do to start a chat, as the new chat and the status line say it: `"Turn on Claude's
+    /// What to do to start a chat, as the new chat and its composer say it: `"Turn on Claude's
     /// module in Settings › Modules to start a chat"`.
     pub fn message(&self) -> String {
         match self {
@@ -261,6 +261,7 @@ impl Chats {
         self.chat_new_effort = None;
         self.chat_new_sandbox = None;
         self.chat_new_workspace = None;
+        self.chat_refused_send = None;
     }
 }
 

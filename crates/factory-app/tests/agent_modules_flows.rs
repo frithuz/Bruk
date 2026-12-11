@@ -4184,15 +4184,20 @@ fn a_new_chat_offers_only_the_agents_whose_module_is_on() {
     assert!(!app.screen().matches("id:chat-new-add-agent").unwrap());
     app.type_text("id:chat-composer-input", "Hello there")
         .unwrap();
-    app.press("id:chat-send-btn").unwrap();
-    app.wait_for("Turn on Claude's or Codex's module in Settings \u{203a} Modules to start a chat")
-        .unwrap();
+    // The composer says so before Send is pressed, and Return says it again (BRUK-266).
+    let modules_off =
+        "Turn on Claude's or Codex's module in Settings \u{203a} Modules to start a chat.";
+    wait_refused_ahead(&mut app, modules_off);
+    app.submit("id:chat-composer-input").unwrap();
+    wait_refused_ahead(&mut app, modules_off);
     assert!(!app.screen().matches("role:button[Hello there]").unwrap());
-    // Open Modules goes where they're turned on.
-    app.press("id:chat-new-open-modules").unwrap();
-    app.wait_for_within("id:prefs-module-row-test-codex", WAIT)
-        .unwrap();
-    app.press_window_close("preferences").unwrap();
+    // Open Modules goes where they're turned on, under the message as in the form.
+    for open_modules in ["id:chat-new-open-modules", "id:chat-send-fix"] {
+        app.press(open_modules).unwrap();
+        app.wait_for_within("id:prefs-module-row-test-codex", WAIT)
+            .unwrap();
+        app.press_window_close("preferences").unwrap();
+    }
 
     // Codex's back on: the new chat is Codex's, though Claude was added first and is the
     // project's default, and the message goes to Codex.
@@ -4201,6 +4206,7 @@ fn a_new_chat_offers_only_the_agents_whose_module_is_on() {
         .unwrap();
     assert!(!app.screen().matches("id:chat-new-provider-claude").unwrap());
     assert!(!app.screen().matches("id:chat-new-no-agents").unwrap());
+    wait_not_refused(&mut app);
     app.press("id:chat-send-btn").unwrap();
     wait_until(&mut app, "Codex getting the message", || {
         codex
@@ -4217,6 +4223,243 @@ fn a_new_chat_offers_only_the_agents_whose_module_is_on() {
     app.wait_for_within("id:chat-new-provider-claude", WAIT)
         .unwrap();
     assert!(app.screen().matches("id:chat-new-provider-codex").unwrap());
+}
+
+// ---- Why Send is refused (BRUK-266) ----------------------------------------------------------
+
+/// Waits until the composer says `message`, which the last press of Send or Return found.
+fn wait_refused(app: &mut App, message: &str) {
+    app.wait_for_within(&format!("id:chat-send-refusal >> text:{message}"), WAIT)
+        .unwrap();
+}
+
+/// Waits until the composer says `message` with Send disabled for it, which Send says too.
+fn wait_refused_ahead(app: &mut App, message: &str) {
+    wait_refused(app, message);
+    assert!(!app.screen().enabled("id:chat-send-btn").unwrap());
+    assert!(
+        app.screen()
+            .matches(&format!("role:button[Send: {message}]"))
+            .unwrap()
+    );
+}
+
+/// Waits until the composer says nothing is in the way, with Send ready for what is typed.
+fn wait_not_refused(app: &mut App) {
+    app.wait_for_gone("id:chat-send-refusal", WAIT).unwrap();
+    assert!(app.screen().enabled("id:chat-send-btn").unwrap());
+    assert!(app.screen().matches("role:button[Send]").unwrap());
+}
+
+/// How many chats the app at `db_path` has saved.
+fn saved_chats(db_path: &Path) -> usize {
+    factory_store::flush_chat_saves();
+    ProjectDatabase::open(db_path)
+        .unwrap()
+        .list_chat_sessions()
+        .unwrap()
+        .len()
+}
+
+/// A new chat with Antigravity, which has no way to sign in yet, says so under the composer before
+/// Send is pressed, with Send disabled for it. Return starts no chat and keeps the message, and
+/// Sign In goes to Antigravity's page, where signing in lets the message go.
+#[test]
+fn a_new_chat_whose_agent_isnt_signed_in_says_so_under_the_composer_and_offers_to_sign_in() {
+    let antigravity = Fake::ready_as("antigravity", "Antigravity");
+    antigravity.state().account = None;
+    let _modules = with_fake(&antigravity);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("not-signed-in");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    add_agents(&db_path, &[AgentProviderId::from_static("antigravity")]);
+    let mut app = start_with_db(db_path.clone());
+    open_chats_for(&mut app, "not-signed-in", &repo_dir);
+
+    let reason = "Antigravity isn't signed in. Sign in on its page in Settings \u{203a} Providers to chat with it.";
+    wait_refused_ahead(&mut app, reason);
+    app.type_text("id:chat-composer-input", "Hello there")
+        .unwrap();
+    app.submit("id:chat-composer-input").unwrap();
+    wait_refused_ahead(&mut app, reason);
+    assert_eq!(saved_chats(&db_path), 0);
+    app.hover("id:chat-send-btn").unwrap();
+    app.wait_for_within("id:chat-send-tooltip", WAIT).unwrap();
+
+    assert!(
+        app.screen()
+            .matches("id:chat-send-fix >> text:Sign In")
+            .unwrap()
+    );
+    app.press("id:chat-send-fix").unwrap();
+    app.wait_for_within("id:prefs-antigravity-module-api-key-key", WAIT)
+        .unwrap();
+    app.type_text("id:prefs-antigravity-module-api-key-key", "sk-test-123")
+        .unwrap();
+    app.press("id:prefs-antigravity-module-sign-in-key")
+        .unwrap();
+    app.wait_for_within("Signed in to Antigravity as API key user.", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    wait_not_refused(&mut app);
+    app.press("id:chat-send-btn").unwrap();
+    wait_until(&mut app, "Antigravity getting the message", || {
+        antigravity
+            .prompt_texts()
+            .iter()
+            .any(|text| text.contains("Hello there"))
+    });
+}
+
+/// A model its agent stops offering, picked for a new chat, is named under the composer, and Pick a
+/// Model opens the Model picker, where another one lets the message go.
+#[test]
+fn a_new_chat_with_a_model_its_agent_doesnt_offer_says_so_and_opens_the_model_picker() {
+    let fake = Fake::ready();
+    fake.state().models = vec![
+        SelectChoice::new("fake-model-9", "Fake Model 9"),
+        SelectChoice::new("fake-model-8", "Fake Model 8"),
+    ];
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("model-not-offered");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    open_chats_for(&mut app, "model-not-offered", &repo_dir);
+    pick_fake_model_9(&mut app);
+    app.type_text("id:chat-composer-input", "Hello there")
+        .unwrap();
+    wait_not_refused(&mut app);
+
+    fake.state().models = vec![SelectChoice::new("fake-model-8", "Fake Model 8")];
+    check_claude_again(
+        &mut app,
+        "Verified Claude 1.2.0, signed in as me@example.com.",
+    );
+    let reason = "Claude doesn't offer the model fake-model-9. Pick another model.";
+    wait_refused_ahead(&mut app, reason);
+    app.submit("id:chat-composer-input").unwrap();
+    wait_refused_ahead(&mut app, reason);
+    assert_eq!(saved_chats(&db_path), 0);
+
+    press_for(&mut app, "id:chat-send-fix", "role:option[Fake Model 8]");
+    app.press("role:option[Fake Model 8]").unwrap();
+    app.wait_for_gone("role:option[Fake Model 8]", WAIT)
+        .unwrap();
+    wait_not_refused(&mut app);
+    app.press("id:chat-send-btn").unwrap();
+    wait_until(&mut app, "Claude getting the message", || {
+        fake.prompt_texts()
+            .iter()
+            .any(|text| text.contains("Hello there"))
+    });
+    assert_eq!(session_models(&fake), [Some("fake-model-8".to_owned())]);
+}
+
+/// Return while a reply runs never does nothing: text goes to the reply, and with only a file
+/// attached, or nothing at all, the composer says why nothing went. The file stays for the next
+/// message.
+#[test]
+fn return_while_a_reply_runs_sends_the_text_or_says_why_nothing_went() {
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        if turn.text.contains("Look it up") {
+            turn.hold();
+        }
+        turn.reply("Done looking.");
+        done()
+    });
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("return-mid-reply");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let notes = temp.path().join("notes.txt");
+    std::fs::write(&notes, "hello").unwrap();
+    let mut app = start_with_claude(db_path);
+    open_chats_for(&mut app, "return-mid-reply", &repo_dir);
+    app.type_text("id:chat-composer-input", "Look it up")
+        .unwrap();
+    app.submit("id:chat-composer-input").unwrap();
+    wait_until(&mut app, "the reply running", || fake.state().turn_held);
+    app.wait_for_within("id:chat-stop-btn", WAIT).unwrap();
+    assert!(!app.screen().matches("id:chat-send-refusal").unwrap());
+
+    app.submit("id:chat-composer-input").unwrap();
+    wait_refused(&mut app, "Write a message or attach a file to send.");
+
+    // Attaching a file answers that; alone, it waits for the reply to end.
+    app.drop_files(
+        "id:chat-drop-zone",
+        vec![format!("file://{}", notes.display())],
+    )
+    .unwrap();
+    app.wait_for_gone("id:chat-send-refusal", WAIT).unwrap();
+    app.submit("id:chat-composer-input").unwrap();
+    wait_refused(
+        &mut app,
+        "Claude takes attachments with your next message, once this reply ends.",
+    );
+    assert!(app.screen().matches("id:chat-stop-btn").unwrap());
+
+    // The reply over, Send takes the file.
+    fake.state().release_turn = true;
+    app.wait_for_within("id:chat-send-btn", WAIT).unwrap();
+    wait_not_refused(&mut app);
+    assert_eq!(app.screen().count("id:chat-pending-attachment").unwrap(), 1);
+    app.press("id:chat-send-btn").unwrap();
+    wait_until(&mut app, "Claude getting the file", || {
+        fake.prompt_texts()
+            .last()
+            .is_some_and(|text| text.contains("notes.txt"))
+    });
+}
+
+/// A file that has gone by the time Send is pressed is named under the composer, starting no chat,
+/// until it's taken off the message.
+#[test]
+fn a_file_that_cant_be_read_is_named_under_the_composer_until_its_removed() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("gone-file");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let notes = temp.path().join("notes.txt");
+    std::fs::write(&notes, "hello").unwrap();
+    let mut app = start_with_claude(db_path.clone());
+    open_chats_for(&mut app, "gone-file", &repo_dir);
+    app.drop_files(
+        "id:chat-drop-zone",
+        vec![format!("file://{}", notes.display())],
+    )
+    .unwrap();
+    app.wait_for("id:chat-pending-attachments").unwrap();
+    app.type_text("id:chat-composer-input", "Read this")
+        .unwrap();
+    std::fs::remove_file(&notes).unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("id:chat-send-refusal", WAIT).unwrap();
+    wait_refused(
+        &mut app,
+        "Couldn't read notes.txt: No such file or directory (os error 2). Remove it to send your message.",
+    );
+    assert_eq!(saved_chats(&db_path), 0);
+    assert!(app.screen().matches("id:chat-pending-attachment").unwrap());
+
+    app.press("role:button[Remove notes.txt]").unwrap();
+    wait_not_refused(&mut app);
+    app.press("id:chat-send-btn").unwrap();
+    wait_until(&mut app, "Claude getting the message", || {
+        fake.prompt_texts()
+            .iter()
+            .any(|text| text.contains("Read this"))
+    });
 }
 
 // ---- Frozen chats and chats that need sign-in (BRUK-104) ------------------------------------

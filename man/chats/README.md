@@ -7,7 +7,8 @@ it says to add one, and when every added agent's module is turned off, it says t
 model, an effort when the agent offers effort levels, an optional agent from the project's
 [definitions](../projects/definitions.md) (picking one switches to the provider and access it
 declares), what the agent may do (Read-only, Workspace write, Full access; changeable later), and
-where it works:
+where it works. When the choices can't start a chat, the composer says why (see
+[When a message can't be sent](#when-a-message-cant-be-sent)).
 
 - **Project checkout**: the agent works in your checkout, next to your own edits. A Read-only chat
   on Antigravity, which can't keep itself from writing, works in a throwaway copy of the checkout
@@ -66,8 +67,8 @@ audited (input or output past 256K characters keeps its start and end). Transcri
 
 While it replies, the composer takes more messages: an agent that can be steered (Claude and Codex)
 gets them in the running turn, and otherwise they're sent together as the next message once the
-reply ends (after Stop or a failed reply, or once the chat can't be sent to, the chat lists the
-ones the agent never got). Stop ends the turn's subagents, then cancels the turn, and the host
+reply ends (after Stop or a failed reply, or when the chat can't be sent to by then, the chat lists
+the ones the agent never got). Stop ends the turn's subagents, then cancels the turn, and the host
 stops the agent's processes if it hasn't ended a few seconds later; subagents still running when a
 reply ends are stopped with it. A reply whose agent sends nothing (no reply, thought, tool call or
 plan: the usage reports agents send with every response don't count) for the project's **Step timeout** (Project Settings › Agents & limits, 30
@@ -85,6 +86,33 @@ session. A chat whose agent's module isn't loaded fails, naming the agent.
 A chat from before agents ran through their modules starts a new conversation with its next
 message, and says so: a module can't reopen a session its agent's CLI started. So does every
 message to an agent whose module can't reopen conversations.
+
+## When a message can't be sent
+
+When a message can't go, the reason shows in red under the message box, with what to do about it.
+Your message and its files stay in the composer.
+
+What Bruk can tell beforehand shows before you press Send, and Send is disabled meanwhile, with the
+reason as its tooltip; Return doesn't send either. Once the cause is fixed the reason goes away, and
+you can send. It says when:
+
+- a new chat has no agent to pick: **Add an Agent** opens Settings › Providers, or **Open Modules**
+  opens Settings › Modules when every added agent's module is turned off;
+- the new chat's agent isn't signed in, isn't installed, is still installing or failed to install:
+  **Sign In**, **Install** or **Show Progress** opens the agent's page in Settings › Providers.
+  When its sign-in was refused, **Try Again** lets it be tried again;
+- no module Bruk loaded provides the new chat's agent: **Open Modules**, or pick another agent;
+- the new chat's agent doesn't offer the model picked: **Pick a Model** opens the Model picker;
+- Bruk is checking whether the chat's branch merged, to prune its worktree: try again in a moment.
+
+The rest shows once you press Send or Return: a file that can't be read or is too large (remove it
+to send the message), a chat whose saved messages can't be read, nothing written or attached, or
+only files to send while a reply runs, which wait for your next message once the reply ends. The
+reason stays until it's dealt with or you change the new chat's choices or the files.
+
+An archived chat, a [frozen chat or one that needs sign-in](#frozen-chats), and one with an
+[agent settings change](#agent-settings-changes) to keep or undo have a banner in the composer's
+place instead.
 
 ## Agent settings changes
 
@@ -163,8 +191,9 @@ when it can, else the project's default or the first one added), leaving the fro
 is. A chat that needs sign-in offers only the agent's page in Settings › Providers (**Sign In**,
 **Install** or **Show Progress**), where it's signed in or installed. Opening a chat that needs
 sign-in, or one whose model is gone, checks the agent again, since the last check may be out of
-date. Each state clears by itself, even while the chat is open, once access is back, and a new chat
-whose agent or model would leave it locked isn't started. While Bruk starts its modules at launch,
+date. Each state clears by itself, even while the chat is open, once access is back. A new chat
+whose agent or model would leave it locked isn't started, and
+[its composer says why](#when-a-message-cant-be-sent). While Bruk starts its modules at launch,
 chats wait for them rather than freezing.
 
 A chat saved with an agent id Bruk can't read (one edited by hand in `bruk.db`, say) is listed

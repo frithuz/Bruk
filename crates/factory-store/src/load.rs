@@ -797,6 +797,7 @@ impl AppState {
                 chat_new_sandbox: None,
                 chat_new_workspace: None,
                 chat_pending_attachments: Vec::new(),
+                chat_refused_send: None,
                 chat_context_open: false,
                 chat_changes_open: false,
                 chat_git_status: BTreeMap::new(),

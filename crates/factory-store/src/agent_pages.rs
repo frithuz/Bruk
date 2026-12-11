@@ -1998,6 +1998,23 @@ pub(crate) fn refresh_module_agents() {
     });
 }
 
+/// Has a unit test's modules, as if their host had started, provide `provided`, with each agent of
+/// `turned_off` listed by the turned-off module named.
+#[cfg(test)]
+pub(crate) fn set_module_agents(
+    provided: &[AgentProviderId],
+    turned_off: &[(AgentProviderId, &str)],
+) {
+    global::<ModuleAgents>().set(ModuleAgents {
+        known: true,
+        turned_off: turned_off
+            .iter()
+            .map(|(agent, module)| (agent.clone(), (*module).to_owned()))
+            .collect(),
+        provided: provided.iter().cloned().collect(),
+    });
+}
+
 /// Reads what the module host says of the agents' modules once it has started.
 pub(crate) fn refresh_module_agents_once_modules_start() {
     let slot = module_host_slot();

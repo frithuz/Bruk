@@ -15,9 +15,9 @@ use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
 
 use crate::agent_pages::agent_found_signed_out;
-use crate::chats::access::new_chat_refusal;
 use crate::chats::attachments::{pasted_attachments_dir, remove_pasted_attachment};
 use crate::chats::git::refresh_chat_git_status;
+use crate::chats::refusal::ChatSendRefusal;
 use crate::chats::settings_change::{chat_working_dir, settings_change_refusal};
 use crate::chats::work::{TurnWork, TurnWorkDone};
 use crate::chats::{
@@ -99,7 +99,8 @@ impl Chats {
     }
 
     /// Records the user's message in the open chat (starting one with the composer's choices
-    /// when none is open) and resolves the turn to run.
+    /// when none is open) and resolves the turn to run. Refused, it records nothing and leaves the
+    /// composer as it was.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_chat_turn(
         &mut self,
@@ -110,84 +111,105 @@ impl Chats {
         text: &str,
         attachment_sources: &[std::path::PathBuf],
         now: i64,
-    ) -> Result<(String, ChatTurnRequest), String> {
-        let pid = core
-            .selected_project
-            .ok_or_else(|| "Select a project to chat in".to_owned())?;
+    ) -> Result<(String, ChatTurnRequest), ChatSendRefusal> {
         let project = core
-            .factory
-            .project(pid)
+            .selected_project
+            .and_then(|pid| core.factory.project(pid))
             .cloned()
-            .ok_or_else(|| "Select a project to chat in".to_owned())?;
+            .ok_or(ChatSendRefusal::NoProject)?;
 
-        let chat_id = match self.active_chat_id(core).cloned() {
-            Some(id) => id,
-            None => {
-                if let Some(reason) = core.no_chat_agent() {
-                    return Err(reason.message());
-                }
-                // Nor one that would be frozen, or need signing in, from its first message. A
-                // model picked for another agent isn't this one's.
-                let provider = self.resolved_chat_new_provider(core, settings);
-                let model = self.resolved_chat_new_model(core, settings);
-                if let Some(refusal) = new_chat_refusal(core, &provider, model.as_deref()) {
-                    return Err(refusal);
-                }
-                let seq = chat_registry()
-                    .lock()
-                    .map(|mut reg| {
-                        reg.seq += 1;
-                        reg.seq
-                    })
-                    .unwrap_or(1);
-                let id = format!("chat-{now}-{seq}");
-                let agent = self.chat_new_agent.clone();
-                let agent_name = agent.as_deref().and_then(|reference| {
-                    let catalog = workflows
-                        .catalogs
-                        .get(&project.name)
-                        .cloned()
-                        .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
-                    catalog.resolve_agent(reference).ok().map(|a| a.name)
-                });
-                let mut session = ChatSession::new(
-                    id.clone(),
-                    pid,
-                    project.name.clone(),
-                    provider,
-                    agent,
-                    agent_name,
-                    self.resolved_chat_new_sandbox(core, settings),
+        if let Some(chat_id) = self.active_chat_id(core).cloned() {
+            return self
+                .begin_turn_in_chat(
+                    core,
+                    settings,
+                    workflows,
+                    secrets,
+                    &chat_id,
+                    text,
+                    attachment_sources,
                     now,
-                );
-                session.workspace = self.resolved_chat_new_workspace(core);
-                session.model = model;
-                session.reasoning_effort = self.resolved_chat_new_effort(core, settings);
-                self.chat_sessions.insert(id.clone(), session);
-                self.chat_selected.insert(pid, id.clone());
-                self.reset_chat_composer();
-                id
-            }
-        };
+                )
+                .map(|request| (chat_id, request));
+        }
 
-        self.begin_turn_in_chat(
-            core,
-            settings,
-            workflows,
-            secrets,
-            &chat_id,
-            text,
-            attachment_sources,
+        if let Some(refusal) = self.new_chat_refusal(core, settings) {
+            return Err(refusal);
+        }
+        let seq = chat_registry()
+            .lock()
+            .map(|mut reg| {
+                reg.seq += 1;
+                reg.seq
+            })
+            .unwrap_or(1);
+        let id = format!("chat-{now}-{seq}");
+        // Before there's a chat: a file that can't go with the message leaves no empty chat behind,
+        // and the new chat's choices as they are.
+        let uploads = plan_chat_attachments(&core.chat_runtime_dir(&id), attachment_sources)
+            .map_err(ChatSendRefusal::Attachment)?;
+        let agent = self.chat_new_agent.clone();
+        let agent_name = agent.as_deref().and_then(|reference| {
+            let catalog = workflows
+                .catalogs
+                .get(&project.name)
+                .cloned()
+                .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
+            catalog.resolve_agent(reference).ok().map(|a| a.name)
+        });
+        let mut session = ChatSession::new(
+            id.clone(),
+            project.id,
+            project.name.clone(),
+            self.resolved_chat_new_provider(core, settings),
+            agent,
+            agent_name,
+            self.resolved_chat_new_sandbox(core, settings),
             now,
-        )
-        .map(|request| (chat_id, request))
+        );
+        session.workspace = self.resolved_chat_new_workspace(core);
+        session.model = self.resolved_chat_new_model(core, settings);
+        session.reasoning_effort = self.resolved_chat_new_effort(core, settings);
+        self.chat_sessions.insert(id.clone(), session);
+        self.chat_selected.insert(project.id, id.clone());
+        self.reset_chat_composer();
+        self.record_turn(core, settings, workflows, secrets, &id, text, uploads, now)
+            .map(|request| (id, request))
     }
 
     /// Records the user's message in `chat_id` and resolves the turn to run. Fails, recording
-    /// nothing, while the chat is replying, archived, frozen, needs signing in, waits for a change
-    /// to the agents' settings to be kept or undone, or is being pruned.
+    /// nothing, while the chat can't start one ([`Chats::turn_refusal`]), or when its transcript
+    /// can't be read or a file can't go with the message.
     #[allow(clippy::too_many_arguments)]
     fn begin_turn_in_chat(
+        &mut self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+        workflows: &Workflows,
+        secrets: &Secrets,
+        chat_id: &str,
+        text: &str,
+        attachment_sources: &[std::path::PathBuf],
+        now: i64,
+    ) -> Result<ChatTurnRequest, ChatSendRefusal> {
+        let chat = self.chat_sessions.get(chat_id).ok_or_else(no_such_chat)?;
+        if let Some(refusal) = self.turn_refusal(core, chat) {
+            return Err(refusal);
+        }
+        if !self.load_chat_transcript(core, chat_id) {
+            return Err(ChatSendRefusal::TranscriptUnreadable);
+        }
+        let uploads = plan_chat_attachments(&core.chat_runtime_dir(chat_id), attachment_sources)
+            .map_err(ChatSendRefusal::Attachment)?;
+        self.record_turn(
+            core, settings, workflows, secrets, chat_id, text, uploads, now,
+        )
+    }
+
+    /// Records the user's message in `chat_id`, which can start a turn, with the files planned for
+    /// it, and resolves the turn to run.
+    #[allow(clippy::too_many_arguments)]
+    fn record_turn(
         &mut self,
         core: &Core,
         settings_state: &ProjectSettingsState,
@@ -195,69 +217,41 @@ impl Chats {
         secrets: &Secrets,
         chat_id: &str,
         text: &str,
-        attachment_sources: &[std::path::PathBuf],
+        uploads: Vec<ChatAttachmentUpload>,
         now: i64,
-    ) -> Result<ChatTurnRequest, String> {
-        let chat_id = chat_id.to_owned();
-        let project_name = self
-            .chat_sessions
-            .get(&chat_id)
-            .and_then(|chat| core.factory.project(chat.project_id))
-            .map(|project| project.name.clone())
-            .ok_or_else(|| "That chat no longer exists".to_owned())?;
-        if !self.load_chat_transcript(core, &chat_id) {
-            return Err(CHAT_TRANSCRIPT_UNREADABLE.to_owned());
-        }
-        let chat_dir = core.chat_runtime_dir(&chat_id);
-        let worktree_dir = chat_dir.join("worktree");
-        let branch_prefix = settings_state
-            .project_settings
-            .get(&project_name)
-            .map(|settings| settings.branch_prefix.clone())
-            .unwrap_or_default();
+    ) -> Result<ChatTurnRequest, ChatSendRefusal> {
         let session = self
             .chat_sessions
-            .get_mut(&chat_id)
-            .ok_or_else(|| "That chat no longer exists".to_owned())?;
-        if session.is_running() {
-            return Err(
-                "Wait for the reply, or stop it, before sending another message".to_owned(),
-            );
-        }
-        if session.is_archived() {
-            return Err("This chat is archived. Unarchive it to keep chatting.".to_owned());
-        }
-        if let Some(lock) = core.chat_session_lock(session) {
-            return Err(lock.message());
-        }
-        // What its last turn changed in the agents' settings waits for a person (BRUK-154).
-        if let Some(refusal) = settings_change_refusal(session) {
-            return Err(refusal);
-        }
-        if self.chats_pruning.contains(&chat_id) {
-            return Err(CHAT_PRUNING.to_owned());
-        }
-        let uploads = plan_chat_attachments(&chat_dir, attachment_sources)?;
+            .get_mut(chat_id)
+            .ok_or_else(no_such_chat)?;
+        let project = core.factory.project(session.project_id).ok_or_else(|| {
+            ChatSendRefusal::NotStarted("That chat's project isn't in Bruk any more.".to_owned())
+        })?;
+        let branch_prefix = settings_state
+            .project_settings
+            .get(&project.name)
+            .map(|settings| settings.branch_prefix.clone())
+            .unwrap_or_default();
         let attachments = uploads.iter().map(|u| u.attachment.clone()).collect();
         session.push_user_message_with_attachments(text, attachments, now);
         if session.workspace == ChatWorkspace::Worktree && session.worktree.is_none() {
             // Named after the first message; the first turn creates it.
             session.worktree = Some(ChatWorktree {
-                path: worktree_dir,
-                branch: chat_worktree_branch(&branch_prefix, &session.title, &chat_id),
+                path: core.chat_runtime_dir(chat_id).join("worktree"),
+                branch: chat_worktree_branch(&branch_prefix, &session.title, chat_id),
                 pruned: false,
             });
         }
         session.apply_event(&ChatEvent::TurnStarted, now);
-        self.persist_chat(core, &chat_id);
+        self.persist_chat(core, chat_id);
 
-        match self.chat_turn_request(core, settings_state, workflows, secrets, &chat_id, text) {
+        match self.chat_turn_request(core, settings_state, workflows, secrets, chat_id, text) {
             Ok(mut request) => {
                 request.attachments = uploads;
                 Ok(request)
             }
             Err(message) => {
-                if let Some(session) = self.chat_sessions.get_mut(&chat_id) {
+                if let Some(session) = self.chat_sessions.get_mut(chat_id) {
                     session.apply_event(
                         &ChatEvent::TurnFinished {
                             status: ChatSessionStatus::Failed,
@@ -266,9 +260,9 @@ impl Chats {
                         now,
                     );
                 }
-                self.persist_chat(core, &chat_id);
-                turn_ended(&chat_id, ChatSessionStatus::Failed);
-                Err(message)
+                self.persist_chat(core, chat_id);
+                turn_ended(chat_id, ChatSessionStatus::Failed);
+                Err(ChatSendRefusal::NotStarted(message))
             }
         }
     }
@@ -276,30 +270,32 @@ impl Chats {
     /// Gives a message to the open chat's running reply, when it has one. `None` when the chat
     /// isn't replying; an error when its reply hasn't started taking messages yet or the message
     /// has only attachments, which wait for the next turn.
-    fn message_running_chat(&self, core: &Core, text: &str) -> Option<Result<(), String>> {
+    fn message_running_chat(&self, core: &Core, text: &str) -> Option<Result<(), ChatSendRefusal>> {
         let chat_id = self.active_chat_id(core)?.clone();
         let chat = self.chat_sessions.get(&chat_id)?;
         if !chat.is_running() {
             return None;
         }
         if let Some(lock) = core.chat_session_lock(chat) {
-            return Some(Err(lock.message()));
+            return Some(Err(ChatSendRefusal::Locked(lock)));
         }
-        let agent = chat.agent_label();
         let Some(control) = running_chat_turn(&chat_id) else {
-            return Some(Err(
-                "Wait for the reply, or stop it, before sending another message".to_owned(),
-            ));
+            return Some(Err(ChatSendRefusal::Replying));
         };
         if text.is_empty() {
-            return Some(Err(format!(
-                "{agent} takes attachments with your next message, once this reply ends."
-            )));
+            return Some(Err(ChatSendRefusal::AttachmentsWait {
+                agent: chat.agent_label(),
+            }));
         }
         control.push_message(text);
         log::info!(target: "bruk::chat", "chat.message_while_running chat_id={chat_id}");
         Some(Ok(()))
     }
+}
+
+/// The refusal of a message to a chat that has been deleted.
+fn no_such_chat() -> ChatSendRefusal {
+    ChatSendRefusal::NotStarted("That chat no longer exists.".to_owned())
 }
 
 impl Core {
@@ -485,62 +481,93 @@ impl Chats {
     }
 }
 
-/// Sends `text` in the open chat (starting a new one if none is open). False if nothing
-/// was sent.
-pub fn send_chat_message(text: &str) -> bool {
-    let text = text.trim().to_owned();
-    let now = current_unix_seconds();
-    let mut prepared = None;
-    let mut sent_to_running = false;
-    update_app_state(|s| {
-        if text.is_empty() && s.chats.chat_pending_attachments.is_empty() {
-            return;
+/// Where a message went.
+pub(crate) enum ChatMessageSent {
+    /// To the open chat's running reply.
+    ToRunningReply,
+    /// To a turn to start in the chat with this id.
+    AsTurn(String, Box<ChatTurnRequest>),
+}
+
+impl Chats {
+    /// A press of Send or Return with `text` typed, trimmed: sends it with the files waiting in the
+    /// composer, or, refused, sends nothing, leaves the files waiting and keeps why for the composer
+    /// to say ([`Chats::send_refusal`]).
+    pub(crate) fn press_send(
+        &mut self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+        workflows: &Workflows,
+        secrets: &Secrets,
+        text: &str,
+        now: i64,
+    ) -> Option<ChatMessageSent> {
+        let sent = self.send_message(core, settings, workflows, secrets, text, now);
+        self.note_send(core, settings, sent.as_ref().err().cloned());
+        sent.ok()
+    }
+
+    fn send_message(
+        &mut self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+        workflows: &Workflows,
+        secrets: &Secrets,
+        text: &str,
+        now: i64,
+    ) -> Result<ChatMessageSent, ChatSendRefusal> {
+        if text.is_empty() && self.chat_pending_attachments.is_empty() {
+            return Err(ChatSendRefusal::NothingToSend);
         }
-        if let Some(result) = s.chats.message_running_chat(s.core, &text) {
-            match result {
-                Ok(()) => {
-                    sent_to_running = true;
-                    s.shell.status_message =
-                        (!s.chats.chat_pending_attachments.is_empty()).then(|| {
-                            "Your attachments wait for your next message, once this reply ends."
-                                .to_owned()
-                        });
-                }
-                Err(message) => s.shell.status_message = Some(message),
-            }
-            return;
+        if let Some(result) = self.message_running_chat(core, text) {
+            return result.map(|()| ChatMessageSent::ToRunningReply);
         }
-        let sources: Vec<std::path::PathBuf> = s
-            .chats
+        let sources: Vec<std::path::PathBuf> = self
             .chat_pending_attachments
             .iter()
             .map(|a| a.path.clone())
             .collect();
-        prepared = Some(s.chats.begin_chat_turn(
+        let (chat_id, request) =
+            self.begin_chat_turn(core, settings, workflows, secrets, text, &sources, now)?;
+        self.chat_pending_attachments.clear();
+        Ok(ChatMessageSent::AsTurn(chat_id, Box::new(request)))
+    }
+}
+
+/// Sends `text`, and the files waiting in the composer, in the open chat (starting a new one if none
+/// is open). False if nothing was sent, which leaves the composer as it was, and
+/// [`chat_send_refusal`](crate::chat_send_refusal) says why.
+pub fn send_chat_message(text: &str) -> bool {
+    let text = text.trim();
+    let mut sent = None;
+    update_app_state(|s| {
+        sent = s.chats.press_send(
             s.core,
             s.settings,
             s.workflows,
             s.secrets,
-            &text,
-            &sources,
-            now,
-        ));
-        if let Some(Err(message)) = &prepared {
-            s.shell.status_message = Some(message.clone());
-        } else {
-            s.shell.status_message = None;
-            s.chats.chat_pending_attachments.clear();
+            text,
+            current_unix_seconds(),
+        );
+        match &sent {
+            Some(ChatMessageSent::ToRunningReply) => {
+                s.shell.status_message =
+                    (!s.chats.chat_pending_attachments.is_empty()).then(|| {
+                        "Your attachments wait for your next message, once this reply ends."
+                            .to_owned()
+                    });
+            }
+            Some(ChatMessageSent::AsTurn(..)) => s.shell.status_message = None,
+            None => {}
         }
     });
-    if sent_to_running {
-        return true;
-    }
-    match prepared {
-        Some(Ok((chat_id, request))) => {
-            start_chat_turn(chat_id, request);
+    match sent {
+        Some(ChatMessageSent::AsTurn(chat_id, request)) => {
+            start_chat_turn(chat_id, *request);
             true
         }
-        _ => false,
+        Some(ChatMessageSent::ToRunningReply) => true,
+        None => false,
     }
 }
 
@@ -574,6 +601,8 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
         reg.active.insert(chat_id.clone(), control.clone());
         reg.work.insert(chat_id.clone(), Arc::clone(&work));
     }
+    // The registry isn't a signal: the chat's composer reads again that its reply takes messages.
+    chats().update(|_| {});
 
     // Pump turn events onto the store without blocking rendering: one thread waits on the turn's
     // events (`forward_to_ui`), and each burst of them, streamed text included, lands as one
@@ -825,10 +854,10 @@ fn turn_ended(chat_id: &str, status: ChatSessionStatus) {
 }
 
 /// Sends the messages a turn left behind (the user sent them while it replied, and the agent
-/// couldn't take them mid-turn) as the chat's next turn. After Stop or a failure, or once the
-/// chat is frozen or needs signing in, they aren't sent: the chat says which ones the agent never
-/// got.
-fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
+/// couldn't take them mid-turn) as the chat's next turn. After Stop or a failure, or when the chat
+/// can't start a turn ([`Chats::turn_refusal`]), they aren't sent: the chat says which ones the
+/// agent never got.
+pub(crate) fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
     if messages.is_empty() {
         return;
     }
@@ -836,7 +865,7 @@ fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
     let mut prepared = None;
     update_app_state(|s| {
         s.chats.load_chat_transcript(s.core, chat_id);
-        let Some(chat) = s.chats.chat_sessions.get_mut(chat_id) else {
+        let Some(chat) = s.chats.chat_sessions.get(chat_id) else {
             return;
         };
         log::info!(
@@ -845,13 +874,53 @@ fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
             messages.len(),
             chat.status
         );
-        if matches!(
+        let ended_early = matches!(
             chat.status,
             ChatSessionStatus::Stopped | ChatSessionStatus::Failed
-        ) || chat.is_archived()
-            || s.core.chat_session_lock(chat).is_some()
-            || chat.settings_change.is_some()
-        {
+        );
+        let sent = (!ended_early).then(|| {
+            s.chats.begin_turn_in_chat(
+                s.core,
+                s.settings,
+                s.workflows,
+                s.secrets,
+                chat_id,
+                &messages.join("\n\n"),
+                &[],
+                now,
+            )
+        });
+        match sent {
+            Some(Ok(request)) => prepared = Some(request),
+            // The chat has the messages, in a turn that failed for the reason it gives.
+            Some(Err(ChatSendRefusal::NotStarted(_))) => {}
+            refused => {
+                if let Some(Err(refusal)) = refused {
+                    log::info!(
+                        target: "bruk::chat",
+                        "chat.turn.messages_left_refused chat_id={chat_id} refusal={refusal:?}"
+                    );
+                }
+                s.chats
+                    .note_messages_not_taken(s.core, chat_id, &messages, now);
+            }
+        }
+    });
+    if let Some(request) = prepared {
+        start_chat_turn(chat_id.to_owned(), request);
+    }
+}
+
+impl Chats {
+    /// Says in chat `chat_id` which messages, sent while it replied, its agent never got.
+    fn note_messages_not_taken(
+        &mut self,
+        core: &Core,
+        chat_id: &str,
+        messages: &[String],
+        now: i64,
+    ) {
+        if let Some(chat) = self.chat_sessions.get_mut(chat_id) {
             let quoted: Vec<String> = messages
                 .iter()
                 .map(|message| format!("\u{201c}{message}\u{201d}"))
@@ -862,25 +931,8 @@ fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
                 quoted.join(", ")
             );
             chat.apply_event(&ChatEvent::Notice { text }, now);
-            s.chats.persist_chat(s.core, chat_id);
-            return;
+            self.persist_chat(core, chat_id);
         }
-        prepared = Some(s.chats.begin_turn_in_chat(
-            s.core,
-            s.settings,
-            s.workflows,
-            s.secrets,
-            chat_id,
-            &messages.join("\n\n"),
-            &[],
-            now,
-        ));
-        if let Some(Err(message)) = &prepared {
-            s.shell.status_message = Some(message.clone());
-        }
-    });
-    if let Some(Ok(request)) = prepared {
-        start_chat_turn(chat_id.to_owned(), request);
     }
 }
 

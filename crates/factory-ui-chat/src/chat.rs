@@ -19,8 +19,10 @@ use factory_types::{
     SubagentWait, current_unix_seconds, format_cost_cents,
 };
 use nsh_base::{
-    SelectItem, SelectValue, TextViewPart, TextViewParts, button, input, select, text_view,
+    SelectEvent, SelectItem, SelectValue, TextViewPart, TextViewParts, button, input, select,
+    text_view,
     text_view::{MarkdownOptions, TextViewLinks},
+    tooltip,
 };
 use nsh_core::prelude::*;
 
@@ -88,15 +90,20 @@ pub fn chat_view() -> impl IntoElement {
                 })
                 .child(dynamic(move || match active_id.get() {
                     Some(_) => chat_conversation(draft).into_element(),
-                    None => view()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .child(new_chat_intro())
-                        .child(when(
-                            || store::selected_project_id().is_some(),
-                            move || chat_composer(draft),
-                        ))
-                        .into_element(),
+                    None => {
+                        // The Model picker's list is open: the composer opens it too, to pick
+                        // another model for one the agent doesn't offer (BRUK-266).
+                        let picking_model = signal(false);
+                        view()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .child(new_chat_intro(picking_model))
+                            .child(when(
+                                || store::selected_project_id().is_some(),
+                                move || chat_composer(draft, move || picking_model.set(true)),
+                            ))
+                            .into_element()
+                    }
                 }))
                 .child(when(move || dragging.get(), drop_overlay)),
         )
@@ -514,7 +521,7 @@ fn relative_time_at(at: i64, now: i64) -> String {
 
 // --- New chat ---------------------------------------------------------------------------
 
-fn new_chat_intro() -> impl IntoElement {
+fn new_chat_intro(picking_model: Signal<bool>) -> impl IntoElement {
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -542,17 +549,17 @@ fn new_chat_intro() -> impl IntoElement {
         )
         .child(when(
             || store::selected_project_id().is_some(),
-            new_chat_setup_panel,
+            move || new_chat_setup_panel(picking_model),
         ))
 }
 
-fn new_chat_setup_panel() -> impl IntoElement {
+fn new_chat_setup_panel(picking_model: Signal<bool>) -> impl IntoElement {
     view()
         .w_full()
         .max_w(px(NEW_CHAT_SETUP_MAX_WIDTH))
         .pt(px(6.0))
         .gap(px(10.0))
-        .child(provider_and_model_card())
+        .child(provider_and_model_card(picking_model))
         .child(workspace_and_access_card())
         .child(agent_card())
 }
@@ -571,7 +578,10 @@ fn setup_field_label(label: &'static str) -> impl IntoElement {
         .text_color(palette::text_muted())
 }
 
-fn provider_and_model_card() -> impl IntoElement {
+fn provider_and_model_card(picking_model: Signal<bool>) -> impl IntoElement {
+    // Only agents that offer effort levels get the picker. Read on its own, so that picking a model
+    // leaves the Model picker it was picked in, which closes its list.
+    let has_effort = computed(|| !store::chat_effort_options().is_empty());
     view()
         .test_id("chat-new-provider-group")
         .rounded(px(12.0))
@@ -594,10 +604,8 @@ fn provider_and_model_card() -> impl IntoElement {
                 .border_t_1()
                 .border_color(palette::divider_color())
                 .bg(palette::card_inset_bg())
-                .child(dynamic(|| {
-                    // Only agents that offer effort levels get the picker.
-                    let has_effort = !store::chat_effort_options().is_empty();
-                    if has_effort {
+                .child(dynamic(move || {
+                    if has_effort.get() {
                         view()
                             .flex_row()
                             .items_start()
@@ -608,7 +616,7 @@ fn provider_and_model_card() -> impl IntoElement {
                                     .min_w(px(0.0))
                                     .gap(px(4.0))
                                     .child(setup_field_label("Model"))
-                                    .child(model_picker()),
+                                    .child(model_picker(picking_model)),
                             )
                             .child(
                                 view()
@@ -623,7 +631,7 @@ fn provider_and_model_card() -> impl IntoElement {
                         view()
                             .gap(px(4.0))
                             .child(setup_field_label("Model"))
-                            .child(model_picker())
+                            .child(model_picker(picking_model))
                             .into_element()
                     }
                 })),
@@ -1019,11 +1027,18 @@ fn agent_picker() -> impl IntoElement {
         }))
 }
 
-fn model_picker() -> impl IntoElement {
+/// The new chat's Model picker, its list open while `picking`.
+fn model_picker(picking: Signal<bool>) -> impl IntoElement {
     styled_select()
         .test_id("chat-new-model")
         .accessibility_label("Model")
         .w_full()
+        .open(move || Some(picking.get()))
+        .on_open_change(move |event: &SelectEvent| {
+            if let SelectEvent::OpenChange(open, _) = event {
+                picking.set(*open);
+            }
+        })
         .items(|| {
             let mut items = vec![SelectItem::new(
                 DEFAULT_MODEL_VALUE,
@@ -1224,7 +1239,8 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
                                     && lock.with(Option::is_none)
                                     && settings_change.with(Option::is_none)
                             },
-                            move || chat_composer(draft),
+                            // A chat keeps its model: one its agent stops offering locks it.
+                            move || chat_composer(draft, || {}),
                         ))
                         .child(when(
                             move || {
@@ -1790,7 +1806,12 @@ fn lock_action_button(
         store::ChatLockAction::OpenAgentPage(..) => "chat-locked-open-agent",
         store::ChatLockAction::TryAgain(_) => "chat-locked-try-again",
     };
-    banner_button(test_id, label, move || match &action {
+    banner_button(test_id, label, move || take_lock_action(&action, meta))
+}
+
+/// Does what gives a locked chat back: the open one, or a new one, which has no `meta`.
+fn take_lock_action(action: &store::ChatLockAction, meta: Memo<Option<ActiveChatMeta>>) {
+    match action {
         store::ChatLockAction::AddAgent(provider) => store::add_agent_in_providers(provider),
         store::ChatLockAction::OpenModules => store::open_modules_preferences(),
         store::ChatLockAction::OpenAgentPage(provider, _) => store::open_agent_page(provider),
@@ -1798,7 +1819,7 @@ fn lock_action_button(
             Some(meta) => store::try_chat_again(&meta.id),
             None => store::try_agent_again(provider),
         },
-    })
+    }
 }
 
 fn banner_button(test_id: &str, label: String, on_press: impl Fn() + 'static) -> impl IntoElement {
@@ -3791,17 +3812,22 @@ fn working_indicator(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
 
 // --- Composer ---------------------------------------------------------------------------
 
-fn chat_composer(draft: Signal<String>) -> impl IntoElement {
+/// The message box with its files and Send, or Stop while a reply runs. What's in the way of sending
+/// shows under the box (BRUK-266); `pick_model` opens the new chat's Model picker to fix it.
+fn chat_composer(
+    draft: Signal<String>,
+    pick_model: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     let meta = computed(store::active_chat_meta);
     let running = computed(move || meta.get().is_some_and(|m| m.status.is_running()));
-    // A reply through an agent module takes messages while it runs.
-    let takes_messages = computed(move || meta.get().is_some_and(|m| m.takes_messages));
     let pending = computed(store::chat_pending_attachments);
     let has_pending = move || pending.with(|p| !p.is_empty());
+    let nothing_typed = computed(move || draft.with(|text| text.trim().is_empty()));
+    let refusal = computed(move || store::chat_send_refusal(nothing_typed.get()));
+    // Why Send would be refused whatever the message says: it's disabled, and says so.
+    let blocked = computed(|| store::chat_send_blocked().map(|refusal| refusal.message()));
+    // Refused, the message stays, and the notice under the box says why.
     let submit = move || {
-        if running.get_untracked() && !takes_messages.get_untracked() {
-            return;
-        }
         if store::send_chat_message(&draft.get_untracked()) {
             draft.set(String::new());
         }
@@ -3875,11 +3901,17 @@ fn chat_composer(draft: Signal<String>) -> impl IntoElement {
                             if running.get() {
                                 stop_button().into_element()
                             } else {
-                                button()
+                                let send = button()
                                     .test_id("chat-send-btn")
-                                    .accessibility_label("Send")
+                                    .accessibility_label(move || {
+                                        Some(SharedString::from(match blocked.get() {
+                                            Some(reason) => format!("Send: {reason}"),
+                                            None => "Send".to_owned(),
+                                        }))
+                                    })
                                     .disabled(move || {
-                                        draft.with(|text| text.trim().is_empty()) && !has_pending()
+                                        blocked.with(Option::is_some)
+                                            || (nothing_typed.get() && !has_pending())
                                     })
                                     .on_press(submit)
                                     .flex_row()
@@ -3897,12 +3929,17 @@ fn chat_composer(draft: Signal<String>) -> impl IntoElement {
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(palette::nav_active_fg()),
-                                    )
+                                    );
+                                // Around the button: a disabled one takes no pointer.
+                                view()
+                                    .tooltip(send_blocked_tooltip(blocked))
+                                    .child(send)
                                     .into_element()
                             }
                         })),
                         ),
                 )
+                .child(send_refusal_notice(refusal, meta, pick_model))
                 .child(
                     text(move || {
                         let place = match meta.get() {
@@ -3929,6 +3966,83 @@ fn chat_composer(draft: Signal<String>) -> impl IntoElement {
                     .text_color(palette::text_muted()),
                 ),
         )
+}
+
+/// Why Send is disabled, as the pointer rests on it.
+fn send_blocked_tooltip(blocked: Memo<Option<String>>) -> nsh_base::TooltipElement {
+    tooltip()
+        .disabled(move || blocked.with(Option::is_none))
+        .px(px(8.0))
+        .py(px(5.0))
+        .max_w(px(320.0))
+        .rounded(px(6.0))
+        .bg(palette::card_bg())
+        .border_1()
+        .border_color(palette::border_color())
+        .child(
+            text(move || blocked.get().unwrap_or_default())
+                .test_id("chat-send-tooltip")
+                .text_size(px(11.5))
+                .text_color(palette::text_primary()),
+        )
+}
+
+/// What's in the way of sending, under the message box, with what fixes it when the app can
+/// (BRUK-266): known before Send is pressed, or found by the last press.
+fn send_refusal_notice(
+    refusal: Memo<Option<store::ChatSendRefusal>>,
+    meta: Memo<Option<ActiveChatMeta>>,
+    pick_model: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let refused = computed(move || refusal.with(Option::is_some));
+    when(
+        move || refused.get(),
+        move || {
+            let message = computed(move || {
+                refusal.with(|refusal| refusal.as_ref().map(|r| r.message()).unwrap_or_default())
+            });
+            let fix = computed(move || refusal.with(|refusal| refusal.as_ref()?.fix()));
+            view()
+                .test_id("chat-send-refusal")
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(12.0))
+                .py(px(7.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette::pill_error_border())
+                .bg(palette::pill_error_bg())
+                .child(
+                    view()
+                        .accessible(true)
+                        .role(AccessibilityRole::Alert)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icons::alert_circle(palette::pill_error_text()))
+                        .child(
+                            text(move || message.get())
+                                .test_id("chat-send-refusal-message")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .text_color(palette::pill_error_text()),
+                        ),
+                )
+                .child(dynamic(move || match fix.get() {
+                    Some(fix) => banner_button("chat-send-fix", fix.label(), move || match &fix {
+                        store::ChatSendFix::AddAnAgent => store::open_providers_preferences(),
+                        store::ChatSendFix::Unlock(action) => take_lock_action(action, meta),
+                        store::ChatSendFix::PickModel => pick_model(),
+                    })
+                    .into_element(),
+                    None => view().into_element(),
+                }))
+        },
+    )
 }
 
 /// Stops the open chat's running reply.

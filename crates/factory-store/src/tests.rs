@@ -43,6 +43,7 @@ use crate::chats::prune::{
     WorktreePruneCandidate, WorktreePruneOutcome, WorktreePruneReport,
     prune_chat_worktree_if_merged,
 };
+use crate::chats::refusal::ChatSendRefusal;
 use crate::chats::{CHAT_PRUNING, ChatMcpOffer, chat_registry, remove_deleted_chat_files};
 use crate::demo::demo_mode_switch_waits;
 use crate::inbox::permissions::{PermissionContext, permission_attention_request};
@@ -2042,7 +2043,10 @@ fn a_chat_saved_with_an_unreadable_agent_id_is_listed_read_only_saying_whats_wro
         &[],
         2,
     );
-    assert_eq!(sent.map(|(id, _)| id), Err(lock.message()));
+    assert_eq!(
+        sent.map(|(id, _)| id),
+        Err(ChatSendRefusal::Locked(lock.clone()))
+    );
     let retried = s.chats.retry_last_chat_turn(
         &s.core,
         &s.settings,
@@ -2126,7 +2130,10 @@ fn a_chat_whose_agent_isnt_added_is_frozen_sends_nothing_and_starts_fresh_with_o
         &[],
         2,
     );
-    assert_eq!(sent.map(|(id, _)| id), Err(lock.message()));
+    assert_eq!(
+        sent.map(|(id, _)| id),
+        Err(ChatSendRefusal::Locked(lock.clone()))
+    );
     let retried = s.chats.retry_last_chat_turn(
         &s.core,
         &s.settings,
@@ -3491,7 +3498,10 @@ fn a_chats_next_turn_waits_for_its_settings_change_to_be_kept_or_undone() {
             &[],
             3,
         );
-        assert_eq!(sent.map(|(id, _)| id), Err(refusal.clone()));
+        assert_eq!(
+            sent.map(|(id, _)| id),
+            Err(ChatSendRefusal::SettingsChange(refusal.clone()))
+        );
         let retried =
             s.chats
                 .retry_last_chat_turn(&s.core, &s.settings, &s.workflows, &s.secrets, id, 3);
@@ -4071,7 +4081,7 @@ fn prune_touches_only_a_chats_own_checkout_of_its_merged_branch() {
 }
 
 /// A chat in `project` whose first message is `message`, as Bruk keeps it.
-fn chat_in(s: &mut AppState, project: &Project, id: &str, message: &str) {
+pub(crate) fn chat_in(s: &mut AppState, project: &Project, id: &str, message: &str) {
     let mut chat = ChatSession::new(
         id,
         project.id,

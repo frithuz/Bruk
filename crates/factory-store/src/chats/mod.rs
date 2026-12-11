@@ -6,6 +6,7 @@ pub(crate) mod attachments;
 pub(crate) mod composer;
 pub(crate) mod git;
 pub(crate) mod prune;
+pub(crate) mod refusal;
 pub(crate) mod saves;
 pub(crate) mod settings_change;
 pub(crate) mod turns;
@@ -55,6 +56,9 @@ pub(crate) struct Chats {
     pub(crate) chat_new_workspace: Option<ChatWorkspace>,
     /// Files waiting in the composer to go with the next message.
     pub(crate) chat_pending_attachments: Vec<PendingChatAttachment>,
+    /// What refused the last press of Send, when only the press could find it out, for the
+    /// composer to say.
+    pub(crate) chat_refused_send: Option<crate::chats::refusal::RefusedSend>,
     /// Whether chats show their context-window panel.
     pub(crate) chat_context_open: bool,
     /// Whether chats show their Changes / Git panel.
@@ -763,6 +767,7 @@ pub fn select_chat(id: &str) {
                         }
                         core.selected_project = Some(pid);
                         chats.chat_selected.insert(pid, id.to_owned());
+                        chats.chat_refused_send = None;
                         shell.active_view = ActiveView::Chat;
                         found = true;
                     }
