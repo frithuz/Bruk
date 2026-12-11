@@ -389,6 +389,25 @@ All state lives in the Bruk folder: `bruk.db` (SQLite) beside the projects Bruk 
 worktrees, and each module's folders. The user-facing description is in
 [the manual](../man/projects/README.md).
 
+### Resetting Bruk
+
+Settings › Advanced › Reset Bruk… (`factory-store/src/reset.rs`, BRUK-267) deletes all of it but
+people's work. Its order is what keeps it safe to stop halfway and run again:
+
+- Keychain items are named after the database's instance id, so the database goes last of all, and
+  stays if any item couldn't be deleted.
+- The window has no Bruk folder open while files are deleted, and nothing is deleted until the work
+  in flight has ended, so nothing writes to what is going.
+- Every connection to `bruk.db` is closed before its files are deleted, the module host's own
+  included (`SettingsBackend::close`): the last one to close deletes the `-wal` and `-shm` files by
+  name, which would be the new database's.
+- Agents keep logins where Bruk's deletion doesn't reach (Claude Code in a Keychain item named after
+  its config folder), so the host signs out those only Bruk has while their modules still run.
+
+`factory-config/src/reset.rs` deletes only the paths Bruk makes, never follows a link, and leaves any
+folder with a `.git` in `runs/` and `chats/`. State kept outside `AppState`, in a global of its own,
+needs clearing in `forget_what_outlives_the_folder`.
+
 ### A run's history
 
 Each run keeps every event it reported, in order, in `run_events` (BRUK-165), beside the view saved

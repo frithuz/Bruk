@@ -26,18 +26,20 @@ impl Chats {
                 .filter(|run| run.record.started_in(core.db.as_ref()))
                 .count()
         });
-        // Chat ids are unique across the Bruks in a process, so this Bruk's turns are those of
-        // its chats, including one deleted while it replies.
         let turns = chat_registry().lock().map_or(0, |reg| {
             reg.active
                 .keys()
-                .filter(|id| {
-                    self.chat_sessions.contains_key(*id)
-                        || self.deleted_chat_turns.contains_key(*id)
-                })
+                .filter(|id| self.is_this_bruks_turn(id))
                 .count()
         });
         (runs, turns)
+    }
+
+    /// Whether the turn going on in chat `id` is this Bruk's. Chat ids are unique across the
+    /// Bruks in a process, so its turns are those of its chats, including one deleted while it
+    /// replies.
+    pub(crate) fn is_this_bruks_turn(&self, id: &str) -> bool {
+        self.chat_sessions.contains_key(id) || self.deleted_chat_turns.contains_key(id)
     }
 }
 
@@ -98,6 +100,10 @@ pub(crate) fn demo_mode_switch_waits(enabled: bool, runs: usize, turns: usize) -
 /// Bruk's runs is still going or any of its chats is replying
 /// ([`Shell::refuse_demo_mode_switch`](crate::shell::Shell::refuse_demo_mode_switch)).
 pub fn set_demo_mode(enabled: bool) {
+    // While Bruk is being reset, there's no real state to go back to from the sample one.
+    if crate::reset::resetting_now() {
+        return;
+    }
     let mut appearance_to_apply = None;
     update_app_state(|s| {
         if s.core.demo_mode == enabled || s.shell.refuse_demo_mode_switch(s.core, s.chats, enabled)

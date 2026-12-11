@@ -93,7 +93,16 @@ pub(crate) fn run_in_background<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     done: impl FnOnce(Result<T, WorkerPanicked>) + 'static,
 ) {
-    let job = work_in_flight().start(label);
+    run_as(work_in_flight().start(label), work, done);
+}
+
+/// [`run_in_background`] as the activity `job`, for work that needs to tell itself from the rest
+/// of what its Bruk does ([`Activity::wait_for_the_rest`]).
+pub(crate) fn run_as<T: Send + 'static>(
+    job: Activity,
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(Result<T, WorkerPanicked>) + 'static,
+) {
     let mark = job.mark();
     Owner::detached().run(|| {
         spawn(async move {

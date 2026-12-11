@@ -35,6 +35,10 @@ pub trait SettingsBackend: Send + Sync {
 
     /// Keeps whether `module` is on.
     fn set_module_enabled(&self, module: &ModuleId, enabled: bool) -> Result<(), StorageError>;
+
+    /// Lets go of the file the settings are in, if they're in one: the host they were for has shut
+    /// down. Reading or saving any fails from then on.
+    fn close(&self) {}
 }
 
 /// `(scope, project id)` as stored. Global settings have no project.
@@ -65,7 +69,8 @@ fn db_error(err: rusqlite::Error) -> StorageError {
 /// The table's project rows reference `projects`, so deleting a project through Bruk's own
 /// connection (which enforces foreign keys) deletes its module settings too.
 pub struct SqliteSettings {
-    conn: Mutex<Connection>,
+    /// `None` once closed ([`SettingsBackend::close`]).
+    conn: Mutex<Option<Connection>>,
 }
 
 impl SqliteSettings {
@@ -104,23 +109,37 @@ impl SqliteSettings {
         )
         .map_err(db_error)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Some(conn)),
         })
+    }
+
+    /// Runs `f` on the connection, with it to itself.
+    fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        match lock(&self.conn).as_mut() {
+            Some(conn) => f(conn),
+            None => Err(StorageError::Io {
+                message: "the settings database is closed".to_owned(),
+            }),
+        }
     }
 }
 
 impl SettingsBackend for SqliteSettings {
     fn load(&self, module: &ModuleId, scope: SettingsScope) -> Result<SettingsMap, StorageError> {
         let (scope, project) = scope_key(scope)?;
-        let raw: Option<String> = lock(&self.conn)
-            .query_row(
+        let raw: Option<String> = self.with_conn(|conn| {
+            conn.query_row(
                 "SELECT value_json FROM module_settings
                  WHERE module_id = ?1 AND scope = ?2 AND IFNULL(project_id, 0) = IFNULL(?3, 0)",
                 params![module.as_str(), scope, project],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(db_error)?;
+            .map_err(db_error)
+        })?;
         match raw {
             None => Ok(SettingsMap::new()),
             Some(raw) => serde_json::from_str(&raw).map_err(|err| StorageError::Corrupt {
@@ -139,33 +158,33 @@ impl SettingsBackend for SqliteSettings {
         let json = serde_json::to_string(values).map_err(|err| StorageError::Io {
             message: err.to_string(),
         })?;
-        let mut conn = lock(&self.conn);
-        let tx = conn.transaction().map_err(db_error)?;
-        tx.execute(
-            "DELETE FROM module_settings
-             WHERE module_id = ?1 AND scope = ?2 AND IFNULL(project_id, 0) = IFNULL(?3, 0)",
-            params![module.as_str(), scope, project],
-        )
-        .map_err(db_error)?;
-        tx.execute(
-            "INSERT INTO module_settings (module_id, scope, project_id, value_json)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![module.as_str(), scope, project, json],
-        )
-        .map_err(db_error)?;
-        tx.commit().map_err(db_error)
+        self.with_conn(|conn| {
+            let tx = conn.transaction().map_err(db_error)?;
+            tx.execute(
+                "DELETE FROM module_settings
+                 WHERE module_id = ?1 AND scope = ?2 AND IFNULL(project_id, 0) = IFNULL(?3, 0)",
+                params![module.as_str(), scope, project],
+            )
+            .map_err(db_error)?;
+            tx.execute(
+                "INSERT INTO module_settings (module_id, scope, project_id, value_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![module.as_str(), scope, project, json],
+            )
+            .map_err(db_error)?;
+            tx.commit().map_err(db_error)
+        })
     }
 
     fn disabled_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError> {
-        let conn = lock(&self.conn);
-        let mut statement = conn
-            .prepare("SELECT module_id FROM module_state WHERE enabled = 0")
-            .map_err(db_error)?;
-        let ids = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(db_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_error)?;
+        let ids = self.with_conn(|conn| {
+            conn.prepare("SELECT module_id FROM module_state WHERE enabled = 0")
+                .map_err(db_error)?
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)
+        })?;
         // A row whose id isn't one any more (written by hand, say) turns nothing off.
         Ok(ids
             .into_iter()
@@ -174,8 +193,8 @@ impl SettingsBackend for SqliteSettings {
     }
 
     fn set_module_enabled(&self, module: &ModuleId, enabled: bool) -> Result<(), StorageError> {
-        lock(&self.conn)
-            .execute(
+        self.with_conn(|conn| {
+            conn.execute(
                 "INSERT INTO module_state (module_id, enabled) VALUES (?1, ?2)
                  ON CONFLICT (module_id) DO UPDATE
                  SET enabled = excluded.enabled, updated_at = unixepoch()",
@@ -183,6 +202,11 @@ impl SettingsBackend for SqliteSettings {
             )
             .map(drop)
             .map_err(db_error)
+        })
+    }
+
+    fn close(&self) {
+        lock(&self.conn).take();
     }
 }
 
@@ -265,6 +289,36 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), v.clone()))
             .collect()
+    }
+
+    /// SQLite deletes a database's side files, by name, as the last connection to it closes, so one
+    /// still open on a deleted database would take those of the new database in its place.
+    #[test]
+    fn closed_settings_let_go_of_the_database() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("bruk.db");
+        let codex = ModuleId::from_static("bruk.codex");
+        let store = SqliteSettings::open(&path).unwrap();
+        lock(&store.conn)
+            .as_ref()
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode = WAL;")
+            .unwrap();
+        store
+            .save(&codex, SettingsScope::Global, &SettingsMap::new())
+            .unwrap();
+        assert!(dir.path().join("bruk.db-wal").exists());
+
+        store.close();
+        assert!(!dir.path().join("bruk.db-wal").exists());
+        assert!(store.load(&codex, SettingsScope::Global).is_err());
+        assert!(
+            store
+                .save(&codex, SettingsScope::Global, &SettingsMap::new())
+                .is_err()
+        );
+        assert!(store.disabled_modules().is_err());
+        assert!(store.set_module_enabled(&codex, false).is_err());
     }
 
     #[test]

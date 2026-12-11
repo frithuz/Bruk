@@ -7,7 +7,7 @@ use factory_workflows::WorkflowRunViewData;
 
 use crate::host::module_host_slot;
 use crate::runs::history;
-use crate::runs::registry::{ActiveRun, runner_registry};
+use crate::runs::registry::{ActiveRun, Interruption, runner_registry};
 use crate::runs::view::run_views;
 use crate::runs::work::run_name;
 use crate::state::core;
@@ -41,7 +41,7 @@ impl Drop for OpenBruk {
 }
 
 /// Ends the work still going when Bruk quits, or restarts to install an update, in the time the
-/// quit has. Runs still going stop and are saved as stopped by the quit ([`stop_runs_for_quit`]).
+/// quit has. Runs still going stop and are saved as stopped by the quit ([`stop_runs`]).
 /// Every open agent session, a run's or a chat's, is asked to stop its turn (`session/cancel`),
 /// then every process Bruk started, agents included, gets `SIGTERM` with its whole process
 /// group, and `SIGKILL` once [`QUIT_GRACE`] has passed. A step's process that its run's own
@@ -54,14 +54,10 @@ impl Drop for OpenBruk {
 /// several side by side, the processes are left alone: they can be that Bruk's runs and calls,
 /// and this one's runs have already been stopped.
 pub fn shut_down_for_quit() {
-    let saved = stop_runs_for_quit();
+    let saved = stop_runs(Interruption::Quit);
     let host = module_host_slot();
     let cancelled = host.cancel_all_sessions();
-    let children = if OPEN_BRUKS.load(std::sync::atomic::Ordering::SeqCst) > 1 {
-        factory_types::TerminatedChildren::default()
-    } else {
-        factory_types::terminate_all_children(QUIT_GRACE)
-    };
+    let children = terminate_children();
     host.shutdown();
     // Chats and runs' histories are written on threads of their own, which don't outlive the app.
     crate::chats::saves::flush();
@@ -76,15 +72,25 @@ pub fn shut_down_for_quit() {
     );
 }
 
-/// Stops the runs of this Bruk that are still going as it quits, and saves each one's record,
-/// stopped, with what its view shows so far: a run's record is otherwise only written when it
-/// ends, so it would be lost. Each one's history ends with that end (BRUK-165). Returns how many
-/// it saved.
+/// Ends every process Bruk started, as [`shut_down_for_quit`] says, unless one of them could be
+/// another Bruk's in the same process. Blocks for up to [`QUIT_GRACE`].
+pub(crate) fn terminate_children() -> factory_types::TerminatedChildren {
+    if OPEN_BRUKS.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+        factory_types::TerminatedChildren::default()
+    } else {
+        factory_types::terminate_all_children(QUIT_GRACE)
+    }
+}
+
+/// Stops the runs of this Bruk that are still going as it quits or resets (`why`), and saves each
+/// one's record, stopped, with what its view shows so far: a run's record is otherwise only
+/// written when it ends, so it would be lost. Each one's history ends with that end (BRUK-165).
+/// Returns how many it saved.
 ///
 /// It takes the runs out of the runs still going first. A run's record is saved by whichever
 /// takes the run out, so the end each run reports once it has stopped (which says it was
 /// stopped by the operator) saves nothing over this one ([`spawn_real_workflow_run`](crate::runs::spawn::spawn_real_workflow_run)).
-fn stop_runs_for_quit() -> usize {
+pub(crate) fn stop_runs(why: Interruption) -> usize {
     let Some(db) = core().with_untracked(|s| s.db.clone()) else {
         return 0;
     };
@@ -121,7 +127,7 @@ fn stop_runs_for_quit() -> usize {
                 let duration_ms = record.earlier_ms.saturating_add(
                     u64::try_from(record.started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 );
-                record.interrupted_by_quit(run_id, view, duration_ms, now)
+                record.interrupted(run_id, view, duration_ms, now, why)
             })
             .collect()
     });

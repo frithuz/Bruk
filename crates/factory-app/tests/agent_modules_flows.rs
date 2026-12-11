@@ -139,6 +139,8 @@ struct FakeState {
     waits: Vec<String>,
     /// Signed in with an API key, which the module keeps with `ctx.secrets()`, as Claude's does.
     key_login: bool,
+    /// Why signing out fails, as when the agent doesn't start.
+    sign_out_problem: Option<String>,
 }
 
 /// A chat session as the fake opened it.
@@ -725,6 +727,9 @@ impl AgentProvider for FakeAgent {
     }
 
     fn sign_out(&self, _ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
+        if let Some(problem) = self.0.state().sign_out_problem.clone() {
+            return Err(ModuleError::other(problem));
+        }
         self.0.state().account = None;
         Ok(self.auth())
     }
@@ -1945,6 +1950,220 @@ fn resetting_preferences_while_an_agents_module_is_off_deletes_its_key_once_its_
     app.wait_for_within("id:prefs-tab-providers", WAIT).unwrap();
     app.press("id:prefs-tab-providers").unwrap();
     add_claude_again(&mut app);
+}
+
+/// Leaves what an installed agent of each of `modules` has in the Bruk folder of the database at
+/// `db_path`.
+fn install_files(db_path: &Path, modules: &[&str]) -> Vec<PathBuf> {
+    modules
+        .iter()
+        .map(|module| {
+            let data = db_path.with_file_name("modules").join(module).join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("agent"), "installed").unwrap();
+            data.join("agent")
+        })
+        .collect()
+}
+
+/// Asks for a reset of Bruk in Settings › Advanced and confirms it, as far as Bruk taking it on.
+fn reset_bruk(app: &mut App) {
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within("id:prefs-tab-advanced", WAIT).unwrap();
+    app.press("id:prefs-tab-advanced").unwrap();
+    app.wait_for_within("id:prefs-reset-bruk", WAIT).unwrap();
+    app.press("id:prefs-reset-bruk").unwrap();
+    app.wait_for_within("id:prefs-reset-bruk-confirm", WAIT)
+        .unwrap();
+    app.press("id:prefs-reset-bruk-confirm").unwrap();
+}
+
+/// A reset during a run and a chat's reply stops both, and deletes nothing until they have ended
+/// (BRUK-267): an agent that takes a moment to stop still works in its worktree meanwhile, which
+/// the reset keeps with what it did there.
+#[test]
+fn a_reset_during_a_run_and_a_chat_reply_stops_both_before_anything_goes() {
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        turn.reply("Working on it");
+        turn.hold();
+        std::fs::write(turn.working_dir.join("late.txt"), "late\n").unwrap();
+        done()
+    });
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("reset-repo");
+    // The step starts a process in the background that waits at a gate the test never opens, and
+    // holds a pipe open as long as it runs, so the test hears it start and end.
+    let gate = Gate::new(temp.path().join("background.gate"));
+    let (started, gone) = (
+        temp.path().join("background.started"),
+        temp.path().join("background.gone"),
+    );
+    let step_started = read_fifo_in_background(&started);
+    let process_gone = read_fifo_in_background(&gone);
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/bruk/workflows/long-check.yaml"),
+        format!(
+            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: '/bin/sh -c ''echo $$ > {}; read _ < {}'' > {} & wait'\n",
+            started.display(),
+            gate.path().display(),
+            gone.display()
+        ),
+    )
+    .unwrap();
+    init_repo(&repo_dir);
+    let agent_files = install_files(&db_path, &["test.claude"]);
+
+    let mut app = start_with_claude(db_path.clone());
+    open_chats_for(&mut app, "reset-repo", &repo_dir);
+    app.press("id:chat-new-workspace").unwrap();
+    app.press("role:option[New worktree]").unwrap();
+    app.type_text("id:chat-composer-input", "Add release notes")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("Working on it", WAIT).unwrap();
+    wait_until(&mut app, "the reply to hold", || fake.state().turn_held);
+    factory_store::flush_chat_saves();
+    let worktree = ProjectDatabase::open(&db_path)
+        .unwrap()
+        .list_chat_sessions()
+        .unwrap()
+        .remove(0)
+        .worktree
+        .unwrap()
+        .path;
+
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("Long Check").unwrap();
+    app.press("id:wfo-row-long-check").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
+    step_started
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the shell step never started");
+    app.wait_for("id:wf-step-card-1 >> text:Running").unwrap();
+
+    reset_bruk(&mut app);
+    app.wait_for_within("id:resetting", WAIT).unwrap();
+    process_gone
+        .recv_timeout(WAIT)
+        .expect("the reset left the step's background process running");
+    // The agent hasn't stopped, so nothing has gone, and nothing of Bruk shows to start more in.
+    assert!(!app.shows("Long Check"));
+    assert!(agent_files[0].exists());
+    assert_eq!(
+        ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_projects()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    fake.state().release_turn = true;
+    app.wait_for_within("id:dashboard-empty-register-project", WAIT)
+        .unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(!agent_files[0].exists());
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    assert!(db.list_projects().unwrap().is_empty());
+    assert!(db.list_chat_sessions().unwrap().is_empty());
+    assert!(db.list_all_workflow_runs().unwrap().is_empty());
+    assert_eq!(
+        git(&worktree, &["status", "--porcelain"]).trim(),
+        "?? late.txt"
+    );
+    assert_eq!(
+        git(&worktree, &["branch", "--show-current"]).trim(),
+        "agent/chat-add-release-notes"
+    );
+}
+
+/// A reset signs out the agents whose login only Bruk has, those of modules that are turned off
+/// included, and leaves the logins other apps use (BRUK-267).
+#[test]
+fn a_reset_signs_out_only_the_agents_no_other_app_is_signed_in_with() {
+    let own = Fake::ready();
+    let turned_off = Fake::ready_as("gemini", "Gemini");
+    let linked = Fake::ready_as("codex", "Codex");
+    linked.state().linked_login = true;
+    let shared = Fake::ready_as("antigravity", "Antigravity");
+    shared.state().shared_machine_wide = true;
+    let _modules = with_fakes(&[&own, &turned_off, &linked, &shared]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    install_files(
+        &db_path,
+        &[
+            "test.claude",
+            "test.gemini",
+            "test.codex",
+            "test.antigravity",
+        ],
+    );
+    let mut app = start_with_claude(db_path);
+    switch_agent_module(&mut app, "gemini", "Gemini", false);
+
+    reset_bruk(&mut app);
+    wait_until(&mut app, "the agents to be signed out", || {
+        own.state().account.is_none() && turned_off.state().account.is_none()
+    });
+    app.wait_for_gone("id:prefs-tab-advanced", WAIT).unwrap();
+    app.wait_for_within("id:dashboard-empty-register-project", WAIT)
+        .unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(linked.state().account.is_some());
+    assert!(shared.state().account.is_some());
+}
+
+/// An agent that can't be signed out stops the reset before anything goes, and the reset can go on
+/// without signing it out (BRUK-267).
+#[test]
+fn a_reset_that_cant_sign_an_agent_out_says_so_and_can_go_on_without() {
+    let fake = Fake::ready();
+    fake.state().sign_out_problem = Some("Claude didn't start".to_owned());
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let agent_files = install_files(&db_path, &["test.claude"]);
+    let repo_dir = temp.path().join("reset-repo");
+    init_repo(&repo_dir);
+    ProjectDatabase::open(&db_path)
+        .unwrap()
+        .register_project("reset-repo", &repo_dir, "main", "")
+        .unwrap();
+    let mut app = start_with_claude(db_path.clone());
+
+    reset_bruk(&mut app);
+    app.wait_for_within("id:prefs-reset-bruk-skip-sign-out", WAIT)
+        .unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(
+        app.screen()
+            .matches(&text_reading("Claude: Claude didn't start"))
+            .unwrap()
+    );
+    assert!(agent_files[0].exists());
+    let projects = || {
+        ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_projects()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(projects(), 1);
+
+    app.press("id:prefs-reset-bruk-skip-sign-out").unwrap();
+    app.wait_for_within("id:dashboard-empty-register-project", WAIT)
+        .unwrap();
+    app.wait_until_idle().unwrap();
+    assert_eq!(projects(), 0);
+    assert!(!agent_files[0].exists());
+    assert!(fake.state().account.is_some());
 }
 
 /// The models a module lists in the agent's status, checked at launch, fill the agent's model

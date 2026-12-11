@@ -100,13 +100,12 @@ impl AppState {
         Self::from_database_result_with_path(result, Some(home), path_lookup, secret_store)
     }
 
-    fn awaiting_home_setup(
-        environment: HomeEnvironment,
-        suggested_root: &Path,
+    /// The state with no Bruk folder open: no projects, nothing to run and nowhere to save.
+    pub(crate) fn without_home(
         path_lookup: PathLookup,
         secret_store: Arc<dyn SecretStore>,
     ) -> Self {
-        let mut state = Self::build_for_mode(
+        Self::build_for_mode(
             None,
             "Not set up yet".to_owned(),
             Vec::new(),
@@ -117,7 +116,16 @@ impl AppState {
             path_lookup,
             None,
             secret_store,
-        );
+        )
+    }
+
+    pub(crate) fn awaiting_home_setup(
+        environment: HomeEnvironment,
+        suggested_root: &Path,
+        path_lookup: PathLookup,
+        secret_store: Arc<dyn SecretStore>,
+    ) -> Self {
+        let mut state = Self::without_home(path_lookup, secret_store);
         state.shell.home_setup = Some(HomeSetupDraft {
             root_input: display_with_tilde(suggested_root),
             environment,

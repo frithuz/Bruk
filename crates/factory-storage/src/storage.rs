@@ -26,7 +26,7 @@ use factory_secrets::{
     SecretState, SecretsMetadataSnapshot, Sharing, compute_preview, keychain_account_key,
     keychain_item_label, new_db_instance_id,
     redactor::SecretRedactor,
-    store::{SecretStore, write_and_verify},
+    store::{SecretError, SecretStore, StoreStatus, write_and_verify},
     validate_secret_value,
 };
 use factory_types::{
@@ -309,6 +309,8 @@ pub enum StorageError {
     #[error("{0}")]
     Secret(String),
     #[error("{0}")]
+    SecretStore(#[from] SecretError),
+    #[error("{0}")]
     Home(#[from] HomeError),
     #[error("failed to create database directory '{path}': {source}")]
     CreateDir {
@@ -366,6 +368,16 @@ impl ProjectDatabase {
         db.ensure_unique_project_names()?;
         db.retire_openrouter_secrets()?;
         Ok(db)
+    }
+
+    /// Closes the database's file and goes on as an empty database in memory, for a reset that
+    /// deletes the file next: what still holds this database and writes to it late writes to
+    /// nothing, rather than to a file beside the new database's.
+    pub fn close_file(&mut self) -> Result<(), StorageError> {
+        let nothing = Self::open_in_memory()?;
+        drop(std::mem::replace(self, nothing));
+        log::info!("db.closed_for_reset");
+        Ok(())
     }
 
     /// Returns the filesystem path of the SQLite database, if file-backed.
@@ -2903,6 +2915,75 @@ pub trait TwoStoreSecrets {
         log::info!("db.sweep_tombstones total={total} swept={swept}");
         Ok(swept)
     }
+
+    /// Deletes every Keychain item made for this database, for a reset that deletes the database
+    /// next: its secrets' items, those of secrets deleted earlier that are still there, and those
+    /// its modules keep, which it has no list of. Once the database is gone nothing knows its
+    /// items' names, so this fails unless all of them went, and a secret whose item went says it
+    /// needs a value until then. Other databases' items stay. Fails, with nothing deleted, when
+    /// the Keychain can't be reached, and while a database path change waits to be confirmed: the
+    /// items could be those of the database this one was copied from. Returns how many went.
+    fn delete_every_keychain_item(&self, store: &dyn SecretStore) -> Result<usize, StorageError> {
+        if self
+            .sqlite_step(|db| db.check_database_path_change())?
+            .is_some()
+        {
+            return Err(StorageError::Secret(
+                "this database was moved or copied, and Settings › Secrets is still to be told which"
+                    .to_owned(),
+            ));
+        }
+        match store.status() {
+            StoreStatus::Available => {}
+            StoreStatus::Locked => return Err(SecretError::Locked.into()),
+            StoreStatus::Unavailable(reason) => {
+                return Err(SecretError::Unavailable(reason).into());
+            }
+        }
+        let (instance_id, secrets, tombstones) = self.sqlite_step(|db| {
+            Ok((
+                db.get_app_setting_raw(SECRET_STORE_INSTANCE_ID_KEY)?,
+                db.list_secrets()?,
+                db.list_tombstones()?,
+            ))
+        })?;
+        // A database with no id yet has made no items.
+        let Some(instance_id) = instance_id.filter(|id| !id.trim().is_empty()) else {
+            return Ok(0);
+        };
+        // The key of each item's account starts with the database's id, whoever keeps the item.
+        let prefix = keychain_account_key(&instance_id, "");
+        let mut of_secrets: BTreeMap<String, SecretId> = secrets
+            .into_iter()
+            .filter(|record| matches!(record.source, SecretSource::Keychain))
+            .map(|record| (keychain_account_key(&instance_id, &record.id), record.id))
+            .collect();
+        let mut of_tombstones: BTreeMap<String, SecretId> = tombstones
+            .into_iter()
+            .filter(|(_, account_key)| account_key.starts_with(&prefix))
+            .map(|(id, account_key)| (account_key, id))
+            .collect();
+        let mut account_keys: BTreeSet<String> = store.account_keys(&prefix)?.into_iter().collect();
+        account_keys.extend(of_secrets.keys().cloned());
+        account_keys.extend(of_tombstones.keys().cloned());
+        for account_key in &account_keys {
+            store.delete(account_key)?;
+            if let Some(id) = of_secrets.remove(account_key) {
+                self.sqlite_step(|db| db.mark_secrets_needs_value(&[id]))?;
+            }
+            if let Some(id) = of_tombstones.remove(account_key) {
+                self.sqlite_step(|db| db.delete_tombstone(&id))?;
+            }
+        }
+        let left = store.account_keys(&prefix)?.len();
+        if left > 0 {
+            return Err(StorageError::Secret(format!(
+                "{left} of its items are still there"
+            )));
+        }
+        log::info!("db.keychain_items_deleted count={}", account_keys.len());
+        Ok(account_keys.len())
+    }
 }
 
 impl TwoStoreSecrets for ProjectDatabase {
@@ -3919,6 +4000,11 @@ mod tests {
             self.inner.delete(account_key)
         }
 
+        fn account_keys(&self, prefix: &str) -> Result<Vec<String>, factory_secrets::SecretError> {
+            self.probe("account_keys");
+            self.inner.account_keys(prefix)
+        }
+
         fn is_memory(&self) -> bool {
             true
         }
@@ -3935,6 +4021,141 @@ mod tests {
             },
             100,
         )
+    }
+
+    /// A database with two secrets in the Keychain, one its modules keep, one deleted earlier
+    /// whose item is still there, and one read from a secret manager, beside another database's.
+    fn database_with_keychain_items(store: &dyn SecretStore) -> (TempDir, Mutex<ProjectDatabase>) {
+        let temp = TempDir::new().unwrap();
+        let db = Mutex::new(ProjectDatabase::open(temp.path().join("bruk.db")).unwrap());
+        let value = SecretString::from("value-0123456789".to_owned());
+        for name in ["FIRST_TOKEN", "SECOND_TOKEN"] {
+            db.create_keychain_secret(store, app_env_secret(name), &value, None)
+                .unwrap();
+        }
+        let instance_id = db.lock().unwrap().ensure_db_instance_id().unwrap();
+        for account_key in [
+            keychain_account_key(&instance_id, "module:bruk.claude:api-key"),
+            keychain_account_key(&instance_id, "deleted-earlier"),
+            "another-database:a-secret".to_owned(),
+        ] {
+            store.set(&account_key, "Bruk: TEST", &value).unwrap();
+        }
+        db.lock()
+            .unwrap()
+            .add_tombstone(
+                "deleted-earlier",
+                &keychain_account_key(&instance_id, "deleted-earlier"),
+            )
+            .unwrap();
+        (temp, db)
+    }
+
+    #[test]
+    fn every_keychain_item_of_a_database_goes_and_another_databases_stay() {
+        let store = factory_secrets::MemoryStore::new();
+        let (_temp, db) = database_with_keychain_items(&store);
+        assert_eq!(store.len(), 5);
+
+        assert_eq!(db.delete_every_keychain_item(&store).unwrap(), 4);
+
+        assert_eq!(store.keys(), ["another-database:a-secret"]);
+        let guard = db.lock().unwrap();
+        assert!(guard.list_tombstones().unwrap().is_empty());
+        let secrets = guard.list_secrets().unwrap();
+        assert_eq!(secrets.len(), 2);
+        assert!(
+            secrets
+                .iter()
+                .all(|secret| secret.state == SecretState::NeedsValue)
+        );
+        drop(guard);
+        // Again, with none left.
+        db.delete_every_keychain_item(&store).unwrap();
+
+        // A database that never kept a secret has no items to look for.
+        let fresh = ProjectDatabase::open_in_memory().unwrap();
+        assert_eq!(fresh.delete_every_keychain_item(&store).unwrap(), 0);
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn keychain_items_that_cant_be_deleted_fail_the_wipe_and_the_next_one_finishes_it() {
+        let store = factory_secrets::MemoryStore::new();
+        let (_temp, db) = database_with_keychain_items(&store);
+
+        for (status, says) in [
+            (StoreStatus::Locked, "locked"),
+            (
+                StoreStatus::Unavailable("no such keychain".into()),
+                "no such",
+            ),
+        ] {
+            store.set_status(status);
+            let err = db.delete_every_keychain_item(&store).unwrap_err();
+            assert!(err.to_string().contains(says), "{err}");
+        }
+        store.set_status(StoreStatus::Available);
+        assert_eq!(store.len(), 5, "nothing was deleted");
+        assert!(
+            db.lock()
+                .unwrap()
+                .list_secrets()
+                .unwrap()
+                .iter()
+                .all(|secret| secret.state == SecretState::Ready)
+        );
+
+        // A prompt someone refuses.
+        store.inject_next_delete_error(SecretError::Locked);
+        db.delete_every_keychain_item(&store).unwrap_err();
+        assert_eq!(store.len(), 5);
+
+        db.delete_every_keychain_item(&store).unwrap();
+        assert_eq!(store.keys(), ["another-database:a-secret"]);
+    }
+
+    #[test]
+    fn a_copied_databases_keychain_items_stay_until_its_settled_whose_they_are() {
+        let store = factory_secrets::MemoryStore::new();
+        let (temp, db) = database_with_keychain_items(&store);
+        drop(db);
+        let copy = temp.path().join("copy.db");
+        fs::copy(temp.path().join("bruk.db"), &copy).unwrap();
+
+        let copied = ProjectDatabase::open(&copy).unwrap();
+        let err = copied.delete_every_keychain_item(&store).unwrap_err();
+        assert!(err.to_string().contains("moved or copied"), "{err}");
+        assert_eq!(store.len(), 5);
+
+        // A copy has items of its own from then on: the original's aren't its to delete.
+        copied.confirm_database_cloned().unwrap();
+        copied.delete_every_keychain_item(&store).unwrap();
+        assert_eq!(store.len(), 5);
+    }
+
+    #[test]
+    fn a_database_closed_for_a_reset_writes_to_nothing() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("bruk.db");
+        let mut db = ProjectDatabase::open(&path).unwrap();
+        db.register_project("api", "/work/api", "main", "").unwrap();
+
+        db.close_file().unwrap();
+        assert_eq!(db.path(), None);
+        assert!(db.list_projects().unwrap().is_empty());
+        // Nothing has the file open any more, so SQLite put its side files away.
+        assert!(!temp.path().join("bruk.db-wal").exists());
+        db.register_project("late", "/work/late", "main", "")
+            .unwrap();
+        let names: Vec<String> = ProjectDatabase::open(&path)
+            .unwrap()
+            .list_projects()
+            .unwrap()
+            .into_iter()
+            .map(|project| project.name)
+            .collect();
+        assert_eq!(names, ["api"]);
     }
 
     #[test]

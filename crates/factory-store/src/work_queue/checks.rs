@@ -43,6 +43,11 @@ fn issue_checks() -> Signal<IssueChecks> {
     global::<IssueChecks>()
 }
 
+/// Forgets when projects' issues were last checked, for a reset.
+pub(crate) fn forget_everything() {
+    issue_checks().set(IssueChecks::default());
+}
+
 impl IssueChecks {
     /// When project `project`'s next check is due, checking every `interval`: that long after its
     /// last sync ended, or `None`, at once, when it hasn't synced since Bruk started.

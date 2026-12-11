@@ -23,6 +23,11 @@ fn state() -> Signal<StepTypesState> {
     global::<StepTypesState>()
 }
 
+/// Forgets the step types modules add, for a reset.
+pub(crate) fn forget_everything() {
+    state().set(StepTypesState::default());
+}
+
 fn to_editor(info: StepTypeInfo) -> ModuleStepType {
     ModuleStepType {
         uses: info.uses,

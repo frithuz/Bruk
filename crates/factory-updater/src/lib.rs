@@ -436,7 +436,9 @@ pub fn download_update(
     download_update_into(http_client(), update, &dir, on_progress)
 }
 
-fn updates_cache_dir() -> Result<PathBuf, String> {
+/// Where update archives are downloaded to: in Bruk's folder in the platform's cache folder, which
+/// a reset deletes.
+pub fn updates_cache_dir() -> Result<PathBuf, String> {
     let base = dirs::cache_dir()
         .or_else(|| Some(std::env::temp_dir()))
         .ok_or_else(|| "Could not resolve cache directory for update downloads.".to_owned())?;

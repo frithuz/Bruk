@@ -936,6 +936,28 @@ impl Chats {
     }
 }
 
+/// Stops every reply of this Bruk's chats still going, for a reset. Each is busy in its work in
+/// flight until its end has been applied. Returns how many it stopped. Call it on the UI thread.
+pub(crate) fn stop_chat_turns() -> usize {
+    let turns: Vec<(String, ChatTurnControl)> = chats().with_untracked(|chats| {
+        chat_registry().lock().map_or_else(
+            |_| Vec::new(),
+            |reg| {
+                reg.active
+                    .iter()
+                    .filter(|(id, _)| chats.is_this_bruks_turn(id))
+                    .map(|(id, control)| (id.clone(), control.clone()))
+                    .collect()
+            },
+        )
+    });
+    for (id, control) in &turns {
+        crate::chats::chat_turn_stopping(id);
+        control.stop();
+    }
+    turns.len()
+}
+
 /// Stops the open chat's running reply.
 pub fn stop_active_chat() {
     let Some(id) = active_chat_id() else {

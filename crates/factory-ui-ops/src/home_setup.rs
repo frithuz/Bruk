@@ -29,6 +29,35 @@ pub fn home_setup_view() -> impl IntoElement {
         )
 }
 
+/// Full-window screen shown while Bruk is being reset, between the Bruk folder that was open and
+/// first-launch setup.
+pub fn resetting_view() -> impl IntoElement {
+    view()
+        .test_id("resetting")
+        .flex_1()
+        .bg(palette::canvas_bg())
+        .child(view().h(px(54.0)).flex_shrink_0().window_drag(true))
+        .child(
+            view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .px(px(24.0))
+                .child(
+                    text("Resetting Bruk…")
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text("Stopping what's still going, then deleting what Bruk keeps. This can take a moment.")
+                        .text_size(px(13.0))
+                        .text_color(palette::text_secondary()),
+                ),
+        )
+}
+
 fn setup_card() -> impl IntoElement {
     view()
         .w(px(580.0))

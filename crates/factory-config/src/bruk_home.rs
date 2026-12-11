@@ -52,6 +52,8 @@ pub const HOME_MODULES_DIR: &str = "modules";
 
 const LOCATOR_APP_DIR: &str = "Bruk";
 const LOCATOR_FILE: &str = "location";
+/// Bruk's folder in the platform's cache folder. The updater keeps its downloads in it.
+const CACHE_DIR_NAME: &str = "dev.frithuz.bruk";
 
 /// Errors raised while resolving or preparing the Bruk folder.
 #[derive(Debug, Error)]
@@ -207,6 +209,9 @@ pub struct HomeEnvironment {
     pub default_root: PathBuf,
     /// File that remembers a non-default folder chosen during setup.
     pub locator_path: PathBuf,
+    /// Where Bruk keeps what it can fetch again, such as downloaded updates. Nothing in it says
+    /// where the Bruk folder is; a reset deletes it along with the folder's data.
+    pub cache_dir: PathBuf,
 }
 
 impl HomeEnvironment {
@@ -224,6 +229,9 @@ impl HomeEnvironment {
             env_override,
             default_root: home_dir.join(DEFAULT_HOME_DIR_NAME),
             locator_path: config_dir.join(LOCATOR_APP_DIR).join(LOCATOR_FILE),
+            cache_dir: dirs::cache_dir()
+                .unwrap_or_else(env::temp_dir)
+                .join(CACHE_DIR_NAME),
         })
     }
 
@@ -289,7 +297,8 @@ impl HomeEnvironment {
         })
     }
 
-    fn remember_root(&self, root: &Path) -> Result<(), HomeError> {
+    /// Remembers `root` as the folder to open, as first-launch setup does.
+    pub fn remember_root(&self, root: &Path) -> Result<(), HomeError> {
         let locator_error = |source| HomeError::Locator {
             path: self.locator_path.clone(),
             source,
@@ -816,6 +825,7 @@ mod tests {
             env_override: None,
             default_root: temp.join("home").join("Bruk"),
             locator_path: temp.join("support").join("Bruk").join("location"),
+            cache_dir: temp.join("caches").join("dev.frithuz.bruk"),
         }
     }
 

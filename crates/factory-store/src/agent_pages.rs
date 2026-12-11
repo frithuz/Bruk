@@ -1822,6 +1822,29 @@ pub(crate) fn forget_agent_module_pages(provider: Option<&AgentProviderId>) {
     }
 }
 
+/// Stops the agents' installs and sign-ins still going, for a reset, which deletes what they're
+/// for. Call it on the UI thread.
+pub(crate) fn cancel_installs_and_sign_ins() {
+    for install in installs()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+    {
+        install.cancel();
+    }
+    if let Some(host) = module_host_slot().current() {
+        for agent in host.agents() {
+            host.cancel_sign_in(agent.descriptor.id.as_str());
+        }
+    }
+}
+
+/// Forgets every agent's page and what the modules said of their agents, for a reset.
+pub(crate) fn forget_everything() {
+    pages().set(AgentPages::default());
+    global::<ModuleAgents>().set(ModuleAgents::default());
+}
+
 /// The modules this Bruk's module host loads instead of Bruk's built-in ones, for headless UI
 /// tests ([`replace_builtin_modules`]). Each Bruk open in the process keeps its own, so tests that
 /// open several side by side each load their own.

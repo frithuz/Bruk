@@ -80,6 +80,11 @@ fn state() -> Signal<ViewsState> {
     global::<ViewsState>()
 }
 
+/// Forgets modules' views, and which of them people folded away, for a reset.
+pub(crate) fn forget_everything() {
+    state().set(ViewsState::default());
+}
+
 /// The module `module`'s view `view`, as the window draws it: its document, its error, whether it is
 /// being drawn. A view no module that is on lists comes back with an error saying so.
 pub fn module_view(module: &str, view: &str) -> ModuleView {

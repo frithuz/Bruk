@@ -24,7 +24,9 @@ Settings to Defaults** in Settings › Advanced takes every agent off the list t
 and its message says what goes. A module that is turned off, or hasn't loaded yet (Bruk is still
 starting), can't delete anything then: Bruk keeps a note with its settings, the reset's message says
 those modules delete what they keep once they load, and each does as soon as it's turned on or
-loads, before anything checks its agents. Removing an agent then works the same way. An agent whose
+loads, before anything checks its agents. Removing an agent then works the same way. **Reset Bruk…**,
+also in Settings › Advanced, goes further: it deletes installed agents and the logins only Bruk has
+(see [Resetting Bruk](../projects/resetting.md)). An agent whose
 module is turned off in Settings › Modules leaves the list and the Add Account menu until the
 module is on again.
 Only added agents run workflow steps and chats: a workflow with a step whose agent isn't added

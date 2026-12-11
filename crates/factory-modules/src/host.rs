@@ -1180,6 +1180,8 @@ impl ModuleHost {
             }
             self.shared.notifications.clear_module(id);
         }
+        // With the database closed, a reset can delete it ([`SettingsBackend::close`]).
+        self.shared.settings.close();
         log::info!(target: "bruk::modules", "host.shut_down modules={}", self.modules.len());
     }
 

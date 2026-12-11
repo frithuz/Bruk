@@ -87,6 +87,11 @@ fn page_signal() -> Signal<Pages> {
     global::<Pages>()
 }
 
+/// Forgets Settings › Modules as it was read, for a reset.
+pub(crate) fn forget_everything() {
+    page_signal().set(Pages::default());
+}
+
 /// Settings › Modules as it stands (empty until [`ensure_modules_page`] has read it).
 pub fn modules_page() -> ModulesPage {
     page_signal().with(|pages| pages.0.clone())

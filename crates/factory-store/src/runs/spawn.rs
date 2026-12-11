@@ -1215,7 +1215,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         };
                         // The record is saved by whichever takes the run out of the runs still
                         // going: its end, here, or Bruk quitting during it, which has saved it as
-                        // stopped because Bruk quit already (`stop_runs_for_quit`).
+                        // stopped because Bruk quit already, or is resetting (`stop_runs`).
                         let record_is_ours = runner_registry()
                             .lock()
                             .map_or(true, |mut reg| reg.active_runs.remove(&run_id).is_some());
@@ -1384,13 +1384,16 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         }
                         s.shell.status_message = Some(summary.clone());
                         s.run_views.background_run_views.remove(&run_id);
-                        worktree_goes = run_worktree_goes(
-                            status,
-                            s.settings.project_settings
-                                .get(&proj_name)
-                                .is_none_or(|ps| ps.auto_cleanup_worktrees),
-                            s.core.preferences.advanced.keep_worktrees_on_failure,
-                        );
+                        // A run Bruk stopped as it quits or resets leaves its worktree: the state
+                        // no longer says what its project wants, and a reset deletes no worktree.
+                        worktree_goes = record_is_ours
+                            && run_worktree_goes(
+                                status,
+                                s.settings.project_settings
+                                    .get(&proj_name)
+                                    .is_none_or(|ps| ps.auto_cleanup_worktrees),
+                                s.core.preferences.advanced.keep_worktrees_on_failure,
+                            );
                         // Runs that fail in a row turn automatic starting off (BRUK-153). A run
                         // held, stopped, or stopped by Bruk as it quits counts for nothing.
                         // A run Retry Step ran again counted toward the runs that failed in a row

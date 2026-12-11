@@ -35,6 +35,8 @@ Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
   shell's `PATH`.
 - [Definitions](definitions.md): the agents, skills, workflows and composites a project keeps in
   `.agents/bruk/`, and every key their files take.
+- [Resetting Bruk](resetting.md): starting over as on a new install, what that deletes, and what
+  stays.
 
 ## A project's Workspace
 

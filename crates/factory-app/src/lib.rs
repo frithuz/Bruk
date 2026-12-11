@@ -121,6 +121,7 @@ pub fn root_with_home_environment(
         env_override: environment.env_override.map(path_string),
         default_root: path_string(environment.default_root),
         locator_path: path_string(environment.locator_path),
+        cache_dir: path_string(environment.cache_dir),
         path_env_override: path_env.to_string_lossy().into_owned(),
     };
     Root::new::<AppWithHome>(move || props.clone())
@@ -135,6 +136,7 @@ struct AppWithHomeProps {
     env_override: Option<String>,
     default_root: String,
     locator_path: String,
+    cache_dir: String,
     path_env_override: String,
 }
 
@@ -145,6 +147,7 @@ fn AppWithHome(props: AppWithHomeProps) -> impl IntoElement {
             env_override: props.env_override.as_ref().map(PathBuf::from),
             default_root: PathBuf::from(&props.default_root),
             locator_path: PathBuf::from(&props.locator_path),
+            cache_dir: PathBuf::from(&props.cache_dir),
         },
         store::PathLookup::ExplicitPath(OsString::from(&props.path_env_override)),
     );
@@ -228,7 +231,11 @@ fn app_surface() -> impl IntoElement {
             store::needs_home_setup,
             ui::home_setup::home_setup_view,
         ))
-        .child(when(|| !store::needs_home_setup(), ui::shell))
+        .child(when(store::resetting, ui::home_setup::resetting_view))
+        .child(when(
+            || !store::needs_home_setup() && !store::resetting(),
+            ui::shell,
+        ))
         .child(ui::menubar::menubar_popover_window())
         .child(ui::preferences::preferences_window())
         .child(ui::licenses::licenses_window())

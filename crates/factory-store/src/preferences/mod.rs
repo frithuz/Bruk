@@ -137,6 +137,10 @@ pub fn set_preferences_focused(focused: bool) {
 }
 
 pub fn open_preferences() {
+    // There's nothing to set while Bruk is being reset.
+    if crate::reset::resetting_now() {
+        return;
+    }
     preferences_window().update(|s| {
         s.preferences_open = true;
         s.preferences_focused = true;
@@ -177,6 +181,9 @@ pub fn add_agent_in_providers(provider: &AgentProviderId) {
 }
 
 pub fn open_preferences_tab(tab: PreferencesTab) {
+    if crate::reset::resetting_now() {
+        return;
+    }
     let tab = available_preferences_tab(tab);
     preferences_window().update(|s| {
         s.preferences_tab = tab;
@@ -194,6 +201,7 @@ pub fn close_preferences() {
         s.preferences_error = None;
         s.preferences_feedback = None;
     });
+    crate::reset::cancel_reset();
     // Agent module pages are read again when Preferences opens next.
     crate::agent_pages::forget_agent_module_pages(None);
 }
@@ -204,6 +212,7 @@ pub fn preferences_tab() -> PreferencesTab {
 
 pub fn set_preferences_tab(tab: PreferencesTab) {
     let tab = available_preferences_tab(tab);
+    crate::reset::cancel_reset();
     preferences_window().update(|s| {
         s.preferences_tab = tab;
         s.preferences_error = None;

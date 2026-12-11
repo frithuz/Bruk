@@ -37,6 +37,11 @@ An agent whose login is always kept machine-wide also sets `AgentCapabilities::m
 (since API 0.3), so Sign Out warns that it signs the other apps out too while the status is
 `Unknown`, which has no `shared_machine_wide` to say it.
 
+Bruk goes by the same when people [reset Bruk](../../projects/resetting.md): it calls `sign_out` for
+an agent with `supports_sign_out` whose login is none of those, turning its module on for it if it's
+off, before it deletes the module's folders. A login your agent keeps anywhere else, such as a
+Keychain item of its own, goes only if `sign_out` deletes it.
+
 Say `AuthStatus::SignedIn` only when something proves the login. When nothing can (the agent has
 no `auth/status` and keeps its login where others can sign it out), say `AuthStatus::Unknown`
 with a reason and the methods: the page shows "Sign-in unknown", offers signing in again, and keeps

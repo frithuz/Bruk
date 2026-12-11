@@ -29,6 +29,7 @@ mod preferences;
 mod project_settings;
 mod projects;
 mod quit;
+mod reset;
 mod run_form;
 mod runs;
 mod secrets;
@@ -225,6 +226,11 @@ pub use projects::{
     tracked_project_ids,
 };
 pub use quit::{OpenBruk, shut_down_for_quit};
+pub use reset::{
+    ResetFailure, ResetPlaces, ask_to_reset, cancel_reset, reset_bruk,
+    reset_bruk_without_signing_out, reset_checking, reset_confirming, reset_failure, reset_places,
+    reset_unavailable, resetting,
+};
 pub use run_form::{
     run_form_inputs, run_form_issue_search, run_form_issues, run_form_missing, run_form_value,
     set_run_form_issue_search, set_run_form_value, start_run_from_form, workflow_switched_off,

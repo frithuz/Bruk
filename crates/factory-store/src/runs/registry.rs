@@ -17,7 +17,7 @@ use crate::runs::work::RunWork;
 #[derive(Default)]
 pub(crate) struct RunnerRegistry {
     /// Runs that are still going, by run id. A run's record is saved by whichever takes it out:
-    /// its end, or Bruk quitting during it (`stop_runs_for_quit` in [`crate::quit`]).
+    /// its end, or Bruk quitting or resetting during it (`stop_runs` in [`crate::quit`]).
     pub(crate) active_runs: BTreeMap<String, ActiveRun>,
     /// Gates that runs wait at for the user, by gate id.
     pub(crate) gates_by_id: BTreeMap<String, PendingGate>,
@@ -58,9 +58,25 @@ impl ActiveRun {
     }
 }
 
+/// Why Bruk ended runs that were still going without waiting for them to say they ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Interruption {
+    Quit,
+    Reset,
+}
+
+impl Interruption {
+    fn says(self) -> &'static str {
+        match self {
+            Self::Quit => "Bruk quit before the run finished",
+            Self::Reset => "Bruk stopped the run to reset",
+        }
+    }
+}
+
 /// What a run's record holds that its view doesn't, kept while the run goes: a run's record is
 /// only written when it ends, so one Bruk quits during gets its record from this
-/// (`stop_runs_for_quit` in [`crate::quit`]).
+/// (`stop_runs` in [`crate::quit`]).
 #[derive(Clone)]
 pub(crate) struct ActiveRunRecord {
     /// The database of the Bruk the run was started in.
@@ -102,20 +118,19 @@ impl ActiveRunRecord {
         same_database(self.db.as_ref(), db)
     }
 
-    /// The record of run `run_id` when Bruk quits `duration_ms` into it, from what its `view`
-    /// shows so far: stopped, and the step it was at with it. With it comes the end the run never
-    /// reported, which gave its view that, for its history (BRUK-165).
-    pub(crate) fn interrupted_by_quit(
+    /// The record of run `run_id` when Bruk quits, or stops it to reset (`why`), `duration_ms`
+    /// into it, from what its `view` shows so far: stopped, and the step it was at with it. With
+    /// it comes the end the run never reported, which gave its view that, for its history
+    /// (BRUK-165).
+    pub(crate) fn interrupted(
         &self,
         run_id: &str,
         mut view: WorkflowRunViewData,
         duration_ms: u64,
         now: i64,
+        why: Interruption,
     ) -> (PersistedWorkflowRun, RunnerEvent) {
-        let summary = format!(
-            "Stopped '{}': Bruk quit before the run finished",
-            self.workflow_name
-        );
+        let summary = format!("Stopped '{}': {}", self.workflow_name, why.says());
         let spent = view.usage.clone();
         let ended = RunnerEvent::RunFinished {
             status: RunExecutionState::Stopped,

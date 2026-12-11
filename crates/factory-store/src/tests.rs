@@ -55,8 +55,8 @@ use crate::mcp::McpServerError;
 use crate::quit::QUIT_GRACE;
 use crate::run_form::issue_matches_search;
 use crate::runs::registry::{
-    ActiveRun, ActiveRunRecord, GateKind, PendingGate, QueueItem, ReviewGate, RunnerRegistry,
-    reserve_run_number, runner_registry,
+    ActiveRun, ActiveRunRecord, GateKind, Interruption, PendingGate, QueueItem, ReviewGate,
+    RunnerRegistry, reserve_run_number, runner_registry,
 };
 use crate::runs::spawn::{
     NotStarted, RunInputs, held_issue_key, resolve_run_inputs, workflow_requires_agent,
@@ -998,7 +998,8 @@ fn a_run_bruk_quits_during_is_recorded_as_stopped_with_what_it_had_done() {
     assert_eq!(view.execution_state, RunExecutionState::Running);
     assert_eq!(view.steps[2].status, RunStepStatus::Running);
 
-    let (run, ended) = record.interrupted_by_quit("run-1-1", view.clone(), 242_000, 1_242);
+    let (run, ended) =
+        record.interrupted("run-1-1", view.clone(), 242_000, 1_242, Interruption::Quit);
     assert_eq!(run.id, "run-1-1");
     assert_eq!(run.status, RunExecutionState::Stopped);
     assert_eq!(
@@ -1041,9 +1042,14 @@ fn a_run_bruk_quits_during_is_recorded_as_stopped_with_what_it_had_done() {
     // A run whose view names no provider yet is recorded with the project's default.
     let mut starting = WorkflowRunViewData::empty("api-gateway", "Release prep");
     starting.execution_state = RunExecutionState::Running;
-    let (run, _) = record.interrupted_by_quit("run-1-2", starting, 0, 1_000);
+    let (run, _) = record.interrupted("run-1-2", starting, 0, 1_000, Interruption::Reset);
     assert_eq!(run.provider, "Claude");
     assert_eq!(run.view.execution_state, RunExecutionState::Stopped);
+    // One Bruk stopped to reset says so, rather than that Bruk quit.
+    assert_eq!(
+        run.summary,
+        "Stopped 'Release prep': Bruk stopped the run to reset"
+    );
 }
 
 /// The engine gives the quit [`QUIT_TIMEOUT`](nsh_core::element::desktop::QUIT_TIMEOUT) in

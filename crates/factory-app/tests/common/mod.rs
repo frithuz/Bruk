@@ -412,16 +412,32 @@ pub fn isolated_home_environment(temp: &std::path::Path) -> factory_core::HomeEn
         env_override: None,
         default_root: temp.join("home").join("Bruk"),
         locator_path: temp.join("support").join("Bruk").join("location"),
+        cache_dir: temp.join("caches").join("dev.frithuz.bruk"),
     }
 }
 
 pub fn start_with_home_environment(environment: factory_core::HomeEnvironment) -> App {
+    start_with_home_environment_and_secret_store(
+        environment,
+        Arc::new(factory_core::secrets::MemoryStore::new()),
+    )
+}
+
+/// [`start_with_home_environment`], with the app keeping its secrets in `store`, as
+/// [`start_with_db_and_secret_store`] does.
+pub fn start_with_home_environment_and_secret_store(
+    environment: factory_core::HomeEnvironment,
+    store: Arc<dyn factory_core::secrets::SecretStore>,
+) -> App {
     look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_home_environment(
         environment,
         OsString::new(),
     ));
     let work = load_test_modules(&mut config);
+    let mut store_in_place = Registry::new();
+    store_in_place.setup(move || factory_store::replace_secret_store(Arc::clone(&store)));
+    config.ui_sets.push(store_in_place);
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();

@@ -104,6 +104,10 @@ impl SecretStore for Watched {
         self.store.delete(account_key)
     }
 
+    fn account_keys(&self, prefix: &str) -> Result<Vec<String>, SecretError> {
+        self.store.account_keys(prefix)
+    }
+
     fn is_memory(&self) -> bool {
         self.store.is_memory()
     }
@@ -186,6 +190,9 @@ mod tests {
         }
         fn delete(&self, key: &str) -> Result<(), SecretError> {
             self.store.delete(key)
+        }
+        fn account_keys(&self, prefix: &str) -> Result<Vec<String>, SecretError> {
+            self.store.account_keys(prefix)
         }
         fn is_memory(&self) -> bool {
             self.store.is_memory()

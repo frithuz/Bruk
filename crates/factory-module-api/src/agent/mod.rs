@@ -137,7 +137,9 @@ pub trait AgentProvider: Send + Sync {
         Err(ModuleError::unsupported("signing in to this agent"))
     }
 
-    /// Signs out. Offered when [`AgentCapabilities::supports_sign_out`] is set.
+    /// Signs out. Offered when [`AgentCapabilities::supports_sign_out`] is set. Bruk calls it too
+    /// when people reset all of Bruk, for a login that no other app shares and that isn't the
+    /// user's own.
     fn sign_out(&self, _ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
         Err(ModuleError::unsupported("signing out of this agent"))
     }

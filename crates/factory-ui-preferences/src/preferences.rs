@@ -3275,8 +3275,256 @@ fn advanced_tab() -> impl IntoElement {
                                     ),
                             ),
                     )
-            })),
+            }))
+            .child(reset_bruk_card()),
     )
+}
+
+/// Resetting all of Bruk, in a card of its own so it isn't taken for Reset Settings to Defaults
+/// above it: the button, or once it's pressed, what goes and what stays, and whether to.
+fn reset_bruk_card() -> impl IntoElement {
+    let confirming = computed(store::reset_confirming);
+    grouped_card("Start Over")
+        .child(card_divider())
+        .child(dynamic(move || {
+            if confirming.get() {
+                confirm_reset_bruk().into_element()
+            } else {
+                reset_bruk_row().into_element()
+            }
+        }))
+}
+
+fn reset_bruk_row() -> impl IntoElement {
+    view()
+        .child(setting_row(
+            "Reset Bruk",
+            "Deletes everything Bruk keeps: projects, chats, runs, settings, secrets and installed agents. Your repositories and worktrees stay. Bruk asks first.",
+            button()
+                .test_id("prefs-reset-bruk")
+                .flex_shrink_0()
+                .disabled(|| store::reset_unavailable().is_some())
+                .on_press(store::ask_to_reset)
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .active(|s| s.opacity(0.8))
+                .disabled_style(|s| s.opacity(0.45))
+                .child(
+                    text("Reset Bruk…")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::destructive_text()),
+                ),
+        ))
+        .child(when(
+            || store::reset_unavailable().is_some(),
+            || {
+                view().px(px(16.0)).pb(px(12.0)).child(
+                    text(|| store::reset_unavailable().unwrap_or_default())
+                        .test_id("prefs-reset-bruk-unavailable")
+                        .text_size(px(12.0))
+                        .text_color(palette::text_secondary()),
+                )
+            },
+        ))
+}
+
+/// Asks whether to reset Bruk, saying what goes, what stays and where.
+fn confirm_reset_bruk() -> impl IntoElement {
+    // The panel opens at the end of the tab, and after a reset that stopped, with Settings itself:
+    // scrolled to once it's laid out, and again once it says why, it can't be missed.
+    let panel = element_ref();
+    let shown_with = signal(None::<Option<store::ResetFailure>>);
+    let scroll_to_panel = move |_: &Bounds<Points>| {
+        let failure = untracked(store::reset_failure);
+        if shown_with.get_untracked().as_ref() != Some(&failure) {
+            shown_with.set(Some(failure));
+            panel.reveal(RevealOptions::default());
+        }
+    };
+    let places = store::reset_places();
+    let (goes, stays) = places.as_ref().map(what_a_reset_does).unwrap_or_default();
+    let afterwards = if places.is_some_and(|places| places.reopens) {
+        "Runs, chats and agents still going are stopped first. Afterwards Bruk opens the same folder with a new, empty database."
+    } else {
+        "Runs, chats and agents still going are stopped first. Afterwards Bruk asks where to keep its data, as on a new install."
+    };
+    view()
+        .test_id("prefs-reset-bruk-panel")
+        .element_ref(&panel)
+        .on_layout(scroll_to_panel)
+        .px(px(16.0))
+        .py(px(14.0))
+        .gap(px(12.0))
+        .child(
+            view()
+                .gap(px(3.0))
+                .child(
+                    text("Reset Bruk? This can't be undone.")
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text(afterwards)
+                        .text_size(px(12.0))
+                        .text_color(palette::text_secondary()),
+                ),
+        )
+        .child(dynamic(|| store::reset_failure().map(reset_failure_notice)))
+        .child(reset_list("Deleted", "prefs-reset-bruk-goes", goes))
+        .child(reset_list("Kept", "prefs-reset-bruk-stays", stays))
+        .child(
+            text("If you add a project again, the worktrees its runs left are cleaned up as usual, after the days set in Log retention.")
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        )
+        .child(reset_bruk_buttons())
+}
+
+/// What a reset deletes and what it keeps, each with where it is.
+fn what_a_reset_does(places: &store::ResetPlaces) -> (Vec<String>, Vec<String>) {
+    let store::ResetPlaces {
+        root,
+        database,
+        modules,
+        projects,
+        runs,
+        chats,
+        reopens,
+    } = places;
+    let goes = vec![
+        format!("Bruk's database, with your projects, chats, runs and settings: {database}"),
+        "The secrets Bruk and its modules keep in the Keychain for this database".to_owned(),
+        format!("Installed agents, and their logins that only Bruk has: {modules}"),
+        format!(
+            "Files of runs and chats that aren't worktrees, such as attachments: {runs} and {chats}"
+        ),
+        if *reopens {
+            "Downloaded updates".to_owned()
+        } else {
+            "Downloaded updates, and which folder Bruk keeps its data in".to_owned()
+        },
+    ];
+    let stays = vec![
+        format!(
+            "Your repositories, where they are: linked ones, and those Bruk cloned, in {projects} or the folder you chose"
+        ),
+        format!(
+            "Worktrees of runs and chats, with their branches and uncommitted changes: {runs} and {chats}"
+        ),
+        format!("What repositories hold, .agents/bruk/ included, and any other files in {root}"),
+        "Values in your secret managers".to_owned(),
+        "Logins other apps use too: Antigravity, Claude Code, your own Codex login, gh, AWS, Google Cloud and SSH".to_owned(),
+    ];
+    (goes, stays)
+}
+
+fn reset_list(title: &'static str, test_id: &str, items: Vec<String>) -> impl IntoElement {
+    let mut list = view().test_id(test_id).gap(px(4.0)).child(
+        text(title)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette::text_secondary()),
+    );
+    for item in items {
+        list = list.child(reset_list_item(item));
+    }
+    list
+}
+
+fn reset_list_item(item: String) -> impl IntoElement {
+    view()
+        .flex_row()
+        .gap(px(7.0))
+        .child(
+            text("•")
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        )
+        .child(
+            view().flex_1().min_w(px(0.0)).child(
+                text(item)
+                    .text_size(px(12.0))
+                    .text_color(palette::text_primary()),
+            ),
+        )
+}
+
+/// Why the reset stopped, and what is left.
+fn reset_failure_notice(failure: store::ResetFailure) -> impl IntoElement {
+    let mut notice = view()
+        .p(px(12.0))
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(palette::destructive_text())
+        .child(
+            text(failure.message)
+                .test_id("prefs-reset-bruk-failure")
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::destructive_text()),
+        );
+    for left in failure.left {
+        notice = notice.child(reset_list_item(left));
+    }
+    notice
+}
+
+fn reset_bruk_buttons() -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(
+            secondary_button("Cancel", store::cancel_reset)
+                .test_id("prefs-reset-bruk-cancel")
+                .disabled(store::reset_checking)
+                .disabled_style(|s| s.opacity(0.45)),
+        )
+        .child(when(
+            || store::reset_failure().is_some_and(|failure| failure.can_skip_sign_out),
+            || {
+                secondary_button(
+                    "Reset Without Signing Out",
+                    store::reset_bruk_without_signing_out,
+                )
+                .test_id("prefs-reset-bruk-skip-sign-out")
+            },
+        ))
+        .child(
+            button()
+                .test_id("prefs-reset-bruk-confirm")
+                .disabled(store::reset_checking)
+                .on_press(store::reset_bruk)
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .bg(palette::destructive_text())
+                .active(|s| s.opacity(0.8))
+                .disabled_style(|s| s.opacity(0.45))
+                .child(
+                    text(|| {
+                        if store::reset_checking() {
+                            "Checking the Keychain…"
+                        } else {
+                            "Reset Bruk"
+                        }
+                    })
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::nav_active_fg()),
+                ),
+        )
 }
 
 /// Where agents find the SSH agent holding the user's keys (`SSH_AUTH_SOCK`).

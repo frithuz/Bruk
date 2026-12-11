@@ -65,6 +65,10 @@ pub trait SecretStore: Send + Sync {
     fn update_label(&self, account_key: &str, label: &str) -> Result<(), SecretError>;
     /// Deletes the secret item. Deleting a non-existent item counts as success (`Ok(())`).
     fn delete(&self, account_key: &str) -> Result<(), SecretError>;
+    /// The account keys of Bruk's items that start with `prefix`, without reading their values,
+    /// so nothing prompts. `<db_instance_id>:` lists every item made for one database, those its
+    /// modules keep included, which the database itself has no list of.
+    fn account_keys(&self, prefix: &str) -> Result<Vec<String>, SecretError>;
     /// Whether this store is an ephemeral in-memory store (tests or Demo Mode).
     fn is_memory(&self) -> bool {
         false
@@ -242,6 +246,15 @@ impl SecretStore for MemoryStore {
         Ok(())
     }
 
+    fn account_keys(&self, prefix: &str) -> Result<Vec<String>, SecretError> {
+        self.check_ready()?;
+        Ok(self
+            .keys()
+            .into_iter()
+            .filter(|key| key.starts_with(prefix))
+            .collect())
+    }
+
     fn is_memory(&self) -> bool {
         true
     }
@@ -260,7 +273,7 @@ mod macos {
     use security_framework::{
         item::{
             ItemAddOptions, ItemAddValue, ItemClass, ItemSearchOptions, ItemUpdateOptions,
-            ItemUpdateValue, Location, SearchResult, update_item,
+            ItemUpdateValue, Limit, Location, SearchResult, update_item,
         },
         os::macos::keychain::SecKeychain,
     };
@@ -277,6 +290,8 @@ mod macos {
     const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
     const ERR_SEC_NO_SUCH_KEYCHAIN: i32 = -25294;
     const K_SEC_UNLOCK_STATE_STATUS: u32 = 1 << 0;
+    /// The key of an item's account among its attributes (`kSecAttrAccount`).
+    const ACCOUNT_ATTRIBUTE: &str = "acct";
 
     unsafe extern "C" {
         fn SecKeychainGetStatus(keychain: SecKeychainRef, keychain_status: *mut u32) -> i32;
@@ -313,12 +328,18 @@ mod macos {
             }
         }
 
-        fn search_options(&self, kc: &SecKeychain, account_key: &str) -> ItemSearchOptions {
+        /// Finds every item of Bruk's in `kc`.
+        fn all_items(&self, kc: &SecKeychain) -> ItemSearchOptions {
             let mut opts = ItemSearchOptions::new();
             opts.keychains(std::slice::from_ref(kc))
                 .class(ItemClass::generic_password())
-                .service(&self.service)
-                .account(account_key);
+                .service(&self.service);
+            opts
+        }
+
+        fn search_options(&self, kc: &SecKeychain, account_key: &str) -> ItemSearchOptions {
+            let mut opts = self.all_items(kc);
+            opts.account(account_key);
             opts
         }
     }
@@ -442,6 +463,23 @@ mod macos {
                 Err(err) => Err(map_sec_error(err)),
             }
         }
+
+        fn account_keys(&self, prefix: &str) -> Result<Vec<String>, SecretError> {
+            let kc = self.open_keychain()?;
+            // Attributes only: an item's value would need its access list's say, and can prompt.
+            let mut search = self.all_items(&kc);
+            search.load_attributes(true).limit(Limit::All);
+            match search.search() {
+                Ok(results) => Ok(results
+                    .iter()
+                    .filter_map(SearchResult::simplify_dict)
+                    .filter_map(|mut attributes| attributes.remove(ACCOUNT_ATTRIBUTE))
+                    .filter(|key| key.starts_with(prefix))
+                    .collect()),
+                Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(Vec::new()),
+                Err(err) => Err(map_sec_error(err)),
+            }
+        }
     }
 }
 
@@ -454,7 +492,7 @@ pub use macos::MacOsKeychainStore;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod keyring_store {
-    use std::sync::Arc;
+    use std::{collections::HashMap, sync::Arc};
 
     use keyring_core::api::CredentialStoreApi;
     use secrecy::{ExposeSecret, SecretString};
@@ -541,6 +579,27 @@ mod keyring_store {
                 Err(err) => Err(SecretError::Platform(err.to_string())),
             }
         }
+
+        fn account_keys(&self, prefix: &str) -> Result<Vec<String>, SecretError> {
+            let store = self
+                .store
+                .as_ref()
+                .map_err(|m| SecretError::Unavailable(m.clone()))?;
+            // Windows' store searches by a pattern alone, and refuses this: a reset then stops with
+            // nothing deleted.
+            let items = store
+                .search(&HashMap::from([("service", BRUK_KEYCHAIN_SERVICE)]))
+                .map_err(|e| SecretError::Platform(e.to_string()))?;
+            let mut keys = Vec::new();
+            for item in items {
+                // An item in a locked collection doesn't say which it is.
+                let (_, account_key) = item.get_specifiers().ok_or(SecretError::Locked)?;
+                if account_key.starts_with(prefix) {
+                    keys.push(account_key);
+                }
+            }
+            Ok(keys)
+        }
     }
 }
 
@@ -576,6 +635,9 @@ impl SecretStore for UnavailableStore {
         Err(SecretError::Unavailable(self.reason.clone()))
     }
     fn delete(&self, _: &str) -> Result<(), SecretError> {
+        Err(SecretError::Unavailable(self.reason.clone()))
+    }
+    fn account_keys(&self, _: &str) -> Result<Vec<String>, SecretError> {
         Err(SecretError::Unavailable(self.reason.clone()))
     }
 }
@@ -628,8 +690,20 @@ mod tests {
         // Deleting missing item is a no-op.
         store.delete("inst:missing").unwrap();
 
+        for key in ["inst:1", "inst:module:m:key", "inst2:1"] {
+            store.set(key, "Bruk: TEST", &secret).unwrap();
+        }
+        assert_eq!(
+            store.account_keys("inst:").unwrap(),
+            ["inst:1", "inst:module:m:key"]
+        );
+
         store.set_status(StoreStatus::Locked);
         assert_eq!(store.get("inst:1").unwrap_err(), SecretError::Locked);
+        assert_eq!(
+            store.account_keys("inst:").unwrap_err(),
+            SecretError::Locked
+        );
     }
 
     /// Automated macOS Keychain integration test using an isolated ephemeral keychain in TempDir.
@@ -682,10 +756,26 @@ mod tests {
             .update_label("dbA:sec1", "Bruk: RENAMED_KEY (api)")
             .unwrap();
 
+        // Every item of one database, and no other's, is listed by its prefix.
+        let other = SecretString::from("another-database's-value".to_owned());
+        store
+            .set("dbA:module:bruk.claude:api-key", "Bruk: Claude", &other)
+            .unwrap();
+        store.set("dbB:sec1", "Bruk: OTHER", &other).unwrap();
+        let mut listed = store.account_keys("dbA:").unwrap();
+        listed.sort();
+        assert_eq!(listed, ["dbA:module:bruk.claude:api-key", "dbA:sec1"]);
+        assert_eq!(store.account_keys("dbB:").unwrap(), ["dbB:sec1"]);
+        assert!(store.account_keys("dbC:").unwrap().is_empty());
+        store.delete("dbA:module:bruk.claude:api-key").unwrap();
+        store.delete("dbB:sec1").unwrap();
+
         // Delete & idempotent delete
         store.delete("dbA:sec1").unwrap();
         assert!(store.get("dbA:sec1").unwrap().is_none());
         store.delete("dbA:sec1").unwrap();
+        // None left at all is an empty list, not an error.
+        assert!(store.account_keys("dbA:").unwrap().is_empty());
 
         // Lock detection without prompting
         let lock = Command::new("security")

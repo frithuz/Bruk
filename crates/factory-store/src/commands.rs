@@ -195,6 +195,11 @@ fn state() -> Signal<CommandsState> {
     global::<CommandsState>()
 }
 
+/// Forgets the commands modules add, for a reset.
+pub(crate) fn forget_everything() {
+    state().set(CommandsState::default());
+}
+
 /// What the window shows, as a module's `when` tests it and a command learns of it.
 pub fn command_context() -> CommandContext {
     let view = match active_view() {

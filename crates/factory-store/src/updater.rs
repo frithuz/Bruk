@@ -62,6 +62,23 @@ fn updater() -> Signal<Updater> {
     global::<Updater>()
 }
 
+/// Whether an update is being downloaded or installed, which a reset waits for: it deletes what
+/// was downloaded.
+pub(crate) fn update_under_way() -> bool {
+    updater().with_untracked(|u| {
+        matches!(
+            u.state,
+            factory_updater::UpdaterState::Downloading { .. }
+                | factory_updater::UpdaterState::Installing { .. }
+        )
+    })
+}
+
+/// Forgets the update found or downloaded, for a reset, which deletes what was downloaded.
+pub(crate) fn forget_everything() {
+    updater().set(Updater::default());
+}
+
 pub fn updater_state() -> factory_updater::UpdaterState {
     updater().with(|u| u.state.clone())
 }

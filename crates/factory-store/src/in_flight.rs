@@ -64,6 +64,30 @@ impl Account {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Waits until nothing is busy besides the activity `besides`, for `timeout` at most.
+    fn wait_until_idle(&self, besides: Option<u64>, timeout: Duration) -> Result<(), StillBusy> {
+        let deadline = Instant::now() + timeout;
+        let mut activities = self.lock();
+        loop {
+            let busy = activities.busy_besides(besides);
+            if busy.is_empty() {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(StillBusy {
+                    after: timeout,
+                    busy,
+                });
+            }
+            activities = self
+                .changed
+                .wait_timeout(activities, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// Changes activity `id`'s entry, if it's still there, and says so to the waits.
     fn change(&self, id: u64, change: impl FnOnce(&mut Entry)) {
         if let Some(entry) = self.lock().entries.get_mut(&id) {
@@ -75,10 +99,15 @@ impl Account {
 
 impl Activities {
     fn busy(&self) -> Vec<String> {
+        self.busy_besides(None)
+    }
+
+    /// What is busy besides the activity `besides`, by label.
+    fn busy_besides(&self, besides: Option<u64>) -> Vec<String> {
         self.entries
-            .values()
-            .filter(|entry| entry.is_busy())
-            .map(|entry| entry.label.clone())
+            .iter()
+            .filter(|(id, entry)| Some(**id) != besides && entry.is_busy())
+            .map(|(_, entry)| entry.label.clone())
             .collect()
     }
 }
@@ -130,27 +159,7 @@ impl WorkInFlight {
     /// Waits until nothing is busy, for `timeout` at most; or says what still was then. Work that
     /// is parked doesn't count. Call it off the UI thread, where the work's results are applied.
     pub fn wait_until_idle(&self, timeout: Duration) -> Result<(), StillBusy> {
-        let deadline = Instant::now() + timeout;
-        let mut activities = self.0.lock();
-        loop {
-            let busy = activities.busy();
-            if busy.is_empty() {
-                return Ok(());
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(StillBusy {
-                    after: timeout,
-                    busy,
-                });
-            }
-            activities = self
-                .0
-                .changed
-                .wait_timeout(activities, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+        self.0.wait_until_idle(None, timeout)
     }
 }
 
@@ -210,6 +219,15 @@ impl Activity {
             entry.busy = busy;
             entry.label = label;
         });
+    }
+
+    /// A wait, for a worker thread, until nothing else of its Bruk is busy, for as long as it's
+    /// given at most: what it still waits for then comes as the error.
+    pub(crate) fn wait_for_the_rest(
+        &self,
+    ) -> impl FnOnce(Duration) -> Result<(), StillBusy> + Send + 'static {
+        let (account, id) = (Arc::clone(&self.account), self.id);
+        move |timeout| account.wait_until_idle(Some(id), timeout)
     }
 
     /// Whether it counts as busy now: busy, and not in a wait outside the app.
@@ -305,6 +323,20 @@ mod tests {
         assert_eq!(idle.recv_timeout(LIMIT).unwrap(), Ok(()));
         assert!(work.is_idle());
         drop(waiting_on_a_person);
+    }
+
+    #[test]
+    fn work_waits_for_the_rest_without_waiting_for_itself() {
+        let work = WorkInFlight::default();
+        let reset = work.start("resetting Bruk");
+        assert_eq!(reset.wait_for_the_rest()(Duration::ZERO), Ok(()));
+
+        let run = work.start("run #1 (Fix): stopping");
+        let still_busy = reset.wait_for_the_rest()(Duration::ZERO).unwrap_err();
+        assert_eq!(still_busy.busy, ["run #1 (Fix): stopping"]);
+        drop(run);
+        assert_eq!(reset.wait_for_the_rest()(LIMIT), Ok(()));
+        assert_eq!(work.busy(), ["resetting Bruk"]);
     }
 
     #[test]

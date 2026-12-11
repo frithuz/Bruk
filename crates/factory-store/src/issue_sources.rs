@@ -68,6 +68,11 @@ fn state() -> Signal<IssueSourcesState> {
     global::<IssueSourcesState>()
 }
 
+/// Forgets the issue sources and the settings page as they were read, for a reset.
+pub(crate) fn forget_everything() {
+    state().set(IssueSourcesState::default());
+}
+
 /// The issue sources of the modules Bruk loads, read from them without loading them: what the
 /// list is while the host starts.
 fn offline_sources() -> Vec<IssueSourceInfo> {

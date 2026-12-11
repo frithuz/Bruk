@@ -1,0 +1,57 @@
+# Resetting Bruk
+
+Settings › Advanced has two resets, which do very different things:
+
+- **Reset Settings to Defaults** restores Bruk's settings, takes every agent off the list, and
+  deletes the secrets only the settings referred to, with those modules keep for their agents.
+  Projects, chats, runs, project secrets and installed agents stay. It doesn't ask first.
+- **Reset Bruk…** deletes everything Bruk alone controls and starts over at first-launch setup, as
+  on a new install. It asks first, saying what goes, what stays and where. It can't be undone.
+
+## What Reset Bruk deletes
+
+- Bruk's database, `bruk.db`: projects, chats, runs and their history, settings, and the names of
+  secrets.
+- Every Keychain item Bruk made for that database: app and project secrets, credentials, and those
+  modules keep, such as Claude's API key.
+- `modules/` in the Bruk folder: installed agents, Bruk's Node.js and pnpm, and the agents' private
+  homes, with the logins in them. Agents only Bruk is signed in to are signed out first.
+- Everything in `runs/` and `chats/` that isn't a worktree, such as step bundles and attachments.
+- Which folder Bruk keeps its data in, and downloaded updates.
+
+## What stays
+
+- Your repositories: those you linked, and those Bruk cloned, in `projects/` or the folder you
+  chose for them, with what they hold (`.agents/bruk/` included).
+- The git worktrees of runs and chats, where they are, with their branches and uncommitted
+  changes. If you add the project again, the worktrees its runs left follow the usual cleanup of old
+  run folders, after the days set in Settings › Advanced › **Log retention**. A worktree you no
+  longer need goes with `git worktree remove`, as any other.
+- Values in your secret managers. Only Bruk's references to them go.
+- Logins other apps use too: Antigravity's, Claude Code's, your own Codex login that Bruk links to,
+  and those of `gh`, AWS, Google Cloud and SSH.
+- Keychain items of any other Bruk folder on the Mac.
+- Any other file in the Bruk folder.
+
+## How it goes
+
+Runs, chats, installs and agents still going are stopped first, as when Bruk quits. Bruk then shows
+that it's being reset, and first-launch setup once it's done. Choosing the same folder there gives a
+new, empty database beside the repositories and worktrees that stayed.
+
+The reset stops, and Settings › Advanced says why, when:
+
+- **The Keychain is locked, or you refuse Bruk access to it.** The database stays, since it alone
+  knows which Keychain items are Bruk's. Unlock the Keychain and reset again.
+- **An agent can't be signed out**, because it doesn't start, say. Nothing is deleted. Try again, or
+  choose **Reset Without Signing Out**: that login then stays on the Mac, and comes back if you set
+  up the same Bruk folder again.
+- **Some files can't be deleted.** Bruk lists them and keeps its database. Reset again, once they
+  can be, to finish.
+
+In Demo Mode **Reset Bruk…** is turned off: your own data is still open behind the sample data.
+Turn off Demo Mode in the Bruk menu first. **Reset Settings to Defaults** works in both.
+
+With `BRUK_HOME` set there's no first-launch setup, so Bruk opens the same folder with a new, empty
+database. The folder remembered from first-launch setup is kept then: it's the one Bruk opens
+without `BRUK_HOME`.
