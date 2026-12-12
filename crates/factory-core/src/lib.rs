@@ -11,7 +11,7 @@ pub use factory_machines as machines;
 pub use factory_module_api::issues;
 pub use factory_runner as runner;
 pub use factory_storage::{dashboard, secrets_migration, storage};
-pub use factory_types::model;
+pub use factory_types::{ProjectSourceId, WorkKey, WorkKind, model};
 pub use factory_workflows::{
     definitions, engine, step_context, workflow_editor, workflow_run, workflows_overview,
 };

@@ -80,6 +80,35 @@ use crate::{
     settings::{FieldProblem, SettingsMap, SettingsSchema},
 };
 
+/// Which number space to use when addressing work on a tracker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind {
+    Issue,
+    PullRequest,
+}
+
+impl WorkKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::PullRequest => "pull_request",
+        }
+    }
+}
+
+impl std::str::FromStr for WorkKind {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "issue" => Ok(Self::Issue),
+            "pull_request" => Ok(Self::PullRequest),
+            _ => Err("unknown work kind"),
+        }
+    }
+}
+
 /// The first number Bruk doesn't accept as an issue's: an [`Issue::number`] has to be below it.
 pub const ISSUE_NUMBER_LIMIT: u32 = 1 << 31;
 

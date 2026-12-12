@@ -14,6 +14,7 @@ pub mod provider;
 pub mod secrets;
 pub mod subagents;
 pub mod util;
+pub mod work;
 pub mod workflow;
 
 pub use agent_settings::{
@@ -47,6 +48,7 @@ pub use util::{
     format_whole_or_cents, is_executable_file, metadata_is_executable, micros_to_cents,
     system_time_now,
 };
+pub use work::{ProjectSourceId, WorkKey, WorkKind};
 pub use workflow::{
     DiffFileChange, DiffLine, DiffLineKind, ExitField, ExitOperator, GITHUB_ISSUE_SOURCE,
     GateChoice, ITS_A_PLAN_ISSUE_SOURCE, IssueSourceAuthMode, IssueSourceKind, LoopRepeatMode,
