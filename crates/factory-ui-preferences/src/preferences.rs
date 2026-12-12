@@ -3175,8 +3175,8 @@ fn advanced_tab() -> impl IntoElement {
 
                 view()
                     .gap(px(16.0))
-                    .child(
-                        grouped_card("Bruk Folder")
+                    .child({
+                        let mut card = grouped_card("Bruk Folder")
                             .child(card_divider())
                             .child(setting_row(
                                 "Location",
@@ -3198,14 +3198,18 @@ fn advanced_tab() -> impl IntoElement {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette::text_primary()),
                                     ),
-                            ))
+                            ));
+                        if store::folder_icon_available() {
+                            card = card.child(card_divider()).child(folder_icon_row());
+                        }
+                        card
                             .child(card_divider())
                             .child(static_row("SQLite database", db_path, true))
                             .child(card_divider())
                             .child(static_row("Cloned projects", projects_dir, true))
                             .child(card_divider())
-                            .child(static_row("Run workspaces", runs_dir, true)),
-                    )
+                            .child(static_row("Run workspaces", runs_dir, true))
+                    })
                     .child(ssh_agent_card(ssh_sock_draft, apply_ssh_sock))
                     .child({
                         let mut card = grouped_card("Diagnostics & Worktrees");
@@ -3626,6 +3630,31 @@ fn ssh_agent_card(draft: Signal<String>, apply: impl Fn(&str) + Copy + 'static) 
         );
     }
     card
+}
+
+/// Turning Bruk's icon on the Bruk folder on and off, and why that failed.
+fn folder_icon_row() -> impl IntoElement {
+    view()
+        .child(dynamic(|| {
+            toggle_row(
+                "Bruk icon in Finder",
+                "Show Bruk's tree on this folder, in place of any icon you gave it. A new ~/Bruk starts with it; a folder anywhere else doesn't.",
+                store::folder_icon_on(),
+                store::toggle_folder_icon,
+            )
+            .into_element()
+        }))
+        .child(when(
+            || store::folder_icon_error().is_some(),
+            || {
+                view().px(px(16.0)).pb(px(12.0)).child(
+                    text(|| store::folder_icon_error().unwrap_or_default())
+                        .test_id("prefs-folder-icon-error")
+                        .text_size(px(12.0))
+                        .text_color(palette::destructive_text()),
+                )
+            },
+        ))
 }
 
 fn reveal_bruk_folder() {

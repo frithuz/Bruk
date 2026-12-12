@@ -18,6 +18,7 @@ Settings › Advanced has two resets, which do very different things:
   homes, with the logins in them. Agents only Bruk is signed in to are signed out first.
 - Everything in `runs/` and `chats/` that isn't a worktree, such as step bundles and attachments.
 - Which folder Bruk keeps its data in, and downloaded updates.
+- Bruk's icon on the Bruk folder. An icon you gave the folder yourself stays.
 
 ## What stays
 

@@ -451,6 +451,11 @@ pub fn start_with_home_environment_and_secret_store(
     bruk_app(Headless::start(config).unwrap(), work)
 }
 
+/// The file macOS keeps the icon of the folder `root` in, there while the folder has one of its own.
+pub fn folder_icon_file(root: &std::path::Path) -> PathBuf {
+    root.join("Icon\r")
+}
+
 /// Creates a git repository with one commit on `trunk` to clone from.
 pub fn init_origin_repo(origin: &std::path::Path) -> PathBuf {
     use std::process::{Command, Stdio};

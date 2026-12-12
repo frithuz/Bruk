@@ -134,6 +134,10 @@ pub fn set_preferences_focused(focused: bool) {
     preferences_window().update(|s| {
         s.preferences_focused = focused;
     });
+    if focused {
+        // People can have changed it in Finder meanwhile.
+        crate::folder_icon::look_at_folder_icon();
+    }
 }
 
 pub fn open_preferences() {

@@ -42,6 +42,10 @@ fn first_launch_sets_up_custom_bruk_folder_and_remembers_it() {
         custom_root.display().to_string()
     );
     assert!(!environment.default_root.exists());
+    assert!(
+        !folder_icon_file(&custom_root).exists(),
+        "a folder people picked got Bruk's icon unasked"
+    );
 
     // Relaunching opens the remembered folder directly.
     factory_core::ProjectDatabase::open(custom_root.join("bruk.db"))
@@ -93,6 +97,65 @@ fn first_launch_sets_up_the_default_folder() {
         !environment.locator_path.exists(),
         "the default folder needs no locator file"
     );
+}
+
+/// A new `~/Bruk` has Bruk's icon from the start, and a folder anywhere else once it's turned on in
+/// Settings › Advanced, where it can be turned off again.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_bruk_folder_has_bruks_icon_by_default_or_when_asked() {
+    for by_default in [true, false] {
+        let temp = TempDir::new().unwrap();
+        let environment = isolated_home_environment(temp.path());
+        let root = if by_default {
+            environment.default_root.clone()
+        } else {
+            temp.path().join("Data").join("Bruk")
+        };
+        let icon = folder_icon_file(&root);
+
+        let mut app = start_with_home_environment(environment);
+        app.wait_for("Welcome to Bruk").unwrap();
+        app.clear("id:home-setup-root").unwrap();
+        app.type_text("id:home-setup-root", &root.display().to_string())
+            .unwrap();
+        app.press("id:home-setup-continue").unwrap();
+        app.wait_for("Dashboard").unwrap();
+        app.wait_until_idle().unwrap();
+        assert_eq!(icon.exists(), by_default, "{}", root.display());
+
+        // The switch starts where the folder is, and each press turns it over.
+        app.press_key("mod+,").unwrap();
+        app.wait_for("id:prefs-tab-advanced").unwrap();
+        app.press("id:prefs-tab-advanced").unwrap();
+        app.wait_for("Bruk icon in Finder").unwrap();
+        for on in [!by_default, by_default] {
+            app.press("role:button[Bruk icon in Finder]").unwrap();
+            app.wait_until_idle().unwrap();
+            assert_eq!(icon.exists(), on, "{}", root.display());
+        }
+        assert!(!app.shows("id:prefs-folder-icon-error"));
+    }
+}
+
+/// Setup leaves the icon of a `~/Bruk` that was there before it.
+#[cfg(target_os = "macos")]
+#[test]
+fn first_launch_keeps_the_icon_a_folder_already_has() {
+    let temp = TempDir::new().unwrap();
+    let environment = isolated_home_environment(temp.path());
+    let icon = folder_icon_file(&environment.default_root);
+    std::fs::create_dir_all(&environment.default_root).unwrap();
+    std::fs::write(&icon, "theirs").unwrap();
+
+    let mut app = start_with_home_environment(environment.clone());
+    app.wait_for("Welcome to Bruk").unwrap();
+    app.press("id:home-setup-continue").unwrap();
+    app.wait_for("Dashboard").unwrap();
+    app.wait_until_idle().unwrap();
+
+    assert!(environment.default_root.join("bruk.db").is_file());
+    assert_eq!(std::fs::read(&icon).unwrap(), b"theirs");
 }
 
 #[test]

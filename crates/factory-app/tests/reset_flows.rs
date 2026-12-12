@@ -292,6 +292,12 @@ fn a_reset_asks_first_then_leaves_a_new_install_and_everyones_work() {
     // It's apart from the reset of the settings, which stays.
     assert!(app.shows("Reset Settings to Defaults"));
     assert!(app.shows("Reset Bruk…"));
+    // Bruk's icon on its folder goes too.
+    if cfg!(target_os = "macos") {
+        app.press("role:button[Bruk icon in Finder]").unwrap();
+        app.wait_until_idle().unwrap();
+        assert!(folder_icon_file(&bruk.root).exists());
+    }
 
     // Asked for, it says what goes, what stays and where, and nothing goes until it's confirmed.
     app.press("id:prefs-reset-bruk").unwrap();
@@ -336,6 +342,7 @@ fn a_reset_asks_first_then_leaves_a_new_install_and_everyones_work() {
         assert!(!bruk.root.join(name).exists(), "{name} is still there");
     }
     assert!(!bruk.environment.locator_path.exists());
+    assert!(!folder_icon_file(&bruk.root).exists());
     bruk.assert_peoples_work_stays();
 
     // The same folder set up again has nothing of before in it.

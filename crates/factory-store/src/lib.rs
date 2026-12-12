@@ -12,6 +12,7 @@ mod dashboard;
 mod database_move;
 mod demo;
 mod events;
+mod folder_icon;
 mod github_auth;
 mod home;
 mod host;
@@ -115,6 +116,9 @@ pub use events::{AppEvent, AppEvents, EventFeed, NoEvent, Subscription, app_even
 /// The built-in modules that reach nothing until asked to (GitHub Issues), which isolated tests
 /// load in place of every built-in module.
 pub use factory_modules::offline_builtin_modules;
+pub use folder_icon::{
+    folder_icon_available, folder_icon_error, folder_icon_on, toggle_folder_icon,
+};
 pub use home::{
     complete_home_setup, db_path_display, home_paths_display, home_root, home_root_display,
     home_setup_error, home_setup_root_input, home_setup_target_has_database, needs_home_setup,

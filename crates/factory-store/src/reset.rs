@@ -387,6 +387,7 @@ fn finish(
 fn forget_what_outlives_the_folder() {
     batch(|| {
         crate::agent_pages::forget_everything();
+        crate::folder_icon::forget_everything();
         crate::module_pages::forget_everything();
         crate::issue_sources::forget_everything();
         crate::step_types::forget_everything();
@@ -478,6 +479,10 @@ impl Deletion {
             Some(OpenedFrom::Database(_)) | None => None,
         };
         let mut left = self.home.delete_working_files();
+        if let Err(err) = crate::folder_icon::take_off(self.home.root()) {
+            // Not worth stopping for: it holds nothing, and Finder can take it off.
+            log::warn!(target: "bruk::app", "reset.folder_icon_left err={err}");
+        }
         if let Some(environment) = environment {
             if factory_updater::updates_cache_dir()
                 .is_ok_and(|updates| updates.starts_with(&environment.cache_dir))

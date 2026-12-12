@@ -5,6 +5,7 @@ use std::sync::Arc;
 use factory_config::{BrukHome, HomeEnvironment, display_with_tilde};
 use factory_types::{ProjectId, expand_tilde};
 
+use crate::folder_icon;
 use crate::secrets::secrets;
 use crate::shell::shell;
 use crate::state::{AppState, core, install_state};
@@ -78,6 +79,10 @@ pub fn complete_home_setup() {
                 "home_setup.completed root={root_display} adopted_existing={}",
                 setup.adopted_existing
             );
+            // Bruk's own place for its folder; one picked anywhere else is the user's to mark.
+            let new_default_folder = (!setup.adopted_existing
+                && setup.home.root() == draft.environment.default_root)
+                .then(|| setup.home.root().to_path_buf());
             let mut loaded = AppState::from_home(setup.home, path_lookup, secret_store);
             if loaded.shell.status_message.is_none() {
                 loaded.shell.status_message = Some(if setup.adopted_existing {
@@ -87,6 +92,9 @@ pub fn complete_home_setup() {
                 });
             }
             install_state(loaded);
+            if let Some(root) = new_default_folder {
+                folder_icon::put_on_new_folder(&root);
+            }
         }
         Err(err) => {
             log::warn!(target: "bruk::app", "home_setup.failed err={err}");

@@ -15,6 +15,12 @@ On first launch Bruk asks where to create this folder. Picking anything other th
 is remembered in `~/Library/Application Support/Bruk/location` (one line, the folder's path).
 Choosing a folder that already contains `bruk.db` reuses it as-is.
 
+A new `~/Bruk` gets an icon of its own in Finder: your Mac's folder icon with Bruk's tree on it. A
+folder anywhere else keeps the icon it has. Settings › Advanced › **Bruk icon in Finder** turns
+Bruk's icon on or off for the folder you use, wherever it is. Setup leaves an icon you gave the
+folder yourself alone; turning the setting on replaces it. If you change your Mac's folder color,
+turn the setting off and on again to draw the icon in the new one.
+
 Projects come in two kinds:
 
 - **Cloned** — Bruk runs `git clone` into the default projects directory, which is

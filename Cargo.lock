@@ -1768,11 +1768,16 @@ dependencies = [
  "factory-types",
  "factory-updater",
  "factory-workflows",
+ "libc",
  "log",
  "nsh-core",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "secrecy",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
