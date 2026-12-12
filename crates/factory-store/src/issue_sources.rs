@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use factory_config::ProjectSettings;
 use factory_module_api::{
-    issues::{IssueFilterQualifier, IssueProject},
+    CancelToken,
+    issues::{Issue, IssueFilterQualifier, IssueProject, TrackerState},
     settings::{FieldProblem, SettingsMap, SettingsSchema},
 };
 pub use factory_modules::IssueSourceInfo;
@@ -25,7 +26,7 @@ use serde_json::Value;
 
 use crate::{
     host::{SettingsSaves, module_host_slot, when_module_host_ready},
-    jobs::run_in_background,
+    jobs::{flatten_worker_result, run_in_background},
     project_settings::project_settings,
     state::{Core, core},
 };
@@ -246,6 +247,88 @@ pub(crate) fn run_issue_source(
             project: issue_project(core, settings)?,
         }],
     )
+}
+
+/// Reads a project's states for one work kind. Call from the UI thread.
+pub fn tracker_states(
+    project: &str,
+    source_id: &ProjectSourceId,
+    kind: WorkKind,
+    cancel: CancelToken,
+    done: impl FnOnce(Result<Vec<TrackerState>, String>) + 'static,
+) {
+    read_tracker(
+        project,
+        source_id,
+        cancel,
+        move |host, source, project, cancel| host.tracker_states(source, project, kind, cancel),
+        done,
+    );
+}
+
+/// Checks an item independently of the current list. Only a confirmed absence yields
+/// `Ok(None)`. Call from the UI thread.
+pub fn lookup_work(
+    project: &str,
+    key: &WorkKey,
+    cancel: CancelToken,
+    done: impl FnOnce(Result<Option<Issue>, String>) + 'static,
+) {
+    let target = key.target();
+    read_tracker(
+        project,
+        &key.source_id,
+        cancel,
+        move |host, source, project, cancel| host.lookup_work(source, project, target, cancel),
+        done,
+    );
+}
+
+/// Resolve the project's connection before starting a worker. Like sync, wait for any
+/// settings saves already in progress so the tracker sees those values.
+fn read_tracker<T: Send + 'static>(
+    project_name: &str,
+    source_id: &ProjectSourceId,
+    cancel: CancelToken,
+    read: impl FnOnce(&ModuleHost, &str, &IssueProject, &CancelToken) -> Result<T, HostError>
+    + Send
+    + 'static,
+    done: impl FnOnce(Result<T, String>) + 'static,
+) {
+    let connection = core().with_untracked(|core| {
+        project_settings().with_untracked(|state| {
+            let settings = state.project_settings.get(project_name)?;
+            let (id, source) = project_source(settings);
+            if id != *source_id {
+                return None;
+            }
+            Some((issue_project(core, settings)?, source.to_owned()))
+        })
+    });
+    let Some((project, source)) = connection else {
+        done(Err(format!(
+            "Source `{}` is unavailable for {project_name}.",
+            source_id.as_str()
+        )));
+        return;
+    };
+    let slot = module_host_slot();
+    let saves = source_saves();
+    let panes = crate::module_pages::pane_saves();
+    run_in_background(
+        "reading a project's tracker",
+        move || {
+            let host = slot
+                .wait(HOST_START_LIMIT, &|| cancel.is_cancelled())
+                .map_err(|err| err.to_string())?;
+            if let Some(info) = host.issue_source(&source) {
+                panes.wait_for(&info.module_id.to_string());
+            }
+            saves.wait_for(&(project.name.clone(), source.clone()));
+            read(&host, &source, &project, &cancel).map_err(|err| host_error(&err))
+        },
+        move |answer| done(flatten_worker_result(answer)),
+    );
 }
 
 /// The settings page of the active project's issue source.

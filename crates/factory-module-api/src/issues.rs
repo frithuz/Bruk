@@ -20,6 +20,8 @@
 //!   may add issues completed recently (see [Completed issues](#completed-issues));
 //! - [`IssueSourceProvider::list_pull_requests`] for sources offering pull requests, with
 //!   their own intake filters and [`Issue::pull_request`] set on each result.
+//! - [`IssueSourceProvider::tracker_states`] for the project's states by kind and
+//!   [`IssueSourceProvider::lookup_work`] for individual items outside the list filters.
 //! - [`IssueSourceProvider::comment_on_issue`], [`IssueSourceProvider::update_labels`] and
 //!   [`IssueSourceProvider::set_status`] for the workflow steps *Comment on issue* and *Set issue
 //!   status*, and for the label Bruk puts on an issue while an agent works on it.
@@ -112,7 +114,7 @@ impl std::str::FromStr for WorkKind {
 }
 
 /// An item within a connected source. Numbers may overlap between kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkTarget {
     pub kind: WorkKind,
     pub number: u32,
@@ -861,7 +863,29 @@ impl PullRequest {
     }
 }
 
-/// One issue or pull request, open or completed when [`Issue::completed_at`] is set.
+/// A state in one project's tracker for one work kind. Since API 0.5.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TrackerState {
+    /// Stable key within the project and kind, suitable for saving a selection.
+    pub id: String,
+    /// Display name, which the tracker may let people change.
+    pub name: String,
+    /// Whether work in this state is closed, even when excluded from the project's Done column.
+    pub is_final: bool,
+}
+
+impl TrackerState {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, is_final: bool) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            is_final,
+        }
+    }
+}
+
+/// One issue or pull request, including its current state when the source supplies it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Issue {
@@ -886,6 +910,10 @@ pub struct Issue {
     /// The source's word for its state (`"OPEN"`).
     #[serde(default)]
     pub state: String,
+    /// The current state as returned by [`IssueSourceProvider::tracker_states`]. Set on lists
+    /// and individual reads even if the state is final and no completion time is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker_state: Option<TrackerState>,
     #[serde(default)]
     pub labels: Vec<String>,
     /// Usernames, without a leading `@`.
@@ -929,6 +957,7 @@ impl Issue {
             body: String::new(),
             url: url.into(),
             state: "OPEN".to_owned(),
+            tracker_state: None,
             labels: Vec::new(),
             assignees: Vec::new(),
             author: None,
@@ -985,6 +1014,7 @@ setters!(Issue {
     with_key(key): some String;
     with_body(body): into String;
     with_state(state): into String;
+    with_tracker_state(tracker_state): some_exact TrackerState;
     with_label(labels): push String;
     with_labels(labels): extend String;
     with_assignee(assignees): push String;
@@ -1179,6 +1209,31 @@ pub trait IssueSourceProvider: Send + Sync {
         _cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
         Err(ModuleError::unsupported("listing pull requests"))
+    }
+
+    /// All states for this project and kind, in display order, including every final state.
+    /// Use the same ids on [`Issue::tracker_state`]. Since API 0.5.
+    fn tracker_states(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+        _kind: WorkKind,
+        _cancel: &CancelToken,
+    ) -> Result<Vec<TrackerState>, ModuleError> {
+        Err(ModuleError::unsupported("listing tracker states"))
+    }
+
+    /// Reads the full item regardless of intake filters, state or completion window.
+    /// Return `Ok(None)` only for confirmed absence. Access failures, cancellation and
+    /// uncertain results are errors. Since API 0.5.
+    fn lookup_work(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+        _target: WorkTarget,
+        _cancel: &CancelToken,
+    ) -> Result<Option<Issue>, ModuleError> {
+        Err(ModuleError::unsupported("looking up work"))
     }
 
     /// Posts `body` (Markdown) as a comment on `target`.

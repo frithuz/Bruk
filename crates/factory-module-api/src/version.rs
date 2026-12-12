@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 
 /// The module API version this crate defines. Every [`ModuleManifest`](crate::ModuleManifest)
 /// built with [`ModuleManifest::new`](crate::ModuleManifest::new) records it.
-pub const API_VERSION: ApiVersion = ApiVersion::new(0, 4);
+pub const API_VERSION: ApiVersion = ApiVersion::new(0, 5);
 
 /// A module API version, `major.minor`.
 ///
-/// Minor versions only add to the API (new contribution points, services, defaulted fields and
-/// `#[non_exhaustive]` variants). A major version may change or remove things.
+/// The host checks the manifest version. During 0.x, Rust trait signatures may change
+/// between minor versions, requiring module authors to update their implementations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ApiVersion {
     pub major: u16,
@@ -81,6 +81,6 @@ mod tests {
     #[test]
     fn serializes_as_major_and_minor() {
         let json = serde_json::to_value(API_VERSION).unwrap();
-        assert_eq!(json, serde_json::json!({ "major": 0, "minor": 4 }));
+        assert_eq!(json, serde_json::json!({ "major": 0, "minor": 5 }));
     }
 }

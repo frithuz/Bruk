@@ -12,8 +12,9 @@ use std::{collections::BTreeMap, sync::Arc};
 use factory_module_api::{
     CancelToken, IssueSourceId, ModuleContext, ModuleError, ModuleId,
     issues::{
-        ISSUE_NUMBER_LIMIT, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
-        IssueSourceDescriptor, IssueSourceProvider, WorkKind, WorkTarget,
+        ISSUE_NUMBER_LIMIT, Issue, IssueFilterClause, IssueFilterQualifier, IssueList,
+        IssueProject, IssueSourceDescriptor, IssueSourceProvider, TrackerState, WorkKind,
+        WorkTarget,
     },
     services::SettingsScope,
     settings::{SettingsMap, SettingsSchema},
@@ -385,7 +386,7 @@ impl ModuleHost {
         Ok(Self::usable(source, WorkKind::PullRequest, list))
     }
 
-    fn prepare_mutation(
+    fn prepare_target(
         &self,
         source: &str,
         project: &IssueProject,
@@ -404,11 +405,69 @@ impl ModuleHost {
                 WorkKind::PullRequest => "pull request",
             };
             return Err(HostError::Module(ModuleError::unsupported(format!(
-                "updating {kind} #{} in `{source}`",
+                "addressing {kind} #{} in `{source}`",
                 target.number
             ))));
         }
         Ok(prepared)
+    }
+
+    /// All states in this project's tracker for the requested kind. Blocks.
+    pub fn tracker_states(
+        &self,
+        source: &str,
+        project: &IssueProject,
+        kind: WorkKind,
+        cancel: &CancelToken,
+    ) -> Result<Vec<TrackerState>, HostError> {
+        let prepared = self.prepare_list(source, project, kind, &[])?;
+        let states = self.call("listing tracker states", || {
+            prepared.source.provider.tracker_states(
+                &prepared.source.ctx,
+                &prepared.project,
+                kind,
+                cancel,
+            )
+        })?;
+        let mut ids = std::collections::HashSet::new();
+        for state in &states {
+            if state.id.trim().is_empty() || state.name.trim().is_empty() || !ids.insert(&state.id)
+            {
+                return Err(HostError::Module(ModuleError::invalid_input(format!(
+                    "source `{source}` returned blank or duplicate tracker states"
+                ))));
+            }
+        }
+        Ok(states)
+    }
+
+    /// Reads an item outside list filters. Only a confirmed absence is `Ok(None)`. Blocks.
+    pub fn lookup_work(
+        &self,
+        source: &str,
+        project: &IssueProject,
+        target: WorkTarget,
+        cancel: &CancelToken,
+    ) -> Result<Option<Issue>, HostError> {
+        let prepared = self.prepare_target(source, project, target)?;
+        let item = self.call("looking up work", || {
+            prepared.source.provider.lookup_work(
+                &prepared.source.ctx,
+                &prepared.project,
+                target,
+                cancel,
+            )
+        })?;
+        if let Some(item) = &item
+            && (item.number != target.number || item.work_kind() != target.kind)
+        {
+            return Err(HostError::Module(ModuleError::invalid_input(format!(
+                "source `{source}` returned the wrong item for {} #{}",
+                target.kind.as_str(),
+                target.number
+            ))));
+        }
+        Ok(item)
     }
 
     /// Comments `body` on `target` of `project` in `source`. Blocks.
@@ -420,7 +479,7 @@ impl ModuleHost {
         body: &str,
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
-        let prepared = self.prepare_mutation(source, project, target)?;
+        let prepared = self.prepare_target(source, project, target)?;
         self.call("commenting on an issue", || {
             prepared.source.provider.comment_on_issue(
                 &prepared.source.ctx,
@@ -442,7 +501,7 @@ impl ModuleHost {
         remove: &[String],
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
-        let prepared = self.prepare_mutation(source, project, target)?;
+        let prepared = self.prepare_target(source, project, target)?;
         self.call("changing an issue's labels", || {
             prepared.source.provider.update_labels(
                 &prepared.source.ctx,
@@ -464,7 +523,7 @@ impl ModuleHost {
         status: &str,
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
-        let prepared = self.prepare_mutation(source, project, target)?;
+        let prepared = self.prepare_target(source, project, target)?;
         self.call("setting an issue's status", || {
             prepared.source.provider.set_status(
                 &prepared.source.ctx,

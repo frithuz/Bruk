@@ -20,7 +20,7 @@ Implement `issues::IssueSourceProvider`, list its id in the manifest, and return
 ```rust
 use factory_module_api::issues::{
     Issue, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
-    IssueSourceDescriptor, IssueSourceProvider, standard,
+    IssueSourceDescriptor, IssueSourceProvider, WorkKind, standard,
 };
 
 struct Boards;
@@ -32,7 +32,7 @@ impl IssueSourceProvider for Boards {
             .with_trusted_authors("board members")
     }
 
-    fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
+    fn filter_qualifiers(&self, _kind: WorkKind) -> Vec<IssueFilterQualifier> {
         vec![IssueFilterQualifier::new(standard::LABEL, "Has label", "Card label")]
     }
 
@@ -61,7 +61,7 @@ impl IssueSourceProvider for Boards {
         Ok(IssueList::new(board, cards).with_server_filtered(true))
     }
 
-    // comment_on_issue, update_labels, and set_status when the tracker has states.
+    // Implement comment_on_issue and update_labels, plus set_status when supported.
 }
 
 impl Module for BoardsModule {
@@ -80,7 +80,7 @@ impl Module for BoardsModule {
 
 Source ids are unique across modules, as agent ids are: Bruk refuses a module whose source another
 module already provides, or whose manifest and `issue_sources` disagree. Bruk asks for each source's
-`descriptor` and `filter_qualifiers` once, when the module is turned on, so keep them constant.
+`descriptor` and each declared kind’s `filter_qualifiers` at startup and when the module is turned on. Keep them constant.
 Every call gets the project in `IssueProject`: Bruk's id for it, its name and folder, its `origin`
 remote's URL (for settings to start from, as GitHub's repository does), and the values on the
 source's settings page for it, defaults filled in. A secret picker field lets people pick a token
@@ -93,9 +93,22 @@ one settings map per project between them, so their field ids must differ.
 | `settings_page` | Drawing the settings page, when it's shown and after each change on it is saved: `settings_schema` unless the page offers what the tracker has (see [Settings pages](#settings-pages)) |
 | `test_and_sync` | *Test & Sync* on the settings page: say what's wrong with the settings, then list as `list_issues` does |
 | `list_issues` | The Work Queue's Sync, and the checks Bruk makes by itself at launch and every few minutes, one at a time per project: the open issues that pass the project's intake filters, and any completed recently (see [Completed issues](#completed-issues)) |
+| `list_pull_requests` | Pull requests that pass the pull request intake filters |
+| `tracker_states` | All states for a project and work kind, including final states |
+| `lookup_work` | Reading one item by kind and number, even when it falls outside a list |
 | `comment_on_issue` | *Comment on issue* steps |
 | `update_labels` | *Set issue status* steps' labels, and the `agent-working` label while a run works on an issue, when the project adds it |
 | `set_status` | *Set issue status* steps' `status:`, in the tracker's own words (GitHub: `open`, `closed`, `not_planned`) |
+
+## Work kinds and targets
+
+Since API 0.5, `IssueSourceDescriptor::new` declares issues alone. To offer both kinds, use
+`.with_work_kinds([WorkKind::Issue, WorkKind::PullRequest])`. This sets the full set of kinds.
+Return an `IssueList` from each listing method. Leave `Issue::pull_request` empty in
+`list_issues`. In `list_pull_requests`, attach the branch, base branch, full head commit ID,
+draft flag and fetch ref with
+`issue.with_pull_request(PullRequest::new(branch, base, head_commit, draft, fetch_ref))`.
+Bruk drops items of the wrong kind or with numbers at or above `ISSUE_NUMBER_LIMIT`.
 
 For comments, labels and status, Bruk passes a `WorkTarget` with the item's `kind` and `number`.
 Use both when choosing what to update. An issue and a pull request can share a number.
@@ -104,6 +117,25 @@ send a change. Bruk only requests changes for kinds the source declares in its d
 
 Bruk calls these methods from worker threads while the module is on, holding the module busy, so it can't
 be turned off under a sync. Errors are shown to people with the secrets the module read removed.
+
+## Tracker states and individual reads
+
+Implement `tracker_states(ctx, project, kind, cancel)` to return a `Vec<TrackerState>` in display
+order. Give each state a stable, unique ID within that project and kind, a display name and an
+`is_final` flag. For example, both `TrackerState::new("merged", "Merged", true)` and
+`TrackerState::new("declined", "Declined", true)` describe closed pull requests. A project can
+count only merged work as done while still recognizing declined work as closed.
+
+Use `Issue::with_tracker_state` to include the current state on each list and lookup result.
+Keep the same ID if the display name changes. Supply `completed_at` when you know the completion
+time. A final state can be known even when the time is unavailable.
+
+Implement `lookup_work(ctx, project, target, cancel)` to check a `WorkTarget` independently
+of filters and completion windows. Return the full `Ok(Some(issue))`, including fields used
+for filtering, author trust, state, timestamps and any pull request details. Bruk rejects a
+response with the wrong kind or number. Reserve `Ok(None)` for a confirmed missing item.
+Return `Err` for access problems, network failures, cancellation or any uncertain answer.
+Both methods default to an unsupported-operation error.
 
 ## Settings pages
 
@@ -124,6 +156,9 @@ Without `settings_page`, the page is `settings_schema`. Don't mark a field that 
 `required`: a required field left blank keeps every other field on the page from being saved,
 the ones it follows among them. A `Choice` with no options and no custom value draws its pop-up
 disabled, so its description should say what to set first.
+
+## Issue fields
+
 An `Issue` has a number below `ISSUE_NUMBER_LIMIT` (Bruk calls it `#<number>`, and leaves out an
 issue whose number isn't), a URL, labels, assignees, the author and milestone, comment count and
 dates, and `author_trusted`: whether whoever opened it has a say over the project. Since API 0.4,
@@ -160,9 +195,10 @@ Done. GitHub Issues returns open issues only.
 ## Filters
 
 Intake filters narrow what becomes work, and intake rules route issues to workflows; both are
-lists of `IssueFilterClause`s, with qualifiers from your `filter_qualifiers`, which the editors
-offer in that order. Bruk passes a project's filters to `list_issues` and `test_and_sync`, leaving
-out any clause whose qualifier you don't offer; apply the ones the tracker can and set
+lists of `IssueFilterClause`s. Return the qualifiers in editor order from
+`filter_qualifiers(kind)`. Bruk checks `list_issues` and `test_and_sync` filters against issue
+qualifiers and `list_pull_requests` filters against pull request qualifiers. An unsupported
+qualifier causes the call to fail. Apply the filters the tracker can and set
 `with_server_filtered(true)` when you did.
 
 Bruk checks the *standard qualifiers* (`issues::standard`) on the issues you return, and evaluates

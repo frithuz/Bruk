@@ -59,7 +59,8 @@
 //!
 //! The crate follows semver, and every manifest records the [`ApiVersion`] it was built against.
 //! A host offering [`API_VERSION`] loads a module when the major versions match and the module's
-//! minor version isn't newer than its own ([`ApiVersion::supports`]). Minor versions only add.
+//! minor version isn't newer than its own ([`ApiVersion::supports`]). During 0.x, rebuilding a
+//! module against a newer minor version may require updating Rust trait implementations.
 //!
 //! # Testing
 //!

@@ -7,8 +7,8 @@ use factory_module_api::{
     ModuleManifest,
     issues::{
         ISSUE_NUMBER_LIMIT, Issue, IssueFilterClause, IssueFilterQualifier, IssueList,
-        IssueProject, IssueSourceDescriptor, IssueSourceProvider, PullRequest, WorkKind,
-        WorkTarget, standard,
+        IssueProject, IssueSourceDescriptor, IssueSourceProvider, PullRequest, TrackerState,
+        WorkKind, WorkTarget, standard,
     },
     services::{HttpRequest, ProcessSpec, SettingsScope},
     settings::{
@@ -181,6 +181,52 @@ impl IssueSourceProvider for Tracker {
         )
         .with_complete(false)
         .with_server_filtered(true))
+    }
+
+    fn tracker_states(
+        &self,
+        _ctx: &ModuleContext,
+        project: &IssueProject,
+        kind: WorkKind,
+        _cancel: &CancelToken,
+    ) -> Result<Vec<TrackerState>, ModuleError> {
+        let initial = TrackerState::new("todo", project.text_setting("column").unwrap(), false);
+        let last = match kind {
+            WorkKind::Issue => TrackerState::new("cancelled", "Cancelled", true),
+            WorkKind::PullRequest => TrackerState::new("merged", "Merged", true),
+        };
+        Ok(vec![initial, last])
+    }
+
+    fn lookup_work(
+        &self,
+        _ctx: &ModuleContext,
+        project: &IssueProject,
+        target: WorkTarget,
+        cancel: &CancelToken,
+    ) -> Result<Option<Issue>, ModuleError> {
+        lock(&self.seen).calls.push("lookup".into());
+        if cancel.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        match target.number {
+            1 if target.kind == WorkKind::PullRequest => Ok(Some(pull_request(1))),
+            1 => Ok(Some(
+                Issue::new(1, "Card", "https://tracker.example/1")
+                    .with_body(project.text_setting("column").unwrap())
+                    .with_label("bug")
+                    .with_state("cancelled")
+                    .with_tracker_state(TrackerState::new("cancelled", "Cancelled", true)),
+            )),
+            2 => Ok(None),
+            3 => Err(ModuleError::denied("access denied")),
+            4 => Ok(Some(pull_request(4))),
+            _ => Ok(Some(Issue::new(
+                1,
+                "Wrong number",
+                "https://tracker.example/1",
+            ))),
+        }
     }
 
     fn comment_on_issue(
@@ -724,7 +770,75 @@ fn the_built_in_github_module_loads_as_an_issue_source() {
 }
 
 #[test]
-fn an_issue_only_source_rejects_pull_request_writes() {
+fn tracker_states_and_lookups_use_the_project_and_kind() {
+    let module = Arc::new(TrackerModule::new("acme.tracker", "tracker"));
+    let (_home, host) = host(Arc::new(MemorySettings::new()), vec![module]);
+    let project = project(1);
+    let cancel = CancelToken::new();
+    host.save_issue_source_settings(
+        "tracker",
+        &project,
+        &map(json!({"board":"team","column":"Backlog"})),
+    )
+    .unwrap();
+    let states = host
+        .tracker_states("tracker", &project, WorkKind::Issue, &cancel)
+        .unwrap();
+    assert_eq!(
+        states,
+        [
+            TrackerState::new("todo", "Backlog", false),
+            TrackerState::new("cancelled", "Cancelled", true)
+        ]
+    );
+    let pr_states = host
+        .tracker_states("tracker", &project, WorkKind::PullRequest, &cancel)
+        .unwrap();
+    assert_eq!(pr_states[1], TrackerState::new("merged", "Merged", true));
+    let lookup = |target| host.lookup_work("tracker", &project, target, &cancel);
+    let card = lookup(WorkTarget::issue(1)).unwrap().unwrap();
+    assert_eq!(card.tracker_state.as_ref(), Some(&states[1]));
+    assert_eq!(card.completed_at, None);
+    assert_eq!(card.labels, ["bug"]);
+    assert_eq!(card.body, "Backlog");
+    assert_eq!(
+        lookup(WorkTarget {
+            kind: WorkKind::PullRequest,
+            number: 1
+        })
+        .unwrap(),
+        Some(pull_request(1))
+    );
+}
+
+#[test]
+fn only_confirmed_absence_is_a_missing_item() {
+    let module = Arc::new(TrackerModule::new("acme.tracker", "tracker"));
+    let (_home, host) = host(Arc::new(MemorySettings::new()), vec![module]);
+    let cancel = CancelToken::new();
+    let lookup =
+        |number| host.lookup_work("tracker", &project(1), WorkTarget::issue(number), &cancel);
+    assert_eq!(lookup(2).unwrap(), None);
+    assert!(matches!(
+        lookup(3),
+        Err(HostError::Module(ModuleError::Denied { .. }))
+    ));
+    // A wrong kind or number must never pass for a missing item.
+    for number in [4, 5] {
+        assert!(matches!(
+            lookup(number),
+            Err(HostError::Module(ModuleError::InvalidInput { .. }))
+        ));
+    }
+    cancel.cancel();
+    assert!(matches!(
+        lookup(2),
+        Err(HostError::Module(ModuleError::Cancelled))
+    ));
+}
+
+#[test]
+fn an_issue_only_source_rejects_pull_request_reads_and_writes() {
     let (_home, host) = host(
         Arc::new(MemorySettings::new()),
         crate::offline_builtin_modules(),
@@ -735,6 +849,10 @@ fn an_issue_only_source_rejects_pull_request_writes() {
     };
     let cancel = CancelToken::new();
     for result in [
+        host.tracker_states("itsaplan", &project(1), target.kind, &cancel)
+            .map(drop),
+        host.lookup_work("itsaplan", &project(1), target, &cancel)
+            .map(drop),
         host.comment_on_issue("itsaplan", &project(1), target, "Done", &cancel),
         host.update_issue_labels(
             "itsaplan",
@@ -757,7 +875,7 @@ fn an_issue_only_source_rejects_pull_request_writes() {
 }
 
 #[test]
-fn writes_reject_out_of_range_numbers_before_calling_the_provider() {
+fn reads_and_writes_reject_out_of_range_numbers_before_calling_the_provider() {
     let module = Arc::new(TrackerModule::new("acme.tracker", "tracker"));
     let (_home, host) = host(Arc::new(MemorySettings::new()), vec![module.clone()]);
     let project = project(1);
@@ -766,6 +884,8 @@ fn writes_reject_out_of_range_numbers_before_calling_the_provider() {
         for number in [ISSUE_NUMBER_LIMIT, u32::MAX] {
             let target = WorkTarget { kind, number };
             for result in [
+                host.lookup_work("tracker", &project, target, &cancel)
+                    .map(drop),
                 host.comment_on_issue("tracker", &project, target, "Done", &cancel),
                 host.update_issue_labels(
                     "tracker",
