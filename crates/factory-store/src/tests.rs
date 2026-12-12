@@ -64,7 +64,7 @@ use crate::shell::ActiveView;
 use crate::state::{AppState, PathLookup, update_app_state};
 use crate::updater::Updater;
 use crate::work_queue::auto_start::{AutoStartTurnedOff, count_run_end, turn_auto_start_on};
-use crate::work_queue::checks::{IssueChecks, projects_due};
+use crate::work_queue::checks::{IssueChecks, sources_due};
 use crate::work_queue::take_matching_work;
 
 fn issue_intake(workflow: &str, label: Option<&str>) -> factory_types::ProjectIntake {
@@ -5883,49 +5883,53 @@ fn each_project_checks_for_new_issues_at_launch_and_then_on_its_own_interval() {
     let minutes = |n: u64| std::time::Duration::from_secs(n * 60);
     let secs = std::time::Duration::from_secs;
     let mut checks = IssueChecks::default();
-    let projects = [("api", minutes(5)), ("web", minutes(15))];
+    use crate::work_queue::source::SyncKey;
+    let id = factory_types::ProjectSourceId::new("github");
+    let api = SyncKey::new("api", &id);
+    let web = SyncKey::new("web", &id);
+    let projects = || [(api.clone(), minutes(5)), (web.clone(), minutes(15))];
     let idle = BTreeSet::new();
 
     assert_eq!(
-        projects_due(&checks, projects, &idle, launch),
-        ["api", "web"]
+        sources_due(&checks, projects(), &idle, launch),
+        [api.clone(), web.clone()]
     );
     // While api's sync runs, only web is due.
-    let api_syncing = BTreeSet::from(["api".to_owned()]);
+    let api_syncing = BTreeSet::from([api.clone()]);
     assert_eq!(
-        projects_due(&checks, projects, &api_syncing, launch),
-        ["web"]
+        sources_due(&checks, projects(), &api_syncing, launch),
+        [web.clone()]
     );
     assert_eq!(
-        checks.next_check("api", minutes(5), true, launch),
+        checks.next_check(&api, minutes(5), true, launch),
         NextIssueCheck::Running
     );
 
     // api's sync worked and web's failed: each checks again an interval of its own later.
-    checks.note_sync_ended("api", launch + secs(2));
-    checks.note_sync_ended("web", launch + secs(3));
-    assert!(projects_due(&checks, projects, &idle, launch + minutes(4)).is_empty());
+    checks.note_sync_ended(&api, launch + secs(2));
+    checks.note_sync_ended(&web, launch + secs(3));
+    assert!(sources_due(&checks, projects(), &idle, launch + minutes(4)).is_empty());
     assert_eq!(
-        checks.next_check("api", minutes(5), false, launch + minutes(2)),
+        checks.next_check(&api, minutes(5), false, launch + minutes(2)),
         NextIssueCheck::In(minutes(3) + secs(2))
     );
     assert_eq!(
-        projects_due(&checks, projects, &idle, launch + minutes(5) + secs(2)),
-        ["api"]
+        sources_due(&checks, projects(), &idle, launch + minutes(5) + secs(2)),
+        [api.clone()]
     );
     assert_eq!(
-        projects_due(&checks, projects, &idle, launch + minutes(15) + secs(3)),
-        ["api", "web"]
+        sources_due(&checks, projects(), &idle, launch + minutes(15) + secs(3)),
+        [api.clone(), web.clone()]
     );
 
     // A sync started by hand puts the next check off too, and a shorter interval brings it nearer.
-    checks.note_sync_ended("api", launch + minutes(6));
-    assert!(!checks.is_due("api", minutes(5), launch + minutes(10)));
-    assert!(checks.is_due("api", minutes(5), launch + minutes(11)));
-    assert!(checks.is_due("api", minutes(1), launch + minutes(7)));
+    checks.note_sync_ended(&api, launch + minutes(6));
+    assert!(!checks.is_due(&api, minutes(5), launch + minutes(10)));
+    assert!(checks.is_due(&api, minutes(5), launch + minutes(11)));
+    assert!(checks.is_due(&api, minutes(1), launch + minutes(7)));
     // A check that's due says so as the soonest one.
     assert_eq!(
-        checks.next_check("api", minutes(1), false, launch + minutes(8)),
+        checks.next_check(&api, minutes(1), false, launch + minutes(8)),
         NextIssueCheck::In(std::time::Duration::ZERO)
     );
 }
@@ -7393,4 +7397,27 @@ fn source_removal_persists_only_its_own_pending_work_and_intake_changes() {
     assert_eq!(queue.unmatched_issues.len(), 1);
     assert_eq!(queue.unmatched_issues[0].work_key, plan_issue(2));
     assert_eq!(db.list_workflow_runs_for_project(web.id).unwrap(), [run]);
+}
+
+#[test]
+fn a_slow_source_does_not_hold_up_another_in_the_same_project() {
+    use crate::work_queue::source::SyncKey;
+    use factory_types::ProjectSourceId;
+    let now = std::time::Instant::now();
+    let interval = std::time::Duration::from_secs(300);
+    let mut checks = IssueChecks::default();
+    let slow = SyncKey::new("api", &ProjectSourceId::new("repo"));
+    let fast = SyncKey::new("api", &ProjectSourceId::new("board"));
+    let sources = || [(slow.clone(), interval), (fast.clone(), interval)];
+    let mut busy = BTreeSet::from([slow.clone()]);
+    assert_eq!(sources_due(&checks, sources(), &busy, now), [fast.clone()]);
+    busy.insert(fast.clone());
+    assert!(sources_due(&checks, sources(), &busy, now).is_empty());
+    busy.remove(&fast);
+    checks.note_sync_ended(&fast, now);
+    assert!(sources_due(&checks, sources(), &busy, now).is_empty());
+    assert_eq!(
+        sources_due(&checks, sources(), &busy, now + interval),
+        [fast]
+    );
 }

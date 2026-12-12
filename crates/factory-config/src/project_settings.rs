@@ -287,8 +287,8 @@ impl ProjectSettings {
     /// source's module is on is the module host's to say.
     pub fn checks_issues_by_itself(&self) -> bool {
         self.sources
-            .first()
-            .is_some_and(|source| source.settings.last_synced_at.is_some())
+            .iter()
+            .any(|source| source.settings.last_synced_at.is_some())
             && !self.archived
     }
 

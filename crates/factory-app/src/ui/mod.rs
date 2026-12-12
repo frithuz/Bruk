@@ -455,7 +455,7 @@ fn work_queue_header_controls() -> impl IntoElement {
             button()
                 .test_id("wq-header-sync")
                 .accessibility_label("Sync")
-                .disabled(store::work_queue_syncing)
+                .disabled(store::all_issue_sources_syncing)
                 .on_press(store::sync_work_queue)
                 .h(px(30.0))
                 .px(px(11.0))

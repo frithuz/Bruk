@@ -4,7 +4,7 @@
 use factory_github::AGENT_WORKING_LABEL;
 use factory_module_api::{CancelToken, issues::IssueFilterClause};
 use factory_modules::{HOST_START_LIMIT, HostError, ModuleHostSlot};
-use factory_types::{WorkKey, current_unix_seconds};
+use factory_types::{ProjectSourceId, WorkKey, current_unix_seconds};
 use nsh_core::prelude::*;
 
 use crate::events::{AppEvent, publish};
@@ -123,13 +123,31 @@ pub(crate) fn working_label_updated(
     }
 }
 
-pub fn sync_work_queue() {
-    sync_selected_project_issues(SyncKind::Sync);
+/// Stable even if the project picker changes while a worker is running.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SyncKey {
+    pub(crate) project: String,
+    pub(crate) source: ProjectSourceId,
 }
 
-/// *Test & Sync* under Project Settings › Issues & intake.
-pub fn test_and_sync_project_issue_source() {
-    sync_selected_project_issues(SyncKind::TestAndSync);
+impl SyncKey {
+    pub(crate) fn new(project: &str, source: &ProjectSourceId) -> Self {
+        Self {
+            project: project.to_owned(),
+            source: source.clone(),
+        }
+    }
+}
+
+pub fn sync_work_queue() {
+    let project = core().with_untracked(|core| core.selected_project_name());
+    sync_project_issues(&project);
+}
+
+/// *Test & Sync* only tests the connection shown in the settings card.
+pub fn test_and_sync_project_issue_source(source: &ProjectSourceId) {
+    let project = core().with_untracked(|core| core.selected_project_name());
+    sync_source(SyncKey::new(&project, source), SyncKind::TestAndSync);
 }
 
 /// How a sync of a project's issues was asked for.
@@ -146,27 +164,76 @@ pub(crate) enum SyncKind {
     Check,
 }
 
-/// Syncs the selected project's issues.
-pub(crate) fn sync_selected_project_issues(kind: SyncKind) {
-    let project_name = core().with_untracked(|core| core.selected_project_name());
-    sync_project_issues(&project_name, kind);
+/// Launch independent workers, including for a manual sync after resuming work.
+pub(crate) fn sync_project_issues(project_name: &str) {
+    for job in prepare_project_sync(project_name) {
+        launch_sync(job);
+    }
 }
 
-/// Syncs project `project_name`'s issues from its issue source into its work queue, and starts
-/// matching work when the project does that by itself. Nothing happens while one of the
-/// project's syncs runs: they never overlap.
-pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
-    struct SyncJob {
-        project_name: String,
-        source_id: factory_types::ProjectSourceId,
-        source: String,
-        source_name: String,
-        /// The module the source comes from, whose pane can hold settings the source uses.
-        module: Option<String>,
-        project: factory_module_api::issues::IssueProject,
-        filters: Vec<IssueFilterClause>,
+fn prepare_project_sync(project_name: &str) -> Vec<SyncJob> {
+    let (settings, demo) = core().with_untracked(|core| {
+        project_settings().with_untracked(|state| {
+            (
+                state
+                    .project_settings
+                    .get(project_name)
+                    .cloned()
+                    .or_else(|| {
+                        (core.selected_project_name() == project_name)
+                            .then(|| state.active_project_settings_clone(core))
+                    }),
+                core.demo_mode,
+            )
+        })
+    });
+    let Some(settings) = settings else {
+        return Vec::new();
+    };
+    let mut targets = settings
+        .sources
+        .iter()
+        .filter(|source| demo || super::source_available(source))
+        .peekable();
+    if targets.peek().is_none() {
+        let message = settings
+            .sources
+            .first()
+            .and_then(|source| {
+                issue_source_unavailable(&factory_types::IssueSourceKind::Module(
+                    source.module_source_id.clone(),
+                ))
+            })
+            .unwrap_or_else(|| "Configure a source before syncing.".to_owned());
+        shell().update(|shell| shell.status_message = Some(message));
+        return Vec::new();
     }
+    targets
+        .take(if demo { 1 } else { usize::MAX })
+        .filter_map(|source| prepare_sync(SyncKey::new(project_name, &source.id), SyncKind::Sync))
+        .collect()
+}
 
+pub(crate) fn sync_source(key: SyncKey, kind: SyncKind) {
+    if let Some(job) = prepare_sync(key, kind) {
+        launch_sync(job);
+    }
+}
+
+struct SyncJob {
+    key: SyncKey,
+    kind: SyncKind,
+    source: String,
+    source_name: String,
+    /// The module the source comes from, whose pane can hold settings the source uses.
+    module: Option<String>,
+    project: factory_module_api::issues::IssueProject,
+    filters: Vec<IssueFilterClause>,
+}
+
+/// Reserve this source on the UI thread before starting its worker.
+fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
+    let project_name = key.project.as_str();
     let from_settings = kind == SyncKind::TestAndSync;
     let quiet = kind == SyncKind::Check;
     let mut background_job: Option<SyncJob> = None;
@@ -185,7 +252,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                                     "work_queue.check.skipped project={project_name:?} why={msg:?}"
                                 );
                                 // It's tried again at the next check, not at once.
-                                note_sync_ended(project_name);
+                                note_sync_ended(&key);
                                 return;
                             }
                             shell.status_message = Some(msg.clone());
@@ -219,7 +286,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                             return;
                         }
 
-                        if queues.syncing.contains(project_name) {
+                        if queues.syncing.contains(&key) {
                             return;
                         }
 
@@ -239,7 +306,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                             return;
                         }
 
-                        let Some(connection) = settings.sources.first() else {
+                        let Some(connection) = settings.sources.get(&key.source) else {
                             fail(shell, settings_state, "Configure a source before syncing.".to_owned());
                             return;
                         };
@@ -267,7 +334,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                             return;
                         };
 
-                        queues.syncing.insert(settings.project_name.clone());
+                        queues.syncing.insert(key.clone());
                         if !quiet {
                             settings_state.project_settings_error = None;
                             let syncing_msg =
@@ -280,8 +347,8 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
 
                         background_job = Some(SyncJob {
                             filters: settings.intakes.listing_filters(&source_id, factory_types::WorkKind::Issue),
-                            project_name: settings.project_name,
-                            source_id,
+                            key: key.clone(),
+                            kind,
                             source,
                             source_name,
                             module,
@@ -293,18 +360,23 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
         })
     });
 
-    let Some(SyncJob {
-        project_name,
-        source_id,
+    background_job
+}
+
+fn launch_sync(job: SyncJob) {
+    let SyncJob {
+        key,
+        kind,
         source,
         source_name,
         module,
         project,
         filters,
-    }) = background_job
-    else {
-        return;
-    };
+    } = job;
+    let project_name = key.project.clone();
+    let source_id = key.source.clone();
+    let from_settings = kind == SyncKind::TestAndSync;
+    let quiet = kind == SyncKind::Check;
     log::info!(
         target: "bruk::work_queue",
         "work_queue.sync.start project={project_name:?} source={source} kind={kind:?}"
@@ -342,7 +414,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                     shell().update(|shell| {
                         queues().update(|queues| {
                             project_settings().update(|settings_state| {
-                                queues.syncing.remove(&project_name);
+                                queues.syncing.remove(&key);
                                 if core.demo_mode {
                                     return;
                                 }
@@ -350,7 +422,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                                 let Some(settings) = settings_state.project_settings.get_mut(&project_name) else {
                                     return;
                                 };
-                                if !settings.sources.first().is_some_and(|s| s.id == source_id && s.module_source_id == source) {
+                                if !settings.sources.get(&source_id).is_some_and(|s| s.module_source_id == source) {
                                     return;
                                 }
                                 // A listing narrowed by old filters cannot prove a new server-only
@@ -474,11 +546,59 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                 })
             });
             // The next check comes an interval after this sync, however it went.
-            note_sync_ended(&project_name);
+            note_sync_ended(&key);
 
             for key in auto_started_issues {
                 start_queue_item_run(&project_name, &key, false);
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::update_app_state;
+    use crate::tests::state_for;
+    use factory_storage::ProjectDatabase;
+    use nsh_core::element::Runtime;
+    use tempfile::TempDir;
+    #[test]
+    fn manual_sync_launches_idle_sources_while_a_source_test_is_pending() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let project = db
+            .register_project("web", temp.path().join("web"), "main", "")
+            .unwrap();
+        let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
+        let repo = settings.sources.first().unwrap().id.clone();
+        let board = factory_types::ProjectSourceId::new("custom-board");
+        settings
+            .sources
+            .add(factory_config::ProjectSource::new(
+                board.clone(),
+                "itsaplan",
+            ))
+            .unwrap();
+        db.save_project_settings(project.id, &settings).unwrap();
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let state = state_for(&path);
+        update_app_state(|s| s.set(state));
+
+        let key = SyncKey::new("web", &board);
+        let test = prepare_sync(key.clone(), SyncKind::TestAndSync).unwrap();
+        assert_eq!(test.source, "itsaplan");
+        assert!(crate::project_issue_source_syncing(&board));
+        assert!(!crate::project_issue_source_syncing(&repo));
+        assert!(!crate::all_issue_sources_syncing());
+        let jobs = prepare_project_sync("web");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].key.source, repo);
+        assert!(crate::all_issue_sources_syncing());
+        assert!(prepare_project_sync("web").is_empty());
+        assert!(prepare_sync(key.clone(), SyncKind::Check).is_none());
+        assert!(prepare_sync(key, SyncKind::TestAndSync).is_none());
+    }
 }

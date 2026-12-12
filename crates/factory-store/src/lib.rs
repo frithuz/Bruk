@@ -309,8 +309,9 @@ pub use updater::{
 pub use work_queue::checks::watch_issue_checks;
 pub use work_queue::source::{sync_work_queue, test_and_sync_project_issue_source};
 pub use work_queue::{
-    active_work_queue, approve_work_queue_review, has_queued_work_issues, intake_workflow_problem,
-    open_work_queue_issue_url, queue_unmatched_work_issue, reassign_work_queue_workflow,
+    active_work_queue, all_issue_sources_syncing, approve_work_queue_review,
+    has_queued_work_issues, intake_workflow_problem, open_work_queue_issue_url,
+    project_issue_source_syncing, queue_unmatched_work_issue, reassign_work_queue_workflow,
     request_changes_work_queue_review, requeue_work_queue_issue, resume_queued_work_for_project,
     resume_work_queue_issue, select_work_queue_issue, selected_work_queue_issue,
     set_work_queue_view_mode, skip_work_queue_issue, start_next_queued_issue,

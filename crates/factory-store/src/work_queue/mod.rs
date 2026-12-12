@@ -22,7 +22,7 @@ use crate::runs::registry::runner_registry;
 use crate::runs::spawn::{RunInputs, spawn_real_workflow_run};
 use crate::shell::{ActiveView, set_status_message, shell};
 use crate::state::{Core, PathLookup, core};
-use crate::work_queue::source::{SyncKind, spawn_working_label_update, sync_project_issues};
+use crate::work_queue::source::{SyncKey, spawn_working_label_update, sync_project_issues};
 use crate::workflows_overview::workflows;
 
 /// The work queue of each project, and the Work Queue page's controls.
@@ -33,8 +33,8 @@ pub(crate) struct Queues {
     pub(crate) work_queue_selected_issue: Option<WorkKey>,
     pub(crate) work_queue_inspector_visible: bool,
     pub(crate) work_queue_unmatched_expanded: bool,
-    /// The projects one of whose syncs runs, by name: a project's syncs never overlap.
-    pub(crate) syncing: BTreeSet<String>,
+    /// Manual syncs, tests and periodic checks share one slot per project source.
+    pub(crate) syncing: BTreeSet<SyncKey>,
 }
 
 /// The signal that holds [`Queues`]: what reads it draws again when it changes, and only then.
@@ -172,8 +172,37 @@ pub fn work_queue_unmatched_expanded() -> bool {
 pub fn work_queue_syncing() -> bool {
     core().with(|core| {
         let project = core.selected_project_name();
-        queues().with(|s| s.syncing.contains(&project))
+        queues().with(|s| s.syncing.iter().any(|key| key.project == project))
     })
+}
+
+/// A manual sync can still start while another source is busy.
+pub fn all_issue_sources_syncing() -> bool {
+    let settings = crate::project_settings::active_project_settings();
+    let mut enabled = settings
+        .sources
+        .iter()
+        .filter(|source| source_available(source));
+    queues().with(|queues| {
+        let mut busy = enabled.by_ref().map(|source| {
+            queues
+                .syncing
+                .contains(&SyncKey::new(&settings.project_name, &source.id))
+        });
+        busy.next() == Some(true) && busy.all(|running| running)
+    })
+}
+
+pub(crate) fn source_available(source: &factory_config::ProjectSource) -> bool {
+    crate::issue_sources::issue_source_unavailable(&factory_types::IssueSourceKind::Module(
+        source.module_source_id.clone(),
+    ))
+    .is_none()
+}
+
+pub fn project_issue_source_syncing(id: &factory_types::ProjectSourceId) -> bool {
+    let project = core().with(|core| core.selected_project_name());
+    queues().with(|queues| queues.syncing.contains(&SyncKey::new(&project, id)))
 }
 
 /// When the selected project's queued issue starts, as its inspector says it (BRUK-141): when you
@@ -745,7 +774,7 @@ pub fn resume_queued_work_for_project(project_id: ProjectId) {
         && let Some(project_name) =
             core().with_untracked(|core| core.factory.project(project_id).map(|p| p.name.clone()))
     {
-        sync_project_issues(&project_name, SyncKind::Sync);
+        sync_project_issues(&project_name);
     }
 }
 

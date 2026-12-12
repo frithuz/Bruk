@@ -505,7 +505,10 @@ fn source_status_card(complete: bool) -> impl IntoElement {
     let status_text = settings.source_status_text();
     let status_ok = status_text.starts_with("Connected");
     let status_err = status_text.starts_with("Sync error");
-    let syncing = store::work_queue_syncing();
+    let source_id = settings.sources.first().map(|source| source.id.clone());
+    let syncing = source_id
+        .as_ref()
+        .is_some_and(store::project_issue_source_syncing);
 
     view()
         .rounded(px(10.0))
@@ -556,8 +559,12 @@ fn source_status_card(complete: bool) -> impl IntoElement {
             button()
                 .test_id("ps-source-sync-btn")
                 .accessibility_label(if syncing { "Syncing…" } else { "Test & Sync" })
-                .disabled(syncing || !complete)
-                .on_press(store::test_and_sync_project_issue_source)
+                .disabled(syncing || !complete || source_id.is_none())
+                .on_press(move || {
+                    if let Some(id) = &source_id {
+                        store::test_and_sync_project_issue_source(id);
+                    }
+                })
                 .px(px(12.0))
                 .py(px(5.5))
                 .rounded(px(7.0))
