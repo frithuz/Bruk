@@ -33,7 +33,7 @@
     "cargo-nextest": "gh-release:nextest-rs/nextest@cargo-nextest-0.9.152",
     "git-cliff": "gh-release:orhun/git-cliff@2.14.2",
     "jq": "gh-release:jqlang/jq@jq-1.8.2",
-    "nsh": "gh-release:longbridge/nsh@0.8.1",
+    "nsh": "gh-release:longbridge/nsh@0.9.0",
     "sccache": "gh-release:mozilla/sccache@0.20.1",
     "zizmor": "gh-release:zizmorcore/zizmor@1.33.1"
   }

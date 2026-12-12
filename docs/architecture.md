@@ -43,13 +43,13 @@ Bruk › Licenses… shows them, and the binary prints them as text when started
 `<binary> license`, which every entry point checks for first, before the relay's flag (see below).
 
 Its build script (`build/`) lists the crates with cargo-about, from the crate the app is built
-from: `factory-desktop` under Cargo, and nsh's macOS runner (`.nsh/rust/rust-macos`) under
-`nsh run` and `nsh package`, which `scripts/nsh.sh` names in `BRUK_LICENSES_APP_MANIFEST`. The
-runner links `nsh-macos-app`, which `factory-desktop` doesn't. `factory-nsh-runners` can't stand
-in for it: it locks nsh's crates under `cfg(any())`, which cargo-about (and cargo-deny) never
-follow. The list leaves out dev-dependencies, Bruk's own crates and crates only other platforms
-use, and keeps build dependencies and proc macros, which err on the side of listing. Agents Bruk
-installs at run time aren't redistributed, so they aren't listed.
+from: `factory-desktop` under Cargo, and nsh's macOS runner (`rust-macos` in the workspace nsh
+writes in `.nsh`) under `nsh run` and `nsh package`, which `scripts/nsh.sh` names in
+`BRUK_LICENSES_APP_MANIFEST`. The runner links `nsh-macos-app`, which `factory-desktop` doesn't.
+`factory-nsh-runners` can't stand in for it: it locks nsh's crates under `cfg(any())`, which
+cargo-about (and cargo-deny) never follow. The list leaves out dev-dependencies, Bruk's own crates
+and crates only other platforms use, and keeps build dependencies and proc macros, which err on the
+side of listing. Agents Bruk installs at run time aren't redistributed, so they aren't listed.
 
 Where cargo-about can't read a crate's license files alone, and so would list the license's standard
 text, the build script lists the crate's files itself (`build/clarify.rs`, by their paths in the

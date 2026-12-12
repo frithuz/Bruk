@@ -15,8 +15,13 @@ GIT_CONFIG_NOSYSTEM = { value = "1", force = true }
 # (rust-lang/rust#164063, fixed in Rust 1.101.0). Until rust-toolchain.toml moves to 1.101.0, release
 # builds don't strip, and the packaging tasks and the release workflow strip the app's executable
 # with Xcode's strip instead (scripts/strip-macos-app.sh). Being in this file rather than in
-# Cargo.toml, this also covers the workspace nsh writes in .nsh/rust.
+# Cargo.toml, this also covers the workspaces nsh writes in .nsh, which package the app with a
+# profile of their own, runner, that turns stripping on.
 [profile.release]
+strip = false
+
+[profile.runner]
+inherits = "release"
 strip = false
 
 # >>> pnpm-managed cargo sources >>>

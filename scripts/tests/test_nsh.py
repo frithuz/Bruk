@@ -10,13 +10,23 @@ import unittest
 from support import SCRIPTS_DIR, TempDirTestCase
 
 # Stands in for nsh: prints its arguments, the crate whose dependencies the app lists with their
-# licenses, and the lockfile nsh's workspace starts from.
+# licenses, and the lockfile beside it, which nsh's workspace starts from.
 FAKE_NSH = """#!/usr/bin/env bash
 echo "args: $*"
 echo "licenses of: $BRUK_LICENSES_APP_MANIFEST"
-cat .nsh/rust/Cargo.lock
+cat "${BRUK_LICENSES_APP_MANIFEST%/rust-macos/Cargo.toml}/Cargo.lock"
 exit 7
 """
+
+# The workspace in .nsh that nsh builds the app through, by command.
+WORKSPACES = {
+    "package": "rust-describe",
+    "build": "rust-describe",
+    "check": "rust-describe",
+    "run": "rust",
+    "dev": "rust",
+    "test": "rust",
+}
 
 
 class NshTests(TempDirTestCase):
@@ -41,36 +51,45 @@ class NshTests(TempDirTestCase):
         )
 
     def test_starts_the_workspace_lockfile_from_cargo_lock(self) -> None:
-        proc = self.run_nsh("package", "--target", "macos")
-        self.assertIn("args: package --target macos", proc.stdout)
-        self.assertIn("# the app's lock", proc.stdout)
-        self.assertEqual(
-            (self.tmp / ".nsh" / "rust" / "Cargo.lock").read_text(encoding="utf-8"),
-            (self.tmp / "Cargo.lock").read_text(encoding="utf-8"),
-        )
+        for command, workspace in WORKSPACES.items():
+            with self.subTest(command=command):
+                shutil.rmtree(self.tmp / ".nsh", ignore_errors=True)
+                proc = self.run_nsh(command, "--target", "macos")
+                self.assertIn(f"args: {command} --target macos", proc.stdout)
+                self.assertIn("# the app's lock", proc.stdout)
+                self.assertEqual(
+                    (self.tmp / ".nsh" / workspace / "Cargo.lock").read_text(encoding="utf-8"),
+                    (self.tmp / "Cargo.lock").read_text(encoding="utf-8"),
+                )
 
     def test_replaces_a_lockfile_an_earlier_build_left(self) -> None:
-        stale = self.tmp / ".nsh" / "rust" / "Cargo.lock"
-        stale.parent.mkdir(parents=True)
-        stale.write_text("# locked to versions pnpm no longer vendors\n", encoding="utf-8")
-        proc = self.run_nsh("run")
-        self.assertNotIn("no longer vendors", proc.stdout)
-        self.assertIn("# the app's lock", stale.read_text(encoding="utf-8"))
+        for command, workspace in WORKSPACES.items():
+            with self.subTest(command=command):
+                stale = self.tmp / ".nsh" / workspace / "Cargo.lock"
+                stale.parent.mkdir(parents=True, exist_ok=True)
+                stale.write_text("# locked to versions pnpm no longer vendors\n", encoding="utf-8")
+                proc = self.run_nsh(command)
+                self.assertNotIn("no longer vendors", proc.stdout)
+                self.assertIn("# the app's lock", stale.read_text(encoding="utf-8"))
 
     def test_drops_the_crates_pnpm_vendored_for_an_earlier_lockfile(self) -> None:
-        vendored = self.tmp / ".nsh" / "rust" / ".pnpm" / "crates"
-        vendored.mkdir(parents=True)
-        (vendored / "config.toml").write_text("# the crates of an old lockfile\n", encoding="utf-8")
-        generated = self.tmp / ".nsh" / "rust" / "Cargo.toml"
-        generated.write_text("[workspace]\n", encoding="utf-8")
-        self.run_nsh("package", "--target", "macos")
-        self.assertFalse(vendored.parent.exists())
-        self.assertTrue(generated.exists())
+        for command, workspace in WORKSPACES.items():
+            with self.subTest(command=command):
+                vendored = self.tmp / ".nsh" / workspace / ".pnpm" / "crates"
+                vendored.mkdir(parents=True)
+                (vendored / "config.toml").write_text("# an old lockfile's crates\n", encoding="utf-8")
+                generated = self.tmp / ".nsh" / workspace / "Cargo.toml"
+                generated.write_text("[workspace]\n", encoding="utf-8")
+                self.run_nsh(command, "--target", "macos")
+                self.assertFalse(vendored.parent.exists())
+                self.assertTrue(generated.exists())
 
     def test_lists_the_licenses_of_the_crate_nsh_builds_the_macos_app_through(self) -> None:
-        proc = self.run_nsh("package", "--target", "macos")
-        manifest = self.tmp / ".nsh" / "rust" / "rust-macos" / "Cargo.toml"
-        self.assertIn(f"licenses of: {manifest}", proc.stdout)
+        for command, workspace in WORKSPACES.items():
+            with self.subTest(command=command):
+                proc = self.run_nsh(command, "--target", "macos")
+                manifest = self.tmp / ".nsh" / workspace / "rust-macos" / "Cargo.toml"
+                self.assertIn(f"licenses of: {manifest}", proc.stdout)
 
     def test_exits_with_nsh_status(self) -> None:
         self.assertEqual(self.run_nsh("package").returncode, 7)

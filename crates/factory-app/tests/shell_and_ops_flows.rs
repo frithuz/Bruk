@@ -396,6 +396,37 @@ fn preferences_opens_centred_on_the_main_window_and_escape_closes_it() {
     assert!(app.window_state("preferences").unwrap().is_none());
 }
 
+/// Escape closes what's in front: an open calendar before Preferences, whose draft stays, and then
+/// Preferences at once, from a field being typed in too rather than only leaving the field.
+#[test]
+fn escape_closes_a_calendar_before_preferences_and_preferences_from_a_field() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-secrets").unwrap();
+    app.press("id:prefs-tab-secrets").unwrap();
+    app.wait_for("id:prefs-secrets-add-app-btn").unwrap();
+    app.press("id:prefs-secrets-add-app-btn").unwrap();
+    app.wait_for("id:prefs-secrets-app-name-input").unwrap();
+    app.type_text("id:prefs-secrets-app-name-input", "DRAFT")
+        .unwrap();
+
+    app.press("id:prefs-secrets-app-expiry").unwrap();
+    app.wait_for("label:Next month").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("label:Next month", std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(app.window_state("preferences").unwrap().is_some());
+    let name = app.screen().input_text("id:prefs-secrets-app-name-input");
+    assert_eq!(name.unwrap(), Some("DRAFT"));
+
+    // Typing puts the focus in the field.
+    app.type_text("id:prefs-secrets-app-name-input", "_TOKEN")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    assert!(app.window_state("preferences").unwrap().is_none());
+}
+
 /// Clicking Bruk in the Dock, and what opens a page of the main window from another one, bring the
 /// main window forward. nsh does neither by itself.
 #[test]

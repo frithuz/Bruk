@@ -40,11 +40,12 @@
   `.pnpm/crates/config.toml`, which keeps Cargo to the vendored crates, aside while `pnpm exec cargo
   metadata` locks the new ones, put it back and run `pnpm install` again. `pnpm update` on the nsh
   crates alone can leave two versions of nsh locked. nsh builds the app through a workspace it
-  writes in `.nsh/rust`, which needs crates the app doesn't, for nsh's hosts on every platform.
-  Cargo takes every crate in this repository from the ones pnpm vendors, so `factory-nsh-runners`
-  locks those too, and the tasks start `.nsh/rust/Cargo.lock` from `Cargo.lock` (`scripts/nsh.sh`).
-  After moving nsh to another version, `pnpm exec bash scripts/sync-nsh-runners.sh` rewrites that
-  crate from what nsh wrote.
+  writes, in `.nsh/rust-describe` to package it and in `.nsh/rust` to run it, which needs crates the
+  app doesn't, for nsh's hosts on every platform. Cargo takes every crate in this repository from the
+  ones pnpm vendors, so `factory-nsh-runners` locks those too, and the tasks start the workspace's
+  `Cargo.lock` from the repository's (`scripts/nsh.sh`). After moving nsh to another version, run
+  `pnpm package` so nsh writes its workspace, then `pnpm exec bash scripts/sync-nsh-runners.sh`, which
+  rewrites that crate from it.
 - Python 3, for the other CI and release scripts and their tests.
 
 The project's tasks are the scripts in `package.json`, which pnpm runs with the toolchain and the
@@ -72,7 +73,7 @@ Cargo's release profile strips debug info, which rustc does on macOS with the to
 `rust-objcopy`. Rust 1.100's can't load `libLLVM.dylib`
 ([rust-lang/rust#164063](https://github.com/rust-lang/rust/issues/164063), fixed in Rust 1.101.0),
 so rustc would only warn and leave the debug info in. Until `rust-toolchain.toml` moves to 1.101.0,
-`.cargo/config.toml` turns that stripping off, for nsh's workspace in `.nsh/rust` too. The
+`.cargo/config.toml` turns that stripping off, for the profile nsh packages the app with too. The
 packaging tasks and the release workflow strip the app's executable with Xcode's `strip` instead,
 before it's signed, and fail if it still has debug map entries (`scripts/strip-macos-app.sh`).
 After the move, drop that setting.

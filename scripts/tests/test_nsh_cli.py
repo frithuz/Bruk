@@ -42,7 +42,7 @@ if [ "$1" = --version ]; then
   exit 0
 fi
 echo "args: $*"
-cat .nsh/rust/Cargo.lock
+cat .nsh/rust-describe/Cargo.lock
 """
 
 
@@ -90,7 +90,8 @@ class NshCliTests(TempDirTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("args: package --target macos", proc.stdout)
         self.assertEqual(
-            (self.tmp / ".nsh" / "rust" / "Cargo.lock").read_text(encoding="utf-8"), CARGO_LOCK
+            (self.tmp / ".nsh" / "rust-describe" / "Cargo.lock").read_text(encoding="utf-8"),
+            CARGO_LOCK,
         )
 
     def test_refuses_when_package_json_and_cargo_lock_disagree(self) -> None:

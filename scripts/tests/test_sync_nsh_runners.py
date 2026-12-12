@@ -20,7 +20,7 @@ REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # Stands in for cargo: answers `cargo metadata` for nsh's workspace with metadata.json beside it.
 FAKE_CARGO = """#!/usr/bin/env bash
 case "$*" in
-  "metadata --no-deps --format-version 1 --manifest-path "*/.nsh/rust/Cargo.toml) ;;
+  "metadata --no-deps --format-version 1 --manifest-path "*/.nsh/rust-describe/Cargo.toml) ;;
   *) echo "unexpected: cargo $*" >&2; exit 9 ;;
 esac
 cat "$(dirname "$0")/metadata.json"
@@ -55,8 +55,8 @@ class SyncNshRunnersTests(TempDirTestCase):
         (self.tmp / "scripts").mkdir()
         shutil.copy2(SCRIPTS_DIR / "sync-nsh-runners.sh", self.tmp / "scripts")
         (self.tmp / "crates" / "factory-nsh-runners").mkdir(parents=True)
-        (self.tmp / ".nsh" / "rust").mkdir(parents=True)
-        (self.tmp / ".nsh" / "rust" / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+        (self.tmp / ".nsh" / "rust-describe").mkdir(parents=True)
+        (self.tmp / ".nsh" / "rust-describe" / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
         self.cargo = self.tmp / "fake-cargo"
         self.cargo.write_text(FAKE_CARGO, encoding="utf-8")
         self.cargo.chmod(self.cargo.stat().st_mode | stat.S_IXUSR)

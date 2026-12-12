@@ -407,7 +407,7 @@ fn covered_detail(
     about: &'static str,
     notices: &'static [Notice],
 ) -> AnyElement {
-    virtual_list(notices.len(), move |at| {
+    list(notices.len(), move |at| {
         view().px(px(22.0)).pb(px(14.0)).child(dynamic(move || {
             let notice = &notices[at.index().min(notices.len().saturating_sub(1))];
             license_card(
@@ -467,7 +467,7 @@ fn crates_detail(group: &'static LicenseGroup) -> AnyElement {
             crates_label(group.crates)
         ),
     };
-    virtual_list(texts.len(), move |at| {
+    list(texts.len(), move |at| {
         view().px(px(22.0)).pb(px(14.0)).child(dynamic(move || {
             let text: &'static LicenseText = &texts[at.index().min(texts.len() - 1)];
             let crates: Vec<String> = text.used_by.iter().map(ToString::to_string).collect();
