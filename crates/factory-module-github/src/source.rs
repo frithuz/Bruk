@@ -16,7 +16,7 @@ use factory_module_api::{
 use crate::{
     MAX_SYNCED_ISSUES, SOURCE_ID,
     connection::{Connection, Status},
-    parse::{IssuePages, parse_issue_page, parse_search_page},
+    parse::{IssuePages, parse_issue_page, parse_pull_request_page, parse_search_page},
     qualifiers::{filter_qualifiers, search_query},
     repo::{normalize_repo_slug, parse_repo_slug},
     settings,
@@ -146,7 +146,7 @@ impl IssueSourceProvider for GitHubIssues {
         let fetched = if server_filtered {
             search_open_issues(ctx, &connection, &repo, &query, cancel)
         } else {
-            list_open_issues(ctx, &connection, &repo, cancel)
+            list_open_work(ctx, &connection, &repo, WorkKind::Issue, cancel)
         };
         let (issues, complete) = fetched.inspect_err(|err| {
             ctx.log().log(
@@ -166,6 +166,20 @@ impl IssueSourceProvider for GitHubIssues {
         Ok(IssueList::new(repo, issues)
             .with_server_filtered(server_filtered)
             .with_complete(complete))
+    }
+
+    fn list_pull_requests(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        _filters: &[IssueFilterClause],
+        cancel: &CancelToken,
+    ) -> Result<IssueList, ModuleError> {
+        let repo = repo_of(project)?;
+        let connection = Connection::open(ctx, project)?;
+        let (pulls, complete) =
+            list_open_work(ctx, &connection, &repo, WorkKind::PullRequest, cancel)?;
+        Ok(IssueList::new(repo, pulls).with_complete(complete))
     }
 
     fn comment_on_issue(
@@ -255,15 +269,20 @@ impl IssueSourceProvider for GitHubIssues {
     }
 }
 
-/// Lists `repo`'s open issues, oldest first, so issues opened while the pages are read land
+/// Lists open work oldest first, so items opened while the pages are read land
 /// after them. The list is complete when a page comes back short.
-fn list_open_issues(
+fn list_open_work(
     ctx: &ModuleContext,
     connection: &Connection,
     repo: &str,
+    kind: WorkKind,
     cancel: &CancelToken,
 ) -> Result<(Vec<factory_module_api::issues::Issue>, bool), ModuleError> {
-    let endpoint = format!("repos/{repo}/issues");
+    let resource = match kind {
+        WorkKind::Issue => "issues",
+        WorkKind::PullRequest => "pulls",
+    };
+    let endpoint = format!("repos/{repo}/{resource}");
     let mut pages = IssuePages::default();
     for page in 1..=MAX_SYNCED_ISSUES / ISSUES_PER_PAGE {
         let body = connection.get(
@@ -278,14 +297,13 @@ fn list_open_issues(
             ],
             cancel,
         )?;
-        let raw: Vec<serde_json::Value> = serde_json::from_str(&body)
-            .map_err(|err| ModuleError::other(format!("Failed to parse GitHub's answer: {err}")))?;
-        let last_page = raw.len() < ISSUES_PER_PAGE;
-        pages.add(
-            repo,
-            parse_issue_page(repo, &body).map_err(ModuleError::other)?,
-        );
-        if last_page {
+        let (count, items) = match kind {
+            WorkKind::Issue => parse_issue_page(repo, &body),
+            WorkKind::PullRequest => parse_pull_request_page(repo, &body),
+        }
+        .map_err(ModuleError::other)?;
+        pages.extend(items);
+        if count < ISSUES_PER_PAGE {
             return Ok((pages.issues, true));
         }
     }

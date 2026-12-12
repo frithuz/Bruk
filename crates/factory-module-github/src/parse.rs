@@ -252,25 +252,34 @@ pub(crate) struct IssuePages {
 
 impl IssuePages {
     pub(crate) fn add(&mut self, repo: &str, items: Vec<RawIssue>) {
-        for item in items {
-            if item.is_issue_of(repo) && self.seen.insert(item.number) {
-                self.issues.push(item.into_issue(repo, None));
-            }
-        }
+        self.extend(issues_of(repo, items));
+    }
+
+    pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Issue>) {
+        self.issues.extend(
+            items
+                .into_iter()
+                .filter(|item| self.seen.insert(item.number)),
+        );
     }
 }
 
-/// The issues in a JSON array from `/repos/{owner}/{repo}/issues`, leaving out pull requests and
-/// other repositories' issues.
-pub(crate) fn parse_issue_page(repo: &str, raw: &str) -> Result<Vec<RawIssue>, String> {
-    serde_json::from_str(raw)
-        .map_err(|err| format!("Failed to parse GitHub's answer: {err}"))
-        .map(|items: Vec<RawIssue>| {
-            items
-                .into_iter()
-                .filter(|item| item.is_issue_of(repo))
-                .collect()
-        })
+/// Count the full page before filtering so skipped rows cannot end pagination early.
+pub(crate) fn parse_issue_page(repo: &str, raw: &str) -> Result<(usize, Vec<Issue>), String> {
+    let items = parse_items(raw)?;
+    let count = items.len();
+    Ok((count, issues_of(repo, items).collect()))
+}
+
+fn issues_of(repo: &str, items: Vec<RawIssue>) -> impl Iterator<Item = Issue> {
+    items
+        .into_iter()
+        .filter(|item| item.is_issue_of(repo))
+        .map(|item| item.into_issue(repo, None))
+}
+
+fn parse_items(raw: &str) -> Result<Vec<RawIssue>, String> {
+    serde_json::from_str(raw).map_err(|err| format!("Failed to parse GitHub's answer: {err}"))
 }
 
 /// A page of GitHub's issue search.
@@ -279,18 +288,18 @@ pub(crate) fn parse_search_page(raw: &str) -> Result<RawSearchPage, String> {
 }
 
 /// Full pull requests from `/repos/{owner}/{repo}/pulls`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the upcoming pull request listing")
-)]
-pub(crate) fn parse_pull_request_page(repo: &str, raw: &str) -> Result<Vec<Issue>, String> {
-    let items: Vec<RawIssue> = serde_json::from_str(raw)
-        .map_err(|err| format!("Failed to parse GitHub's answer: {err}"))?;
-    items
+pub(crate) fn parse_pull_request_page(
+    repo: &str,
+    raw: &str,
+) -> Result<(usize, Vec<Issue>), String> {
+    let items = parse_items(raw)?;
+    let count = items.len();
+    let pulls = items
         .into_iter()
         .filter(|item| item.number < ISSUE_NUMBER_LIMIT)
         .map(|item| item.into_pull_request(repo))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok((count, pulls))
 }
 
 #[cfg(test)]
@@ -315,7 +324,7 @@ mod tests {
     #[test]
     fn reads_same_repository_and_fork_heads_from_the_project_remote() {
         let raw = json!([pull(7, REPO, false), pull(8, "sam/api", true)]).to_string();
-        let items = parse_pull_request_page(REPO, &raw).unwrap();
+        let (_, items) = parse_pull_request_page(REPO, &raw).unwrap();
         assert_eq!(items.len(), 2);
         for (item, number, draft) in [(&items[0], 7, false), (&items[1], 8, true)] {
             assert_eq!(item.number, number);
@@ -342,7 +351,7 @@ mod tests {
                 ))
             );
         }
-        assert!(parse_issue_page(REPO, &raw).unwrap().is_empty());
+        assert!(parse_issue_page(REPO, &raw).unwrap().1.is_empty());
     }
 
     #[test]
@@ -354,7 +363,7 @@ mod tests {
         let mut detail = closed.clone();
         detail["merged"] = json!(true);
         let raw = json!([closed, merged, detail]).to_string();
-        let items = parse_pull_request_page(REPO, &raw).unwrap();
+        let (_, items) = parse_pull_request_page(REPO, &raw).unwrap();
         assert_eq!(
             items[0].tracker_state,
             Some(TrackerState::new("closed", "Closed", true))

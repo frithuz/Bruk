@@ -9,7 +9,8 @@ use std::{
 use factory_module_api::{
     CancelToken, Module, ModuleContext, ModuleError,
     issues::{
-        IssueFilterClause, IssueList, IssueProject, IssueSourceProvider, WorkTarget, standard,
+        IssueFilterClause, IssueList, IssueProject, IssueSourceProvider, PullRequest, WorkTarget,
+        standard,
     },
     services::{HttpMethod, ProcessOutput, ProcessSpec},
     settings::SettingsMap,
@@ -384,6 +385,101 @@ fn lists_every_page_of_open_issues_and_stops_at_the_limit() {
     let capped = f.list(&cli_project(), &[]).unwrap();
     assert_eq!(capped.issues.len(), MAX_SYNCED_ISSUES);
     assert!(!capped.complete, "every page was full, so more may follow");
+}
+
+fn rest_pull(number: u32) -> serde_json::Value {
+    json!({
+        "number": number,
+        "state": "open",
+        "user": {"login": "sam"},
+        "author_association": "MEMBER",
+        "draft": true,
+        "head": {"ref": "docs/readme", "sha": "0123456789abcdef0123456789abcdef01234567", "repo": {"full_name": "sam/api"}},
+        "base": {"ref": "main", "repo": {"full_name": "acme/api"}}
+    })
+}
+
+#[test]
+fn lists_fork_pull_requests_with_trust_from_the_author_alone() {
+    let f = Fixture::new();
+    f.host.secrets().insert_picked("secret-7", "ghp_test_0123");
+    let mut member = rest_pull(7);
+    member["comments"] = json!([{"user": {"login": "guest"}, "author_association": "NONE"}]);
+    let mut outside = rest_pull(8);
+    outside["user"] = json!({"login": "guest"});
+    outside["head"]["repo"]["full_name"] = json!("guest/api");
+    outside["author_association"] = json!("CONTRIBUTOR");
+    outside["comments"] = json!([
+        {"user": {"login": "guest"}, "author_association": "NONE"},
+        {"user": {"login": "maintainer"}, "author_association": "OWNER"}
+    ]);
+    f.host.http().respond(
+        api("repos/acme/api/pulls?state=open&sort=created&direction=asc&per_page=100&page=1"),
+        HttpFixture::json(&json!([member, outside])),
+    );
+    let list = f
+        .source()
+        .list_pull_requests(&f.ctx(), &token_project(), &[], &CancelToken::new())
+        .unwrap();
+    assert_eq!(list.source_label, "acme/api");
+    assert!(list.complete);
+    assert!(!list.server_filtered);
+    assert_eq!(list.issues.len(), 2);
+    assert!(list.issues[0].author_trusted);
+    let pull = &list.issues[1];
+    assert_eq!(pull.author.as_deref(), Some("guest"));
+    assert!(!pull.author_trusted);
+    assert_eq!(pull.comments_count, 2);
+    assert_eq!(
+        pull.pull_request,
+        Some(PullRequest::new(
+            "docs/readme",
+            "main",
+            "0123456789abcdef0123456789abcdef01234567",
+            true,
+            "refs/pull/8/head"
+        ))
+    );
+}
+
+#[test]
+fn lists_open_pulls_oldest_first_and_marks_the_limit_incomplete() {
+    let f = Fixture::new();
+    let endpoint = "repos/acme/api/pulls";
+    let list = || {
+        f.source()
+            .list_pull_requests(&f.ctx(), &cli_project(), &[], &CancelToken::new())
+            .unwrap()
+    };
+    let mut first: Vec<_> = (1..=100).map(rest_pull).collect();
+    first[0] = rest_pull(factory_module_api::issues::ISSUE_NUMBER_LIMIT);
+    f.page(endpoint, 1, json!(first));
+    f.page(endpoint, 2, json!([rest_pull(100), rest_pull(101)]));
+    let pulls = list();
+    assert!(pulls.complete);
+    assert_eq!(
+        pulls
+            .issues
+            .iter()
+            .map(|pull| pull.number)
+            .collect::<Vec<_>>(),
+        (2..=101).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        f.gh_args()[0],
+        "api --method GET repos/acme/api/pulls -f state=open -f sort=created -f direction=asc -f per_page=100 -f page=1"
+    );
+
+    for page in 1..=MAX_SYNCED_ISSUES / ISSUES_PER_PAGE {
+        let first = ((page - 1) * ISSUES_PER_PAGE) as u32 + 1;
+        let items = (first..first + ISSUES_PER_PAGE as u32)
+            .map(rest_pull)
+            .collect();
+        f.page(endpoint, page, serde_json::Value::Array(items));
+    }
+    let capped = list();
+    assert_eq!(capped.issues.len(), MAX_SYNCED_ISSUES);
+    assert!(!capped.complete);
 }
 
 #[test]

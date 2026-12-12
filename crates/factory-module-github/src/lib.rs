@@ -14,7 +14,8 @@
 //! Syncing lists the repository's open issues, oldest first, or searches them when the project
 //! has intake filters (GitHub's issue search applies every filter, its own qualifiers included),
 //! reading up to [`MAX_SYNCED_ISSUES`]; pull requests and other repositories' issues are left
-//! out. An issue's author is trusted when GitHub says they're the repository's owner, a member
+//! out. Open pull requests are listed separately with the same ordering and limit. In either
+//! list the author is trusted when GitHub says they're the repository's owner, a member
 //! of the organization that owns it, or a collaborator ([`TRUSTED_AUTHOR_ASSOCIATIONS`]).
 //!
 //! Everything goes through `factory-module-api`, as a module from outside Bruk would: `gh` runs
