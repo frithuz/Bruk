@@ -60,7 +60,11 @@ fi
 if [ -n "$SIGN_IDENTITY" ]; then
   codesign --force --sign "$SIGN_IDENTITY" --identifier dev.frithuz.bruk --timestamp=none "$APP_BUNDLE"
 else
-  echo "note: no signing identity configured (set BRUK_DEV_SIGN_IDENTITY or run \`pnpm macos:setup-dev-cert\`); signing ad hoc" >&2
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    echo "note: signing ad hoc for now; the release workflow signs the app with its Developer ID in a later step" >&2
+  else
+    echo "note: no signing identity configured (set BRUK_DEV_SIGN_IDENTITY or run \`pnpm macos:setup-dev-cert\`); signing ad hoc" >&2
+  fi
   codesign --force --sign - --identifier dev.frithuz.bruk --timestamp=none "$APP_BUNDLE"
 fi
 echo "Compiled $ICON_BUNDLE into $RESOURCES_DIR/Assets.car (CFBundleIconName=$ICON_NAME)"

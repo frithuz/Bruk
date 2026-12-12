@@ -192,7 +192,9 @@ jobs:
       needs.check-release.outputs.should_release == 'true'
     runs-on: macos-26
     environment: Mac App Signing
-    timeout-minutes: 45
+    # nsh packages the app with full link-time optimization, which took the package step 45 minutes
+    # on nsh 0.8.1. Signing and notarizing come after it.
+    timeout-minutes: 90
     permissions:
       contents: read
     outputs:
