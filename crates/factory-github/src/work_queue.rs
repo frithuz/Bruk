@@ -2119,6 +2119,30 @@ impl ProjectWorkQueue {
         issue_reference(key.number, display_key)
     }
 
+    /// Drop pending work even for kinds without an enabled intake. Keep run history.
+    pub fn remove_source_work(&mut self, source_id: &ProjectSourceId) {
+        let original_count = self.items.len();
+        self.sync_backlog
+            .retain(|item| &item.work_key.source_id != source_id);
+        for kind in [WorkKind::Issue, WorkKind::PullRequest] {
+            self.clear_waiting_work(ListingScope { source_id, kind });
+        }
+        if self.items.len() != original_count {
+            self.refresh_ready_labels();
+        }
+    }
+
+    fn clear_waiting_work(&mut self, scope: ListingScope<'_>) {
+        self.items.retain(|item| {
+            item.stage != WorkQueueStage::ReadyForAgents || !scope.contains(&item.work_key)
+        });
+        self.unmatched_issues
+            .retain(|issue| !scope.contains(&issue.work_key));
+        self.manually_queued_work.retain(|key| !scope.contains(key));
+        self.skipped_work.retain(|key| !scope.contains(key));
+        self.forget_issues_out_of_sight(scope, &[]);
+    }
+
     /// Reconcile only pairs whose enabled intakes changed. A settings edit is
     /// not a fresh listing, so it cannot introduce work or retire run records.
     pub fn reconcile_intakes(&mut self, previous: &ProjectIntakes, current: &ProjectIntakes) {
@@ -2142,14 +2166,7 @@ impl ProjectWorkQueue {
         let original_count = self.items.len();
         for &(source_id, kind) in before.keys().filter(|pair| !after.contains_key(*pair)) {
             let scope = ListingScope { source_id, kind };
-            self.items.retain(|item| {
-                item.stage != WorkQueueStage::ReadyForAgents || !scope.contains(&item.work_key)
-            });
-            self.unmatched_issues
-                .retain(|issue| !scope.contains(&issue.work_key));
-            self.manually_queued_work.retain(|key| !scope.contains(key));
-            self.skipped_work.retain(|key| !scope.contains(key));
-            self.forget_issues_out_of_sight(scope, &[]);
+            self.clear_waiting_work(scope);
         }
 
         let mut kept = Vec::with_capacity(self.items.len());

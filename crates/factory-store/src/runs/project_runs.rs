@@ -256,21 +256,29 @@ pub(crate) fn live_and_held_runs(
     held: &HeldRuns,
     project_id: ProjectId,
 ) -> Vec<ProjectRun> {
+    try_live_and_held_runs(core, views, held, project_id).unwrap_or_default()
+}
+
+/// Destructive edits need to distinguish an unavailable registry from an empty one.
+pub(crate) fn try_live_and_held_runs(
+    core: &Core,
+    views: &RunViews,
+    held: &HeldRuns,
+    project_id: ProjectId,
+) -> Result<Vec<ProjectRun>, String> {
     if core.using_sample_projects {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut runs: Vec<ProjectRun> = runner_registry()
         .lock()
-        .map(|reg| {
-            reg.active_runs
-                .iter()
-                .filter(|(_, run)| {
-                    run.record.project_id == project_id && run.record.started_in(core.db.as_ref())
-                })
-                .map(|(run_id, run)| ProjectRun::live(run_id, &run.record, views))
-                .collect()
+        .map_err(|err| format!("Could not check active runs: {err}"))?
+        .active_runs
+        .iter()
+        .filter(|(_, run)| {
+            run.record.project_id == project_id && run.record.started_in(core.db.as_ref())
         })
-        .unwrap_or_default();
+        .map(|(run_id, run)| ProjectRun::live(run_id, &run.record, views))
+        .collect();
     let mut listed: BTreeSet<String> = runs.iter().map(|run| run.id.clone()).collect();
     for run in held
         .runs
@@ -285,7 +293,7 @@ pub(crate) fn live_and_held_runs(
         }
     }
     sort_newest_first(&mut runs);
-    runs
+    Ok(runs)
 }
 
 /// A step of the run the Workspace page inspects (BRUK-222).

@@ -14,7 +14,8 @@ use factory_secrets::{
     CredentialKind, InternalPurpose, SecretKind, SecretRecord, parse_expiry_date,
 };
 use factory_types::{
-    AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, current_unix_seconds,
+    AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, ProjectSourceId,
+    current_unix_seconds,
 };
 use nsh_core::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
@@ -320,42 +321,107 @@ impl Workflows {
 
 /// Save the entire ordered list only if all assigned workflows accept their intake's work.
 pub fn save_project_intakes(intakes: factory_types::ProjectIntakes) -> bool {
+    edit_project_routing("save intakes", |core, settings, queue| {
+        let issues = workflows().with_untracked(|workflows| {
+            workflows.intake_assignment_issues(core, &settings.project_name, &intakes, None)
+        });
+        if !issues.is_empty() {
+            return Err(issues.join(" "));
+        }
+        queue.reconcile_intakes(&settings.intakes, &intakes);
+        settings.intakes = intakes;
+        Ok(())
+    })
+}
+
+/// Runs that must finish or be stopped before disconnecting this source.
+pub fn project_source_blocking_runs(
+    source_id: &ProjectSourceId,
+) -> Result<Vec<crate::ProjectRun>, String> {
+    core().with(|core| blocking_runs(core, source_id))
+}
+
+fn blocking_runs(
+    core: &Core,
+    source_id: &ProjectSourceId,
+) -> Result<Vec<crate::ProjectRun>, String> {
+    let Some(id) = core.project_id_by_name(&core.selected_project_name()) else {
+        return Ok(Vec::new());
+    };
+    let mut runs = crate::runs::view::run_views().with(|views| {
+        crate::runs::hold::held_runs()
+            .with(|held| crate::runs::project_runs::try_live_and_held_runs(core, views, held, id))
+    })?;
+    runs.retain(|run| {
+        run.work_key
+            .as_ref()
+            .is_some_and(|key| &key.source_id == source_id)
+    });
+    Ok(runs)
+}
+
+/// Recheck at removal time, including manual runs that never entered the queue.
+pub fn remove_project_source(source_id: &ProjectSourceId) -> bool {
+    edit_project_routing("remove source", |core, settings, queue| {
+        let runs = blocking_runs(core, source_id)?;
+        if !runs.is_empty() {
+            let names = runs
+                .iter()
+                .map(|run| {
+                    let state = if run.kind == crate::ProjectRunKind::Held {
+                        "held"
+                    } else {
+                        "active"
+                    };
+                    format!("#{} {} ({state})", run.run_number, run.workflow_name)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!("Finish or stop these runs first: {names}."));
+        }
+        settings
+            .sources
+            .remove(source_id)
+            .ok_or_else(|| format!("Source '{}' is no longer configured.", source_id.as_str()))?;
+        settings.intakes.remove_for_source(source_id);
+        queue.remove_source_work(source_id);
+        Ok(())
+    })
+}
+
+/// Publish both edits only after their shared transaction succeeds.
+fn edit_project_routing(
+    action: &str,
+    edit: impl FnOnce(&Core, &mut ProjectSettings, &mut ProjectWorkQueue) -> Result<(), String>,
+) -> bool {
     let mut saved = false;
     batch(|| {
         core().with_untracked(|core| {
             let project = core.selected_project_name();
-            let issues = workflows().with_untracked(|workflows| {
-                workflows.intake_assignment_issues(core, &project, &intakes, None)
+            let mut settings = project_settings()
+                .with_untracked(|state| state.active_project_settings_clone(core));
+            let mut queue = queues().with_untracked(|queues| queues.queue_for_name(core, &project));
+            let result = edit(core, &mut settings, &mut queue).and_then(|()| {
+                if let (Some(db), Some(id)) = (&core.db, core.project_id_by_name(&project)) {
+                    db.lock()
+                        .map_err(|err| format!("Could not {action}: {err}"))?
+                        .save_project_settings_and_queue(id, &settings, &queue)
+                        .map_err(|err| format!("Could not {action}: {err}"))?;
+                }
+                Ok(())
             });
             project_settings().update(|state| {
                 state.project_settings_feedback = None;
-                if !issues.is_empty() {
-                    state.project_settings_error = Some(issues.join(" "));
-                    return;
-                }
-                state.project_settings_error = None;
-                let mut settings = state.active_project_settings_clone(core);
-                queues().update(|queues| {
-                    let mut queue = queues.queue_for_name(core, &project);
-                    queue.reconcile_intakes(&settings.intakes, &intakes);
-                    settings.intakes = intakes;
-                    if let (Some(db), Some(id)) = (&core.db, core.project_id_by_name(&project)) {
-                        let result = db.lock().map_err(|err| err.to_string()).and_then(|db| {
-                            db.save_project_settings_and_queue(id, &settings, &queue)
-                                .map_err(|err| err.to_string())
-                        });
-                        if let Err(err) = result {
-                            state.project_settings_error =
-                                Some(format!("Could not save intakes: {err}"));
-                            return;
-                        }
-                    }
+                state.project_settings_error = result.err();
+                if state.project_settings_error.is_none() {
                     state.project_settings.insert(project.clone(), settings);
-                    queues.work_queues.insert(project, queue);
-                    queues.sync_selected_issue_for_active_project(core);
+                    queues().update(|queues| {
+                        queues.work_queues.insert(project, queue);
+                        queues.sync_selected_issue_for_active_project(core);
+                    });
                     saved = true;
-                });
-            })
+                }
+            });
         })
     });
     saved

@@ -7140,3 +7140,169 @@ fn intake_edits_persist_routing_and_leave_run_history_alone() {
         [run]
     );
 }
+
+#[test]
+fn source_removal_reports_active_and_held_runs_until_they_end() {
+    use factory_types::{WorkKey, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let web = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let settings =
+        factory_config::ProjectSettings::empty("web", &web.root_path.display().to_string(), "main");
+    db.save_project_settings(web.id, &settings).unwrap();
+    let source = github_issue(1).source_id;
+    let mut held = ended_fix_run("source-held", &web, 1, RunExecutionState::Frozen, 10);
+    held.work_key = Some(WorkKey::new(source.clone(), WorkKind::PullRequest, 1));
+    db.save_workflow_run(&held).unwrap();
+    let mut record = held_before_plan();
+    record.work_key = held.work_key;
+    db.save_workflow_run_hold("source-held", Some(&record))
+        .unwrap();
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let state = state_for(&path);
+    let mut manual = going_fix_run(state.core.db.clone(), &web, 2, 20);
+    manual.record.work_key = Some(github_issue(2));
+    let mut queued = going_fix_run(state.core.db.clone(), &web, 3, 30);
+    queued.record.work_key = Some(github_issue(3));
+    let mut other = going_fix_run(state.core.db.clone(), &web, 4, 40);
+    other.record.work_key = Some(plan_issue(3));
+    update_app_state(|s| s.set(state));
+    {
+        let mut registry = runner_registry().lock().unwrap();
+        registry.register("source-manual".into(), manual, false);
+        registry.register("source-queued".into(), queued, true);
+        registry.register("source-other".into(), other, false);
+    }
+    let blockers = crate::project_source_blocking_runs(&source).unwrap();
+    let removed = crate::remove_project_source(&source);
+    {
+        let mut registry = runner_registry().lock().unwrap();
+        for id in ["source-manual", "source-queued", "source-other"] {
+            registry.active_runs.remove(id);
+            registry.queue_items.remove(id);
+        }
+    }
+    assert!(!removed);
+    assert_eq!(
+        blockers
+            .iter()
+            .map(|run| run.run_number)
+            .collect::<Vec<_>>(),
+        [3, 2, 1]
+    );
+    let error = crate::project_settings_error().unwrap();
+    for blocker in ["#1 Fix (held)", "#2 Fix (active)", "#3 Fix (active)"] {
+        assert!(error.contains(blocker), "{error}");
+    }
+    assert!(!crate::remove_project_source(&source));
+    assert_eq!(crate::active_project_settings().sources, settings.sources);
+    assert_eq!(
+        db.load_project_settings(web.id).unwrap().unwrap().sources,
+        settings.sources
+    );
+    // Reopen after the held run was cancelled. Its saved work key remains in history.
+    let mut stopped = ended_fix_run("source-held", &web, 1, RunExecutionState::Stopped, 10);
+    stopped.work_key = record.work_key.clone();
+    db.save_workflow_run(&stopped).unwrap();
+    db.save_workflow_run_hold("source-held", None).unwrap();
+    let state = state_for(&path);
+    update_app_state(|s| s.set(state));
+    assert!(crate::remove_project_source(&source));
+    assert!(crate::project_settings_error().is_none());
+    assert!(
+        db.load_project_settings(web.id)
+            .unwrap()
+            .unwrap()
+            .sources
+            .get(&source)
+            .is_none()
+    );
+    let history = db.list_workflow_runs_for_project(web.id).unwrap();
+    assert_eq!(history[0].status, RunExecutionState::Stopped);
+    assert_eq!(history[0].work_key, record.work_key);
+}
+
+#[test]
+fn source_removal_persists_only_its_own_pending_work_and_intake_changes() {
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList};
+    use factory_types::{ProjectIntake, ProjectIntakes, WorkKey, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let web = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty("web", &web.root_path.display().to_string(), "main");
+    let source = github_issue(1).source_id;
+    let other = factory_config::ProjectSource::new(plan_issue(1).source_id, "plan");
+    settings.sources.add(other.clone()).unwrap();
+    let keep = ProjectIntake::new("Plan", other.id.clone(), WorkKind::Issue);
+    let mut disabled = ProjectIntake::new("Reviews", source.clone(), WorkKind::PullRequest);
+    disabled.enabled = false;
+    settings.intakes = ProjectIntakes::try_from(vec![
+        ProjectIntake::new("Bugs", source.clone(), WorkKind::Issue),
+        keep.clone(),
+        disabled,
+    ])
+    .unwrap();
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.trusted_authors_only = false;
+    queue.intake_filters = vec![IssueFilterClause::label("bug")];
+    for (id, kind) in [
+        (&source, WorkKind::Issue),
+        (&source, WorkKind::PullRequest),
+        (&other.id, WorkKind::Issue),
+    ] {
+        queue.apply_issue_list(
+            id,
+            kind,
+            "Tracker",
+            &IssueList::new(
+                "web",
+                vec![
+                    Issue::new(1, "Ready", "").with_labels(["bug"]),
+                    Issue::new(2, "Unmatched", ""),
+                ],
+            ),
+        );
+    }
+    assert_eq!(queue.unmatched_issues.len(), 3);
+    let done = queue.work_item_mut(&github_issue(1)).unwrap();
+    done.stage = WorkQueueStage::DoneThisWeek;
+    done.run_number = Some(5);
+    let done = done.clone();
+    db.save_project_settings_and_queue(web.id, &settings, &queue)
+        .unwrap();
+    let mut run = ended_fix_run("source-done", &web, 5, RunExecutionState::Succeeded, 100);
+    run.work_key = Some(done.work_key.clone());
+    db.save_workflow_run(&run).unwrap();
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let state = state_for(&path);
+    update_app_state(|s| s.set(state));
+    let selected = WorkKey::new(source.clone(), WorkKind::PullRequest, 1);
+    crate::select_work_queue_issue(&selected);
+    assert!(crate::remove_project_source(&source));
+    assert_ne!(crate::selected_work_queue_issue(), Some(selected.clone()));
+    let settings = db.load_project_settings(web.id).unwrap().unwrap();
+    assert_eq!(settings.sources.iter().collect::<Vec<_>>(), [&other]);
+    assert_eq!(settings.intakes.iter().collect::<Vec<_>>(), [&keep]);
+    let queue = db.load_project_work_queue(web.id).unwrap().unwrap();
+    assert_eq!(queue.items.len(), 2);
+    assert_eq!(queue.work_item(&github_issue(1)), Some(&done));
+    assert!(queue.work_item(&plan_issue(1)).is_some());
+    assert!(queue.known_issue(&selected).is_none());
+    assert!(queue.known_issue(&github_issue(2)).is_none());
+    assert_eq!(queue.unmatched_issues.len(), 1);
+    assert_eq!(queue.unmatched_issues[0].work_key, plan_issue(2));
+    assert_eq!(db.list_workflow_runs_for_project(web.id).unwrap(), [run]);
+}

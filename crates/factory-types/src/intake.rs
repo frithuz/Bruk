@@ -215,6 +215,10 @@ impl ProjectIntakes {
         Ok(())
     }
 
+    pub fn remove_for_source(&mut self, source_id: &ProjectSourceId) {
+        self.0.retain(|row| &row.source_id != source_id);
+    }
+
     pub fn remove(&mut self, id: IntakeId) -> Result<ProjectIntake, IntakeError> {
         let index = self.index(id)?;
         Ok(self.0.remove(index))
