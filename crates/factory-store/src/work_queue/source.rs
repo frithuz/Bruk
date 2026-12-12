@@ -1,10 +1,12 @@
 //! Discovering work for each project source and enabled intake kind, and
 //! the label that marks an issue an agent is working on.
 
+use std::collections::BTreeSet;
+
 use factory_github::AGENT_WORKING_LABEL;
 use factory_module_api::{
     CancelToken,
-    issues::{IssueFilterClause, IssueList},
+    issues::{Issue, IssueFilterClause, IssueList, WorkTarget},
 };
 use factory_modules::{HOST_START_LIMIT, HostError, ModuleHostSlot};
 use factory_types::intake::IntakeListing;
@@ -20,7 +22,7 @@ use crate::runs::held_back::waiting_queue_workflows;
 use crate::shell::shell;
 use crate::state::core;
 use crate::work_queue::checks::note_sync_ended;
-use crate::work_queue::{queues, start_queue_item_run, take_matching_work};
+use crate::work_queue::{queues, start_queue_item_run, take_matching_work_where};
 use crate::workflows_overview::workflows;
 
 /// Waits for the module host in `slot`, then runs `work` with it: the answer, or why there is no
@@ -239,6 +241,7 @@ struct SyncJob {
     module: Option<String>,
     project: factory_module_api::issues::IssueProject,
     listings: Vec<Listing>,
+    known: BTreeSet<WorkKey>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -381,7 +384,11 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                             }
                         }
 
+                        let known = queues.work_queues.get(project_name)
+                            .map(|queue| queue.tracked_keys(&key.source))
+                            .unwrap_or_default();
                         background_job = Some(SyncJob {
+                            known,
                             listings,
                             key: key.clone(),
                             kind,
@@ -399,7 +406,50 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
     background_job
 }
 
-type ListingResult = (Listing, Result<IntakeListing, String>);
+struct VerifiedListing {
+    listing: IntakeListing,
+    errors: Vec<String>,
+}
+
+type ListingResult = (Listing, Result<VerifiedListing, String>);
+
+impl Listing {
+    fn read(
+        &self,
+        known: &BTreeSet<WorkKey>,
+        fetch: impl FnMut(&[IssueFilterClause]) -> Result<IssueList, String>,
+        mut lookup: impl FnMut(WorkTarget) -> Result<Option<Issue>, String>,
+    ) -> Result<VerifiedListing, String> {
+        let numbers = known
+            .iter()
+            .filter(|key| key.kind == self.kind && key.source_id == self.rows[0].source_id)
+            .map(|key| key.number);
+        let mut errors = Vec::new();
+        let listing = IntakeListing::read_with_known(&self.rows, fetch, numbers, |number| {
+            let target = WorkTarget {
+                kind: self.kind,
+                number,
+            };
+            match lookup(target) {
+                Ok(item) => item,
+                Err(error) => {
+                    errors.push(format!(
+                        "Could not verify {} #{number} — {error}",
+                        self.kind.as_str()
+                    ));
+                    None
+                }
+            }
+        })?;
+        Ok(VerifiedListing { listing, errors })
+    }
+}
+
+struct SyncOutcome {
+    updated: bool,
+    verified: BTreeSet<WorkKey>,
+    result: Result<String, String>,
+}
 
 /// Keep successful lists even if another kind failed. A disabled intake or a
 /// changed search makes only that pair's in-flight response obsolete.
@@ -409,7 +459,8 @@ fn apply_listings<'a>(
     source_id: &ProjectSourceId,
     source_name: &str,
     queue: impl FnOnce() -> &'a mut factory_github::ProjectWorkQueue,
-) -> Option<(bool, Result<String, String>)> {
+) -> Option<SyncOutcome> {
+    let mut verified = BTreeSet::new();
     let current = Listing::for_source(&settings.intakes, source_id);
     let mut errors = Vec::new();
     let mut summaries = Vec::new();
@@ -422,14 +473,21 @@ fn apply_listings<'a>(
                 .sources
                 .settings_mut(source_id)?
                 .apply_verification_success(now);
-            return Some((false, Ok(format!("Verified {source_name}"))));
+            return Some(SyncOutcome {
+                updated: false,
+                verified,
+                result: Ok(format!("Verified {source_name}")),
+            });
         }
         Ok(results) => {
             let mut lists = Vec::new();
             for (listing, result) in results {
                 if current.contains(&listing) {
                     match result {
-                        Ok(list) => lists.push((listing.kind, list)),
+                        Ok(verified) => {
+                            errors.extend(verified.errors);
+                            lists.push((listing.kind, verified.listing));
+                        }
                         Err(message) => errors.push(message),
                     }
                 }
@@ -438,6 +496,12 @@ fn apply_listings<'a>(
                 let queue = queue();
                 apply_project_settings_to_queue(settings, queue);
                 for (kind, list) in lists {
+                    verified.extend(
+                        list.list
+                            .issues
+                            .iter()
+                            .map(|issue| WorkKey::new(source_id.clone(), kind, issue.number)),
+                    );
                     let diff = queue.apply_intake_listing(source_id, kind, source_name, &list);
                     settings
                         .sources
@@ -454,16 +518,24 @@ fn apply_listings<'a>(
             .sources
             .settings_mut(source_id)?
             .apply_sync_error(&message);
-        return Some((!summaries.is_empty(), Err(message)));
+        return Some(SyncOutcome {
+            updated: !summaries.is_empty(),
+            verified,
+            result: Err(message),
+        });
     }
-    (!summaries.is_empty()).then(|| (true, Ok(summaries.join(" · "))))
+    (!summaries.is_empty()).then(|| SyncOutcome {
+        updated: true,
+        verified,
+        result: Ok(summaries.join(" · ")),
+    })
 }
 
 fn sync_summary(list: &IssueList, diff: &factory_github::work_queue::IntakeDiff) -> String {
     let partial = if list.complete {
         ""
     } else {
-        " · only part of the list was read, so nothing left Ready for agents"
+        " · only part of the list was read"
     };
     let newly = if diff.newly_queued.is_empty() {
         String::new()
@@ -485,6 +557,7 @@ fn launch_sync(job: SyncJob) {
         module,
         project,
         listings,
+        known,
     } = job;
     let project_name = key.project.clone();
     let source_id = key.source.clone();
@@ -531,9 +604,14 @@ fn launch_sync(job: SyncJob) {
                 Ok(listings
                     .into_iter()
                     .map(|listing| {
-                        let result = IntakeListing::read(&listing.rows, |filters| {
-                            fetch(listing.kind, filters).map_err(|err| host_error(&err))
-                        });
+                        let result = listing.read(
+                            &known,
+                            |filters| fetch(listing.kind, filters).map_err(|err| host_error(&err)),
+                            |target| {
+                                host.lookup_work(&source, &project, target, &cancel)
+                                    .map_err(|err| host_error(&err))
+                            },
+                        );
                         (listing, result)
                     })
                     .collect::<Vec<_>>())
@@ -559,7 +637,7 @@ fn launch_sync(job: SyncJob) {
                                 if !settings.sources.get(&source_id).is_some_and(|s| s.module_source_id == source) {
                                     return;
                                 }
-                                let Some((updated, result)) = apply_listings(
+                                let Some(SyncOutcome { updated, verified, result }) = apply_listings(
                                     result,
                                     settings,
                                     &source_id,
@@ -575,7 +653,8 @@ fn launch_sync(job: SyncJob) {
                                         let held = workflows().with_untracked(|workflows| {
                                             waiting_queue_workflows(core, settings_state, workflows, queue)
                                         });
-                                        auto_started_issues = take_matching_work(queue, &settings, &held, None);
+                                        // An unavailable lookup leaves the item in place, even when auto-start is on.
+                                        auto_started_issues = take_matching_work_where(queue, &settings, &held, |key| verified.contains(key));
                                     }
                                     if core.selected_project_name() == project_name {
                                         queues.sync_selected_issue_for_active_project(core);
@@ -630,8 +709,94 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn missing_work_survives_offline_and_absent_lookups_until_confirmed_closed() {
+        use factory_module_api::issues::TrackerState;
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
+        let repo = settings.sources.first().unwrap().id.clone();
+        settings
+            .intakes
+            .add(ProjectIntake::new("Bugs", repo.clone(), WorkKind::Issue))
+            .unwrap();
+        let mut queue = factory_github::ProjectWorkQueue::empty("web");
+        let key = WorkKey::new(repo.clone(), WorkKind::Issue, 1);
+        let old = Issue::new(1, "Old", "")
+            .with_author_trusted(true)
+            .with_body("Original");
+        let recent = Issue::new(2, "Recent", "").with_author_trusted(true);
+        let first = Listing::for_source(&settings.intakes, &repo).pop().unwrap();
+        let read = first.read(
+            &BTreeSet::new(),
+            |_| Ok(IssueList::new("web", vec![old.clone(), recent.clone()])),
+            |_| unreachable!(),
+        );
+        apply_listings(
+            Ok(vec![(first, read)]),
+            &mut settings,
+            &repo,
+            "Tracker",
+            || &mut queue,
+        )
+        .unwrap();
+        let before = queue.clone();
+
+        // The stand-in source only lists recent work, even on a complete page.
+        let mut sync = |queue: &mut factory_github::ProjectWorkQueue,
+                        response: Result<Option<Issue>, String>| {
+            let listing = Listing::for_source(&settings.intakes, &repo).pop().unwrap();
+            let mut known = queue.tracked_keys(&repo);
+            known.insert(WorkKey::new(repo.clone(), WorkKind::PullRequest, 3));
+            known.insert(WorkKey::new(
+                ProjectSourceId::new("other"),
+                WorkKind::Issue,
+                4,
+            ));
+            let mut calls = Vec::new();
+            let result = listing.read(
+                &known,
+                |_| Ok(IssueList::new("web", vec![recent.clone()])),
+                |target| {
+                    calls.push(target);
+                    response.clone()
+                },
+            );
+            assert_eq!(calls, [WorkTarget::issue(1)]);
+            apply_listings(
+                Ok(vec![(listing, result)]),
+                &mut settings,
+                &repo,
+                "Tracker",
+                || queue,
+            )
+            .unwrap()
+        };
+        let offline = sync(&mut queue, Err("offline".into()));
+        assert!(offline.result.unwrap_err().contains("offline"));
+        assert!(!offline.verified.contains(&key));
+        assert_eq!(queue, before);
+        let absent = sync(&mut queue, Ok(None));
+        assert!(!absent.verified.contains(&key));
+        assert_eq!(queue, before);
+
+        let closed = old
+            .clone()
+            .with_completed_at("2026-10-02T12:00:00Z")
+            .with_tracker_state(TrackerState::new("closed", "Closed", true));
+        let recovered = sync(&mut queue, Ok(Some(closed.clone())));
+        assert!(recovered.result.is_ok());
+        assert!(queue.work_item(&key).unwrap().completed_in_tracker());
+        assert_eq!(queue.snapshot(&key), Some(&closed));
+        assert!(queue.known_issue(&key).is_none());
+        sync(&mut queue, Ok(None));
+        assert!(queue.work_item(&key).unwrap().completed_in_tracker());
+        sync(&mut queue, Ok(Some(old.clone())));
+        assert_eq!(queue.known_issue(&key), Some(old));
+        assert!(settings.sources.get(&repo).unwrap().settings.connected);
+    }
+
+    #[test]
     fn earlier_search_failure_preserves_existing_work_and_blocks_fallback() {
-        use factory_module_api::issues::Issue;
         let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
         let repo = settings.sources.first().unwrap().id.clone();
         let mut first = ProjectIntake::new("Team", repo.clone(), WorkKind::Issue);
@@ -666,13 +831,17 @@ mod tests {
                 .with_complete(false)),
         ] {
             let listing = Listing::for_source(&settings.intakes, &repo).pop().unwrap();
-            let result = IntakeListing::read(&listing.rows, |filters| {
-                if filters.is_empty() {
-                    Ok(IssueList::new("web", vec![issue(2)]))
-                } else {
-                    failure.clone()
-                }
-            });
+            let result = listing.read(
+                &BTreeSet::new(),
+                |filters| {
+                    if filters.is_empty() {
+                        Ok(IssueList::new("web", vec![issue(2)]))
+                    } else {
+                        failure.clone()
+                    }
+                },
+                |_| unreachable!(),
+            );
             let outcome = apply_listings(
                 Ok(vec![(listing, result)]),
                 &mut settings,
@@ -680,14 +849,21 @@ mod tests {
                 "Tracker",
                 || &mut queue,
             );
-            assert!(matches!(outcome, Some((false, Err(_)))));
+            assert!(matches!(
+                outcome,
+                Some(SyncOutcome {
+                    updated: false,
+                    result: Err(_),
+                    ..
+                })
+            ));
             assert_eq!(queue.items, before);
         }
     }
 
     #[test]
     fn disabling_issues_during_sync_keeps_the_requested_pull_requests() {
-        use factory_module_api::issues::{Issue, PullRequest};
+        use factory_module_api::issues::PullRequest;
         use factory_types::ProjectIntake;
         let runtime = Runtime::default();
         let _entered = runtime.enter();
@@ -725,16 +901,18 @@ mod tests {
                         "refs/pull/1/head",
                     ));
                 }
-                let result = IntakeListing::read(&listing.rows, |_| {
-                    Ok(IssueList::new("web", vec![issue.clone()]))
-                });
+                let result = listing.read(
+                    &BTreeSet::new(),
+                    |_| Ok(IssueList::new("web", vec![issue.clone()])),
+                    |_| unreachable!(),
+                );
                 (listing, result)
             })
             .collect();
         let mut queue = factory_github::ProjectWorkQueue::empty("web");
-        let (updated, summary) =
+        let outcome =
             apply_listings(Ok(results), &mut settings, &repo, "Tracker", || &mut queue).unwrap();
-        assert!(updated && summary.is_ok());
+        assert!(outcome.updated && outcome.result.is_ok());
         assert_eq!(queue.known_work().len(), 1);
         assert_eq!(
             queue.items[0].work_key,
@@ -788,7 +966,11 @@ mod tests {
             apply_listings(Ok(Vec::new()), &mut settings, &board, "Board", || panic!(
                 "verification must not touch the queue"
             )),
-            Some((false, Ok(_)))
+            Some(SyncOutcome {
+                updated: false,
+                result: Ok(_),
+                ..
+            })
         ));
         let verified = &settings.sources.get(&board).unwrap().settings;
         assert!(verified.connected);

@@ -103,8 +103,12 @@ intake rules don't route it, it isn't counted among the open issues, and its ins
 workflow or rule. Re-queue Issue isn't offered for an issue the tracker completed, even one a run
 finished. Only those that pass the search filters show (and,
 with **Only queue issues from …** on, only those from someone the source trusts). An issue waiting in Ready for agents, Unmatched or Needs setup when the tracker completes
-it moves to Done; one in progress or waiting on you keeps its run, as one closed in GitHub does. A
-completed issue leaves Done once a sync that read the whole list no longer returns it.
+it moves to Done. One in progress or waiting on you keeps its run.
+
+When a list omits work Bruk knows about, Bruk checks each missing item individually, even
+outside the source's date range. If a check fails or the source can't find the item, it stays
+where it was and that sync won't start it. Bruk checks again on the next sync. A confirmed
+reopening sends the item back through intake.
 
 ## GitHub Issues
 

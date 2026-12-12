@@ -117,7 +117,7 @@ pub struct WorkQueueItem {
     pub issue_url: String,
     /// When the tracker completed the issue (ISO 8601), for an item in Done because its source
     /// returned it completed rather than because a Bruk run finished it. Such an item has no run
-    /// or workflow, can't be re-queued, and leaves Done once a complete sync no longer returns it.
+    /// or workflow, can't be re-queued, and leaves Done if the tracker reopens it.
     #[serde(default)]
     pub completed_at: Option<String>,
 }
@@ -193,7 +193,7 @@ pub enum WorkQueueError {
 /// [`ProjectWorkQueue`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntakeDiff {
-    /// The open issues listed, leaving out those the tracker completed.
+    /// Last known open records for this source and kind, including unverified items.
     pub total_open: usize,
     pub newly_queued: Vec<WorkKey>,
     pub ready_count: usize,
@@ -1132,10 +1132,19 @@ impl ProjectWorkQueue {
         "issue".to_owned()
     }
 
-    /// Applies the issues the project's issue source listed, `tracker_name` being the source's
-    /// name (`"GitHub Issues"`): its open issues, and those it returned completed, which show
-    /// in Done. An incomplete list removes nothing from Ready for agents or Done, since an issue
-    /// it lacks may only be past where the source stopped reading.
+    /// Include work outside discovery windows, even completed items that may reopen.
+    pub fn tracked_keys(&self, source: &ProjectSourceId) -> BTreeSet<WorkKey> {
+        self.issue_snapshots
+            .keys()
+            .chain(self.items.iter().map(|item| &item.work_key))
+            .chain(self.unmatched_issues.iter().map(|item| &item.work_key))
+            .filter(|key| &key.source_id == source && !is_ad_hoc_number(key.number))
+            .cloned()
+            .collect()
+    }
+
+    /// Apply only the records a source returned. Even complete discovery can
+    /// omit known work outside its time window.
     pub fn apply_issue_list(
         &mut self,
         source_id: &ProjectSourceId,
@@ -1193,12 +1202,10 @@ impl ProjectWorkQueue {
             &list.source_label,
             &list.issues,
             matches,
-            list.complete,
         )
     }
 
-    /// Applies issues to this work queue, taking the open ones among them to be every open
-    /// issue, and showing those the tracker completed ([`Issue::completed_at`]) in Done.
+    /// Apply returned issues, showing tracker completions in Done.
     ///
     /// Preserves in-flight items (`InProgress`, `NeedsYou`, `DoneThisWeek`),
     /// manual workflow overrides, and explicitly skipped work while reconciling
@@ -1212,7 +1219,6 @@ impl ProjectWorkQueue {
             source_label,
             issues,
             &ProviderMatches::default(),
-            true,
         )
     }
 
@@ -1222,7 +1228,6 @@ impl ProjectWorkQueue {
         source_label: &str,
         issues: &[Issue],
         matches: &ProviderMatches,
-        complete: bool,
     ) -> IntakeDiff {
         let label = source_label.trim();
         if !label.is_empty() {
@@ -1231,25 +1236,13 @@ impl ProjectWorkQueue {
         let (completed, open): (Vec<&Issue>, Vec<&Issue>) =
             issues.iter().partition(|issue| issue.is_completed());
         let filters = self.intakes.common_filters(scope.source_id, scope.kind);
-        self.apply_completed_issues(scope, &completed, &filters, matches, complete);
+        self.apply_completed_issues(scope, &completed, &filters, matches);
 
-        // Remove ReadyForAgents tracker items that were closed in the tracker (or no longer
-        // match a server-side search filter), keeping already-active work. Only a complete list
-        // shows that: an issue missing from a truncated one may still be open.
-        if complete {
-            let open_numbers: BTreeSet<u32> = open.iter().map(|i| i.number).collect();
-            self.items.retain(|item| {
-                item.stage != WorkQueueStage::ReadyForAgents
-                    || !scope.contains(&item.work_key)
-                    || open_numbers.contains(&item.work_key.number)
-            });
-        }
-        let items = &self.items;
-        self.manually_queued_work
-            .retain(|key| !scope.contains(key) || items.iter().any(|item| item.work_key == *key));
-
+        let returned: BTreeSet<_> = issues.iter().map(|issue| issue.number).collect();
         let mut next_unmatched = std::mem::take(&mut self.unmatched_issues);
-        next_unmatched.retain(|item| !scope.contains(&item.work_key));
+        next_unmatched.retain(|item| {
+            !scope.contains(&item.work_key) || !returned.contains(&item.work_key.number)
+        });
         let mut newly_queued = Vec::new();
 
         for issue in open {
@@ -1349,10 +1342,13 @@ impl ProjectWorkQueue {
 
         self.unmatched_issues = next_unmatched;
         self.refresh_ready_labels();
-        self.forget_issues_out_of_sight(scope, issues);
 
         IntakeDiff {
-            total_open: issues.len() - completed.len(),
+            total_open: self
+                .issue_snapshots
+                .iter()
+                .filter(|(key, issue)| scope.contains(key) && !issue.is_completed())
+                .count(),
             newly_queued,
             ready_count: self
                 .items
@@ -1373,15 +1369,13 @@ impl ProjectWorkQueue {
     /// is queued, held in Unmatched or routed by an intake rule. One waiting in Ready for agents
     /// or Needs setup moves to Done. One a run is working on, or that waits on you, keeps its
     /// run, as one closed in GitHub does, and one a Bruk run finished stays as it finished. Any
-    /// other shows only if it passes the intake filters, as it had to to become work. A complete
-    /// list also takes out of Done what the tracker completed and no longer returns.
+    /// other shows only if it passes the intake filters, as it had to to become work.
     fn apply_completed_issues(
         &mut self,
         scope: ListingScope<'_>,
         completed: &[&Issue],
         filters: &[IssueFilterClause],
         matches: &ProviderMatches,
-        complete: bool,
     ) {
         let tracker = match self.tracker_name.trim() {
             "" => "the tracker".to_owned(),
@@ -1448,31 +1442,15 @@ impl ProjectWorkQueue {
                 completed_at: Some(completed_at),
             });
         }
-
-        if complete {
-            let returned: BTreeSet<u32> = completed.iter().map(|issue| issue.number).collect();
-            self.items.retain(|item| {
-                !item.completed_in_tracker()
-                    || !scope.contains(&item.work_key)
-                    || returned.contains(&item.work_key.number)
-            });
-        }
     }
 
-    /// Forgets what syncs recorded of issues that neither `issues`, the issues just synced,
-    /// nor the queue shows any more (closed, or gone from what GitHub lists), so the record doesn't
-    /// grow with every issue the repository ever had. A sync that lists such an issue again
-    /// records it again.
-    fn forget_issues_out_of_sight(&mut self, scope: ListingScope<'_>, issues: &[Issue]) {
-        let in_sight: BTreeSet<WorkKey> = issues
+    /// Explicit settings changes can remove waiting work and its snapshots.
+    fn forget_issues_out_of_sight(&mut self, scope: ListingScope<'_>) {
+        let in_sight: BTreeSet<WorkKey> = self
+            .items
             .iter()
-            .map(|issue| scope.key(issue.number))
-            .chain(
-                self.items
-                    .iter()
-                    .chain(&self.sync_backlog)
-                    .map(|item| item.work_key.clone()),
-            )
+            .chain(&self.sync_backlog)
+            .map(|item| item.work_key.clone())
             .chain(
                 self.unmatched_issues
                     .iter()
@@ -2020,7 +1998,7 @@ impl ProjectWorkQueue {
             .retain(|issue| !scope.contains(&issue.work_key));
         self.manually_queued_work.retain(|key| !scope.contains(key));
         self.skipped_work.retain(|key| !scope.contains(key));
-        self.forget_issues_out_of_sight(scope, &[]);
+        self.forget_issues_out_of_sight(scope);
     }
 
     /// Reconcile only pairs whose enabled intakes changed. A settings edit is
@@ -2626,7 +2604,7 @@ mod tests {
     }
 
     #[test]
-    fn an_incomplete_sync_removes_nothing_from_ready_for_agents() {
+    fn discovery_omissions_keep_ready_work_even_on_complete_lists() {
         let mut queue = ProjectWorkQueue::empty("my-app");
         configure(&mut queue, vec![intake("Fix issue", &["agent-ready"])]);
         let first = vec![
@@ -2651,19 +2629,19 @@ mod tests {
         assert_eq!(diff.ready_count, 2);
         assert!(queue.work_item(&sample_issue(2)).is_some());
 
-        // A complete sync without #2 means it was closed or stopped matching.
+        // A complete list can still have a limited lookback.
         let diff = queue.apply_issue_list(
             &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
             WorkKind::Issue,
             "GitHub Issues",
             &snapshot(vec![ready_issue(1, "alice", Some("MEMBER"))], true),
         );
-        assert_eq!(diff.ready_count, 1);
-        assert!(queue.work_item(&sample_issue(2)).is_none());
+        assert_eq!(diff.ready_count, 2);
+        assert!(queue.work_item(&sample_issue(2)).is_some());
     }
 
     #[test]
-    fn syncs_forget_issues_the_queue_no_longer_shows() {
+    fn omissions_preserve_snapshots_and_unmatched_details() {
         let mut queue = ProjectWorkQueue::empty("my-app");
         configure(&mut queue, vec![intake("Fix issue", &["agent-ready"])]);
         let unlabeled = |number| {
@@ -2706,17 +2684,17 @@ mod tests {
             "GitHub Issues",
             &snapshot(vec![unlabeled(3)], false),
         );
-        assert_eq!(recorded(&queue), (vec![1, 2, 3], vec![3]));
+        assert_eq!(recorded(&queue), (vec![1, 2, 3, 4], vec![3, 4]));
 
-        // #2 and #4 were closed: only #1, still being worked on, and #3, still open, stay.
+        // A complete list leaves the same missing keys untouched.
         queue.apply_issue_list(
             &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
             WorkKind::Issue,
             "GitHub Issues",
             &snapshot(vec![unlabeled(3)], true),
         );
-        assert!(queue.work_item(&sample_issue(2)).is_none());
-        assert_eq!(recorded(&queue), (vec![1, 3], vec![3]));
+        assert!(queue.work_item(&sample_issue(2)).is_some());
+        assert_eq!(recorded(&queue), (vec![1, 2, 3, 4], vec![3, 4]));
     }
 
     /// An open issue of acme/my-app opened by a member, with `labels`.
@@ -3291,7 +3269,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_listing_retires_only_its_own_waiting_work_and_tracker_completions() {
+    fn empty_listing_preserves_waiting_work_and_tracker_completions() {
         let mut queue = completing_queue();
         let repo = ProjectSourceId::new("team:repo");
         let other = ProjectSourceId::new("marketing");
@@ -3326,19 +3304,10 @@ mod tests {
             assert!(queue.finish_item_run(&key, run, QueueRunOutcome::Succeeded));
         }
 
-        let mut expected = queue.clone();
-        let retired =
-            |key: &WorkKey| key.source_id == repo && key.kind == WorkKind::Issue && key.number < 4;
-        expected.items.retain(|item| !retired(&item.work_key));
-        expected
-            .unmatched_issues
-            .retain(|item| !retired(&item.work_key));
-        expected.issue_snapshots.retain(|key, _| !retired(key));
-        expected.issue_labels.retain(|key, _| !retired(key));
-        expected.unmatched_details.retain(|key, _| !retired(key));
+        let expected = queue.clone();
         let diff =
             queue.apply_issue_list(&repo, WorkKind::Issue, "Tracker", &snapshot(vec![], true));
-        assert_eq!((diff.ready_count, diff.unmatched_count), (0, 0));
+        assert_eq!((diff.ready_count, diff.unmatched_count), (1, 1));
         assert_eq!(queue, expected);
     }
 
@@ -3618,11 +3587,8 @@ mod tests {
         assert!(known(&queue).is_empty());
     }
 
-    /// A tracker-completed issue the source stops returning (past its window) leaves Done at the
-    /// next complete sync, not at one that stopped short, while an issue a Bruk run finished
-    /// stays.
     #[test]
-    fn issues_the_tracker_completed_leave_done_once_a_complete_sync_stops_returning_them() {
+    fn omissions_keep_tracker_completions_and_finished_runs_in_done() {
         let mut queue = completing_queue();
         sync_from_plan(&mut queue, vec![bug(1)], true);
         let run = queue.start_issue(&plan_issue(1)).unwrap();
@@ -3638,7 +3604,7 @@ mod tests {
         assert_eq!(done_numbers(&queue), [1, 2, 3]);
 
         sync_from_plan(&mut queue, vec![completed(bug(3))], true);
-        assert_eq!(done_numbers(&queue), [1, 3]);
+        assert_eq!(done_numbers(&queue), [1, 2, 3]);
         assert_eq!(
             queue.work_item(&plan_issue(1)).unwrap().status_text,
             format!("Run #{run} failed")

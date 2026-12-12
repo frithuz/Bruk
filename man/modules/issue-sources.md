@@ -189,8 +189,9 @@ does nothing else with it: it's never queued, held in Unmatched, routed by an in
 started, Run… doesn't offer it, and syncs don't count it as open. It still has to pass the intake
 filters, and one that doesn't is left out. An issue waiting in Ready for agents, Unmatched or Needs
 setup that comes back completed moves to Done; one in progress or waiting on someone keeps its run.
-How far back to go is up to the source. Once a complete list stops returning an issue, it leaves
-Done. GitHub Issues returns open issues only.
+How far back to go is up to the source. Bruk calls `lookup_work` for known items missing from
+discovery, even after a complete list. An error or `Ok(None)` leaves the previous record in
+place. Return an item with `completed_at` to confirm completion outside the list window.
 
 ## Filters
 

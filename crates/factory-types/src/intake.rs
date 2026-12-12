@@ -109,10 +109,33 @@ impl IntakeListing {
     /// and hand work to an intake further down the list.
     pub fn read(
         rows: &[ProjectIntake],
+        fetch: impl FnMut(&[IssueFilterClause]) -> Result<IssueList, String>,
+    ) -> Result<Self, String> {
+        Self::read_with_known(rows, fetch, std::iter::empty(), |_| None)
+    }
+
+    /// Verify known work outside the discovery window. For a complete page,
+    /// include lookup results before deciding which provider filters to query.
+    /// On partial pages, search hits can supply missing records themselves.
+    pub fn read_with_known(
+        rows: &[ProjectIntake],
         mut fetch: impl FnMut(&[IssueFilterClause]) -> Result<IssueList, String>,
+        mut known: impl Iterator<Item = u32>,
+        mut lookup: impl FnMut(u32) -> Option<Issue>,
     ) -> Result<Self, String> {
         let mut list = fetch(&[])?;
         let mut seen: BTreeSet<_> = list.issues.iter().map(|issue| issue.number).collect();
+        let mut verify = |list: &mut IssueList, seen: &BTreeSet<u32>| {
+            list.issues.extend(
+                known
+                    .by_ref()
+                    .filter(|n| !seen.contains(n))
+                    .filter_map(&mut lookup),
+            );
+        };
+        if list.complete {
+            verify(&mut list, &seen);
+        }
         let mut matches = ProviderMatches::default();
         let mut uncertain = Vec::new();
         for row in rows {
@@ -133,6 +156,9 @@ impl IntakeListing {
                     list.issues.push(issue);
                 }
             }
+        }
+        if !list.complete {
+            verify(&mut list, &seen);
         }
         // Later queries can find candidates outside the base page. A partial
         // search proves membership for its hits only, never absence.
@@ -335,6 +361,37 @@ mod tests {
 
     fn intake(name: &str) -> ProjectIntake {
         ProjectIntake::new(name, ProjectSourceId::new("repo"), WorkKind::PullRequest)
+    }
+
+    #[test]
+    fn partial_discovery_looks_up_only_keys_missing_after_provider_searches() {
+        let mut row = ProjectIntake::new("Team", ProjectSourceId::new("repo"), WorkKind::Issue);
+        row.filters
+            .push(IssueFilterClause::raw("team", "eng", false));
+        let mut calls = Vec::new();
+        let listing =
+            IntakeListing::read_with_known(
+                std::slice::from_ref(&row),
+                |filters| {
+                    if filters.is_empty() {
+                        Ok(IssueList::new("repo", vec![Issue::new(1, "Base", "")])
+                            .with_complete(false))
+                    } else {
+                        Ok(IssueList::new("repo", vec![Issue::new(2, "Search", "")])
+                            .with_server_filtered(true))
+                    }
+                },
+                1..=3,
+                |number| {
+                    calls.push(number);
+                    Some(Issue::new(number, "Lookup", ""))
+                },
+            )
+            .unwrap();
+        assert_eq!(calls, [3]);
+        assert_eq!(listing.list.issues.len(), 3);
+        assert!(listing.matches.contains(row.id, 2));
+        assert!(!listing.matches.contains(row.id, 3));
     }
 
     #[test]

@@ -61,9 +61,8 @@
 //! so the Work Queue can show work finished there. Bruk shows such an issue in its Done column and
 //! nothing more: it never queues, routes or starts it, offers it as work, or counts it as open.
 //! The intake filters still apply to it, and one that doesn't pass is left out. How far back a
-//! source goes is up to it (It's a Plan: the completed window its settings give). An issue shown
-//! as done leaves Done once a complete list ([`IssueList::complete`]) stops returning it. Since
-//! API 0.4.
+//! source goes is up to it. When a list omits a known item Bruk checks it with
+//! [`IssueSourceProvider::lookup_work`]. A missing or failed lookup preserves the last known state.
 //!
 //! # Trusted authors
 //!

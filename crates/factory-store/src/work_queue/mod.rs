@@ -368,13 +368,22 @@ pub(crate) fn take_matching_work(
     waiting: &BTreeMap<String, QueueWait>,
     passing_over: Option<&WorkKey>,
 ) -> Vec<WorkKey> {
+    take_matching_work_where(queue, settings, waiting, |key| Some(key) != passing_over)
+}
+
+fn take_matching_work_where(
+    queue: &mut ProjectWorkQueue,
+    settings: &ProjectSettings,
+    waiting: &BTreeMap<String, QueueWait>,
+    eligible: impl Fn(&WorkKey) -> bool,
+) -> Vec<WorkKey> {
     let mut started = Vec::new();
     if !settings.auto_start_matching_work || settings.archived {
         return started;
     }
     while queue.busy_slots() < settings.max_concurrent_runs as usize {
         match queue.start_next_queued_where(|item| {
-            Some(&item.work_key) != passing_over && !waiting.contains_key(&item.workflow_name)
+            eligible(&item.work_key) && !waiting.contains_key(&item.workflow_name)
         }) {
             Ok((issue, _)) => started.push(issue),
             Err(_) => break,
