@@ -17,6 +17,8 @@ cap-primitives.workspace = true
 dirs.workspace = true
 factory-module-api.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

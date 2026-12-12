@@ -10,7 +10,7 @@ use factory_module_api::issues::{IssueFilterClause, IssueFilterQualifier, effect
 use factory_types::{AgentProviderId, SecretId, default_provider, is_retired_provider};
 
 use crate::{
-    ProjectSources, bruk_home::validate_branch_name, mcp::McpServerDef,
+    ProjectIntakes, ProjectSources, bruk_home::validate_branch_name, mcp::McpServerDef,
     sandbox_policy::SandboxNetworkPolicy,
 };
 
@@ -205,6 +205,8 @@ pub struct ProjectSettings {
 
     // Issues & intake
     pub sources: ProjectSources,
+    /// Intakes in routing priority order.
+    pub intakes: ProjectIntakes,
     pub github_repo: String,
     pub github_auth_mode: IssueSourceAuthMode,
     /// Legacy preview field kept for backward-compat deserialization; replaced by `github_pat_id`.
@@ -433,6 +435,7 @@ impl ProjectSettings {
             github_token_last4: None,
             github_pat_id: None,
             intake_filters: Vec::new(),
+            intakes: ProjectIntakes::default(),
             intake_rules: Vec::new(),
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
@@ -521,6 +524,7 @@ impl ProjectSettings {
             github_token_last4: None,
             github_pat_id: None,
             intake_filters: vec![IssueFilterClause::label("agent-ready")],
+            intakes: ProjectIntakes::default(),
             intake_rules: vec![
                 ProjectIntakeRule {
                     id: 1,

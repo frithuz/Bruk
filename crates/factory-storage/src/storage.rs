@@ -4497,6 +4497,60 @@ mod tests {
     }
 
     #[test]
+    fn ordered_intakes_keep_identity_and_state_across_reopen() {
+        use factory_types::{ProjectIntake, WorkKind};
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("factory.db");
+        let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+        let source = settings.sources.first().unwrap().id.clone();
+        let issue = ProjectIntake::new("Triage", source.clone(), WorkKind::Issue);
+        let review = ProjectIntake::new("Review", source, WorkKind::PullRequest);
+        let issue_id = issue.id;
+        let review_id = review.id;
+        settings.intakes.add(issue).unwrap();
+        settings.intakes.add(review).unwrap();
+        let project_id = {
+            let db = ProjectDatabase::open(&path).unwrap();
+            let project = db.register_project("api", "/tmp/api", "main", "").unwrap();
+            db.save_project_settings(project.id, &settings).unwrap();
+            project.id
+        };
+
+        let db = ProjectDatabase::open(&path).unwrap();
+        let mut edited = db.load_project_settings(project_id).unwrap().unwrap();
+        edited
+            .intakes
+            .edit(review_id, |row| {
+                row.name = "Review changes".into();
+                row.filters
+                    .push(factory_module_api::issues::IssueFilterClause::label(
+                        "ready",
+                    ));
+                row.workflow_name = Some("Review PR".into());
+                row.enabled = false;
+                row.accept_done = true;
+                row.include_already_completed = true;
+                row.checkout_retries = 5;
+                row.checkout_retry_delay_seconds = 60;
+                row.failure_streak = 2;
+                row.suspended = true;
+            })
+            .unwrap();
+        edited.intakes.move_to(review_id, 0).unwrap();
+        db.save_project_settings(project_id, &edited).unwrap();
+        drop(db);
+
+        let reopened = ProjectDatabase::open(&path).unwrap();
+        let saved = reopened.load_project_settings(project_id).unwrap().unwrap();
+        assert_eq!(saved.intakes, edited.intakes);
+        assert_eq!(
+            saved.intakes.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [review_id, issue_id]
+        );
+    }
+
+    #[test]
     fn persists_project_settings_secrets_and_work_queue_across_reopen() {
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("factory.db");

@@ -1,0 +1,243 @@
+//! Ordered project intakes shared by settings and the work queue.
+
+use factory_module_api::issues::IssueFilterClause;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::{ProjectSourceId, WorkKind};
+
+/// Independent of the intake's name, position and routing conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct IntakeId(Uuid);
+
+impl std::fmt::Display for IntakeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectIntake {
+    pub id: IntakeId,
+    pub name: String,
+    pub source_id: ProjectSourceId,
+    pub kind: WorkKind,
+    pub filters: Vec<IssueFilterClause>,
+    pub workflow_name: Option<String>,
+    pub enabled: bool,
+    pub accept_done: bool,
+    pub include_already_completed: bool,
+    pub checkout_retries: u8,
+    pub checkout_retry_delay_seconds: u8,
+    pub failure_streak: u32,
+    pub suspended: bool,
+}
+
+impl ProjectIntake {
+    pub fn new(name: impl Into<String>, source_id: ProjectSourceId, kind: WorkKind) -> Self {
+        Self {
+            id: IntakeId(Uuid::new_v4()),
+            name: name.into(),
+            source_id,
+            kind,
+            filters: Vec::new(),
+            workflow_name: None,
+            enabled: true,
+            accept_done: false,
+            include_already_completed: false,
+            checkout_retries: 3,
+            checkout_retry_delay_seconds: 10,
+            failure_streak: 0,
+            suspended: false,
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum IntakeError {
+    #[error("intake name cannot be blank")]
+    BlankName,
+    #[error("intake source cannot be blank")]
+    BlankSource,
+    #[error("an intake named '{0}' already exists")]
+    DuplicateName(String),
+    #[error("intake '{0}' already exists")]
+    DuplicateId(IntakeId),
+    #[error("unknown intake '{0}'")]
+    UnknownId(IntakeId),
+    #[error("checkout retries must be between 0 and 5")]
+    InvalidRetries,
+    #[error("checkout retry delay must be between 10 and 60 seconds")]
+    InvalidRetryDelay,
+}
+
+/// Validates saved rows and edits identically. Only the collection can change order.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<ProjectIntake>")]
+pub struct ProjectIntakes(Vec<ProjectIntake>);
+
+impl TryFrom<Vec<ProjectIntake>> for ProjectIntakes {
+    type Error = IntakeError;
+
+    fn try_from(rows: Vec<ProjectIntake>) -> Result<Self, Self::Error> {
+        let mut intakes = Self::default();
+        for row in rows {
+            intakes.add(row)?;
+        }
+        Ok(intakes)
+    }
+}
+
+impl ProjectIntakes {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &ProjectIntake> {
+        self.0.iter()
+    }
+
+    pub fn get(&self, id: IntakeId) -> Option<&ProjectIntake> {
+        self.iter().find(|row| row.id == id)
+    }
+
+    fn index(&self, id: IntakeId) -> Result<usize, IntakeError> {
+        self.iter()
+            .position(|row| row.id == id)
+            .ok_or(IntakeError::UnknownId(id))
+    }
+
+    fn validate(&self, row: &mut ProjectIntake) -> Result<(), IntakeError> {
+        row.name = row.name.trim().to_owned();
+        if row.name.is_empty() {
+            return Err(IntakeError::BlankName);
+        }
+        if row.source_id.as_str().trim().is_empty() {
+            return Err(IntakeError::BlankSource);
+        }
+        if row.checkout_retries > 5 {
+            return Err(IntakeError::InvalidRetries);
+        }
+        if !(10..=60).contains(&row.checkout_retry_delay_seconds) {
+            return Err(IntakeError::InvalidRetryDelay);
+        }
+        let name = row.name.to_lowercase();
+        if self
+            .iter()
+            .any(|other| other.id != row.id && other.name.to_lowercase() == name)
+        {
+            return Err(IntakeError::DuplicateName(row.name.clone()));
+        }
+        Ok(())
+    }
+
+    pub fn add(&mut self, mut row: ProjectIntake) -> Result<(), IntakeError> {
+        if self.get(row.id).is_some() {
+            return Err(IntakeError::DuplicateId(row.id));
+        }
+        self.validate(&mut row)?;
+        self.0.push(row);
+        Ok(())
+    }
+
+    /// A rejected edit leaves the original row intact.
+    pub fn edit(
+        &mut self,
+        id: IntakeId,
+        edit: impl FnOnce(&mut ProjectIntake),
+    ) -> Result<(), IntakeError> {
+        let index = self.index(id)?;
+        let mut row = self.0[index].clone();
+        edit(&mut row);
+        row.id = id;
+        self.validate(&mut row)?;
+        self.0[index] = row;
+        Ok(())
+    }
+
+    /// Move to a zero-based position, appending for positions past the end.
+    pub fn move_to(&mut self, id: IntakeId, position: usize) -> Result<(), IntakeError> {
+        let index = self.index(id)?;
+        let row = self.0.remove(index);
+        self.0.insert(position.min(self.0.len()), row);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: IntakeId) -> Result<ProjectIntake, IntakeError> {
+        let index = self.index(id)?;
+        Ok(self.0.remove(index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn intake(name: &str) -> ProjectIntake {
+        ProjectIntake::new(name, ProjectSourceId::new("repo"), WorkKind::PullRequest)
+    }
+
+    #[test]
+    fn new_intakes_have_safe_defaults() {
+        let row = intake("Review");
+        assert!(row.enabled);
+        assert!(row.filters.is_empty());
+        assert_eq!(row.workflow_name, None);
+        assert!(!row.accept_done);
+        assert!(!row.include_already_completed);
+        assert_eq!(row.checkout_retries, 3);
+        assert_eq!(row.checkout_retry_delay_seconds, 10);
+        assert_eq!(row.failure_streak, 0);
+        assert!(!row.suspended);
+    }
+
+    #[test]
+    fn rejects_duplicate_names_and_ids_on_insert_edit_and_load() {
+        let mut rows = ProjectIntakes::default();
+        let first = intake("Review");
+        let second = intake("Triage");
+        let duplicate = intake(" rEVieW ");
+        rows.add(first.clone()).unwrap();
+        let error = Err(IntakeError::DuplicateName("rEVieW".into()));
+        assert_eq!(rows.add(duplicate.clone()), error);
+        assert_eq!(
+            rows.add(first.clone()),
+            Err(IntakeError::DuplicateId(first.id))
+        );
+        for invalid in [&first, &duplicate] {
+            let saved = serde_json::json!([first, invalid]);
+            assert!(serde_json::from_value::<ProjectIntakes>(saved).is_err());
+        }
+        rows.add(second.clone()).unwrap();
+        assert_eq!(rows.edit(second.id, |row| row.name = duplicate.name), error);
+        assert_eq!(rows.get(second.id), Some(&second));
+        rows.edit(second.id, |row| {
+            row.id = first.id;
+            row.name = "TRIAGE".into();
+        })
+        .unwrap();
+        assert_eq!(rows.get(second.id).unwrap().name, "TRIAGE");
+    }
+
+    #[test]
+    fn checkout_bounds_apply_on_add_edit_and_load() {
+        for (retries, delay, expected) in [
+            (0, 10, Ok(())),
+            (5, 60, Ok(())),
+            (6, 10, Err(IntakeError::InvalidRetries)),
+            (3, 9, Err(IntakeError::InvalidRetryDelay)),
+            (3, 61, Err(IntakeError::InvalidRetryDelay)),
+        ] {
+            let mut row = intake("Review");
+            let mut rows = ProjectIntakes::default();
+            rows.add(row.clone()).unwrap();
+            row.checkout_retries = retries;
+            row.checkout_retry_delay_seconds = delay;
+            assert_eq!(rows.edit(row.id, |draft| *draft = row.clone()), expected);
+            let saved = serde_json::json!([row]);
+            assert_eq!(
+                serde_json::from_value::<ProjectIntakes>(saved).is_ok(),
+                expected.is_ok()
+            );
+            assert_eq!(ProjectIntakes::default().add(row), expected);
+        }
+    }
+}

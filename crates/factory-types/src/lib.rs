@@ -8,6 +8,7 @@
 pub mod agent_settings;
 pub mod appearance;
 pub mod child_process;
+pub mod intake;
 pub mod model;
 pub mod outside;
 pub mod provider;
@@ -30,6 +31,7 @@ pub use child_process::{
     ResolvedCommandPath, TerminatedChildren, kill_process_tree, login_shell_path, lossy_lines,
     terminate_all_children, terminate_process_tree,
 };
+pub use intake::{IntakeError, IntakeId, ProjectIntake, ProjectIntakes};
 pub use model::{Project, ProjectId};
 pub use provider::{
     AgentProviderId, ClaudeModelOption, DEFAULT_PROVIDER, ProviderLabel, RETIRED_PROVIDERS,

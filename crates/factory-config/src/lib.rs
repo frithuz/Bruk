@@ -20,6 +20,7 @@ pub use bruk_home::{
     init_local_repository, parse_clone_source, project_dir_name,
     resolve_new_repository_destination, resolve_system_home, validate_branch_name,
 };
+pub use factory_types::{IntakeError, IntakeId, ProjectIntake, ProjectIntakes};
 pub use inbox::{
     AgentsMovedDetail, AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
     AttentionRequestKind, AutoStartOffDetail, InboxFilter, InboxState, LoopAttemptSummary,
