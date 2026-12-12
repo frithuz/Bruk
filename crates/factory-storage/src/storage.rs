@@ -1305,6 +1305,20 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// An intake edit and its effects on waiting work must survive restart together.
+    pub fn save_project_settings_and_queue(
+        &self,
+        project_id: ProjectId,
+        settings: &ProjectSettings,
+        queue: &ProjectWorkQueue,
+    ) -> Result<(), StorageError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        self.save_project_settings(project_id, settings)?;
+        self.save_project_work_queue(project_id, queue)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Returns the next sequential run number for `project_id`.
     pub fn next_run_number_for_project(&self, project_id: ProjectId) -> Result<u32, StorageError> {
         let max_no: Option<i64> = self.conn.query_row(

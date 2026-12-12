@@ -3719,6 +3719,7 @@ fn save_queue_with_long_values(db_path: &std::path::Path, name: &str, repo_dir: 
         description: "Do it.".to_owned(),
         label: label.to_owned(),
         workflow_name: workflow.to_owned(),
+        intake_id: None,
         matched_rule: format!("label {label} \u{2192} {workflow}"),
         stage,
         run_number: None,

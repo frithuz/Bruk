@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use factory_types::{GITHUB_ISSUE_SOURCE, ProjectSourceId, WorkKey, WorkKind};
+use factory_types::{
+    GITHUB_ISSUE_SOURCE, IntakeId, IntakeRoute, ProjectIntakes, ProjectSourceId, WorkKey, WorkKind,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -189,6 +191,8 @@ pub struct WorkQueueItem {
     pub description: String,
     pub label: String,
     pub workflow_name: String,
+    /// Winning intake at assignment time, retained when a run starts.
+    pub intake_id: Option<IntakeId>,
     pub matched_rule: String,
     pub stage: WorkQueueStage,
     pub run_number: Option<u32>,
@@ -438,6 +442,7 @@ impl ProjectWorkQueue {
                     description: "Error bodies should include the X-Request-Id we already log, so support can match reports to traces.".to_owned(),
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
+                    intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_number: None,
@@ -453,6 +458,7 @@ impl ProjectWorkQueue {
                     description: "Transient 503 responses from the upstream auth service should be retried once with a short jittered backoff before surfacing 502 to callers.".to_owned(),
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
+                    intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_number: None,
@@ -468,6 +474,7 @@ impl ProjectWorkQueue {
                     description: "Add X-RateLimit-Limit, X-RateLimit-Remaining, and Retry-After examples to the OpenAPI spec and developer guide.".to_owned(),
                     label: "docs".to_owned(),
                     workflow_name: "Docs refresh".to_owned(),
+                    intake_id: None,
                     matched_rule: "label docs → Docs refresh".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_number: None,
@@ -483,6 +490,7 @@ impl ProjectWorkQueue {
                     description: "Update GitHub Actions workflows, Dockerfile base image, and package engines from Node 20 LTS to Node 24.".to_owned(),
                     label: "chore".to_owned(),
                     workflow_name: "Dependency upgrade".to_owned(),
+                    intake_id: None,
                     matched_rule: "manual override → Dependency upgrade".to_owned(),
                     stage: WorkQueueStage::InProgress,
                     run_number: Some(44),
@@ -498,6 +506,7 @@ impl ProjectWorkQueue {
                     description: "Forward Redis token bucket quota headers on all public gateway routes and add integration coverage.".to_owned(),
                     label: "feature".to_owned(),
                     workflow_name: "Triage new issues".to_owned(),
+                    intake_id: None,
                     matched_rule: "fallback → Triage new issues".to_owned(),
                     stage: WorkQueueStage::InProgress,
                     run_number: Some(43),
@@ -513,6 +522,7 @@ impl ProjectWorkQueue {
                     description: "Stabilize the concurrent token refresh integration test by replacing wall-clock sleeps with deterministic clock ticks.".to_owned(),
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
+                    intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::NeedsYou,
                     run_number: Some(41),
@@ -528,6 +538,7 @@ impl ProjectWorkQueue {
                     description: "Map Redis limiter rejections cleanly to HTTP 429 with a Retry-After header instead of propagating an unhandled 500.".to_owned(),
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
+                    intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::DoneThisWeek,
                     run_number: Some(38),
@@ -543,6 +554,7 @@ impl ProjectWorkQueue {
                     description: "Fix spelling of 'unauthorized' in JWT verification middleware error payloads.".to_owned(),
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
+                    intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::DoneThisWeek,
                     run_number: Some(35),
@@ -635,6 +647,7 @@ impl ProjectWorkQueue {
                     description: "Ensure incoming W3C traceparent headers are forwarded on gRPC metadata so spans link across services.".to_owned(),
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
+                    intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_number: None,
@@ -650,6 +663,7 @@ impl ProjectWorkQueue {
                     description: "Add Rust, TypeScript, and Go verification snippets to the webhook docs.".to_owned(),
                     label: "docs".to_owned(),
                     workflow_name: "Docs refresh".to_owned(),
+                    intake_id: None,
                     matched_rule: "label docs → Docs refresh".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_number: None,
@@ -702,6 +716,7 @@ impl ProjectWorkQueue {
                     description: "Add font preload links and subset latin glyphs so mobile LCP returns under 1.8s.".to_owned(),
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
+                    intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_number: None,
@@ -717,6 +732,7 @@ impl ProjectWorkQueue {
                     description: "Refresh annual billing FAQ answers and add SOC2 Type II compliance note.".to_owned(),
                     label: "docs".to_owned(),
                     workflow_name: "Docs refresh".to_owned(),
+                    intake_id: None,
                     matched_rule: "label docs → Docs refresh".to_owned(),
                     stage: WorkQueueStage::InProgress,
                     run_number: Some(21),
@@ -732,6 +748,7 @@ impl ProjectWorkQueue {
                     description: "Emit RFC 2822 dates in the generated changelog RSS feed.".to_owned(),
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
+                    intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::DoneThisWeek,
                     run_number: Some(19),
@@ -811,6 +828,7 @@ impl ProjectWorkQueue {
                     description: "Guard deep-link router initialization until the auth store finishes hydrating.".to_owned(),
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
+                    intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
                     run_number: None,
@@ -826,6 +844,7 @@ impl ProjectWorkQueue {
                     description: "Avoid brief white flash on launch when macOS/iOS dark appearance is active.".to_owned(),
                     label: "bug".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
+                    intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::NeedsYou,
                     run_number: Some(14),
@@ -841,6 +860,7 @@ impl ProjectWorkQueue {
                     description: "Persist decoded avatar thumbnails in the local disk cache with 7-day eviction.".to_owned(),
                     label: "feature".to_owned(),
                     workflow_name: "Triage new issues".to_owned(),
+                    intake_id: None,
                     matched_rule: "fallback → Triage new issues".to_owned(),
                     stage: WorkQueueStage::DoneThisWeek,
                     run_number: Some(11),
@@ -910,6 +930,7 @@ impl ProjectWorkQueue {
                 description: "Expose structured liveness and readiness status checks with request correlation IDs.".to_owned(),
                 label: "feature".to_owned(),
                 workflow_name: "Triage new issues".to_owned(),
+                intake_id: None,
                 matched_rule: "fallback → Triage new issues".to_owned(),
                 stage: WorkQueueStage::ReadyForAgents,
                 run_number: None,
@@ -1400,6 +1421,7 @@ impl ProjectWorkQueue {
                 description,
                 label: primary_badge,
                 workflow_name,
+                intake_id: None,
                 matched_rule,
                 stage: WorkQueueStage::ReadyForAgents,
                 run_number: None,
@@ -1494,6 +1516,7 @@ impl ProjectWorkQueue {
                 description,
                 label,
                 workflow_name: String::new(),
+                intake_id: None,
                 matched_rule: String::new(),
                 stage: WorkQueueStage::DoneThisWeek,
                 run_number: None,
@@ -2009,6 +2032,7 @@ impl ProjectWorkQueue {
             description,
             label: primary_label,
             workflow_name,
+            intake_id: None,
             matched_rule,
             stage: WorkQueueStage::ReadyForAgents,
             run_number: None,
@@ -2093,6 +2117,85 @@ impl ProjectWorkQueue {
             })
             .or_else(|| self.snapshot(key).and_then(|issue| issue.key.as_deref()));
         issue_reference(key.number, display_key)
+    }
+
+    /// Reconcile only pairs whose enabled intakes changed. A settings edit is
+    /// not a fresh listing, so it cannot introduce work or retire run records.
+    pub fn reconcile_intakes(&mut self, previous: &ProjectIntakes, current: &ProjectIntakes) {
+        fn enabled(
+            rows: &ProjectIntakes,
+        ) -> BTreeMap<(&ProjectSourceId, WorkKind), Vec<&factory_types::ProjectIntake>> {
+            let mut pairs = BTreeMap::new();
+            for row in rows.iter().filter(|row| row.enabled) {
+                pairs
+                    .entry((&row.source_id, row.kind))
+                    .or_insert_with(Vec::new)
+                    .push(row);
+            }
+            pairs
+        }
+        let before = enabled(previous);
+        let after = enabled(current);
+        if before == after {
+            return;
+        }
+        let original_count = self.items.len();
+        for &(source_id, kind) in before.keys().filter(|pair| !after.contains_key(*pair)) {
+            let scope = ListingScope { source_id, kind };
+            self.items.retain(|item| {
+                item.stage != WorkQueueStage::ReadyForAgents || !scope.contains(&item.work_key)
+            });
+            self.unmatched_issues
+                .retain(|issue| !scope.contains(&issue.work_key));
+            self.manually_queued_work.retain(|key| !scope.contains(key));
+            self.skipped_work.retain(|key| !scope.contains(key));
+            self.forget_issues_out_of_sight(scope, &[]);
+        }
+
+        let mut kept = Vec::with_capacity(self.items.len());
+        for mut item in std::mem::take(&mut self.items) {
+            let key = &item.work_key;
+            let pair = (&key.source_id, key.kind);
+            if item.stage != WorkQueueStage::ReadyForAgents || before.get(&pair) == after.get(&pair)
+            {
+                kept.push(item);
+                continue;
+            }
+            let issue = self
+                .snapshot(key)
+                .cloned()
+                .unwrap_or_else(|| self.issue_from_item(&item));
+            let route = current.route(&key.source_id, &issue);
+            let (id, workflow) = match route {
+                Some(IntakeRoute::Assigned {
+                    intake_id,
+                    workflow_name,
+                }) => (intake_id, workflow_name),
+                Some(IntakeRoute::Unassigned { intake_id }) => (intake_id, "Unassigned"),
+                None => {
+                    self.manually_queued_work.remove(key);
+                    self.unmatched_details
+                        .insert(key.clone(), (item.description, item.issue_url));
+                    self.unmatched_issues.push(UnmatchedIssue {
+                        work_key: item.work_key,
+                        key: item.key,
+                        title: item.title,
+                        labels: issue.labels,
+                        reason: "No matching intake".to_owned(),
+                    });
+                    continue;
+                }
+            };
+            let winner = current.get(id).expect("route belongs to these intakes");
+            item.intake_id = Some(id);
+            item.workflow_name = workflow.to_owned();
+            item.matched_rule = format!("{} → {workflow}", winner.name);
+            kept.push(item);
+        }
+        self.items = kept;
+        if self.items.len() != original_count {
+            self.refresh_ready_labels();
+        }
     }
 
     /// Updates intake filters, routing rules, and fallback workflow, then re-matches queued items.
@@ -2854,6 +2957,7 @@ mod tests {
             description: "Ad-hoc run launched with workflow 'Release prep'.".to_owned(),
             label: "ad-hoc".to_owned(),
             workflow_name: "Release prep".to_owned(),
+            intake_id: None,
             matched_rule: "ad-hoc → Release prep".to_owned(),
             stage: WorkQueueStage::ReadyForAgents,
             run_number: None,
@@ -2873,6 +2977,7 @@ mod tests {
             work_key: sample_issue(5),
             title: "Issue 5".to_owned(),
             description: "Something to fix.".to_owned(),
+            intake_id: None,
             matched_rule: "fallback → Fix issue".to_owned(),
             issue_url: "https://github.com/acme/my-app/issues/5".to_owned(),
             ..numbered.clone()

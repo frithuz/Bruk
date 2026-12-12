@@ -702,6 +702,7 @@ fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
         description: String::new(),
         label: String::new(),
         workflow_name: "Fix issue".to_owned(),
+        intake_id: None,
         matched_rule: String::new(),
         stage,
         run_number: None,
@@ -2751,6 +2752,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
         description: String::new(),
         label: "bug".to_owned(),
         workflow_name: "Fix issue".to_owned(),
+        intake_id: None,
         matched_rule: String::new(),
         stage: WorkQueueStage::InProgress,
         run_number: Some(3),
@@ -3641,6 +3643,7 @@ fn an_ad_hoc_run_a_queue_saved_is_dropped_as_bruk_loads() {
         description: "Ad-hoc run launched with workflow 'Release prep'.".to_owned(),
         label: "ad-hoc".to_owned(),
         workflow_name: "Release prep".to_owned(),
+        intake_id: None,
         matched_rule: "ad-hoc → Release prep".to_owned(),
         stage: WorkQueueStage::DoneThisWeek,
         run_number: Some(2),
@@ -3659,6 +3662,7 @@ fn an_ad_hoc_run_a_queue_saved_is_dropped_as_bruk_loads() {
         description: "It 500s.".to_owned(),
         label: "bug".to_owned(),
         workflow_name: "Fix issue".to_owned(),
+        intake_id: None,
         matched_rule: "fallback → Fix issue".to_owned(),
         issue_url: "https://github.com/acme/web/issues/3".to_owned(),
         ..ad_hoc.clone()
@@ -4391,6 +4395,7 @@ fn a_work_queue_item_is_only_its_own_bruks() {
         description: String::new(),
         label: "bug".to_owned(),
         workflow_name: "Fix issue".to_owned(),
+        intake_id: None,
         matched_rule: String::new(),
         stage: WorkQueueStage::InProgress,
         run_number: Some(3),
@@ -7054,4 +7059,84 @@ steps:
         assert_eq!(report.issues, [problem.clone()]);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
     }
+}
+
+#[test]
+fn intake_edits_persist_routing_and_leave_run_history_alone() {
+    use factory_module_api::issues::{Issue, IssueFilterClause};
+    use factory_types::{ProjectIntake, ProjectIntakes, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let mut settings = factory_config::ProjectSettings::empty(
+        "web",
+        &project.root_path.display().to_string(),
+        "main",
+    );
+    settings.github_repo = "acme/web".into();
+    let first = ProjectIntake::new("Everything", github_issue(1).source_id, WorkKind::Issue);
+    let mut second = ProjectIntake::new("Bugs", github_issue(1).source_id, WorkKind::Issue);
+    second.filters.push(IssueFilterClause::label("bug"));
+    let mut rows = ProjectIntakes::try_from(vec![first.clone(), second.clone()]).unwrap();
+    settings.intakes = rows.clone();
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.trusted_authors_only = false;
+    queue.apply_issues(
+        "acme/web",
+        &[
+            Issue::new(1, "Bug", "").with_labels(["bug"]),
+            Issue::new(2, "Docs", ""),
+            Issue::new(3, "Done", ""),
+        ],
+    );
+    queue.reconcile_intakes(&ProjectIntakes::default(), &rows);
+    let done = queue.work_item_mut(&github_issue(3)).unwrap();
+    done.stage = WorkQueueStage::DoneThisWeek;
+    done.run_number = Some(5);
+    let done = done.clone();
+    db.save_project_settings_and_queue(project.id, &settings, &queue)
+        .unwrap();
+    let mut run = ended_fix_run("done", &project, 5, RunExecutionState::Succeeded, 100);
+    run.work_key = Some(done.work_key.clone());
+    db.save_workflow_run(&run).unwrap();
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let state = state_for(&path);
+    update_app_state(|s| s.set(state));
+    crate::select_work_queue_issue(&github_issue(2));
+    rows.edit(first.id, |row| row.enabled = false).unwrap();
+    assert!(crate::save_project_intakes(rows.clone()));
+    assert_ne!(crate::selected_work_queue_issue(), Some(github_issue(2)));
+    let restarted = state_for(&path);
+    let queue = &restarted.queues.work_queues["web"];
+    let bug = queue.work_item(&github_issue(1)).unwrap();
+    assert_eq!(bug.intake_id, Some(second.id));
+    assert_eq!(bug.workflow_name, "Unassigned");
+    assert_eq!(queue.unmatched_issues.len(), 1);
+    assert_eq!(queue.unmatched_issues[0].work_key, github_issue(2));
+    update_app_state(|s| s.set(restarted));
+    rows.remove(second.id).unwrap();
+    assert!(crate::save_project_intakes(rows.clone()));
+    let restarted = state_for(&path);
+    let queue = &restarted.queues.work_queues["web"];
+    assert_eq!(queue.items, [done]);
+    assert!(queue.unmatched_issues.is_empty());
+    assert!(queue.known_issue(&github_issue(2)).is_none());
+    assert_eq!(queue.total_run_count(), 5);
+    assert_eq!(
+        db.load_project_settings(project.id)
+            .unwrap()
+            .unwrap()
+            .intakes,
+        rows
+    );
+    assert_eq!(
+        db.list_workflow_runs_for_project(project.id).unwrap(),
+        [run]
+    );
 }

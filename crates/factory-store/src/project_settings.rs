@@ -334,16 +334,27 @@ pub fn save_project_intakes(intakes: factory_types::ProjectIntakes) -> bool {
                     return;
                 }
                 state.project_settings_error = None;
-                let previous = std::mem::replace(
-                    &mut state.ensure_project_settings_mut(core).intakes,
-                    intakes,
-                );
-                state.persist_active_project_settings(core);
-                if state.project_settings_error.is_some() {
-                    state.ensure_project_settings_mut(core).intakes = previous;
-                    return;
-                }
-                saved = true;
+                let mut settings = state.active_project_settings_clone(core);
+                queues().update(|queues| {
+                    let mut queue = queues.queue_for_name(core, &project);
+                    queue.reconcile_intakes(&settings.intakes, &intakes);
+                    settings.intakes = intakes;
+                    if let (Some(db), Some(id)) = (&core.db, core.project_id_by_name(&project)) {
+                        let result = db.lock().map_err(|err| err.to_string()).and_then(|db| {
+                            db.save_project_settings_and_queue(id, &settings, &queue)
+                                .map_err(|err| err.to_string())
+                        });
+                        if let Err(err) = result {
+                            state.project_settings_error =
+                                Some(format!("Could not save intakes: {err}"));
+                            return;
+                        }
+                    }
+                    state.project_settings.insert(project.clone(), settings);
+                    queues.work_queues.insert(project, queue);
+                    queues.sync_selected_issue_for_active_project(core);
+                    saved = true;
+                });
             })
         })
     });
@@ -1216,6 +1227,10 @@ pub(crate) fn apply_project_settings_to_queue(
     {
         queue.trusted_authors = info.descriptor.trusted_authors_phrase().to_owned();
         queue.tracker_name = info.descriptor.name;
+    }
+    // Intake edits have already routed the persisted queue.
+    if settings.intakes.iter().len() > 0 {
+        return;
     }
     let rules: Vec<IntakeRule> = settings
         .intake_rules
