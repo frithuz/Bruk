@@ -9,7 +9,7 @@ mod common;
 use factory_ui_kit::long_text::{
     TextInRow, label_value_row, mono_block, paragraphs, wrapping_mono_block,
 };
-use nsh_core::{EllipsizeMode, element::Root, platform::Os, prelude::*};
+use nsh_core::{EllipsizeMode, element::Root, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
@@ -140,7 +140,7 @@ fn samples_content() -> impl IntoElement {
 
 fn start() -> App {
     let mut config = EngineConfig::new(Root::new::<Samples>(|| ()));
-    config.environment.os = Os::MacOs;
+    on_a_mac(&mut config);
     config.viewport = Size::new(px(800.0), px(1200.0));
     config.clock = manual_clock();
     let mut app = App::new(Headless::start(config).unwrap());

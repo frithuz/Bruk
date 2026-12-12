@@ -57,6 +57,16 @@ class NshTests(TempDirTestCase):
         self.assertNotIn("no longer vendors", proc.stdout)
         self.assertIn("# the app's lock", stale.read_text(encoding="utf-8"))
 
+    def test_drops_the_crates_pnpm_vendored_for_an_earlier_lockfile(self) -> None:
+        vendored = self.tmp / ".nsh" / "rust" / ".pnpm" / "crates"
+        vendored.mkdir(parents=True)
+        (vendored / "config.toml").write_text("# the crates of an old lockfile\n", encoding="utf-8")
+        generated = self.tmp / ".nsh" / "rust" / "Cargo.toml"
+        generated.write_text("[workspace]\n", encoding="utf-8")
+        self.run_nsh("package", "--target", "macos")
+        self.assertFalse(vendored.parent.exists())
+        self.assertTrue(generated.exists())
+
     def test_lists_the_licenses_of_the_crate_nsh_builds_the_macos_app_through(self) -> None:
         proc = self.run_nsh("package", "--target", "macos")
         manifest = self.tmp / ".nsh" / "rust" / "rust-macos" / "Cargo.toml"

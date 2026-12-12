@@ -229,6 +229,13 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     app.press("id:wf-run-steer-send").unwrap();
     app.wait_for("You steered this step").unwrap();
     assert!(app.screen().shows("skip the e2e suite"));
+    // Pressing Send leaves the box focused, ready for the next note.
+    app.press_key("a").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:wf-run-steer-input").unwrap(),
+        Some("a")
+    );
+    app.press_key("backspace").unwrap();
 
     // Open and close Command Palette from the header button.
     app.press("id:wf-header-search").unwrap();

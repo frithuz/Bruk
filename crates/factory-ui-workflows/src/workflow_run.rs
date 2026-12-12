@@ -2956,6 +2956,8 @@ fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
         .child(steering_target_picker())
         .child(
             view()
+                // Pressing Send leaves the box ready for the next note, as in a chat's composer.
+                .focusable(false)
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))

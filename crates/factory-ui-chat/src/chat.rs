@@ -3845,6 +3845,10 @@ fn chat_composer(
                 .gap(px(5.0))
                 .child(
                     view()
+                        // A press outside a field ends its editing, except in a view that takes no
+                        // focus: pressing Send, Stop or the paper clip leaves the message box
+                        // ready for the next message.
+                        .focusable(false)
                         .rounded(px(12.0))
                         .border_1()
                         .border_color(palette::border_color())

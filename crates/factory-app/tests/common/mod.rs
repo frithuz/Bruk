@@ -11,7 +11,7 @@ use factory_module_api::Module;
 use nsh_core::{
     ApproxTextEngine, Points, ViewKind,
     element::Registry,
-    platform::Os,
+    platform::{Idiom, Os},
     prelude::{Size, px},
 };
 use nsh_engine::EngineConfig;
@@ -187,10 +187,17 @@ fn db_config(db_path: PathBuf, path_env: OsString) -> (EngineConfig, BrukHandedO
         db_path, path_env,
     ));
     let work = load_test_modules(&mut config);
-    config.environment.os = Os::MacOs;
+    on_a_mac(&mut config);
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
     (config, work)
+}
+
+/// Runs `config`'s app as it runs on a Mac: a desktop app, where a press outside a field ends its
+/// editing. The engine starts from a phone otherwise, whatever the system.
+pub fn on_a_mac(config: &mut EngineConfig) {
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
 }
 
 /// The clock every app a test starts runs on: a manual one, standing at the time the test starts
@@ -377,7 +384,7 @@ pub fn start_with_demo_db(db_path: PathBuf) -> App {
         OsString::new(),
     ));
     let work = load_test_modules(&mut config);
-    config.environment.os = Os::MacOs;
+    on_a_mac(&mut config);
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
     let mut app = bruk_app(Headless::start(config).unwrap(), work);
@@ -390,7 +397,7 @@ pub fn start_menubar_popover(db_path: PathBuf) -> App {
     look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_menubar_popover(db_path));
     let work = load_test_modules(&mut config);
-    config.environment.os = Os::MacOs;
+    on_a_mac(&mut config);
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
     bruk_app(Headless::start(config).unwrap(), work)
@@ -438,7 +445,7 @@ pub fn start_with_home_environment_and_secret_store(
     let mut store_in_place = Registry::new();
     store_in_place.setup(move || factory_store::replace_secret_store(Arc::clone(&store)));
     config.ui_sets.push(store_in_place);
-    config.environment.os = Os::MacOs;
+    on_a_mac(&mut config);
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
     bruk_app(Headless::start(config).unwrap(), work)

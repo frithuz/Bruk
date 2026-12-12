@@ -39,10 +39,7 @@ fn native(registry: &mut Registry) {
         factory_types::BRUK_DATA_SCHEMA,
     );
     let _span = boot_log::span("boot.native_module.register");
-    registry
-        .register::<App>()
-        .assets(assets!())
-        .assets(fonts::FONT_ASSETS);
+    registry.register::<App>().assets(fonts::FONT_ASSETS);
 }
 
 /// Root component mounted by `cargo run`, `nsh run`, and `nsh package`.

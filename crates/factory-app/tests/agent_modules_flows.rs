@@ -2979,6 +2979,31 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
     assert!(db.list_chat_usage().unwrap()[0].deleted);
 }
 
+/// Pressing Send in an open chat leaves the message box focused, ready for the next message, though
+/// a press outside a field ends its editing.
+#[test]
+fn pressing_send_in_an_open_chat_leaves_the_message_box_focused() {
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        turn.reply(&format!("Reply to: {}", turn.text));
+        done()
+    });
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let repo_dir = temp.path().join("focus-chat");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    open_chats_for(&mut app, "focus-chat", &repo_dir);
+    send_and_wait(&mut app, &fake, "Where is auth handled", 1);
+    send_and_wait(&mut app, &fake, "And the tests?", 2);
+
+    app.press_key("a").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:chat-composer-input").unwrap(),
+        Some("a")
+    );
+}
+
 #[test]
 fn a_chat_the_claude_cli_started_starts_a_new_conversation() {
     let fake = Fake::ready();

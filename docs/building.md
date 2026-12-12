@@ -33,16 +33,18 @@
 - nsh packages the app with the nsh crates the app is built with, so the version `package.json`
   installs nsh at (`gh-release:longbridge/nsh@<version>`) is always the version of `nsh-core` in
   `Cargo.lock`. While the two differ, the tasks that run nsh (through `scripts/nsh-cli.sh`) refuse
-  to, and so do `pnpm lint:nsh`, `pnpm pipeline` and CI. To move nsh, change both together: the
-  nsh crates' version in `Cargo.toml` and nsh's in `package.json`, then `pnpm install`. If
-  `Cargo.lock` still names the old nsh crates after that, move `.pnpm/crates/config.toml`, which
-  keeps Cargo to the vendored crates, aside while `pnpm exec cargo metadata` locks the new ones, put
-  it back and run `pnpm install` again. `pnpm update` on the nsh crates alone can leave two versions
-  of nsh locked. nsh builds the app through a workspace it writes in `.nsh/rust`, which needs crates
-  the app doesn't, for nsh's hosts on every platform. Cargo takes every crate in this repository
-  from the ones pnpm vendors, so `factory-nsh-runners` locks those too, and the tasks start
-  `.nsh/rust/Cargo.lock` from `Cargo.lock` (`scripts/nsh.sh`). After moving nsh to another version,
-  `pnpm exec bash scripts/sync-nsh-runners.sh` rewrites that crate from what nsh wrote.
+  to, and so do `pnpm lint:nsh`, `pnpm pipeline` and CI. To move nsh, change both together: the nsh
+  crates' version in `Cargo.toml` and nsh's in `package.json`, then `pnpm install`. Move the
+  versions in `crates/factory-nsh-runners/Cargo.toml` along with them, or it keeps the old nsh
+  locked beside the new one. If `Cargo.lock` still names the old nsh crates after that, move
+  `.pnpm/crates/config.toml`, which keeps Cargo to the vendored crates, aside while `pnpm exec cargo
+  metadata` locks the new ones, put it back and run `pnpm install` again. `pnpm update` on the nsh
+  crates alone can leave two versions of nsh locked. nsh builds the app through a workspace it
+  writes in `.nsh/rust`, which needs crates the app doesn't, for nsh's hosts on every platform.
+  Cargo takes every crate in this repository from the ones pnpm vendors, so `factory-nsh-runners`
+  locks those too, and the tasks start `.nsh/rust/Cargo.lock` from `Cargo.lock` (`scripts/nsh.sh`).
+  After moving nsh to another version, `pnpm exec bash scripts/sync-nsh-runners.sh` rewrites that
+  crate from what nsh wrote.
 - Python 3, for the other CI and release scripts and their tests.
 
 The project's tasks are the scripts in `package.json`, which pnpm runs with the toolchain and the
