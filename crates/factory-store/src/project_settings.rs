@@ -234,8 +234,9 @@ pub fn set_project_github_repo(repo: &str) {
                     if settings.github_repo != repo {
                         settings.github_repo = repo;
                         if !demo {
-                            settings.source_connected = false;
-                            settings.source_error = None;
+                            settings
+                                .sources
+                                .mark_unverified(factory_types::GITHUB_ISSUE_SOURCE);
                         }
                     }
                     settings_state.project_settings_error = None;
@@ -380,8 +381,9 @@ pub fn set_project_github_token(raw_token: &str, expiry: &str, on_saved: impl Fn
                     return false;
                 }
                 settings.github_pat_id = Some(rec.id);
-                settings.source_connected = false;
-                settings.source_error = None;
+                settings
+                    .sources
+                    .mark_unverified(factory_types::GITHUB_ISSUE_SOURCE);
                 s.settings.project_settings_error = None;
                 s.settings.project_settings_feedback =
                     Some("Saved personal access token in Keychain for this project.".to_owned());
@@ -415,8 +417,9 @@ pub fn select_project_github_pat(secret_id: &str) {
                     settings.github_auth_mode = IssueSourceAuthMode::PersonalToken;
                     settings.github_pat_id = Some(secret_id.to_owned());
                     settings.github_token_last4 = last4;
-                    settings.source_connected = false;
-                    settings.source_error = None;
+                    settings
+                        .sources
+                        .mark_unverified(factory_types::GITHUB_ISSUE_SOURCE);
                     settings_state.project_settings_error = None;
                     settings_state.project_settings_feedback =
                         Some("Selected GitHub personal access token.".to_owned());
@@ -435,8 +438,9 @@ pub fn use_project_github_cli() {
             let settings = settings_state.ensure_project_settings_mut(core);
             settings.use_github_cli();
             if !demo {
-                settings.source_connected = false;
-                settings.source_error = None;
+                settings
+                    .sources
+                    .mark_unverified(factory_types::GITHUB_ISSUE_SOURCE);
             }
             settings_state.project_settings_error = None;
             settings_state.project_settings_feedback =
@@ -542,7 +546,7 @@ pub fn add_project_intake_rule_with_clauses(
             queues().update(|queues| {
                 project_settings().update(|settings| {
                     let qualifiers = crate::issue_sources::issue_source_qualifiers_untracked(
-                        &settings.active_project_settings_clone(core).issue_source,
+                        &settings.active_project_settings_clone(core),
                         factory_types::WorkKind::Issue,
                     );
                     let condition = clauses
@@ -683,7 +687,9 @@ pub fn toggle_project_trusted_authors_only() {
             queues().update(|queues| {
                 project_settings().update(|settings_state| {
                     let settings = settings_state.ensure_project_settings_mut(core);
-                    settings.trusted_authors_only = !settings.trusted_authors_only;
+                    if let Some(source) = settings.sources.first_settings_mut() {
+                        source.trusted_authors_only = !source.trusted_authors_only;
+                    }
                     settings_state.project_settings_error = None;
                     queues.sync_queue_from_project_settings(core, settings_state);
                     settings_state.persist_active_project_settings(core);
@@ -698,7 +704,9 @@ pub fn toggle_project_add_working_label() {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {
             let settings = settings_state.ensure_project_settings_mut(core);
-            settings.add_working_label = !settings.add_working_label;
+            if let Some(source) = settings.sources.first_settings_mut() {
+                source.add_working_label = !source.add_working_label;
+            }
             settings_state.persist_active_project_settings(core);
         })
     });
@@ -1091,16 +1099,19 @@ pub(crate) fn apply_project_settings_to_queue(
     queue: &mut ProjectWorkQueue,
 ) {
     queue.max_agent_slots = settings.max_concurrent_runs;
-    queue.trusted_authors_only = settings.trusted_authors_only;
+    queue.trusted_authors_only = settings
+        .sources
+        .first()
+        .is_none_or(|s| s.settings.trusted_authors_only);
     queue.qualifiers = crate::issue_sources::issue_source_qualifiers_untracked(
-        &settings.issue_source,
+        settings,
         factory_types::WorkKind::Issue,
     );
     queue.trusted_authors = String::new();
-    let source = settings.issue_source.module_source();
-    if let Some(info) = crate::issue_sources::issue_sources_untracked()
-        .into_iter()
-        .find(|info| info.descriptor.id.as_str() == source)
+    if let Some(source) = settings.sources.first()
+        && let Some(info) = crate::issue_sources::issue_sources_untracked()
+            .into_iter()
+            .find(|info| info.descriptor.id.as_str() == source.module_source_id)
     {
         queue.trusted_authors = info.descriptor.trusted_authors_phrase().to_owned();
         queue.tracker_name = info.descriptor.name;
@@ -1136,14 +1147,14 @@ pub(crate) fn reapply_project_settings_to_queues() {
 
 /// Leaves project `project_name`'s issue source to be verified again with *Test & Sync*, after its
 /// settings changed.
-pub(crate) fn mark_issue_source_unverified(project_name: &str) {
+pub(crate) fn mark_issue_source_unverified(project_name: &str, module: &str) {
     core().with_untracked(|core| {
         project_settings().update(|settings| {
             if let Some(project) = settings.project_settings.get_mut(project_name)
-                && (project.source_connected || project.source_error.is_some())
+                && let Some(source) = project.sources.by_module(module)
+                && (source.settings.connected || source.settings.last_error.is_some())
             {
-                project.source_connected = false;
-                project.source_error = None;
+                project.sources.mark_unverified(module);
                 settings.persist_project_settings_by_name(core, project_name);
             }
         })

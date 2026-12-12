@@ -8,6 +8,7 @@ pub mod mcp;
 pub mod parallel_steps;
 pub mod preferences;
 pub mod project_settings;
+pub mod project_sources;
 pub mod reset;
 pub mod sandbox_policy;
 pub mod subagents;
@@ -41,6 +42,7 @@ pub use project_settings::{
     ProjectIntakeRule, ProjectSandboxMode, ProjectSettings, ProjectSettingsError,
     ProjectSettingsTab, ProjectWorkflowSetting,
 };
+pub use project_sources::{ProjectSource, ProjectSources, SourceError, SourceSettings};
 pub use reset::LeftBehind;
 pub use sandbox_policy::{SandboxNetworkPolicy, SandboxRequestAnswer, TrustedHostError};
 pub use subagents::{DEFAULT_SUBAGENTS_AT_ONCE, MAX_SUBAGENTS_AT_ONCE, subagents_at_once};

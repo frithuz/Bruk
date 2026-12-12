@@ -107,7 +107,9 @@ pub(crate) fn project_checks_issues(core: &Core, settings: &ProjectSettings) -> 
     !core.demo_mode
         && settings.checks_issues_by_itself()
         && core.project_id_by_name(&settings.project_name).is_some()
-        && issue_source_unavailable(&settings.issue_source).is_none()
+        && settings
+            .issue_source()
+            .is_some_and(|source| issue_source_unavailable(&source).is_none())
 }
 
 /// The projects due a check now.

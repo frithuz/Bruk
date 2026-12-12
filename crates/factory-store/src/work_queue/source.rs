@@ -9,9 +9,7 @@ use nsh_core::prelude::*;
 
 use crate::events::{AppEvent, publish};
 use crate::host::module_host_slot;
-use crate::issue_sources::{
-    host_error, issue_project, issue_source_unavailable, project_source, run_issue_source,
-};
+use crate::issue_sources::{host_error, issue_project, issue_source_unavailable, run_issue_source};
 use crate::jobs::{flatten_worker_result, run_in_background};
 use crate::project_settings::{apply_project_settings_to_queue, project_settings};
 use crate::runs::held_back::waiting_queue_workflows;
@@ -43,7 +41,8 @@ pub(crate) fn spawn_working_label_update(project_name: &str, key: &WorkKey, add:
                 return None;
             }
             let settings = settings_state.project_settings.get(project_name)?;
-            if !settings.source_connected || !settings.add_working_label {
+            let source = &settings.sources.get(&key.source_id)?.settings;
+            if !source.connected || !source.add_working_label {
                 return None;
             }
             run_issue_source(core, settings, key)
@@ -240,9 +239,14 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                             return;
                         }
 
-                        let (source_id, source) = project_source(&settings);
-                        let source = source.to_owned();
-                        if let Some(why) = issue_source_unavailable(&settings.issue_source) {
+                        let Some(connection) = settings.sources.first() else {
+                            fail(shell, settings_state, "Configure a source before syncing.".to_owned());
+                            return;
+                        };
+                        let source_id = connection.id.clone();
+                        let source = connection.module_source_id.clone();
+                        let module_source = factory_types::IssueSourceKind::Module(source.clone());
+                        if let Some(why) = issue_source_unavailable(&module_source) {
                             fail(shell, settings_state, why);
                             return;
                         }
@@ -341,6 +345,16 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                                 if core.demo_mode {
                                     return;
                                 }
+                                // The picker can change while the request is in flight.
+                                let Some(settings) = settings_state.project_settings.get_mut(&project_name) else {
+                                    return;
+                                };
+                                if !settings.sources.first().is_some_and(|s| s.id == source_id && s.module_source_id == source) {
+                                    return;
+                                }
+                                let Some(connection) = settings.sources.settings_mut(&source_id) else {
+                                    return;
+                                };
                                 match result {
                                     Ok(list) => {
                                         // Issues the tracker completed show in Done, not as open.
@@ -350,14 +364,11 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                                             .filter(|issue| !issue.is_completed())
                                             .count()
                                             as u32;
-                                        if let Some(settings) =
-                                            settings_state.project_settings.get_mut(&project_name)
-                                        {
-                                            settings.apply_sync_success(
-                                                open_count,
-                                                current_unix_seconds(),
-                                            );
-                                        }
+                                        connection.apply_sync_success(
+                                            factory_types::WorkKind::Issue,
+                                            open_count,
+                                            current_unix_seconds(),
+                                        );
                                         let settings_snapshot =
                                             settings_state.project_settings.get(&project_name).cloned();
                                         let diff = {
@@ -440,11 +451,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                                             target: "bruk::work_queue",
                                             "work_queue.sync.failed project={project_name:?} source={source} kind={kind:?} err={message}"
                                         );
-                                        if let Some(settings) =
-                                            settings_state.project_settings.get_mut(&project_name)
-                                        {
-                                            settings.apply_sync_error(&message);
-                                        }
+                                        connection.apply_sync_error(&message);
                                         settings_state
                                             .persist_project_settings_by_name(core, &project_name);
                                         if !quiet {

@@ -746,7 +746,7 @@ fn held_and_failed_runs_keep_the_original_work_key_after_changing_trackers() {
         };
         db.save_workflow_run_hold(&run.id, Some(&record)).unwrap();
         let mut settings = ProjectSettings::empty("payments", &dir.display().to_string(), "main");
-        settings.issue_source = IssueSourceKind::Module("itsaplan".to_owned());
+        settings.set_issue_source(IssueSourceKind::Module("itsaplan".to_owned()));
         db.save_project_settings(run.project_id, &settings).unwrap();
 
         {
@@ -4565,7 +4565,15 @@ fn synced_intake_settings(
         "agent-ready",
     )];
     settings.set_fallback_workflow("Fix issue");
-    settings.apply_sync_success(0, factory_github::current_unix_seconds());
+    settings
+        .sources
+        .first_settings_mut()
+        .unwrap()
+        .apply_sync_success(
+            factory_types::WorkKind::Issue,
+            0,
+            factory_github::current_unix_seconds(),
+        );
     settings
 }
 
@@ -4626,8 +4634,12 @@ fn projects_whose_issues_have_synced_check_for_new_ones_at_launch_without_being_
             let project = db.register_project(name, &repo_dir, "main", "").unwrap();
             let mut settings = synced_intake_settings(name, &repo_dir);
             if name == "launch-gamma" {
-                settings.last_synced_at = None;
-                settings.source_connected = false;
+                settings
+                    .sources
+                    .first_settings_mut()
+                    .unwrap()
+                    .last_synced_at = None;
+                settings.sources.first_settings_mut().unwrap().connected = false;
             }
             db.save_project_settings(project.id, &settings).unwrap();
             project.id

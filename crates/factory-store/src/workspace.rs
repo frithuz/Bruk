@@ -836,7 +836,12 @@ pub(crate) fn selected_project_workspace_health(
     WorkspaceHealth {
         unloaded: picker.unloaded_notice(),
         held_back: picker.held_back_notice(),
-        source_error: source_error_notice(project_settings.source_error.as_deref()),
+        source_error: source_error_notice(
+            project_settings
+                .sources
+                .iter()
+                .find_map(|s| s.settings.last_error.as_deref()),
+        ),
         intake_problem: intake_problem_notice(&project_settings, &overview),
     }
 }

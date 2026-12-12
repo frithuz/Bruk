@@ -6182,7 +6182,7 @@ fn add_intake_project(db_path: &Path, name: &str, repo_dir: &Path, workflow: &st
     let project = db.register_project(name, repo_dir, "main", "").unwrap();
     let mut settings =
         factory_config::ProjectSettings::empty(name, &repo_dir.display().to_string(), "main");
-    settings.issue_source = factory_types::IssueSourceKind::Module(ISSUES.to_owned());
+    settings.set_issue_source(factory_types::IssueSourceKind::Module(ISSUES.to_owned()));
     settings.auto_start_matching_work = true;
     settings.set_fallback_workflow(workflow);
     db.save_project_settings(project.id, &settings).unwrap();
@@ -6285,7 +6285,16 @@ fn an_issue_the_tracker_completed_shows_in_done_with_nothing_left_to_do() {
             .unwrap()
             .load_project_settings(project_id)
             .unwrap()
-            .is_some_and(|settings| settings.source_connected && settings.open_issues_count == 1)
+            .is_some_and(|settings| {
+                settings.sources.first().is_some_and(|source| {
+                    source.settings.connected
+                        && source
+                            .settings
+                            .open_counts
+                            .get(&factory_types::WorkKind::Issue)
+                            == Some(&1)
+                })
+            })
     });
 
     app.press("id:wq-card-test-issues-issue-8").unwrap();

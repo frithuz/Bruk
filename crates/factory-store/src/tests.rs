@@ -924,7 +924,11 @@ fn the_workspace_says_what_needs_fixing_in_the_project() {
     // A failed sync, and intake rules sending issues to Tag, which an issue can't run, and to
     // Fix issue, which it can.
     let settings = s.settings.project_settings.get_mut("web").unwrap();
-    settings.apply_sync_error("GitHub said the token expired.");
+    settings
+        .sources
+        .first_settings_mut()
+        .unwrap()
+        .apply_sync_error("GitHub said the token expired.");
     settings.set_fallback_workflow("Tag");
     settings
         .intake_rules
@@ -6922,4 +6926,57 @@ fn the_run_history_opens_on_its_project_and_opens_any_run_on_any_page() {
     );
     crate::clear_runs_filters();
     assert_eq!(crate::runs_page().total, 32);
+}
+
+#[test]
+fn project_sources_round_trip_and_resolve_by_project_id() {
+    use factory_config::{ProjectSource, ProjectSources};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind};
+
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let root = temp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("Tools", root, "main", "").unwrap();
+    let mut settings = factory_config::ProjectSettings::empty("Tools", "", "main");
+    let mut repo = ProjectSource::new(ProjectSourceId::new("team:repo"), "github");
+    repo.settings.apply_sync_success(WorkKind::Issue, 4, 100);
+    repo.settings
+        .apply_sync_success(WorkKind::PullRequest, 2, 101);
+    let mut plan = ProjectSource::new(ProjectSourceId::new("marketing"), "itsaplan");
+    plan.settings.trusted_authors_only = false;
+    plan.settings.add_working_label = false;
+    plan.settings.apply_sync_success(WorkKind::Issue, 9, 102);
+    plan.settings.apply_sync_error("Unavailable");
+    settings.sources = ProjectSources::try_from(vec![repo.clone(), plan.clone()]).unwrap();
+    db.save_project_settings(project.id, &settings).unwrap();
+    drop(db);
+
+    let state = state_for(&db_path);
+    let loaded = &state.settings.project_settings["Tools"];
+    assert_eq!(loaded.sources, settings.sources);
+    assert_eq!(
+        loaded.sources.get(&repo.id).unwrap().settings.open_counts[&WorkKind::Issue],
+        4
+    );
+    assert_eq!(
+        loaded
+            .sources
+            .get(&plan.id)
+            .unwrap()
+            .settings
+            .last_synced_at,
+        Some(102)
+    );
+    for source in [repo, plan] {
+        let key = WorkKey::new(source.id.clone(), WorkKind::Issue, 12);
+        let resolved = crate::issue_sources::run_issue_source(&state.core, loaded, &key).unwrap();
+        assert_eq!(resolved.id, source.module_source_id);
+        assert_eq!(resolved.source_id, source.id);
+    }
+    let missing = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 12);
+    assert!(crate::issue_sources::run_issue_source(&state.core, loaded, &missing).is_none());
 }

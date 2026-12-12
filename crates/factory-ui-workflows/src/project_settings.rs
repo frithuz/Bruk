@@ -225,10 +225,10 @@ fn issues_and_intake_tab() -> impl IntoElement {
 /// that offers none, or that no module that is on contributes, gets the standard label filter,
 /// so rules can still be written.
 fn active_qualifiers() -> Vec<IssueFilterQualifier> {
-    let qualifiers = store::issue_source_qualifiers(
-        &store::active_project_settings().issue_source,
-        factory_types::WorkKind::Issue,
-    );
+    let qualifiers = store::active_project_settings()
+        .issue_source()
+        .map(|source| store::issue_source_qualifiers(&source, factory_types::WorkKind::Issue))
+        .unwrap_or_default();
     if qualifiers.is_empty() {
         vec![
             IssueFilterQualifier::new(standard::LABEL, "Has label", "Issue label")
@@ -255,7 +255,7 @@ fn issue_source_section(form: SettingsFormState) -> impl IntoElement {
             "Where this project's work comes from. Each project uses one source.",
         ))
         .child(dynamic(move || {
-            let selected = store::active_project_settings().issue_source;
+            let selected = store::active_project_settings().issue_source();
             let mut cards = view().flex_row().gap(px(12.0));
             let sources = store::issue_sources();
             for source in &sources {
@@ -267,12 +267,15 @@ fn issue_source_section(form: SettingsFormState) -> impl IntoElement {
                     title: source.descriptor.name.clone(),
                     description: source.descriptor.description.clone(),
                     module: Some(source.module_name.clone()),
-                    selected: selected == kind,
+                    selected: selected.as_ref() == Some(&kind),
                     disabled: false,
                     kind,
                 }));
             }
             // The project's source when no module that is on offers it any more.
+            let Some(selected) = selected else {
+                return cards;
+            };
             let id = selected.module_source();
             if !sources.iter().any(|s| s.descriptor.id.as_str() == id) {
                 cards = cards.child(source_option_card(SourceCard {
@@ -446,7 +449,10 @@ fn module_source_details(form: SettingsFormState) -> impl IntoElement {
     store::ensure_issue_source_page();
     let page = store::issue_source_page();
     let settings = store::active_project_settings();
-    let unavailable = store::issue_source_unavailable(&settings.issue_source);
+    let unavailable = settings
+        .issue_source()
+        .as_ref()
+        .and_then(store::issue_source_unavailable);
     let mut details = view().gap(px(12.0));
     if let Some(why) = unavailable.clone() {
         details = details.child(
@@ -1624,8 +1630,8 @@ const TRUSTED_AUTHORS_NOTE: &str = "Anyone can open an issue. Issues from others
 
 /// The active project's source's words for the authors it trusts, and what it says under the
 /// switch: Bruk's own for a source no module that is on offers.
-fn trusted_authors_words(source: &IssueSourceKind) -> (String, String) {
-    match store::issue_source(source.module_source()) {
+fn trusted_authors_words(source: Option<IssueSourceKind>) -> (String, String) {
+    match source.and_then(|s| store::issue_source(s.module_source())) {
         Some(info) => (
             info.descriptor.trusted_authors_phrase().to_owned(),
             info.descriptor
@@ -1643,8 +1649,11 @@ fn trusted_authors_words(source: &IssueSourceKind) -> (String, String) {
 fn trusted_authors_card() -> impl IntoElement {
     dynamic(|| {
         let settings = store::active_project_settings();
-        let checked = settings.trusted_authors_only;
-        let (trusted, note) = trusted_authors_words(&settings.issue_source);
+        let checked = settings
+            .sources
+            .first()
+            .is_none_or(|s| s.settings.trusted_authors_only);
+        let (trusted, note) = trusted_authors_words(settings.issue_source());
         let title = format!("Only queue issues from {trusted}");
         view()
             .flex_row()
@@ -1785,7 +1794,10 @@ fn update_issue_fieldset() -> impl IntoElement {
             .child(checkbox_line(
                 "ps-update-working-label",
                 "Add the label agent-working while a run is active",
-                settings.add_working_label,
+                settings
+                    .sources
+                    .first()
+                    .is_some_and(|s| s.settings.add_working_label),
                 store::toggle_project_add_working_label,
             ));
         // Saved, but runs don't post this comment yet.
@@ -1798,7 +1810,10 @@ fn update_issue_fieldset() -> impl IntoElement {
             ));
         }
         // Only a GitHub Issues source's issues can be closed by a pull request.
-        if settings.issue_source.pull_requests_close_issues() {
+        if settings
+            .issue_source()
+            .is_some_and(|s| s.pull_requests_close_issues())
+        {
             fields = fields.child(checkbox_line(
                 "ps-update-link-pr",
                 "Link the pull request so merging closes the issue",

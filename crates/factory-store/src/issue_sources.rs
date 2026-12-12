@@ -124,10 +124,13 @@ pub fn issue_source_qualifiers(
 }
 
 pub(crate) fn issue_source_qualifiers_untracked(
-    source: &IssueSourceKind,
+    settings: &ProjectSettings,
     kind: WorkKind,
 ) -> Vec<IssueFilterQualifier> {
-    qualifiers_in(issue_sources_untracked(), source, kind)
+    settings
+        .issue_source()
+        .map(|source| qualifiers_in(issue_sources_untracked(), &source, kind))
+        .unwrap_or_default()
 }
 
 fn qualifiers_in(
@@ -217,26 +220,20 @@ pub(crate) fn issue_project(core: &Core, settings: &ProjectSettings) -> Option<I
     Some(project)
 }
 
-/// Single-source settings seed the project's connection ID from the module source.
-/// Sync and mutation lookup must use the same mapping.
-pub(crate) fn project_source(settings: &ProjectSettings) -> (ProjectSourceId, &str) {
-    let id = settings.issue_source.module_source();
-    (ProjectSourceId::new(id), id)
-}
-
 pub(crate) fn run_issue_source(
     core: &Core,
     settings: &ProjectSettings,
     key: &WorkKey,
 ) -> Option<factory_runner::RunIssueSource> {
-    let (source_id, id) = project_source(settings);
+    let source = settings.sources.get(&key.source_id)?;
+    let id = &source.module_source_id;
     let info = issue_sources_untracked()
         .into_iter()
         .find(|info| info.descriptor.id.as_str() == id);
     factory_runner::RunIssueSource::for_work(
         key,
         [factory_runner::RunIssueSource {
-            source_id,
+            source_id: source.id.clone(),
             id: id.to_owned(),
             name: info
                 .as_ref()
@@ -298,11 +295,11 @@ fn read_tracker<T: Send + 'static>(
     let connection = core().with_untracked(|core| {
         project_settings().with_untracked(|state| {
             let settings = state.project_settings.get(project_name)?;
-            let (id, source) = project_source(settings);
-            if id != *source_id {
-                return None;
-            }
-            Some((issue_project(core, settings)?, source.to_owned()))
+            let source = settings.sources.get(source_id)?;
+            Some((
+                issue_project(core, settings)?,
+                source.module_source_id.clone(),
+            ))
         })
     });
     let Some((project, source)) = connection else {
@@ -357,8 +354,15 @@ fn active() -> (String, String, Option<IssueProject>) {
             let settings = state.active_project_settings_clone(core);
             (
                 settings.project_name.clone(),
-                settings.issue_source.module_source().to_owned(),
-                issue_project(core, &settings),
+                settings
+                    .sources
+                    .first()
+                    .map(|s| s.module_source_id.clone())
+                    .unwrap_or_default(),
+                settings
+                    .sources
+                    .first()
+                    .and_then(|_| issue_project(core, &settings)),
             )
         })
     })
@@ -653,7 +657,7 @@ pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
                 }
             });
             if ok {
-                crate::project_settings::mark_issue_source_unverified(&project);
+                crate::project_settings::mark_issue_source_unverified(&project, &source);
                 reload_issue_source_schema();
             }
         },
@@ -671,7 +675,7 @@ pub(crate) fn github_settings_to_move(core: &Core) -> Vec<(u64, SettingsMap)> {
         state
             .project_settings
             .values()
-            .filter(|settings| settings.issue_source.is_source(GITHUB_ISSUE_SOURCE))
+            .filter(|settings| settings.sources.by_module(GITHUB_ISSUE_SOURCE).is_some())
             .filter_map(|settings| {
                 let id = core.project_id_by_name(&settings.project_name)?;
                 let mut values = SettingsMap::new();

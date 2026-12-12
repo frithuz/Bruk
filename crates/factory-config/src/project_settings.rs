@@ -5,12 +5,13 @@ use std::{collections::BTreeSet, time::Duration};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use factory_github::github::{DetectedGitRemote, current_unix_seconds, format_synced_relative};
+use factory_github::github::{DetectedGitRemote, current_unix_seconds};
 use factory_module_api::issues::{IssueFilterClause, IssueFilterQualifier, effective_clauses};
 use factory_types::{AgentProviderId, SecretId, default_provider, is_retired_provider};
 
 use crate::{
-    bruk_home::validate_branch_name, mcp::McpServerDef, sandbox_policy::SandboxNetworkPolicy,
+    ProjectSources, bruk_home::validate_branch_name, mcp::McpServerDef,
+    sandbox_policy::SandboxNetworkPolicy,
 };
 
 /// The step timeout of a project that hasn't set its own, in minutes (BRUK-116).
@@ -203,7 +204,7 @@ pub struct ProjectSettings {
     pub archived: bool,
 
     // Issues & intake
-    pub issue_source: IssueSourceKind,
+    pub sources: ProjectSources,
     pub github_repo: String,
     pub github_auth_mode: IssueSourceAuthMode,
     /// Legacy preview field kept for backward-compat deserialization; replaced by `github_pat_id`.
@@ -213,22 +214,11 @@ pub struct ProjectSettings {
     /// this project signs in with.
     #[serde(default)]
     pub github_pat_id: Option<SecretId>,
-    pub source_connected: bool,
-    pub open_issues_count: u32,
-    pub last_synced_label: String,
-    #[serde(default)]
-    pub last_synced_at: Option<i64>,
-    #[serde(default)]
-    pub source_error: Option<String>,
     /// Filter clauses (AND-combined) an issue has to pass to become work, with qualifiers of the
     /// project's issue source, which applies them when it lists issues.
     #[serde(default)]
     pub intake_filters: Vec<IssueFilterClause>,
     pub intake_rules: Vec<ProjectIntakeRule>,
-    /// Whether only issues opened by the repository's owner, members and collaborators are
-    /// queued. On unless turned off, settings saved before it existed included.
-    #[serde(default = "trusted_authors_only_by_default")]
-    pub trusted_authors_only: bool,
     pub max_concurrent_runs: u32,
     /// How many subagents an agent step or a chat turn runs at once in this project, unless a
     /// step's workflow says otherwise; `None` follows Preferences (see [`crate::subagents`]).
@@ -251,7 +241,6 @@ pub struct ProjectSettings {
     /// automatic starting off, and they stay as the reason until it's back on.
     #[serde(default)]
     pub failed_runs_in_a_row: Vec<FailedRun>,
-    pub add_working_label: bool,
     pub comment_with_run_summary: bool,
     pub link_pr_closes_issue: bool,
 
@@ -298,10 +287,6 @@ pub struct ProjectSettings {
 
     next_rule_id: u64,
     next_env_id: u64,
-}
-
-fn trusted_authors_only_by_default() -> bool {
-    true
 }
 
 fn default_issue_check_minutes() -> u32 {
@@ -364,7 +349,10 @@ impl ProjectSettings {
     /// have synced (with Sync or Test & Sync), in a project that isn't archived. Whether the
     /// source's module is on is the module host's to say.
     pub fn checks_issues_by_itself(&self) -> bool {
-        self.last_synced_at.is_some() && !self.archived
+        self.sources
+            .first()
+            .is_some_and(|source| source.settings.last_synced_at.is_some())
+            && !self.archived
     }
 
     /// Turns Start matching work automatically on or off. Turning it on starts the count of failed
@@ -439,26 +427,19 @@ impl ProjectSettings {
             auto_cleanup_worktrees: true,
             archived: false,
 
-            issue_source: IssueSourceKind::github(),
+            sources: ProjectSources::github(),
             github_repo: String::new(),
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
             github_token_last4: None,
             github_pat_id: None,
-            source_connected: false,
-            open_issues_count: 0,
-            last_synced_label: "Never synced".to_owned(),
-            last_synced_at: None,
-            source_error: None,
             intake_filters: Vec::new(),
             intake_rules: Vec::new(),
-            trusted_authors_only: true,
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
             max_parallel_steps: None,
             auto_start_matching_work: false,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
             failed_runs_in_a_row: Vec::new(),
-            add_working_label: true,
             comment_with_run_summary: true,
             link_pr_closes_issue: true,
 
@@ -525,16 +506,20 @@ impl ProjectSettings {
             auto_cleanup_worktrees: true,
             archived: false,
 
-            issue_source: IssueSourceKind::github(),
+            sources: {
+                let mut sources = ProjectSources::github();
+                let sample = sources.first_settings_mut().unwrap();
+                sample.connected = true;
+                sample
+                    .open_counts
+                    .insert(factory_types::WorkKind::Issue, 14);
+                sample.last_synced_label = "synced 1 min ago".to_owned();
+                sources
+            },
             github_repo: "acme/api-gateway".to_owned(),
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
             github_token_last4: None,
             github_pat_id: None,
-            source_connected: true,
-            open_issues_count: 14,
-            last_synced_label: "synced 1 min ago".to_owned(),
-            last_synced_at: None,
-            source_error: None,
             intake_filters: vec![IssueFilterClause::label("agent-ready")],
             intake_rules: vec![
                 ProjectIntakeRule {
@@ -556,14 +541,12 @@ impl ProjectSettings {
                     workflow_name: "Triage new issues".to_owned(),
                 },
             ],
-            trusted_authors_only: true,
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
             max_parallel_steps: None,
             auto_start_matching_work: true,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
             failed_runs_in_a_row: Vec::new(),
-            add_working_label: true,
             comment_with_run_summary: true,
             link_pr_closes_issue: true,
 
@@ -654,8 +637,9 @@ impl ProjectSettings {
         settings.project_name = "marketing-site".to_owned();
         settings.git_remote = "origin · git@github.com:acme/marketing-site.git".to_owned();
         settings.github_repo = "acme/marketing-site".to_owned();
-        settings.open_issues_count = 6;
-        settings.last_synced_label = "synced 3 min ago".to_owned();
+        let source = settings.sources.first_settings_mut().unwrap();
+        source.open_counts.insert(factory_types::WorkKind::Issue, 6);
+        source.last_synced_label = "synced 3 min ago".to_owned();
         settings
     }
 
@@ -664,8 +648,9 @@ impl ProjectSettings {
         settings.project_name = "mobile-app".to_owned();
         settings.git_remote = "origin · git@github.com:acme/mobile-app.git".to_owned();
         settings.github_repo = "acme/mobile-app".to_owned();
-        settings.open_issues_count = 9;
-        settings.last_synced_label = "synced 2 min ago".to_owned();
+        let source = settings.sources.first_settings_mut().unwrap();
+        source.open_counts.insert(factory_types::WorkKind::Issue, 9);
+        source.last_synced_label = "synced 2 min ago".to_owned();
         settings.default_provider = AgentProviderId::from_static("codex");
         settings
     }
@@ -675,8 +660,9 @@ impl ProjectSettings {
         settings.project_name = project_name.to_owned();
         settings.git_remote = format!("origin · git@github.com:acme/{project_name}.git");
         settings.github_repo = format!("acme/{project_name}");
-        settings.open_issues_count = 4;
-        settings.last_synced_label = "synced just now".to_owned();
+        let source = settings.sources.first_settings_mut().unwrap();
+        source.open_counts.insert(factory_types::WorkKind::Issue, 4);
+        source.last_synced_label = "synced just now".to_owned();
         settings
     }
 
@@ -766,25 +752,10 @@ impl ProjectSettings {
 
     /// [`ProjectSettings::source_status_text`] as of `now_unix`, in Unix seconds.
     pub fn source_status_text_at(&self, now_unix: i64) -> String {
-        if let Some(err) = self
-            .source_error
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            format!("Sync error · {err}")
-        } else if !self.source_connected {
-            "Ready to verify · press Test & Sync".to_owned()
-        } else {
-            let synced = match self.last_synced_at {
-                Some(ts) => format_synced_relative(ts, now_unix),
-                None => self.last_synced_label.clone(),
-            };
-            format!(
-                "Connected · {} open issues · {}",
-                self.open_issues_count, synced
-            )
-        }
+        self.sources.first().map_or_else(
+            || "No source configured".to_owned(),
+            |source| source.settings.status_text_at(now_unix),
+        )
     }
 
     /// Applies auto-detected git remote metadata when the fields have not yet been configured.
@@ -797,31 +768,6 @@ impl ProjectSettings {
         {
             self.github_repo = slug.clone();
         }
-    }
-
-    /// Records a successful sync with the project's issue source.
-    pub fn apply_sync_success(&mut self, open_issues_count: u32, synced_at_unix: i64) {
-        self.apply_sync_success_at(open_issues_count, synced_at_unix, current_unix_seconds());
-    }
-
-    /// [`ProjectSettings::apply_sync_success`] as of `now_unix`, in Unix seconds.
-    pub fn apply_sync_success_at(
-        &mut self,
-        open_issues_count: u32,
-        synced_at_unix: i64,
-        now_unix: i64,
-    ) {
-        self.source_connected = true;
-        self.source_error = None;
-        self.open_issues_count = open_issues_count;
-        self.last_synced_at = Some(synced_at_unix);
-        self.last_synced_label = format_synced_relative(synced_at_unix, now_unix);
-    }
-
-    /// Records a failed sync with the project's issue source.
-    pub fn apply_sync_error(&mut self, error: impl Into<String>) {
-        self.source_connected = false;
-        self.source_error = Some(error.into());
     }
 
     /// Returns the workflow name configured on the catch-all fallback intake rule, if any.
@@ -884,14 +830,15 @@ impl ProjectSettings {
         }
     }
 
-    /// Selects the project's issue source. Switching to another one leaves it unverified until
-    /// it syncs.
+    /// The module shown by the single-source picker.
+    pub fn issue_source(&self) -> Option<IssueSourceKind> {
+        self.sources
+            .first()
+            .map(|source| IssueSourceKind::Module(source.module_source_id.clone()))
+    }
+
     pub fn set_issue_source(&mut self, source: IssueSourceKind) {
-        if self.issue_source != source {
-            self.issue_source = source;
-            self.source_connected = false;
-            self.source_error = None;
-        }
+        self.sources.select(source.module_source());
     }
 
     /// Switches GitHub sign-in to a masked personal access token.
@@ -908,14 +855,12 @@ impl ProjectSettings {
         };
         self.github_auth_mode = IssueSourceAuthMode::PersonalToken;
         self.github_token_last4 = Some(tail);
-        self.source_connected = true;
         Ok(())
     }
 
     /// Switches GitHub sign-in back to the local GitHub CLI session.
     pub fn use_github_cli(&mut self) {
         self.github_auth_mode = IssueSourceAuthMode::GitHubCli;
-        self.source_connected = true;
     }
 
     /// Adds a new label intake rule right before the catch-all fallback row.
@@ -1217,22 +1162,6 @@ mod tests {
         assert_eq!(again.max_concurrent_subagents, Some(2));
     }
 
-    #[test]
-    fn settings_saved_before_the_trusted_author_check_load_with_it_on() {
-        let mut json =
-            serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
-        json.as_object_mut().unwrap().remove("trusted_authors_only");
-
-        let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
-        assert!(loaded.trusted_authors_only);
-
-        let mut anyone = ProjectSettings::empty("api", "/tmp/api", "main");
-        anyone.trusted_authors_only = false;
-        let round_trip: ProjectSettings =
-            serde_json::from_str(&serde_json::to_string(&anyone).unwrap()).unwrap();
-        assert!(!round_trip.trusted_authors_only);
-    }
-
     /// Every project checks for new issues every five minutes unless it says otherwise, settings
     /// saved before the check existed included, and Project Settings keeps it between one minute
     /// and an hour (BRUK-141).
@@ -1354,12 +1283,24 @@ mod tests {
     fn a_project_checks_for_new_issues_by_itself_once_its_issues_have_synced() {
         let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
         assert!(!settings.checks_issues_by_itself());
-        settings.apply_sync_error("gh isn't on PATH");
+        settings
+            .sources
+            .first_settings_mut()
+            .unwrap()
+            .apply_sync_error("gh isn't on PATH");
         assert!(!settings.checks_issues_by_itself());
-        settings.apply_sync_success(3, 1_700_000_000);
+        settings
+            .sources
+            .first_settings_mut()
+            .unwrap()
+            .apply_sync_success(factory_types::WorkKind::Issue, 3, 1_700_000_000);
         assert!(settings.checks_issues_by_itself());
         // A sync that fails later tries again at the next check.
-        settings.apply_sync_error("HTTP 502");
+        settings
+            .sources
+            .first_settings_mut()
+            .unwrap()
+            .apply_sync_error("HTTP 502");
         assert!(settings.checks_issues_by_itself());
 
         settings.archived = true;
@@ -1371,8 +1312,11 @@ mod tests {
     fn a_sources_last_sync_is_told_from_the_time_its_shown() {
         let synced_at = 1_700_000_000;
         let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
-        settings.apply_sync_success_at(3, synced_at, synced_at + 2 * 60 * 60);
-        assert_eq!(settings.last_synced_label, "synced 2 hr ago");
+        settings
+            .sources
+            .first_settings_mut()
+            .unwrap()
+            .apply_sync_success(factory_types::WorkKind::Issue, 3, synced_at);
 
         let status = |now| settings.source_status_text_at(now);
         assert_eq!(
@@ -1395,70 +1339,12 @@ mod tests {
     }
 
     #[test]
-    fn issue_sources_saved_before_modules_load_as_githubs() {
-        for saved in [r#""git_hub_issues""#, r#""module""#, r#""extension""#] {
-            assert_eq!(
-                serde_json::from_str::<IssueSourceKind>(saved).unwrap(),
-                IssueSourceKind::github(),
-                "{saved}"
-            );
-        }
-        let jira = IssueSourceKind::Module("jira".to_owned());
-        let saved = serde_json::to_string(&jira).unwrap();
-        assert_eq!(saved, r#"{"module":"jira"}"#);
-        assert_eq!(
-            serde_json::from_str::<IssueSourceKind>(&saved).unwrap(),
-            jira
-        );
-        assert!(serde_json::from_str::<IssueSourceKind>(r#""linear""#).is_err());
-    }
-
-    /// A project that picked the itsaplan placeholder Bruk showed before It's a Plan had a module
-    /// loads with that module's source picked, its workspace and agent member left behind, and
-    /// waits to be verified. Saved again, it names the module's source (BRUK-195).
-    #[test]
-    fn settings_saved_with_the_itsaplan_placeholder_load_with_its_a_plans_module_source() {
-        let its_a_plan = IssueSourceKind::Module(factory_types::ITS_A_PLAN_ISSUE_SOURCE.to_owned());
-        assert_eq!(
-            serde_json::from_str::<IssueSourceKind>(r#""its_a_plan""#).unwrap(),
-            its_a_plan
-        );
-
-        let mut json =
-            serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
-        let object = json.as_object_mut().unwrap();
-        object.insert("issue_source".to_owned(), serde_json::json!("its_a_plan"));
-        object.insert(
-            "itsaplan_workspace".to_owned(),
-            serde_json::json!("acme-engineering"),
-        );
-        object.insert(
-            "itsaplan_agent_member".to_owned(),
-            serde_json::json!("@factory-bot"),
-        );
-        let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
-        assert_eq!(loaded.issue_source, its_a_plan);
-        assert_eq!(
-            loaded.source_status_text(),
-            "Ready to verify · press Test & Sync"
-        );
-
-        let saved = serde_json::to_value(&loaded).unwrap();
-        assert_eq!(
-            saved["issue_source"],
-            serde_json::json!({ "module": "itsaplan" })
-        );
-        assert!(saved.get("itsaplan_workspace").is_none());
-        assert!(saved.get("itsaplan_agent_member").is_none());
-    }
-
-    #[test]
     fn sample_api_gateway_matches_reference_project_settings_mockup() {
         let settings =
             ProjectSettings::for_project("api-gateway", "/workspace/api-gateway", "main");
 
         assert_eq!(settings.window_title(), "api-gateway — Project Settings");
-        assert_eq!(settings.issue_source, IssueSourceKind::github());
+        assert_eq!(settings.issue_source(), Some(IssueSourceKind::github()));
         assert_eq!(settings.github_repo, "acme/api-gateway");
         assert_eq!(settings.sign_in_summary(), "Your GitHub CLI (gh) sign-in");
         assert_eq!(
@@ -1487,7 +1373,7 @@ mod tests {
         assert_eq!(settings.intake_rules[2].workflow_name, "Triage new issues");
         assert_eq!(settings.max_concurrent_runs, 2);
         assert!(settings.auto_start_matching_work);
-        assert!(settings.add_working_label);
+        assert!(settings.sources.first().unwrap().settings.add_working_label);
         assert!(settings.comment_with_run_summary);
         assert!(settings.link_pr_closes_issue);
     }

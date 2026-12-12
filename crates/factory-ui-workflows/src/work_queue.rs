@@ -98,7 +98,7 @@ pub fn work_queue_view() -> impl IntoElement {
                 .child(intake_banner(&queue));
 
             if let Some(err) = store::active_project_settings()
-                .source_error
+                .sources.iter().find_map(|s| s.settings.last_error.clone())
                 .filter(|e| !e.trim().is_empty())
             {
                 body = body.child(sync_error_banner(err));
@@ -1307,8 +1307,8 @@ fn inspector_content(
         ));
     // Only a GitHub Issues source's issues can be closed by a pull request.
     if store::active_project_settings()
-        .issue_source
-        .pull_requests_close_issues()
+        .issue_source()
+        .is_some_and(|s| s.pull_requests_close_issues())
     {
         updates = updates.child(bullet_item(&format!(
             "Link the pull request; {tracker_short} closes the issue on merge"
