@@ -39,8 +39,15 @@ fn row(content: impl IntoElement) -> View {
         .child(content)
 }
 
+/// The samples, in a window: nsh shows only what an app's windows hold.
 #[component]
 fn Samples() -> impl IntoElement {
+    nsh_core::element::desktop::window()
+        .id("samples")
+        .content(samples_content)
+}
+
+fn samples_content() -> impl IntoElement {
     view()
         .gap(px(16.0))
         .child(sample(

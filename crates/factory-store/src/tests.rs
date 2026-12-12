@@ -5765,6 +5765,7 @@ fn download_progress_only_counts_while_a_download_runs() {
             total: None,
         },
         banner_dismissed: false,
+        restarting: false,
     };
     updater.record_progress(1_024, Some(4_000));
     updater.record_progress(2_048, None);

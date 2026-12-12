@@ -18,20 +18,20 @@ test = false
 doctest = false
 
 [target.'cfg(any())'.dependencies]
-nsh-base = { version = "=0.6.1", features = ["highlight"] }
-nsh-core = { version = "=0.6.1", features = ["declarations"] }
-nsh-ios-app = { version = "=0.6.1", default-features = false, features = ["crypto", "editor", "emoji-picker", "highlight", "js", "math", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket", "zlib"] }
-nsh-ios-host = { version = "=0.6.1" }
-nsh-linux-app = { version = "=0.6.1", default-features = false, features = ["crypto", "editor", "emoji-picker", "highlight", "js", "math", "net", "plot", "rich-editor", "shader", "sound", "svg", "term", "updater", "websocket", "webview", "zlib"] }
-nsh-linux-host = { version = "=0.6.1" }
-nsh-macos-app = { version = "=0.6.1", default-features = false, features = ["crypto", "editor", "emoji-picker", "highlight", "js", "math", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket", "zlib"] }
-nsh-macos-host = { version = "=0.6.1" }
-nsh-platform-android = { version = "=0.6.1", default-features = false, features = ["crypto", "dev", "editor", "emoji-picker", "highlight", "js", "math", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket", "zlib"] }
-nsh-platform-ios = { version = "=0.6.1", features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket"] }
-nsh-platform-linux = { version = "=0.6.1", features = ["editor", "emoji-picker", "highlight", "math", "net", "plot", "rich-editor", "shader", "sound", "svg", "term", "updater", "websocket"] }
-nsh-platform-macos = { version = "=0.6.1", features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket"] }
-nsh-platform-web = { version = "=0.6.1", default-features = false, features = ["browser", "dev", "linkable"] }
-nsh-platform-windows = { version = "=0.6.1", features = ["editor", "emoji-picker", "highlight", "math", "net", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket"] }
-nsh-testing = { version = "=0.6.1", features = ["js"] }
-nsh-windows-app = { version = "=0.6.1", default-features = false, features = ["crypto", "editor", "emoji-picker", "highlight", "js", "math", "media", "net", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket", "webview", "zlib"] }
-nsh-windows-host = { version = "=0.6.1" }
+nsh-base = { version = "=0.7.2", features = ["highlight"] }
+nsh-core = { version = "=0.7.2", features = ["declarations"] }
+nsh-ios-app = { version = "=0.7.2", default-features = false, features = ["crypto", "editor", "emoji-picker", "highlight", "js", "math", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket", "zlib"] }
+nsh-ios-host = { version = "=0.7.2" }
+nsh-linux-app = { version = "=0.7.2", default-features = false, features = ["crypto", "editor", "emoji-picker", "highlight", "js", "math", "net", "plot", "rich-editor", "shader", "sound", "svg", "term", "updater", "websocket", "webview", "zlib"] }
+nsh-linux-host = { version = "=0.7.2" }
+nsh-macos-app = { version = "=0.7.2", default-features = false, features = ["crypto", "editor", "emoji-picker", "highlight", "js", "math", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket", "zlib"] }
+nsh-macos-host = { version = "=0.7.2" }
+nsh-platform-android = { version = "=0.7.2", default-features = false, features = ["crypto", "dev", "editor", "emoji-picker", "highlight", "js", "math", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket", "zlib"] }
+nsh-platform-ios = { version = "=0.7.2", features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket"] }
+nsh-platform-linux = { version = "=0.7.2", features = ["editor", "emoji-picker", "highlight", "math", "net", "plot", "rich-editor", "shader", "sound", "svg", "term", "updater", "websocket"] }
+nsh-platform-macos = { version = "=0.7.2", features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket"] }
+nsh-platform-web = { version = "=0.7.2", default-features = false, features = ["browser", "dev", "linkable", "rust-parts"] }
+nsh-platform-windows = { version = "=0.7.2", features = ["editor", "emoji-picker", "highlight", "math", "net", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket"] }
+nsh-testing = { version = "=0.7.2", features = ["js"] }
+nsh-windows-app = { version = "=0.7.2", default-features = false, features = ["crypto", "editor", "emoji-picker", "highlight", "js", "math", "media", "net", "plot", "rich-editor", "shader", "svg", "term", "updater", "websocket", "webview", "zlib"] }
+nsh-windows-host = { version = "=0.7.2" }

@@ -11,11 +11,11 @@ use factory_config::{
 use factory_runner::{GateDecision, PermissionAnswer};
 use factory_types::ProviderLabel;
 use factory_workflows::RunDetailTab;
-use nsh_core::element::desktop::main_window;
 use nsh_core::prelude::*;
 
 use crate::host::module_host;
 use crate::inbox::setup::{inbox_dismiss_setup_item, inbox_fix_setup_item};
+use crate::main_window::main_window;
 use crate::runs::registry::runner_registry;
 use crate::runs::spawn::resolve_runner_gate_by_id;
 use crate::runs::view::run_views;

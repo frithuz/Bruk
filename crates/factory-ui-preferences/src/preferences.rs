@@ -64,7 +64,7 @@ pub fn preferences_window() -> impl IntoElement {
     window()
         .id("preferences")
         .kind(WindowKind::Normal)
-        .parent("main")
+        .parent(store::MAIN_WINDOW_ID)
         .default_size(Size::new(px(860.0), px(740.0)))
         .default_position(WindowPosition::ParentCenter)
         .title(move || store::preferences_tab().label().to_owned())

@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use factory_config::{DefaultLandingView, InboxFilter};
 use factory_types::ProjectId;
 use factory_workflows::RunDetailTab;
-use nsh_core::element::desktop::main_window;
 use nsh_core::geometry::{Bounds, Points};
 use nsh_core::prelude::*;
 
@@ -14,6 +13,7 @@ use crate::chats::chats;
 use crate::dashboard::{dashboard, refresh_dashboard_if_out_of_date};
 use crate::home::HomeSetupDraft;
 use crate::inbox::inbox;
+use crate::main_window::main_window;
 use crate::projects::project_forms;
 use crate::runs::overview::runs_overview;
 use crate::runs::view::run_views;

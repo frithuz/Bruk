@@ -309,6 +309,21 @@ steps over the diagram: each step at its path's last run in the attempt its loop
 attempts split where its steps come again. The workflow editor lays out its spine from its
 workflow's diagram too (`WorkflowEditorDocument::spine`).
 
+## Windows
+
+nsh shows only the windows an app declares. Bruk's root (`app_surface` in `factory-app`) renders
+into a host that never shows and declares the main window, the menu bar popover, Preferences and
+Licenses. The root outlives the windows, so the menus, the menu bar item, the watchers and what
+runs as Bruk quits are registered there: what a window's content registers goes when it closes.
+
+- The main window is declared first, as nsh gives the size, smallest size and restored place in
+  `nsh.json` to the first window an app opens.
+- Closing it quits Bruk, whatever else is open.
+- Code outside it reaches it through `factory_store::main_window`, never nsh's `main_window`,
+  which is the host: asking that to come forward or close does nothing.
+- A shortcut bound in a window's content works only while that window is in front. The menus'
+  shortcuts and the modules' commands' work in every window (`KeyScope::App`).
+
 ## Long text in views
 
 nsh lays out as React Native does: a view in a row keeps the width its content asks for unless it's

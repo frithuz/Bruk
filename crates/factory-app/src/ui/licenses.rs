@@ -23,6 +23,7 @@ use nsh_core::{
 };
 
 use super::palette;
+use crate::store;
 
 /// What the list on the left has selected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,7 +138,7 @@ pub(crate) fn licenses_window() -> impl IntoElement {
     window()
         .id("licenses")
         .kind(WindowKind::Normal)
-        .parent("main")
+        .parent(store::MAIN_WINDOW_ID)
         .default_size(Size::new(px(880.0), px(660.0)))
         .default_position(WindowPosition::ParentCenter)
         .title("Licenses")

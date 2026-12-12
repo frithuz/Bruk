@@ -195,9 +195,13 @@ fn module_commands_run_from_the_palette_shortcuts_toolbar_and_status_bar() {
     app.wait_for("Deploy status synced from Palette.").unwrap();
     assert!(!app.screen().matches("id:command-palette").unwrap());
 
-    // The shortcut runs the command from anywhere.
+    // The shortcut runs the command from anywhere, Preferences in front included.
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-surface").unwrap();
+    assert!(app.window_state("preferences").unwrap().unwrap().focused);
     app.press_key("mod+shift+u").unwrap();
     app.wait_for("Deploy status synced from Shortcut.").unwrap();
+    app.press_window_close("preferences").unwrap();
 
     // The status bar item runs its command.
     app.press("id:module-status-acme-deploy-status").unwrap();

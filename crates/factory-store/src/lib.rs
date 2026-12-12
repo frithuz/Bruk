@@ -22,6 +22,7 @@ mod jitter;
 mod jobs;
 mod load;
 mod machines;
+mod main_window;
 mod mcp;
 mod module_pages;
 mod module_views;
@@ -150,6 +151,7 @@ pub use machines::{
     toggle_machine_project_access, toggle_machines_changes_expanded, toggle_machines_settings_open,
     update_all_suggested_cores, update_machine_core,
 };
+pub use main_window::{MAIN_WINDOW_ID, hand_over_main_window, main_window};
 pub use mcp::{
     McpServerError, ProjectMcpView, apply_mcp_fix, open_project_mcp_file, project_mcp_view,
 };
@@ -297,8 +299,9 @@ pub use state::{
 pub use step_types::{StepTypeInfo, module_step_type, module_step_types};
 pub use updater::{
     check_bruk_update, check_for_updates, current_app_version, dismiss_updater_banner,
-    download_available_update, install_and_restart_update, open_update_download_url,
-    restart_for_staged_update, stage_update_for_quit, updater_banner_visible, updater_state,
+    download_available_update, finish_staged_update, install_and_restart_update,
+    open_update_download_url, restart_for_staged_update, stage_update_for_quit,
+    updater_banner_visible, updater_state,
 };
 pub use work_queue::checks::watch_issue_checks;
 pub use work_queue::source::{sync_work_queue, test_and_sync_project_issue_source};

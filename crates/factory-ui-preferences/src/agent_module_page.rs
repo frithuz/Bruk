@@ -1168,7 +1168,7 @@ fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> An
                     .gap(px(8.0))
                     .child(
                         secondary_button("Copy Code".to_owned(), move || {
-                            nsh_core::element::set_clipboard(copy_code.clone())
+                            drop(nsh_core::element::set_clipboard(copy_code.clone()));
                         })
                         .test_id(&id(provider, "device-code-copy")),
                     )
@@ -1216,7 +1216,7 @@ fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> An
                     )
                     .child(
                         secondary_button("Copy Link".to_owned(), move || {
-                            nsh_core::element::set_clipboard(copy_url.clone())
+                            drop(nsh_core::element::set_clipboard(copy_url.clone()));
                         })
                         .test_id(&id(provider, "sign-in-copy")),
                     ),

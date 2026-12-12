@@ -206,8 +206,8 @@ importers:
         specifier: gh-release:jqlang/jq@jq-1.8.2
         version: gh-release:jqlang/jq@jq-1.8.2
       nsh:
-        specifier: gh-release:longbridge/nsh@0.6.1
-        version: gh-release:longbridge/nsh@0.6.1
+        specifier: gh-release:longbridge/nsh@0.7.2
+        version: gh-release:longbridge/nsh@0.7.2
       sccache:
         specifier: gh-release:mozilla/sccache@0.20.1
         version: gh-release:mozilla/sccache@0.20.1
@@ -518,7 +518,7 @@ packages:
     version: jq-1.8.2
     hasBin: true
 
-  nsh@gh-release:longbridge/nsh@0.6.1:
+  nsh@gh-release:longbridge/nsh@0.7.2:
     resolution:
       type: variations
       variants:
@@ -526,9 +526,9 @@ packages:
             archive: tarball
             bin:
               nsh: bin/nsh
-            integrity: sha256-mnrGkvHCKd9Ha+j/g6PFkS0nFFO2ROMT8CyxnRhpYHA=
+            integrity: sha256-ywh+Hmr+tM5MLnDY+APM/+N2sKc9SGBeSS7FD7vUW+w=
             type: binary
-            url: https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-linux-x86_64.tar.gz
+            url: https://github.com/longbridge/nsh/releases/download/v0.7.2/nsh-linux-x86_64.tar.gz
           targets:
             - cpu: x64
               os: linux
@@ -539,9 +539,9 @@ packages:
             archive: tarball
             bin:
               nsh: bin/nsh
-            integrity: sha256-19VLimKqi9Sp+3P8wKvOjMVlGFkm8iaqkPSGIvPkEKM=
+            integrity: sha256-isc8EvsJNnB+siFvZrY8KzWby51LVTwsyhPmrdWvhLA=
             type: binary
-            url: https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-linux-arm64.tar.gz
+            url: https://github.com/longbridge/nsh/releases/download/v0.7.2/nsh-linux-arm64.tar.gz
           targets:
             - cpu: arm64
               os: linux
@@ -552,9 +552,9 @@ packages:
             archive: tarball
             bin:
               nsh: bin/nsh
-            integrity: sha256-I8y/px9Q6zEuV4Yre4Q6FbI8G5qUZM/DBzWxwHoY4yQ=
+            integrity: sha256-uQwNYOKM9IV2sL058Cc3VSiKs7MN3nNzv6NzJHU0eWs=
             type: binary
-            url: https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-macos-x86_64.tar.gz
+            url: https://github.com/longbridge/nsh/releases/download/v0.7.2/nsh-macos-x86_64.tar.gz
           targets:
             - cpu: x64
               os: darwin
@@ -562,13 +562,13 @@ packages:
             archive: tarball
             bin:
               nsh: bin/nsh
-            integrity: sha256-7hrtKk0RH+kObM7KS51fg0yeEc/aUl+L6YQmGjKcBt4=
+            integrity: sha256-ysQ0dnsTfwupjkv2Cbz/o9qqh/hYwANiNaS+SjaYakI=
             type: binary
-            url: https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-macos-arm64.tar.gz
+            url: https://github.com/longbridge/nsh/releases/download/v0.7.2/nsh-macos-arm64.tar.gz
           targets:
             - cpu: arm64
               os: darwin
-    version: 0.6.1
+    version: 0.7.2
     hasBin: true
 
   sccache@gh-release:mozilla/sccache@0.20.1:
@@ -695,7 +695,7 @@ snapshots:
 
   jq@gh-release:jqlang/jq@jq-1.8.2: {}
 
-  nsh@gh-release:longbridge/nsh@0.6.1: {}
+  nsh@gh-release:longbridge/nsh@0.7.2: {}
 
   sccache@gh-release:mozilla/sccache@0.20.1: {}
 

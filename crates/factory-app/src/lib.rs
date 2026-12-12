@@ -176,17 +176,11 @@ fn AppWithDb(props: AppWithDbProps) -> impl IntoElement {
     app_surface()
 }
 
+/// What every build of Bruk mounts: the menus, the menu bar item and what watches the app's work,
+/// around the windows it declares. nsh renders this root into a host that never shows, and it
+/// outlives the windows, so what has to last until Bruk has quit is registered here rather than in
+/// the main window's content.
 fn app_surface() -> impl IntoElement {
-    {
-        let _span = boot_log::span("boot.ui.window_attrs");
-        let mut title_bar = nsh_core::desktop::TitleBarOptions::default();
-        title_bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
-        title_bar.height = Some(px(54.0));
-        let mut attrs = nsh_core::desktop::WindowAttributes::default();
-        attrs.title_bar = Some(title_bar);
-        nsh_core::element::desktop::current_window().set(attrs);
-    }
-
     {
         let _span = boot_log::span("boot.ui.install_menu");
         menu::install_application_menu();
@@ -217,12 +211,47 @@ fn app_surface() -> impl IntoElement {
             // Runs, chats and everything else Bruk started end first, so an update swaps in once
             // they're gone.
             factory_store::shut_down_for_quit();
-            updater::finish_staged_update_on_quit(nsh_core::restart::remember_program);
+            store::finish_staged_update();
             drop(open);
         }
     });
 
+    // Clicking Bruk in the Dock brings its main window back, out of the Dock when it's minimized.
+    nsh_core::element::desktop::on_reopen(|| store::main_window().focus());
+
+    // The main window comes first: the size, the smallest size and the restored place that
+    // `nsh.json` gives the app's window go to the first one it opens.
+    view()
+        .child(main_window())
+        .child(ui::menubar::menubar_popover_window())
+        .child(ui::preferences::preferences_window())
+        .child(ui::licenses::licenses_window())
+}
+
+/// Bruk's main window. Closing it quits Bruk, whatever else is open.
+fn main_window() -> impl IntoElement {
+    let _span = boot_log::span("boot.ui.window_attrs");
+    let mut title_bar = nsh_core::desktop::TitleBarOptions::default();
+    title_bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
+    title_bar.height = Some(px(54.0));
+    let mut attrs = nsh_core::desktop::WindowAttributes::default();
+    attrs.title_bar = Some(title_bar);
+
+    nsh_core::element::desktop::window()
+        .id(store::MAIN_WINDOW_ID)
+        .title("Bruk")
+        .attributes(attrs)
+        .on_open_change(|change| {
+            if !change.open {
+                nsh_core::element::desktop::quit();
+            }
+        })
+        .content(main_window_content)
+}
+
+fn main_window_content() -> impl IntoElement {
     let _span = boot_log::span("boot.ui.build_root_view");
+    store::hand_over_main_window();
     view()
         .flex_1()
         .bg(move || theme().background)
@@ -236,9 +265,6 @@ fn app_surface() -> impl IntoElement {
             || !store::needs_home_setup() && !store::resetting(),
             ui::shell,
         ))
-        .child(ui::menubar::menubar_popover_window())
-        .child(ui::preferences::preferences_window())
-        .child(ui::licenses::licenses_window())
 }
 
 #[cfg(test)]

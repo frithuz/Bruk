@@ -88,7 +88,12 @@ fn module_shortcuts() -> impl IntoElement {
             let bindable = nsh_core::keymap::Keystroke::parse_with(shortcut.as_str(), true)
                 .is_ok_and(|stroke| stroke.reserved(nsh_core::platform::Os::MacOs).is_none());
             if bindable {
-                nsh_core::element::on_key(shortcut.as_str(), move |_| {
+                // As the menus' shortcuts do, it works whichever of Bruk's windows is in front.
+                let options = KeyOptions {
+                    scope: KeyScope::App,
+                    ..KeyOptions::default()
+                };
+                nsh_core::element::on_key_with(shortcut.as_str(), options, move |_| {
                     store::run_module_command(&reference, CommandSource::Shortcut);
                 });
             }

@@ -111,3 +111,58 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
     gone.recv_timeout(Duration::from_secs(5))
         .expect("quitting left the step's background process running");
 }
+
+/// Bruk quits with its main window, whatever other window is open: it doesn't stay in the Dock or
+/// the menu bar without one.
+#[test]
+fn closing_the_main_window_quits_whatever_else_is_open() {
+    let temp = TempDir::new().unwrap();
+    let start = |name: &str| start_with_db(temp.path().join(name));
+
+    // The close button, with the main window the only one.
+    let mut app = start("close-button.db");
+    assert!(!app.quit());
+    app.press_window_close("main").unwrap();
+    assert!(app.window_state("main").unwrap().is_none());
+    assert!(app.quit());
+
+    // File › Close Window (⌘W) closes the main window once it's the one in front.
+    let mut app = start("close-item.db");
+    app.press_key("mod+w").unwrap();
+    assert!(app.quit());
+
+    // Preferences closes with the main window, and doesn't keep Bruk open.
+    let mut app = start("preferences.db");
+    app.press_key("mod+,").unwrap();
+    app.wait_for("No agents yet").unwrap();
+    app.press_window_close("main").unwrap();
+    assert!(app.window_state("preferences").unwrap().is_none());
+    assert!(app.quit());
+
+    // Licenses does too.
+    let mut app = start("licenses.db");
+    app.press_key("mod+k").unwrap();
+    app.wait_for("Licenses…").unwrap();
+    app.press("id:palette-licenses").unwrap();
+    app.wait_for("id:licenses-row-fonts").unwrap();
+    app.press_window_close("main").unwrap();
+    assert!(app.window_state("licenses").unwrap().is_none());
+    assert!(app.quit());
+}
+
+#[test]
+fn closing_another_window_leaves_bruk_open() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+
+    app.press_key("mod+,").unwrap();
+    app.wait_for("No agents yet").unwrap();
+    app.press_key("mod+w").unwrap();
+    assert!(app.window_state("preferences").unwrap().is_none());
+    app.press_key("mod+,").unwrap();
+    app.wait_for("No agents yet").unwrap();
+    app.press_window_close("preferences").unwrap();
+
+    assert!(app.window_state("main").unwrap().is_some());
+    assert!(!app.quit());
+}

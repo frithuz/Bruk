@@ -27,6 +27,8 @@ pub fn current_app_version() -> String {
 pub(crate) struct Updater {
     pub(crate) state: factory_updater::UpdaterState,
     pub(crate) banner_dismissed: bool,
+    /// Bruk is quitting to restart in the update it staged, not for good.
+    pub(crate) restarting: bool,
 }
 
 impl Updater {
@@ -255,8 +257,11 @@ pub fn install_and_restart_update() {
             )
         },
         move |result| match flatten_worker_result(result) {
-            Ok(()) => {
+            Ok(renamed) => {
                 log::info!("updater: installed Bruk {version}; restarting");
+                if let Some(bundle) = renamed {
+                    start_renamed_app(&bundle);
+                }
                 nsh_core::element::desktop::restart();
             }
             Err(err) => {
@@ -318,7 +323,27 @@ pub fn restart_for_staged_update() {
     let is_staged = updater()
         .with_untracked(|u| matches!(u.state, factory_updater::UpdaterState::StagedOnQuit { .. }));
     if is_staged {
+        updater().update(|u| u.restarting = true);
         nsh_core::element::desktop::restart();
+    }
+}
+
+/// Swaps in the update staged for quit, if there is one, as Bruk quits.
+pub fn finish_staged_update() {
+    let renamed =
+        factory_updater::finish_staged_update_on_quit(nsh_core::restart::remember_program);
+    if let Some(bundle) = renamed
+        && updater().with_untracked(|u| u.restarting)
+    {
+        start_renamed_app(&bundle);
+    }
+}
+
+/// Has the app an update renamed start once this one has quit. nsh's restart opens the old name,
+/// which is gone.
+fn start_renamed_app(bundle: &std::path::Path) {
+    if let Err(err) = factory_updater::open_once_this_process_exits(bundle) {
+        log::error!("updater: {err}");
     }
 }
 

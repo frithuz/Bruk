@@ -16,11 +16,11 @@ use factory_secrets::{
 use factory_types::{
     AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, current_unix_seconds,
 };
-use nsh_core::element::desktop::main_window;
 use nsh_core::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::McpServerError;
+use crate::main_window::main_window;
 use crate::secrets::edit::refresh_github_token_previews;
 use crate::secrets::keychain::{KeychainTarget, run_keychain_save};
 use crate::secrets::secrets;

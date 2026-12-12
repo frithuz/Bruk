@@ -15,14 +15,14 @@ use factory_workflows::{RunDetailTab, RunExecutionState, StepTypeKind};
 use nsh_core::{
     desktop::{MenuRole, WindowMode},
     element::{
-        desktop::{MenuItem, main_window, set_application_menu},
+        desktop::{MenuItem, set_application_menu},
         reveal_path,
     },
     file_dialog::OpenDialog,
     prelude::*,
 };
 
-use crate::store;
+use crate::store::{self, main_window};
 
 /// Inline SVG puzzle-piece template icon for "From modules" section headers.
 const MODULES_ICON_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMCAyMCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJibGFjayIgc3Ryb2tlLXdpZHRoPSIxLjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTcuNSA0LjJhMS43IDEuNyAwIDAgMSAzLjQgMGgzLjNhMS4zIDEuMyAwIDAgMSAxLjMgMS4zdjMuM2ExLjcgMS43IDAgMCAxIDAgMy40djMuM2ExLjMgMS4zIDAgMCAxLTEuMyAxLjNINS41YTEuMyAxLjMgMCAwIDEtMS4zLTEuM1Y1LjVhMS4zIDEuMyAwIDAgMSAxLjMtMS4zaDJaIi8+PC9zdmc+";
@@ -291,7 +291,7 @@ fn view_menu(snapshot: &MenuSnapshot) -> MenuItem {
             .on_select(toggle_active_inspector),
         MenuItem::new("Command Palette")
             .shortcut("mod+k")
-            .on_select(store::toggle_command_palette),
+            .on_select(toggle_command_palette),
         MenuItem::separator(),
         MenuItem::new("Output")
             .shortcut("mod+1")
@@ -590,6 +590,15 @@ pub(crate) fn open_project_dialog() {
             main_window().focus();
         }
     });
+}
+
+/// Opens the command palette, or closes it. It's in the main window and its keys are that window's,
+/// so the window comes forward with it.
+fn toggle_command_palette() {
+    store::toggle_command_palette();
+    if store::command_palette_open() {
+        main_window().focus();
+    }
 }
 
 fn close_active_window() {

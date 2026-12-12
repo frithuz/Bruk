@@ -8,7 +8,7 @@ use std::{
 };
 
 use nsh_core::{NodeId, PasteEvent, Point, Points};
-use nsh_testing::{Headless, LayoutNode, Screen};
+use nsh_testing::{DragOptions, Headless, LayoutNode, Screen};
 
 /// How long a step waits for the app to be idle before it acts, as long as the tests wait for
 /// anything to show.
@@ -157,11 +157,12 @@ fn pressable_name(node: &LayoutNode, children: &HashMap<NodeId, Vec<&LayoutNode>
 
 /// Each step, waiting for the app to be idle first, and its `_now` form, which acts at once.
 /// A step on a view names its selector and whether it presses it (`press`) or acts on the view it
-/// names (`view`); the others act on no view of their own (`none`).
+/// names (`view`); the others act on no view of their own (`none`). What follows `with` goes to the
+/// step last, for options no test sets.
 macro_rules! steps {
     ($(
         $(#[$doc:meta])*
-        fn $name:ident / $now:ident ($($arg:ident: $ty:ty),*) on $on:tt;
+        fn $name:ident / $now:ident ($($arg:ident: $ty:ty),*) on $on:tt $(with $options:expr)?;
     )*) => {$(
         $(#[$doc])*
         ///
@@ -181,7 +182,7 @@ macro_rules! steps {
         )]
         pub fn $now(&mut self, $($arg: $ty),*) -> Result<(), String> {
             steps!(@acting self, $name, $on);
-            let acted = self.app.$name($($arg),*);
+            let acted = self.app.$name($($arg),* $(, $options)?);
             self.acted_on_view_still_there();
             acted
         }
@@ -341,9 +342,11 @@ impl App {
         /// [`Headless::hover`].
         fn hover / hover_now(selector: &str) on (selector, view);
         /// [`Headless::drag`].
-        fn drag / drag_now(selector: &str, by: Point<Points>) on (selector, view);
+        fn drag / drag_now(selector: &str, by: Point<Points>) on (selector, view)
+            with DragOptions::default();
         /// [`Headless::drag_and_hold`].
-        fn drag_and_hold / drag_and_hold_now(selector: &str, by: Point<Points>) on (selector, view);
+        fn drag_and_hold / drag_and_hold_now(selector: &str, by: Point<Points>) on (selector, view)
+            with DragOptions::default();
         /// [`Headless::drop_held`].
         fn drop_held / drop_held_now() on none;
         /// [`Headless::drop_files`].

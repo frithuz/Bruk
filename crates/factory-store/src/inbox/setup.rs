@@ -12,6 +12,7 @@ use nsh_core::prelude::*;
 
 use crate::host::module_host;
 use crate::inbox::{Inbox, inbox, inbox_selected_pending};
+use crate::main_window::main_window;
 use crate::mcp::apply_mcp_fix;
 use crate::preferences::{
     PreferencesWindow, open_agent_page, open_preferences_tab, preferences_window,
@@ -298,7 +299,7 @@ pub fn inbox_fix_setup_item() {
         // It settles once the run is resumed, restarted or stopped.
         AttentionRequestBody::RunHeld(detail) => {
             crate::runs::hold::open_held_run(&detail.run_id);
-            nsh_core::element::desktop::main_window().focus();
+            main_window().focus();
         }
         // It stays until the module clears it, once it sees the problem fixed.
         AttentionRequestBody::ModuleNotice(detail) => match detail

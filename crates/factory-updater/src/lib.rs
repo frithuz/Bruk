@@ -173,6 +173,8 @@ struct ShippedConfig {
 
 struct PendingOnQuit {
     version: String,
+    /// The executable this Bruk runs from, in the bundle the update replaces.
+    exe: PathBuf,
     staged: Staged,
     archive_path: PathBuf,
 }
@@ -535,11 +537,14 @@ fn progress_due(last_emit: Option<Instant>, now: Instant) -> bool {
 /// before replacing the bundle (e.g. `nsh_core::restart::remember_program`) so the caller can
 /// immediately restart into the updated binary. Refuses in a bundle with no key to check manifests
 /// with, and refuses an app that isn't signed as the running one is (`signer`).
+///
+/// Gives the new app's bundle when the update renamed it: the one `before_swap` remembered is gone
+/// then, so a restart has to open this one (`open_once_this_process_exits`).
 /// Blocking; call from a background thread.
 pub fn install_downloaded_update(
     archive_path: &Path,
     before_swap: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     let shipped = load_shipped_config()?.ok_or_else(|| {
         "Cannot install update: Bruk is not running from a packaged .app bundle.".to_owned()
     })?;
@@ -550,7 +555,7 @@ fn install_shipped_update(
     shipped: &ShippedConfig,
     archive_path: &Path,
     before_swap: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     require_public_key(&shipped.config, "install update")?;
     let installation = Installation::of(&shipped.exe, &shipped.config.id, &shipped.raw)
         .ok_or_else(|| "Cannot locate the installed Bruk.app bundle.".to_owned())?;
@@ -565,12 +570,60 @@ fn install_shipped_update(
     // `.app` causes `current_exe()` to point at the moved/deleted bundle.
     before_swap();
 
-    installation
+    let new_exe = installation
         .install(archive_path)
         .map_err(|err| format!("Could not install update: {err}"))?;
 
     let _ = fs::remove_file(archive_path);
-    Ok(())
+    Ok(renamed_bundle(&shipped.exe, &new_exe))
+}
+
+/// The bundle of the updated app, whose executable is `new_exe`, when it isn't where the one that
+/// was running from `old_exe` is: nsh-updater puts an app the update renamed beside the old one's
+/// place, under its new name.
+fn renamed_bundle(old_exe: &Path, new_exe: &Path) -> Option<PathBuf> {
+    let new = bundle_of_exe(new_exe)?;
+    (bundle_of_exe(old_exe) != Some(new)).then(|| new.to_owned())
+}
+
+/// Opens the app at `bundle` once this process has exited, for a restart after an update that
+/// renamed the app. nsh's own restart opens the bundle it remembered from before the update, and
+/// offers no way to name another, so it opens nothing once that one is gone.
+pub fn open_once_this_process_exits(bundle: &Path) -> Result<(), String> {
+    run_once_process_exits(
+        std::process::id(),
+        Path::new("/usr/bin/open"),
+        ["-n"],
+        bundle,
+    )
+    .map(drop)
+    .map_err(|err| format!("could not start {} again: {err}", bundle.display()))
+}
+
+/// Starts a shell that runs `program` with `args` and `path` once process `pid` is gone, or after
+/// ten seconds if it hangs as it exits, as nsh's restart waits.
+fn run_once_process_exits<const N: usize>(
+    pid: u32,
+    program: &Path,
+    args: [&str; N],
+    path: &Path,
+) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    const WAIT_THEN_RUN: &str = "i=0; while kill -0 \"$0\" 2>/dev/null && [ $i -lt 100 ]; \
+                                 do sleep 0.1; i=$((i+1)); done; exec \"$@\"";
+    Command::new("/bin/sh")
+        .args(["-c", WAIT_THEN_RUN, &pid.to_string()])
+        .arg(program)
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Out of the terminal's process group, so a Ctrl+C for this process doesn't stop the wait.
+        .process_group(0)
+        .spawn()
 }
 
 /// Unpacks and verifies the downloaded archive next to `Bruk.app` so it can be swapped in
@@ -610,6 +663,7 @@ fn stage_shipped_update(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some(PendingOnQuit {
         version,
+        exe: shipped.exe.clone(),
         staged,
         archive_path,
     });
@@ -626,28 +680,34 @@ pub fn clear_staged_update() {
 }
 
 /// Completes a staged-on-quit update when the app exits, invoking `before_swap` right before
-/// swapping the bundle in place. Safe to call unconditionally from
+/// swapping the bundle in place. Gives the new app's bundle when the update renamed it, as
+/// `install_downloaded_update` does. Safe to call unconditionally from
 /// `nsh_core::element::desktop::on_app_quit`.
-pub fn finish_staged_update_on_quit(before_swap: impl FnOnce()) {
+pub fn finish_staged_update_on_quit(before_swap: impl FnOnce()) -> Option<PathBuf> {
     let pending = STAGED_ON_QUIT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
-    let Some(PendingOnQuit {
+    let PendingOnQuit {
         version,
+        exe,
         staged,
         archive_path,
-    }) = pending
-    else {
-        return;
-    };
+    } = pending?;
 
     before_swap();
-    match staged.finish() {
-        Ok(()) => log::info!("updater: installed Bruk {version} on quit"),
-        Err(err) => log::error!("updater: failed to install Bruk {version} on quit: {err}"),
-    }
+    let renamed = match staged.finish() {
+        Ok(new_exe) => {
+            log::info!("updater: installed Bruk {version} on quit");
+            renamed_bundle(&exe, &new_exe)
+        }
+        Err(err) => {
+            log::error!("updater: failed to install Bruk {version} on quit: {err}");
+            None
+        }
+    };
     let _ = fs::remove_file(archive_path);
+    renamed
 }
 
 /// How long each part of an update request may take.
@@ -1649,10 +1709,82 @@ mod tests {
         let archive = tar_gz(&installed, &tmp.path().join("update.tar.gz"));
 
         let mut swapped = false;
-        install_shipped_update(&shipped, &archive, || swapped = true).unwrap();
+        let renamed = install_shipped_update(&shipped, &archive, || swapped = true).unwrap();
         assert!(swapped);
+        assert_eq!(renamed, None);
         assert!(installed.join("Contents/MacOS/Bruk").is_file());
         assert!(!archive.exists());
+    }
+
+    /// nsh-updater keeps the name an update gives the app, so a restart has to open the new one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_update_that_renames_the_app_says_where_the_new_one_is() {
+        use signer::test_apps::{bruk_app, tar_gz};
+
+        let tmp = TempDir::new().unwrap();
+        let apps = tmp.path().join("Applications");
+        let raw = shipped_config_json("0.1.0", true);
+        let installed = bruk_app(&apps, &raw, "1", true);
+        let shipped = shipped_config(raw, installed.join("Contents/MacOS/Bruk"));
+        // The same signed app under another name: a bundle's name isn't part of its signature.
+        let renamed_app = tmp.path().join("build").join("Bruk Next.app");
+        fs::create_dir_all(renamed_app.parent().unwrap()).unwrap();
+        fs::rename(
+            bruk_app(&tmp.path().join("build"), &shipped.raw, "1", true),
+            &renamed_app,
+        )
+        .unwrap();
+        let archive = tar_gz(&renamed_app, &tmp.path().join("update.tar.gz"));
+
+        let renamed = install_shipped_update(&shipped, &archive, || {}).unwrap();
+
+        assert_eq!(renamed, Some(apps.join("Bruk Next.app")));
+        assert!(apps.join("Bruk Next.app/Contents/MacOS/Bruk").is_file());
+        assert!(!installed.exists());
+    }
+
+    #[test]
+    fn only_a_bundle_of_another_name_counts_as_renamed() {
+        let old = Path::new("/Applications/Bruk.app/Contents/MacOS/Bruk");
+        assert_eq!(renamed_bundle(old, old), None);
+        // nsh's restart opens the bundle, whatever its executable is called.
+        assert_eq!(
+            renamed_bundle(
+                old,
+                Path::new("/Applications/Bruk.app/Contents/MacOS/BrukNext")
+            ),
+            None
+        );
+        assert_eq!(
+            renamed_bundle(
+                old,
+                Path::new("/Applications/Bruk Next.app/Contents/MacOS/Bruk")
+            ),
+            Some(PathBuf::from("/Applications/Bruk Next.app"))
+        );
+    }
+
+    #[test]
+    fn the_renamed_app_starts_once_the_old_one_has_exited() {
+        let tmp = TempDir::new().unwrap();
+        let started = tmp.path().join("started app");
+        // The old one, which runs until its input ends.
+        let mut old = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut waiter =
+            run_once_process_exits(old.id(), Path::new("/usr/bin/touch"), ["-a"], &started)
+                .unwrap();
+        assert!(waiter.try_wait().unwrap().is_none());
+        assert!(!started.exists());
+
+        drop(old.stdin.take());
+        old.wait().unwrap();
+        assert!(waiter.wait().unwrap().success());
+        assert!(started.exists());
     }
 
     #[test]

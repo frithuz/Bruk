@@ -396,6 +396,42 @@ fn preferences_opens_centred_on_the_main_window_and_escape_closes_it() {
     assert!(app.window_state("preferences").unwrap().is_none());
 }
 
+/// Clicking Bruk in the Dock, and what opens a page of the main window from another one, bring the
+/// main window forward. nsh does neither by itself.
+#[test]
+fn the_dock_and_the_pages_menu_items_bring_the_main_window_forward() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    let focused = |app: &mut App, id: &str| app.window_state(id).unwrap().unwrap().focused;
+    let preferences_in_front = |app: &mut App| {
+        if app.window_state("preferences").unwrap().is_some() {
+            app.press_window_close("preferences").unwrap();
+        }
+        app.press_key("mod+,").unwrap();
+        app.wait_for("No agents yet").unwrap();
+        assert!(focused(app, "preferences") && !focused(app, "main"));
+    };
+    assert!(focused(&mut app, "main"));
+
+    preferences_in_front(&mut app);
+    app.reopen().unwrap();
+    assert!(focused(&mut app, "main"));
+
+    // Window › Inbox (⌘I).
+    preferences_in_front(&mut app);
+    app.press_key("mod+i").unwrap();
+    assert!(focused(&mut app, "main"));
+
+    // View › Command Palette (⌘K): its keys then go to it, so Escape closes it and not Preferences.
+    preferences_in_front(&mut app);
+    app.press_key("mod+k").unwrap();
+    app.wait_for("id:command-palette").unwrap();
+    assert!(focused(&mut app, "main"));
+    app.press_key("escape").unwrap();
+    assert!(!app.screen().matches("id:command-palette").unwrap());
+    assert!(app.window_state("preferences").unwrap().is_some());
+}
+
 /// A Licenses row's test id for a license's SPDX id or a crate's name: `apache-2-0`.
 fn row_id(name: &str) -> String {
     name.chars()

@@ -10,7 +10,7 @@ use nsh_core::{
     },
     element::{
         ImageSrc,
-        desktop::{MenuItem, current_window, displays, main_window, quit, set_tray, tray, window},
+        desktop::{MenuItem, current_window, displays, quit, set_tray, tray, window},
         next_notification_press, set_badge,
     },
     geometry::{Bounds, Point, Points, Size},
@@ -179,7 +179,7 @@ fn tray_menu_items(snap: &TraySnapshot) -> Vec<MenuItem> {
     items.extend([
         MenuItem::new(snooze_label).on_select(store::toggle_snooze_notifications),
         MenuItem::separator(),
-        MenuItem::new("Show Bruk").on_select(|| main_window().focus()),
+        MenuItem::new("Show Bruk").on_select(|| store::main_window().focus()),
         MenuItem::separator(),
         MenuItem::new("Quit Bruk").role_like_quit().on_select(quit),
     ]);
