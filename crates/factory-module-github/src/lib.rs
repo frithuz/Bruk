@@ -15,6 +15,8 @@
 //! has intake filters (GitHub's issue search applies every filter, its own qualifiers included),
 //! reading up to [`MAX_SYNCED_ISSUES`]; pull requests and other repositories' issues are left
 //! out. Open pull requests are listed or searched separately with the same ordering and limit.
+//! Recent closures are read separately, so their limit never displaces open work.
+//! Individual lookups ignore the completion window and intake filters.
 //! Search hits missing branch details are resolved through the pulls API. In either
 //! list the author is trusted when GitHub says they're the repository's owner, a member
 //! of the organization that owns it, or a collaborator ([`TRUSTED_AUTHOR_ASSOCIATIONS`]).
@@ -50,8 +52,13 @@ pub const SOURCE_ID: &str = "github";
 /// The only host the module reaches: GitHub's REST API, for token sign-in.
 pub const API_HOST: &str = "api.github.com";
 
-/// The most issues one sync reads.
+/// The most items read per kind and state in one sync.
 pub const MAX_SYNCED_ISSUES: usize = 1000;
+
+/// How far back to discover closed issues and pull requests by default.
+pub const DEFAULT_COMPLETED_DAYS: u32 = 7;
+/// Upper bound for the completion window.
+pub const MAX_COMPLETED_DAYS: u32 = 90;
 
 /// The `author_association` values of the people with a say over a repository: its owner, the
 /// members of the organization that owns it, and its collaborators.
@@ -59,6 +66,8 @@ pub const TRUSTED_AUTHOR_ASSOCIATIONS: [&str; 3] = ["OWNER", "MEMBER", "COLLABOR
 
 /// The ids of the source's settings, as its settings page stores them per project.
 pub mod settings {
+    /// Days of recent closures to discover, zero for none.
+    pub const COMPLETED_DAYS: &str = "completed_days";
     /// The repository, as `owner/repo` (a `github.com` URL is accepted too).
     pub const REPOSITORY: &str = "repository";
     /// How the module signs in: [`SIGN_IN_GH_CLI`] or [`SIGN_IN_TOKEN`].

@@ -9,8 +9,8 @@ use std::{
 use factory_module_api::{
     CancelToken, Module, ModuleContext, ModuleError,
     issues::{
-        IssueFilterClause, IssueList, IssueProject, IssueSourceProvider, PullRequest, WorkTarget,
-        standard,
+        IssueFilterClause, IssueList, IssueProject, IssueSourceProvider, PullRequest, WorkKind,
+        WorkTarget, standard,
     },
     services::{HttpMethod, ProcessOutput, ProcessSpec},
     settings::SettingsMap,
@@ -57,6 +57,15 @@ impl Fixture {
                 return Some(Ok(ProcessOutput::ok("")));
             }
             let endpoint = spec.args.get(3).cloned().unwrap_or_default();
+            let endpoint = if spec
+                .args
+                .iter()
+                .any(|arg| arg == "state=closed" || arg.contains(" is:closed "))
+            {
+                format!("{endpoint}:closed")
+            } else {
+                endpoint
+            };
             let page = spec
                 .args
                 .iter()
@@ -69,7 +78,13 @@ impl Fixture {
                 .rev()
                 .find(|(e, p, _)| *e == endpoint && *p == page)
                 .map(|(_, _, body)| body.clone())
-                .unwrap_or_else(|| "[]".to_owned());
+                .unwrap_or_else(|| {
+                    if endpoint.starts_with("search/issues") {
+                        json!({"total_count": 0, "items": []}).to_string()
+                    } else {
+                        "[]".to_owned()
+                    }
+                });
             Some(Ok(ProcessOutput::ok(body)))
         });
         Self {
@@ -213,6 +228,12 @@ fn the_settings_start_from_the_projects_github_remote() {
     let defaults = schema.defaults();
     assert_eq!(defaults["repository"], "acme/api");
     assert_eq!(defaults["sign_in"], "gh_cli");
+    assert_eq!(defaults["completed_days"], 7);
+    for invalid in [-1, 91] {
+        let mut values = defaults.clone();
+        values.insert("completed_days".to_owned(), json!(invalid));
+        assert_eq!(schema.check_values(&values)[0].field, "completed_days");
+    }
 
     // The token is asked for only with a token sign-in, and then it's needed.
     let token = schema
@@ -416,6 +437,10 @@ fn lists_fork_pull_requests_with_trust_from_the_author_alone() {
     f.host.http().respond(
         api("repos/acme/api/pulls?state=open&sort=created&direction=asc&per_page=100&page=1"),
         HttpFixture::json(&json!([member, outside])),
+    );
+    f.host.http().respond(
+        api("repos/acme/api/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1"),
+        HttpFixture::json(&json!([])),
     );
     let list = f
         .source()
@@ -730,8 +755,10 @@ fn the_token_sign_in_calls_the_rest_api_with_the_picked_token() {
         api("search/issues?q=repo%3Aacme%2Fapi%20is%3Aissue%20is%3Aopen%20label%3Abug&sort=created&order=asc&per_page=100&page=1"),
         HttpFixture::json(&json!({"total_count": 1, "incomplete_results": false, "items": rest_issues([12])})),
     );
+    let mut open_only = token_project();
+    open_only.settings.insert("completed_days".into(), json!(0));
     let list = f
-        .list(&token_project(), &[IssueFilterClause::label("bug")])
+        .list(&open_only, &[IssueFilterClause::label("bug")])
         .unwrap();
     assert_eq!(
         list.issues.iter().map(|i| i.number).collect::<Vec<_>>(),
@@ -955,8 +982,9 @@ fn searches_open_pulls_and_resolves_only_unique_incomplete_hits() {
             ))
         );
     }
+    assert_eq!(f.gh_args().len(), 4);
     assert_eq!(
-        f.gh_args(),
+        &f.gh_args()[..3],
         [
             "api --method GET search/issues -f q=repo:acme/api is:pr is:open base:main head:docs/ draft:true -review:approved review-requested:sam -f sort=created -f order=asc -f per_page=100 -f page=1",
             "api --method GET repos/acme/api/pulls/7",
@@ -992,4 +1020,138 @@ fn filtered_pulls_report_partial_search_and_reject_missing_git_details() {
             .to_string()
             .contains("Missing Git details")
     );
+}
+
+#[test]
+fn discovers_by_closure_time_and_verifies_older_issues_individually() {
+    let f = Fixture::new();
+    let mut project = cli_project();
+    project.settings.insert("completed_days".into(), json!(2));
+    let now = chrono::Utc::now();
+    let recent = (now - chrono::Duration::days(1)).to_rfc3339();
+    let old = (now - chrono::Duration::days(3)).to_rfc3339();
+    let older = json!({"number": 8, "state": "closed", "state_reason": "not_planned",
+        "closed_at": old, "updated_at": recent});
+    f.page("repos/acme/api/issues", 1, rest_issues([1]));
+    f.page(
+        "repos/acme/api/issues:closed",
+        1,
+        json!([
+            {"number": 7, "state": "closed", "closed_at": recent},
+            older,
+            {"number": 9, "state": "closed", "closed_at": recent, "pull_request": {}}
+        ]),
+    );
+    let list = f.list(&project, &[]).unwrap();
+    assert!(list.complete && !list.server_filtered);
+    assert_eq!(list.issues.len(), 2);
+    assert!(!list.issues[0].is_completed());
+    assert_eq!(list.issues[1].number, 7);
+    assert_eq!(list.issues[1].completed_at.as_ref(), Some(&recent));
+    f.page("repos/acme/api/issues/8", 1, older);
+    let source = f.source();
+    let cancel = CancelToken::new();
+    let states = source
+        .tracker_states(&f.ctx(), &project, WorkKind::Issue, &cancel)
+        .unwrap();
+    let verified = source
+        .lookup_work(&f.ctx(), &project, WorkTarget::issue(8), &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified.completed_at, Some(old));
+    for (item, expected) in [
+        (&list.issues[0], "open"),
+        (&list.issues[1], "completed"),
+        (&verified, "not_planned"),
+    ] {
+        let state = item.tracker_state.as_ref().unwrap();
+        assert_eq!(state.id, expected);
+        assert!(states.contains(state));
+        assert_eq!(state.is_final, item.is_completed());
+    }
+}
+
+#[test]
+fn searches_recent_closures_with_provider_filters_and_verifies_merged_pulls() {
+    let f = Fixture::new();
+    let now = chrono::Utc::now();
+    let closed = now.to_rfc3339();
+    let merged = (now - chrono::Duration::minutes(1)).to_rfc3339();
+    let mut pull = rest_pull(7);
+    pull["state"] = json!("closed");
+    pull["closed_at"] = json!(closed);
+    f.page(
+        "search/issues:closed",
+        1,
+        json!({"total_count": 1, "incomplete_results": true,
+        "items": [{"number": 7, "pull_request": {}}]}),
+    );
+    f.page("repos/acme/api/pulls/7", 1, pull.clone());
+    let source = f.source();
+    let cancel = CancelToken::new();
+    let list = source
+        .list_pull_requests(
+            &f.ctx(),
+            &cli_project(),
+            &[IssueFilterClause::raw("review", "approved", false)],
+            &cancel,
+        )
+        .unwrap();
+    assert!(list.server_filtered && !list.complete);
+    assert!(f.gh_args()[1].contains("is:pr is:closed closed:>="));
+    assert!(f.gh_args()[1].contains(" review:approved "));
+    assert_eq!(list.issues[0].completed_at.as_ref(), Some(&closed));
+    pull["merged_at"] = json!(merged);
+    f.page("repos/acme/api/pulls/7", 1, pull);
+    let target = WorkTarget {
+        kind: WorkKind::PullRequest,
+        number: 7,
+    };
+    let verified = source
+        .lookup_work(&f.ctx(), &cli_project(), target, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified.completed_at, Some(merged));
+    assert!(verified.pull_request.is_some());
+    let states = source
+        .tracker_states(&f.ctx(), &cli_project(), target.kind, &cancel)
+        .unwrap();
+    for (item, expected) in [(&list.issues[0], "closed"), (&verified, "merged")] {
+        let state = item.tracker_state.as_ref().unwrap();
+        assert_eq!(state.id, expected);
+        assert!(state.is_final && states.contains(state));
+    }
+}
+
+#[test]
+fn inaccessible_or_ambiguous_work_is_a_lookup_error() {
+    let f = Fixture::new();
+    f.host.secrets().insert_picked("secret-7", "ghp_test_0123");
+    let lookup = || {
+        f.source().lookup_work(
+            &f.ctx(),
+            &token_project(),
+            WorkTarget::issue(7),
+            &CancelToken::new(),
+        )
+    };
+    for response in [
+        HttpFixture::status(404),
+        HttpFixture::status(503),
+        HttpFixture::json(&rest_issue(8)),
+        HttpFixture::json(&rest_pull(7)),
+        HttpFixture::json(&json!({"number": 7})),
+        HttpFixture::json(&json!({"number": 7, "state": "closed"})),
+        HttpFixture::json(&json!({"number": 7, "state": "closed", "closed_at": "invalid"})),
+    ] {
+        f.host
+            .http()
+            .respond(api("repos/acme/api/issues/7"), response);
+        assert!(lookup().is_err());
+    }
+    f.host.http().respond(
+        api("repos/acme/api/issues/7"),
+        HttpFixture::json(&rest_issue(7)),
+    );
+    assert!(!lookup().unwrap().unwrap().is_completed());
 }

@@ -1601,6 +1601,7 @@ dependencies = [
 name = "factory-module-github"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "factory-module-api",
  "serde",
  "serde_json",

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use factory_module_api::ModuleError;
 use factory_module_api::issues::{
-    ISSUE_NUMBER_LIMIT, Issue, PullRequest, TrackerState, normalize_handle,
+    ISSUE_NUMBER_LIMIT, Issue, PullRequest, TrackerState, WorkKind, WorkTarget, normalize_handle,
 };
 use serde::Deserialize;
 
@@ -112,6 +112,7 @@ pub(crate) struct RawIssue {
     #[serde(default)]
     state: String,
     state_reason: Option<String>,
+    closed_at: Option<String>,
     // Only the pulls endpoint supplies the Git details.
     head: Option<Head>,
     base: Option<Base>,
@@ -188,6 +189,11 @@ impl RawIssue {
         } else {
             TrackerState::new("completed", "Completed", true)
         };
+        let completed_at = match tracker_state.id.as_str() {
+            "merged" => self.merged_at.or(self.closed_at),
+            "open" => None,
+            _ => self.closed_at,
+        };
         let url = match self.html_url {
             Some(url) if !url.trim().is_empty() => url,
             _ => format!("https://github.com/{repo}/{path}/{}", self.number),
@@ -216,6 +222,9 @@ impl RawIssue {
             )
             .with_comments_count(self.comments.map(RawComments::count).unwrap_or(0))
             .with_author_trusted(trusted);
+        if let Some(at) = completed_at {
+            issue = issue.with_completed_at(at);
+        }
         if let Some(pull) = pull {
             issue = issue.with_pull_request(pull);
         }
@@ -243,6 +252,51 @@ impl RawIssue {
         }
         issue
     }
+}
+
+/// A detail response must identify the requested item and explicitly report its state.
+pub(crate) fn parse_work(repo: &str, target: WorkTarget, raw: &str) -> Result<Issue, ModuleError> {
+    let item: RawIssue = serde_json::from_str(raw).map_err(|err| {
+        ModuleError::other(format!(
+            "Failed to parse GitHub work #{}: {err}",
+            target.number
+        ))
+    })?;
+    if item.number != target.number
+        || !item.belongs_to(repo)
+        || (target.kind == WorkKind::Issue && item.is_pull_request())
+    {
+        return Err(ModuleError::other(format!(
+            "Expected GitHub {} {repo}#{}",
+            target.kind.as_str(),
+            target.number
+        )));
+    }
+    let known_state = matches!(
+        item.state.trim().to_ascii_lowercase().as_str(),
+        "open" | "closed"
+    );
+    let issue = match target.kind {
+        WorkKind::Issue => item.into_issue(repo, None),
+        WorkKind::PullRequest => item.into_pull_request(repo).map_err(ModuleError::other)?,
+    };
+    let valid_completion = match issue.completed_at.as_deref() {
+        Some(at) => issue.state == "CLOSED" && chrono::DateTime::parse_from_rfc3339(at).is_ok(),
+        None => {
+            issue.state == "OPEN"
+                && !issue
+                    .tracker_state
+                    .as_ref()
+                    .is_some_and(|state| state.is_final)
+        }
+    };
+    if !known_state || !valid_completion {
+        return Err(ModuleError::other(format!(
+            "Unclear state for GitHub work {repo}#{}",
+            target.number
+        )));
+    }
+    Ok(issue)
 }
 
 /// One page of GitHub's issue search.
@@ -284,17 +338,14 @@ impl IssuePages {
             let pull = if let Ok(pull) = item.into_pull_request(repo) {
                 pull
             } else {
-                let item: RawIssue = serde_json::from_str(&fetch(number)?).map_err(|err| {
-                    ModuleError::other(format!(
-                        "Failed to parse GitHub pull request #{number}: {err}"
-                    ))
-                })?;
-                if item.number != number || !item.belongs_to(repo) {
-                    return Err(ModuleError::other(format!(
-                        "Expected GitHub pull request {repo}#{number}"
-                    )));
-                }
-                item.into_pull_request(repo).map_err(ModuleError::other)?
+                parse_work(
+                    repo,
+                    WorkTarget {
+                        kind: WorkKind::PullRequest,
+                        number,
+                    },
+                    &fetch(number)?,
+                )?
             };
             self.issues.push(pull);
         }

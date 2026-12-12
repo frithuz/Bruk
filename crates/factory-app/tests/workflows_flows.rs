@@ -2062,7 +2062,7 @@ if [ "$1" = "api" ]; then
     echo "HTTP 401: Bad credentials" >&2
     exit 1
   fi
-  cat "{}"
+  if [ "$6" = "state=closed" ]; then echo '[]'; else cat "{}"; fi
   exit 0
 fi
 exit 0
@@ -2199,7 +2199,7 @@ exit 0
         wait_until(&mut reopened, "the check at launch", || {
             std::fs::read_to_string(&gh_log)
                 .unwrap_or_default()
-                .matches("repos/acme/billing-api/issues")
+                .matches("repos/acme/billing-api/issues -f state=open")
                 .count()
                 == 2
         });
@@ -5074,53 +5074,35 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
     assert!(!app.screen().shows("doesn't match the intake rules"));
 }
 
-/// A sync that read only part of GitHub's list says so and takes nothing out of Ready for agents:
-/// an issue missing from the part it read may only be past where reading stopped.
+/// A failed verification keeps a missing issue in Ready. A subsequent
+/// individual lookup can confirm a closure outside the discovery window.
 #[cfg(unix)]
 #[test]
-fn an_incomplete_issue_list_says_so_and_leaves_ready_work_in_place() {
+fn an_incomplete_issue_list_keeps_ready_work_until_github_confirms_closure() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let bin_dir = temp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
 
-    // Fake `gh` CLI answering GitHub's issue search with whatever search.json holds.
-    let search = temp.path().join("search.json");
-    let answer_search = |incomplete_results: bool, numbers: &[u32]| {
-        let items: Vec<_> = [
-            (101, "Retry webhook timeouts", "alice", "MEMBER"),
-            (102, "Audit billing metrics", "bob", "COLLABORATOR"),
-        ]
-        .into_iter()
-        .filter(|(number, ..)| numbers.contains(number))
-        .map(|(number, title, login, association)| {
-            serde_json::json!({
-                "number": number, "title": title, "body": "",
-                "labels": [{"name": "agent-ready"}], "user": {"login": login},
-                "author_association": association, "state": "open",
-                "html_url": format!("https://github.com/acme/billing-api/issues/{number}")
-            })
-        })
-        .collect();
-        // A search that gave up counts every match but returns only some of them.
-        let total_count = if incomplete_results { 2 } else { items.len() };
-        std::fs::write(
-            &search,
-            serde_json::json!({
-                "total_count": total_count,
-                "incomplete_results": incomplete_results,
-                "items": items
-            })
-            .to_string(),
-        )
-        .unwrap();
-    };
+    let list = temp.path().join("list.json");
+    let detail = temp.path().join("detail.json");
     write_fake_cli(
         &bin_dir,
         "gh",
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then\n  cat '{}'\nfi\nexit 0\n",
-            search.display()
+            r#"#!/bin/sh
+if [ "$4" = "search/issues" ]; then
+  echo '{{"total_count": 0, "items": []}}'
+elif [ "$4" = "repos/acme/billing-api/issues/102" ]; then
+  if [ -f "{detail}" ]; then cat "{detail}"; else echo "HTTP 503" >&2; exit 1; fi
+elif [ "$6" = "state=closed" ]; then
+  echo '[]'
+else
+  cat "{list}"
+fi
+"#,
+            detail = detail.display(),
+            list = list.display()
         ),
     );
 
@@ -5148,31 +5130,50 @@ fn an_incomplete_issue_list_says_so_and_leaves_ready_work_in_place() {
     app.clear("id:ps-new-rule-workflow").unwrap();
     app.press("id:ps-rule-save").unwrap();
     app.wait_for("has label agent-ready").unwrap();
-    answer_search(false, &[101, 102]);
+    std::fs::write(&list, issue_list_json("billing-api", &[101, 102])).unwrap();
     app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for("Synced acme/billing-api — 2 open (2 ready, 2 newly queued, 0 unmatched)")
         .unwrap();
 
-    // GitHub gives up partway: #102 isn't in what was read, but it stays in Ready for agents.
-    answer_search(true, &[101]);
+    // Fill each page with unrelated PRs up to the cap, then verify #102 directly.
+    let mut partial: Vec<serde_json::Value> =
+        serde_json::from_str(&issue_list_json("billing-api", &[101])).unwrap();
+    partial
+        .extend((1..100).map(|number| serde_json::json!({"number": number, "pull_request": {}})));
+    std::fs::write(&list, serde_json::to_string(&partial).unwrap()).unwrap();
+    let both: Vec<serde_json::Value> =
+        serde_json::from_str(&issue_list_json("billing-api", &[101, 102])).unwrap();
+    std::fs::write(&detail, both[1].to_string()).unwrap();
     app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for(
-        "Synced acme/billing-api — 1 open (2 ready, 0 unmatched) · only part of the list was read, so nothing left Ready for agents",
+        "Synced acme/billing-api — 2 open (2 ready, 0 unmatched) · only part of the list was read",
     )
     .unwrap();
+
+    std::fs::remove_file(&detail).unwrap();
+    std::fs::write(&list, issue_list_json("billing-api", &[101])).unwrap();
+    app.press("id:ps-source-sync-btn").unwrap();
+    app.wait_for("Sync error · Could not verify issue #102 — GitHub CLI command `gh api repos/acme/billing-api/issues/102` failed: HTTP 503").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("billing-api · GitHub Issues · acme/billing-api")
         .unwrap();
-    assert!(app.screen().shows("Retry webhook timeouts"));
-    assert!(app.screen().shows("Audit billing metrics"));
+    assert!(app.screen().shows("Issue 101"));
+    assert!(app.screen().shows("Issue 102"));
 
-    // A complete list without #102 does take it out.
-    answer_search(false, &[101]);
+    std::fs::write(
+        &detail,
+        serde_json::json!({
+            "number": 102, "title": "Issue 102", "state": "closed",
+            "labels": [{"name": "agent-ready"}], "author_association": "MEMBER",
+            "closed_at": "2020-01-01T00:00:00Z", "state_reason": "completed"
+        })
+        .to_string(),
+    )
+    .unwrap();
     app.press("id:wq-header-sync").unwrap();
     app.wait_for("Synced acme/billing-api — 1 open (1 ready, 0 unmatched)")
         .unwrap();
-    assert!(app.screen().shows("Retry webhook timeouts"));
-    assert!(!app.screen().shows("Audit billing metrics"));
+    assert!(app.screen().shows("Issue 101"));
 }
 
 #[test]

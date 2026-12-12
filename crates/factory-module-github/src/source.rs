@@ -1,10 +1,11 @@
 //! The GitHub Issues source.
 
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use factory_module_api::{
     CancelToken, IssueSourceId, ModuleContext, ModuleError,
     issues::{
-        IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject, IssueSourceDescriptor,
-        IssueSourceProvider, WorkKind, WorkTarget,
+        Issue, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
+        IssueSourceDescriptor, IssueSourceProvider, TrackerState, WorkKind, WorkTarget,
     },
     services::LogLevel,
     settings::{
@@ -14,9 +15,9 @@ use factory_module_api::{
 };
 
 use crate::{
-    MAX_SYNCED_ISSUES, SOURCE_ID,
+    DEFAULT_COMPLETED_DAYS, MAX_COMPLETED_DAYS, MAX_SYNCED_ISSUES, SOURCE_ID,
     connection::{Connection, Status},
-    parse::{IssuePages, parse_issue_page, parse_pull_request_page, parse_search_page},
+    parse::{IssuePages, parse_issue_page, parse_pull_request_page, parse_search_page, parse_work},
     qualifiers::{filter_qualifiers, search_query},
     repo::{normalize_repo_slug, parse_repo_slug},
     settings,
@@ -107,11 +108,19 @@ impl IssueSourceProvider for GitHubIssues {
             settings::SIGN_IN,
             settings::SIGN_IN_TOKEN,
         ));
+        let completed_days = Field::new(
+            settings::COMPLETED_DAYS,
+            "Days of completed work",
+            FieldKind::integer(Some(0), Some(i64::from(MAX_COMPLETED_DAYS))),
+        )
+        .with_description("How many days back to look for closed issues and pull requests. Set to 0 to check only known items for closure.")
+        .with_default(serde_json::Value::from(DEFAULT_COMPLETED_DAYS));
         Ok(SettingsSchema::new().with_section(
             SettingsSection::new("repository", "GitHub")
                 .with_item(repository)
                 .with_item(sign_in)
-                .with_item(token),
+                .with_item(token)
+                .with_item(completed_days),
         ))
     }
 
@@ -147,6 +156,48 @@ impl IssueSourceProvider for GitHubIssues {
         cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
         list_work(ctx, project, WorkKind::PullRequest, filters, cancel)
+    }
+
+    fn tracker_states(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+        kind: WorkKind,
+        cancel: &CancelToken,
+    ) -> Result<Vec<TrackerState>, ModuleError> {
+        if cancel.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        let open = TrackerState::new("open", "Open", false);
+        Ok(match kind {
+            WorkKind::Issue => vec![
+                open,
+                TrackerState::new("completed", "Completed", true),
+                TrackerState::new("not_planned", "Not planned", true),
+            ],
+            WorkKind::PullRequest => vec![
+                open,
+                TrackerState::new("merged", "Merged", true),
+                TrackerState::new("closed", "Closed", true),
+            ],
+        })
+    }
+
+    fn lookup_work(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        target: WorkTarget,
+        cancel: &CancelToken,
+    ) -> Result<Option<Issue>, ModuleError> {
+        if cancel.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        let repo = repo_of(project)?;
+        let endpoint = format!("repos/{repo}/{}/{}", resource(target.kind), target.number);
+        // GitHub can hide inaccessible items behind a 404. Propagate it as an error.
+        let body = Connection::open(ctx, project)?.get(ctx, &endpoint, &[], cancel)?;
+        parse_work(&repo, target, &body).map(Some)
     }
 
     fn comment_on_issue(
@@ -247,18 +298,52 @@ fn list_work(
     let connection = Connection::open(ctx, project)?;
     let query = search_query(filters);
     let server_filtered = !query.is_empty();
-    let fetched = if server_filtered {
-        search_open_work(ctx, &connection, &repo, kind, &query, cancel)
-    } else {
-        list_open_work(ctx, &connection, &repo, kind, cancel)
+    let days = project
+        .settings
+        .get(settings::COMPLETED_DAYS)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(u64::from(DEFAULT_COMPLETED_DAYS));
+    let fetch = |cutoff| {
+        if server_filtered {
+            search_work(ctx, &connection, &repo, kind, &query, cutoff, cancel)
+        } else {
+            list_pages(ctx, &connection, &repo, kind, cutoff, cancel)
+        }
     };
-    let (issues, complete) = fetched.inspect_err(|err| {
+    let (mut issues, mut complete) = fetch(None).inspect_err(|err| {
         ctx.log().log(
             LogLevel::Warn,
             "issues",
             &format!("github.issues.fetch_failed repo={repo} kind={kind:?} err={err}"),
         );
     })?;
+    // A closure can race pagination. Keep one record per number, preferring
+    // the open list over possibly stale search hits.
+    issues.retain(|item| item.state == "OPEN" && !item.is_completed());
+    if days > 0 {
+        let cutoff = Utc::now() - Duration::days(days.min(u64::from(MAX_COMPLETED_DAYS)) as i64);
+        let (closed, all_read) = fetch(Some(cutoff))?;
+        complete &= all_read;
+        let open: std::collections::BTreeSet<_> = issues.iter().map(|item| item.number).collect();
+        for item in closed {
+            if item.state != "CLOSED" || open.contains(&item.number) {
+                continue;
+            }
+            let at = item
+                .completed_at
+                .as_deref()
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .ok_or_else(|| {
+                    ModuleError::other(format!(
+                        "Missing or invalid GitHub closure time for {repo}#{}",
+                        item.number
+                    ))
+                })?;
+            if at >= cutoff {
+                issues.push(item);
+            }
+        }
+    }
     ctx.log().log(
         LogLevel::Info,
         "issues",
@@ -272,29 +357,38 @@ fn list_work(
         .with_complete(complete))
 }
 
-/// Lists open work oldest first, so items opened while the pages are read land
-/// after them. The list is complete when a page comes back short.
-fn list_open_work(
+fn resource(kind: WorkKind) -> &'static str {
+    match kind {
+        WorkKind::Issue => "issues",
+        WorkKind::PullRequest => "pulls",
+    }
+}
+
+/// Keep the oldest-first open list independent of the recent closures. The
+/// pulls endpoint has no closure filter, so walk backwards by last update.
+fn list_pages(
     ctx: &ModuleContext,
     connection: &Connection,
     repo: &str,
     kind: WorkKind,
+    cutoff: Option<DateTime<Utc>>,
     cancel: &CancelToken,
-) -> Result<(Vec<factory_module_api::issues::Issue>, bool), ModuleError> {
-    let resource = match kind {
-        WorkKind::Issue => "issues",
-        WorkKind::PullRequest => "pulls",
+) -> Result<(Vec<Issue>, bool), ModuleError> {
+    let endpoint = format!("repos/{repo}/{}", resource(kind));
+    let (state, sort, direction) = if cutoff.is_some() {
+        ("closed", "updated", "desc")
+    } else {
+        ("open", "created", "asc")
     };
-    let endpoint = format!("repos/{repo}/{resource}");
     let mut pages = IssuePages::default();
     for page in 1..=MAX_SYNCED_ISSUES / ISSUES_PER_PAGE {
         let body = connection.get(
             ctx,
             &endpoint,
             &[
-                ("state", "open".to_owned()),
-                ("sort", "created".to_owned()),
-                ("direction", "asc".to_owned()),
+                ("state", state.to_owned()),
+                ("sort", sort.to_owned()),
+                ("direction", direction.to_owned()),
                 ("per_page", ISSUES_PER_PAGE.to_string()),
                 ("page", page.to_string()),
             ],
@@ -305,8 +399,16 @@ fn list_open_work(
             WorkKind::PullRequest => parse_pull_request_page(repo, &body),
         }
         .map_err(ModuleError::other)?;
+        let past_window = cutoff.is_some_and(|since| {
+            items.iter().any(|item| {
+                item.updated_at
+                    .as_deref()
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .is_some_and(|at| at < since)
+            })
+        });
         pages.extend(items);
-        if count < ISSUES_PER_PAGE {
+        if count < ISSUES_PER_PAGE || past_window {
             return Ok((pages.issues, true));
         }
     }
@@ -314,21 +416,33 @@ fn list_open_work(
     Ok((pages.issues, false))
 }
 
-/// Searches `repo`'s open work for `query`. The result is complete when every match GitHub
+/// Searches `repo`'s work for `query`. The result is complete when every match GitHub
 /// counted was read and no page says the search gave up early.
-fn search_open_work(
+fn search_work(
     ctx: &ModuleContext,
     connection: &Connection,
     repo: &str,
     kind: WorkKind,
     query: &str,
+    cutoff: Option<DateTime<Utc>>,
     cancel: &CancelToken,
-) -> Result<(Vec<factory_module_api::issues::Issue>, bool), ModuleError> {
+) -> Result<(Vec<Issue>, bool), ModuleError> {
     let resource = match kind {
         WorkKind::Issue => "issue",
         WorkKind::PullRequest => "pr",
     };
-    let q = format!("repo:{repo} is:{resource} is:open {query}");
+    let (state, sort, order) = match cutoff {
+        Some(since) => (
+            format!(
+                "is:closed closed:>={}",
+                since.to_rfc3339_opts(SecondsFormat::Secs, true)
+            ),
+            "updated",
+            "desc",
+        ),
+        None => ("is:open".to_owned(), "created", "asc"),
+    };
+    let q = format!("repo:{repo} is:{resource} {state} {query}");
     let mut pages = IssuePages::default();
     let mut read = 0u64;
     let mut gave_up = false;
@@ -338,8 +452,8 @@ fn search_open_work(
             "search/issues",
             &[
                 ("q", q.clone()),
-                ("sort", "created".to_owned()),
-                ("order", "asc".to_owned()),
+                ("sort", sort.to_owned()),
+                ("order", order.to_owned()),
                 ("per_page", ISSUES_PER_PAGE.to_string()),
                 ("page", page.to_string()),
             ],
