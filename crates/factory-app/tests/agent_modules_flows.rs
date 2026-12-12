@@ -6194,20 +6194,21 @@ fn sync_intake(app: &mut App) {
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for_within("id:wq-header-sync", WAIT).unwrap();
     app.press("id:wq-header-sync").unwrap();
-    app.wait_for_within("id:wq-card-7", WAIT).unwrap();
+    app.wait_for_within("id:wq-card-test-issues-issue-7", WAIT)
+        .unwrap();
 }
 
 /// Waits until issue #7 waits in Ready for agents, held back as `state` ("Frozen", "Needs
 /// sign-in"), its inspector saying `message` and that it starts by itself, with Start Now
 /// unavailable and no run started for it.
 fn wait_held_back(app: &mut App, db_path: &Path, fake: &Fake, state: &str, message: &str) {
-    app.press("id:wq-card-7").unwrap();
+    app.press("id:wq-card-test-issues-issue-7").unwrap();
     app.wait_for_within(message, WAIT).unwrap();
     let screen = app.screen();
     assert!(
         screen
             .matches(&format!(
-                "id:wq-card-7-held >> text:{state} \u{b7} held back"
+                "id:wq-card-test-issues-issue-7-held >> text:{state} \u{b7} held back"
             ))
             .unwrap()
     );
@@ -6236,7 +6237,11 @@ fn wait_held_back(app: &mut App, db_path: &Path, fake: &Fake, state: &str, messa
 fn wait_started_by_itself(app: &mut App, db_path: &Path, fake: &Fake) {
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for_within("Run #1 succeeded", WAIT).unwrap();
-    assert!(!app.screen().matches("id:wq-card-7-held").unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:wq-card-test-issues-issue-7-held")
+            .unwrap()
+    );
     assert_eq!(fake.prompt_texts(), ["Review built"]);
     let run = saved_run(db_path, 1);
     assert_eq!(run.status, factory_core::RunExecutionState::Succeeded);
@@ -6264,7 +6269,8 @@ fn an_issue_the_tracker_completed_shows_in_done_with_nothing_left_to_do() {
     // #7 waits for Claude's module, so nothing starts.
     switch_agent_module(&mut app, "claude", "Claude", false);
     sync_intake(&mut app);
-    app.wait_for_within("id:wq-card-8", WAIT).unwrap();
+    app.wait_for_within("id:wq-card-test-issues-issue-8", WAIT)
+        .unwrap();
     assert!(app.screen().shows("Done"));
     assert!(app.screen().shows("Completed in Fake Issues \u{b7} Dec 5"));
     wait_until(&mut app, "saving the sync's open issues", || {
@@ -6275,7 +6281,7 @@ fn an_issue_the_tracker_completed_shows_in_done_with_nothing_left_to_do() {
             .is_some_and(|settings| settings.source_connected && settings.open_issues_count == 1)
     });
 
-    app.press("id:wq-card-8").unwrap();
+    app.press("id:wq-card-test-issues-issue-8").unwrap();
     app.wait_for_within("acme/held #8", WAIT).unwrap();
     let screen = app.screen();
     assert!(screen.shows("Outcome"));
@@ -6285,7 +6291,7 @@ fn an_issue_the_tracker_completed_shows_in_done_with_nothing_left_to_do() {
     assert!(!screen.shows("Bruk will update the issue"));
 
     // #7, waiting in Ready for agents, still says what Bruk will do.
-    app.press("id:wq-card-7").unwrap();
+    app.press("id:wq-card-test-issues-issue-7").unwrap();
     app.wait_for_within("Bruk will update the issue", WAIT)
         .unwrap();
     assert!(fake.prompt_texts().is_empty());
@@ -6407,13 +6413,16 @@ fn a_long_workflow_name_and_a_held_status_stay_inside_their_board_card() {
 
     switch_agent_module(&mut app, "claude", "Claude", false);
     sync_intake(&mut app);
-    let held = "id:wq-card-7-held >> text:Frozen \u{b7} held back";
+    let held = "id:wq-card-test-issues-issue-7-held >> text:Frozen \u{b7} held back";
     app.wait_for_within(held, WAIT).unwrap();
     app.set_viewport(Size::new(px(1280.0), px(920.0))).unwrap();
     let layout = Layout::of(app.screen());
 
-    let (card, start) = ("id:wq-issue-card-7", "id:wq-card-start-7");
-    let workflow = format!("id:wq-card-7 >> text:{LONG_WORKFLOW_ID}");
+    let (card, start) = (
+        "id:wq-issue-card-test-issues-issue-7",
+        "id:wq-card-start-test-issues-issue-7",
+    );
+    let workflow = format!("id:wq-card-test-issues-issue-7 >> text:{LONG_WORKFLOW_ID}");
     for long in [workflow.as_str(), held] {
         layout.assert_inside(long, card);
         layout.assert_truncated(long, EllipsizeMode::Tail);

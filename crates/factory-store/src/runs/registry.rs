@@ -9,7 +9,7 @@ use factory_config::{
 };
 use factory_runner::{RunAccess, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
-use factory_types::{GateChoice, ProjectId, default_provider};
+use factory_types::{GateChoice, ProjectId, WorkKey, default_provider};
 use factory_workflows::{RunExecutionState, StepAgent, WorkflowRunViewData};
 
 use crate::runs::work::RunWork;
@@ -195,26 +195,26 @@ impl RunnerRegistry {
     }
 }
 
-/// The work queue item a run started from the queue is for: issue `issue` of the project
+/// The work queue item a run started from the queue is for: issue `key` of the project
 /// `project_name`, in the Bruk whose database is `db`. One process can hold more than one Bruk
 /// (tests do), whose projects can share a name, and only a Bruk's own items are its to move on.
 #[derive(Clone)]
 pub(crate) struct QueueItem {
     db: Option<Arc<Mutex<ProjectDatabase>>>,
     pub(crate) project_name: String,
-    pub(crate) issue: u32,
+    pub(crate) work_key: WorkKey,
 }
 
 impl QueueItem {
     pub(crate) fn new(
         db: Option<&Arc<Mutex<ProjectDatabase>>>,
         project_name: &str,
-        issue: u32,
+        key: &WorkKey,
     ) -> Self {
         Self {
             db: db.cloned(),
             project_name: project_name.to_owned(),
-            issue,
+            work_key: key.clone(),
         }
     }
 
@@ -227,15 +227,15 @@ impl QueueItem {
         same_database(self.db.as_ref(), db) && self.project_name == project_name
     }
 
-    /// Whether the item is issue `issue` of the project `project_name` in the Bruk whose database
+    /// Whether the item is issue `key` of the project `project_name` in the Bruk whose database
     /// is `db`.
     pub(crate) fn is(
         &self,
         db: Option<&Arc<Mutex<ProjectDatabase>>>,
         project_name: &str,
-        issue: u32,
+        key: &WorkKey,
     ) -> bool {
-        self.in_project(db, project_name) && self.issue == issue
+        self.in_project(db, project_name) && self.work_key == *key
     }
 }
 

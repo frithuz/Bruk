@@ -31,10 +31,10 @@ fn with_host<T>(
     work(&host).map_err(|err| host_error(&err))
 }
 
-/// Adds the working label to issue `issue_number` of project `project_name`, or removes it,
+/// Adds the working label to issue `key` of project `project_name`, or removes it,
 /// through the project's issue source, when the project asks for the label. The project is the
 /// run's or the item's own, not whichever project is selected.
-pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, add: bool) {
+pub(crate) fn spawn_working_label_update(project_name: &str, key: &WorkKey, add: bool) {
     let job = core().with_untracked(|core| {
         project_settings().with_untracked(|settings_state| {
             if core.demo_mode {
@@ -42,7 +42,11 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
             }
             let settings = settings_state.project_settings.get(project_name)?;
             let source = settings.issue_source.module_source().to_owned();
-            if !settings.source_connected || !settings.add_working_label {
+            if !settings.source_connected
+                || !settings.add_working_label
+                || !settings.issue_source.is_source(key.source_id.as_str())
+                || key.kind != factory_types::WorkKind::Issue
+            {
                 return None;
             }
             Some((source, issue_project(core, settings)?))
@@ -52,14 +56,14 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
     let Some((source, project)) = job else {
         return;
     };
-    // Until run inputs carry the key, refuse ambiguous label changes. Capture
-    // the identity before dispatch so a later sync cannot change the event.
-    let Some((work_key, issue)) = queues().with_untracked(|queues| {
-        let item = queues.work_queues.get(project_name)?.item(issue_number)?;
-        Some((item.work_key.clone(), item.reference()))
-    }) else {
-        return;
-    };
+    let work_key = key.clone();
+    let issue_number = key.number;
+    let issue = queues().with_untracked(|queues| {
+        queues.work_queues.get(project_name).map_or_else(
+            || format!("#{issue_number}"),
+            |queue| queue.work_reference(key),
+        )
+    });
     let slot = module_host_slot();
     let project_name = project_name.to_owned();
     run_in_background(
@@ -201,7 +205,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                             let slug = queue.repo_slug.clone();
                             let msg = match queue.sync_issues() {
                                 Some(imported) => {
-                                    queues.work_queue_selected_issue = Some(imported.work_key.number);
+                                    queues.work_queue_selected_issue = Some(imported.work_key.clone());
                                     format!(
                                         "Synced {slug} — queued {} {}",
                                         imported.reference(),
@@ -458,8 +462,8 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
             // The next check comes an interval after this sync, however it went.
             note_sync_ended(&project_name);
 
-            for issue_no in auto_started_issues {
-                start_queue_item_run(&project_name, issue_no, false);
+            for key in auto_started_issues {
+                start_queue_item_run(&project_name, &key, false);
             }
         },
     );

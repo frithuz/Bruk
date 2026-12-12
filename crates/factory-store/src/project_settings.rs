@@ -83,11 +83,14 @@ impl Queues {
         settings_state: &ProjectSettingsState,
     ) {
         let settings = settings_state.active_project_settings_clone(core);
-        let selected = self.work_queue_selected_issue;
+        let selected = self.work_queue_selected_issue.clone();
         let queue = self.ensure_queue_mut(core, &settings.project_name);
         apply_project_settings_to_queue(&settings, queue);
         // The rules may have sent the selected issue back to Unmatched.
-        if selected.is_some_and(|issue| queue.item(issue).is_none()) {
+        if selected
+            .as_ref()
+            .is_some_and(|key| queue.work_item(key).is_none())
+        {
             let default_issue = queue.default_selected_issue();
             self.work_queue_selected_issue = default_issue;
         }

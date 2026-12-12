@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueStage};
-use factory_types::{AgentProviderId, ProjectId, default_provider};
+use factory_types::{AgentProviderId, ProjectId, WorkKey, default_provider};
 use factory_workflows::{
     BrukCatalog, RunExecutionState, StepAgentDefaults, WorkflowDef, WorkflowGraph,
     case_agent_steps, definite_agent_steps_from_start,
@@ -311,9 +311,9 @@ pub fn active_workflow_editor_branch_holds() -> Vec<BranchHold> {
     })
 }
 
-/// The steps of the workflow the selected project's work queue item `issue_number` waits in
+/// The steps of the workflow the selected project's work queue item `key` waits in
 /// Ready for agents for that only a branch's case runs and that can't run now (BRUK-173).
-pub fn work_queue_item_branch_holds(issue_number: u32) -> Vec<BranchHold> {
+pub fn work_queue_item_branch_holds(key: &WorkKey) -> Vec<BranchHold> {
     core().with(|core| {
         project_settings().with(|settings| {
             workflows().with(|workflows| {
@@ -322,7 +322,7 @@ pub fn work_queue_item_branch_holds(issue_number: u32) -> Vec<BranchHold> {
                     let Some(item) = queues
                         .work_queues
                         .get(&project)
-                        .and_then(|queue| queue.item(issue_number))
+                        .and_then(|queue| queue.work_item(key))
                         .filter(|item| item.stage == WorkQueueStage::ReadyForAgents)
                     else {
                         return Vec::new();
@@ -455,15 +455,15 @@ pub fn active_workflow_editor_hold() -> Option<WorkflowHold> {
     })
 }
 
-/// Why the selected project's work queue item `issue_number` doesn't start, if it waits in Ready
+/// Why the selected project's work queue item `key` doesn't start, if it waits in Ready
 /// for agents for a workflow that's switched off, that an issue can't run, or that's held back.
-pub fn work_queue_item_wait(issue_number: u32) -> Option<QueueWait> {
+pub fn work_queue_item_wait(key: &WorkKey) -> Option<QueueWait> {
     core().with(|core| {
         project_settings().with(|settings| {
             workflows().with(|workflows| {
                 queues().with(|queues| {
                     let project = core.selected_project_name();
-                    let item = queues.work_queues.get(&project)?.item(issue_number)?;
+                    let item = queues.work_queues.get(&project)?.work_item(key)?;
                     if item.stage != WorkQueueStage::ReadyForAgents {
                         return None;
                     }
@@ -607,6 +607,6 @@ fn start_freed_work(project_name: &str, workflow_name: &str) {
         "work_queue.held_back.freed project={project_name:?} workflow={workflow_name:?} started={started:?}"
     );
     for issue in started {
-        start_queue_item_run(project_name, issue, false);
+        start_queue_item_run(project_name, &issue, false);
     }
 }

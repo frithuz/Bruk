@@ -62,7 +62,7 @@ use factory_modules::subagents::quiet_cause;
 use factory_runner::{AgentHold, GateDecision, RunnerEvent, apply_runner_event_to_view_data};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{
-    AgentProviderId, DiffFileChange, ProjectId, ProviderLabel, current_unix_seconds,
+    AgentProviderId, DiffFileChange, ProjectId, ProviderLabel, WorkKey, current_unix_seconds,
     default_provider,
 };
 use factory_workflows::{
@@ -100,6 +100,19 @@ pub(crate) struct HeldRun {
 }
 
 impl HeldRun {
+    /// Held records still store the issue number. Only the queue item linked
+    /// to this project run can be its item, even across tracker changes.
+    pub(crate) fn queue_key(&self, queue: &factory_github::ProjectWorkQueue) -> Option<WorkKey> {
+        let number = self.record.issue_number?;
+        queue
+            .items
+            .iter()
+            .find(|item| {
+                item.run_number == Some(self.saved.run_number) && item.work_key.number == number
+            })
+            .map(|item| item.work_key.clone())
+    }
+
     /// The first step it would definitely reach that can't run now, with why, as Bruk's settings
     /// say.
     fn locked_step(&self, core: &Core) -> Option<(AgentStepRef, ChatLock)> {
@@ -627,11 +640,15 @@ impl HeldRuns {
     }
 
     /// The issues of `project_name`'s work queue held runs are for: their items stay in progress.
-    pub(crate) fn queue_issues(&self, project_name: &str) -> BTreeSet<u32> {
+    pub(crate) fn queue_issues(
+        &self,
+        project_name: &str,
+        queue: &factory_github::ProjectWorkQueue,
+    ) -> BTreeSet<WorkKey> {
         self.runs
             .values()
             .filter(|run| run.saved.project_name == project_name)
-            .filter_map(|run| run.record.issue_number)
+            .filter_map(|run| run.queue_key(queue))
             .collect()
     }
 
@@ -831,9 +848,9 @@ impl Workflows {
 /// item, and shows it among its workflow's recent runs. Its record is saved already.
 pub(crate) fn hold_run(s: &mut AppStateMut<'_>, run: HeldRun) {
     let saved = &run.saved;
-    if let Some(issue) = run.record.issue_number
-        && let Some(queue) = s.queues.work_queues.get_mut(&saved.project_name)
-        && queue.mark_item_run_held(issue, saved.run_number, saved.status.label())
+    if let Some(queue) = s.queues.work_queues.get_mut(&saved.project_name)
+        && let Some(key) = run.queue_key(queue)
+        && queue.mark_item_run_held(&key, saved.run_number, saved.status.label())
     {
         s.queues
             .persist_work_queue_by_name(s.core, &saved.project_name);
@@ -1233,37 +1250,26 @@ pub fn restart_held_run_fresh(run_id: &str) {
         saved.run_number
     );
     // The new run is the work queue item's run now.
-    if let Some(issue) = run.record.issue_number {
-        let moved = crate::work_queue::queues().with_untracked(|queues| {
-            queues
-                .work_queues
-                .get(&saved.project_name)
-                .and_then(|queue| queue.item(issue))
-                .is_some_and(|item| item.run_number == Some(saved.run_number))
-        });
-        if moved {
-            let db = core().with_untracked(|core| core.db.clone());
-            if let Ok(mut reg) = runner_registry().lock() {
-                reg.queue_items.insert(
-                    new_run_id,
-                    QueueItem::new(db.as_ref(), &saved.project_name, issue),
-                );
-            }
-            core().with_untracked(|core| {
-                crate::work_queue::queues().update(|queues| {
-                    let queue = queues.ensure_queue_mut(core, &saved.project_name);
-                    if let Some(item) = queue
-                        .items
-                        .iter_mut()
-                        .find(|item| item.work_key.number == issue)
-                    {
-                        item.run_number = Some(new_number);
-                        item.status_text = format!("Run #{new_number} started");
-                    }
-                    queues.persist_work_queue_by_name(core, &saved.project_name);
-                });
-            });
+    if let Some(key) = crate::work_queue::queues()
+        .with_untracked(|queues| run.queue_key(queues.work_queues.get(&saved.project_name)?))
+    {
+        let db = core().with_untracked(|core| core.db.clone());
+        if let Ok(mut reg) = runner_registry().lock() {
+            reg.queue_items.insert(
+                new_run_id,
+                QueueItem::new(db.as_ref(), &saved.project_name, &key),
+            );
         }
+        core().with_untracked(|core| {
+            crate::work_queue::queues().update(|queues| {
+                let queue = queues.ensure_queue_mut(core, &saved.project_name);
+                if let Some(item) = queue.work_item_mut(&key) {
+                    item.run_number = Some(new_number);
+                    item.status_text = format!("Run #{new_number} started");
+                }
+                queues.persist_work_queue_by_name(core, &saved.project_name);
+            });
+        });
     }
     let summary = format!(
         "Stopped '{}': restarted fresh as run #{new_number}",
@@ -1316,7 +1322,7 @@ fn end_held_run(
     saved.status = saved.view.execution_state;
     saved.summary = summary.clone();
     saved.finished_at = Some(current_unix_seconds());
-    let issue = run.record.issue_number;
+    let mut finished_key = None;
     let key = (saved.project_name.clone(), saved.workflow_name.clone());
     let mut closed = None;
     let mut closed_gates = Vec::new();
@@ -1369,10 +1375,11 @@ fn end_held_run(
             s.inbox.sync_inbox_selection_and_drafts();
         }
         if finishes_queue_item
-            && let Some(issue) = issue
             && let Some(queue) = s.queues.work_queues.get_mut(&saved.project_name)
-            && queue.finish_item_run(issue, saved.run_number, QueueRunOutcome::Stopped)
+            && let Some(issue) = run.queue_key(queue)
+            && queue.finish_item_run(&issue, saved.run_number, QueueRunOutcome::Stopped)
         {
+            finished_key = Some(issue);
             s.queues
                 .persist_work_queue_by_name(s.core, &saved.project_name);
         }
@@ -1404,11 +1411,11 @@ fn end_held_run(
         saved.run_number
     );
     if finishes_queue_item {
-        if let Some(issue) = issue {
+        if let Some(issue) = &finished_key {
             spawn_working_label_update(&saved.project_name, issue, false);
         }
         // The stopped run starts the next queued issue that can start (BRUK-141).
-        crate::work_queue::start_matching_work(&saved.project_name, issue);
+        crate::work_queue::start_matching_work(&saved.project_name, finished_key.as_ref());
     }
     // The copies its parallel blocks' writing lanes worked in (BRUK-176) go as a stopped run's
     // do: unless failed runs keep theirs.

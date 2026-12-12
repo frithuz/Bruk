@@ -510,18 +510,18 @@ impl AppState {
                         });
                     // Items left In progress by a run that isn't going any more (Bruk quit during
                     // it) go back to Ready for agents instead of holding a slot forever.
-                    let mut running: BTreeSet<u32> = runner_registry()
+                    let mut running: BTreeSet<_> = runner_registry()
                         .lock()
                         .map(|reg| {
                             reg.queue_items
                                 .values()
                                 .filter(|item| item.in_project(db.as_ref(), &project.name))
-                                .map(|item| item.issue)
+                                .map(|item| item.work_key.clone())
                                 .collect()
                         })
                         .unwrap_or_default();
-                    running.extend(held.queue_issues(&project.name));
-                    queue.requeue_interrupted_runs(|issue| running.contains(&issue));
+                    running.extend(held.queue_issues(&project.name, &queue));
+                    queue.requeue_interrupted_runs(|issue| running.contains(issue));
                     if !settings.github_repo.trim().is_empty()
                         || !settings.intake_filters.is_empty()
                         || !settings.intake_rules.is_empty()

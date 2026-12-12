@@ -30,7 +30,7 @@ use crate::workflows_overview::workflows;
 pub(crate) struct Queues {
     pub(crate) work_queues: BTreeMap<String, ProjectWorkQueue>,
     pub(crate) work_queue_view_mode: WorkQueueViewMode,
-    pub(crate) work_queue_selected_issue: Option<u32>,
+    pub(crate) work_queue_selected_issue: Option<WorkKey>,
     pub(crate) work_queue_inspector_visible: bool,
     pub(crate) work_queue_unmatched_expanded: bool,
     /// The projects one of whose syncs runs, by name: a project's syncs never overlap.
@@ -98,9 +98,11 @@ impl Queues {
 
     pub(crate) fn sync_selected_issue_for_active_project(&mut self, core: &Core) {
         let name = core.selected_project_name();
-        let selected_issue = self.work_queue_selected_issue;
+        let selected_issue = self.work_queue_selected_issue.clone();
         let queue = self.ensure_queue_mut(core, &name);
-        let valid = selected_issue.is_some_and(|num| queue.item(num).is_some());
+        let valid = selected_issue
+            .as_ref()
+            .is_some_and(|key| queue.work_item(key).is_some());
         if !valid {
             let default_issue = queue.default_selected_issue();
             self.work_queue_selected_issue = default_issue;
@@ -140,13 +142,13 @@ pub fn set_work_queue_view_mode(mode: WorkQueueViewMode) {
     });
 }
 
-pub fn selected_work_queue_issue() -> Option<u32> {
-    queues().with(|s| s.work_queue_selected_issue)
+pub fn selected_work_queue_issue() -> Option<WorkKey> {
+    queues().with(|s| s.work_queue_selected_issue.clone())
 }
 
-pub fn select_work_queue_issue(issue_number: u32) {
+pub fn select_work_queue_issue(key: &WorkKey) {
     queues().update(|s| {
-        s.work_queue_selected_issue = Some(issue_number);
+        s.work_queue_selected_issue = Some(key.clone());
         s.work_queue_inspector_visible = true;
     });
 }
@@ -201,7 +203,7 @@ pub fn toggle_work_queue_unmatched_expanded() {
     });
 }
 
-pub fn start_work_queue_issue(issue_number: u32) {
+pub fn start_work_queue_issue(key: &WorkKey) {
     let mut real_run = None;
     batch(|| {
         core().with_untracked(|core| {
@@ -215,23 +217,23 @@ pub fn start_work_queue_issue(issue_number: u32) {
                         && let Some(wait) = queues
                             .work_queues
                             .get(&name)
-                            .and_then(|queue| queue.item(issue_number))
+                            .and_then(|queue| queue.work_item(key))
                             .filter(|item| item.stage == WorkQueueStage::ReadyForAgents)
                             .and_then(|item| queue_wait_untracked(&name, &item.workflow_name))
                     {
                         let issue = queues.work_queues.get(&name).map_or_else(
-                            || format!("#{issue_number}"),
-                            |queue| queue.issue_reference(issue_number),
+                            || format!("#{}", key.number),
+                            |queue| queue.work_reference(key),
                         );
                         shell.status_message =
                             Some(format!("Couldn't start {issue}: {}", wait.message()));
                         return;
                     }
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.start_issue(issue_number) {
+                    match queue.start_issue(key) {
                         Ok(run_number) => {
-                            let issue = queue.issue_reference(issue_number);
-                            queues.work_queue_selected_issue = Some(issue_number);
+                            let issue = queue.work_reference(key);
+                            queues.work_queue_selected_issue = Some(key.clone());
                             shell.status_message =
                                 Some(format!("Started issue {issue} as run #{run_number}"));
                             queues.persist_active_work_queue(core);
@@ -248,7 +250,7 @@ pub fn start_work_queue_issue(issue_number: u32) {
         })
     });
     if let Some(project_name) = real_run {
-        start_queue_item_run(&project_name, issue_number, true);
+        start_queue_item_run(&project_name, key, true);
     }
 }
 
@@ -258,11 +260,11 @@ pub fn start_work_queue_issue(issue_number: u32) {
 /// label. When the run can't start, the item is held in Needs setup with the reason instead of
 /// holding a slot with nothing running; when its workflow is switched off, can't take issues or
 /// is held back (BRUK-106), it goes back to wait in Ready for agents.
-pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announce: bool) {
+pub(crate) fn start_queue_item_run(project_name: &str, key: &WorkKey, announce: bool) {
     let workflow_name = queues().with_untracked(|s| {
         s.work_queues
             .get(project_name)?
-            .item(issue_number)
+            .work_item(key)
             .map(|item| item.workflow_name.clone())
     });
     let Some(workflow_name) = workflow_name else {
@@ -271,7 +273,7 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
     let result = spawn_real_workflow_run(
         project_name,
         &workflow_name,
-        RunInputs::Issue(issue_number),
+        RunInputs::Issue(key.clone()),
         false,
     );
     if let Ok((run_id, _)) = &result
@@ -279,10 +281,10 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
     {
         let db = core().with_untracked(|core| core.db.clone());
         reg.queue_items
-            .retain(|_, item| !item.is(db.as_ref(), project_name, issue_number));
+            .retain(|_, item| !item.is(db.as_ref(), project_name, key));
         reg.queue_items.insert(
             run_id.clone(),
-            QueueItem::new(db.as_ref(), project_name, issue_number),
+            QueueItem::new(db.as_ref(), project_name, key),
         );
     }
     batch(|| {
@@ -291,14 +293,10 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
                 queues().update(|queues| {
                     {
                         let queue = queues.ensure_queue_mut(core, project_name);
-                        let issue = queue.issue_reference(issue_number);
+                        let issue = queue.work_reference(key);
                         match &result {
                             Ok((_, run_number)) => {
-                                if let Some(item) = queue
-                                    .items
-                                    .iter_mut()
-                                    .find(|item| item.work_key.number == issue_number)
-                                {
+                                if let Some(item) = queue.work_item_mut(key) {
                                     item.run_number = Some(*run_number);
                                 }
                                 if announce {
@@ -309,12 +307,10 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
                             Err(not_started) => {
                                 // Nothing runs, so no run number goes with the item.
                                 if not_started.item_waits() {
-                                    queue.return_unstarted_item(issue_number);
+                                    queue.return_unstarted_item(key);
                                 } else {
-                                    queue.hold_unstarted_item_for_setup(
-                                        issue_number,
-                                        &not_started.message(),
-                                    );
+                                    queue
+                                        .hold_unstarted_item_for_setup(key, &not_started.message());
                                 }
                                 if announce {
                                     shell.status_message = Some(format!(
@@ -331,7 +327,7 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
         })
     });
     if result.is_ok() {
-        spawn_working_label_update(project_name, issue_number, true);
+        spawn_working_label_update(project_name, key, true);
     }
 }
 
@@ -345,15 +341,15 @@ pub(crate) fn take_matching_work(
     queue: &mut ProjectWorkQueue,
     settings: &ProjectSettings,
     waiting: &BTreeMap<String, QueueWait>,
-    passing_over: Option<u32>,
-) -> Vec<u32> {
+    passing_over: Option<&WorkKey>,
+) -> Vec<WorkKey> {
     let mut started = Vec::new();
     if !settings.auto_start_matching_work || settings.archived {
         return started;
     }
     while queue.busy_slots() < settings.max_concurrent_runs as usize {
         match queue.start_next_queued_where(|item| {
-            Some(item.work_key.number) != passing_over && !waiting.contains_key(&item.workflow_name)
+            Some(&item.work_key) != passing_over && !waiting.contains_key(&item.workflow_name)
         }) {
             Ok((issue, _)) => started.push(issue),
             Err(_) => break,
@@ -365,7 +361,7 @@ pub(crate) fn take_matching_work(
 /// Starts project `project_name`'s queued issues that can start, as many as it runs at once, when
 /// it starts matching work by itself: after one of its runs ended (BRUK-141), finished, failed or
 /// stopped. `passing_over` is that run's issue, which a stop put back in Ready for agents.
-pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<u32>) {
+pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<&WorkKey>) {
     let taken = core().with_untracked(|core| {
         project_settings().with_untracked(|settings| {
             workflows().with_untracked(|workflows| {
@@ -396,7 +392,7 @@ pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<u32>)
         "work_queue.run_ended.started project={project_name:?} passed_over={passing_over:?} started={started:?}"
     );
     for issue in started {
-        start_queue_item_run(project_name, issue, false);
+        start_queue_item_run(project_name, &issue, false);
     }
 }
 
@@ -438,16 +434,16 @@ pub fn start_next_queued_issue() {
                         return;
                     }
                     match next {
-                        Ok((issue_number, run_number)) => {
-                            let issue = queue.issue_reference(issue_number);
+                        Ok((key, run_number)) => {
+                            let issue = queue.work_reference(&key);
                             shell.active_view = ActiveView::WorkQueue;
-                            queues.work_queue_selected_issue = Some(issue_number);
+                            queues.work_queue_selected_issue = Some(key.clone());
                             shell.status_message = Some(format!(
                                 "Started next queued issue {issue} as run #{run_number}"
                             ));
                             queues.persist_active_work_queue(core);
                             if !demo {
-                                started_issue = Some((name, issue_number));
+                                started_issue = Some((name, key));
                             }
                         }
                         Err(err) => {
@@ -458,12 +454,12 @@ pub fn start_next_queued_issue() {
             })
         })
     });
-    if let Some((project_name, issue_number)) = started_issue {
-        start_queue_item_run(&project_name, issue_number, true);
+    if let Some((project_name, key)) = started_issue {
+        start_queue_item_run(&project_name, &key, true);
     }
 }
 
-pub fn reassign_work_queue_workflow(issue_number: u32, workflow_name: &str) {
+pub fn reassign_work_queue_workflow(key: &WorkKey, workflow_name: &str) {
     let wf = workflow_name.to_owned();
     batch(|| {
         core().with_untracked(|core| {
@@ -471,9 +467,9 @@ pub fn reassign_work_queue_workflow(issue_number: u32, workflow_name: &str) {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.reassign_workflow(issue_number, &wf) {
+                    match queue.reassign_workflow(key, &wf) {
                         Ok(()) => {
-                            let issue = queue.issue_reference(issue_number);
+                            let issue = queue.work_reference(key);
                             shell.status_message =
                                 Some(format!("Assigned {issue} to workflow '{wf}'"));
                             queues.persist_active_work_queue(core);
@@ -513,17 +509,17 @@ pub fn skip_work_queue_issue(key: &WorkKey) {
     });
 }
 
-pub fn approve_work_queue_review(issue_number: u32) {
+pub fn approve_work_queue_review(key: &WorkKey) {
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.approve_review(issue_number) {
+                    match queue.approve_review(key) {
                         Ok(()) => {
-                            let issue = queue.issue_reference(issue_number);
-                            queues.work_queue_selected_issue = Some(issue_number);
+                            let issue = queue.work_reference(key);
+                            queues.work_queue_selected_issue = Some(key.clone());
                             shell.status_message =
                                 Some(format!("Approved review gate for {issue} — PR merged"));
                             queues.persist_active_work_queue(core);
@@ -538,17 +534,17 @@ pub fn approve_work_queue_review(issue_number: u32) {
     });
 }
 
-pub fn request_changes_work_queue_review(issue_number: u32) {
+pub fn request_changes_work_queue_review(key: &WorkKey) {
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.request_changes(issue_number) {
+                    match queue.request_changes(key) {
                         Ok(()) => {
-                            let issue = queue.issue_reference(issue_number);
-                            queues.work_queue_selected_issue = Some(issue_number);
+                            let issue = queue.work_reference(key);
+                            queues.work_queue_selected_issue = Some(key.clone());
                             shell.status_message =
                                 Some(format!("Requested changes on {issue} — resumed agent run"));
                             queues.persist_active_work_queue(core);
@@ -566,7 +562,7 @@ pub fn request_changes_work_queue_review(issue_number: u32) {
 /// Stops the run of an In progress work queue item and puts the item back in Ready for agents.
 /// The run's end takes the working label off its issue; an item with no run going has it
 /// taken off here.
-pub fn stop_work_queue_issue(issue_number: u32) {
+pub fn stop_work_queue_issue(key: &WorkKey) {
     let mut stopped = None;
     batch(|| {
         core().with_untracked(|core| {
@@ -574,10 +570,10 @@ pub fn stop_work_queue_issue(issue_number: u32) {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.stop_in_progress(issue_number) {
+                    match queue.stop_in_progress(key) {
                         Ok(()) => {
-                            let issue = queue.issue_reference(issue_number);
-                            queues.work_queue_selected_issue = Some(issue_number);
+                            let issue = queue.work_reference(key);
+                            queues.work_queue_selected_issue = Some(key.clone());
                             shell.status_message =
                                 Some(format!("Stopped run for {issue} and re-queued"));
                             queues.persist_active_work_queue(core);
@@ -594,40 +590,39 @@ pub fn stop_work_queue_issue(issue_number: u32) {
     let Some(project_name) = stopped else {
         return;
     };
-    // The item is back in Ready for agents, so the run is no longer its run: its end leaves the
-    // item alone.
+    // Keep the link for label cleanup when the run ends. A subsequent start
+    // replaces the link, so this run cannot finish its replacement.
     let db = core().with_untracked(|core| core.db.clone());
-    let control = runner_registry().lock().ok().and_then(|mut reg| {
+    let control = runner_registry().lock().ok().and_then(|reg| {
         let run_id = reg
             .queue_items
             .iter()
-            .find(|(_, item)| item.is(db.as_ref(), &project_name, issue_number))
+            .find(|(_, item)| item.is(db.as_ref(), &project_name, key))
             .map(|(run_id, _)| run_id.clone())?;
-        reg.queue_items.remove(&run_id);
         reg.active_runs.get(&run_id).cloned()
     });
     log::info!(
         target: "bruk::work_queue",
-        "work_queue.stop project={project_name:?} item={issue_number} run_going={}",
+        "work_queue.stop project={project_name:?} item={key:?} run_going={}",
         control.is_some()
     );
     match control {
         Some(run) => run.stop(),
-        None => spawn_working_label_update(&project_name, issue_number, false),
+        None => spawn_working_label_update(&project_name, key, false),
     }
 }
 
-pub fn requeue_work_queue_issue(issue_number: u32) {
+pub fn requeue_work_queue_issue(key: &WorkKey) {
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.requeue_issue(issue_number) {
+                    match queue.requeue_issue(key) {
                         Ok(()) => {
-                            let issue = queue.issue_reference(issue_number);
-                            queues.work_queue_selected_issue = Some(issue_number);
+                            let issue = queue.work_reference(key);
+                            queues.work_queue_selected_issue = Some(key.clone());
                             shell.status_message = Some(format!("Re-queued issue {issue}"));
                             queues.persist_active_work_queue(core);
                         }
@@ -651,7 +646,7 @@ pub fn queue_unmatched_work_issue(key: &WorkKey) {
                     match queue.queue_unmatched_issue(key) {
                         Ok(()) => {
                             let issue = queue.work_reference(key);
-                            queues.work_queue_selected_issue = Some(key.number);
+                            queues.work_queue_selected_issue = Some(key.clone());
                             shell.status_message =
                                 Some(format!("Added issue {issue} to Ready for agents"));
                             queues.persist_active_work_queue(core);
@@ -765,23 +760,20 @@ pub fn resume_queued_work_for_project(project_id: ProjectId) {
     }
 }
 
-pub fn resume_work_queue_issue(issue_number: u32) {
+pub fn resume_work_queue_issue(key: &WorkKey) {
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 queues().update(|queues| {
                     let pname = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &pname);
-                    if let Some(item) = queue
-                        .items
-                        .iter_mut()
-                        .find(|i| i.work_key.number == issue_number)
+                    if let Some(item) = queue.work_item_mut(key)
                         && item.stage == WorkQueueStage::NeedsSetup
                     {
                         item.stage = WorkQueueStage::ReadyForAgents;
                         item.status_text = "Queued".to_owned();
                     }
-                    let issue = queue.issue_reference(issue_number);
+                    let issue = queue.work_reference(key);
                     queues.persist_work_queue_by_name(core, &pname);
                     shell.status_message = Some(format!("Moved {issue} back to Ready for agents."));
                 })

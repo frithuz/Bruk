@@ -69,6 +69,22 @@ use crate::work_queue::auto_start::{AutoStartTurnedOff, count_run_end, turn_auto
 use crate::work_queue::checks::{IssueChecks, projects_due};
 use crate::work_queue::take_matching_work;
 
+fn github_issue(number: u32) -> factory_types::WorkKey {
+    factory_types::WorkKey::new(
+        factory_types::ProjectSourceId::new("github"),
+        factory_types::WorkKind::Issue,
+        number,
+    )
+}
+
+fn plan_issue(number: u32) -> factory_types::WorkKey {
+    factory_types::WorkKey::new(
+        factory_types::ProjectSourceId::new("itsaplan"),
+        factory_types::WorkKind::Issue,
+        number,
+    )
+}
+
 fn question(network_host: Option<&str>, command: Option<&str>, escapes: bool) -> PermissionPrompt {
     PermissionPrompt {
         id: "perm-abc-1".to_owned(),
@@ -222,7 +238,7 @@ fn a_run_for_an_issue_with_a_key_is_named_by_it() {
         "id: wf\nname: Fix it\ninputs:\n  bug:\n    type: issue\n",
         "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
     ));
-    let start = resolve_run_inputs(&workflow, RunInputs::Issue(12), mkt_12).unwrap();
+    let start = resolve_run_inputs(&workflow, RunInputs::Issue(plan_issue(12)), mkt_12).unwrap();
     assert_eq!(start.issue_number, Some(12));
     assert_eq!(start.issue_key.as_deref(), Some("MKT-12"));
     let inputs = start.inputs("It's a Plan");
@@ -252,7 +268,7 @@ fn a_run_for_an_issue_with_a_key_is_named_by_it() {
         held_issue_key(&held(12, &inputs)).as_deref(),
         Some("MKT-12")
     );
-    let plain = resolve_run_inputs(&workflow, RunInputs::Issue(42), issue_42)
+    let plain = resolve_run_inputs(&workflow, RunInputs::Issue(github_issue(42)), issue_42)
         .unwrap()
         .inputs("GitHub Issues");
     assert_eq!(
@@ -294,7 +310,7 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
         "  test_command:\n    required: true\n    default: cargo test\n",
         "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
     ));
-    let start = resolve_run_inputs(&fix, RunInputs::Issue(42), issue_42).unwrap();
+    let start = resolve_run_inputs(&fix, RunInputs::Issue(github_issue(42)), issue_42).unwrap();
     assert_eq!(start.issue_number, Some(42));
     assert!(start.inputs("GitHub Issues").contains_key("issue.body"));
 
@@ -302,7 +318,8 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
         "id: wf\nname: Release\ninputs:\n  issue:\n    type: issue\n  version:\n    required: true\n",
         "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
     ));
-    let refused = resolve_run_inputs(&needs_more, RunInputs::Issue(42), issue_42).unwrap_err();
+    let refused =
+        resolve_run_inputs(&needs_more, RunInputs::Issue(github_issue(42)), issue_42).unwrap_err();
     assert!(refused.item_waits());
     assert_eq!(
         refused.message(),
@@ -313,7 +330,12 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
         "id: wf\nname: Review\ninputs:\n  prompt:\n    required: true\n",
         "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
     ));
-    let refused = resolve_run_inputs(&no_issue_input, RunInputs::Issue(42), issue_42).unwrap_err();
+    let refused = resolve_run_inputs(
+        &no_issue_input,
+        RunInputs::Issue(github_issue(42)),
+        issue_42,
+    )
+    .unwrap_err();
     assert!(
         matches!(&refused, NotStarted::NotForIssues { reason, .. } if reason == "it has no input of type issue"),
         "{refused:?}"
@@ -2798,7 +2820,9 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
     assert_eq!(item.inbox_title, "Run #3 is frozen");
     assert_eq!(item.status_pill, "Frozen");
     assert!(matches!(item.body, AttentionRequestBody::RunHeld(_)));
-    let queued = s.queues.work_queues["web"].item(7).unwrap();
+    let queued = s.queues.work_queues["web"]
+        .work_item(&github_issue(7))
+        .unwrap();
     assert_eq!(queued.stage, WorkQueueStage::InProgress);
     assert_eq!(queued.run_number, Some(3));
 
@@ -4312,14 +4336,14 @@ fn a_work_queue_item_is_only_its_own_bruks() {
     let temp = TempDir::new().unwrap();
     let ours = Arc::new(Mutex::new(ProjectDatabase::open_in_memory().unwrap()));
     let theirs = Arc::new(Mutex::new(ProjectDatabase::open_in_memory().unwrap()));
-    let item = QueueItem::new(Some(&ours), "web", 7);
-    assert!(item.is(Some(&ours), "web", 7));
+    let item = QueueItem::new(Some(&ours), "web", &github_issue(7));
+    assert!(item.is(Some(&ours), "web", &github_issue(7)));
     assert!(item.in_project(Some(&ours), "web"));
-    assert!(!item.is(Some(&theirs), "web", 7));
+    assert!(!item.is(Some(&theirs), "web", &github_issue(7)));
     assert!(!item.in_project(Some(&theirs), "web"));
-    assert!(!item.is(None, "web", 7));
-    assert!(!item.is(Some(&ours), "web", 8));
-    assert!(!item.is(Some(&ours), "api", 7));
+    assert!(!item.is(None, "web", &github_issue(7)));
+    assert!(!item.is(Some(&ours), "web", &github_issue(8)));
+    assert!(!item.is(Some(&ours), "api", &github_issue(7)));
 
     // This Bruk quit during its run of #7; another Bruk's run of its own web's #7 still goes.
     let db_path = temp.path().join("factory.db");
@@ -4351,7 +4375,7 @@ fn a_work_queue_item_is_only_its_own_bruks() {
     let theirs_run = "run-queue-item-theirs";
     runner_registry().lock().unwrap().queue_items.insert(
         theirs_run.to_owned(),
-        QueueItem::new(Some(&theirs), "web", 7),
+        QueueItem::new(Some(&theirs), "web", &github_issue(7)),
     );
     let s = state_for(&db_path);
     runner_registry()
@@ -4359,7 +4383,9 @@ fn a_work_queue_item_is_only_its_own_bruks() {
         .unwrap()
         .queue_items
         .remove(theirs_run);
-    let requeued = s.queues.work_queues["web"].item(7).unwrap();
+    let requeued = s.queues.work_queues["web"]
+        .work_item(&github_issue(7))
+        .unwrap();
     assert_eq!(requeued.stage, WorkQueueStage::ReadyForAgents);
     assert_eq!(requeued.run_number, None);
 }
@@ -5863,6 +5889,45 @@ fn each_project_checks_for_new_issues_at_launch_and_then_on_its_own_interval() {
     );
 }
 
+#[test]
+fn automatic_start_passes_over_only_the_stopped_trackers_issue() {
+    use factory_module_api::issues::{Issue, IssueList};
+
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.trusted_authors_only = false;
+    queue.update_intake_rules(vec![], vec![], "Fix issue".to_owned());
+    let github = github_issue(12);
+    let plan = plan_issue(12);
+    queue.apply_issues("acme/web", &[Issue::new(12, "Bug", "")]);
+    queue.apply_issue_list(
+        &plan.source_id,
+        plan.kind,
+        "It's a Plan",
+        &IssueList::new(
+            "acme.MKT",
+            vec![Issue::new(12, "Request", "").with_key("MKT-12")],
+        ),
+    );
+    let run = queue.start_issue(&github).unwrap();
+    assert!(queue.finish_item_run(&github, run, QueueRunOutcome::Stopped));
+    let mut settings = factory_config::ProjectSettings::empty("web", "/tmp/web", "main");
+    settings.auto_start_matching_work = true;
+    settings.max_concurrent_runs = 2;
+    assert_eq!(
+        take_matching_work(&mut queue, &settings, &BTreeMap::new(), Some(&github)),
+        [plan.clone()]
+    );
+    assert_eq!(
+        queue.work_item(&github).unwrap().stage,
+        WorkQueueStage::ReadyForAgents
+    );
+    assert_eq!(
+        queue.work_item(&plan).unwrap().stage,
+        WorkQueueStage::InProgress
+    );
+    assert!(!QueueItem::new(None, "web", &github).is(None, "web", &plan));
+}
+
 /// A run that ends starts the next queued issues that can start, until as many as the project
 /// runs at once are in progress, but only when the project starts matching work automatically.
 /// It passes over issues whose workflow can't take them, and the issue whose run just ended, which
@@ -5893,8 +5958,8 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
             issue(4, &[]),
         ],
     );
-    let first = queue.start_issue(1).unwrap();
-    queue.start_issue(3).unwrap();
+    let first = queue.start_issue(&github_issue(1)).unwrap();
+    queue.start_issue(&github_issue(3)).unwrap();
     // Docs is switched off, so #2 waits.
     let waiting = BTreeMap::from([(
         "Docs".to_owned(),
@@ -5906,7 +5971,7 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
     settings.max_concurrent_runs = 2;
 
     // #1's run is stopped: it goes back to Ready for agents, ahead of #2 and #4.
-    assert!(queue.finish_item_run(1, first, QueueRunOutcome::Stopped));
+    assert!(queue.finish_item_run(&github_issue(1), first, QueueRunOutcome::Stopped));
     let ready = |queue: &ProjectWorkQueue| {
         queue
             .items_in_stage(WorkQueueStage::ReadyForAgents)
@@ -5917,32 +5982,48 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
     assert_eq!(ready(&queue), [1, 2, 4]);
 
     // Without automatic starting, nothing starts.
-    assert!(take_matching_work(&mut queue, &settings, &waiting, Some(1)).is_empty());
+    assert!(take_matching_work(&mut queue, &settings, &waiting, Some(&github_issue(1))).is_empty());
     assert_eq!(queue.busy_slots(), 1);
 
     // With it, #4 starts: #1 just ended and #2's workflow is off. That fills both slots.
     settings.auto_start_matching_work = true;
     assert_eq!(
-        take_matching_work(&mut queue, &settings, &waiting, Some(1)),
-        [4]
+        take_matching_work(&mut queue, &settings, &waiting, Some(&github_issue(1))),
+        [github_issue(4)]
     );
     assert_eq!(queue.busy_slots(), 2);
     assert!(take_matching_work(&mut queue, &settings, &waiting, None).is_empty());
 
     // #3's run finishes, freeing a slot for #1.
-    let third = queue.item(3).unwrap().run_number.unwrap();
-    assert!(queue.finish_item_run(3, third, QueueRunOutcome::Succeeded));
+    let third = queue
+        .work_item(&github_issue(3))
+        .unwrap()
+        .run_number
+        .unwrap();
+    assert!(queue.finish_item_run(&github_issue(3), third, QueueRunOutcome::Succeeded));
     assert_eq!(
-        take_matching_work(&mut queue, &settings, &waiting, Some(3)),
-        [1]
+        take_matching_work(&mut queue, &settings, &waiting, Some(&github_issue(3))),
+        [github_issue(1)]
     );
     assert_eq!(ready(&queue), [2]);
 
     // An archived project starts nothing.
-    let fourth = queue.item(4).unwrap().run_number.unwrap();
-    assert!(queue.finish_item_run(4, fourth, QueueRunOutcome::Failed));
+    let fourth = queue
+        .work_item(&github_issue(4))
+        .unwrap()
+        .run_number
+        .unwrap();
+    assert!(queue.finish_item_run(&github_issue(4), fourth, QueueRunOutcome::Failed));
     settings.archived = true;
-    assert!(take_matching_work(&mut queue, &settings, &BTreeMap::new(), Some(4)).is_empty());
+    assert!(
+        take_matching_work(
+            &mut queue,
+            &settings,
+            &BTreeMap::new(),
+            Some(&github_issue(4))
+        )
+        .is_empty()
+    );
 }
 
 /// Every Bruk folder's resolver keeps what it reads in the one list of the app secrets this Bruk
@@ -6154,7 +6235,7 @@ fn a_run_that_succeeds_between_two_failures_starts_the_count_again() {
     let mut queue = queued_web_issues();
     assert_eq!(
         take_matching_work(&mut queue, web_settings(&s), &BTreeMap::new(), None),
-        [1, 2]
+        [1, 2].map(github_issue)
     );
 }
 
@@ -6216,7 +6297,7 @@ fn turning_automatic_starting_back_on_starts_the_count_again() {
     let mut queue = queued_web_issues();
     assert_eq!(
         take_matching_work(&mut queue, web_settings(&s), &BTreeMap::new(), None),
-        [1, 2]
+        [1, 2].map(github_issue)
     );
     // Two more in a row turn it off again, with a new item.
     assert!(end_web_run(&mut s, 4, RunExecutionState::Failed).is_some());

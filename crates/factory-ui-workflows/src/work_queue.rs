@@ -14,6 +14,7 @@ use nsh_base::{
 use nsh_core::{LineHeight, prelude::*};
 
 use factory_store as store;
+use factory_types::WorkKey;
 use factory_ui_common::markdown::untrusted_markdown;
 use factory_ui_kit::{
     icons,
@@ -86,7 +87,7 @@ pub fn work_queue_view() -> impl IntoElement {
             let queue = store::active_work_queue();
             let view_mode = store::work_queue_view_mode();
             let selected_issue = store::selected_work_queue_issue()
-                .filter(|num| queue.item(*num).is_some())
+                .filter(|key| queue.work_item(key).is_some())
                 .or_else(|| queue.default_selected_issue());
             let unmatched_expanded = store::work_queue_unmatched_expanded();
 
@@ -112,10 +113,10 @@ pub fn work_queue_view() -> impl IntoElement {
             } else {
                 body = match view_mode {
                     WorkQueueViewMode::Board => {
-                        body.child(board_view(&queue, selected_issue, workflow_picker_open))
+                        body.child(board_view(&queue, selected_issue.as_ref(), workflow_picker_open))
                     }
                     WorkQueueViewMode::List => {
-                        body.child(list_view(&queue, selected_issue, workflow_picker_open))
+                        body.child(list_view(&queue, selected_issue.as_ref(), workflow_picker_open))
                     }
                 };
             }
@@ -292,9 +293,30 @@ fn work_queue_empty_card() -> impl IntoElement {
         )
 }
 
+fn work_id(key: &WorkKey) -> String {
+    format!(
+        "{}-{}-{}",
+        key.source_id.as_str(),
+        key.kind.as_str(),
+        key.number
+    )
+}
+
+fn work_action<F: Fn(&WorkKey) + 'static>(key: &WorkKey, action: F) -> impl Fn() + use<F> {
+    let key = key.clone();
+    move || action(&key)
+}
+
+fn select_item(key: &WorkKey, picker: Signal<bool>) -> impl Fn() + use<> {
+    work_action(key, move |key| {
+        picker.set(false);
+        store::select_work_queue_issue(key);
+    })
+}
+
 fn board_view(
     queue: &ProjectWorkQueue,
-    selected_issue: Option<u32>,
+    selected_issue: Option<&WorkKey>,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
     view()
@@ -336,7 +358,7 @@ fn board_view(
 fn lane_container(
     queue: &ProjectWorkQueue,
     stage: WorkQueueStage,
-    selected_issue: Option<u32>,
+    selected_issue: Option<&WorkKey>,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
     let items = queue.items_in_stage(stage);
@@ -395,7 +417,7 @@ fn lane_container(
         );
     } else {
         for item in items {
-            let is_selected = selected_issue == Some(item.work_key.number);
+            let is_selected = selected_issue == Some(&item.work_key);
             lane = lane.child(issue_card(item, is_selected, workflow_picker_open));
         }
     }
@@ -408,13 +430,13 @@ fn issue_card(
     is_selected: bool,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
-    let issue_number = item.work_key.number;
+    let work_id = work_id(&item.work_key);
     let stage = item.stage;
     let is_next_in_queue =
         stage == WorkQueueStage::ReadyForAgents && item.status_text == "Next in queue";
     // Waiting for a workflow switched off, that can't take issues, or held back from new runs
     // (BRUK-106).
-    let wait = store::work_queue_item_wait(issue_number);
+    let wait = store::work_queue_item_wait(&item.work_key);
     let held = wait.is_some();
 
     let workflow_line = match item.run_number {
@@ -434,7 +456,7 @@ fn issue_card(
     };
 
     let mut card = view()
-        .test_id(&format!("wq-issue-card-{issue_number}"))
+        .test_id(&format!("wq-issue-card-{work_id}"))
         .p(px(11.0))
         .rounded(px(10.0))
         .border_1()
@@ -447,14 +469,11 @@ fn issue_card(
     }
 
     // Upper clickable region selects this issue in the right inspector.
-    let card_test_id = format!("wq-card-{issue_number}");
+    let card_test_id = format!("wq-card-{work_id}");
     let select_body = button()
         .test_id(&card_test_id)
         .accessibility_label(format!("{} {}", item.reference(), item.title))
-        .on_press(move || {
-            workflow_picker_open.set(false);
-            store::select_work_queue_issue(issue_number);
-        })
+        .on_press(select_item(&item.work_key, workflow_picker_open))
         .gap(px(6.0))
         // A label too long for the room beside the reference shrinks its pill, which cuts it with
         // an ellipsis; the reference stays whole (BRUK-233).
@@ -515,10 +534,7 @@ fn issue_card(
         .pt(px(2.0))
         .child(
             button()
-                .on_press(move || {
-                    workflow_picker_open.set(false);
-                    store::select_work_queue_issue(issue_number);
-                })
+                .on_press(select_item(&item.work_key, workflow_picker_open))
                 .flex_1()
                 .min_w(px(0.0))
                 .child(match &wait {
@@ -528,14 +544,14 @@ fn issue_card(
         );
 
     if is_next_in_queue {
-        let start_id = format!("wq-card-start-{issue_number}");
+        let start_id = format!("wq-card-start-{work_id}");
         footer = footer.child(
             button()
                 .test_id(&start_id)
                 .accessibility_label("Start Now")
                 .disabled(held)
                 .disabled_style(|s| s.opacity(0.45))
-                .on_press(move || store::start_work_queue_issue(issue_number))
+                .on_press(work_action(&item.work_key, store::start_work_queue_issue))
                 .flex_shrink_0()
                 .px(px(9.5))
                 .py(px(4.0))
@@ -553,15 +569,12 @@ fn issue_card(
                 ),
         );
     } else if stage == WorkQueueStage::NeedsYou {
-        let review_id = format!("wq-card-review-{issue_number}");
+        let review_id = format!("wq-card-review-{work_id}");
         footer = footer.child(
             button()
                 .test_id(&review_id)
                 .accessibility_label("Review")
-                .on_press(move || {
-                    workflow_picker_open.set(false);
-                    store::select_work_queue_issue(issue_number);
-                })
+                .on_press(select_item(&item.work_key, workflow_picker_open))
                 .flex_shrink_0()
                 .px(px(9.5))
                 .py(px(4.0))
@@ -685,7 +698,7 @@ fn status_indicator(stage: WorkQueueStage, status_text: &str) -> impl IntoElemen
 
 fn list_view(
     queue: &ProjectWorkQueue,
-    selected_issue: Option<u32>,
+    selected_issue: Option<&WorkKey>,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
     let mut stack = view().gap(px(12.0));
@@ -744,7 +757,7 @@ fn list_view(
         } else {
             let total = items.len();
             for (idx, item) in items.into_iter().enumerate() {
-                let is_selected = selected_issue == Some(item.work_key.number);
+                let is_selected = selected_issue == Some(&item.work_key);
                 let is_last = idx + 1 == total;
                 group = group.child(list_issue_row(
                     item,
@@ -767,13 +780,13 @@ fn list_issue_row(
     is_last: bool,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
-    let issue_number = item.work_key.number;
+    let work_id = work_id(&item.work_key);
     let stage = item.stage;
     let workflow_line = match item.run_number {
         Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
         None => item.workflow_name.clone(),
     };
-    let wait = store::work_queue_item_wait(issue_number);
+    let wait = store::work_queue_item_wait(&item.work_key);
     let held = wait.is_some();
 
     let mut row = view()
@@ -793,16 +806,13 @@ fn list_issue_row(
         row = row.border_b_1().border_color(palette::divider_color());
     }
 
-    let list_row_id = format!("wq-list-row-{issue_number}");
+    let list_row_id = format!("wq-list-row-{work_id}");
     row = row
         .child(
             button()
                 .test_id(&list_row_id)
                 .accessibility_label(format!("{} {}", item.reference(), item.title))
-                .on_press(move || {
-                    workflow_picker_open.set(false);
-                    store::select_work_queue_issue(issue_number);
-                })
+                .on_press(select_item(&item.work_key, workflow_picker_open))
                 .flex_1()
                 .min_w(px(0.0))
                 .flex_row()
@@ -861,7 +871,7 @@ fn list_issue_row(
             WorkQueueStage::ReadyForAgents => button()
                 .disabled(held)
                 .disabled_style(|s| s.opacity(0.45))
-                .on_press(move || store::start_work_queue_issue(issue_number))
+                .on_press(work_action(&item.work_key, store::start_work_queue_issue))
                 .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(6.5))
@@ -877,10 +887,7 @@ fn list_issue_row(
                 )
                 .into_element(),
             WorkQueueStage::NeedsYou => button()
-                .on_press(move || {
-                    workflow_picker_open.set(false);
-                    store::select_work_queue_issue(issue_number);
-                })
+                .on_press(select_item(&item.work_key, workflow_picker_open))
                 .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(6.5))
@@ -957,7 +964,7 @@ fn unmatched_issues_footer(queue: &ProjectWorkQueue, expanded: bool) -> impl Int
 }
 
 fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElement {
-    let issue_number = issue.work_key.number;
+    let work_id = work_id(&issue.work_key);
     let reference = issue.reference();
     let mut row = view()
         .flex_row()
@@ -973,7 +980,7 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
 
     // Labels too many for the room beside the title go on to more lines (BRUK-233).
     let mut labels_row = view()
-        .test_id(&format!("wq-unmatched-labels-{issue_number}"))
+        .test_id(&format!("wq-unmatched-labels-{work_id}"))
         .flex_row()
         .flex_wrap()
         .flex_shrink(1.0)
@@ -988,7 +995,7 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
     // so none of them reaches Queue (BRUK-233).
     row.child(
         view()
-            .test_id(&format!("wq-unmatched-{issue_number}"))
+            .test_id(&format!("wq-unmatched-{work_id}"))
             .flex_1()
             .min_w(px(0.0))
             .flex_row()
@@ -1018,7 +1025,7 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
     )
     .child({
         let work_key = issue.work_key.clone();
-        let queue_btn_id = format!("wq-queue-unmatched-{issue_number}");
+        let queue_btn_id = format!("wq-queue-unmatched-{work_id}");
         button()
             .test_id(&queue_btn_id)
             .accessibility_label(format!("Queue {reference}"))
@@ -1052,11 +1059,11 @@ fn inspector_panel(workflow_picker_open: Signal<bool>) -> impl IntoElement {
         .child(scroll().flex_1().child(dynamic(move || {
             let queue = store::active_work_queue();
             let selected_issue = store::selected_work_queue_issue()
-                .filter(|num| queue.item(*num).is_some())
+                .filter(|key| queue.work_item(key).is_some())
                 .or_else(|| queue.default_selected_issue());
             let picker_open = workflow_picker_open.get();
 
-            let Some(item) = selected_issue.and_then(|num| queue.item(num)) else {
+            let Some(item) = selected_issue.as_ref().and_then(|key| queue.work_item(key)) else {
                 return view()
                     .p(px(18.0))
                     .gap(px(6.0))
@@ -1084,7 +1091,6 @@ fn inspector_content(
     picker_open: bool,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
-    let issue_number = item.work_key.number;
     let issue_url = item.issue_url.clone();
     // Named after the project's issue source (`GitHub` for GitHub Issues).
     let tracker_short = match queue.tracker_short_label() {
@@ -1157,7 +1163,7 @@ fn inspector_content(
 
     match item.stage {
         WorkQueueStage::ReadyForAgents => {
-            let wait = store::work_queue_item_wait(issue_number);
+            let wait = store::work_queue_item_wait(&item.work_key);
             match &wait {
                 Some(store::QueueWait::HeldBack(hold)) => {
                     let note = if store::selected_project_id()
@@ -1181,7 +1187,7 @@ fn inspector_content(
                 // Its run is held only if it takes a branch's case whose step can't run now
                 // (BRUK-173).
                 None => {
-                    let branch_holds = store::work_queue_item_branch_holds(issue_number);
+                    let branch_holds = store::work_queue_item_branch_holds(&item.work_key);
                     if !branch_holds.is_empty() {
                         held_banner = Some(
                             notice_banner(
@@ -1194,7 +1200,7 @@ fn inspector_content(
                     }
                 }
             }
-            if let Some((pos, total)) = queue.queue_position(issue_number) {
+            if let Some((pos, total)) = queue.queue_position(&item.work_key) {
                 meta = meta.child(metadata_row(
                     "Queue position",
                     format!("{pos} of {total}"),
@@ -1403,8 +1409,8 @@ fn inspector_actions(
     picker_open: bool,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
+    let start_key = item.work_key.clone();
     let skip_key = item.work_key.clone();
-    let issue_number = item.work_key.number;
 
     match item.stage {
         WorkQueueStage::ReadyForAgents => {
@@ -1415,11 +1421,11 @@ fn inspector_actions(
                         button()
                             .test_id("wq-inspector-start-now")
                             .accessibility_label("Start Now")
-                            .disabled(store::work_queue_item_wait(issue_number).is_some())
+                            .disabled(store::work_queue_item_wait(&item.work_key).is_some())
                             .disabled_style(|s| s.opacity(0.45))
                             .on_press(move || {
                                 workflow_picker_open.set(false);
-                                store::start_work_queue_issue(issue_number);
+                                store::start_work_queue_issue(&start_key);
                             })
                             .px(px(16.0))
                             .py(px(7.0))
@@ -1504,11 +1510,12 @@ fn inspector_actions(
                 for wf in &queue.workflows {
                     let wf_name = wf.name.clone();
                     let wf_press = wf_name.clone();
+                    let key = item.work_key.clone();
                     let is_current = item.workflow_name == wf_name;
                     picker = picker.child(
                         button()
                             .on_press(move || {
-                                store::reassign_work_queue_workflow(issue_number, &wf_press);
+                                store::reassign_work_queue_workflow(&key, &wf_press);
                                 workflow_picker_open.set(false);
                             })
                             .flex_row()
@@ -1553,7 +1560,7 @@ fn inspector_actions(
         WorkQueueStage::InProgress => view().flex_row().gap(px(8.0)).child(
             button()
                 .test_id("wq-inspector-stop")
-                .on_press(move || store::stop_work_queue_issue(issue_number))
+                .on_press(work_action(&item.work_key, store::stop_work_queue_issue))
                 .px(px(12.0))
                 .py(px(6.5))
                 .rounded(px(7.0))
@@ -1574,7 +1581,10 @@ fn inspector_actions(
                 view().flex_row().child(
                     button()
                         .test_id("wq-inspector-approve")
-                        .on_press(move || store::approve_work_queue_review(issue_number))
+                        .on_press(work_action(
+                            &item.work_key,
+                            store::approve_work_queue_review,
+                        ))
                         .px(px(14.0))
                         .py(px(7.0))
                         .rounded(px(7.5))
@@ -1592,7 +1602,10 @@ fn inspector_actions(
                 view().flex_row().child(
                     button()
                         .test_id("wq-inspector-request-changes")
-                        .on_press(move || store::request_changes_work_queue_review(issue_number))
+                        .on_press(work_action(
+                            &item.work_key,
+                            store::request_changes_work_queue_review,
+                        ))
                         .px(px(11.0))
                         .py(px(6.0))
                         .rounded(px(7.0))
@@ -1614,7 +1627,7 @@ fn inspector_actions(
             .child(
                 button()
                     .test_id("wq-inspector-resume-setup")
-                    .on_press(move || store::resume_work_queue_issue(issue_number))
+                    .on_press(work_action(&item.work_key, store::resume_work_queue_issue))
                     .px(px(14.0))
                     .py(px(7.0))
                     .rounded(px(7.5))
@@ -1648,11 +1661,11 @@ fn inspector_actions(
                     ),
             ),
         // There's nothing left to do for an issue the tracker completed.
-        WorkQueueStage::DoneThisWeek if !queue.can_requeue(issue_number) => view(),
+        WorkQueueStage::DoneThisWeek if !queue.can_requeue(&item.work_key) => view(),
         WorkQueueStage::DoneThisWeek => view().flex_row().child(
             button()
                 .test_id("wq-inspector-requeue")
-                .on_press(move || store::requeue_work_queue_issue(issue_number))
+                .on_press(work_action(&item.work_key, store::requeue_work_queue_issue))
                 .px(px(12.0))
                 .py(px(6.0))
                 .rounded(px(7.0))

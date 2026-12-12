@@ -1001,13 +1001,13 @@ impl ProjectWorkQueue {
         )
     }
 
-    /// 1-based queue position `(pos, total)` if `issue_number` is in `ReadyForAgents`.
-    pub fn queue_position(&self, issue_number: u32) -> Option<(usize, usize)> {
+    /// 1-based queue position `(pos, total)` if `key` is in `ReadyForAgents`.
+    pub fn queue_position(&self, key: &WorkKey) -> Option<(usize, usize)> {
         let ready = self.items_in_stage(WorkQueueStage::ReadyForAgents);
         let total = ready.len();
         ready
             .iter()
-            .position(|item| item.work_key.number == issue_number)
+            .position(|item| item.work_key == *key)
             .map(|idx| (idx + 1, total))
     }
 
@@ -1049,11 +1049,15 @@ impl ProjectWorkQueue {
         self.items.iter().find(|item| item.work_key == *key)
     }
 
+    pub fn work_item_mut(&mut self, key: &WorkKey) -> Option<&mut WorkQueueItem> {
+        self.items.iter_mut().find(|item| item.work_key == *key)
+    }
+
     pub fn snapshot(&self, key: &WorkKey) -> Option<&Issue> {
         self.issue_snapshots.get(key)
     }
 
-    // Until selection and run inputs carry work keys (BRUK-314/315), never
+    // Until manual run inputs carry work keys (BRUK-315), never
     // guess which item a number names if multiple sources or kinds match.
     fn unique_key(&self, number: u32) -> Option<&WorkKey> {
         let mut keys = self
@@ -1067,15 +1071,11 @@ impl ProjectWorkQueue {
         keys.all(|key| key == first).then_some(first)
     }
 
-    pub fn item(&self, issue_number: u32) -> Option<&WorkQueueItem> {
-        self.work_item(self.unique_key(issue_number)?)
-    }
-
     /// Default issue selected when opening the queue.
-    pub fn default_selected_issue(&self) -> Option<u32> {
+    pub fn default_selected_issue(&self) -> Option<WorkKey> {
         for stage in WorkQueueStage::ALL {
             if let Some(item) = self.items.iter().find(|item| item.stage == *stage) {
-                return Some(item.work_key.number);
+                return Some(item.work_key.clone());
             }
         }
         None
@@ -1623,12 +1623,8 @@ impl ProjectWorkQueue {
     /// Puts a queued issue into the `NeedsSetup` hold state when preflight fails (e.g. a locked
     /// secret manager or missing value), preventing retry storms on subsequent GitHub syncs while
     /// retaining its queue entry and GitHub labels.
-    pub fn hold_item_for_setup(&mut self, issue_number: u32, reason: &str) -> bool {
-        let Some(item) = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-        else {
+    pub fn hold_item_for_setup(&mut self, key: &WorkKey, reason: &str) -> bool {
+        let Some(item) = self.work_item_mut(key) else {
             return false;
         };
         item.stage = WorkQueueStage::NeedsSetup;
@@ -1639,12 +1635,8 @@ impl ProjectWorkQueue {
     /// Puts an item just moved to In progress into the `NeedsSetup` hold state when its run
     /// couldn't start, with `reason`. No run or agent goes with it, and the run number it was
     /// given is handed out again when no later one has been.
-    pub fn hold_unstarted_item_for_setup(&mut self, issue_number: u32, reason: &str) -> bool {
-        let Some(item) = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-        else {
+    pub fn hold_unstarted_item_for_setup(&mut self, key: &WorkKey, reason: &str) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.work_key == *key) else {
             return false;
         };
         if let Some(run_number) = item.run_number.take()
@@ -1662,12 +1654,8 @@ impl ProjectWorkQueue {
     /// started because its workflow is held back (BRUK-106): it waits there until the workflow
     /// can run. No run or agent goes with it, and the run number it was given is handed out again
     /// when no later one has been.
-    pub fn return_unstarted_item(&mut self, issue_number: u32) -> bool {
-        let Some(item) = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-        else {
+    pub fn return_unstarted_item(&mut self, key: &WorkKey) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.work_key == *key) else {
             return false;
         };
         if let Some(run_number) = item.run_number.take()
@@ -1681,26 +1669,26 @@ impl ProjectWorkQueue {
         true
     }
 
-    /// Moves all `NeedsSetup` held items back to `ReadyForAgents` and returns their issue numbers.
-    pub fn resume_setup_held_items(&mut self) -> Vec<u32> {
+    /// Moves all `NeedsSetup` held items back to `ReadyForAgents` and returns their work keys.
+    pub fn resume_setup_held_items(&mut self) -> Vec<WorkKey> {
         let mut resumed = Vec::new();
         for item in &mut self.items {
             if item.stage == WorkQueueStage::NeedsSetup {
                 item.stage = WorkQueueStage::ReadyForAgents;
                 item.status_text = "Queued".to_owned();
-                resumed.push(item.work_key.number);
+                resumed.push(item.work_key.clone());
             }
         }
         resumed
     }
 
     /// Starts a `ReadyForAgents` issue immediately, assigning a new run number.
-    pub fn start_issue(&mut self, issue_number: u32) -> Result<u32, WorkQueueError> {
+    pub fn start_issue(&mut self, key: &WorkKey) -> Result<u32, WorkQueueError> {
         let idx = self
             .items
             .iter()
-            .position(|item| item.work_key.number == issue_number)
-            .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
+            .position(|item| item.work_key == *key)
+            .ok_or(WorkQueueError::IssueNotFound(key.number))?;
 
         if self.items[idx].stage != WorkQueueStage::ReadyForAgents {
             return Err(WorkQueueError::InvalidStageTransition(
@@ -1725,7 +1713,7 @@ impl ProjectWorkQueue {
     }
 
     /// Starts the first issue in `ReadyForAgents`.
-    pub fn start_next_queued(&mut self) -> Result<(u32, u32), WorkQueueError> {
+    pub fn start_next_queued(&mut self) -> Result<(WorkKey, u32), WorkQueueError> {
         self.start_next_queued_where(|_| true)
     }
 
@@ -1734,21 +1722,21 @@ impl ProjectWorkQueue {
     pub fn start_next_queued_where(
         &mut self,
         startable: impl Fn(&WorkQueueItem) -> bool,
-    ) -> Result<(u32, u32), WorkQueueError> {
+    ) -> Result<(WorkKey, u32), WorkQueueError> {
         let next_issue = self
             .items_in_stage(WorkQueueStage::ReadyForAgents)
             .into_iter()
             .find(|item| !self.tracker_completed(&item.work_key) && startable(item))
-            .map(|item| item.work_key.number)
+            .map(|item| item.work_key.clone())
             .ok_or(WorkQueueError::NoQueuedIssues)?;
-        let run_number = self.start_issue(next_issue)?;
+        let run_number = self.start_issue(&next_issue)?;
         Ok((next_issue, run_number))
     }
 
     /// Overrides the workflow assigned to a queued issue.
     pub fn reassign_workflow(
         &mut self,
-        issue_number: u32,
+        key: &WorkKey,
         workflow_name: &str,
     ) -> Result<(), WorkQueueError> {
         let workflow_name = workflow_name.trim();
@@ -1756,10 +1744,8 @@ impl ProjectWorkQueue {
             return Err(WorkQueueError::EmptyWorkflowName);
         }
         let item = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-            .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
+            .work_item_mut(key)
+            .ok_or(WorkQueueError::IssueNotFound(key.number))?;
 
         item.workflow_name = workflow_name.to_owned();
         item.matched_rule = format!("manual override → {workflow_name}");
@@ -1807,12 +1793,10 @@ impl ProjectWorkQueue {
     }
 
     /// Approves a `NeedsYou` review gate and moves the issue to `DoneThisWeek`.
-    pub fn approve_review(&mut self, issue_number: u32) -> Result<(), WorkQueueError> {
+    pub fn approve_review(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
         let item = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-            .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
+            .work_item_mut(key)
+            .ok_or(WorkQueueError::IssueNotFound(key.number))?;
 
         if item.stage != WorkQueueStage::NeedsYou {
             return Err(WorkQueueError::InvalidStageTransition(item.reference()));
@@ -1824,12 +1808,10 @@ impl ProjectWorkQueue {
     }
 
     /// Sends a `NeedsYou` item back to `InProgress` to address review feedback.
-    pub fn request_changes(&mut self, issue_number: u32) -> Result<(), WorkQueueError> {
+    pub fn request_changes(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
         let item = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-            .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
+            .work_item_mut(key)
+            .ok_or(WorkQueueError::IssueNotFound(key.number))?;
 
         if item.stage != WorkQueueStage::NeedsYou {
             return Err(WorkQueueError::InvalidStageTransition(item.reference()));
@@ -1842,12 +1824,10 @@ impl ProjectWorkQueue {
     }
 
     /// Stops an `InProgress` run and moves the issue back to `ReadyForAgents`.
-    pub fn stop_in_progress(&mut self, issue_number: u32) -> Result<(), WorkQueueError> {
+    pub fn stop_in_progress(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
         let item = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-            .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
+            .work_item_mut(key)
+            .ok_or(WorkQueueError::IssueNotFound(key.number))?;
 
         if item.stage != WorkQueueStage::InProgress {
             return Err(WorkQueueError::InvalidStageTransition(item.reference()));
@@ -1865,12 +1845,8 @@ impl ProjectWorkQueue {
     /// Returns whether the item moved; an item no longer In progress is left alone.
     /// Marks the item run `run_number` is for while the run is held before a step (BRUK-105): it
     /// stays in progress, saying so (`"Run #3 frozen"`). Returns whether it marked one.
-    pub fn mark_item_run_held(&mut self, issue_number: u32, run_number: u32, state: &str) -> bool {
-        let Some(item) = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-        else {
+    pub fn mark_item_run_held(&mut self, key: &WorkKey, run_number: u32, state: &str) -> bool {
+        let Some(item) = self.work_item_mut(key) else {
             return false;
         };
         if item.stage != WorkQueueStage::InProgress || item.run_number != Some(run_number) {
@@ -1882,15 +1858,11 @@ impl ProjectWorkQueue {
 
     pub fn finish_item_run(
         &mut self,
-        issue_number: u32,
+        key: &WorkKey,
         run_number: u32,
         outcome: QueueRunOutcome,
     ) -> bool {
-        let Some(item) = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-        else {
+        let Some(item) = self.work_item_mut(key) else {
             return false;
         };
         if item.stage != WorkQueueStage::InProgress {
@@ -1921,15 +1893,9 @@ impl ProjectWorkQueue {
     /// ([`Self::finish_item_run`]). Returns whether it took one back: an item in Done for that run,
     /// and not because the tracker completed it. One Re-queue Issue sent back since, or another
     /// run took, stays as it is.
-    pub fn retry_item_run(&mut self, issue_number: u32, run_number: u32) -> bool {
-        let completed = self
-            .item(issue_number)
-            .is_some_and(|item| self.tracker_completed(&item.work_key));
-        let Some(item) = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-        else {
+    pub fn retry_item_run(&mut self, key: &WorkKey, run_number: u32) -> bool {
+        let completed = self.tracker_completed(key);
+        let Some(item) = self.work_item_mut(key) else {
             return false;
         };
         if item.stage != WorkQueueStage::DoneThisWeek
@@ -1945,16 +1911,19 @@ impl ProjectWorkQueue {
     }
 
     /// Moves items left In progress by a run that is no longer going (Bruk quit during it) back to
-    /// Ready for agents, and returns their issue numbers.
-    pub fn requeue_interrupted_runs(&mut self, still_running: impl Fn(u32) -> bool) -> Vec<u32> {
+    /// Ready for agents, and returns their work keys.
+    pub fn requeue_interrupted_runs(
+        &mut self,
+        still_running: impl Fn(&WorkKey) -> bool,
+    ) -> Vec<WorkKey> {
         let mut requeued = Vec::new();
         for item in &mut self.items {
-            if item.stage == WorkQueueStage::InProgress && !still_running(item.work_key.number) {
+            if item.stage == WorkQueueStage::InProgress && !still_running(&item.work_key) {
                 item.stage = WorkQueueStage::ReadyForAgents;
                 item.status_text = "Queued".to_owned();
                 item.run_number = None;
                 item.agent_provider = None;
-                requeued.push(item.work_key.number);
+                requeued.push(item.work_key.clone());
             }
         }
         if !requeued.is_empty() {
@@ -1965,23 +1934,21 @@ impl ProjectWorkQueue {
 
     /// Re-queues a `DoneThisWeek` issue a Bruk run finished back into `ReadyForAgents`. One the
     /// tracker completed can't be ([`Self::can_requeue`]).
-    pub fn requeue_issue(&mut self, issue_number: u32) -> Result<(), WorkQueueError> {
+    pub fn requeue_issue(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
         let (stage, reference) = self
-            .item(issue_number)
+            .work_item(key)
             .map(|item| (item.stage, item.reference()))
-            .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
+            .ok_or(WorkQueueError::IssueNotFound(key.number))?;
         if stage != WorkQueueStage::DoneThisWeek {
             return Err(WorkQueueError::InvalidStageTransition(reference));
         }
-        if !self.can_requeue(issue_number) {
+        if !self.can_requeue(key) {
             return Err(WorkQueueError::IssueCompleted(reference));
         }
 
         let item = self
-            .items
-            .iter_mut()
-            .find(|item| item.work_key.number == issue_number)
-            .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
+            .work_item_mut(key)
+            .ok_or(WorkQueueError::IssueNotFound(key.number))?;
         item.stage = WorkQueueStage::ReadyForAgents;
         item.run_number = None;
         item.agent_provider = None;
@@ -1989,15 +1956,15 @@ impl ProjectWorkQueue {
         Ok(())
     }
 
-    /// Whether Re-queue Issue can send issue `issue_number` from Done back to Ready for agents:
+    /// Whether Re-queue Issue can send issue `key` from Done back to Ready for agents:
     /// a Bruk run finished it, and the tracker hasn't completed it since.
-    pub fn can_requeue(&self, issue_number: u32) -> bool {
-        self.item(issue_number).is_some_and(|item| {
+    pub fn can_requeue(&self, key: &WorkKey) -> bool {
+        self.work_item(key).is_some_and(|item| {
             item.stage == WorkQueueStage::DoneThisWeek && !self.tracker_completed(&item.work_key)
         })
     }
 
-    /// Whether the last sync that listed issue `issue_number` said the tracker completed it, or
+    /// Whether the last sync that listed issue `key` said the tracker completed it, or
     /// the queue shows it in Done as such.
     fn tracker_completed(&self, key: &WorkKey) -> bool {
         self.snapshot(key).is_some_and(Issue::is_completed)
@@ -2126,15 +2093,6 @@ impl ProjectWorkQueue {
     /// The issue numbered `issue_number` among [`Self::known_issues`].
     pub fn known_issue(&self, issue_number: u32) -> Option<Issue> {
         self.known_work().remove(self.unique_key(issue_number)?)
-    }
-
-    /// How Bruk names issue `issue_number`: by the key its source gave it, as its item, its row
-    /// in Unmatched or the last sync that listed it has (`MKT-12`), or else `#<number>`.
-    pub fn issue_reference(&self, issue_number: u32) -> String {
-        self.unique_key(issue_number).map_or_else(
-            || format!("#{issue_number}"),
-            |key| self.work_reference(key),
-        )
     }
 
     pub fn work_reference(&self, key: &WorkKey) -> String {
@@ -2349,7 +2307,7 @@ mod tests {
         let issues: Vec<Issue> = (1..=count).map(|n| labeled_issue(n, &[])).collect();
         queue.apply_issues("acme/app", &issues);
         for n in 1..=count {
-            queue.start_issue(n).unwrap();
+            queue.start_issue(&sample_issue(n)).unwrap();
         }
         queue
     }
@@ -2372,9 +2330,9 @@ mod tests {
         let (done, failed, stopped) = (1, 2, 3);
         assert_eq!(queue.busy_slots(), 3);
 
-        assert!(queue.finish_item_run(done, 7, QueueRunOutcome::Succeeded));
-        assert!(queue.finish_item_run(failed, 8, QueueRunOutcome::Failed));
-        assert!(queue.finish_item_run(stopped, 9, QueueRunOutcome::Stopped));
+        assert!(queue.finish_item_run(&sample_issue(done), 7, QueueRunOutcome::Succeeded));
+        assert!(queue.finish_item_run(&sample_issue(failed), 8, QueueRunOutcome::Failed));
+        assert!(queue.finish_item_run(&sample_issue(stopped), 9, QueueRunOutcome::Stopped));
         assert_eq!(queue.busy_slots(), 0);
 
         fn item(queue: &ProjectWorkQueue, n: u32) -> &WorkQueueItem {
@@ -2386,7 +2344,7 @@ mod tests {
         assert_eq!(item(&queue, failed).status_text, "Run #8 failed");
         assert_eq!(item(&queue, stopped).stage, WorkQueueStage::ReadyForAgents);
         // Only an item still In progress moves.
-        assert!(!queue.finish_item_run(done, 7, QueueRunOutcome::Failed));
+        assert!(!queue.finish_item_run(&sample_issue(done), 7, QueueRunOutcome::Failed));
         assert_eq!(item(&queue, done).status_text, "Run #7 succeeded");
     }
 
@@ -2397,16 +2355,30 @@ mod tests {
     fn retrying_a_failed_runs_step_takes_its_item_back_to_in_progress() {
         let mut queue = queue_with_started_issues(2);
         let (retried, requeued) = (1, 2);
-        let run = |queue: &ProjectWorkQueue, n: u32| queue.item(n).unwrap().run_number.unwrap();
+        let run = |queue: &ProjectWorkQueue, n: u32| {
+            queue
+                .work_item(&sample_issue(n))
+                .unwrap()
+                .run_number
+                .unwrap()
+        };
         let (retried_run, requeued_run) = (run(&queue, retried), run(&queue, requeued));
-        assert!(queue.finish_item_run(retried, retried_run, QueueRunOutcome::Failed));
-        assert!(queue.finish_item_run(requeued, requeued_run, QueueRunOutcome::Failed));
+        assert!(queue.finish_item_run(
+            &sample_issue(retried),
+            retried_run,
+            QueueRunOutcome::Failed
+        ));
+        assert!(queue.finish_item_run(
+            &sample_issue(requeued),
+            requeued_run,
+            QueueRunOutcome::Failed
+        ));
         assert_eq!(queue.busy_slots(), 0);
 
         // Only the run the item is for takes it back.
-        assert!(!queue.retry_item_run(retried, retried_run + 10));
-        assert!(queue.retry_item_run(retried, retried_run));
-        let item = queue.item(retried).unwrap();
+        assert!(!queue.retry_item_run(&sample_issue(retried), retried_run + 10));
+        assert!(queue.retry_item_run(&sample_issue(retried), retried_run));
+        let item = queue.work_item(&sample_issue(retried)).unwrap();
         assert_eq!(item.stage, WorkQueueStage::InProgress);
         assert_eq!(item.run_number, Some(retried_run));
         assert_eq!(
@@ -2414,17 +2386,21 @@ mod tests {
             format!("Run #{retried_run} · retrying a step")
         );
         assert_eq!(queue.busy_slots(), 1);
-        assert!(!queue.retry_item_run(retried, retried_run));
-        assert!(queue.finish_item_run(retried, retried_run, QueueRunOutcome::Succeeded));
+        assert!(!queue.retry_item_run(&sample_issue(retried), retried_run));
+        assert!(queue.finish_item_run(
+            &sample_issue(retried),
+            retried_run,
+            QueueRunOutcome::Succeeded
+        ));
         assert_eq!(
-            queue.item(retried).unwrap().status_text,
+            queue.work_item(&sample_issue(retried)).unwrap().status_text,
             format!("Run #{retried_run} succeeded")
         );
 
-        queue.requeue_issue(requeued).unwrap();
-        assert!(!queue.retry_item_run(requeued, requeued_run));
+        queue.requeue_issue(&sample_issue(requeued)).unwrap();
+        assert!(!queue.retry_item_run(&sample_issue(requeued), requeued_run));
         assert_eq!(
-            queue.item(requeued).unwrap().stage,
+            queue.work_item(&sample_issue(requeued)).unwrap().stage,
             WorkQueueStage::ReadyForAgents
         );
     }
@@ -2445,7 +2421,7 @@ mod tests {
         );
         assert_eq!(queue.starts_label(true, in_three), "When a run finishes");
 
-        assert!(queue.finish_item_run(1, 7, QueueRunOutcome::Succeeded));
+        assert!(queue.finish_item_run(&sample_issue(1), 7, QueueRunOutcome::Succeeded));
         assert_eq!(
             queue.starts_label(true, in_three),
             "At the next check (in 3 min)"
@@ -2478,7 +2454,10 @@ mod tests {
         let mut queue = queue_with_started_issues(2);
         let (gone, live) = (1, 2);
 
-        assert_eq!(queue.requeue_interrupted_runs(|n| n == live), vec![gone]);
+        assert_eq!(
+            queue.requeue_interrupted_runs(|n| n == &sample_issue(live)),
+            vec![sample_issue(gone)]
+        );
         assert_eq!(queue.busy_slots(), 1);
         assert_eq!(queue.waiting_count(), 1);
     }
@@ -2496,8 +2475,8 @@ mod tests {
         assert_eq!(queue.active_queue_count(), 5);
         assert_eq!(queue.unmatched_issues.len(), 9);
         assert_eq!(queue.agent_slots_summary(), "2 of 2 busy · 3 waiting");
-        assert_eq!(queue.default_selected_issue(), Some(331));
-        assert_eq!(queue.queue_position(331), Some((1, 3)));
+        assert_eq!(queue.default_selected_issue(), Some(sample_issue(331)));
+        assert_eq!(queue.queue_position(&sample_issue(331)), Some((1, 3)));
         assert_eq!(
             queue.starts_label(true, NextIssueCheck::NotScheduled),
             "When a run finishes"
@@ -2513,18 +2492,23 @@ mod tests {
         let mut queue = ProjectWorkQueue::for_project("api-gateway");
 
         // Reassign workflow on #331.
-        queue.reassign_workflow(331, "Triage new issues").unwrap();
-        let item = queue.item(331).unwrap();
+        queue
+            .reassign_workflow(&sample_issue(331), "Triage new issues")
+            .unwrap();
+        let item = queue.work_item(&sample_issue(331)).unwrap();
         assert_eq!(item.workflow_name, "Triage new issues");
         assert_eq!(item.matched_rule, "manual override → Triage new issues");
 
         // Start #331 -> moves to InProgress as run #45, #334 becomes Next in queue.
-        let run_num = queue.start_issue(331).unwrap();
+        let run_num = queue.start_issue(&sample_issue(331)).unwrap();
         assert_eq!(run_num, 45);
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 2);
         assert_eq!(queue.stage_count(WorkQueueStage::InProgress), 3);
-        assert_eq!(queue.item(334).unwrap().status_text, "Next in queue");
-        assert_eq!(queue.queue_position(334), Some((1, 2)));
+        assert_eq!(
+            queue.work_item(&sample_issue(334)).unwrap().status_text,
+            "Next in queue"
+        );
+        assert_eq!(queue.queue_position(&sample_issue(334)), Some((1, 2)));
 
         // Skip #334 -> moves to unmatched issues.
         queue.skip_issue(&sample_issue(334)).unwrap();
@@ -2533,11 +2517,11 @@ mod tests {
         assert_eq!(queue.unmatched_issues[0].work_key.number, 334);
 
         // Approve review gate on #318 -> moves to DoneThisWeek.
-        queue.approve_review(318).unwrap();
+        queue.approve_review(&sample_issue(318)).unwrap();
         assert_eq!(queue.stage_count(WorkQueueStage::NeedsYou), 0);
         assert_eq!(queue.stage_count(WorkQueueStage::DoneThisWeek), 3);
         assert_eq!(
-            queue.item(318).unwrap().status_text,
+            queue.work_item(&sample_issue(318)).unwrap().status_text,
             "PR merged · issue closed"
         );
     }
@@ -2566,8 +2550,14 @@ mod tests {
 
         assert_eq!(queue.intake_filters.len(), 1);
         assert_eq!(queue.intake_filters[0].value, "ready-for-bot");
-        assert_eq!(queue.item(331).unwrap().workflow_name, "Triage new issues");
-        assert_eq!(queue.item(329).unwrap().workflow_name, "Dependency upgrade");
+        assert_eq!(
+            queue.work_item(&sample_issue(331)).unwrap().workflow_name,
+            "Triage new issues"
+        );
+        assert_eq!(
+            queue.work_item(&sample_issue(329)).unwrap().workflow_name,
+            "Dependency upgrade"
+        );
     }
 
     #[test]
@@ -2614,9 +2604,15 @@ mod tests {
         assert_eq!(diff.newly_queued, [10, 11].map(sample_issue));
         assert_eq!(diff.ready_count, 2);
         assert_eq!(diff.unmatched_count, 1);
-        assert_eq!(queue.item(10).unwrap().workflow_name, "Fix issue");
-        assert_eq!(queue.item(10).unwrap().label, "bug");
-        assert_eq!(queue.item(11).unwrap().workflow_name, "Triage new issues");
+        assert_eq!(
+            queue.work_item(&sample_issue(10)).unwrap().workflow_name,
+            "Fix issue"
+        );
+        assert_eq!(queue.work_item(&sample_issue(10)).unwrap().label, "bug");
+        assert_eq!(
+            queue.work_item(&sample_issue(11)).unwrap().workflow_name,
+            "Triage new issues"
+        );
         assert_eq!(queue.unmatched_issues[0].work_key.number, 12);
         assert_eq!(
             queue.unmatched_issues[0].reason,
@@ -2624,12 +2620,15 @@ mod tests {
         );
 
         // Start #10, skip #11, and re-sync: #10 stays InProgress and #11 stays skipped.
-        queue.start_issue(10).unwrap();
+        queue.start_issue(&sample_issue(10)).unwrap();
         queue.skip_issue(&sample_issue(11)).unwrap();
         let diff2 = queue.apply_issues("acme/my-app", &issues);
         assert!(diff2.newly_queued.is_empty());
-        assert_eq!(queue.item(10).unwrap().stage, WorkQueueStage::InProgress);
-        assert!(queue.item(11).is_none());
+        assert_eq!(
+            queue.work_item(&sample_issue(10)).unwrap().stage,
+            WorkQueueStage::InProgress
+        );
+        assert!(queue.work_item(&sample_issue(11)).is_none());
         assert_eq!(queue.unmatched_issues.len(), 2);
     }
 
@@ -2700,14 +2699,26 @@ mod tests {
         let diff = queue.apply_issues("acme/my-app", &issues);
         assert_eq!(diff.ready_count, 3);
         assert_eq!(diff.unmatched_count, 1);
-        assert_eq!(queue.item(201).unwrap().workflow_name, "Urgent Bugfix");
         assert_eq!(
-            queue.item(201).unwrap().matched_rule,
+            queue.work_item(&sample_issue(201)).unwrap().workflow_name,
+            "Urgent Bugfix"
+        );
+        assert_eq!(
+            queue.work_item(&sample_issue(201)).unwrap().matched_rule,
             "assigned to @factory-bot and has label bug → Urgent Bugfix"
         );
-        assert_eq!(queue.item(202).unwrap().workflow_name, "Agent Triage");
-        assert_eq!(queue.item(202).unwrap().label, "@factory-bot");
-        assert_eq!(queue.item(203).unwrap().workflow_name, "Release Prep");
+        assert_eq!(
+            queue.work_item(&sample_issue(202)).unwrap().workflow_name,
+            "Agent Triage"
+        );
+        assert_eq!(
+            queue.work_item(&sample_issue(202)).unwrap().label,
+            "@factory-bot"
+        );
+        assert_eq!(
+            queue.work_item(&sample_issue(203)).unwrap().workflow_name,
+            "Release Prep"
+        );
         assert_eq!(queue.unmatched_issues[0].work_key.number, 204);
         assert_eq!(
             queue.unmatched_issues[0].reason,
@@ -2763,7 +2774,7 @@ mod tests {
             &snapshot(vec![ready_issue(1, "alice", Some("MEMBER"))], false),
         );
         assert_eq!(diff.ready_count, 2);
-        assert!(queue.item(2).is_some());
+        assert!(queue.work_item(&sample_issue(2)).is_some());
 
         // A complete sync without #2 means it was closed or stopped matching.
         let diff = queue.apply_issue_list(
@@ -2773,7 +2784,7 @@ mod tests {
             &snapshot(vec![ready_issue(1, "alice", Some("MEMBER"))], true),
         );
         assert_eq!(diff.ready_count, 1);
-        assert!(queue.item(2).is_none());
+        assert!(queue.work_item(&sample_issue(2)).is_none());
     }
 
     #[test]
@@ -2803,7 +2814,7 @@ mod tests {
                 true,
             ),
         );
-        queue.start_issue(1).unwrap();
+        queue.start_issue(&sample_issue(1)).unwrap();
         let recorded = |queue: &ProjectWorkQueue| {
             let snapshots: Vec<u32> = queue.issue_snapshots.keys().map(|key| key.number).collect();
             let labels: Vec<u32> = queue.issue_labels.keys().map(|key| key.number).collect();
@@ -2833,7 +2844,7 @@ mod tests {
             "GitHub Issues",
             &snapshot(vec![unlabeled(3)], true),
         );
-        assert!(queue.item(2).is_none());
+        assert!(queue.work_item(&sample_issue(2)).is_none());
         assert_eq!(recorded(&queue), (vec![1, 3], vec![3]));
     }
 
@@ -2909,13 +2920,16 @@ mod tests {
         let plain = labeled_issue(3, &["agent-ready"]);
         queue.apply_issues("acme.MKT", &[ready, waiting, plain]);
 
-        assert_eq!(queue.item(12).unwrap().reference(), "MKT-12");
-        assert_eq!(queue.item(3).unwrap().reference(), "#3");
+        assert_eq!(
+            queue.work_item(&sample_issue(12)).unwrap().reference(),
+            "MKT-12"
+        );
+        assert_eq!(queue.work_item(&sample_issue(3)).unwrap().reference(), "#3");
         assert_eq!(queue.unmatched_issues[0].reference(), "MKT-14");
-        assert_eq!(queue.issue_reference(12), "MKT-12");
-        assert_eq!(queue.issue_reference(14), "MKT-14");
-        assert_eq!(queue.issue_reference(3), "#3");
-        assert_eq!(queue.issue_reference(99), "#99");
+        assert_eq!(queue.work_reference(&sample_issue(12)), "MKT-12");
+        assert_eq!(queue.work_reference(&sample_issue(14)), "MKT-14");
+        assert_eq!(queue.work_reference(&sample_issue(3)), "#3");
+        assert_eq!(queue.work_reference(&sample_issue(99)), "#99");
         assert_eq!(queue.known_issue(14).unwrap().reference(), "MKT-14");
 
         // Skipped, it keeps its key in Unmatched; queued from there, in Ready for agents.
@@ -2927,11 +2941,14 @@ mod tests {
             .unwrap();
         assert_eq!(skipped.reference(), "MKT-12");
         queue.queue_unmatched_issue(&sample_issue(14)).unwrap();
-        assert_eq!(queue.item(14).unwrap().reference(), "MKT-14");
+        assert_eq!(
+            queue.work_item(&sample_issue(14)).unwrap().reference(),
+            "MKT-14"
+        );
 
         // Started, it's named by its key when it can't start again.
-        queue.start_issue(14).unwrap();
-        let err = queue.start_issue(14).unwrap_err();
+        queue.start_issue(&sample_issue(14)).unwrap();
+        let err = queue.start_issue(&sample_issue(14)).unwrap_err();
         assert_eq!(
             err,
             WorkQueueError::InvalidStageTransition("MKT-14".to_owned())
@@ -2968,7 +2985,7 @@ mod tests {
         assert_eq!(known.title, "Add request ID to error responses");
         assert!(sample.known_issues().iter().all(|issue| {
             sample
-                .item(issue.number)
+                .work_item(&sample_issue(issue.number))
                 .is_none_or(|item| item.stage != WorkQueueStage::DoneThisWeek)
         }));
     }
@@ -2992,7 +3009,9 @@ mod tests {
             ],
         );
         assert_eq!(queue.waiting_count(), 4);
-        queue.reassign_workflow(3, "Release prep").unwrap();
+        queue
+            .reassign_workflow(&sample_issue(3), "Release prep")
+            .unwrap();
         // #4 goes back to Unmatched and people queue it from there themselves.
         queue.skip_issue(&sample_issue(4)).unwrap();
         queue.queue_unmatched_issue(&sample_issue(4)).unwrap();
@@ -3003,14 +3022,23 @@ mod tests {
             vec![IntakeRule::by_label("docs", "Docs refresh")],
             String::new(),
         );
-        assert!(queue.item(1).is_none());
+        assert!(queue.work_item(&sample_issue(1)).is_none());
         assert_eq!(queue.unmatched_issues[0].work_key.number, 1);
         assert_eq!(queue.unmatched_issues[0].reason, "No matching intake rule");
-        assert_eq!(queue.item(2).unwrap().workflow_name, "Docs refresh");
+        assert_eq!(
+            queue.work_item(&sample_issue(2)).unwrap().workflow_name,
+            "Docs refresh"
+        );
         // A workflow someone chose and an issue someone queued stay as they are, the queued issue
         // with no workflow now that nothing takes it.
-        assert_eq!(queue.item(3).unwrap().workflow_name, "Release prep");
-        assert_eq!(queue.item(4).unwrap().workflow_name, "Unassigned");
+        assert_eq!(
+            queue.work_item(&sample_issue(3)).unwrap().workflow_name,
+            "Release prep"
+        );
+        assert_eq!(
+            queue.work_item(&sample_issue(4)).unwrap().workflow_name,
+            "Unassigned"
+        );
 
         // #2 doesn't have the label the filters now ask for.
         queue.update_intake_rules(
@@ -3018,15 +3046,21 @@ mod tests {
             vec![IntakeRule::by_label("docs", "Docs refresh")],
             "Fix issue".to_owned(),
         );
-        assert!(queue.item(2).is_none());
+        assert!(queue.work_item(&sample_issue(2)).is_none());
         let unmatched = &queue.unmatched_issues[0];
         assert_eq!(
             (unmatched.work_key.number, unmatched.reason.as_str()),
             (2, "Missing label ready-for-bot")
         );
         assert_eq!(unmatched.labels, ["agent-ready", "bug", "docs"]);
-        assert!(queue.item(3).is_some() && queue.item(4).is_some());
-        assert_eq!(queue.item(4).unwrap().workflow_name, "Fix issue");
+        assert!(
+            queue.work_item(&sample_issue(3)).is_some()
+                && queue.work_item(&sample_issue(4)).is_some()
+        );
+        assert_eq!(
+            queue.work_item(&sample_issue(4)).unwrap().workflow_name,
+            "Fix issue"
+        );
         assert_eq!(queue.waiting_count(), 2);
         assert_eq!(
             queue.items_in_stage(WorkQueueStage::ReadyForAgents)[0].status_text,
@@ -3043,12 +3077,12 @@ mod tests {
             "acme/api-gateway",
             &[labeled_issue(1, &[]), labeled_issue(2, &[])],
         );
-        queue.start_issue(1).unwrap();
+        queue.start_issue(&sample_issue(1)).unwrap();
         assert_eq!(queue.total_run_count(), 1);
         // Runs started from the Workflows view count too.
         queue.record_latest_run_number(6);
         assert_eq!(queue.total_run_count(), 6);
-        assert_eq!(queue.start_issue(2).unwrap(), 7);
+        assert_eq!(queue.start_issue(&sample_issue(2)).unwrap(), 7);
         assert_eq!(queue.total_run_count(), 7);
     }
 
@@ -3061,9 +3095,9 @@ mod tests {
             &[labeled_issue(1, &[]), labeled_issue(2, &[])],
         );
 
-        assert_eq!(queue.start_issue(1).unwrap(), 1);
-        assert!(queue.hold_unstarted_item_for_setup(1, "no agent is added"));
-        let held = queue.item(1).unwrap();
+        assert_eq!(queue.start_issue(&sample_issue(1)).unwrap(), 1);
+        assert!(queue.hold_unstarted_item_for_setup(&sample_issue(1), "no agent is added"));
+        let held = queue.work_item(&sample_issue(1)).unwrap();
         assert_eq!(held.stage, WorkQueueStage::NeedsSetup);
         assert_eq!(held.status_text, "Needs setup: no agent is added");
         assert_eq!(
@@ -3073,15 +3107,18 @@ mod tests {
         assert_eq!(queue.total_run_count(), 0);
 
         // A number handed out since stays handed out.
-        assert_eq!(queue.start_issue(2).unwrap(), 1);
+        assert_eq!(queue.start_issue(&sample_issue(2)).unwrap(), 1);
         queue.resume_setup_held_items();
-        assert_eq!(queue.start_issue(1).unwrap(), 2);
-        assert!(queue.hold_unstarted_item_for_setup(2, "no agent is added"));
+        assert_eq!(queue.start_issue(&sample_issue(1)).unwrap(), 2);
+        assert!(queue.hold_unstarted_item_for_setup(&sample_issue(2), "no agent is added"));
         assert_eq!(queue.total_run_count(), 2);
 
         // A run that started and then stopped at a secret keeps its number.
-        assert!(queue.hold_item_for_setup(1, "Vault is locked"));
-        assert_eq!(queue.item(1).unwrap().run_number, Some(2));
+        assert!(queue.hold_item_for_setup(&sample_issue(1), "Vault is locked"));
+        assert_eq!(
+            queue.work_item(&sample_issue(1)).unwrap().run_number,
+            Some(2)
+        );
     }
 
     /// An issue whose workflow is held back (BRUK-106) is passed over for the next one that can
@@ -3108,19 +3145,25 @@ mod tests {
         let held = |item: &WorkQueueItem| item.workflow_name == "Fix issue";
         assert_eq!(
             queue.start_next_queued_where(|item| !held(item)),
-            Ok((2, 1))
+            Ok((sample_issue(2), 1))
         );
         assert_eq!(
             queue.start_next_queued_where(|item| !held(item)),
             Err(WorkQueueError::NoQueuedIssues)
         );
-        assert_eq!(queue.item(1).unwrap().stage, WorkQueueStage::ReadyForAgents);
-        assert_eq!(queue.item(1).unwrap().status_text, "Next in queue");
+        assert_eq!(
+            queue.work_item(&sample_issue(1)).unwrap().stage,
+            WorkQueueStage::ReadyForAgents
+        );
+        assert_eq!(
+            queue.work_item(&sample_issue(1)).unwrap().status_text,
+            "Next in queue"
+        );
 
         // A run of #1 that was refused once it had been moved leaves it as it was.
-        assert_eq!(queue.start_issue(1).unwrap(), 2);
-        assert!(queue.return_unstarted_item(1));
-        let waiting = queue.item(1).unwrap();
+        assert_eq!(queue.start_issue(&sample_issue(1)).unwrap(), 2);
+        assert!(queue.return_unstarted_item(&sample_issue(1)));
+        let waiting = queue.work_item(&sample_issue(1)).unwrap();
         assert_eq!(waiting.stage, WorkQueueStage::ReadyForAgents);
         assert_eq!(waiting.status_text, "Next in queue");
         assert_eq!(
@@ -3128,7 +3171,7 @@ mod tests {
             (None, None)
         );
         assert_eq!(queue.total_run_count(), 1);
-        assert_eq!(queue.start_next_queued(), Ok((1, 2)));
+        assert_eq!(queue.start_next_queued(), Ok((sample_issue(1), 2)));
     }
 
     #[test]
@@ -3182,7 +3225,7 @@ mod tests {
         queue.queue_unmatched_issue(&sample_issue(4)).unwrap();
         queue.apply_issues("acme/my-app", &issues);
         assert_eq!(
-            queue.item(4).map(|item| item.stage),
+            queue.work_item(&sample_issue(4)).map(|item| item.stage),
             Some(WorkQueueStage::ReadyForAgents)
         );
 
@@ -3190,7 +3233,7 @@ mod tests {
         let mut demoted = issues.clone();
         demoted[1].author_trusted = false;
         queue.apply_issues("acme/my-app", &demoted);
-        assert!(queue.item(2).is_none());
+        assert!(queue.work_item(&sample_issue(2)).is_none());
         assert!(
             queue
                 .unmatched_issues
@@ -3355,6 +3398,10 @@ mod tests {
         assert_eq!(queue.work_reference(&keys[2]), "MKT-12");
     }
 
+    fn plan_issue(number: u32) -> WorkKey {
+        WorkKey::new(ProjectSourceId::new("itsaplan"), WorkKind::Issue, number)
+    }
+
     fn sync_from_plan(
         queue: &mut ProjectWorkQueue,
         issues: Vec<Issue>,
@@ -3409,7 +3456,7 @@ mod tests {
         assert!(queue.unmatched_issues.is_empty());
         assert_eq!(done_numbers(&queue), [2, 3]);
 
-        let done = queue.item(2).unwrap();
+        let done = queue.work_item(&plan_issue(2)).unwrap();
         assert!(done.completed_in_tracker());
         assert_eq!(done.completed_at.as_deref(), Some("2026-12-05T14:49:59Z"));
         assert_eq!(done.status_text, "Completed in It's a Plan · Dec 5");
@@ -3418,19 +3465,22 @@ mod tests {
         assert_eq!(done.workflow_name, "");
         assert_eq!(done.matched_rule, "");
         assert_eq!(done.run_number, None);
-        assert_eq!(queue.item(3).unwrap().workflow_name, "");
+        assert_eq!(queue.work_item(&plan_issue(3)).unwrap().workflow_name, "");
 
         assert_eq!(
-            queue.start_issue(2),
+            queue.start_issue(&plan_issue(2)),
             Err(WorkQueueError::InvalidStageTransition("#2".to_owned()))
         );
-        assert!(!queue.can_requeue(2));
+        assert!(!queue.can_requeue(&plan_issue(2)));
         assert_eq!(
-            queue.requeue_issue(2),
+            queue.requeue_issue(&plan_issue(2)),
             Err(WorkQueueError::IssueCompleted("#2".to_owned()))
         );
-        assert_eq!(queue.item(2).unwrap().stage, WorkQueueStage::DoneThisWeek);
-        assert_eq!(queue.start_next_queued().unwrap().0, 1);
+        assert_eq!(
+            queue.work_item(&plan_issue(2)).unwrap().stage,
+            WorkQueueStage::DoneThisWeek
+        );
+        assert_eq!(queue.start_next_queued().unwrap().0, plan_issue(1));
         assert_eq!(
             queue.start_next_queued(),
             Err(WorkQueueError::NoQueuedIssues)
@@ -3448,8 +3498,8 @@ mod tests {
             vec![bug(1), labeled_issue(2, &["agent-ready"]), bug(3)],
             true,
         );
-        queue.start_issue(3).unwrap();
-        assert!(queue.hold_item_for_setup(3, "GITHUB_TOKEN is locked"));
+        queue.start_issue(&plan_issue(3)).unwrap();
+        assert!(queue.hold_item_for_setup(&plan_issue(3), "GITHUB_TOKEN is locked"));
         assert_eq!(queue.waiting_count(), 1);
         assert_eq!(queue.unmatched_issues.len(), 1);
         assert_eq!(queue.stage_count(WorkQueueStage::NeedsSetup), 1);
@@ -3470,7 +3520,7 @@ mod tests {
         assert_eq!(queue.stage_count(WorkQueueStage::NeedsSetup), 0);
         assert_eq!(done_numbers(&queue), [1, 3, 2]);
         for number in 1..=3 {
-            let item = queue.item(number).unwrap();
+            let item = queue.work_item(&plan_issue(number)).unwrap();
             assert!(item.completed_in_tracker(), "#{number}");
             assert_eq!(item.run_number, None, "#{number}");
             assert_eq!(item.agent_provider, None, "#{number}");
@@ -3485,16 +3535,16 @@ mod tests {
     fn issues_with_a_run_keep_it_when_they_come_back_completed() {
         let mut queue = completing_queue();
         sync_from_plan(&mut queue, vec![bug(1), bug(2), bug(3)], true);
-        let first_run = queue.start_issue(1).unwrap();
-        queue.start_issue(2).unwrap();
+        let first_run = queue.start_issue(&plan_issue(1)).unwrap();
+        queue.start_issue(&plan_issue(2)).unwrap();
         queue
             .items
             .iter_mut()
             .find(|item| item.work_key.number == 2)
             .unwrap()
             .stage = WorkQueueStage::NeedsYou;
-        let finished_run = queue.start_issue(3).unwrap();
-        assert!(queue.finish_item_run(3, finished_run, QueueRunOutcome::Succeeded));
+        let finished_run = queue.start_issue(&plan_issue(3)).unwrap();
+        assert!(queue.finish_item_run(&plan_issue(3), finished_run, QueueRunOutcome::Succeeded));
         let before: Vec<WorkQueueItem> = queue.items.clone();
 
         sync_from_plan(
@@ -3503,9 +3553,15 @@ mod tests {
             true,
         );
         assert_eq!(queue.items, before);
-        assert_eq!(queue.item(1).unwrap().run_number, Some(first_run));
-        assert_eq!(queue.item(2).unwrap().stage, WorkQueueStage::NeedsYou);
-        let finished = queue.item(3).unwrap();
+        assert_eq!(
+            queue.work_item(&plan_issue(1)).unwrap().run_number,
+            Some(first_run)
+        );
+        assert_eq!(
+            queue.work_item(&plan_issue(2)).unwrap().stage,
+            WorkQueueStage::NeedsYou
+        );
+        let finished = queue.work_item(&plan_issue(3)).unwrap();
         assert!(!finished.completed_in_tracker());
         assert_eq!(
             finished.status_text,
@@ -3513,9 +3569,9 @@ mod tests {
         );
 
         // Nothing re-queues the finished issue, which the tracker completed.
-        assert!(!queue.can_requeue(3));
+        assert!(!queue.can_requeue(&plan_issue(3)));
         assert_eq!(
-            queue.requeue_issue(3),
+            queue.requeue_issue(&plan_issue(3)),
             Err(WorkQueueError::IssueCompleted("#3".to_owned()))
         );
 
@@ -3530,24 +3586,35 @@ mod tests {
     fn nothing_starts_an_issue_the_tracker_completed_while_its_run_went_on() {
         let mut queue = completing_queue();
         sync_from_plan(&mut queue, vec![bug(1), bug(2)], true);
-        let run = queue.start_issue(1).unwrap();
+        let run = queue.start_issue(&plan_issue(1)).unwrap();
         sync_from_plan(&mut queue, vec![completed(bug(1)), bug(2)], true);
-        assert_eq!(queue.item(1).unwrap().stage, WorkQueueStage::InProgress);
-
-        assert!(queue.finish_item_run(1, run, QueueRunOutcome::Stopped));
-        assert_eq!(queue.item(1).unwrap().stage, WorkQueueStage::ReadyForAgents);
         assert_eq!(
-            queue.start_issue(1),
+            queue.work_item(&plan_issue(1)).unwrap().stage,
+            WorkQueueStage::InProgress
+        );
+
+        assert!(queue.finish_item_run(&plan_issue(1), run, QueueRunOutcome::Stopped));
+        assert_eq!(
+            queue.work_item(&plan_issue(1)).unwrap().stage,
+            WorkQueueStage::ReadyForAgents
+        );
+        assert_eq!(
+            queue.start_issue(&plan_issue(1)),
             Err(WorkQueueError::IssueCompleted("#1".to_owned()))
         );
-        assert_eq!(queue.start_next_queued().unwrap().0, 2);
+        assert_eq!(queue.start_next_queued().unwrap().0, plan_issue(2));
         assert_eq!(
             queue.start_next_queued(),
             Err(WorkQueueError::NoQueuedIssues)
         );
 
         sync_from_plan(&mut queue, vec![completed(bug(1))], true);
-        assert!(queue.item(1).unwrap().completed_in_tracker());
+        assert!(
+            queue
+                .work_item(&plan_issue(1))
+                .unwrap()
+                .completed_in_tracker()
+        );
     }
 
     /// Done shows only completed issues that would have been work: one that fails the intake
@@ -3598,9 +3665,12 @@ mod tests {
         assert!(queue.known_issue(3).is_none());
 
         // Nor one a run is still working on.
-        queue.start_issue(1).unwrap();
+        queue.start_issue(&plan_issue(1)).unwrap();
         sync_from_plan(&mut queue, vec![completed(bug(1))], true);
-        assert_eq!(queue.item(1).unwrap().stage, WorkQueueStage::InProgress);
+        assert_eq!(
+            queue.work_item(&plan_issue(1)).unwrap().stage,
+            WorkQueueStage::InProgress
+        );
         assert!(known(&queue).is_empty());
     }
 
@@ -3611,8 +3681,8 @@ mod tests {
     fn issues_the_tracker_completed_leave_done_once_a_complete_sync_stops_returning_them() {
         let mut queue = completing_queue();
         sync_from_plan(&mut queue, vec![bug(1)], true);
-        let run = queue.start_issue(1).unwrap();
-        assert!(queue.finish_item_run(1, run, QueueRunOutcome::Failed));
+        let run = queue.start_issue(&plan_issue(1)).unwrap();
+        assert!(queue.finish_item_run(&plan_issue(1), run, QueueRunOutcome::Failed));
         sync_from_plan(
             &mut queue,
             vec![bug(1), completed(bug(2)), completed(bug(3))],
@@ -3626,7 +3696,7 @@ mod tests {
         sync_from_plan(&mut queue, vec![completed(bug(3))], true);
         assert_eq!(done_numbers(&queue), [1, 3]);
         assert_eq!(
-            queue.item(1).unwrap().status_text,
+            queue.work_item(&plan_issue(1)).unwrap().status_text,
             format!("Run #{run} failed")
         );
     }
@@ -3637,7 +3707,12 @@ mod tests {
     fn an_issue_reopened_in_the_tracker_goes_through_intake_again() {
         let mut queue = completing_queue();
         sync_from_plan(&mut queue, vec![completed(bug(1))], true);
-        assert!(queue.item(1).unwrap().completed_in_tracker());
+        assert!(
+            queue
+                .work_item(&plan_issue(1))
+                .unwrap()
+                .completed_in_tracker()
+        );
 
         let diff = sync_from_plan(&mut queue, vec![bug(1)], false);
         assert_eq!(
@@ -3648,7 +3723,7 @@ mod tests {
                 1
             )]
         );
-        let item = queue.item(1).unwrap();
+        let item = queue.work_item(&plan_issue(1)).unwrap();
         assert_eq!(item.stage, WorkQueueStage::ReadyForAgents);
         assert_eq!(item.completed_at, None);
         assert_eq!(item.workflow_name, "Fix issue");
@@ -3683,7 +3758,7 @@ mod tests {
         queue.trusted_authors_only = false;
         queue.apply_issues("acme/my-app", &[completed(bug(1))]);
         assert_eq!(
-            queue.item(1).unwrap().status_text,
+            queue.work_item(&sample_issue(1)).unwrap().status_text,
             "Completed in the tracker · Dec 5"
         );
     }

@@ -13,7 +13,7 @@ use factory_runner::{
 use factory_secrets::{SecretFix, SecretProblem};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{
-    AgentProviderId, Project, ProviderLabel, current_unix_seconds, default_provider,
+    AgentProviderId, Project, ProviderLabel, WorkKey, current_unix_seconds, default_provider,
 };
 use factory_workflows::{
     BrukCatalog, HeldRunRecord, RecentRunStatus, RunExecutionState, RunOutcomeDot, RunResume,
@@ -108,9 +108,9 @@ pub(crate) fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) -
 /// What a run of a workflow is started with: what its inputs are given.
 #[derive(Clone, Debug)]
 pub(crate) enum RunInputs {
-    /// Intake's: the issue numbered `.0` for the workflow's input of type `issue`, and nothing
+    /// Intake's: the work item `.0` for the workflow's input of type `issue`, and nothing
     /// else, so only a workflow an issue can run takes it.
-    Issue(u32),
+    Issue(WorkKey),
     /// Run…'s: what was given for the workflow's inputs, by name. A text input gets the text, and
     /// an input of type `issue` the number of one of the project's issues.
     Given(BTreeMap<String, String>),
@@ -176,7 +176,7 @@ pub(crate) fn resolve_run_inputs(
 ) -> Result<RunStart, NotStarted> {
     let values = match given {
         RunInputs::Again(start) => return Ok(start),
-        RunInputs::Issue(number) => {
+        RunInputs::Issue(key) => {
             if let Some(reason) = workflow.issue_problem() {
                 return Err(NotStarted::NotForIssues {
                     workflow: workflow.name.clone(),
@@ -184,7 +184,7 @@ pub(crate) fn resolve_run_inputs(
                 });
             }
             let input = workflow.issue_input().unwrap_or_default().to_owned();
-            BTreeMap::from([(input, number.to_string())])
+            BTreeMap::from([(input, key.number.to_string())])
         }
         RunInputs::Given(values) => values,
     };
@@ -390,7 +390,10 @@ pub(crate) fn spawn_real_workflow_run(
                             queues
                                 .work_queues
                                 .get(project_name)
-                                .and_then(|queue| queue.known_issue(number))
+                                .and_then(|queue| match &inputs {
+                                    RunInputs::Issue(key) => queue.known_work().remove(key),
+                                    _ => queue.known_issue(number),
+                                })
                         })
                     }) {
                         Ok(start) => start,
@@ -762,24 +765,15 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
             saved.run_number
         ));
     };
-    if let Some(issue) = held.record.issue_number {
-        let queued = if retried {
-            retry_queue_item(&saved.project_name, issue, saved.run_number)
-        } else {
-            queues().with_untracked(|queues| {
-                queues
-                    .work_queues
-                    .get(&saved.project_name)
-                    .and_then(|queue| queue.item(issue))
-                    .is_some_and(|item| item.run_number == Some(saved.run_number))
-            })
-        };
-        if queued && let Ok(mut reg) = runner_registry().lock() {
-            reg.queue_items.insert(
-                saved.id.clone(),
-                QueueItem::new(launch.db.as_ref(), &saved.project_name, issue),
-            );
-        }
+    if let Some(key) = queues()
+        .with_untracked(|queues| held.queue_key(queues.work_queues.get(&saved.project_name)?))
+        && (!retried || retry_queue_item(&saved.project_name, &key, saved.run_number))
+        && let Ok(mut reg) = runner_registry().lock()
+    {
+        reg.queue_items.insert(
+            saved.id.clone(),
+            QueueItem::new(launch.db.as_ref(), &saved.project_name, &key),
+        );
     }
     log::info!(
         target: "bruk::workflow",
@@ -795,7 +789,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
 /// Takes the work queue item of issue `issue` in `project_name`, which run `run_number` failed
 /// for, back to in progress as Retry Step runs the step the run failed at again (BRUK-250), with
 /// the issue's working label. Returns whether it took one back.
-fn retry_queue_item(project_name: &str, issue: u32, run_number: u32) -> bool {
+fn retry_queue_item(project_name: &str, issue: &WorkKey, run_number: u32) -> bool {
     let mut taken = false;
     core().with_untracked(|core| {
         queues().update(|queues| {
@@ -825,7 +819,6 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
         view: resumed_view,
     } = launch;
     let issue_number = request.issue_number;
-    let issue_key = request.issue_key.clone();
     let held_workflow = request.workflow.clone();
     let held_inputs = request.inputs.clone();
     let resume = request.resume.clone();
@@ -1170,7 +1163,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                 let mut finished_issue_cleanup = None;
                 // A run that ended, rather than being held, starts the next queued issue that can
                 // start (BRUK-141), passing over its own.
-                let mut start_next_after: Option<Option<u32>> = None;
+                let mut start_next_after: Option<Option<WorkKey>> = None;
                 if matches!(event, RunnerEvent::RunFinished { .. }) {
                     // A run's end changes many domains at once: its record, the work queue, the
                     // Dashboard, the Inbox.
@@ -1318,14 +1311,20 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         );
 
                         s.secrets.flush_secret_resolver_updates(s.core);
+                        let queue_item = runner_registry()
+                            .lock()
+                            .ok()
+                            .and_then(|mut reg| reg.queue_items.remove(&run_id))
+                            .map(|item| item.work_key);
                         // A held run is still working on its issue.
-                        if let Some(issue_no) = issue_number.filter(|_| held.is_none()) {
+                        if let Some(key) = queue_item.as_ref().filter(|_| held.is_none()) {
                             if status == RunExecutionState::Failed
                                 && let Some(ref prob) = preflight_secret_problem
                             {
                                 let reason = prob.title();
                                 let queue = s.queues.ensure_queue_mut(s.core, &proj_name);
-                                queue.hold_item_for_setup(issue_no, &reason);
+                                queue.hold_item_for_setup(key, &reason);
+                                let issue = queue.work_reference(key);
                                 s.queues.persist_work_queue_by_name(s.core, &proj_name);
                                 let resume_problem = SecretProblem {
                                     project_id: Some(project_id),
@@ -1342,10 +1341,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     McpProblemContext {
                                         project_name: &proj_name,
                                         context_label: wf_name.clone(),
-                                        where_label: format!(
-                                            "Issue {}",
-                                            issue_reference(issue_no, issue_key.as_deref())
-                                        ),
+                                        where_label: format!("Issue {issue}"),
                                         run_number,
                                         provider: default_provider(),
                                     },
@@ -1354,32 +1350,27 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             } else if !runner_registry().lock().is_ok_and(|reg| {
                                 reg.queue_items.iter().any(|(other, item)| {
                                     *other != run_id
-                                        && item.is(s.core.db.as_ref(), &proj_name, issue_no)
+                                        && item.is(s.core.db.as_ref(), &proj_name, key)
                                 })
                             }) {
                                 // A run of the issue started since this one was stopped has the
                                 // label now.
-                                finished_issue_cleanup = Some(issue_no);
+                                finished_issue_cleanup = Some(key.clone());
                             }
                         }
-                        let queue_item = runner_registry()
-                            .lock()
-                            .ok()
-                            .and_then(|mut reg| reg.queue_items.remove(&run_id))
-                            .map(|item| (item.project_name, item.issue));
                         // A held run's item stays in progress (`hold_run` says it's held).
                         if held.is_none()
-                            && let Some((queue_project, item_no)) = queue_item
+                            && let Some(key) = &queue_item
                         {
                             let outcome = match status {
                                 RunExecutionState::Succeeded => QueueRunOutcome::Succeeded,
                                 RunExecutionState::Stopped => QueueRunOutcome::Stopped,
                                 _ => QueueRunOutcome::Failed,
                             };
-                            if s.queues.ensure_queue_mut(s.core, &queue_project)
-                                .finish_item_run(item_no, run_number, outcome)
+                            if s.queues.ensure_queue_mut(s.core, &proj_name)
+                                .finish_item_run(key, run_number, outcome)
                             {
-                                s.queues.persist_work_queue_by_name(s.core, &queue_project);
+                                s.queues.persist_work_queue_by_name(s.core, &proj_name);
                             }
                         }
                         s.shell.status_message = Some(summary.clone());
@@ -1415,7 +1406,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             // A run Bruk stopped as it quits starts nothing, and neither does one
                             // that turned automatic starting off.
                             None if record_is_ours && auto_start_off.is_none() => {
-                                start_next_after = Some(issue_number);
+                                start_next_after = Some(queue_item);
                             }
                             None => {}
                         }
@@ -1431,15 +1422,15 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                     });
                 }
 
-                if let Some(issue_no) = finished_issue_cleanup {
-                    spawn_working_label_update(&proj_name, issue_no, false);
+                if let Some(key) = &finished_issue_cleanup {
+                    spawn_working_label_update(&proj_name, key, false);
                 }
                 if let Some(passing_over) = start_next_after {
                     // Started once the run's end has landed, outside the burst it came in.
                     let project = proj_name.clone();
                     Owner::detached().run(|| {
                         spawn(async move {
-                            start_matching_work(&project, passing_over);
+                            start_matching_work(&project, passing_over.as_ref());
                         });
                     });
                 }

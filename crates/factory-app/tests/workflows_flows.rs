@@ -9,6 +9,65 @@ use tempfile::TempDir;
 use common::*;
 
 #[test]
+fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
+    use factory_github::{ProjectWorkQueue, QueueRunOutcome, WorkQueueStage};
+    use factory_module_api::issues::{Issue, IssueList};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("app");
+    std::fs::create_dir_all(&repo).unwrap();
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("app", repo, "main", "").unwrap();
+    let mut queue = ProjectWorkQueue::empty("app");
+    queue.trusted_authors_only = false;
+    queue.update_intake_rules(vec![], vec![], "Fix issue".to_owned());
+    let github = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 12);
+    let plan = WorkKey::new(ProjectSourceId::new("itsaplan"), WorkKind::Issue, 12);
+    for (key, issue) in [
+        (&github, Issue::new(12, "Bug", "")),
+        (&plan, Issue::new(12, "Request", "").with_key("MKT-12")),
+    ] {
+        queue.apply_issue_list(
+            &key.source_id,
+            key.kind,
+            "Tracker",
+            &IssueList::new("acme/app", vec![issue]),
+        );
+    }
+    let first = queue.start_issue(&github).unwrap();
+    let second = queue.start_issue(&plan).unwrap();
+    assert!(queue.finish_item_run(&plan, second, QueueRunOutcome::Succeeded));
+    assert_eq!(
+        queue.work_item(&github).unwrap().stage,
+        WorkQueueStage::InProgress
+    );
+    assert!(queue.finish_item_run(&github, first, QueueRunOutcome::Succeeded));
+    db.save_project_work_queue(project.id, &queue).unwrap();
+
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press("id:wq-card-itsaplan-issue-12").unwrap();
+    app.wait_for("acme/app MKT-12").unwrap();
+    app.press("id:wq-inspector-requeue").unwrap();
+    app.wait_for("Re-queued issue MKT-12").unwrap();
+    app.press("role:button[List]").unwrap();
+    app.press("id:wq-list-row-github-issue-12").unwrap();
+    app.wait_for("acme/app #12").unwrap();
+    app.wait_for("id:wq-inspector-requeue").unwrap();
+    let saved = db.load_project_work_queue(project.id).unwrap().unwrap();
+    assert_eq!(
+        saved.work_item(&github).unwrap().stage,
+        WorkQueueStage::DoneThisWeek
+    );
+    assert_eq!(
+        saved.work_item(&plan).unwrap().stage,
+        WorkQueueStage::ReadyForAgents
+    );
+}
+
+#[test]
 fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -69,7 +128,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     assert!(app.screen().shows("3 of 2 busy · 2 waiting"));
 
     // Select #318 via Review button and approve its review gate.
-    app.press("id:wq-card-review-318").unwrap();
+    app.press("id:wq-card-review-github-issue-318").unwrap();
     app.wait_for("acme/api-gateway #318").unwrap();
     app.press("id:wq-inspector-approve").unwrap();
     app.wait_for("Approved review gate for #318 — PR merged")
@@ -77,15 +136,15 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
 
     // Toggle to List view and back to Board view.
     app.press("role:button[List]").unwrap();
-    app.wait_for("id:wq-list-row-334").unwrap();
+    app.wait_for("id:wq-list-row-github-issue-334").unwrap();
     app.press("role:button[Board]").unwrap();
-    app.wait_for("id:wq-card-334").unwrap();
+    app.wait_for("id:wq-card-github-issue-334").unwrap();
 
     // Expand unmatched issues and queue #338.
     app.press("id:wq-unmatched-toggle").unwrap();
     app.wait_for("Evaluate Envoy vs custom Rust ingress proxy")
         .unwrap();
-    app.press("id:wq-queue-unmatched-338").unwrap();
+    app.press("id:wq-queue-unmatched-github-issue-338").unwrap();
     app.wait_for("8 open issues don't match the intake rules")
         .unwrap();
 
@@ -1971,11 +2030,11 @@ exit 0
         .unwrap();
         // Nothing runs, so #102 has no run number (the list shows items in Needs setup too).
         app.press("role:button[List]").unwrap();
-        app.wait_for("id:wq-list-row-102").unwrap();
+        app.wait_for("id:wq-list-row-github-issue-102").unwrap();
         assert!(app.screen().shows("Triage new issues"));
         assert!(!app.screen().shows("Triage new issues · run #2"));
         app.press("role:button[Board]").unwrap();
-        app.wait_for("id:wq-card-101").unwrap();
+        app.wait_for("id:wq-card-github-issue-101").unwrap();
 
         // #101's run has ended, so a background job takes the working label off it through `gh`.
         // Wait for it while the app is still open: closing the app first can leave it undone.
@@ -2798,11 +2857,20 @@ mod its_a_plan {
         // The open issues wait in the Work Queue, and MKT-11, completed yesterday, shows in Done,
         // each named as It's a Plan names it (BRUK-196).
         app.press("id:sidebar-work-queue-1").unwrap();
-        app.wait_for_within("id:wq-card-12", WAIT).unwrap();
-        assert!(app.screen().matches("id:wq-card-14").unwrap());
+        app.wait_for_within("id:wq-card-itsaplan-issue-12", WAIT)
+            .unwrap();
+        assert!(
+            app.screen()
+                .matches("id:wq-card-itsaplan-issue-14")
+                .unwrap()
+        );
         assert!(app.screen().shows("Issue 12"));
         assert!(app.screen().shows("Issue 14"));
-        assert!(app.screen().matches("id:wq-card-11").unwrap());
+        assert!(
+            app.screen()
+                .matches("id:wq-card-itsaplan-issue-11")
+                .unwrap()
+        );
         for key in ["MKT-11", "MKT-12", "MKT-14"] {
             assert!(app.screen().shows(key), "{key}");
         }
@@ -2816,7 +2884,7 @@ mod its_a_plan {
         );
         // What Bruk will do to a waiting issue leaves out linking a pull request.
         assert!(app.screen().shows("It's a Plan \u{b7} 2"));
-        app.press("id:wq-card-12").unwrap();
+        app.press("id:wq-card-itsaplan-issue-12").unwrap();
         app.wait_for_within("Bruk will update the issue", WAIT)
             .unwrap();
         assert!(app.screen().shows("acme.MKT MKT-12"));
@@ -3243,11 +3311,11 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("ledger-api · GitHub Issues · acme/ledger-api")
         .unwrap();
-    app.wait_for("id:wq-card-203-waits").unwrap();
+    app.wait_for("id:wq-card-github-issue-203-waits").unwrap();
     assert!(app.screen().shows("Can't take issues \u{b7} waiting"));
 
     // #201's run starts and keeps going.
-    app.press("id:wq-card-201").unwrap();
+    app.press("id:wq-card-github-issue-201").unwrap();
     app.press("id:wq-inspector-start-now").unwrap();
     app.wait_for("Fix issue · run #1").unwrap();
     wait_until(&mut app, "Fix issue's step to start", || started.exists());
@@ -3258,9 +3326,9 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     app.wait_for("id:ps-workflow-switch-fix-issue").unwrap();
     app.press("id:ps-workflow-switch-fix-issue").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-202-waits").unwrap();
+    app.wait_for("id:wq-card-github-issue-202-waits").unwrap();
     assert!(app.screen().shows("Off \u{b7} waiting"));
-    app.press("id:wq-card-202").unwrap();
+    app.press("id:wq-card-github-issue-202").unwrap();
     let switched_off = "'Fix issue' is switched off. Switch it on in Project Settings \u{203a} Workflows to run it.";
     app.wait_for("id:wq-inspector-waits-banner").unwrap();
     assert!(app.screen().shows(switched_off));
@@ -3316,10 +3384,13 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     app.wait_for("id:ps-workflow-switch-fix-issue").unwrap();
     app.press("id:ps-workflow-switch-fix-issue").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-202").unwrap();
-    app.press("id:wq-card-202").unwrap();
-    app.wait_for_gone("id:wq-card-202-waits", std::time::Duration::from_secs(10))
-        .unwrap();
+    app.wait_for("id:wq-card-github-issue-202").unwrap();
+    app.press("id:wq-card-github-issue-202").unwrap();
+    app.wait_for_gone(
+        "id:wq-card-github-issue-202-waits",
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
     assert!(app.screen().enabled("id:wq-inspector-start-now").unwrap());
 }
 
@@ -3361,8 +3432,8 @@ fn a_long_blocked_by_message_wraps_inside_the_work_queue_inspector() {
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("wrap-api · GitHub Issues · acme/wrap-api")
         .unwrap();
-    app.wait_for("id:wq-card-501").unwrap();
-    app.press("id:wq-card-501").unwrap();
+    app.wait_for("id:wq-card-github-issue-501").unwrap();
+    app.press("id:wq-card-github-issue-501").unwrap();
     app.press("id:wq-inspector-start-now").unwrap();
     let message = "Needs setup: Could not resolve workflow 'Triage' for 'wrap-api'";
     let in_inspector = |selector: &str| format!("id:wq-inspector-panel >> {selector}");
@@ -3449,8 +3520,8 @@ fn an_issues_description_shows_as_markdown_in_the_work_queue_inspector() {
 
     let mut app = start_with_db_and_path_env(db_path, bin_dir.as_os_str().to_owned());
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-701").unwrap();
-    app.press("id:wq-card-701").unwrap();
+    app.wait_for("id:wq-card-github-issue-701").unwrap();
+    app.press("id:wq-card-github-issue-701").unwrap();
     let in_inspector = |selector: &str| format!("id:wq-inspector-panel >> {selector}");
     let paragraph = "Retry once on a transient 503 before answering 502, as the retry guide says, \
                      so callers see fewer of the failures that go away by themselves.";
@@ -3526,7 +3597,7 @@ fn an_issues_description_shows_as_markdown_in_the_work_queue_inspector() {
     .unwrap();
 
     // A plain-text description keeps its lines, in the inspector's own text.
-    app.press("id:wq-card-702").unwrap();
+    app.press("id:wq-card-github-issue-702").unwrap();
     app.wait_for(&in_inspector(&format!("text:{plain}")))
         .unwrap();
     let plain_style = app
@@ -3652,39 +3723,39 @@ fn long_labels_workflow_names_and_statuses_stay_inside_their_board_cards() {
     save_queue_with_long_values(&db_path, "long-board", &repo_dir);
     let mut app = start_with_db(db_path);
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-1").unwrap();
+    app.wait_for("id:wq-card-github-issue-1").unwrap();
     let layout = Layout::of(app.screen());
 
     // #1: its label's pill shrinks beside the reference, which stays whole, and its workflow
     // name is cut at the card's edge.
-    let card = "id:wq-issue-card-1";
+    let card = "id:wq-issue-card-github-issue-1";
     let (label, workflow) = (
-        format!("id:wq-card-1 >> text:{LONG_LABEL}"),
-        format!("id:wq-card-1 >> text:{LONG_WORKFLOW}"),
+        format!("id:wq-card-github-issue-1 >> text:{LONG_LABEL}"),
+        format!("id:wq-card-github-issue-1 >> text:{LONG_WORKFLOW}"),
     );
     for long in [&label, &workflow] {
         layout.assert_inside(long, card);
         layout.assert_truncated(long, EllipsizeMode::Tail);
     }
-    layout.assert_one_line("id:wq-card-1 >> text:#1");
-    assert!(layout.edges("id:wq-card-1 >> text:#1").right < layout.edges(&label).left);
+    layout.assert_one_line("id:wq-card-github-issue-1 >> text:#1");
+    assert!(layout.edges("id:wq-card-github-issue-1 >> text:#1").right < layout.edges(&label).left);
     // Its short status keeps to one line beside Start Now, which is whole.
-    layout.assert_inside("id:wq-card-start-1", card);
-    layout.assert_one_line("id:wq-card-start-1 >> text:Start Now");
+    layout.assert_inside("id:wq-card-start-github-issue-1", card);
+    layout.assert_one_line("id:wq-card-start-github-issue-1 >> text:Start Now");
     layout.assert_one_line(&format!("{card} >> text:Next in queue"));
 
     // #3: its long status is cut before Review, which is whole.
-    let card = "id:wq-issue-card-3";
+    let card = "id:wq-issue-card-github-issue-3";
     let status = format!("{card} >> text:{LONG_REVIEW_STATUS}");
     layout.assert_inside(&status, card);
     layout.assert_truncated(&status, EllipsizeMode::Tail);
-    layout.assert_inside("id:wq-card-review-3", card);
-    layout.assert_one_line("id:wq-card-review-3 >> text:Review");
+    layout.assert_inside("id:wq-card-review-github-issue-3", card);
+    layout.assert_one_line("id:wq-card-review-github-issue-3 >> text:Review");
     assert!(
-        layout.edges(&status).right <= layout.edges("id:wq-card-review-3").left,
+        layout.edges(&status).right <= layout.edges("id:wq-card-review-github-issue-3").left,
         "{:?} {:?}",
         layout.edges(&status),
-        layout.edges("id:wq-card-review-3")
+        layout.edges("id:wq-card-review-github-issue-3")
     );
 }
 
@@ -3705,14 +3776,14 @@ fn a_long_workflow_name_and_needs_setup_reason_stay_inside_their_list_columns() 
     save_queue_with_long_values(&db_path, "long-list", &repo_dir);
     let mut app = start_with_db(db_path);
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-1").unwrap();
+    app.wait_for("id:wq-card-github-issue-1").unwrap();
     app.press("role:button[List]").unwrap();
-    app.wait_for("id:wq-list-row-2").unwrap();
+    app.wait_for("id:wq-list-row-github-issue-2").unwrap();
 
     let (row, workflow_column, status_column) = (
-        "id:wq-list-row-2",
-        "id:wq-list-row-2-workflow",
-        "id:wq-list-row-2-status",
+        "id:wq-list-row-github-issue-2",
+        "id:wq-list-row-github-issue-2-workflow",
+        "id:wq-list-row-github-issue-2-status",
     );
     let workflow = format!("{workflow_column} >> text:{LONG_WORKFLOW}");
     let status = format!("{status_column} >> text:{LONG_NEEDS_SETUP}");
@@ -3731,14 +3802,14 @@ fn a_long_workflow_name_and_needs_setup_reason_stay_inside_their_list_columns() 
     // beside Start Now.
     assert_eq!(layout.edges(workflow_column).width(), 170.0);
     assert_eq!(layout.edges(status_column).width(), 180.0);
-    layout.assert_one_line("id:wq-list-row-1-status >> text:Next in queue");
+    layout.assert_one_line("id:wq-list-row-github-issue-1-status >> text:Next in queue");
 
     // In a narrow window the columns are narrower, and the title keeps its least width.
     app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
     let layout = Layout::of(app.screen());
     check(&layout);
     assert!(layout.edges(status_column).width() < 180.0);
-    let title = layout.edges("id:wq-list-row-2 >> text:Issue 2");
+    let title = layout.edges("id:wq-list-row-github-issue-2 >> text:Issue 2");
     assert!(title.width() >= 120.0, "{title:?}");
 }
 
@@ -3755,11 +3826,16 @@ fn an_unmatched_issues_many_labels_stay_clear_of_its_queue_button() {
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("id:wq-unmatched-toggle").unwrap();
     app.press("id:wq-unmatched-toggle").unwrap();
-    app.wait_for("id:wq-queue-unmatched-4").unwrap();
+    app.wait_for("id:wq-queue-unmatched-github-issue-4")
+        .unwrap();
     let layout = Layout::of(app.screen());
 
-    let (row, queue) = ("id:wq-unmatched-4", "id:wq-queue-unmatched-4");
-    let labels = FOUR_LABELS.map(|label| format!("id:wq-unmatched-labels-4 >> text:{label}"));
+    let (row, queue) = (
+        "id:wq-unmatched-github-issue-4",
+        "id:wq-queue-unmatched-github-issue-4",
+    );
+    let labels =
+        FOUR_LABELS.map(|label| format!("id:wq-unmatched-labels-github-issue-4 >> text:{label}"));
     let reason = format!("{row} >> text:Missing label agent-ready");
     for part in labels.iter().chain([&reason]) {
         layout.assert_inside(part, row);
@@ -3789,8 +3865,8 @@ fn a_long_workflow_name_wraps_beside_its_check_in_the_inspectors_picker() {
     save_queue_with_long_values(&db_path, "long-picker", &repo_dir);
     let mut app = start_with_db(db_path);
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-1").unwrap();
-    app.press("id:wq-card-1").unwrap();
+    app.wait_for("id:wq-card-github-issue-1").unwrap();
+    app.press("id:wq-card-github-issue-1").unwrap();
     app.press("id:wq-inspector-use-another-workflow").unwrap();
     app.wait_for("Assign workflow").unwrap();
     let layout = Layout::of(app.screen());
@@ -4484,7 +4560,15 @@ fn projects_whose_issues_have_synced_check_for_new_ones_at_launch_without_being_
         db.load_project_work_queue(ids[1])
             .ok()
             .flatten()
-            .is_some_and(|queue| queue.item(401).is_some())
+            .is_some_and(|queue| {
+                queue
+                    .work_item(&factory_types::WorkKey::new(
+                        factory_types::ProjectSourceId::new("github"),
+                        factory_types::WorkKind::Issue,
+                        401,
+                    ))
+                    .is_some()
+            })
     });
     app.wait_until_idle().unwrap();
     assert!(!searched("launch-gamma"));
@@ -4560,8 +4644,8 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("relay-api · GitHub Issues · acme/relay-api")
         .unwrap();
-    app.wait_for("id:wq-card-302").unwrap();
-    app.press("id:wq-card-302").unwrap();
+    app.wait_for("id:wq-card-github-issue-302").unwrap();
+    app.press("id:wq-card-github-issue-302").unwrap();
     app.wait_for("When a run finishes").unwrap();
     assert!(!started(302));
 
@@ -4576,8 +4660,8 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
     app.wait_for("id:ps-auto-start-checkbox").unwrap();
     app.press("id:ps-auto-start-checkbox").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-303").unwrap();
-    app.press("id:wq-card-303").unwrap();
+    app.wait_for("id:wq-card-github-issue-303").unwrap();
+    app.press("id:wq-card-github-issue-303").unwrap();
     app.wait_for("When you press Start Now").unwrap();
     release(302);
     app.wait_for_within("Run #2 succeeded", std::time::Duration::from_secs(30))
@@ -4590,8 +4674,8 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
     app.wait_for("id:ps-auto-start-checkbox").unwrap();
     app.press("id:ps-auto-start-checkbox").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-303").unwrap();
-    app.press("id:wq-card-303").unwrap();
+    app.wait_for("id:wq-card-github-issue-303").unwrap();
+    app.press("id:wq-card-github-issue-303").unwrap();
     app.wait_until(
         "#303 to start at the next check",
         std::time::Duration::from_secs(5),
@@ -4714,7 +4798,7 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
     // Started by hand, #313 fails, the first in a row, so #314 starts. Its failure turns automatic
     // starting off again.
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-313").unwrap();
+    app.wait_for("id:wq-card-github-issue-313").unwrap();
     app.press_key("alt+mod+enter").unwrap();
     wait_until(&mut app, "#314's run to start", || started(314));
     wait_until(&mut app, "automatic starting to turn off again", || {
@@ -4736,7 +4820,7 @@ fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_
     // Once more off, the item dismissed goes, and automatic starting stays off with nothing
     // counted, so the item isn't filed again when Bruk opens.
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("id:wq-card-315").unwrap();
+    app.wait_for("id:wq-card-github-issue-315").unwrap();
     app.press_key("alt+mod+enter").unwrap();
     wait_until(&mut app, "#316's run to start", || started(316));
     wait_until(&mut app, "automatic starting to turn off once more", || {
