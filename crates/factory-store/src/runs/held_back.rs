@@ -37,7 +37,7 @@ use crate::chats::access::{ChatLock, ChatLockAction, FrozenChat, SignInNeeded};
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::runs::spawn::{not_for_issues_message, switched_off_message, workflow_switched_off};
 use crate::state::{Core, core};
-use crate::work_queue::{Queues, queues, start_queue_item_run};
+use crate::work_queue::{Queues, queues, start_matching_work};
 use crate::workflow_editor::workflow_editors;
 use crate::workflows_overview::{Workflows, workflows};
 
@@ -532,81 +532,24 @@ pub fn watch_held_back_work() {
             })
         });
         let before = held.replace(now.clone());
-        let freed: Vec<(String, String)> = before
+        let freed: Vec<_> = before
             .into_iter()
-            .flat_map(|(project, names)| {
-                let still = now.get(&project).cloned().unwrap_or_default();
-                names
-                    .into_iter()
-                    .filter(move |name| !still.contains(name))
-                    .map(move |name| (project.clone(), name))
+            .filter_map(|(project, names)| {
+                now.get(&project)
+                    .is_none_or(|still| !names.is_subset(still))
+                    .then_some(project)
             })
             .collect();
         if freed.is_empty() {
             return;
         }
-        // Started once this has run, outside what it reads.
+        // Recheck all workflows in queue order outside the effect.
         Owner::detached().run(|| {
             spawn(async move {
-                for (project, workflow) in freed {
-                    start_freed_work(&project, &workflow);
+                for project in freed {
+                    start_matching_work(&project, None);
                 }
             });
         });
     });
-}
-
-/// Starts the issues of project `project_name`'s work queue waiting in Ready for agents for the
-/// workflow `workflow_name`, which isn't held back any more, as many as the project runs at once,
-/// when it starts matching work by itself.
-fn start_freed_work(project_name: &str, workflow_name: &str) {
-    let mut started = Vec::new();
-    batch(|| {
-        core().with_untracked(|core| {
-            project_settings().with_untracked(|settings| {
-                workflows().with_untracked(|workflows| {
-                    queues().update(|queues| {
-                        let Some(ps) = settings.project_settings.get(project_name) else {
-                            return;
-                        };
-                        if core.demo_mode || !ps.auto_start_matching_work || ps.archived {
-                            return;
-                        }
-                        if project_queue_wait(
-                            core,
-                            settings,
-                            workflows,
-                            project_name,
-                            workflow_name,
-                        )
-                        .is_some()
-                        {
-                            return;
-                        }
-                        let Some(queue) = queues.work_queues.get_mut(project_name) else {
-                            return;
-                        };
-                        while queue.busy_slots() < ps.max_concurrent_runs as usize {
-                            match queue
-                                .start_next_queued_where(|item| item.workflow_name == workflow_name)
-                            {
-                                Ok((issue, _)) => started.push(issue),
-                                Err(_) => break,
-                            }
-                        }
-                        if !started.is_empty() {
-                            queues.persist_work_queue_by_name(core, project_name);
-                        }
-                    })
-                })
-            })
-        })
-    });
-    log::info!(
-        target: "bruk::work_queue",
-        "work_queue.held_back.freed project={project_name:?} workflow={workflow_name:?} started={started:?}"
-    );
-    for issue in started {
-        start_queue_item_run(project_name, &issue, false);
-    }
 }

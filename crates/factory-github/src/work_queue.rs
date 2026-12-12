@@ -218,6 +218,10 @@ pub struct ProjectWorkQueue {
     #[serde(default)]
     issue_labels: BTreeMap<WorkKey, Vec<String>>,
     issue_snapshots: BTreeMap<WorkKey, Issue>,
+    /// Keys returned by the latest check of each source. Older snapshots stay
+    /// visible during a sync or lookup failure, but cannot start automatically.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    verified_work: BTreeSet<WorkKey>,
     #[serde(default)]
     unmatched_details: BTreeMap<WorkKey, (String, String)>,
     #[serde(default)]
@@ -337,6 +341,7 @@ impl ProjectWorkQueue {
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
+            verified_work: BTreeSet::new(),
             source_rules: BTreeMap::new(),
         }
     }
@@ -588,6 +593,7 @@ impl ProjectWorkQueue {
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
+            verified_work: BTreeSet::new(),
             source_rules: BTreeMap::new(),
             sync_backlog: vec![
                 WorkQueueItem {
@@ -727,6 +733,7 @@ impl ProjectWorkQueue {
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
+            verified_work: BTreeSet::new(),
             source_rules: BTreeMap::new(),
         }
     }
@@ -823,6 +830,7 @@ impl ProjectWorkQueue {
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
+            verified_work: BTreeSet::new(),
             source_rules: BTreeMap::new(),
         }
     }
@@ -885,6 +893,7 @@ impl ProjectWorkQueue {
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
+            verified_work: BTreeSet::new(),
             source_rules: BTreeMap::new(),
         }
     }
@@ -1128,6 +1137,34 @@ impl ProjectWorkQueue {
         "issue".to_owned()
     }
 
+    /// Reserve the source for a fresh check before any other worker can
+    /// finish and start work from this project.
+    pub fn begin_source_sync(&mut self, source: &ProjectSourceId) -> BTreeSet<WorkKey> {
+        self.verified_work.retain(|key| &key.source_id != source);
+        self.tracked_keys(source)
+    }
+
+    /// Manual queueing can bypass the trust check and preserve an old
+    /// assignment. Check the current snapshot and intake before an automatic start.
+    pub fn automatic_start_allowed(&self, item: &WorkQueueItem) -> bool {
+        let key = &item.work_key;
+        item.stage == WorkQueueStage::ReadyForAgents
+            && item.workflow_name != "Unassigned"
+            && self.verified_work.contains(key)
+            && item
+                .intake_id
+                .and_then(|id| self.intakes.get(id))
+                .is_some_and(|row| {
+                    row.enabled
+                        && !row.suspended
+                        && row.source_id == key.source_id
+                        && row.kind == key.kind
+                })
+            && self.snapshot(key).is_some_and(|issue| {
+                !issue.is_completed() && self.author_failure(key, issue).is_none()
+            })
+    }
+
     /// Include work outside discovery windows, even completed items that may reopen.
     pub fn tracked_keys(&self, source: &ProjectSourceId) -> BTreeSet<WorkKey> {
         self.issue_snapshots
@@ -1225,6 +1262,9 @@ impl ProjectWorkQueue {
         issues: &[Issue],
         matches: &ProviderMatches,
     ) -> IntakeDiff {
+        self.verified_work.retain(|key| !scope.contains(key));
+        self.verified_work
+            .extend(issues.iter().map(|issue| scope.key(issue.number)));
         let label = source_label.trim();
         if !label.is_empty() {
             self.repo_slug = label.to_owned();
@@ -1460,6 +1500,8 @@ impl ProjectWorkQueue {
                     .map(|issue| issue.work_key.clone()),
             )
             .collect();
+        self.verified_work
+            .retain(|key| !scope.contains(key) || in_sight.contains(key));
         self.issue_labels
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.issue_snapshots
@@ -3322,7 +3364,11 @@ mod tests {
             assert!(queue.finish_item_run(&key, run, QueueRunOutcome::Succeeded));
         }
 
-        let expected = queue.clone();
+        // An empty page invalidates only this pair's verification evidence.
+        let mut expected = queue.clone();
+        expected
+            .verified_work
+            .retain(|key| key.source_id != repo || key.kind != WorkKind::Issue);
         let diff =
             queue.apply_issue_list(&repo, WorkKind::Issue, "Tracker", &snapshot(vec![], true));
         assert_eq!((diff.ready_count, diff.unmatched_count), (1, 1));

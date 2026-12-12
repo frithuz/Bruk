@@ -16,7 +16,7 @@ use nsh_core::prelude::*;
 
 use crate::inbox::inbox;
 use crate::inbox::setup::close_notifications;
-use crate::project_settings::project_settings;
+use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::runs::held_back::{QueueWait, queue_wait_untracked, waiting_queue_workflows};
 use crate::runs::registry::runner_registry;
 use crate::runs::spawn::{RunInputs, spawn_real_workflow_run};
@@ -43,6 +43,29 @@ pub(crate) fn queues() -> Signal<Queues> {
 }
 
 impl Queues {
+    /// Reserve slots in the live project queue on the UI thread. Concurrent
+    /// source callbacks observe these reservations before launching any runs.
+    fn reserve_matching_work(
+        &mut self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+        project_name: &str,
+        passing_over: Option<&WorkKey>,
+    ) -> Vec<WorkKey> {
+        let Some(project) = settings.project_settings.get(project_name) else {
+            return Vec::new();
+        };
+        if core.demo_mode || !project.starts_matching_work_automatically() {
+            return Vec::new();
+        }
+        let Some(queue) = self.work_queues.get_mut(project_name) else {
+            return Vec::new();
+        };
+        let waiting = workflows()
+            .with_untracked(|workflows| waiting_queue_workflows(core, settings, workflows, queue));
+        take_matching_work(queue, project, &waiting, passing_over)
+    }
+
     pub(crate) fn ensure_queue_mut(
         &mut self,
         core: &Core,
@@ -368,62 +391,48 @@ pub(crate) fn take_matching_work(
     waiting: &BTreeMap<String, QueueWait>,
     passing_over: Option<&WorkKey>,
 ) -> Vec<WorkKey> {
-    take_matching_work_where(queue, settings, waiting, |key| Some(key) != passing_over)
-}
-
-fn take_matching_work_where(
-    queue: &mut ProjectWorkQueue,
-    settings: &ProjectSettings,
-    waiting: &BTreeMap<String, QueueWait>,
-    eligible: impl Fn(&WorkKey) -> bool,
-) -> Vec<WorkKey> {
-    let mut started = Vec::new();
-    if !settings.auto_start_matching_work || settings.archived {
-        return started;
+    if !settings.starts_matching_work_automatically() {
+        return Vec::new();
     }
-    while queue.busy_slots() < settings.max_concurrent_runs as usize {
-        match queue.start_next_queued_where(|item| {
-            eligible(&item.work_key) && !waiting.contains_key(&item.workflow_name)
-        }) {
-            Ok((issue, _)) => started.push(issue),
-            Err(_) => break,
-        }
-    }
-    started
+    let slots = (settings.max_concurrent_runs as usize).saturating_sub(queue.busy_slots());
+    let candidates: Vec<_> = queue
+        .items
+        .iter()
+        .filter(|item| {
+            Some(&item.work_key) != passing_over
+                && !waiting.contains_key(&item.workflow_name)
+                && queue.automatic_start_allowed(item)
+        })
+        .take(slots)
+        .map(|item| item.work_key.clone())
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|key| queue.start_issue(key).is_ok())
+        .collect()
 }
 
 /// Starts project `project_name`'s queued issues that can start, as many as it runs at once, when
-/// it starts matching work by itself: after one of its runs ended (BRUK-141), finished, failed or
-/// stopped. `passing_over` is that run's issue, which a stop put back in Ready for agents.
+/// a run ends or a workflow becomes available. A stopped run's issue stays in Ready for
+/// agents during this pass (`passing_over`).
 pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<&WorkKey>) {
-    let taken = core().with_untracked(|core| {
-        project_settings().with_untracked(|settings| {
-            workflows().with_untracked(|workflows| {
-                queues().with_untracked(|queues| {
-                    if core.demo_mode {
-                        return None;
-                    }
-                    let project = settings.project_settings.get(project_name)?;
-                    let mut queue = queues.work_queues.get(project_name)?.clone();
-                    let waiting = waiting_queue_workflows(core, settings, workflows, &queue);
-                    let started = take_matching_work(&mut queue, project, &waiting, passing_over);
-                    (!started.is_empty()).then_some((queue, started))
-                })
-            })
-        })
-    });
-    let Some((queue, started)) = taken else {
-        return;
-    };
+    let mut started = Vec::new();
     core().with_untracked(|core| {
-        queues().update(|queues| {
-            queues.work_queues.insert(project_name.to_owned(), queue);
-            queues.persist_work_queue_by_name(core, project_name);
-        })
+        project_settings().with_untracked(|settings| {
+            queues().update(|queues| {
+                started = queues.reserve_matching_work(core, settings, project_name, passing_over);
+                if !started.is_empty() {
+                    queues.persist_work_queue_by_name(core, project_name);
+                }
+            });
+        });
     });
+    if started.is_empty() {
+        return;
+    }
     log::info!(
         target: "bruk::work_queue",
-        "work_queue.run_ended.started project={project_name:?} passed_over={passing_over:?} started={started:?}"
+        "work_queue.started project={project_name:?} passed_over={passing_over:?} started={started:?}"
     );
     for issue in started {
         start_queue_item_run(project_name, &issue, false);

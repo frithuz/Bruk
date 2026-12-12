@@ -18,12 +18,10 @@ use crate::host::module_host_slot;
 use crate::issue_sources::{host_error, issue_project, issue_source_unavailable, run_issue_source};
 use crate::jobs::{flatten_worker_result, run_in_background};
 use crate::project_settings::{apply_project_settings_to_queue, project_settings};
-use crate::runs::held_back::waiting_queue_workflows;
 use crate::shell::shell;
 use crate::state::core;
 use crate::work_queue::checks::note_sync_ended;
-use crate::work_queue::{queues, start_queue_item_run, take_matching_work_where};
-use crate::workflows_overview::workflows;
+use crate::work_queue::{queues, start_queue_item_run};
 
 /// Waits for the module host in `slot`, then runs `work` with it: the answer, or why there is no
 /// host. For a worker thread, which takes this Bruk's slot from the UI thread.
@@ -37,29 +35,58 @@ fn with_host<T>(
     work(&host).map_err(|err| host_error(&err))
 }
 
+struct WorkingLabelUpdate {
+    source: factory_runner::RunIssueSource,
+    target: WorkTarget,
+    add_labels: Vec<String>,
+    remove_labels: Vec<String>,
+}
+
+fn working_label_update(
+    core: &crate::state::Core,
+    settings: &factory_config::ProjectSettings,
+    key: &WorkKey,
+    add: bool,
+) -> Option<WorkingLabelUpdate> {
+    let source = &settings.sources.get(&key.source_id)?.settings;
+    if core.demo_mode || !source.connected || !source.add_working_label {
+        return None;
+    }
+    let label = vec![AGENT_WORKING_LABEL.to_owned()];
+    let (add_labels, remove_labels) = if add {
+        (label, Vec::new())
+    } else {
+        (Vec::new(), label)
+    };
+    Some(WorkingLabelUpdate {
+        source: run_issue_source(core, settings, key)?,
+        target: key.target(),
+        add_labels,
+        remove_labels,
+    })
+}
+
 /// Adds the working label to issue `key` of project `project_name`, or removes it,
 /// through the project's issue source, when the project asks for the label. The project is the
 /// run's or the item's own, not whichever project is selected.
 pub(crate) fn spawn_working_label_update(project_name: &str, key: &WorkKey, add: bool) {
     let job = core().with_untracked(|core| {
         project_settings().with_untracked(|settings_state| {
-            if core.demo_mode {
-                return None;
-            }
             let settings = settings_state.project_settings.get(project_name)?;
-            let source = &settings.sources.get(&key.source_id)?.settings;
-            if !source.connected || !source.add_working_label {
-                return None;
-            }
-            run_issue_source(core, settings, key)
+            working_label_update(core, settings, key, add)
         })
     });
 
-    let Some(source) = job else {
+    let Some(WorkingLabelUpdate {
+        source,
+        target,
+        add_labels,
+        remove_labels,
+    }) = job
+    else {
         return;
     };
     let work_key = key.clone();
-    let target = key.target();
     let issue = queues().with_untracked(|queues| {
         queues.work_queues.get(project_name).map_or_else(
             || format!("#{}", key.number),
@@ -71,12 +98,6 @@ pub(crate) fn spawn_working_label_update(project_name: &str, key: &WorkKey, add:
     run_in_background(
         "updating an issue's working label",
         move || {
-            let label = vec![AGENT_WORKING_LABEL.to_owned()];
-            let (add_labels, remove_labels) = if add {
-                (label, Vec::new())
-            } else {
-                (Vec::new(), label)
-            };
             with_host(&slot, |host| {
                 host.update_issue_labels(
                     &source.id,
@@ -384,8 +405,8 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                             }
                         }
 
-                        let known = queues.work_queues.get(project_name)
-                            .map(|queue| queue.tracked_keys(&key.source))
+                        let known = queues.work_queues.get_mut(project_name)
+                            .map(|queue| queue.begin_source_sync(&key.source))
                             .unwrap_or_default();
                         background_job = Some(SyncJob {
                             known,
@@ -447,7 +468,6 @@ impl Listing {
 
 struct SyncOutcome {
     updated: bool,
-    verified: BTreeSet<WorkKey>,
     result: Result<String, String>,
 }
 
@@ -460,7 +480,6 @@ fn apply_listings<'a>(
     source_name: &str,
     queue: impl FnOnce() -> &'a mut factory_github::ProjectWorkQueue,
 ) -> Option<SyncOutcome> {
-    let mut verified = BTreeSet::new();
     let current = Listing::for_source(&settings.intakes, source_id);
     let mut errors = Vec::new();
     let mut summaries = Vec::new();
@@ -475,7 +494,6 @@ fn apply_listings<'a>(
                 .apply_verification_success(now);
             return Some(SyncOutcome {
                 updated: false,
-                verified,
                 result: Ok(format!("Verified {source_name}")),
             });
         }
@@ -496,12 +514,6 @@ fn apply_listings<'a>(
                 let queue = queue();
                 apply_project_settings_to_queue(settings, queue);
                 for (kind, list) in lists {
-                    verified.extend(
-                        list.list
-                            .issues
-                            .iter()
-                            .map(|issue| WorkKey::new(source_id.clone(), kind, issue.number)),
-                    );
                     let diff = queue.apply_intake_listing(source_id, kind, source_name, &list);
                     settings
                         .sources
@@ -520,13 +532,11 @@ fn apply_listings<'a>(
             .apply_sync_error(&message);
         return Some(SyncOutcome {
             updated: !summaries.is_empty(),
-            verified,
             result: Err(message),
         });
     }
     (!summaries.is_empty()).then(|| SyncOutcome {
         updated: true,
-        verified,
         result: Ok(summaries.join(" · ")),
     })
 }
@@ -637,7 +647,7 @@ fn launch_sync(job: SyncJob) {
                                 if !settings.sources.get(&source_id).is_some_and(|s| s.module_source_id == source) {
                                     return;
                                 }
-                                let Some(SyncOutcome { updated, verified, result }) = apply_listings(
+                                let Some(SyncOutcome { updated, result }) = apply_listings(
                                     result,
                                     settings,
                                     &source_id,
@@ -647,18 +657,13 @@ fn launch_sync(job: SyncJob) {
                                     return;
                                 };
                                 if updated {
-                                    if settings.auto_start_matching_work && !settings.archived {
-                                        let settings = settings.clone();
-                                        let queue = queues.ensure_queue_mut(core, &project_name);
-                                        let held = workflows().with_untracked(|workflows| {
-                                            waiting_queue_workflows(core, settings_state, workflows, queue)
-                                        });
-                                        // An unavailable lookup leaves the item in place, even when auto-start is on.
-                                        auto_started_issues = take_matching_work_where(queue, &settings, &held, |key| verified.contains(key));
-                                    }
+                                    auto_started_issues = queues.reserve_matching_work(core, settings_state, &project_name, None);
                                     if core.selected_project_name() == project_name {
                                         queues.sync_selected_issue_for_active_project(core);
                                     }
+                                }
+                                // Even a failed listing invalidates the previous check.
+                                if updated || result.is_err() {
                                     queues.persist_work_queue_by_name(core, &project_name);
                                 }
                                 match result {
@@ -709,16 +714,148 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn working_label_add_and_removal_follow_the_items_own_source_switch() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&path).unwrap();
+        db.register_project("web", temp.path().join("web"), "main", "")
+            .unwrap();
+        drop(db);
+        let state = state_for(&path);
+        let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
+        let repo = settings.sources.first().unwrap().id.clone();
+        let board = ProjectSourceId::new("board");
+        settings
+            .sources
+            .add(factory_config::ProjectSource::new(
+                board.clone(),
+                "itsaplan",
+            ))
+            .unwrap();
+        for repo_on in [true, false] {
+            for (id, enabled) in [(&repo, repo_on), (&board, !repo_on)] {
+                let source = settings.sources.settings_mut(id).unwrap();
+                source.connected = true;
+                source.add_working_label = enabled;
+            }
+            for (id, module, kind, enabled) in [
+                (&repo, "github", WorkKind::PullRequest, repo_on),
+                (&board, "itsaplan", WorkKind::Issue, !repo_on),
+            ] {
+                let key = WorkKey::new(id.clone(), kind, 7);
+                for add in [true, false] {
+                    let job = working_label_update(&state.core, &settings, &key, add);
+                    assert_eq!(job.is_some(), enabled);
+                    if let Some(job) = job {
+                        assert_eq!(job.source.id, module);
+                        assert_eq!(&job.source.source_id, id);
+                        assert_eq!(job.target, key.target());
+                        let (changed, untouched) = if add {
+                            (job.add_labels, job.remove_labels)
+                        } else {
+                            (job.remove_labels, job.add_labels)
+                        };
+                        assert_eq!(changed, [AGENT_WORKING_LABEL]);
+                        assert!(untouched.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_syncs_share_slots_and_skip_suspended_and_untrusted_work() {
+        use crate::work_queue::take_matching_work;
+        use factory_github::{ProjectWorkQueue, QueueRunOutcome};
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
+        settings.auto_start_matching_work = true;
+        settings.max_concurrent_runs = 1;
+        let repo = settings.sources.first().unwrap().id.clone();
+        let board = ProjectSourceId::new("board");
+        settings
+            .sources
+            .add(factory_config::ProjectSource::new(
+                board.clone(),
+                "itsaplan",
+            ))
+            .unwrap();
+        for (name, source) in [("Paused", &repo), ("Repo", &repo), ("Board", &board)] {
+            let mut row = ProjectIntake::new(name, source.clone(), WorkKind::Issue);
+            row.workflow_name = Some("Fix".into());
+            if name == "Paused" {
+                row.suspended = true;
+                row.filters.push(IssueFilterClause::label("paused"));
+            }
+            settings.intakes.add(row).unwrap();
+        }
+        let key = |id: &ProjectSourceId, n| WorkKey::new(id.clone(), WorkKind::Issue, n);
+        let ready = Issue::new(7, "Ready", "").with_author_trusted(true);
+        let read = |source: &ProjectSourceId,
+                    settings: &factory_config::ProjectSettings,
+                    queue: &mut ProjectWorkQueue| {
+            let listing = Listing::for_source(&settings.intakes, source)
+                .pop()
+                .unwrap();
+            let known = queue.begin_source_sync(source);
+            let mut issues = vec![ready.clone()];
+            if source == &repo {
+                issues.insert(
+                    0,
+                    Issue::new(1, "Paused", "")
+                        .with_author_trusted(true)
+                        .with_label("paused"),
+                );
+                issues.push(Issue::new(2, "Untrusted", "").with_author_trusted(false));
+            }
+            let result = listing.read(
+                &known,
+                |_| Ok(IssueList::new("web", issues.clone())),
+                |_| unreachable!(),
+            );
+            (listing, result)
+        };
+        for (first, second) in [(&repo, &board), (&board, &repo)] {
+            let mut queue = ProjectWorkQueue::empty("web");
+            let seed = read(&repo, &settings, &mut queue);
+            apply_listings(Ok(vec![seed]), &mut settings, &repo, "Repo", || &mut queue).unwrap();
+            queue.queue_unmatched_issue(&key(&repo, 2)).unwrap();
+            let a = read(first, &settings, &mut queue);
+            let b = read(second, &settings, &mut queue);
+            let take = |queue: &mut ProjectWorkQueue,
+                        settings: &factory_config::ProjectSettings| {
+                take_matching_work(queue, settings, &Default::default(), None)
+            };
+            assert!(take(&mut queue, &settings).is_empty());
+            apply_listings(Ok(vec![a]), &mut settings, first, "Tracker", || &mut queue).unwrap();
+            assert_eq!(take(&mut queue, &settings), [key(first, 7)]);
+            apply_listings(Ok(vec![b]), &mut settings, second, "Tracker", || &mut queue).unwrap();
+            assert!(take(&mut queue, &settings).is_empty());
+            assert_eq!(queue.busy_slots(), 1);
+            let active = key(first, 7);
+            let run = queue.work_item(&active).unwrap().run_number.unwrap();
+            assert!(queue.finish_item_run(&active, run, QueueRunOutcome::Succeeded));
+            assert_eq!(take(&mut queue, &settings), [key(second, 7)]);
+            assert_eq!(queue.waiting_count(), 2);
+            let mut extra_capacity = settings.clone();
+            extra_capacity.max_concurrent_runs = 3;
+            assert!(take(&mut queue, &extra_capacity).is_empty());
+        }
+    }
+
+    #[test]
     fn missing_work_survives_offline_and_absent_lookups_until_confirmed_closed() {
         use factory_module_api::issues::TrackerState;
         let runtime = Runtime::default();
         let _entered = runtime.enter();
         let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
         let repo = settings.sources.first().unwrap().id.clone();
-        settings
-            .intakes
-            .add(ProjectIntake::new("Bugs", repo.clone(), WorkKind::Issue))
-            .unwrap();
+        let mut bugs = ProjectIntake::new("Bugs", repo.clone(), WorkKind::Issue);
+        bugs.workflow_name = Some("Fix".into());
+        settings.intakes.add(bugs).unwrap();
         let mut queue = factory_github::ProjectWorkQueue::empty("web");
         let key = WorkKey::new(repo.clone(), WorkKind::Issue, 1);
         let old = Issue::new(1, "Old", "")
@@ -739,6 +876,7 @@ mod tests {
             || &mut queue,
         )
         .unwrap();
+        assert!(queue.automatic_start_allowed(queue.work_item(&key).unwrap()));
         let before = queue.clone();
 
         // The stand-in source only lists recent work, even on a complete page.
@@ -773,11 +911,14 @@ mod tests {
         };
         let offline = sync(&mut queue, Err("offline".into()));
         assert!(offline.result.unwrap_err().contains("offline"));
-        assert!(!offline.verified.contains(&key));
-        assert_eq!(queue, before);
+        assert!(!queue.automatic_start_allowed(queue.work_item(&key).unwrap()));
+        assert_eq!(queue.items, before.items);
+        assert_eq!(queue.snapshot(&key), before.snapshot(&key));
         let absent = sync(&mut queue, Ok(None));
-        assert!(!absent.verified.contains(&key));
-        assert_eq!(queue, before);
+        assert!(absent.result.is_ok());
+        assert!(!queue.automatic_start_allowed(queue.work_item(&key).unwrap()));
+        assert_eq!(queue.items, before.items);
+        assert_eq!(queue.snapshot(&key), before.snapshot(&key));
 
         let closed = old
             .clone()
@@ -792,6 +933,7 @@ mod tests {
         assert!(queue.work_item(&key).unwrap().completed_in_tracker());
         sync(&mut queue, Ok(Some(old.clone())));
         assert_eq!(queue.known_issue(&key), Some(old));
+        assert!(queue.automatic_start_allowed(queue.work_item(&key).unwrap()));
         assert!(settings.sources.get(&repo).unwrap().settings.connected);
     }
 
