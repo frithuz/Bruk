@@ -7,7 +7,7 @@ use factory_module_api::{
     ModuleManifest,
     issues::{
         Issue, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
-        IssueSourceDescriptor, IssueSourceProvider, standard,
+        IssueSourceDescriptor, IssueSourceProvider, PullRequest, WorkKind, standard,
     },
     services::{HttpRequest, ProcessSpec, SettingsScope},
     settings::{
@@ -48,13 +48,33 @@ impl Tracker {
     }
 }
 
+fn pull_request(number: u32) -> Issue {
+    Issue::new(number, "Change", "https://tracker.example/change").with_pull_request(
+        PullRequest::new(
+            "topic",
+            "main",
+            "a".repeat(40),
+            false,
+            format!("refs/pull/{number}/head"),
+        ),
+    )
+}
+
 impl IssueSourceProvider for Tracker {
     fn descriptor(&self) -> IssueSourceDescriptor {
         IssueSourceDescriptor::new(IssueSourceId::new(self.id).unwrap(), "Tracker", "Tk")
             .with_description("Cards from one board")
+            .with_work_kinds([WorkKind::Issue, WorkKind::PullRequest])
     }
 
-    fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
+    fn filter_qualifiers(&self, kind: WorkKind) -> Vec<IssueFilterQualifier> {
+        if kind == WorkKind::PullRequest {
+            return vec![IssueFilterQualifier::new(
+                standard::COMMENTS,
+                "Comments",
+                "Count",
+            )];
+        }
         vec![
             IssueFilterQualifier::new(standard::LABEL, "Has label", "Label"),
             IssueFilterQualifier::new("sprint", "Sprint", "Sprint name"),
@@ -136,9 +156,30 @@ impl IssueSourceProvider for Tracker {
             project.text_setting("board").unwrap_or_default(),
             vec![
                 Issue::new(1, "First", "https://tracker.example/1"),
+                pull_request(2),
                 Issue::new(1 << 31, "Too big", "https://tracker.example/x"),
             ],
         ))
+    }
+
+    fn list_pull_requests(
+        &self,
+        _ctx: &ModuleContext,
+        project: &IssueProject,
+        filters: &[IssueFilterClause],
+        _cancel: &CancelToken,
+    ) -> Result<IssueList, ModuleError> {
+        lock(&self.seen).filters.push(filters.to_vec());
+        Ok(IssueList::new(
+            project.text_setting("column").unwrap(),
+            vec![
+                pull_request(1),
+                pull_request(1 << 31),
+                Issue::new(2, "Wrong kind", "https://tracker.example/2"),
+            ],
+        )
+        .with_complete(false)
+        .with_server_filtered(true))
     }
 
     fn comment_on_issue(
@@ -254,7 +295,7 @@ fn issue_sources_come_from_the_modules_that_are_on() {
     assert_eq!(sources[0].module_id, "acme.tracker");
     assert_eq!(sources[0].module_name, "Tracker Kit");
     assert_eq!(sources[0].descriptor.name, "Tracker");
-    assert_eq!(sources[0].qualifiers.len(), 2);
+    assert_eq!(sources[0].qualifiers[&WorkKind::Issue].len(), 2);
     assert!(host.issue_source("tracker").is_some());
 
     host.set_module_enabled("acme.tracker", false).unwrap();
@@ -467,7 +508,7 @@ fn seeding_fills_only_projects_with_nothing_stored() {
 }
 
 #[test]
-fn unsupported_filters_and_unusable_issue_numbers_are_left_out() {
+fn issue_lists_reject_unknown_filters_and_drop_unusable_items() {
     let settings = Arc::new(MemorySettings::new());
     let module = Arc::new(TrackerModule::new("acme.tracker", "tracker"));
     let (_home, host) = host(Arc::clone(&settings), vec![module.clone()]);
@@ -478,14 +519,58 @@ fn unsupported_filters_and_unusable_issue_numbers_are_left_out() {
         IssueFilterClause::raw("sprint", "42", false),
         IssueFilterClause::raw("involves", "alice", false),
     ];
+    assert!(matches!(
+        host.test_and_sync_issues("tracker", &project(1), &filters, &CancelToken::new()),
+        Err(HostError::Module(ModuleError::InvalidInput { .. }))
+    ));
+    assert!(lock(&module.tracker().seen).filters.is_empty());
     let list = host
-        .test_and_sync_issues("tracker", &project(1), &filters, &CancelToken::new())
+        .test_and_sync_issues("tracker", &project(1), &filters[..2], &CancelToken::new())
         .unwrap();
     assert_eq!(
         list.issues.iter().map(|i| i.number).collect::<Vec<_>>(),
         [1]
     );
     assert_eq!(lock(&module.tracker().seen).filters[0], filters[..2]);
+}
+
+#[test]
+fn comment_filters_can_be_supported_only_for_pull_requests() {
+    let module = Arc::new(TrackerModule::new("acme.tracker", "tracker"));
+    let (_home, host) = host(Arc::new(MemorySettings::new()), vec![module.clone()]);
+    let info = host.issue_source("tracker").unwrap();
+    assert_eq!(
+        info.qualifiers[&WorkKind::PullRequest][0].id,
+        standard::COMMENTS
+    );
+    assert!(
+        !info.qualifiers[&WorkKind::Issue]
+            .iter()
+            .any(|q| q.id == standard::COMMENTS)
+    );
+    let filters = [IssueFilterClause::raw(standard::COMMENTS, ">3", false)];
+    let cancel = CancelToken::new();
+    assert!(matches!(
+        host.list_issues("tracker", &project(1), &filters, &cancel),
+        Err(HostError::Module(ModuleError::InvalidInput { .. }))
+    ));
+    assert!(matches!(
+        host.list_pull_requests(
+            "tracker",
+            &project(1),
+            &[IssueFilterClause::label("bug")],
+            &cancel
+        ),
+        Err(HostError::Module(ModuleError::InvalidInput { .. }))
+    ));
+    let list = host
+        .list_pull_requests("tracker", &project(1), &filters, &cancel)
+        .unwrap();
+    assert_eq!(lock(&module.tracker().seen).filters, [filters]);
+    assert_eq!(list.issues, [pull_request(1)]);
+    assert_eq!(list.source_label, "Todo");
+    assert!(list.server_filtered);
+    assert!(!list.complete);
 }
 
 #[test]
@@ -615,5 +700,5 @@ fn the_built_in_github_module_loads_as_an_issue_source() {
     let github = host.issue_source("github").unwrap();
     assert_eq!(github.module_id, "bruk.github");
     assert_eq!(github.descriptor.name, "GitHub Issues");
-    assert_eq!(github.qualifiers.len(), 18);
+    assert_eq!(github.qualifiers[&WorkKind::Issue].len(), 18);
 }

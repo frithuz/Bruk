@@ -11,7 +11,7 @@ use factory_module_api::{
     CancelToken, IssueSourceId, ModuleContext, ModuleError,
     issues::{
         IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject, IssueSourceDescriptor,
-        IssueSourceProvider, effective_clauses,
+        IssueSourceProvider, WorkKind, effective_clauses,
     },
     services::LogLevel,
     settings::{
@@ -628,7 +628,10 @@ impl IssueSourceProvider for ItsAPlanIssues {
             .with_trusted_authors_description(TRUSTED_AUTHORS_NOTE)
     }
 
-    fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
+    fn filter_qualifiers(&self, kind: WorkKind) -> Vec<IssueFilterQualifier> {
+        if kind != WorkKind::Issue {
+            return Vec::new();
+        }
         filters::filter_qualifiers()
     }
 

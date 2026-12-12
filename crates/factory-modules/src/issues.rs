@@ -7,13 +7,13 @@
 //! ([`IssueProject::settings`]), runs while the module counts as busy (so it can't be turned off
 //! under a sync), and has the secrets the module read removed from its errors.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use factory_module_api::{
     CancelToken, IssueSourceId, ModuleContext, ModuleError, ModuleId,
     issues::{
         ISSUE_NUMBER_LIMIT, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
-        IssueSourceDescriptor, IssueSourceProvider,
+        IssueSourceDescriptor, IssueSourceProvider, WorkKind,
     },
     services::SettingsScope,
     settings::{SettingsMap, SettingsSchema},
@@ -32,31 +32,39 @@ pub struct IssueSourceInfo {
     pub module_name: String,
     pub descriptor: IssueSourceDescriptor,
     /// The filter qualifiers the source supports, in the order the intake editors offer them.
-    pub qualifiers: Vec<IssueFilterQualifier>,
+    pub qualifiers: BTreeMap<WorkKind, Vec<IssueFilterQualifier>>,
+}
+
+impl IssueSourceInfo {
+    /// Read the same metadata at startup and when the host loads the provider.
+    pub fn read(
+        module_id: &ModuleId,
+        module_name: &str,
+        provider: &dyn IssueSourceProvider,
+    ) -> Self {
+        let descriptor = provider.descriptor();
+        let qualifiers = descriptor
+            .work_kinds
+            .iter()
+            .map(|&kind| (kind, provider.filter_qualifiers(kind)))
+            .collect();
+        Self {
+            module_id: module_id.clone(),
+            module_name: module_name.to_owned(),
+            descriptor,
+            qualifiers,
+        }
+    }
 }
 
 /// An issue source of a loaded module that is on.
 #[derive(Clone)]
 pub(crate) struct LoadedIssueSource {
-    pub(crate) module_id: ModuleId,
-    pub(crate) module_name: String,
-    pub(crate) provider: Arc<dyn IssueSourceProvider>,
     /// Asked for once, when the module was turned on.
-    pub(crate) descriptor: IssueSourceDescriptor,
-    pub(crate) qualifiers: Vec<IssueFilterQualifier>,
+    pub(crate) info: Arc<IssueSourceInfo>,
+    pub(crate) provider: Arc<dyn IssueSourceProvider>,
     pub(crate) ctx: ModuleContext,
     pub(crate) activity: Arc<ModuleActivity>,
-}
-
-impl LoadedIssueSource {
-    fn info(&self) -> IssueSourceInfo {
-        IssueSourceInfo {
-            module_id: self.module_id.clone(),
-            module_name: self.module_name.clone(),
-            descriptor: self.descriptor.clone(),
-            qualifiers: self.qualifiers.clone(),
-        }
-    }
 }
 
 /// A source ready for one call: the project with its settings, and the module held busy.
@@ -74,7 +82,7 @@ impl ModuleHost {
         for manifest in self.modules() {
             for id in &manifest.contributions.issue_sources {
                 if let Some(source) = sources.get(id) {
-                    infos.push(source.info());
+                    infos.push(source.info.as_ref().clone());
                 }
             }
         }
@@ -85,7 +93,7 @@ impl ModuleHost {
     pub fn issue_source(&self, source: &str) -> Option<IssueSourceInfo> {
         self.issue_sources_ref()
             .get(source)
-            .map(LoadedIssueSource::info)
+            .map(|source| source.info.as_ref().clone())
     }
 
     /// The module whose manifest lists the issue source `source`, on or off.
@@ -138,7 +146,7 @@ impl ModuleHost {
         schema.validate().map_err(|err| {
             HostError::Module(ModuleError::invalid_input(format!(
                 "the settings of the issue source `{}` are malformed: {err}",
-                source.descriptor.id
+                source.info.descriptor.id
             )))
         })?;
         Ok(schema)
@@ -146,7 +154,7 @@ impl ModuleHost {
 
     fn prepare(&self, source: &str, project: &IssueProject) -> Result<Prepared, HostError> {
         let (loaded, busy) = self.loaded_issue_source(source)?;
-        let stored = self.stored_issue_settings(&loaded.module_id, project.id)?;
+        let stored = self.stored_issue_settings(&loaded.info.module_id, project.id)?;
         let with_stored = project.clone().with_settings(stored.clone());
         let schema = self.issue_source_schema(&loaded, &with_stored)?;
         Ok(Prepared {
@@ -177,7 +185,7 @@ impl ModuleHost {
         project: &IssueProject,
     ) -> Result<SettingsSchema, HostError> {
         let (loaded, _busy) = self.loaded_issue_source(source)?;
-        let stored = self.stored_issue_settings(&loaded.module_id, project.id)?;
+        let stored = self.stored_issue_settings(&loaded.info.module_id, project.id)?;
         let project = project.clone().with_settings(stored);
         let schema = self.call("drawing its issue source's settings page", || {
             loaded
@@ -223,7 +231,7 @@ impl ModuleHost {
         values: &SettingsMap,
     ) -> Result<(), HostError> {
         let (loaded, _busy) = self.loaded_issue_source(source)?;
-        let mut stored = self.stored_issue_settings(&loaded.module_id, project.id)?;
+        let mut stored = self.stored_issue_settings(&loaded.info.module_id, project.id)?;
         let schema =
             self.issue_source_schema(&loaded, &project.clone().with_settings(stored.clone()))?;
         let own: SettingsMap = values
@@ -245,7 +253,7 @@ impl ModuleHost {
         stored.retain(|id, _| schema.field(id).is_none());
         stored.extend(own);
         Ok(self.shared.settings.save(
-            &loaded.module_id,
+            &loaded.info.module_id,
             SettingsScope::Project(project.id),
             &stored,
         )?)
@@ -270,39 +278,46 @@ impl ModuleHost {
         Ok(true)
     }
 
-    /// The clauses of `filters` the source supports; any other is left out, and logged.
-    fn supported(
-        source: &LoadedIssueSource,
+    /// Never broaden a query by silently omitting a filter for a different work kind.
+    fn prepare_list(
+        &self,
+        source: &str,
+        project: &IssueProject,
+        kind: WorkKind,
         filters: &[IssueFilterClause],
-    ) -> Vec<IssueFilterClause> {
-        filters
+    ) -> Result<Prepared, HostError> {
+        let prepared = self.prepare(source, project)?;
+        let work = match kind {
+            WorkKind::Issue => "issues",
+            WorkKind::PullRequest => "pull requests",
+        };
+        let Some(qualifiers) = prepared.source.info.qualifiers.get(&kind) else {
+            return Err(HostError::Module(ModuleError::unsupported(format!(
+                "listing {work} from `{source}`"
+            ))));
+        };
+        if let Some(unknown) = filters
             .iter()
-            .filter(|clause| {
-                let known = source.qualifiers.iter().any(|q| q.id == clause.qualifier);
-                if !known {
-                    log::warn!(
-                        target: "bruk::modules",
-                        "issue_source={} filter_dropped qualifier={}",
-                        source.descriptor.id,
-                        clause.qualifier
-                    );
-                }
-                known
-            })
-            .cloned()
-            .collect()
+            .find(|clause| !qualifiers.iter().any(|q| q.id == clause.qualifier))
+        {
+            return Err(HostError::Module(ModuleError::invalid_input(format!(
+                "source `{source}` doesn't support the `{}` filter for {work}",
+                unknown.qualifier
+            ))));
+        }
+        Ok(prepared)
     }
 
-    /// Leaves out issues whose number Bruk can't use.
-    fn usable(source: &LoadedIssueSource, mut list: IssueList) -> IssueList {
+    /// Keep only work that can be addressed in the requested number space.
+    fn usable(source: &str, kind: WorkKind, mut list: IssueList) -> IssueList {
         let before = list.issues.len();
         list.issues
-            .retain(|issue| issue.number < ISSUE_NUMBER_LIMIT);
+            .retain(|item| item.number < ISSUE_NUMBER_LIMIT && item.work_kind() == kind);
         if list.issues.len() < before {
             log::warn!(
                 target: "bruk::modules",
-                "issue_source={} issues_dropped={} reason=number_too_large",
-                source.descriptor.id,
+                "issue_source={source} kind={} items_dropped={} reason=invalid_number_or_kind",
+                kind.as_str(),
                 before - list.issues.len()
             );
         }
@@ -318,17 +333,16 @@ impl ModuleHost {
         filters: &[IssueFilterClause],
         cancel: &CancelToken,
     ) -> Result<IssueList, HostError> {
-        let prepared = self.prepare(source, project)?;
-        let filters = Self::supported(&prepared.source, filters);
+        let prepared = self.prepare_list(source, project, WorkKind::Issue, filters)?;
         let list = self.call("testing its issue source", || {
             prepared.source.provider.test_and_sync(
                 &prepared.source.ctx,
                 &prepared.project,
-                &filters,
+                filters,
                 cancel,
             )
         })?;
-        Ok(Self::usable(&prepared.source, list))
+        Ok(Self::usable(source, WorkKind::Issue, list))
     }
 
     /// The open issues of `project` in `source` that pass `filters`, for the Work Queue. Blocks.
@@ -339,17 +353,36 @@ impl ModuleHost {
         filters: &[IssueFilterClause],
         cancel: &CancelToken,
     ) -> Result<IssueList, HostError> {
-        let prepared = self.prepare(source, project)?;
-        let filters = Self::supported(&prepared.source, filters);
+        let prepared = self.prepare_list(source, project, WorkKind::Issue, filters)?;
         let list = self.call("listing issues", || {
             prepared.source.provider.list_issues(
                 &prepared.source.ctx,
                 &prepared.project,
-                &filters,
+                filters,
                 cancel,
             )
         })?;
-        Ok(Self::usable(&prepared.source, list))
+        Ok(Self::usable(source, WorkKind::Issue, list))
+    }
+
+    /// The open pull requests of `project` in `source` that pass `filters`, for the Work Queue. Blocks.
+    pub fn list_pull_requests(
+        &self,
+        source: &str,
+        project: &IssueProject,
+        filters: &[IssueFilterClause],
+        cancel: &CancelToken,
+    ) -> Result<IssueList, HostError> {
+        let prepared = self.prepare_list(source, project, WorkKind::PullRequest, filters)?;
+        let list = self.call("listing pull requests", || {
+            prepared.source.provider.list_pull_requests(
+                &prepared.source.ctx,
+                &prepared.project,
+                filters,
+                cancel,
+            )
+        })?;
+        Ok(Self::usable(source, WorkKind::PullRequest, list))
     }
 
     /// Comments `body` on issue `issue` of `project` in `source`. Blocks.
@@ -433,13 +466,11 @@ pub(crate) fn collect_issue_sources(
     let mut declared: Vec<&IssueSourceId> = declared.iter().collect();
     let mut loaded: Vec<LoadedIssueSource> = Vec::new();
     for provider in providers {
-        let descriptor =
-            crate::host::guard("describing an issue source", || provider.descriptor())?;
-        let qualifiers = crate::host::guard("listing its filter qualifiers", || {
-            provider.filter_qualifiers()
+        let info = crate::host::guard("describing an issue source", || {
+            IssueSourceInfo::read(module_id, module_name, provider.as_ref())
         })?;
-        let id = descriptor.id.clone();
-        if loaded.iter().any(|source| source.descriptor.id == id) {
+        let id = info.descriptor.id.clone();
+        if loaded.iter().any(|source| source.info.descriptor.id == id) {
             return Err(invalid(format!(
                 "module `{module_id}` returns issue source `{id}` twice"
             )));
@@ -456,11 +487,8 @@ pub(crate) fn collect_issue_sources(
             )));
         }
         loaded.push(LoadedIssueSource {
-            module_id: module_id.clone(),
-            module_name: module_name.to_owned(),
+            info: Arc::new(info),
             provider,
-            descriptor,
-            qualifiers,
             ctx: ctx.clone(),
             activity: Arc::clone(activity),
         });

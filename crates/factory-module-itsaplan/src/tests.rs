@@ -2713,7 +2713,9 @@ fn test_and_sync_lists_from_the_project_and_account_its_checks_read() {
 #[test]
 fn the_source_offers_its_own_qualifiers_beside_the_standard_ones_it_can_check() {
     let f = Fixture::new();
-    let qualifiers = f.source().filter_qualifiers();
+    let qualifiers = f
+        .source()
+        .filter_qualifiers(factory_module_api::issues::WorkKind::Issue);
     let ids: Vec<&str> = qualifiers.iter().map(|q| q.id.as_str()).collect();
     assert_eq!(
         ids,

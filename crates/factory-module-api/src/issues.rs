@@ -18,6 +18,8 @@
 //!   [`IssueSourceProvider::list_issues`] when the Work Queue syncs. Both list the project's open
 //!   issues that pass its intake filters, as [`Issue`]s Bruk queues and routes to workflows, and
 //!   may add issues completed recently (see [Completed issues](#completed-issues));
+//! - [`IssueSourceProvider::list_pull_requests`] for sources offering pull requests, with
+//!   their own intake filters and [`Issue::pull_request`] set on each result.
 //! - [`IssueSourceProvider::comment_on_issue`], [`IssueSourceProvider::update_labels`] and
 //!   [`IssueSourceProvider::set_status`] for the workflow steps *Comment on issue* and *Set issue
 //!   status*, and for the label Bruk puts on an issue while an agent works on it.
@@ -1019,7 +1021,7 @@ setters!(IssueProject {
     with_settings(settings): exact SettingsMap;
 });
 
-/// What listing a project's issues found.
+/// Results for one work kind in a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct IssueList {
@@ -1066,10 +1068,10 @@ pub trait IssueSourceProvider: Send + Sync {
     /// for its own modules, so keep it constant.
     fn descriptor(&self) -> IssueSourceDescriptor;
 
-    /// The filter qualifiers people can use in intake filters and rules, in the order the editors
+    /// The qualifiers for intake filters and rules for this work kind, in the order the editors
     /// offer them. See [Filters](self#filters). Keep it constant, as
     /// [`IssueSourceProvider::descriptor`].
-    fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
+    fn filter_qualifiers(&self, _kind: WorkKind) -> Vec<IssueFilterQualifier> {
         Vec::new()
     }
 
@@ -1141,6 +1143,19 @@ pub trait IssueSourceProvider: Send + Sync {
         filters: &[IssueFilterClause],
         cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError>;
+
+    /// Lists pull requests using only filters advertised for [`WorkKind::PullRequest`].
+    /// Set [`Issue::pull_request`] on every item. The filtering and completeness rules
+    /// are the same as for [`IssueSourceProvider::list_issues`].
+    fn list_pull_requests(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+        _filters: &[IssueFilterClause],
+        _cancel: &CancelToken,
+    ) -> Result<IssueList, ModuleError> {
+        Err(ModuleError::unsupported("listing pull requests"))
+    }
 
     /// Posts `body` (Markdown) as a comment on issue `issue`.
     fn comment_on_issue(

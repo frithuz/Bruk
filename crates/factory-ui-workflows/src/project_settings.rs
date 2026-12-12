@@ -225,7 +225,10 @@ fn issues_and_intake_tab() -> impl IntoElement {
 /// that offers none, or that no module that is on contributes, gets the standard label filter,
 /// so rules can still be written.
 fn active_qualifiers() -> Vec<IssueFilterQualifier> {
-    let qualifiers = store::issue_source_qualifiers(&store::active_project_settings().issue_source);
+    let qualifiers = store::issue_source_qualifiers(
+        &store::active_project_settings().issue_source,
+        factory_types::WorkKind::Issue,
+    );
     if qualifiers.is_empty() {
         vec![
             IssueFilterQualifier::new(standard::LABEL, "Has label", "Issue label")

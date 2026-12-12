@@ -2256,7 +2256,7 @@ mod its_a_plan {
         ProgressSink,
         issues::{
             IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
-            IssueSourceDescriptor, IssueSourceProvider,
+            IssueSourceDescriptor, IssueSourceProvider, WorkKind,
         },
         services::{
             DownloadOutcome, DownloadRequest, HttpError, HttpRequest, HttpResponse, HttpService,
@@ -2568,8 +2568,8 @@ mod its_a_plan {
             self.real.descriptor()
         }
 
-        fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
-            self.real.filter_qualifiers()
+        fn filter_qualifiers(&self, kind: WorkKind) -> Vec<IssueFilterQualifier> {
+            self.real.filter_qualifiers(kind)
         }
 
         fn settings_schema(

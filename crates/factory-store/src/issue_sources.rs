@@ -18,7 +18,7 @@ use factory_module_api::{
 pub use factory_modules::IssueSourceInfo;
 use factory_modules::{HOST_START_LIMIT, HostError, HostState, HostWaitError, ModuleHost};
 use factory_types::{
-    GITHUB_ISSUE_SOURCE, IssueSourceAuthMode, IssueSourceKind, ProjectSourceId, WorkKey,
+    GITHUB_ISSUE_SOURCE, IssueSourceAuthMode, IssueSourceKind, ProjectSourceId, WorkKey, WorkKind,
 };
 use nsh_core::prelude::*;
 use serde_json::Value;
@@ -85,11 +85,8 @@ fn offline_sources() -> Vec<IssueSourceInfo> {
             module
                 .issue_sources()
                 .into_iter()
-                .map(move |source| IssueSourceInfo {
-                    module_id: manifest.id.clone(),
-                    module_name: manifest.name.clone(),
-                    descriptor: source.descriptor(),
-                    qualifiers: source.filter_qualifiers(),
+                .map(move |source| {
+                    IssueSourceInfo::read(&manifest.id, &manifest.name, source.as_ref())
                 })
                 .collect::<Vec<_>>()
         })
@@ -118,25 +115,30 @@ pub fn issue_source(id: &str) -> Option<IssueSourceInfo> {
 
 /// The filter qualifiers of `source`, for the intake editors and how clauses read: none for a
 /// source no module that is on contributes.
-pub fn issue_source_qualifiers(source: &IssueSourceKind) -> Vec<IssueFilterQualifier> {
-    qualifiers_in(issue_sources(), source)
+pub fn issue_source_qualifiers(
+    source: &IssueSourceKind,
+    kind: WorkKind,
+) -> Vec<IssueFilterQualifier> {
+    qualifiers_in(issue_sources(), source, kind)
 }
 
 pub(crate) fn issue_source_qualifiers_untracked(
     source: &IssueSourceKind,
+    kind: WorkKind,
 ) -> Vec<IssueFilterQualifier> {
-    qualifiers_in(issue_sources_untracked(), source)
+    qualifiers_in(issue_sources_untracked(), source, kind)
 }
 
 fn qualifiers_in(
     sources: Vec<IssueSourceInfo>,
     source: &IssueSourceKind,
+    kind: WorkKind,
 ) -> Vec<IssueFilterQualifier> {
     let id = source.module_source();
     sources
         .into_iter()
         .find(|info| info.descriptor.id.as_str() == id)
-        .map(|info| info.qualifiers)
+        .and_then(|mut info| info.qualifiers.remove(&kind))
         .unwrap_or_default()
 }
 

@@ -856,7 +856,7 @@ fn intake_rule_warnings(
                 format!(
                     "Intake rule '{}'",
                     rule.condition_text(&crate::issue_sources::issue_source_qualifiers_untracked(
-                        &settings.issue_source
+                        &settings.issue_source, factory_types::WorkKind::Issue,
                     ))
                 )
             };

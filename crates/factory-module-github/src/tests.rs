@@ -164,7 +164,9 @@ fn the_module_loads_with_its_issue_source() {
         None,
         "Bruk's own line says the rest"
     );
-    let qualifiers = f.source().filter_qualifiers();
+    let qualifiers = f
+        .source()
+        .filter_qualifiers(factory_module_api::issues::WorkKind::Issue);
     assert_eq!(qualifiers.len(), 18);
     assert_eq!(qualifiers[0].id, standard::LABEL);
     assert!(

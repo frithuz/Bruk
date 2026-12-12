@@ -677,7 +677,7 @@ impl ModuleHost {
             definitions.as_ref().map_or(0, DefinitionBundle::len),
             sources
                 .iter()
-                .map(|source| source.descriptor.id.as_str())
+                .map(|source| source.info.descriptor.id.as_str())
                 .collect::<Vec<_>>()
                 .join(","),
             step_types
@@ -698,7 +698,7 @@ impl ModuleHost {
         drop(map);
         let mut map = self.issue_sources_mut();
         for source in sources {
-            map.insert(source.descriptor.id.clone(), source);
+            map.insert(source.info.descriptor.id.clone(), source);
         }
         drop(map);
         let mut map = self.step_types_mut();
@@ -856,7 +856,7 @@ impl ModuleHost {
             providers,
             &entry.ctx,
             &entry.activity,
-            |id| loaded.get(id).map(|source| source.module_id.clone()),
+            |id| loaded.get(id).map(|source| source.info.module_id.clone()),
         )
     }
 
@@ -1110,7 +1110,7 @@ impl ModuleHost {
             }
             agents.retain(|_, agent| agent.module_id != *id);
             self.issue_sources_mut()
-                .retain(|_, source| source.module_id != *id);
+                .retain(|_, source| source.info.module_id != *id);
             self.step_types_mut()
                 .retain(|_, step_type| step_type.module_id != *id);
             running.take();

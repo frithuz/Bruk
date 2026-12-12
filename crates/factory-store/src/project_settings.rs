@@ -543,6 +543,7 @@ pub fn add_project_intake_rule_with_clauses(
                 project_settings().update(|settings| {
                     let qualifiers = crate::issue_sources::issue_source_qualifiers_untracked(
                         &settings.active_project_settings_clone(core).issue_source,
+                        factory_types::WorkKind::Issue,
                     );
                     let condition = clauses
                         .iter()
@@ -1091,8 +1092,10 @@ pub(crate) fn apply_project_settings_to_queue(
 ) {
     queue.max_agent_slots = settings.max_concurrent_runs;
     queue.trusted_authors_only = settings.trusted_authors_only;
-    queue.qualifiers =
-        crate::issue_sources::issue_source_qualifiers_untracked(&settings.issue_source);
+    queue.qualifiers = crate::issue_sources::issue_source_qualifiers_untracked(
+        &settings.issue_source,
+        factory_types::WorkKind::Issue,
+    );
     queue.trusted_authors = String::new();
     let source = settings.issue_source.module_source();
     if let Some(info) = crate::issue_sources::issue_sources_untracked()
