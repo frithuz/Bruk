@@ -1,6 +1,6 @@
 //! Ordered project intakes shared by settings and the work queue.
 
-use factory_module_api::issues::IssueFilterClause;
+use factory_module_api::issues::{Issue, IssueFilterClause};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -73,6 +73,18 @@ pub enum IntakeError {
     InvalidRetryDelay,
 }
 
+/// A winning intake owns the item even if a person must select its workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntakeRoute<'a> {
+    Assigned {
+        intake_id: IntakeId,
+        workflow_name: &'a str,
+    },
+    Unassigned {
+        intake_id: IntakeId,
+    },
+}
+
 /// Validates saved rows and edits identically. Only the collection can change order.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<ProjectIntake>")]
@@ -97,6 +109,48 @@ impl ProjectIntakes {
 
     pub fn get(&self, id: IntakeId) -> Option<&ProjectIntake> {
         self.iter().find(|row| row.id == id)
+    }
+
+    /// First eligible match in settings order. Suspension pauses starts only.
+    /// Without a source result, clauses that cannot be evaluated locally fail closed.
+    pub fn route(&self, source: &ProjectSourceId, issue: &Issue) -> Option<IntakeRoute<'_>> {
+        self.route_with(source, issue, |_| true, |_, _| false)
+    }
+
+    /// Apply additional eligibility (such as completion history) before testing
+    /// filters. Only clauses without a local answer need a source result.
+    pub fn route_with(
+        &self,
+        source: &ProjectSourceId,
+        issue: &Issue,
+        mut eligible: impl FnMut(&ProjectIntake) -> bool,
+        mut source_matches: impl FnMut(IntakeId, &IssueFilterClause) -> bool,
+    ) -> Option<IntakeRoute<'_>> {
+        let done = issue.is_completed()
+            || issue
+                .tracker_state
+                .as_ref()
+                .is_some_and(|state| state.is_final);
+        let winner = self.iter().find(|row| {
+            row.enabled
+                && &row.source_id == source
+                && row.kind == issue.work_kind()
+                && (!done || row.accept_done)
+                && eligible(row)
+                && row.filters.iter().all(|clause| {
+                    clause
+                        .matches(issue)
+                        .unwrap_or_else(|| source_matches(row.id, clause))
+                })
+        })?;
+        let intake_id = winner.id;
+        Some(match winner.workflow_name.as_deref().map(str::trim) {
+            None | Some("") => IntakeRoute::Unassigned { intake_id },
+            Some(workflow_name) => IntakeRoute::Assigned {
+                intake_id,
+                workflow_name,
+            },
+        })
     }
 
     fn index(&self, id: IntakeId) -> Result<usize, IntakeError> {
@@ -173,6 +227,83 @@ mod tests {
 
     fn intake(name: &str) -> ProjectIntake {
         ProjectIntake::new(name, ProjectSourceId::new("repo"), WorkKind::PullRequest)
+    }
+
+    #[test]
+    fn routing_checks_source_kind_enabled_and_every_clause_before_an_empty_fallback() {
+        let source = ProjectSourceId::new("repo");
+        let issue_row = |name| ProjectIntake::new(name, source.clone(), WorkKind::Issue);
+        let mut disabled = issue_row("Disabled");
+        disabled.enabled = false;
+        let mut other = issue_row("Other");
+        other.source_id = ProjectSourceId::new("other");
+        let mut bugs = issue_row("Bugs");
+        bugs.suspended = true;
+        bugs.filters = vec![
+            IssueFilterClause::label("bug"),
+            IssueFilterClause::label("ready"),
+        ];
+        let fallback = issue_row("Everything");
+        let mut rows =
+            ProjectIntakes::try_from(vec![disabled, other, intake("PRs"), bugs.clone()]).unwrap();
+        let mut issue = Issue::new(1, "Bug", "");
+        issue.labels.push("bug".into());
+        assert_eq!(rows.route(&source, &issue), None);
+        rows.add(fallback.clone()).unwrap();
+        assert_eq!(
+            rows.route(&source, &issue),
+            Some(IntakeRoute::Unassigned {
+                intake_id: fallback.id
+            })
+        );
+        issue.labels.push("READY".into());
+        assert_eq!(
+            rows.route(&source, &issue),
+            Some(IntakeRoute::Unassigned { intake_id: bugs.id })
+        );
+    }
+
+    #[test]
+    fn done_and_history_checks_precede_source_filters() {
+        use factory_module_api::issues::TrackerState;
+        let source = ProjectSourceId::new("repo");
+        let candidate = |name, accept_done| {
+            let mut row = ProjectIntake::new(name, source.clone(), WorkKind::Issue);
+            row.accept_done = accept_done;
+            row.filters
+                .push(IssueFilterClause::raw("team", "backend", false));
+            row
+        };
+        let history = candidate("New completions", true);
+        let winner = candidate("All completions", true);
+        let rows = ProjectIntakes::try_from(vec![
+            candidate("Open", false),
+            history.clone(),
+            winner.clone(),
+        ])
+        .unwrap();
+        let mut closed = Issue::new(1, "Closed", "");
+        closed.tracker_state = Some(TrackerState::new("closed", "Closed", true));
+        let mut completed = Issue::new(2, "Completed", "");
+        completed.completed_at = Some("2026-12-05".into());
+        for issue in [closed, completed] {
+            assert_eq!(rows.route(&source, &issue), None);
+            let route = rows.route_with(
+                &source,
+                &issue,
+                |row| row.id != history.id,
+                |id, clause| {
+                    assert_eq!(id, winner.id);
+                    clause == &winner.filters[0]
+                },
+            );
+            assert_eq!(
+                route,
+                Some(IntakeRoute::Unassigned {
+                    intake_id: winner.id
+                })
+            );
+        }
     }
 
     #[test]

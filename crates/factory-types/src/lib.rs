@@ -31,7 +31,7 @@ pub use child_process::{
     ResolvedCommandPath, TerminatedChildren, kill_process_tree, login_shell_path, lossy_lines,
     terminate_all_children, terminate_process_tree,
 };
-pub use intake::{IntakeError, IntakeId, ProjectIntake, ProjectIntakes};
+pub use intake::{IntakeError, IntakeId, IntakeRoute, ProjectIntake, ProjectIntakes};
 pub use model::{Project, ProjectId};
 pub use provider::{
     AgentProviderId, ClaudeModelOption, DEFAULT_PROVIDER, ProviderLabel, RETIRED_PROVIDERS,
