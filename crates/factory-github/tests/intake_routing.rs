@@ -45,6 +45,14 @@ fn removing_intakes_only_clears_the_last_enabled_source_and_kind_pair() {
         (&source, WorkKind::PullRequest),
         (&source, WorkKind::Issue),
     ] {
+        queue
+            .intakes
+            .add(ProjectIntake::new(
+                format!("{id:?} {kind:?}"),
+                id.clone(),
+                kind,
+            ))
+            .unwrap();
         let issues = (1..=6)
             .map(|number| {
                 let issue = Issue::new(number, "Work", "");
@@ -97,4 +105,37 @@ fn removing_intakes_only_clears_the_last_enabled_source_and_kind_pair() {
     assert!(queue.snapshot(&key(1)).is_none());
     assert!(queue.snapshot(&key(2)).is_none());
     assert!(queue.snapshot(&key(3)).is_some());
+}
+
+#[test]
+fn only_shared_filters_can_be_verified_by_a_single_listing() {
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind};
+    let source = ProjectSourceId::new("project");
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.trusted_authors_only = false;
+    let issue = Issue::new(1, "Item", "");
+    let key = WorkKey::new(source.clone(), WorkKind::Issue, 1);
+    let mut first = ProjectIntake::new("Backend", source.clone(), WorkKind::Issue);
+    let mut second = ProjectIntake::new("Team", source.clone(), WorkKind::Issue);
+    let shared = IssueFilterClause::raw("team", "eng", false);
+    first.filters = vec![
+        shared.clone(),
+        IssueFilterClause::raw("area", "backend", false),
+    ];
+    second.filters.push(shared.clone());
+    let second_id = second.id;
+    queue.intakes.add(first).unwrap();
+    queue.intakes.add(second).unwrap();
+    assert_eq!(queue.intakes.listing_filters(&source, key.kind), [shared]);
+    let list = IssueList::new("project", vec![issue]);
+    queue.apply_issue_list(&source, key.kind, "Tracker", &list);
+    assert!(queue.work_item(&key).is_none());
+    queue.apply_issue_list(
+        &source,
+        key.kind,
+        "Tracker",
+        &list.with_server_filtered(true),
+    );
+    assert_eq!(queue.work_item(&key).unwrap().intake_id, Some(second_id));
 }

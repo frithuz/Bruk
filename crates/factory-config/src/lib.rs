@@ -40,8 +40,8 @@ pub use project_settings::{
     DEFAULT_ISSUE_CHECK_MINUTES, DEFAULT_STEP_TIMEOUT_MINUTES, FAILED_RUNS_BEFORE_AUTO_START_OFF,
     FailedRun, IssueSourceAuthMode, IssueSourceKind, MAX_ISSUE_CHECK_MINUTES,
     MAX_STEP_TIMEOUT_MINUTES, MIN_ISSUE_CHECK_MINUTES, MIN_STEP_TIMEOUT_MINUTES, ProjectEnvVar,
-    ProjectIntakeRule, ProjectSandboxMode, ProjectSettings, ProjectSettingsError,
-    ProjectSettingsTab, ProjectWorkflowSetting,
+    ProjectSandboxMode, ProjectSettings, ProjectSettingsError, ProjectSettingsTab,
+    ProjectWorkflowSetting,
 };
 pub use project_sources::{ProjectSource, ProjectSources, SourceError, SourceSettings};
 pub use reset::LeftBehind;

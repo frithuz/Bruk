@@ -194,14 +194,12 @@ pub use preferences::{
     toggle_verbose_step_logs,
 };
 pub use project_settings::{
-    active_project_settings, add_project_env_var, add_project_intake_filter,
-    add_project_intake_rule, add_project_intake_rule_with_clauses, add_project_trusted_host,
+    active_project_settings, add_project_env_var, add_project_trusted_host,
     clear_project_settings_messages, open_project_settings, open_project_settings_tab,
     project_settings_error, project_settings_feedback, project_settings_tab,
-    project_source_blocking_runs, remove_project_env_var, remove_project_intake_filter,
-    remove_project_intake_rule, remove_project_source, remove_project_trusted_host,
-    save_project_intakes, select_project_github_pat, set_project_branch_prefix,
-    set_project_default_branch, set_project_default_provider, set_project_fallback_workflow,
+    project_source_blocking_runs, remove_project_env_var, remove_project_source,
+    remove_project_trusted_host, save_project_intakes, select_project_github_pat,
+    set_project_branch_prefix, set_project_default_branch, set_project_default_provider,
     set_project_github_repo, set_project_github_token, set_project_issue_source,
     set_project_max_concurrent_runs_str, set_project_model_override, set_project_network_requests,
     set_project_preferred_runner, set_project_sandbox_escapes, set_project_sandbox_mode,

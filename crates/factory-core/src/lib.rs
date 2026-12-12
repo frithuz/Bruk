@@ -93,8 +93,8 @@ pub use preferences::{
     detected_ssh_auth_sock, format_dollars_cents, format_whole_or_cents,
 };
 pub use project_settings::{
-    IssueSourceAuthMode, IssueSourceKind, ProjectEnvVar, ProjectIntakeRule, ProjectSandboxMode,
-    ProjectSettings, ProjectSettingsError, ProjectSettingsTab, ProjectWorkflowSetting,
+    IssueSourceAuthMode, IssueSourceKind, ProjectEnvVar, ProjectSandboxMode, ProjectSettings,
+    ProjectSettingsError, ProjectSettingsTab, ProjectWorkflowSetting,
 };
 pub use runner::{
     GateDecision, PlannedStepSummary, RunControlHandle, RunOutcomeSummary, RunnerError,
@@ -121,8 +121,8 @@ pub use storage::{
     ChatUsageRecord, PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError,
 };
 pub use work_queue::{
-    IntakeDiff, IntakeRule, ProjectWorkQueue, ProjectWorkflowSummary, UnmatchedIssue,
-    WorkQueueError, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
+    IntakeDiff, ProjectWorkQueue, ProjectWorkflowSummary, UnmatchedIssue, WorkQueueError,
+    WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
 };
 pub use workflow_editor::{
     EditorBranchBlock, EditorBranchCase, EditorLoopBlock, EditorNode, EditorRevision,

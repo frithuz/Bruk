@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use factory_github::github::{DetectedGitRemote, current_unix_seconds};
-use factory_module_api::issues::{IssueFilterClause, IssueFilterQualifier, effective_clauses};
 use factory_types::{AgentProviderId, SecretId, default_provider, is_retired_provider};
 
 use crate::{
@@ -71,50 +70,6 @@ impl ProjectSettingsTab {
 
 pub use factory_types::{IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode};
 
-/// One ordered rule row in the Intake rules table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectIntakeRule {
-    pub id: u64,
-    /// Legacy/simple single-label shorthand (`Some(label)` matches `"has label <label>"`).
-    pub label: Option<String>,
-    /// Filter clauses (AND-combined), with qualifiers of the project's issue source. When empty
-    /// and `label` is `None`, this row acts as the catch-all fallback rule.
-    #[serde(default)]
-    pub clauses: Vec<IssueFilterClause>,
-    pub workflow_name: String,
-}
-
-impl ProjectIntakeRule {
-    /// Returns the effective filter clauses evaluated by this rule.
-    pub fn effective_clauses(&self) -> Vec<IssueFilterClause> {
-        if !self.clauses.is_empty() {
-            self.clauses.clone()
-        } else if let Some(label) = &self.label {
-            vec![IssueFilterClause::label(label)]
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// How the rule's conditions read, `qualifiers` being the issue source's.
-    pub fn condition_text(&self, qualifiers: &[IssueFilterQualifier]) -> String {
-        let clauses = self.effective_clauses();
-        if clauses.is_empty() {
-            "matches anything else".to_owned()
-        } else {
-            clauses
-                .iter()
-                .map(|clause| clause.summary_in(qualifiers))
-                .collect::<Vec<_>>()
-                .join(" and ")
-        }
-    }
-
-    pub fn is_fallback(&self) -> bool {
-        self.clauses.is_empty() && self.label.is_none()
-    }
-}
-
 /// One environment variable injected into workflow steps for a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectEnvVar {
@@ -166,20 +121,6 @@ pub struct FailedRun {
 pub enum ProjectSettingsError {
     #[error("personal access token cannot be empty")]
     EmptyToken,
-    #[error("issue label cannot be empty")]
-    EmptyRuleLabel,
-    #[error("filter value cannot be empty")]
-    EmptyFilterValue,
-    #[error("a filter for '{0}' already exists")]
-    DuplicateFilterClause(String),
-    #[error("intake rule needs at least one filter condition")]
-    EmptyRuleConditions,
-    #[error("workflow name cannot be empty")]
-    EmptyWorkflowName,
-    #[error("a rule for label '{0}' already exists")]
-    DuplicateRuleLabel(String),
-    #[error("a rule matching '{0}' already exists")]
-    DuplicateRuleCondition(String),
     #[error("runs at once must be a whole number between 1 and 16")]
     InvalidConcurrency,
     #[error("branch prefix '{0}' doesn't make a valid git branch name, as in '{0}chat-sample'")]
@@ -216,11 +157,6 @@ pub struct ProjectSettings {
     /// this project signs in with.
     #[serde(default)]
     pub github_pat_id: Option<SecretId>,
-    /// Filter clauses (AND-combined) an issue has to pass to become work, with qualifiers of the
-    /// project's issue source, which applies them when it lists issues.
-    #[serde(default)]
-    pub intake_filters: Vec<IssueFilterClause>,
-    pub intake_rules: Vec<ProjectIntakeRule>,
     pub max_concurrent_runs: u32,
     /// How many subagents an agent step or a chat turn runs at once in this project, unless a
     /// step's workflow says otherwise; `None` follows Preferences (see [`crate::subagents`]).
@@ -287,7 +223,6 @@ pub struct ProjectSettings {
     #[serde(default, rename = "mcp_servers", skip_serializing)]
     pub legacy_mcp_servers: Vec<McpServerDef>,
 
-    next_rule_id: u64,
     next_env_id: u64,
 }
 
@@ -434,9 +369,7 @@ impl ProjectSettings {
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
             github_token_last4: None,
             github_pat_id: None,
-            intake_filters: Vec::new(),
             intakes: ProjectIntakes::default(),
-            intake_rules: Vec::new(),
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
             max_parallel_steps: None,
@@ -467,7 +400,6 @@ impl ProjectSettings {
             preferred_runner: "Any available machine".to_owned(),
 
             legacy_mcp_servers: Vec::new(),
-            next_rule_id: 1,
             next_env_id: 1,
         }
     }
@@ -523,28 +455,7 @@ impl ProjectSettings {
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
             github_token_last4: None,
             github_pat_id: None,
-            intake_filters: vec![IssueFilterClause::label("agent-ready")],
-            intakes: ProjectIntakes::default(),
-            intake_rules: vec![
-                ProjectIntakeRule {
-                    id: 1,
-                    label: Some("bug".to_owned()),
-                    clauses: Vec::new(),
-                    workflow_name: "Fix issue".to_owned(),
-                },
-                ProjectIntakeRule {
-                    id: 2,
-                    label: Some("docs".to_owned()),
-                    clauses: Vec::new(),
-                    workflow_name: "Docs refresh".to_owned(),
-                },
-                ProjectIntakeRule {
-                    id: 3,
-                    label: None,
-                    clauses: Vec::new(),
-                    workflow_name: "Triage new issues".to_owned(),
-                },
-            ],
+            intakes: factory_github::work_queue::sample_intakes(),
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
             max_parallel_steps: None,
@@ -631,7 +542,6 @@ impl ProjectSettings {
             preferred_runner: "Auto".to_owned(),
 
             legacy_mcp_servers: Vec::new(),
-            next_rule_id: 4,
             next_env_id: 5,
         }
     }
@@ -675,80 +585,6 @@ impl ProjectSettings {
         format!("{} — Project Settings", self.project_name)
     }
 
-    /// Subtitle displayed below the `Intake rules` heading, `qualifiers` being the issue
-    /// source's.
-    pub fn intake_rules_subtitle(&self, qualifiers: &[IssueFilterQualifier]) -> String {
-        let clauses = self.effective_intake_filter_clauses();
-        if clauses.is_empty() {
-            "All open issues become work. The first matching rule picks the workflow.".to_owned()
-        } else if clauses.len() == 1 && clauses[0].is_label() {
-            format!(
-                "Open issues labeled {} become work. The first matching rule picks the workflow.",
-                clauses[0].value
-            )
-        } else {
-            let summary = clauses
-                .iter()
-                .map(|clause| clause.summary_in(qualifiers))
-                .collect::<Vec<_>>()
-                .join(" and ");
-            format!(
-                "Open issues matching {summary} become work. The first matching rule picks the workflow."
-            )
-        }
-    }
-
-    /// Returns all active non-empty filter clauses configured for intake.
-    pub fn effective_intake_filter_clauses(&self) -> Vec<IssueFilterClause> {
-        effective_clauses(&self.intake_filters)
-    }
-
-    /// The project's intake filters as `qualifier:value` tokens (`label:agent-ready -label:wip`),
-    /// for the preview under them.
-    pub fn intake_filter_preview(&self) -> String {
-        self.effective_intake_filter_clauses()
-            .iter()
-            .map(IssueFilterClause::token)
-            .filter(|token| !token.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
-    /// Adds an optional filter clause to this project's intake filter.
-    pub fn add_intake_filter(
-        &mut self,
-        clause: IssueFilterClause,
-    ) -> Result<(), ProjectSettingsError> {
-        if clause.is_empty() {
-            return Err(ProjectSettingsError::EmptyFilterValue);
-        }
-        let key = clause.dedupe_key();
-        if self
-            .effective_intake_filter_clauses()
-            .iter()
-            .any(|existing| existing.dedupe_key() == key)
-        {
-            return Err(ProjectSettingsError::DuplicateFilterClause(clause.token()));
-        }
-        self.intake_filters.push(clause);
-        Ok(())
-    }
-
-    /// Removes an optional project intake filter clause by index.
-    pub fn remove_intake_filter(&mut self, index: usize) -> bool {
-        if index < self.intake_filters.len() {
-            self.intake_filters.remove(index);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Clears all optional additional project intake filters.
-    pub fn clear_intake_filters(&mut self) {
-        self.intake_filters.clear();
-    }
-
     /// Human-readable status text shown in the Issue source details card.
     pub fn source_status_text(&self) -> String {
         self.source_status_text_at(current_unix_seconds())
@@ -771,36 +607,6 @@ impl ProjectSettings {
             && let Some(slug) = &detected.github_repo
         {
             self.github_repo = slug.clone();
-        }
-    }
-
-    /// Returns the workflow name configured on the catch-all fallback intake rule, if any.
-    pub fn fallback_workflow_name(&self) -> String {
-        self.intake_rules
-            .iter()
-            .find(|rule| rule.is_fallback())
-            .map(|rule| rule.workflow_name.clone())
-            .unwrap_or_default()
-    }
-
-    /// Sets or updates the catch-all fallback intake rule (clears it if blank).
-    pub fn set_fallback_workflow(&mut self, workflow_name: &str) {
-        let trimmed = workflow_name.trim();
-        if trimmed.is_empty() {
-            self.intake_rules.retain(|rule| !rule.is_fallback());
-            return;
-        }
-        if let Some(existing) = self.intake_rules.iter_mut().find(|rule| rule.is_fallback()) {
-            existing.workflow_name = trimmed.to_owned();
-        } else {
-            let id = self.next_rule_id;
-            self.next_rule_id += 1;
-            self.intake_rules.push(ProjectIntakeRule {
-                id,
-                label: None,
-                clauses: Vec::new(),
-                workflow_name: trimmed.to_owned(),
-            });
         }
     }
 
@@ -865,122 +671,6 @@ impl ProjectSettings {
     /// Switches GitHub sign-in back to the local GitHub CLI session.
     pub fn use_github_cli(&mut self) {
         self.github_auth_mode = IssueSourceAuthMode::GitHubCli;
-    }
-
-    /// Adds a new label intake rule right before the catch-all fallback row.
-    pub fn add_intake_rule(
-        &mut self,
-        label: &str,
-        workflow_name: &str,
-    ) -> Result<u64, ProjectSettingsError> {
-        let label = label.trim();
-        if label.is_empty() {
-            return Err(ProjectSettingsError::EmptyRuleLabel);
-        }
-        let workflow_name = workflow_name.trim();
-        if workflow_name.is_empty() {
-            return Err(ProjectSettingsError::EmptyWorkflowName);
-        }
-        if self.intake_rules.iter().any(|rule| {
-            rule.label
-                .as_deref()
-                .is_some_and(|existing| existing.eq_ignore_ascii_case(label))
-        }) {
-            return Err(ProjectSettingsError::DuplicateRuleLabel(label.to_owned()));
-        }
-
-        let id = self.next_rule_id;
-        self.next_rule_id += 1;
-        let new_rule = ProjectIntakeRule {
-            id,
-            label: Some(label.to_owned()),
-            clauses: vec![IssueFilterClause::label(label)],
-            workflow_name: workflow_name.to_owned(),
-        };
-
-        if let Some(fallback_pos) = self.intake_rules.iter().position(|r| r.is_fallback()) {
-            self.intake_rules.insert(fallback_pos, new_rule);
-        } else {
-            self.intake_rules.push(new_rule);
-        }
-        Ok(id)
-    }
-
-    /// Adds an intake rule of filter clauses (single or multi-clause AND)
-    /// right before any catch-all fallback row.
-    pub fn add_intake_rule_with_clauses(
-        &mut self,
-        clauses: Vec<IssueFilterClause>,
-        workflow_name: &str,
-    ) -> Result<u64, ProjectSettingsError> {
-        let cleaned: Vec<IssueFilterClause> = clauses
-            .into_iter()
-            .filter(|clause| !clause.is_empty())
-            .collect();
-        if cleaned.is_empty() {
-            return Err(ProjectSettingsError::EmptyRuleConditions);
-        }
-
-        // Preserve existing single positive-label error messages for callers.
-        if cleaned.len() == 1 && cleaned[0].is_label() {
-            return self.add_intake_rule(&cleaned[0].value, workflow_name);
-        }
-
-        let workflow_name = workflow_name.trim();
-        if workflow_name.is_empty() {
-            return Err(ProjectSettingsError::EmptyWorkflowName);
-        }
-
-        let candidate_keys: Vec<String> =
-            cleaned.iter().map(IssueFilterClause::dedupe_key).collect();
-        let candidate_summary = cleaned
-            .iter()
-            .map(|clause| clause.summary(None))
-            .collect::<Vec<_>>()
-            .join(" and ");
-
-        if self.intake_rules.iter().any(|existing| {
-            let existing_keys: Vec<String> = existing
-                .effective_clauses()
-                .iter()
-                .map(IssueFilterClause::dedupe_key)
-                .collect();
-            existing_keys == candidate_keys
-        }) {
-            return Err(ProjectSettingsError::DuplicateRuleCondition(
-                candidate_summary,
-            ));
-        }
-
-        let id = self.next_rule_id;
-        self.next_rule_id += 1;
-        let new_rule = ProjectIntakeRule {
-            id,
-            label: None,
-            clauses: cleaned,
-            workflow_name: workflow_name.to_owned(),
-        };
-
-        if let Some(fallback_pos) = self.intake_rules.iter().position(|r| r.is_fallback()) {
-            self.intake_rules.insert(fallback_pos, new_rule);
-        } else {
-            self.intake_rules.push(new_rule);
-        }
-        Ok(id)
-    }
-
-    /// Removes a non-fallback intake rule by id.
-    pub fn remove_intake_rule(&mut self, id: u64) -> bool {
-        if let Some(pos) = self
-            .intake_rules
-            .iter()
-            .position(|rule| rule.id == id && !rule.is_fallback())
-        {
-            self.intake_rules.remove(pos);
-            true
-        } else {
-            false
-        }
     }
 
     /// Parses and updates `max_concurrent_runs` from a text field value.
@@ -1068,7 +758,6 @@ impl ProjectSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_module_api::issues::standard;
 
     #[test]
     fn settings_saved_with_openrouter_load_with_claude_as_default_provider() {
@@ -1356,58 +1045,22 @@ mod tests {
             "Connected · 14 open issues · synced 1 min ago"
         );
         assert_eq!(
-            settings.intake_rules_subtitle(&[]),
-            "Open issues labeled agent-ready become work. The first matching rule picks the workflow."
+            settings
+                .intakes
+                .iter()
+                .map(|row| row.workflow_name.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("Fix issue"),
+                Some("Docs refresh"),
+                Some("Triage new issues")
+            ]
         );
-        assert_eq!(settings.intake_rules.len(), 3);
-        assert_eq!(
-            settings.intake_rules[0].condition_text(&[]),
-            "has label bug"
-        );
-        assert_eq!(settings.intake_rules[0].workflow_name, "Fix issue");
-        assert_eq!(
-            settings.intake_rules[1].condition_text(&[]),
-            "has label docs"
-        );
-        assert_eq!(settings.intake_rules[1].workflow_name, "Docs refresh");
-        assert_eq!(
-            settings.intake_rules[2].condition_text(&[]),
-            "matches anything else"
-        );
-        assert_eq!(settings.intake_rules[2].workflow_name, "Triage new issues");
         assert_eq!(settings.max_concurrent_runs, 2);
         assert!(settings.auto_start_matching_work);
         assert!(settings.sources.first().unwrap().settings.add_working_label);
         assert!(settings.comment_with_run_summary);
         assert!(settings.link_pr_closes_issue);
-    }
-
-    #[test]
-    fn adding_intake_rule_inserts_before_fallback_and_validates_duplicates() {
-        let mut settings =
-            ProjectSettings::for_project("api-gateway", "/workspace/api-gateway", "main");
-
-        let id = settings
-            .add_intake_rule("security", "Fix issue")
-            .expect("rule should be added");
-        assert_eq!(settings.intake_rules.len(), 4);
-        assert_eq!(
-            settings.intake_rules[2].condition_text(&[]),
-            "has label security"
-        );
-        assert!(settings.intake_rules[3].is_fallback());
-
-        let dup = settings.add_intake_rule("BUG", "Docs refresh");
-        assert_eq!(
-            dup,
-            Err(ProjectSettingsError::DuplicateRuleLabel("BUG".to_owned()))
-        );
-
-        assert!(settings.remove_intake_rule(id));
-        assert_eq!(settings.intake_rules.len(), 3);
-        // Fallback row cannot be removed.
-        let fallback_id = settings.intake_rules[2].id;
-        assert!(!settings.remove_intake_rule(fallback_id));
     }
 
     #[test]
@@ -1495,66 +1148,5 @@ mod tests {
             settings.env_vars.last().unwrap().display_value(),
             "••••••••••••ab𝄞𝄞"
         );
-    }
-
-    #[test]
-    fn supports_optional_github_search_filters_and_assignee_or_multi_clause_intake_rules() {
-        let mut settings = ProjectSettings::empty("my-service", "/repo/my-service", "main");
-        assert!(settings.effective_intake_filter_clauses().is_empty());
-        settings
-            .add_intake_filter(IssueFilterClause::standard(
-                standard::ASSIGNEE,
-                "@factory-bot",
-                false,
-            ))
-            .unwrap();
-        settings
-            .add_intake_filter(IssueFilterClause::standard(
-                standard::LABEL,
-                "blocked",
-                true,
-            ))
-            .unwrap();
-        assert_eq!(
-            settings.intake_filter_preview(),
-            "assignee:factory-bot -label:blocked"
-        );
-        assert_eq!(
-            settings.intake_rules_subtitle(&[]),
-            "Open issues matching assigned to @factory-bot and excludes label blocked become work. The first matching rule picks the workflow."
-        );
-
-        settings.set_fallback_workflow("Triage new issues");
-        let rule_id = settings
-            .add_intake_rule_with_clauses(
-                vec![
-                    IssueFilterClause::standard(standard::ASSIGNEE, "@alice", false),
-                    IssueFilterClause::standard(standard::MILESTONE, "v2.0", false),
-                ],
-                "Release prep",
-            )
-            .unwrap();
-        assert_eq!(settings.intake_rules.len(), 2);
-        assert_eq!(
-            settings.intake_rules[0].condition_text(&[]),
-            "assigned to @alice and milestone v2.0"
-        );
-        assert!(settings.intake_rules[1].is_fallback());
-
-        // Duplicate multi-clause condition is rejected.
-        assert!(matches!(
-            settings.add_intake_rule_with_clauses(
-                vec![
-                    IssueFilterClause::standard(standard::ASSIGNEE, "ALICE", false),
-                    IssueFilterClause::standard(standard::MILESTONE, "V2.0", false),
-                ],
-                "Other",
-            ),
-            Err(ProjectSettingsError::DuplicateRuleCondition(_))
-        ));
-
-        assert!(settings.remove_intake_rule(rule_id));
-        assert!(settings.remove_intake_filter(0));
-        assert_eq!(settings.intake_filter_preview(), "-label:blocked");
     }
 }

@@ -22,13 +22,20 @@ fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
     let project = db.register_project("app", repo, "main", "").unwrap();
     let mut queue = ProjectWorkQueue::empty("app");
     queue.trusted_authors_only = false;
-    queue.update_intake_rules(vec![], vec![], "Fix issue".to_owned());
+
     let github = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 12);
     let plan = WorkKey::new(ProjectSourceId::new("itsaplan"), WorkKind::Issue, 12);
     for (key, issue) in [
         (&github, Issue::new(12, "Bug", "")),
         (&plan, Issue::new(12, "Request", "").with_key("MKT-12")),
     ] {
+        let mut row = factory_types::ProjectIntake::new(
+            key.source_id.as_str(),
+            key.source_id.clone(),
+            key.kind,
+        );
+        row.workflow_name = Some("Fix issue".into());
+        queue.intakes.add(row).unwrap();
         queue.apply_issue_list(
             &key.source_id,
             key.kind,
@@ -81,9 +88,10 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
 
     // Verify reference banner, columns, cards, sidebar slot summary, and right inspector.
     assert!(app.screen().shows("Work queue"));
-    assert!(app.screen().shows(
-        "Open issues labeled agent-ready become work. Bugs go to Fix issue, docs to Docs refresh, everything else to Triage new issues."
-    ));
+    assert!(
+        app.screen()
+            .shows("Bugs → Fix issue, Docs → Docs refresh, Triage → Triage new issues")
+    );
     assert!(app.screen().shows("Ready for agents"));
     assert!(app.screen().shows("In progress"));
     assert!(app.screen().shows("Needs you"));
@@ -1019,16 +1027,22 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
 
     assert!(app.screen().shows("Intake rules"));
     assert!(app.screen().shows(
-        "Open issues labeled agent-ready become work. The first matching rule picks the workflow."
+        "The first matching intake picks the workflow. Leave conditions empty to match all issues."
     ));
     assert!(app.screen().shows("Order"));
     assert!(app.screen().shows("When the issue"));
     assert!(app.screen().shows("Run workflow"));
-    assert!(app.screen().shows("has label bug"));
+    assert!(
+        app.screen()
+            .shows("has label bug and has label agent-ready")
+    );
     assert!(app.screen().shows("Fix issue"));
-    assert!(app.screen().shows("has label docs"));
+    assert!(
+        app.screen()
+            .shows("has label docs and has label agent-ready")
+    );
     assert!(app.screen().shows("Docs refresh"));
-    assert!(app.screen().shows("matches anything else"));
+    assert!(app.screen().shows("has label agent-ready"));
     assert!(app.screen().shows("Triage new issues"));
     assert!(app.screen().shows("Add Rule"));
     assert!(app.screen().shows("Runs at once for this project"));
@@ -1055,7 +1069,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
             .shows("Link the pull request so merging closes the issue")
     );
 
-    // Add a new intake rule and verify it appears before the fallback row.
+    // Append an intake and verify its condition appears.
     app.press("id:ps-add-rule-btn").unwrap();
     app.wait_for("id:ps-new-rule-label").unwrap();
     app.type_text("id:ps-new-rule-label", "security").unwrap();
@@ -1063,14 +1077,17 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     app.wait_for("has label security").unwrap();
 
     // Switch issue source to It's a Plan, whose issues no pull request closes, so linking one
-    // isn't offered, and back to GitHub Issues, which offers it again and waits to be verified.
+    // isn't offered, and back to the already verified GitHub connection.
     app.press("id:ps-source-itsaplan").unwrap();
     app.wait_for_gone("id:ps-update-link-pr", std::time::Duration::from_secs(10))
         .unwrap();
     assert!(app.screen().shows("Ready to verify · press Test & Sync"));
     app.press("id:ps-source-github").unwrap();
     app.wait_for("id:ps-update-link-pr").unwrap();
-    assert!(app.screen().shows("Ready to verify · press Test & Sync"));
+    assert!(
+        app.screen()
+            .shows("Connected · 14 open issues · synced 1 min ago")
+    );
 
     // Toggle the trusted-author, auto-start and issue-update checkboxes.
     app.press("id:ps-trusted-authors-checkbox").unwrap();
@@ -1919,6 +1936,42 @@ steps:
     }
 }
 
+// Existing assignments can refer to a workflow that was removed or changed on disk.
+// The settings editor rejects those assignments on a new save.
+#[cfg(unix)]
+fn register_issue_intakes(
+    db_path: &std::path::Path,
+    repo: &std::path::Path,
+    name: &str,
+    label: &str,
+    first: &str,
+    rest: &str,
+) {
+    let db = factory_core::ProjectDatabase::open(db_path).unwrap();
+    let project = db.register_project(name, repo, "main", "").unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty(name, &repo.display().to_string(), "main");
+    settings.github_repo = format!("acme/{name}");
+    for (title, workflow, specific) in [(label, first, true), ("Other", rest, false)] {
+        let mut row = factory_types::ProjectIntake::new(
+            title,
+            settings.sources.first().unwrap().id.clone(),
+            factory_types::WorkKind::Issue,
+        );
+        if specific {
+            row.filters
+                .push(factory_core::issues::IssueFilterClause::label(label));
+        }
+        row.filters
+            .push(factory_core::issues::IssueFilterClause::label(
+                "agent-ready",
+            ));
+        row.workflow_name = Some(workflow.into());
+        settings.intakes.add(row).unwrap();
+    }
+    db.save_project_settings(project.id, &settings).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn github_intake_syncs_real_issues_persists_settings_and_updates_working_label() {
@@ -2021,17 +2074,15 @@ exit 0
     write_fake_cli(&bin_dir, "gh", &gh_script);
 
     {
+        register_issue_intakes(
+            &db_path,
+            &repo_dir,
+            "billing-api",
+            "bug",
+            "Fix issue",
+            "Triage new issues",
+        );
         let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
-
-        // Register the real git repository.
-        app.press("id:dashboard-empty-register-project").unwrap();
-        app.wait_for("Add a project").unwrap();
-        app.press("id:register-mode-link").unwrap();
-        app.type_text("text:Project name", "billing-api").unwrap();
-        app.type_text("text:Repository path", &repo_dir.display().to_string())
-            .unwrap();
-        app.press("role:button[Link Project]").unwrap();
-        app.wait_for("Registered project 'billing-api'").unwrap();
 
         // The GitHub module's settings start from the repository's `acme/billing-api` origin.
         app.press_key("mod+shift+,").unwrap();
@@ -2045,21 +2096,6 @@ exit 0
         );
         assert!(app.screen().shows("Ready to verify · press Test & Sync"));
 
-        // Configure a `label:agent-ready` search filter, a `bug -> Fix issue` rule, and a fallback workflow (`Triage new issues`).
-        app.press("id:ps-add-filter-btn").unwrap();
-        app.wait_for("id:ps-filter-value").unwrap();
-        app.type_text("id:ps-filter-value", "agent-ready").unwrap();
-        app.press("id:ps-filter-save").unwrap();
-        app.wait_for("Query: label:agent-ready").unwrap();
-
-        app.type_text("id:ps-fallback-workflow", "Triage new issues")
-            .unwrap();
-        app.press("id:ps-add-rule-btn").unwrap();
-        app.wait_for("id:ps-new-rule-label").unwrap();
-        app.type_text("id:ps-new-rule-label", "bug").unwrap();
-        app.press("id:ps-rule-save").unwrap();
-        app.wait_for("has label bug").unwrap();
-
         // Sync through the GitHub module with `Test & Sync`.
         app.press("id:ps-source-sync-btn").unwrap();
         app.wait_for("Connected · 3 open issues · synced just now")
@@ -2071,7 +2107,7 @@ exit 0
             .unwrap();
         assert!(app.screen().shows("Retry webhook timeouts"));
         assert!(app.screen().shows("Audit billing metrics"));
-        assert!(app.screen().shows("label bug → Fix issue"));
+        assert!(app.screen().shows("bug → Fix issue"));
         assert!(
             app.screen()
                 .shows("1 open issue doesn't match the intake rules")
@@ -2921,6 +2957,13 @@ mod its_a_plan {
         app.wait_for_within("Marketing \u{b7} acme.MKT", WAIT)
             .unwrap();
 
+        // An unfiltered intake queues open issues for manual workflow selection.
+        app.press("id:ps-add-rule-btn").unwrap();
+        app.wait_for("id:ps-new-rule-workflow").unwrap();
+        app.clear("id:ps-new-rule-workflow").unwrap();
+        app.press("id:ps-rule-save").unwrap();
+        app.wait_for("matches all").unwrap();
+
         // Test & Sync asks the pane's server with the pane's key, and syncs. What the page's own
         // reads ask lands first, so it isn't counted as what the sync sent.
         app.wait_until_idle().unwrap();
@@ -3223,13 +3266,12 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
     // Every open issue labeled agent-ready goes to Fix issue.
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("billing-api · Issues & intake").unwrap();
-    app.press("id:ps-add-filter-btn").unwrap();
-    app.wait_for("id:ps-filter-value").unwrap();
-    app.type_text("id:ps-filter-value", "agent-ready").unwrap();
-    app.press("id:ps-filter-save").unwrap();
-    app.wait_for("Query: label:agent-ready").unwrap();
-    app.type_text("id:ps-fallback-workflow", "Fix issue")
+    app.press("id:ps-add-rule-btn").unwrap();
+    app.wait_for("id:ps-new-rule-label").unwrap();
+    app.type_text("id:ps-new-rule-label", "agent-ready")
         .unwrap();
+    app.press("id:ps-rule-save").unwrap();
+    app.wait_for("has label agent-ready").unwrap();
     app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for("Connected · 2 open issues · synced just now")
         .unwrap();
@@ -3358,40 +3400,21 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
         ),
     );
 
+    register_issue_intakes(
+        &db_path,
+        &repo_dir,
+        "ledger-api",
+        "notes",
+        "Release notes",
+        "Fix issue",
+    );
     let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
-    app.press("id:dashboard-empty-register-project").unwrap();
-    app.wait_for("Add a project").unwrap();
-    app.press("id:register-mode-link").unwrap();
-    app.type_text("text:Project name", "ledger-api").unwrap();
-    app.type_text("text:Repository path", &repo_dir.display().to_string())
-        .unwrap();
-    app.press("role:button[Link Project]").unwrap();
-    app.wait_for("Registered project 'ledger-api'").unwrap();
-
-    // Issues labeled notes go to Release notes, which Project Settings flags; the rest go to
-    // Fix issue.
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("ledger-api · Issues & intake").unwrap();
-    app.press("id:ps-add-filter-btn").unwrap();
-    app.wait_for("id:ps-filter-value").unwrap();
-    app.type_text("id:ps-filter-value", "agent-ready").unwrap();
-    app.press("id:ps-filter-save").unwrap();
-    app.wait_for("Query: label:agent-ready").unwrap();
-    app.type_text("id:ps-fallback-workflow", "Fix issue")
-        .unwrap();
-    app.press("id:ps-add-rule-btn").unwrap();
-    app.wait_for("id:ps-new-rule-label").unwrap();
-    app.type_text("id:ps-new-rule-label", "notes").unwrap();
-    app.clear("id:ps-new-rule-workflow").unwrap();
-    app.type_text("id:ps-new-rule-workflow", "Release notes")
-        .unwrap();
-    app.press("id:ps-rule-save").unwrap();
-    app.wait_for("has label notes").unwrap();
     app.wait_for(
         "An issue can't run 'Release notes': its input 'version' is required and has no default. Issues this rule sends there wait in the Work Queue.",
     )
     .unwrap();
-    assert!(!app.screen().matches("id:ps-fallback-problem").unwrap());
     app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for("Connected · 3 open issues · synced just now")
         .unwrap();
@@ -3496,7 +3519,11 @@ fn a_long_blocked_by_message_wraps_inside_the_work_queue_inspector() {
             .unwrap();
         let mut settings = synced_intake_settings("wrap-api", &repo_dir);
         // Its issues go to a workflow it doesn't have, so one that starts is held in Needs setup.
-        settings.set_fallback_workflow("Triage");
+        let id = settings.intakes.iter().next().unwrap().id;
+        settings
+            .intakes
+            .edit(id, |row| row.workflow_name = Some("Triage".into()))
+            .unwrap();
         settings.auto_start_matching_work = false;
         db.save_project_settings(project.id, &settings).unwrap();
     }
@@ -4546,10 +4573,17 @@ fn synced_intake_settings(
         "main",
     );
     settings.github_repo = format!("acme/{name}");
-    settings.intake_filters = vec![factory_core::issues::IssueFilterClause::label(
-        "agent-ready",
-    )];
-    settings.set_fallback_workflow("Fix issue");
+    let mut row = factory_types::ProjectIntake::new(
+        "Ready",
+        settings.sources.first().unwrap().id.clone(),
+        factory_types::WorkKind::Issue,
+    );
+    row.filters
+        .push(factory_core::issues::IssueFilterClause::label(
+            "agent-ready",
+        ));
+    row.workflow_name = Some("Fix issue".into());
+    settings.intakes.add(row).unwrap();
     settings
         .sources
         .first_settings_mut()
@@ -4994,22 +5028,16 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
         .unwrap();
     app.press("id:ps-source-setting-repository-save").unwrap();
 
-    app.press("id:ps-add-filter-btn").unwrap();
-    app.wait_for("id:ps-filter-value").unwrap();
-    app.press("id:ps-filter-qualifier").unwrap();
-    app.press("role:option[Assigned to]").unwrap();
-    app.type_text("id:ps-filter-value", "@factory-bot").unwrap();
-    app.press("id:ps-filter-save").unwrap();
-    app.wait_for("Query: assignee:factory-bot").unwrap();
-
-    // Add a label rule (`has label bug -> Fix issue`) and a fallback workflow (`Agent Triage`).
-    app.type_text("id:ps-fallback-workflow", "Agent Triage")
-        .unwrap();
+    // The project has no workflows. The winning intake queues the issue unassigned.
     app.press("id:ps-add-rule-btn").unwrap();
     app.wait_for("id:ps-new-rule-label").unwrap();
-    app.type_text("id:ps-new-rule-label", "bug").unwrap();
+    app.press("id:ps-new-rule-qualifier").unwrap();
+    app.press("role:option[Assigned to]").unwrap();
+    app.type_text("id:ps-new-rule-label", "@factory-bot")
+        .unwrap();
+    app.clear("id:ps-new-rule-workflow").unwrap();
     app.press("id:ps-rule-save").unwrap();
-    app.wait_for("has label bug").unwrap();
+    app.wait_for("assigned to @factory-bot").unwrap();
 
     // Sync via GitHub CLI: GitHub's search applies the assignee filter, and #501 + #502 are
     // queued while #503, opened by an outside contributor, waits in Unmatched.
@@ -5122,13 +5150,13 @@ fn an_incomplete_issue_list_says_so_and_leaves_ready_work_in_place() {
     app.type_text("id:ps-source-setting-repository", "acme/billing-api")
         .unwrap();
     app.press("id:ps-source-setting-repository-save").unwrap();
-    app.press("id:ps-add-filter-btn").unwrap();
-    app.wait_for("id:ps-filter-value").unwrap();
-    app.type_text("id:ps-filter-value", "agent-ready").unwrap();
-    app.press("id:ps-filter-save").unwrap();
-    app.wait_for("Query: label:agent-ready").unwrap();
-    app.type_text("id:ps-fallback-workflow", "Fix issue")
+    app.press("id:ps-add-rule-btn").unwrap();
+    app.wait_for("id:ps-new-rule-label").unwrap();
+    app.type_text("id:ps-new-rule-label", "agent-ready")
         .unwrap();
+    app.clear("id:ps-new-rule-workflow").unwrap();
+    app.press("id:ps-rule-save").unwrap();
+    app.wait_for("has label agent-ready").unwrap();
     answer_search(false, &[101, 102]);
     app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for("Synced acme/billing-api — 2 open (2 ready, 2 newly queued, 0 unmatched)")
@@ -6611,13 +6639,12 @@ fn retry_step_takes_a_failed_runs_work_queue_item_back_to_in_progress_until_the_
     app.wait_for("Registered project 'invoice-api'").unwrap();
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("invoice-api · Issues & intake").unwrap();
-    app.press("id:ps-add-filter-btn").unwrap();
-    app.wait_for("id:ps-filter-value").unwrap();
-    app.type_text("id:ps-filter-value", "agent-ready").unwrap();
-    app.press("id:ps-filter-save").unwrap();
-    app.wait_for("Query: label:agent-ready").unwrap();
-    app.type_text("id:ps-fallback-workflow", "Fix issue")
+    app.press("id:ps-add-rule-btn").unwrap();
+    app.wait_for("id:ps-new-rule-label").unwrap();
+    app.type_text("id:ps-new-rule-label", "agent-ready")
         .unwrap();
+    app.press("id:ps-rule-save").unwrap();
+    app.wait_for("has label agent-ready").unwrap();
     app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for("Connected · 1 open issues · synced just now")
         .unwrap();
@@ -7426,22 +7453,28 @@ fn a_long_intake_workflow_and_trusted_host_are_cut_inside_their_rows() {
     };
 
     let temp = TempDir::new().unwrap();
-    let (mut rule_id, mut fallback_id) = (0, 0);
+    let (mut rule_id, mut fallback_id) = (String::new(), String::new());
     let mut app = project_settings_at_1100(
         &temp,
         "long-rules",
         "ps-tab-issues-intake",
         |_, _, settings| {
-            settings.set_fallback_workflow("Fix issue");
-            rule_id = settings
-                .add_intake_rule("ship", LONG_INTAKE_WORKFLOW)
-                .unwrap();
-            fallback_id = settings
-                .intake_rules
-                .iter()
-                .find(|rule| rule.is_fallback())
-                .unwrap()
-                .id;
+            let source = settings.sources.first().unwrap().id.clone();
+            let mut row = factory_types::ProjectIntake::new(
+                "Ship",
+                source.clone(),
+                factory_types::WorkKind::Issue,
+            );
+            row.filters
+                .push(factory_core::issues::IssueFilterClause::label("ship"));
+            row.workflow_name = Some(LONG_INTAKE_WORKFLOW.into());
+            rule_id = row.id.to_string();
+            settings.intakes.add(row).unwrap();
+            let mut all =
+                factory_types::ProjectIntake::new("All", source, factory_types::WorkKind::Issue);
+            all.workflow_name = Some("Fix issue".into());
+            fallback_id = all.id.to_string();
+            settings.intakes.add(all).unwrap();
             for host in [LONG_TRUSTED_HOST, "registry.npmjs.org"] {
                 settings.sandbox_network.add_trusted_host(host).unwrap();
             }

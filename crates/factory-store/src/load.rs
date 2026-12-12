@@ -423,22 +423,19 @@ impl AppState {
             for project in factory.projects() {
                 let path_str = project.root_path.display().to_string();
                 if demo_mode {
-                    work_queues.insert(
-                        project.name.clone(),
-                        ProjectWorkQueue::for_project(&project.name),
+                    let settings = ProjectSettings::for_project(
+                        &project.name,
+                        &path_str,
+                        &project.default_branch,
                     );
+                    let mut queue = ProjectWorkQueue::for_project(&project.name);
+                    queue.intakes = settings.intakes.clone();
+                    work_queues.insert(project.name.clone(), queue);
                     workflows_overviews.insert(
                         project.name.clone(),
                         ProjectWorkflowsOverview::for_project(&project.name),
                     );
-                    project_settings.insert(
-                        project.name.clone(),
-                        ProjectSettings::for_project(
-                            &project.name,
-                            &path_str,
-                            &project.default_branch,
-                        ),
-                    );
+                    project_settings.insert(project.name.clone(), settings);
                 } else {
                     let project_span = factory_logging::boot_log::span("boot.store.project_load");
                     let t_settings = std::time::Instant::now();
@@ -522,12 +519,7 @@ impl AppState {
                         .unwrap_or_default();
                     running.extend(held.queue_issues(&project.name, &queue));
                     queue.requeue_interrupted_runs(|issue| running.contains(issue));
-                    if !settings.github_repo.trim().is_empty()
-                        || !settings.intake_filters.is_empty()
-                        || !settings.intake_rules.is_empty()
-                    {
-                        apply_project_settings_to_queue(&settings, &mut queue);
-                    }
+                    apply_project_settings_to_queue(&settings, &mut queue);
                     let queue_ms = t_queue.elapsed().as_secs_f64() * 1000.0;
 
                     work_queues.insert(project.name.clone(), queue);

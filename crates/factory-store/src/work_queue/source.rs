@@ -279,7 +279,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                         }
 
                         background_job = Some(SyncJob {
-                            filters: settings.effective_intake_filter_clauses(),
+                            filters: settings.intakes.listing_filters(&source_id, factory_types::WorkKind::Issue),
                             project_name: settings.project_name,
                             source_id,
                             source,
@@ -309,6 +309,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
         target: "bruk::work_queue",
         "work_queue.sync.start project={project_name:?} source={source} kind={kind:?}"
     );
+    let listing_filters = filters.clone();
     let saves_key = (project_name.clone(), source.clone());
     let saves = crate::issue_sources::source_saves();
     let pane_saves = crate::module_pages::pane_saves();
@@ -350,6 +351,11 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                                     return;
                                 };
                                 if !settings.sources.first().is_some_and(|s| s.id == source_id && s.module_source_id == source) {
+                                    return;
+                                }
+                                // A listing narrowed by old filters cannot prove a new server-only
+                                // condition or retire work outside the old search.
+                                if settings.intakes.listing_filters(&source_id, factory_types::WorkKind::Issue) != listing_filters {
                                     return;
                                 }
                                 let Some(connection) = settings.sources.settings_mut(&source_id) else {

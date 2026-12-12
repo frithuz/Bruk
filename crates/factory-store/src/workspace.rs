@@ -798,7 +798,7 @@ fn source_error_notice(error: Option<&str>) -> Option<String> {
     })
 }
 
-/// What to say when intake rules in `settings` (the fallback's among them) name workflows of
+/// What to say when enabled issue intakes in `settings` name workflows of
 /// `overview` an issue can't run, as Project Settings › Issues & intake flags them: their issues
 /// wait in the Work queue.
 fn intake_problem_notice(
@@ -807,9 +807,10 @@ fn intake_problem_notice(
 ) -> Option<String> {
     let mut named = BTreeSet::new();
     let problems: Vec<String> = settings
-        .intake_rules
+        .intakes
         .iter()
-        .map(|rule| rule.workflow_name.trim())
+        .filter(|row| row.enabled && row.kind == factory_types::WorkKind::Issue)
+        .filter_map(|row| row.workflow_name.as_deref().map(str::trim))
         .filter(|name| named.insert(*name))
         .filter_map(|name| overview_intake_problem(overview, name))
         .collect();

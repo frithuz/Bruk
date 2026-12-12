@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use factory_types::{
-    GITHUB_ISSUE_SOURCE, IntakeId, IntakeRoute, ProjectIntakes, ProjectSourceId, WorkKey, WorkKind,
+    GITHUB_ISSUE_SOURCE, IntakeId, IntakeRoute, ProjectIntake, ProjectIntakes, ProjectSourceId,
+    WorkKey, WorkKind,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use factory_module_api::issues::{
     DEFAULT_TRUSTED_AUTHORS, Issue, IssueFilterClause, IssueFilterQualifier, IssueList,
-    effective_clauses, issue_reference, normalize_handle, standard,
+    issue_reference, normalize_handle, standard,
 };
 
 /// Display mode for the project work queue canvas.
@@ -61,92 +62,6 @@ impl WorkQueueStage {
             Self::NeedsYou => "Needs you",
             Self::NeedsSetup => "Needs setup",
             Self::DoneThisWeek => "Done",
-        }
-    }
-}
-
-/// Maps one or more filter clauses (label, assignee, author, milestone, etc.) to a target
-/// workflow during intake triage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IntakeRule {
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub clauses: Vec<IssueFilterClause>,
-    pub workflow_name: String,
-}
-
-impl IntakeRule {
-    pub fn by_label(label: impl Into<String>, workflow_name: impl Into<String>) -> Self {
-        let label = label.into();
-        Self {
-            clauses: vec![IssueFilterClause::label(&label)],
-            label,
-            workflow_name: workflow_name.into(),
-        }
-    }
-
-    pub fn by_assignee(assignee: impl Into<String>, workflow_name: impl Into<String>) -> Self {
-        let assignee = normalize_handle(&assignee.into());
-        Self {
-            label: String::new(),
-            clauses: vec![IssueFilterClause::standard(
-                standard::ASSIGNEE,
-                assignee,
-                false,
-            )],
-            workflow_name: workflow_name.into(),
-        }
-    }
-
-    pub fn with_clauses(clauses: Vec<IssueFilterClause>, workflow_name: impl Into<String>) -> Self {
-        let label = if clauses.len() == 1 && clauses[0].is_label() {
-            clauses[0].value.clone()
-        } else {
-            String::new()
-        };
-        Self {
-            label,
-            clauses,
-            workflow_name: workflow_name.into(),
-        }
-    }
-
-    /// Returns the effective filter clauses evaluated by this rule.
-    pub fn effective_clauses(&self) -> Vec<IssueFilterClause> {
-        if !self.clauses.is_empty() {
-            self.clauses.clone()
-        } else if !self.label.trim().is_empty() {
-            vec![IssueFilterClause::label(self.label.trim())]
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Evaluates whether all clauses of this rule match `issue`.
-    pub fn matches_issue(&self, issue: &Issue) -> bool {
-        let clauses = self.effective_clauses();
-        if clauses.is_empty() {
-            return false;
-        }
-        clauses
-            .iter()
-            .all(|clause| clause.matches(issue) == Some(true))
-    }
-
-    /// Short matched-rule text shown in the Work Queue inspector. `qualifiers` are the issue
-    /// source's, for how its own qualifiers read.
-    pub fn matched_rule_text(&self, qualifiers: &[IssueFilterQualifier]) -> String {
-        let clauses = self.effective_clauses();
-        if clauses.len() == 1 && clauses[0].is_label() {
-            format!("label {} → {}", clauses[0].value, self.workflow_name)
-        } else {
-            let summary = clauses
-                .iter()
-                .map(|clause| clause.summary_in(qualifiers))
-                .collect::<Vec<_>>()
-                .join(" and ");
-            format!("{summary} → {}", self.workflow_name)
         }
     }
 }
@@ -290,10 +205,9 @@ pub struct ProjectWorkQueue {
     pub project_name: String,
     pub tracker_name: String,
     pub repo_slug: String,
-    #[serde(default)]
-    pub intake_filters: Vec<IssueFilterClause>,
-    pub intake_rules: Vec<IntakeRule>,
-    pub fallback_workflow: String,
+    /// Runtime view of project settings, restored when the project loads.
+    #[serde(skip)]
+    pub intakes: ProjectIntakes,
     pub workflows: Vec<ProjectWorkflowSummary>,
     pub items: Vec<WorkQueueItem>,
     pub unmatched_issues: Vec<UnmatchedIssue>,
@@ -340,6 +254,51 @@ fn sample_issue(number: u32) -> WorkKey {
     )
 }
 
+/// Ordered issue intakes for the demo projects.
+pub fn sample_intakes() -> ProjectIntakes {
+    let rows = [
+        ("Bugs", Some("bug"), "Fix issue"),
+        ("Docs", Some("docs"), "Docs refresh"),
+        ("Triage", None, "Triage new issues"),
+    ]
+    .map(|(name, label, workflow)| {
+        let mut row = ProjectIntake::new(
+            name,
+            ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
+            WorkKind::Issue,
+        );
+        if let Some(label) = label {
+            row.filters.push(IssueFilterClause::label(label));
+        }
+        row.filters.push(IssueFilterClause::label("agent-ready"));
+        row.workflow_name = Some(workflow.into());
+        row
+    });
+    ProjectIntakes::try_from(Vec::from(rows)).expect("valid demo intakes")
+}
+
+struct Assignment {
+    id: Option<IntakeId>,
+    workflow: String,
+    description: String,
+}
+
+impl Assignment {
+    fn manual() -> Self {
+        Self {
+            id: None,
+            workflow: "Unassigned".into(),
+            description: "Manually queued".into(),
+        }
+    }
+
+    fn apply(self, item: &mut WorkQueueItem) {
+        item.intake_id = self.id;
+        item.workflow_name = self.workflow;
+        item.matched_rule = self.description;
+    }
+}
+
 /// One listing only describes a single number space within a project.
 #[derive(Clone, Copy)]
 struct ListingScope<'a> {
@@ -364,9 +323,7 @@ impl ProjectWorkQueue {
             project_name: project_name.to_owned(),
             tracker_name: String::new(),
             repo_slug: String::new(),
-            intake_filters: Vec::new(),
-            intake_rules: Vec::new(),
-            fallback_workflow: String::new(),
+            intakes: ProjectIntakes::default(),
             workflows: Vec::new(),
             items: Vec::new(),
             unmatched_issues: Vec::new(),
@@ -406,12 +363,7 @@ impl ProjectWorkQueue {
             project_name: "api-gateway".to_owned(),
             tracker_name: "GitHub Issues".to_owned(),
             repo_slug: slug.to_owned(),
-            intake_filters: vec![IssueFilterClause::label("agent-ready")],
-            intake_rules: vec![
-                IntakeRule::by_label("bug", "Fix issue"),
-                IntakeRule::by_label("docs", "Docs refresh"),
-            ],
-            fallback_workflow: "Triage new issues".to_owned(),
+            intakes: sample_intakes(),
             workflows: vec![
                 ProjectWorkflowSummary {
                     name: "Release prep".to_owned(),
@@ -684,12 +636,7 @@ impl ProjectWorkQueue {
             project_name: "marketing-site".to_owned(),
             tracker_name: "GitHub Issues".to_owned(),
             repo_slug: slug.to_owned(),
-            intake_filters: vec![IssueFilterClause::label("agent-ready")],
-            intake_rules: vec![
-                IntakeRule::by_label("bug", "Fix issue"),
-                IntakeRule::by_label("docs", "Docs refresh"),
-            ],
-            fallback_workflow: "Triage new issues".to_owned(),
+            intakes: sample_intakes(),
             workflows: vec![
                 ProjectWorkflowSummary {
                     name: "Fix issue".to_owned(),
@@ -796,12 +743,7 @@ impl ProjectWorkQueue {
             project_name: "mobile-app".to_owned(),
             tracker_name: "Linear".to_owned(),
             repo_slug: slug.to_owned(),
-            intake_filters: vec![IssueFilterClause::label("agent-ready")],
-            intake_rules: vec![
-                IntakeRule::by_label("bug", "Fix issue"),
-                IntakeRule::by_label("docs", "Docs refresh"),
-            ],
-            fallback_workflow: "Triage new issues".to_owned(),
+            intakes: sample_intakes(),
             workflows: vec![
                 ProjectWorkflowSummary {
                     name: "Fix issue".to_owned(),
@@ -899,12 +841,7 @@ impl ProjectWorkQueue {
             project_name: project_name.to_owned(),
             tracker_name: "GitHub Issues".to_owned(),
             repo_slug: slug,
-            intake_filters: vec![IssueFilterClause::label("agent-ready")],
-            intake_rules: vec![
-                IntakeRule::by_label("bug", "Fix issue"),
-                IntakeRule::by_label("docs", "Docs refresh"),
-            ],
-            fallback_workflow: "Triage new issues".to_owned(),
+            intakes: sample_intakes(),
             workflows: vec![
                 ProjectWorkflowSummary {
                     name: "Fix issue".to_owned(),
@@ -1088,29 +1025,6 @@ impl ProjectWorkQueue {
         None
     }
 
-    /// Resolves `(workflow_name, matched_rule)` for a given issue label.
-    pub fn match_workflow_for_label(&self, label: &str) -> (String, String) {
-        self.match_workflow_for_labels(&[label.to_owned()])
-            .unwrap_or_else(|| {
-                let fallback = if self.fallback_workflow.trim().is_empty() {
-                    "Unassigned".to_owned()
-                } else {
-                    self.fallback_workflow.clone()
-                };
-                let rule = if self.fallback_workflow.trim().is_empty() {
-                    "no workflow rule".to_owned()
-                } else {
-                    format!("fallback → {fallback}")
-                };
-                (fallback, rule)
-            })
-    }
-
-    /// Returns all active project-level intake filter clauses.
-    pub fn effective_intake_filter_clauses(&self) -> Vec<IssueFilterClause> {
-        effective_clauses(&self.intake_filters)
-    }
-
     /// What the project's issue source calls the authors it trusts: [`Self::trusted_authors`],
     /// or [`DEFAULT_TRUSTED_AUTHORS`] while that's blank.
     pub fn trusted_authors_phrase(&self) -> &str {
@@ -1120,12 +1034,12 @@ impl ProjectWorkQueue {
         }
     }
 
-    /// Evaluates project-level intake filters against `issue`.
-    ///
-    /// Returns `None` when `issue` passes all filters (or when `server_filtered` already satisfied
-    /// server-side clauses), or `Some(reason)` describing why it doesn't: an author the project
-    /// doesn't trust, or the first failing clause.
-    fn first_intake_filter_failure(&self, issue: &Issue, server_filtered: bool) -> Option<String> {
+    fn listing_failure(
+        &self,
+        issue: &Issue,
+        filters: &[IssueFilterClause],
+        server_filtered: bool,
+    ) -> Option<String> {
         if self.trusted_authors_only && !issue.author_trusted {
             let trusted = self.trusted_authors_phrase();
             return Some(match issue.author.as_deref() {
@@ -1133,7 +1047,7 @@ impl ProjectWorkQueue {
                 None => format!("Opened by someone not among the project's {trusted}"),
             });
         }
-        for clause in self.effective_intake_filter_clauses() {
+        for clause in filters {
             match clause.matches(issue) {
                 Some(true) => {}
                 Some(false) => return Some(clause.mismatch_reason_in(&self.qualifiers)),
@@ -1147,85 +1061,74 @@ impl ProjectWorkQueue {
         None
     }
 
-    /// Resolves `(workflow_name, matched_rule)` against a list of issue labels.
-    ///
-    /// Returns `None` when specific intake rules are configured without a fallback workflow
-    /// and none of `labels` matches any rule.
-    pub fn match_workflow_for_labels(&self, labels: &[String]) -> Option<(String, String)> {
-        let synthetic = Issue::new(0, "", "").with_labels(labels.iter().cloned());
-        self.match_workflow_for_issue(&synthetic)
+    fn assignment(
+        &self,
+        key: &WorkKey,
+        issue: &Issue,
+        verified: &[IssueFilterClause],
+    ) -> Option<Assignment> {
+        if key.kind != issue.work_kind() {
+            return None;
+        }
+        let route = if verified.is_empty() {
+            self.intakes.route(&key.source_id, issue)
+        } else {
+            self.intakes.route_with(
+                &key.source_id,
+                issue,
+                |_| true,
+                |_, clause| verified.contains(clause),
+            )
+        }?;
+        let (id, workflow) = match route {
+            IntakeRoute::Assigned {
+                intake_id,
+                workflow_name,
+            } => (intake_id, workflow_name),
+            IntakeRoute::Unassigned { intake_id } => (intake_id, "Unassigned"),
+        };
+        let winner = self.intakes.get(id)?;
+        Some(Assignment {
+            id: Some(id),
+            workflow: workflow.into(),
+            description: format!("{} → {workflow}", winner.name),
+        })
     }
 
-    /// Resolves `(workflow_name, matched_rule)` against a full [`Issue`] (labels, assignees,
-    /// author, milestone, title/body text, comments, dates, exclusions, etc.).
-    pub fn match_workflow_for_issue(&self, issue: &Issue) -> Option<(String, String)> {
-        for rule in &self.intake_rules {
-            if rule.matches_issue(issue) {
-                return Some((
-                    rule.workflow_name.clone(),
-                    rule.matched_rule_text(&self.qualifiers),
-                ));
-            }
-        }
-        let fallback = self.fallback_workflow.trim();
-        if !fallback.is_empty() {
-            return Some((fallback.to_owned(), format!("fallback → {fallback}")));
-        }
-        if self.intake_rules.is_empty() {
-            return Some((
-                "Unassigned".to_owned(),
-                "no workflow rule (assign in inspector)".to_owned(),
-            ));
-        }
-        None
-    }
-
-    /// Picks the most descriptive primary badge for an issue card.
-    fn pick_primary_badge(&self, issue: &Issue) -> String {
-        for rule in &self.intake_rules {
-            if rule.matches_issue(issue) {
-                let clauses = rule.effective_clauses();
-                if let Some(first) = clauses.first() {
-                    match first.qualifier.as_str() {
-                        standard::LABEL if !first.negated => {
-                            if let Some(matched) = issue
-                                .labels
-                                .iter()
-                                .find(|label| label.eq_ignore_ascii_case(&first.value))
-                            {
-                                return matched.clone();
-                            }
-                        }
-                        standard::ASSIGNEE if !first.negated => {
-                            let target = normalize_handle(&first.value);
-                            if let Some(matched) = issue.assignees.iter().find(|a| {
-                                target == "*" || normalize_handle(a).eq_ignore_ascii_case(&target)
-                            }) {
-                                return format!("@{matched}");
-                            }
-                        }
-                        _ => {}
+    fn pick_primary_badge(&self, issue: &Issue, assignment: Option<&Assignment>) -> String {
+        if let Some(first) = assignment
+            .and_then(|a| a.id)
+            .and_then(|id| self.intakes.get(id))
+            .and_then(|row| row.filters.first())
+        {
+            match first.qualifier.as_str() {
+                standard::LABEL if !first.negated => {
+                    if let Some(matched) = issue
+                        .labels
+                        .iter()
+                        .find(|label| label.eq_ignore_ascii_case(&first.value))
+                    {
+                        return matched.clone();
                     }
                 }
-                break;
+                standard::ASSIGNEE if !first.negated => {
+                    let target = normalize_handle(&first.value);
+                    if let Some(matched) = issue.assignees.iter().find(|a| {
+                        target == "*" || normalize_handle(a).eq_ignore_ascii_case(&target)
+                    }) {
+                        return format!("@{matched}");
+                    }
+                }
+                _ => {}
             }
         }
-        if let Some(other) = issue.labels.iter().find(|label| {
-            !self
-                .intake_filters
-                .iter()
-                .any(|f| f.is_label() && f.value.eq_ignore_ascii_case(label))
-        }) {
+        if let Some(other) = issue.labels.first() {
             return other.clone();
         }
         if let Some(assignee) = issue.assignees.first() {
             return format!("@{assignee}");
         }
-        issue
-            .labels
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "issue".to_owned())
+        "issue".to_owned()
     }
 
     /// Applies the issues the project's issue source listed, `tracker_name` being the source's
@@ -1257,7 +1160,7 @@ impl ProjectWorkQueue {
     ///
     /// Preserves in-flight items (`InProgress`, `NeedsYou`, `DoneThisWeek`),
     /// manual workflow overrides, and explicitly skipped work while reconciling
-    /// `ReadyForAgents` and `unmatched_issues` against the current intake filters and rules.
+    /// `ReadyForAgents` and `unmatched_issues` against the ordered intakes.
     pub fn apply_issues(&mut self, source_label: &str, issues: &[Issue]) -> IntakeDiff {
         self.apply_issues_internal(
             ListingScope {
@@ -1285,7 +1188,8 @@ impl ProjectWorkQueue {
         }
         let (completed, open): (Vec<&Issue>, Vec<&Issue>) =
             issues.iter().partition(|issue| issue.is_completed());
-        self.apply_completed_issues(scope, &completed, server_filtered, complete);
+        let filters = self.intakes.listing_filters(scope.source_id, scope.kind);
+        self.apply_completed_issues(scope, &completed, &filters, server_filtered, complete);
 
         // Remove ReadyForAgents tracker items that were closed in the tracker (or no longer
         // match a server-side search filter), keeping already-active work. Only a complete list
@@ -1324,7 +1228,13 @@ impl ProjectWorkQueue {
             } else {
                 issue.body.clone()
             };
-            let primary_badge = self.pick_primary_badge(issue);
+            let failure = self.listing_failure(issue, &filters, server_filtered);
+            let mut assignment = self.assignment(
+                &work_key,
+                issue,
+                if server_filtered { &filters } else { &[] },
+            );
+            let primary_badge = self.pick_primary_badge(issue, assignment.as_ref());
 
             // Check if this issue is already tracked in `self.items`.
             if let Some(existing_idx) = self.items.iter().position(|item| item.work_key == work_key)
@@ -1338,39 +1248,18 @@ impl ProjectWorkQueue {
                     self.items[existing_idx].description = description.clone();
                 }
                 self.items[existing_idx].issue_url = issue.url.clone();
-                self.items[existing_idx].label = primary_badge;
+                self.items[existing_idx].label = primary_badge.clone();
 
-                if stage == WorkQueueStage::ReadyForAgents && !is_manual {
-                    if let Some(reason) = self.first_intake_filter_failure(issue, server_filtered) {
-                        self.items.remove(existing_idx);
-                        self.unmatched_details
-                            .insert(work_key.clone(), (description, issue.url.clone()));
-                        next_unmatched.push(UnmatchedIssue {
-                            work_key: work_key.clone(),
-                            key: issue.key.clone(),
-                            title: issue.title.clone(),
-                            labels: issue.labels.clone(),
-                            reason,
-                        });
-                    } else if let Some((workflow_name, matched_rule)) =
-                        self.match_workflow_for_issue(issue)
-                    {
-                        self.items[existing_idx].workflow_name = workflow_name;
-                        self.items[existing_idx].matched_rule = matched_rule;
-                    } else {
-                        self.items.remove(existing_idx);
-                        self.unmatched_details
-                            .insert(work_key.clone(), (description, issue.url.clone()));
-                        next_unmatched.push(UnmatchedIssue {
-                            work_key: work_key.clone(),
-                            key: issue.key.clone(),
-                            title: issue.title.clone(),
-                            labels: issue.labels.clone(),
-                            reason: "No matching intake rule".to_owned(),
-                        });
-                    }
+                if stage != WorkQueueStage::ReadyForAgents || is_manual {
+                    continue;
                 }
-                continue;
+                if failure.is_none()
+                    && let Some(matched) = assignment.take()
+                {
+                    matched.apply(&mut self.items[existing_idx]);
+                    continue;
+                }
+                self.items.remove(existing_idx);
             }
 
             // Issue is not in `self.items` yet.
@@ -1387,28 +1276,15 @@ impl ProjectWorkQueue {
                 continue;
             }
 
-            if let Some(reason) = self.first_intake_filter_failure(issue, server_filtered) {
+            let (Some(assignment), None) = (assignment, &failure) else {
                 self.unmatched_details
                     .insert(work_key.clone(), (description, issue.url.clone()));
                 next_unmatched.push(UnmatchedIssue {
-                    work_key: work_key.clone(),
+                    work_key,
                     key: issue.key.clone(),
                     title: issue.title.clone(),
                     labels: issue.labels.clone(),
-                    reason,
-                });
-                continue;
-            }
-
-            let Some((workflow_name, matched_rule)) = self.match_workflow_for_issue(issue) else {
-                self.unmatched_details
-                    .insert(work_key.clone(), (description, issue.url.clone()));
-                next_unmatched.push(UnmatchedIssue {
-                    work_key: work_key.clone(),
-                    key: issue.key.clone(),
-                    title: issue.title.clone(),
-                    labels: issue.labels.clone(),
-                    reason: "No matching intake rule".to_owned(),
+                    reason: failure.unwrap_or_else(|| "No matching intake".into()),
                 });
                 continue;
             };
@@ -1420,9 +1296,9 @@ impl ProjectWorkQueue {
                 title: issue.title.clone(),
                 description,
                 label: primary_badge,
-                workflow_name,
-                intake_id: None,
-                matched_rule,
+                workflow_name: assignment.workflow,
+                intake_id: assignment.id,
+                matched_rule: assignment.description,
                 stage: WorkQueueStage::ReadyForAgents,
                 run_number: None,
                 status_text: "Queued".to_owned(),
@@ -1455,6 +1331,7 @@ impl ProjectWorkQueue {
         &mut self,
         scope: ListingScope<'_>,
         completed: &[&Issue],
+        filters: &[IssueFilterClause],
         server_filtered: bool,
         complete: bool,
     ) {
@@ -1503,12 +1380,12 @@ impl ProjectWorkQueue {
             }
 
             if self
-                .first_intake_filter_failure(issue, server_filtered)
+                .listing_failure(issue, filters, server_filtered)
                 .is_some()
             {
                 continue;
             }
-            let label = self.pick_primary_badge(issue);
+            let label = self.pick_primary_badge(issue, None);
             self.items.push(WorkQueueItem {
                 work_key: work_key.clone(),
                 key: issue.key.clone(),
@@ -1565,67 +1442,25 @@ impl ProjectWorkQueue {
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
     }
 
-    /// Plain-text intake rule summary sentence for accessibility and non-rich contexts.
+    /// Routing priority in project settings order.
     pub fn intake_summary_sentence(&self) -> String {
-        let filters = self.effective_intake_filter_clauses();
-        if filters.is_empty()
-            && self.intake_rules.is_empty()
-            && self.fallback_workflow.trim().is_empty()
-        {
-            return "No issue source or intake rules configured yet. Connect an issue source in Project Settings or add intake rules.".to_owned();
-        }
-        let intake_prefix = if filters.is_empty() {
-            "All open issues become work.".to_owned()
-        } else if filters.len() == 1 && filters[0].is_label() {
-            format!("Open issues labeled {} become work.", filters[0].value)
+        let rows = self
+            .intakes
+            .iter()
+            .filter(|row| row.enabled)
+            .map(|row| {
+                let workflow = row
+                    .workflow_name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or("Unassigned");
+                format!("{} → {workflow}", row.name)
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            "No enabled intakes.".into()
         } else {
-            let summary = filters
-                .iter()
-                .map(|clause| clause.summary_in(&self.qualifiers))
-                .collect::<Vec<_>>()
-                .join(" and ");
-            format!("Open issues matching {summary} become work.")
-        };
-
-        let mut parts = Vec::new();
-        for (idx, rule) in self.intake_rules.iter().enumerate() {
-            let clauses = rule.effective_clauses();
-            let subject = if clauses.len() == 1 && clauses[0].is_label() {
-                match clauses[0].value.as_str() {
-                    "bug" if idx == 0 => "Bugs go to".to_owned(),
-                    "bug" => "bugs to".to_owned(),
-                    other if idx == 0 => format!("{} go to", capitalize_first(other)),
-                    other => format!("{other} to"),
-                }
-            } else {
-                let cond = clauses
-                    .iter()
-                    .map(|clause| clause.summary_in(&self.qualifiers))
-                    .collect::<Vec<_>>()
-                    .join(" and ");
-                if idx == 0 {
-                    format!("{} go to", capitalize_first(&cond))
-                } else {
-                    format!("{cond} to")
-                }
-            };
-            parts.push(format!("{subject} {}", rule.workflow_name));
-        }
-        if parts.is_empty() {
-            let fallback = if self.fallback_workflow.trim().is_empty() {
-                "your default workflow"
-            } else {
-                self.fallback_workflow.as_str()
-            };
-            format!("{intake_prefix} Everything goes to {fallback}.")
-        } else if self.fallback_workflow.trim().is_empty() {
-            format!("{intake_prefix} {}.", parts.join(", "))
-        } else {
-            format!(
-                "{intake_prefix} {}, everything else to {}.",
-                parts.join(", "),
-                self.fallback_workflow
-            )
+            rows.join(", ")
         }
     }
 
@@ -1982,7 +1817,7 @@ impl ProjectWorkQueue {
                 .is_some_and(WorkQueueItem::completed_in_tracker)
     }
 
-    /// Promotes an unmatched issue into `ReadyForAgents` using current intake rules.
+    /// Promotes an unmatched issue into `ReadyForAgents` using the current intakes.
     pub fn queue_unmatched_issue(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
         let idx = self
             .unmatched_issues
@@ -2005,10 +1840,10 @@ impl ProjectWorkQueue {
                     None => issue,
                 }
             });
-        let primary_label = self.pick_primary_badge(&synthetic_issue);
-        let (workflow_name, matched_rule) = self
-            .match_workflow_for_issue(&synthetic_issue)
-            .unwrap_or_else(|| self.match_workflow_for_label(&primary_label));
+        let assignment = self
+            .assignment(key, &synthetic_issue, &[])
+            .unwrap_or_else(Assignment::manual);
+        let primary_label = self.pick_primary_badge(&synthetic_issue, Some(&assignment));
         let (description, issue_url) = self
             .unmatched_details
             .remove(&unmatched.work_key)
@@ -2031,9 +1866,9 @@ impl ProjectWorkQueue {
             title: unmatched.title,
             description,
             label: primary_label,
-            workflow_name,
-            intake_id: None,
-            matched_rule,
+            workflow_name: assignment.workflow,
+            intake_id: assignment.id,
+            matched_rule: assignment.description,
             stage: WorkQueueStage::ReadyForAgents,
             run_number: None,
             status_text: "Queued".to_owned(),
@@ -2051,9 +1886,9 @@ impl ProjectWorkQueue {
             return None;
         }
         let mut next = self.sync_backlog.remove(0);
-        let (workflow_name, matched_rule) = self.match_workflow_for_label(&next.label);
-        next.workflow_name = workflow_name;
-        next.matched_rule = matched_rule;
+        let issue = self.issue_from_item(&next).with_label("agent-ready");
+        self.assignment(&next.work_key, &issue, &[])?
+            .apply(&mut next);
         self.items.push(next.clone());
         self.refresh_ready_labels();
         Some(next)
@@ -2158,6 +1993,7 @@ impl ProjectWorkQueue {
             }
             pairs
         }
+        self.intakes = current.clone();
         let before = enabled(previous);
         let after = enabled(current);
         if before == after {
@@ -2182,136 +2018,39 @@ impl ProjectWorkQueue {
                 .snapshot(key)
                 .cloned()
                 .unwrap_or_else(|| self.issue_from_item(&item));
-            let route = current.route(&key.source_id, &issue);
-            let (id, workflow) = match route {
-                Some(IntakeRoute::Assigned {
-                    intake_id,
-                    workflow_name,
-                }) => (intake_id, workflow_name),
-                Some(IntakeRoute::Unassigned { intake_id }) => (intake_id, "Unassigned"),
-                None => {
-                    self.manually_queued_work.remove(key);
-                    self.unmatched_details
-                        .insert(key.clone(), (item.description, item.issue_url));
-                    self.unmatched_issues.push(UnmatchedIssue {
+            if item.matched_rule.starts_with("manual override") {
+                kept.push(item);
+                continue;
+            }
+            if let Some(assignment) = self.assignment(key, &issue, &[]) {
+                assignment.apply(&mut item);
+            } else if self.queued_by_hand(&item) {
+                Assignment::manual().apply(&mut item);
+            } else {
+                let filters = current.listing_filters(&key.source_id, key.kind);
+                let reason = self
+                    .listing_failure(&issue, &filters, false)
+                    .unwrap_or_else(|| "No matching intake".into());
+                self.unmatched_details
+                    .insert(key.clone(), (item.description, item.issue_url));
+                self.unmatched_issues.insert(
+                    0,
+                    UnmatchedIssue {
                         work_key: item.work_key,
                         key: item.key,
                         title: item.title,
                         labels: issue.labels,
-                        reason: "No matching intake".to_owned(),
-                    });
-                    continue;
-                }
-            };
-            let winner = current.get(id).expect("route belongs to these intakes");
-            item.intake_id = Some(id);
-            item.workflow_name = workflow.to_owned();
-            item.matched_rule = format!("{} → {workflow}", winner.name);
+                        reason,
+                    },
+                );
+                continue;
+            }
             kept.push(item);
         }
         self.items = kept;
         if self.items.len() != original_count {
             self.refresh_ready_labels();
         }
-    }
-
-    /// Updates intake filters, routing rules, and fallback workflow, then re-matches queued items.
-    pub fn update_intake_rules(
-        &mut self,
-        intake_filters: Vec<IssueFilterClause>,
-        rules: Vec<IntakeRule>,
-        fallback_workflow: String,
-    ) {
-        let old_single_label =
-            if self.intake_filters.len() == 1 && self.intake_filters[0].is_label() {
-                Some(self.intake_filters[0].value.clone())
-            } else {
-                None
-            };
-        self.intake_filters = intake_filters
-            .into_iter()
-            .filter(|clause| !clause.is_empty())
-            .collect();
-        if let (Some(old_label), Some(new_clause)) = (old_single_label, self.intake_filters.first())
-            && self.intake_filters.len() == 1
-            && new_clause.is_label()
-        {
-            let old_reason = format!("Missing label {old_label}");
-            let new_reason = format!("Missing label {}", new_clause.value);
-            for issue in &mut self.unmatched_issues {
-                if issue.reason == old_reason {
-                    issue.reason = new_reason.clone();
-                }
-            }
-        }
-        self.fallback_workflow = fallback_workflow.trim().to_owned();
-        self.intake_rules = rules
-            .into_iter()
-            .filter(|r| !r.effective_clauses().is_empty() && !r.workflow_name.trim().is_empty())
-            .collect();
-        self.rematch_ready_items();
-    }
-
-    /// Matches the issues waiting in Ready for agents to the intake filters and rules again. One
-    /// that no longer passes the filters, or that no rule or fallback takes any more, goes back to
-    /// Unmatched instead of waiting for a workflow the rules no longer give it. Only an issue's
-    /// details from the last sync show whether it passes the filters, so one without them is
-    /// only matched to the rules. An issue people queued themselves stays queued, with no
-    /// workflow when nothing takes it, and so does a workflow someone chose for an issue.
-    fn rematch_ready_items(&mut self) {
-        let mut kept = Vec::with_capacity(self.items.len());
-        let mut demoted = Vec::new();
-        for mut item in std::mem::take(&mut self.items) {
-            if item.stage != WorkQueueStage::ReadyForAgents
-                || item.matched_rule.starts_with("manual override")
-            {
-                kept.push(item);
-                continue;
-            }
-            let by_hand = self.queued_by_hand(&item);
-            let synced = self.snapshot(&item.work_key);
-            let filter_failure = synced
-                .filter(|_| !by_hand)
-                .and_then(|issue| self.first_intake_filter_failure(issue, true));
-            let issue = synced
-                .cloned()
-                .unwrap_or_else(|| self.issue_from_item(&item));
-            let matched = match filter_failure {
-                Some(reason) => Err(reason),
-                None => self
-                    .match_workflow_for_issue(&issue)
-                    .ok_or_else(|| "No matching intake rule".to_owned()),
-            };
-            match matched {
-                Ok((workflow_name, matched_rule)) => {
-                    item.workflow_name = workflow_name;
-                    item.matched_rule = matched_rule;
-                    kept.push(item);
-                }
-                Err(_) if by_hand => {
-                    item.workflow_name = "Unassigned".to_owned();
-                    item.matched_rule = "no workflow rule (assign in inspector)".to_owned();
-                    kept.push(item);
-                }
-                Err(reason) => demoted.push((item, issue.labels, reason)),
-            }
-        }
-        self.items = kept;
-        for (item, labels, reason) in demoted.into_iter().rev() {
-            self.unmatched_details
-                .insert(item.work_key.clone(), (item.description, item.issue_url));
-            self.unmatched_issues.insert(
-                0,
-                UnmatchedIssue {
-                    work_key: item.work_key,
-                    key: item.key,
-                    title: item.title,
-                    labels,
-                    reason,
-                },
-            );
-        }
-        self.refresh_ready_labels();
     }
 
     /// Whether people queued `item` themselves, from Unmatched or by choosing its workflow. Syncs
@@ -2394,22 +2133,29 @@ fn short_day(iso: &str) -> Option<String> {
     Some(format!("{name} {day}"))
 }
 
-fn capitalize_first(input: &str) -> String {
-    let mut chars = input.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A queue whose fallback sends every issue to Fix issue, with issues 1 to `count` started.
+    fn intake(workflow: &str, labels: &[&str]) -> ProjectIntake {
+        let mut row = ProjectIntake::new(workflow, sample_issue(0).source_id, WorkKind::Issue);
+        row.workflow_name = Some(workflow.into());
+        row.filters = labels
+            .iter()
+            .map(|label| IssueFilterClause::label(*label))
+            .collect();
+        row
+    }
+
+    fn configure(queue: &mut ProjectWorkQueue, rows: Vec<ProjectIntake>) {
+        let previous = queue.intakes.clone();
+        queue.reconcile_intakes(&previous, &ProjectIntakes::try_from(rows).unwrap());
+    }
+
+    /// A queue whose intake sends every issue to Fix issue, with issues 1 to `count` started.
     fn queue_with_started_issues(count: u32) -> ProjectWorkQueue {
         let mut queue = ProjectWorkQueue::empty("app");
-        queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
+        configure(&mut queue, vec![intake("Fix issue", &[])]);
         let issues: Vec<Issue> = (1..=count).map(|n| labeled_issue(n, &[])).collect();
         queue.apply_issues("acme/app", &issues);
         for n in 1..=count {
@@ -2589,7 +2335,7 @@ mod tests {
         );
         assert_eq!(
             queue.intake_summary_sentence(),
-            "Open issues labeled agent-ready become work. Bugs go to Fix issue, docs to Docs refresh, everything else to Triage new issues."
+            "Bugs → Fix issue, Docs → Docs refresh, Triage → Triage new issues"
         );
     }
 
@@ -2646,16 +2392,15 @@ mod tests {
     }
 
     #[test]
-    fn update_intake_rules_rematches_queued_issues() {
+    fn editing_intakes_rematches_queued_issues() {
         let mut queue = ProjectWorkQueue::for_project("api-gateway");
-        queue.update_intake_rules(
-            vec![IssueFilterClause::label("ready-for-bot")],
-            vec![IntakeRule::by_label("bug", "Triage new issues")],
-            "Dependency upgrade".to_owned(),
+        configure(
+            &mut queue,
+            vec![
+                intake("Triage new issues", &["bug"]),
+                intake("Dependency upgrade", &[]),
+            ],
         );
-
-        assert_eq!(queue.intake_filters.len(), 1);
-        assert_eq!(queue.intake_filters[0].value, "ready-for-bot");
         assert_eq!(
             queue.work_item(&sample_issue(331)).unwrap().workflow_name,
             "Triage new issues"
@@ -2669,14 +2414,7 @@ mod tests {
     #[test]
     fn applies_live_github_issues_and_preserves_in_flight_and_skipped_items() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(
-            vec![IssueFilterClause::label("agent-ready")],
-            vec![
-                IntakeRule::by_label("bug", "Fix issue"),
-                IntakeRule::by_label("docs", "Docs refresh"),
-            ],
-            "Triage new issues".to_owned(),
-        );
+        queue.intakes = sample_intakes();
 
         let issues = vec![
             Issue::new(
@@ -2741,32 +2479,22 @@ mod tests {
     #[test]
     fn routes_and_filters_issues_by_assignee_and_multi_clause_github_filters() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(
-            vec![IssueFilterClause::standard(
-                standard::LABEL,
-                "blocked",
-                true,
-            )],
-            vec![
-                IntakeRule::with_clauses(
-                    vec![
-                        IssueFilterClause::standard(standard::ASSIGNEE, "@factory-bot", false),
-                        IssueFilterClause::label("bug"),
-                    ],
-                    "Urgent Bugfix",
-                ),
-                IntakeRule::by_assignee("@factory-bot", "Agent Triage"),
-                IntakeRule::with_clauses(
-                    vec![IssueFilterClause::standard(
-                        standard::MILESTONE,
-                        "v2.0",
-                        false,
-                    )],
-                    "Release Prep",
-                ),
-            ],
-            String::new(),
-        );
+        let assigned = IssueFilterClause::standard(standard::ASSIGNEE, "@factory-bot", false);
+        let allowed = IssueFilterClause::standard(standard::LABEL, "blocked", true);
+        let mut urgent = intake("Urgent Bugfix", &[]);
+        urgent.filters = vec![
+            assigned.clone(),
+            IssueFilterClause::label("bug"),
+            allowed.clone(),
+        ];
+        let mut triage = intake("Agent Triage", &[]);
+        triage.filters = vec![assigned, allowed.clone()];
+        let mut release = intake("Release Prep", &[]);
+        release.filters = vec![
+            IssueFilterClause::standard(standard::MILESTONE, "v2.0", false),
+            allowed,
+        ];
+        configure(&mut queue, vec![urgent, triage, release]);
 
         let issues = vec![
             Issue::new(
@@ -2811,7 +2539,7 @@ mod tests {
         );
         assert_eq!(
             queue.work_item(&sample_issue(201)).unwrap().matched_rule,
-            "assigned to @factory-bot and has label bug → Urgent Bugfix"
+            "Urgent Bugfix → Urgent Bugfix"
         );
         assert_eq!(
             queue.work_item(&sample_issue(202)).unwrap().workflow_name,
@@ -2855,11 +2583,7 @@ mod tests {
     #[test]
     fn an_incomplete_sync_removes_nothing_from_ready_for_agents() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(
-            vec![IssueFilterClause::label("agent-ready")],
-            Vec::new(),
-            "Fix issue".to_owned(),
-        );
+        configure(&mut queue, vec![intake("Fix issue", &["agent-ready"])]);
         let first = vec![
             ready_issue(1, "alice", Some("MEMBER")),
             ready_issue(2, "alice", Some("MEMBER")),
@@ -2896,11 +2620,7 @@ mod tests {
     #[test]
     fn syncs_forget_issues_the_queue_no_longer_shows() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(
-            vec![IssueFilterClause::label("agent-ready")],
-            Vec::new(),
-            "Fix issue".to_owned(),
-        );
+        configure(&mut queue, vec![intake("Fix issue", &["agent-ready"])]);
         let unlabeled = |number| {
             let mut issue = ready_issue(number, "alice", Some("MEMBER"));
             issue.labels = Vec::new();
@@ -3018,11 +2738,7 @@ mod tests {
     #[test]
     fn issues_are_named_by_their_source_key_wherever_they_wait() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(
-            vec![IssueFilterClause::label("agent-ready")],
-            Vec::new(),
-            "Fix issue".to_owned(),
-        );
+        configure(&mut queue, vec![intake("Fix issue", &["agent-ready"])]);
         let ready = labeled_issue(12, &["agent-ready"]).with_key("MKT-12");
         let waiting = labeled_issue(14, &[]).with_key("MKT-14");
         let plain = labeled_issue(3, &["agent-ready"]);
@@ -3073,11 +2789,7 @@ mod tests {
     #[test]
     fn known_issues_are_the_synced_and_queued_ones_newest_first() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(
-            vec![IssueFilterClause::label("agent-ready")],
-            Vec::new(),
-            "Fix issue".to_owned(),
-        );
+        configure(&mut queue, vec![intake("Fix issue", &["agent-ready"])]);
         let mut ready = labeled_issue(1, &["agent-ready"]);
         ready.body = "Retry on 503.".to_owned();
         queue.apply_issues("acme/my-app", &[ready, labeled_issue(2, &[])]);
@@ -3106,12 +2818,10 @@ mod tests {
 
     #[test]
     fn rule_changes_send_ready_issues_that_no_longer_qualify_back_to_unmatched() {
-        let agent_ready = || vec![IssueFilterClause::label("agent-ready")];
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(
-            agent_ready(),
-            vec![IntakeRule::by_label("bug", "Fix issue")],
-            String::new(),
+        configure(
+            &mut queue,
+            vec![intake("Fix issue", &["agent-ready", "bug"])],
         );
         queue.apply_issues(
             "acme/my-app",
@@ -3131,14 +2841,13 @@ mod tests {
         queue.queue_unmatched_issue(&sample_issue(4)).unwrap();
 
         // No rule takes #1 any more and there's no fallback: it doesn't keep waiting for Fix issue.
-        queue.update_intake_rules(
-            agent_ready(),
-            vec![IntakeRule::by_label("docs", "Docs refresh")],
-            String::new(),
+        configure(
+            &mut queue,
+            vec![intake("Docs refresh", &["agent-ready", "docs"])],
         );
         assert!(queue.work_item(&sample_issue(1)).is_none());
         assert_eq!(queue.unmatched_issues[0].work_key.number, 1);
-        assert_eq!(queue.unmatched_issues[0].reason, "No matching intake rule");
+        assert_eq!(queue.unmatched_issues[0].reason, "Missing label docs");
         assert_eq!(
             queue.work_item(&sample_issue(2)).unwrap().workflow_name,
             "Docs refresh"
@@ -3155,10 +2864,12 @@ mod tests {
         );
 
         // #2 doesn't have the label the filters now ask for.
-        queue.update_intake_rules(
-            vec![IssueFilterClause::label("ready-for-bot")],
-            vec![IntakeRule::by_label("docs", "Docs refresh")],
-            "Fix issue".to_owned(),
+        configure(
+            &mut queue,
+            vec![
+                intake("Docs refresh", &["ready-for-bot", "docs"]),
+                intake("Fix issue", &["ready-for-bot"]),
+            ],
         );
         assert!(queue.work_item(&sample_issue(2)).is_none());
         let unmatched = &queue.unmatched_issues[0];
@@ -3173,7 +2884,7 @@ mod tests {
         );
         assert_eq!(
             queue.work_item(&sample_issue(4)).unwrap().workflow_name,
-            "Fix issue"
+            "Unassigned"
         );
         assert_eq!(queue.waiting_count(), 2);
         assert_eq!(
@@ -3186,7 +2897,7 @@ mod tests {
     fn the_run_count_is_the_projects_last_run_number_whatever_its_name() {
         let mut queue = ProjectWorkQueue::empty("api-gateway");
         assert_eq!(queue.total_run_count(), 0);
-        queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
+        configure(&mut queue, vec![intake("Fix issue", &[])]);
         queue.apply_issues(
             "acme/api-gateway",
             &[labeled_issue(1, &[]), labeled_issue(2, &[])],
@@ -3203,7 +2914,7 @@ mod tests {
     #[test]
     fn an_item_whose_run_never_started_keeps_no_run_number() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
+        configure(&mut queue, vec![intake("Fix issue", &[])]);
         queue.apply_issues(
             "acme/my-app",
             &[labeled_issue(1, &[]), labeled_issue(2, &[])],
@@ -3241,10 +2952,9 @@ mod tests {
     #[test]
     fn issues_of_a_held_back_workflow_wait_in_ready_for_agents() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(
-            Vec::new(),
-            vec![IntakeRule::by_label("docs", "Docs refresh")],
-            "Fix issue".to_owned(),
+        configure(
+            &mut queue,
+            vec![intake("Docs refresh", &["docs"]), intake("Fix issue", &[])],
         );
         queue.apply_issues(
             "acme/my-app",
@@ -3294,7 +3004,7 @@ mod tests {
         assert!(queue.trusted_authors_only, "on by default");
         // As GitHub Issues' descriptor names them.
         queue.trusted_authors = "members and collaborators".to_owned();
-        queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
+        configure(&mut queue, vec![intake("Fix issue", &[])]);
         let mut anonymous = ready_issue(6, "", None);
         anonymous.author = None;
         let issues = vec![
@@ -3365,7 +3075,7 @@ mod tests {
     #[test]
     fn untrusted_authors_are_named_in_the_sources_words() {
         let mut queue = ProjectWorkQueue::empty("plan");
-        queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
+        configure(&mut queue, vec![intake("Fix issue", &[])]);
         let mut anonymous = ready_issue(2, "", None);
         anonymous.author = None;
         let issues = vec![ready_issue(1, "mallory", None), anonymous];
@@ -3414,11 +3124,21 @@ mod tests {
     /// fallback, so any other issue waits in Unmatched.
     fn completing_queue() -> ProjectWorkQueue {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(
-            vec![IssueFilterClause::label("agent-ready")],
-            vec![IntakeRule::by_label("bug", "Fix issue")],
-            String::new(),
-        );
+        for (source, kind) in [
+            ("itsaplan", WorkKind::Issue),
+            ("team:repo", WorkKind::Issue),
+            ("team:repo", WorkKind::PullRequest),
+            ("marketing", WorkKind::Issue),
+        ] {
+            let mut row = intake("Fix issue", &["agent-ready", "bug"]);
+            row.name = format!("{source} {kind:?}");
+            row.source_id = ProjectSourceId::new(source);
+            row.kind = kind;
+            queue.intakes.add(row).unwrap();
+        }
+        let mut docs = intake("Docs", &["agent-ready", "docs"]);
+        docs.source_id = plan_issue(0).source_id;
+        queue.intakes.add(docs).unwrap();
         queue
     }
 
@@ -3453,7 +3173,9 @@ mod tests {
         );
         queue.queue_unmatched_issue(&manual).unwrap();
         let saved = serde_json::to_string(&queue).unwrap();
+        let intakes = queue.intakes;
         let mut queue: ProjectWorkQueue = serde_json::from_str(&saved).unwrap();
+        queue.intakes = intakes;
         assert_eq!(queue.issue_labels[&other], ["agent-ready", "bug", "docs"]);
         assert_eq!(queue.issue_labels[&manual], ["review"]);
         assert_eq!(queue.issue_labels[&skipped], ["agent-ready", "bug", "ui"]);
@@ -3479,6 +3201,15 @@ mod tests {
         let sync = |queue: &mut ProjectWorkQueue, key: &WorkKey, title: &str| {
             let mut issue = bug(key.number);
             issue.title = title.to_owned();
+            if key.kind == WorkKind::PullRequest {
+                issue = issue.with_pull_request(factory_module_api::issues::PullRequest::new(
+                    "fix",
+                    "main",
+                    "abc",
+                    false,
+                    "refs/pull/12/head",
+                ));
+            }
             if key.source_id != repo {
                 issue = issue.with_key("MKT-12");
             }
@@ -3496,7 +3227,9 @@ mod tests {
             );
         }
         let saved = serde_json::to_string(&queue).unwrap();
+        let intakes = queue.intakes;
         let mut queue: ProjectWorkQueue = serde_json::from_str(&saved).unwrap();
+        queue.intakes = intakes;
         assert!(
             sync(&mut queue, &keys[1], "Revised patch")
                 .newly_queued

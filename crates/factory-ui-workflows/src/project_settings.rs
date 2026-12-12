@@ -2,7 +2,7 @@
 //!
 //! Default `Issues & intake` pane matches `05 ProjectSettings.png`.
 
-use factory_config::{PreferencesTab, ProjectIntakeRule, ProjectSettingsTab, SandboxRequestAnswer};
+use factory_config::{PreferencesTab, ProjectIntake, ProjectSettingsTab, SandboxRequestAnswer};
 use factory_module_api::issues::{
     DEFAULT_TRUSTED_AUTHORS, IssueFilterClause, IssueFilterQualifier, find_qualifier, standard,
 };
@@ -866,11 +866,6 @@ fn intake_rules_section(
             .max_concurrent_runs
             .to_string(),
     );
-    let add_filter_open = signal(false);
-    let draft_filter_qualifier = signal(active_qualifiers()[0].id.clone());
-    let draft_filter_negated = signal(false);
-    let draft_filter_value = signal(String::new());
-
     let draft_rule_qualifier = signal(active_qualifiers()[0].id.clone());
     let draft_rule_negated = signal(false);
     let draft_rule_clauses = signal(Vec::<IssueFilterClause>::new());
@@ -887,226 +882,13 @@ fn intake_rules_section(
                         .text_color(palette::text_primary()),
                 )
                 .child(
-                    text(|| store::active_project_settings().intake_rules_subtitle(&active_qualifiers()))
+                    text("The first matching intake picks the workflow. Leave conditions empty to match all issues.")
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
         )
-        .child(
-            view()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::card_bg())
-                .overflow_hidden()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .px(px(16.0))
-                        .py(px(9.5))
-                        .child(form_row_label("Fallback workflow"))
-                        .child(
-                            input()
-                                .test_id("ps-fallback-workflow")
-                                .flex_1()
-                                .value(|| store::active_project_settings().fallback_workflow_name())
-                                .on_change(store::set_project_fallback_workflow)
-                                .placeholder("e.g. Triage new issues (optional)")
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::card_inset_bg())
-                                .text_size(px(12.5))
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                // Intake sends issues only to a workflow an issue can run.
-                .child(dynamic(|| {
-                    let fallback = store::active_project_settings().fallback_workflow_name();
-                    match store::intake_workflow_problem(&fallback) {
-                        Some(problem) => view()
-                            .px(px(16.0))
-                            .pb(px(10.0))
-                            .child(
-                                text(format!(
-                                    "{problem} Issues the fallback sends there wait in the Work Queue."
-                                ))
-                                .test_id("ps-fallback-problem")
-                                .text_size(px(12.0))
-                                .text_color(palette::pill_warning_text()),
-                            )
-                            .into_element(),
-                        None => view().into_element(),
-                    }
-                }))
-                .child(card_divider())
-                .child(
-                    view()
-                        .px(px(16.0))
-                        .py(px(10.0))
-                        .gap(px(9.0))
-                        .child(dynamic(move || {
-                            let settings = store::active_project_settings();
-                            let query_preview = settings.intake_filter_preview();
-
-                            let mut header = view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .child(form_row_label("Search filters"))
-                                        .child(
-                                            text(if settings.intake_filters.is_empty() {
-                                                "Optional — narrow what becomes work with the issue source's filters: labels, assignees, authors, milestones, exclusions and more."
-                                                    .to_owned()
-                                            } else {
-                                                format!("Query: {query_preview}")
-                                            })
-                                            .flex_1()
-                                            .app_class(if settings.intake_filters.is_empty() {
-                                                ""
-                                            } else {
-                                                "font-mono"
-                                            })
-                                            .text_size(px(12.0))
-                                            .text_color(palette::text_muted()),
-                                        ),
-                                )
-                                .child(secondary_button("ps-add-filter-btn", "Add Filter", move || {
-                                    store::clear_project_settings_messages();
-                                    draft_filter_value.set(String::new());
-                                    draft_filter_negated.set(false);
-                                    add_filter_open.update(|open| *open = !*open);
-                                }));
-
-                            if !settings.intake_filters.is_empty() {
-                                let mut chips = view()
-                                    .pl(px(152.0))
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(6.0));
-                                for (idx, clause) in settings.intake_filters.iter().enumerate() {
-                                    let remove_id = format!("ps-remove-filter-{idx}");
-                                    let token = clause.token();
-                                    chips = chips.child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .px(px(8.5))
-                                            .py(px(3.5))
-                                            .rounded(px(6.5))
-                                            .border_1()
-                                            .border_color(palette::border_color())
-                                            .bg(palette::card_inset_bg())
-                                            .child(
-                                                text(token.clone())
-                                                    .app_class("font-mono")
-                                                    .text_size(px(11.5))
-                                                    .text_color(palette::text_primary()),
-                                            )
-                                            .child(
-                                                button()
-                                                    .test_id(&remove_id)
-                                                    .accessibility_label(format!(
-                                                        "Remove filter {token}"
-                                                    ))
-                                                    .on_press(move || {
-                                                        store::remove_project_intake_filter(idx);
-                                                    })
-                                                    .px(px(3.0))
-                                                    .rounded(px(4.0))
-                                                    .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                                    .child(
-                                                        text("×")
-                                                            .text_size(px(12.0))
-                                                            .text_color(palette::text_muted()),
-                                                    ),
-                                            ),
-                                    );
-                                }
-                                header = view().gap(px(8.0)).child(header).child(chips);
-                            }
-                            header
-                        }))
-                        .child(when(
-                            move || add_filter_open.get(),
-                            move || {
-                                let save_filter = move || {
-                                    let q = draft_filter_qualifier.get_untracked();
-                                    let neg = draft_filter_negated.get_untracked();
-                                    let val = draft_filter_value.get_untracked();
-                                    let clause = clause_for(&q, val, neg);
-                                    if store::add_project_intake_filter(clause) {
-                                        draft_filter_value.set(String::new());
-                                        draft_filter_negated.set(false);
-                                        add_filter_open.set(false);
-                                    }
-                                };
-
-                                view()
-                                    .pl(px(152.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(qualifier_select(
-                                        "ps-filter-qualifier",
-                                        "Filter qualifier",
-                                        draft_filter_qualifier,
-                                        draft_filter_negated,
-                                    ))
-                                    .child(negate_toggle_button(
-                                        "ps-filter-negate",
-                                        draft_filter_qualifier,
-                                        draft_filter_negated,
-                                    ))
-                                    .child(dynamic(move || {
-                                        let q = draft_filter_qualifier.get();
-                                        let placeholder = find_qualifier(&active_qualifiers(), &q)
-                                            .and_then(|def| def.placeholder.clone())
-                                            .unwrap_or_default();
-                                        input()
-                                            .test_id("ps-filter-value")
-                                            .flex_1()
-                                            .value(move || draft_filter_value.get())
-                                            .on_change(move |v: &str| {
-                                                draft_filter_value.set(v.to_owned());
-                                            })
-                                            .placeholder(placeholder)
-                                            .app_class("font-mono")
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .rounded(px(7.0))
-                                            .border_1()
-                                            .border_color(palette::border_color())
-                                            .bg(palette::card_inset_bg())
-                                            .text_size(px(12.5))
-                                            .text_color(palette::text_primary())
-                                    }))
-                                    .child(secondary_button("ps-filter-cancel", "Cancel", move || {
-                                        store::clear_project_settings_messages();
-                                        add_filter_open.set(false);
-                                    }))
-                                    .child(primary_button("ps-filter-save", "Add", save_filter))
-                            },
-                        )),
-                ),
-        )
         .child(dynamic(move || {
             let settings = store::active_project_settings();
-            let show_remove = add_rule_open.get();
 
             let mut table = view()
                 .test_id("ps-intake-rules-table")
@@ -1148,7 +930,7 @@ fn intake_rules_section(
                         ),
                 );
 
-            if settings.intake_rules.is_empty() {
+            if settings.intakes.iter().len() == 0 {
                 table = table.child(card_divider()).child(
                     view().px(px(16.0)).py(px(14.0)).child(
                         text("No intake rules configured yet. Add a rule to route labeled issues to a workflow.")
@@ -1157,10 +939,10 @@ fn intake_rules_section(
                     ),
                 );
             } else {
-                for (idx, rule) in settings.intake_rules.iter().enumerate() {
+                for (idx, rule) in settings.intakes.iter().enumerate() {
                     table = table
                         .child(card_divider())
-                        .child(intake_rule_row(idx + 1, rule, show_remove));
+                        .child(intake_rule_row(idx + 1, rule));
                 }
             }
             table
@@ -1246,12 +1028,24 @@ fn intake_rules_section(
                         }
                     }
                     let workflow = draft_rule_workflow.get_untracked();
-                    let ok = if clauses.len() == 1 && clauses[0].is_label() {
-                        store::add_project_intake_rule(&clauses[0].value, &workflow)
-                    } else {
-                        store::add_project_intake_rule_with_clauses(clauses, &workflow)
+                    let mut settings = store::active_project_settings();
+                    let Some(source) = settings.sources.first() else {
+                        return;
                     };
-                    if ok {
+                    let mut index = 1;
+                    let name = loop {
+                        let candidate = format!("Intake {index}");
+                        if !settings.intakes.iter().any(|row| row.name.eq_ignore_ascii_case(&candidate)) {
+                            break candidate;
+                        }
+                        index += 1;
+                    };
+                    let mut row = ProjectIntake::new(
+                        name, source.id.clone(), factory_types::WorkKind::Issue,
+                    );
+                    row.filters = clauses;
+                    row.workflow_name = (!workflow.trim().is_empty()).then(|| workflow.trim().to_owned());
+                    if settings.intakes.add(row).is_ok() && store::save_project_intakes(settings.intakes) {
                         draft_rule_label.set(String::new());
                         draft_rule_clauses.set(Vec::new());
                         draft_rule_negated.set(false);
@@ -1544,11 +1338,22 @@ fn negate_toggle_button(
     })
 }
 
-fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) -> impl IntoElement {
+fn intake_rule_row(order: usize, rule: &ProjectIntake) -> impl IntoElement {
     let rule_id = rule.id;
-    let can_remove = !rule.is_fallback() && (show_remove || rule.id >= 4);
-    // Intake sends issues only to a workflow an issue can run.
-    let problem = store::intake_workflow_problem(&rule.workflow_name);
+    let problem = rule
+        .workflow_name
+        .as_deref()
+        .and_then(store::intake_workflow_problem);
+    let condition = if rule.filters.is_empty() {
+        "matches all".into()
+    } else {
+        let qualifiers = active_qualifiers();
+        rule.filters
+            .iter()
+            .map(|clause| clause.summary_in(&qualifiers))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
 
     let row = view()
         .flex_row()
@@ -1565,7 +1370,7 @@ fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) ->
         )
         .child(
             view().flex_1().min_w(px(0.0)).child(
-                text(rule.condition_text(&active_qualifiers()))
+                text(condition)
                     .text_size(px(13.0))
                     .text_color(palette::text_primary()),
             ),
@@ -1581,33 +1386,39 @@ fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) ->
                 .justify_between()
                 .gap(px(8.0))
                 .child(
-                    text(rule.workflow_name.clone())
-                        .test_id(&format!("ps-rule-workflow-{rule_id}"))
-                        .shrink_and_truncate()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
+                    text(
+                        rule.workflow_name
+                            .clone()
+                            .unwrap_or_else(|| "Unassigned".into()),
+                    )
+                    .test_id(&format!("ps-rule-workflow-{rule_id}"))
+                    .shrink_and_truncate()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary()),
                 )
-                .child(when(
-                    move || can_remove,
-                    move || {
-                        let remove_id = format!("ps-remove-rule-{rule_id}");
-                        button()
-                            .test_id(&remove_id)
-                            .accessibility_label(format!("Remove rule {order}"))
-                            .on_press(move || store::remove_project_intake_rule(rule_id))
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.5))
-                            .rounded(px(5.0))
-                            .hover(|s| s.bg(palette::subtle_surface_bg()))
-                            .child(
-                                text("Remove")
-                                    .text_size(px(11.0))
-                                    .text_color(palette::destructive_text()),
-                            )
-                    },
-                )),
+                .child({
+                    let remove_id = format!("ps-remove-rule-{rule_id}");
+                    button()
+                        .test_id(&remove_id)
+                        .accessibility_label(format!("Remove rule {order}"))
+                        .on_press(move || {
+                            let mut rows = store::active_project_settings().intakes;
+                            if rows.remove(rule_id).is_ok() {
+                                store::save_project_intakes(rows);
+                            }
+                        })
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(palette::subtle_surface_bg()))
+                        .child(
+                            text("Remove")
+                                .text_size(px(11.0))
+                                .text_color(palette::destructive_text()),
+                        )
+                }),
         );
     let mut block = view().child(row);
     if let Some(problem) = problem {

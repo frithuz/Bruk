@@ -4578,13 +4578,21 @@ mod tests {
             let mut settings =
                 ProjectSettings::empty("billing-api", "/Users/dev/billing-api", "main");
             settings.github_repo = "acme/billing-api".to_owned();
-            settings
-                .add_intake_filter(factory_module_api::issues::IssueFilterClause::label(
-                    "agent-ready",
-                ))
-                .unwrap();
-            settings.add_intake_rule("bug", "Fix issue").unwrap();
-            settings.set_fallback_workflow("Triage new issues");
+            use factory_types::{ProjectIntake, WorkKind};
+            let source = settings.sources.first().unwrap().id.clone();
+            let mut all = ProjectIntake::new("All issues", source.clone(), WorkKind::Issue);
+            all.workflow_name = Some("Triage new issues".into());
+            let mut bugs = ProjectIntake::new("Bugs", source, WorkKind::Issue);
+            bugs.filters
+                .push(factory_module_api::issues::IssueFilterClause::label("bug"));
+            bugs.workflow_name = Some("Fix issue".into());
+            let id = bugs.id;
+            settings.intakes.add(all).unwrap();
+            settings.intakes.add(bugs).unwrap();
+            settings.intakes.move_to(id, 0).unwrap();
+            settings.max_concurrent_runs = 7;
+            settings.auto_start_matching_work = true;
+            settings.issue_check_minutes = 13;
             settings.set_github_token("ghp_super_secret_1234").unwrap();
             db.save_project_settings(project.id, &settings).unwrap();
             db.save_project_secret(project.id, "github_pat", "ghp_super_secret_1234")
@@ -4600,7 +4608,38 @@ mod tests {
         let reopened = ProjectDatabase::open(&db_path).unwrap();
         let loaded_settings = reopened.load_project_settings(project_id).unwrap().unwrap();
         assert_eq!(loaded_settings.github_repo, "acme/billing-api");
-        assert_eq!(loaded_settings.intake_rules.len(), 2);
+        assert_eq!(loaded_settings.max_concurrent_runs, 7);
+        assert!(loaded_settings.starts_matching_work_automatically());
+        assert_eq!(loaded_settings.issue_check_interval().as_secs(), 13 * 60);
+        let source = &loaded_settings.sources.first().unwrap().id;
+        let issue = factory_module_api::issues::Issue::new(1, "Issue", "");
+        let rows = &loaded_settings.intakes;
+        for (issue, workflow) in [
+            (issue.clone().with_label("bug"), "Fix issue"),
+            (issue, "Triage new issues"),
+        ] {
+            assert!(
+                matches!(rows.route(source, &issue), Some(factory_types::IntakeRoute::Assigned { workflow_name, .. }) if workflow_name == workflow)
+            );
+        }
+        let json = serde_json::to_value(&loaded_settings).unwrap();
+        for key in [
+            "intake_filters",
+            "intake_rules",
+            "fallback_workflow",
+            "next_rule_id",
+        ] {
+            assert!(json.get(key).is_none());
+        }
+        for row in json["intakes"].as_array().unwrap() {
+            for key in [
+                "max_concurrent_runs",
+                "auto_start_matching_work",
+                "issue_check_minutes",
+            ] {
+                assert!(row.get(key).is_none());
+            }
+        }
         assert_eq!(loaded_settings.github_token_last4.as_deref(), Some("1234"));
 
         let secret = reopened

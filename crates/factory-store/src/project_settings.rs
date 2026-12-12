@@ -8,8 +8,7 @@ use factory_config::{
     MAX_STEP_TIMEOUT_MINUTES, MIN_STEP_TIMEOUT_MINUTES, ProjectSettings, ProjectSettingsTab,
     SandboxRequestAnswer,
 };
-use factory_github::{IntakeRule, ProjectWorkQueue};
-use factory_module_api::issues::IssueFilterClause;
+use factory_github::ProjectWorkQueue;
 use factory_secrets::{
     CredentialKind, InternalPurpose, SecretKind, SecretRecord, parse_expiry_date,
 };
@@ -203,9 +202,7 @@ pub fn clear_project_settings_messages() {
     });
 }
 
-/// Picks where the active project takes its work from: an issue source a module contributes. Its
-/// intake filters keep their clauses; a qualifier the new source doesn't offer is left out when
-/// it lists issues.
+/// Selecting another source leaves each intake attached to its own connection.
 pub fn set_project_issue_source(source: IssueSourceKind) {
     batch(|| {
         core().with_untracked(|core| {
@@ -384,6 +381,7 @@ pub fn remove_project_source(source_id: &ProjectSourceId) -> bool {
             .remove(source_id)
             .ok_or_else(|| format!("Source '{}' is no longer configured.", source_id.as_str()))?;
         settings.intakes.remove_for_source(source_id);
+        queue.intakes = settings.intakes.clone();
         queue.remove_source_work(source_id);
         Ok(())
     })
@@ -425,25 +423,6 @@ fn edit_project_routing(
         })
     });
     saved
-}
-
-pub fn set_project_fallback_workflow(workflow: &str) {
-    let workflow = workflow.to_owned();
-    batch(|| {
-        core().with_untracked(|core| {
-            queues().update(|queues| {
-                project_settings().update(|settings| {
-                    settings
-                        .ensure_project_settings_mut(core)
-                        .set_fallback_workflow(&workflow);
-                    settings.project_settings_error = None;
-                    queues.sync_queue_from_project_settings(core, settings);
-                    settings.persist_active_project_settings(core);
-                    queues.persist_active_work_queue(core);
-                })
-            })
-        })
-    });
 }
 
 /// Saves a GitHub token for the selected project, with the expiry date typed in `expiry`
@@ -624,159 +603,6 @@ pub fn use_project_github_cli() {
             settings_state.project_settings_feedback =
                 Some("Using GitHub CLI (gh) sign-in.".to_owned());
             settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
-pub fn add_project_intake_rule(label: &str, workflow_name: &str) -> bool {
-    let mut added = false;
-    batch(|| {
-        core().with_untracked(|core| {
-            queues().update(|queues| {
-                project_settings().update(|settings| {
-                    match settings
-                        .ensure_project_settings_mut(core)
-                        .add_intake_rule(label, workflow_name)
-                    {
-                        Ok(_) => {
-                            settings.project_settings_error = None;
-                            settings.project_settings_feedback = Some(format!(
-                                "Added rule: has label {} → {}",
-                                label.trim(),
-                                workflow_name.trim()
-                            ));
-                            queues.sync_queue_from_project_settings(core, settings);
-                            settings.persist_active_project_settings(core);
-                            queues.persist_active_work_queue(core);
-                            added = true;
-                        }
-                        Err(err) => {
-                            settings.project_settings_error = Some(err.to_string());
-                        }
-                    }
-                })
-            })
-        })
-    });
-    added
-}
-
-pub fn add_project_intake_filter(clause: IssueFilterClause) -> bool {
-    let mut added = false;
-    batch(|| {
-        core().with_untracked(|core| {
-            queues().update(|queues| {
-                project_settings().update(|settings| {
-                    let token = clause.token();
-                    match settings
-                        .ensure_project_settings_mut(core)
-                        .add_intake_filter(clause)
-                    {
-                        Ok(()) => {
-                            settings.project_settings_error = None;
-                            settings.project_settings_feedback =
-                                Some(format!("Added search filter: {token}"));
-                            queues.sync_queue_from_project_settings(core, settings);
-                            settings.persist_active_project_settings(core);
-                            queues.persist_active_work_queue(core);
-                            added = true;
-                        }
-                        Err(err) => {
-                            settings.project_settings_error = Some(err.to_string());
-                        }
-                    }
-                })
-            })
-        })
-    });
-    added
-}
-
-pub fn remove_project_intake_filter(index: usize) {
-    batch(|| {
-        core().with_untracked(|core| {
-            queues().update(|queues| {
-                project_settings().update(|settings| {
-                    if settings
-                        .ensure_project_settings_mut(core)
-                        .remove_intake_filter(index)
-                    {
-                        settings.project_settings_error = None;
-                        settings.project_settings_feedback =
-                            Some("Removed search filter.".to_owned());
-                        queues.sync_queue_from_project_settings(core, settings);
-                        settings.persist_active_project_settings(core);
-                        queues.persist_active_work_queue(core);
-                    }
-                })
-            })
-        })
-    });
-}
-
-pub fn add_project_intake_rule_with_clauses(
-    clauses: Vec<IssueFilterClause>,
-    workflow_name: &str,
-) -> bool {
-    let mut added = false;
-    batch(|| {
-        core().with_untracked(|core| {
-            queues().update(|queues| {
-                project_settings().update(|settings| {
-                    let qualifiers = crate::issue_sources::issue_source_qualifiers_untracked(
-                        &settings.active_project_settings_clone(core),
-                        factory_types::WorkKind::Issue,
-                    );
-                    let condition = clauses
-                        .iter()
-                        .filter(|c| !c.is_empty())
-                        .map(|clause| clause.summary_in(&qualifiers))
-                        .collect::<Vec<_>>()
-                        .join(" and ");
-                    match settings
-                        .ensure_project_settings_mut(core)
-                        .add_intake_rule_with_clauses(clauses, workflow_name)
-                    {
-                        Ok(_) => {
-                            settings.project_settings_error = None;
-                            settings.project_settings_feedback = Some(format!(
-                                "Added rule: {condition} → {}",
-                                workflow_name.trim()
-                            ));
-                            queues.sync_queue_from_project_settings(core, settings);
-                            settings.persist_active_project_settings(core);
-                            queues.persist_active_work_queue(core);
-                            added = true;
-                        }
-                        Err(err) => {
-                            settings.project_settings_error = Some(err.to_string());
-                        }
-                    }
-                })
-            })
-        })
-    });
-    added
-}
-
-pub fn remove_project_intake_rule(rule_id: u64) {
-    batch(|| {
-        core().with_untracked(|core| {
-            queues().update(|queues| {
-                project_settings().update(|settings| {
-                    if settings
-                        .ensure_project_settings_mut(core)
-                        .remove_intake_rule(rule_id)
-                    {
-                        settings.project_settings_error = None;
-                        settings.project_settings_feedback =
-                            Some("Removed intake rule.".to_owned());
-                        queues.sync_queue_from_project_settings(core, settings);
-                        settings.persist_active_project_settings(core);
-                        queues.persist_active_work_queue(core);
-                    }
-                })
-            })
         })
     });
 }
@@ -1272,6 +1098,7 @@ pub fn set_project_preferred_runner(runner: &str) {
     });
 }
 
+/// Restore the shared queue controls even before a module host or UI runtime exists.
 pub(crate) fn apply_project_settings_to_queue(
     settings: &ProjectSettings,
     queue: &mut ProjectWorkQueue,
@@ -1281,31 +1108,21 @@ pub(crate) fn apply_project_settings_to_queue(
         .sources
         .first()
         .is_none_or(|s| s.settings.trusted_authors_only);
-    queue.qualifiers = crate::issue_sources::issue_source_qualifiers_untracked(
-        settings,
-        factory_types::WorkKind::Issue,
-    );
+    queue.intakes = settings.intakes.clone();
+    queue.qualifiers.clear();
     queue.trusted_authors = String::new();
     if let Some(source) = settings.sources.first()
-        && let Some(info) = crate::issue_sources::issue_sources_untracked()
+        && let Some(mut info) = crate::issue_sources::issue_sources_untracked()
             .into_iter()
             .find(|info| info.descriptor.id.as_str() == source.module_source_id)
     {
+        queue.qualifiers = info
+            .qualifiers
+            .remove(&factory_types::WorkKind::Issue)
+            .unwrap_or_default();
         queue.trusted_authors = info.descriptor.trusted_authors_phrase().to_owned();
         queue.tracker_name = info.descriptor.name;
     }
-    // Intake edits have already routed the persisted queue.
-    if settings.intakes.iter().len() > 0 {
-        return;
-    }
-    let rules: Vec<IntakeRule> = settings
-        .intake_rules
-        .iter()
-        .filter(|rule| !rule.is_fallback())
-        .map(|rule| IntakeRule::with_clauses(rule.effective_clauses(), rule.workflow_name.clone()))
-        .collect();
-    let fallback = settings.fallback_workflow_name();
-    queue.update_intake_rules(settings.intake_filters.clone(), rules, fallback);
 }
 
 /// Applies every project's settings to its work queue again: after the issue sources changed,

@@ -111,6 +111,25 @@ impl ProjectIntakes {
         self.iter().find(|row| row.id == id)
     }
 
+    /// Only filters shared by every eligible intake may narrow a single listing.
+    pub fn listing_filters(
+        &self,
+        source: &ProjectSourceId,
+        kind: WorkKind,
+    ) -> Vec<IssueFilterClause> {
+        let mut rows = self
+            .iter()
+            .filter(|row| row.enabled && &row.source_id == source && row.kind == kind);
+        let Some(first) = rows.next() else {
+            return Vec::new();
+        };
+        let mut filters = first.filters.clone();
+        for row in rows {
+            filters.retain(|filter| row.filters.contains(filter));
+        }
+        filters
+    }
+
     /// First eligible match in settings order. Suspension pauses starts only.
     /// Without a source result, clauses that cannot be evaluated locally fail closed.
     pub fn route(&self, source: &ProjectSourceId, issue: &Issue) -> Option<IntakeRoute<'_>> {

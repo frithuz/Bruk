@@ -102,8 +102,8 @@ pub fn issue_sources() -> Vec<IssueSourceInfo> {
 }
 
 pub(crate) fn issue_sources_untracked() -> Vec<IssueSourceInfo> {
-    state()
-        .with_untracked(|s| s.sources.clone())
+    try_global::<IssueSourcesState>()
+        .and_then(|state| state.with_untracked(|s| s.sources.clone()))
         .unwrap_or_else(offline_sources)
 }
 
@@ -121,16 +121,6 @@ pub fn issue_source_qualifiers(
     kind: WorkKind,
 ) -> Vec<IssueFilterQualifier> {
     qualifiers_in(issue_sources(), source, kind)
-}
-
-pub(crate) fn issue_source_qualifiers_untracked(
-    settings: &ProjectSettings,
-    kind: WorkKind,
-) -> Vec<IssueFilterQualifier> {
-    settings
-        .issue_source()
-        .map(|source| qualifiers_in(issue_sources_untracked(), &source, kind))
-        .unwrap_or_default()
 }
 
 fn qualifiers_in(

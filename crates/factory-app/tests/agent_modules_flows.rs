@@ -6184,7 +6184,13 @@ fn add_intake_project(db_path: &Path, name: &str, repo_dir: &Path, workflow: &st
         factory_config::ProjectSettings::empty(name, &repo_dir.display().to_string(), "main");
     settings.set_issue_source(factory_types::IssueSourceKind::Module(ISSUES.to_owned()));
     settings.auto_start_matching_work = true;
-    settings.set_fallback_workflow(workflow);
+    let mut row = factory_types::ProjectIntake::new(
+        "Issues",
+        settings.sources.first().unwrap().id.clone(),
+        factory_types::WorkKind::Issue,
+    );
+    row.workflow_name = Some(workflow.to_owned());
+    settings.intakes.add(row).unwrap();
     db.save_project_settings(project.id, &settings).unwrap();
     project.id
 }
