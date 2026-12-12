@@ -1,9 +1,10 @@
-//! Issues as GitHub's REST API returns them (`/repos/{owner}/{repo}/issues` and the issue
-//! search).
+//! Issues and pull requests from GitHub’s REST API.
 
 use std::collections::BTreeSet;
 
-use factory_module_api::issues::{ISSUE_NUMBER_LIMIT, Issue, normalize_handle};
+use factory_module_api::issues::{
+    ISSUE_NUMBER_LIMIT, Issue, PullRequest, TrackerState, normalize_handle,
+};
 use serde::Deserialize;
 
 use crate::TRUSTED_AUTHOR_ASSOCIATIONS;
@@ -69,7 +70,20 @@ impl RawComments {
     }
 }
 
-/// One issue from GitHub's REST API.
+#[derive(Debug, Deserialize)]
+struct Head {
+    #[serde(rename = "ref")]
+    branch: String,
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Base {
+    #[serde(rename = "ref")]
+    branch: String,
+}
+
+/// GitHub returns shared fields on issues, search hits and full pull requests.
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawIssue {
     number: u32,
@@ -95,6 +109,15 @@ pub(crate) struct RawIssue {
     html_url: Option<String>,
     #[serde(default)]
     state: String,
+    state_reason: Option<String>,
+    // Only the pulls endpoint supplies the Git details.
+    head: Option<Head>,
+    base: Option<Base>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    merged: bool,
+    merged_at: Option<String>,
     #[serde(default)]
     author_association: Option<String>,
     /// The API address of the issue's repository (`https://api.github.com/repos/acme/api`).
@@ -110,6 +133,8 @@ impl RawIssue {
     /// issue (which a raw search query naming another `repo:` could bring in).
     fn is_issue_of(&self, repo: &str) -> bool {
         self.pull_request.is_none()
+            && self.head.is_none()
+            && self.base.is_none()
             && self.number < ISSUE_NUMBER_LIMIT
             && self.repository_url.as_deref().is_none_or(|url| {
                 url.trim_end_matches('/')
@@ -118,10 +143,41 @@ impl RawIssue {
             })
     }
 
-    fn into_issue(self, repo: &str) -> Issue {
+    fn into_pull_request(mut self, repo: &str) -> Result<Issue, String> {
+        let (Some(head), Some(base)) = (self.head.take(), self.base.take()) else {
+            return Err(format!(
+                "Missing Git details for GitHub pull request #{}",
+                self.number
+            ));
+        };
+        // GitHub exposes this ref on the target repository even for a fork.
+        let pull = PullRequest::new(
+            head.branch,
+            base.branch,
+            head.sha,
+            self.draft,
+            format!("refs/pull/{}/head", self.number),
+        );
+        Ok(self.into_issue(repo, Some(pull)))
+    }
+
+    fn into_issue(self, repo: &str, pull: Option<PullRequest>) -> Issue {
+        let path = if pull.is_some() { "pull" } else { "issues" };
+        let state = self.state.trim().to_ascii_uppercase();
+        let tracker_state = if pull.is_some() && (self.merged || self.merged_at.is_some()) {
+            TrackerState::new("merged", "Merged", true)
+        } else if state != "CLOSED" {
+            TrackerState::new("open", "Open", false)
+        } else if pull.is_some() {
+            TrackerState::new("closed", "Closed", true)
+        } else if self.state_reason.as_deref() == Some("not_planned") {
+            TrackerState::new("not_planned", "Not planned", true)
+        } else {
+            TrackerState::new("completed", "Completed", true)
+        };
         let url = match self.html_url {
             Some(url) if !url.trim().is_empty() => url,
-            _ => format!("https://github.com/{repo}/issues/{}", self.number),
+            _ => format!("https://github.com/{repo}/{path}/{}", self.number),
         };
         let trusted = self
             .author_association
@@ -133,11 +189,12 @@ impl RawIssue {
             });
         let mut issue = Issue::new(self.number, self.title.trim(), url)
             .with_body(self.body.unwrap_or_default().trim())
-            .with_state(if self.state.trim().is_empty() {
+            .with_state(if state.is_empty() {
                 "OPEN".to_owned()
             } else {
-                self.state.trim().to_ascii_uppercase()
+                state
             })
+            .with_tracker_state(tracker_state)
             .with_labels(
                 self.labels
                     .into_iter()
@@ -146,6 +203,9 @@ impl RawIssue {
             )
             .with_comments_count(self.comments.map(RawComments::count).unwrap_or(0))
             .with_author_trusted(trusted);
+        if let Some(pull) = pull {
+            issue = issue.with_pull_request(pull);
+        }
         for assignee in self.assignees.unwrap_or_default() {
             let login = assignee.into_login();
             if !login.is_empty() {
@@ -194,7 +254,7 @@ impl IssuePages {
     pub(crate) fn add(&mut self, repo: &str, items: Vec<RawIssue>) {
         for item in items {
             if item.is_issue_of(repo) && self.seen.insert(item.number) {
-                self.issues.push(item.into_issue(repo));
+                self.issues.push(item.into_issue(repo, None));
             }
         }
     }
@@ -216,4 +276,117 @@ pub(crate) fn parse_issue_page(repo: &str, raw: &str) -> Result<Vec<RawIssue>, S
 /// A page of GitHub's issue search.
 pub(crate) fn parse_search_page(raw: &str) -> Result<RawSearchPage, String> {
     serde_json::from_str(raw).map_err(|err| format!("Failed to parse GitHub's answer: {err}"))
+}
+
+/// Full pull requests from `/repos/{owner}/{repo}/pulls`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the upcoming pull request listing")
+)]
+pub(crate) fn parse_pull_request_page(repo: &str, raw: &str) -> Result<Vec<Issue>, String> {
+    let items: Vec<RawIssue> = serde_json::from_str(raw)
+        .map_err(|err| format!("Failed to parse GitHub's answer: {err}"))?;
+    items
+        .into_iter()
+        .filter(|item| item.number < ISSUE_NUMBER_LIMIT)
+        .map(|item| item.into_pull_request(repo))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const REPO: &str = "acme/api";
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn pull(number: u32, source: &str, draft: bool) -> serde_json::Value {
+        json!({
+            "number": number, "title": " Update docs ", "state": "open",
+            "user": {"login": "sam"}, "labels": [{"name": "docs"}],
+            "author_association": "MEMBER", "draft": draft,
+            "head": {"ref": "docs/readme", "sha": SHA, "repo": {"full_name": source}},
+            "base": {"ref": "main", "repo": {"full_name": REPO}},
+            "merged_at": null
+        })
+    }
+
+    #[test]
+    fn reads_same_repository_and_fork_heads_from_the_project_remote() {
+        let raw = json!([pull(7, REPO, false), pull(8, "sam/api", true)]).to_string();
+        let items = parse_pull_request_page(REPO, &raw).unwrap();
+        assert_eq!(items.len(), 2);
+        for (item, number, draft) in [(&items[0], 7, false), (&items[1], 8, true)] {
+            assert_eq!(item.number, number);
+            assert_eq!(item.title, "Update docs");
+            assert_eq!(item.author.as_deref(), Some("sam"));
+            assert!(item.author_trusted);
+            assert_eq!(item.labels, ["docs"]);
+            assert_eq!(
+                item.url,
+                format!("https://github.com/acme/api/pull/{number}")
+            );
+            assert_eq!(
+                item.tracker_state,
+                Some(TrackerState::new("open", "Open", false))
+            );
+            assert_eq!(
+                item.pull_request,
+                Some(PullRequest::new(
+                    "docs/readme",
+                    "main",
+                    SHA,
+                    draft,
+                    format!("refs/pull/{number}/head")
+                ))
+            );
+        }
+        assert!(parse_issue_page(REPO, &raw).unwrap().is_empty());
+    }
+
+    #[test]
+    fn distinguishes_merged_pulls_from_unmerged_closures() {
+        let mut closed = pull(7, REPO, false);
+        closed["state"] = json!("closed");
+        let mut merged = closed.clone();
+        merged["merged_at"] = json!("2026-12-01T12:00:00Z");
+        let mut detail = closed.clone();
+        detail["merged"] = json!(true);
+        let raw = json!([closed, merged, detail]).to_string();
+        let items = parse_pull_request_page(REPO, &raw).unwrap();
+        assert_eq!(
+            items[0].tracker_state,
+            Some(TrackerState::new("closed", "Closed", true))
+        );
+        for item in &items[1..] {
+            assert_eq!(item.state, "CLOSED");
+            assert_eq!(
+                item.tracker_state,
+                Some(TrackerState::new("merged", "Merged", true))
+            );
+        }
+    }
+
+    #[test]
+    fn issue_search_keeps_closure_reasons_and_skips_pull_requests() {
+        let raw = json!({"items": [
+            {"number": 1, "state": "closed", "state_reason": "completed"},
+            {"number": 2, "state": "closed", "state_reason": "not_planned"},
+            {"number": 3, "state": "open", "state_reason": "reopened"},
+            {"number": 4, "state": "open", "pull_request": {}}
+        ]});
+        let mut pages = IssuePages::default();
+        pages.add(REPO, parse_search_page(&raw.to_string()).unwrap().items);
+        assert_eq!(pages.issues.len(), 3);
+        for (item, state) in pages.issues.iter().zip([
+            TrackerState::new("completed", "Completed", true),
+            TrackerState::new("not_planned", "Not planned", true),
+            TrackerState::new("open", "Open", false),
+        ]) {
+            assert_eq!(item.tracker_state.as_ref(), Some(&state));
+            assert!(item.pull_request.is_none());
+        }
+        assert!(parse_pull_request_page(REPO, &raw["items"].to_string()).is_err());
+    }
 }
