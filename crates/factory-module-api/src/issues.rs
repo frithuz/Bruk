@@ -71,7 +71,7 @@
 //! [`IssueSourceDescriptor::trusted_authors`], and shows
 //! [`IssueSourceDescriptor::trusted_authors_description`] under the switch. Since API 0.4.
 
-use std::{fmt, path::PathBuf};
+use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -124,6 +124,9 @@ pub const DEFAULT_TRUSTED_AUTHORS: &str = "trusted authors";
 #[non_exhaustive]
 pub struct IssueSourceDescriptor {
     pub id: IssueSourceId,
+    /// Kinds of work the source can supply. Defaults to issues alone.
+    #[serde(default = "default_work_kinds")]
+    pub work_kinds: BTreeSet<WorkKind>,
     /// Shown to people (`"GitHub Issues"`).
     pub name: String,
     /// One or two letters for the source's badge (`"GH"`).
@@ -145,6 +148,10 @@ pub struct IssueSourceDescriptor {
     pub trusted_authors_description: Option<String>,
 }
 
+fn default_work_kinds() -> BTreeSet<WorkKind> {
+    BTreeSet::from([WorkKind::Issue])
+}
+
 fn default_trusted_authors() -> String {
     DEFAULT_TRUSTED_AUTHORS.to_owned()
 }
@@ -153,12 +160,24 @@ impl IssueSourceDescriptor {
     pub fn new(id: IssueSourceId, name: impl Into<String>, badge: impl Into<String>) -> Self {
         Self {
             id,
+            work_kinds: default_work_kinds(),
             name: name.into(),
             badge: badge.into(),
             description: String::new(),
             trusted_authors: default_trusted_authors(),
             trusted_authors_description: None,
         }
+    }
+
+    /// Declares the complete set of work kinds the source supports.
+    #[must_use]
+    pub fn with_work_kinds(mut self, kinds: impl IntoIterator<Item = WorkKind>) -> Self {
+        self.work_kinds = kinds.into_iter().collect();
+        self
+    }
+
+    pub fn supports(&self, kind: WorkKind) -> bool {
+        self.work_kinds.contains(&kind)
     }
 
     /// [`IssueSourceDescriptor::trusted_authors`], trimmed, or [`DEFAULT_TRUSTED_AUTHORS`] when
@@ -781,10 +800,48 @@ pub fn effective_clauses(clauses: &[IssueFilterClause]) -> Vec<IssueFilterClause
     out
 }
 
-/// One issue, as a source lists it: open, or completed when [`Issue::completed_at`] is set.
+/// Git details of a pull request. Its number, title, author, labels and other shared
+/// fields live on the enclosing [`Issue`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PullRequest {
+    /// Source branch name, which may belong to a fork.
+    pub branch: String,
+    /// Target branch name.
+    pub base: String,
+    /// Full object ID of the proposed tip when the source listed it.
+    pub head_commit: String,
+    /// Whether the author marked the change as a draft.
+    pub draft: bool,
+    /// Git ref to fetch from the project remote to obtain the proposed tip.
+    pub fetch_ref: String,
+}
+
+impl PullRequest {
+    pub fn new(
+        branch: impl Into<String>,
+        base: impl Into<String>,
+        head_commit: impl Into<String>,
+        draft: bool,
+        fetch_ref: impl Into<String>,
+    ) -> Self {
+        Self {
+            branch: branch.into(),
+            base: base.into(),
+            head_commit: head_commit.into(),
+            draft,
+            fetch_ref: fetch_ref.into(),
+        }
+    }
+}
+
+/// One issue or pull request, open or completed when [`Issue::completed_at`] is set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Issue {
+    /// Present exactly for pull requests. See [`Issue::work_kind`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequest>,
     /// The issue's number in the source, below [`ISSUE_NUMBER_LIMIT`]. Bruk names the issue
     /// `#<number>` unless it has a [`Issue::key`].
     pub number: u32,
@@ -840,6 +897,7 @@ impl Issue {
     pub fn new(number: u32, title: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             number,
+            pull_request: None,
             key: None,
             title: title.into(),
             body: String::new(),
@@ -854,6 +912,15 @@ impl Issue {
             updated_at: None,
             author_trusted: false,
             completed_at: None,
+        }
+    }
+
+    /// The number space for this item in the source.
+    pub fn work_kind(&self) -> WorkKind {
+        if self.pull_request.is_some() {
+            WorkKind::PullRequest
+        } else {
+            WorkKind::Issue
         }
     }
 
@@ -888,6 +955,7 @@ fn is_issue_key(key: &str) -> bool {
 }
 
 setters!(Issue {
+    with_pull_request(pull_request): some_exact PullRequest;
     with_key(key): some String;
     with_body(body): into String;
     with_state(state): into String;
@@ -1128,6 +1196,41 @@ mod tests {
             .with_comments_count(3)
             .with_created_at("2026-11-02T10:00:00Z")
             .with_updated_at("2026-11-20T10:00:00Z")
+    }
+
+    #[test]
+    fn sources_supply_only_issues_unless_they_declare_other_kinds() {
+        let source =
+            IssueSourceDescriptor::new(IssueSourceId::from_static("boards"), "Boards", "Bd");
+        assert!(source.supports(WorkKind::Issue));
+        assert!(!source.supports(WorkKind::PullRequest));
+
+        let both = source.with_work_kinds([WorkKind::Issue, WorkKind::PullRequest]);
+        let json = serde_json::to_value(&both).unwrap();
+        assert_eq!(
+            json["work_kinds"],
+            serde_json::json!(["issue", "pull_request"])
+        );
+        let saved: IssueSourceDescriptor = serde_json::from_value(json).unwrap();
+        assert!(saved.supports(WorkKind::Issue));
+        assert!(saved.supports(WorkKind::PullRequest));
+    }
+
+    #[test]
+    fn pull_requests_keep_shared_fields_and_git_details_through_serialization() {
+        let item = issue();
+        assert_eq!(item.work_kind(), WorkKind::Issue);
+        let pr = item.with_pull_request(PullRequest::new(
+            "retry",
+            "main",
+            "0123456789abcdef0123456789abcdef01234567",
+            true,
+            "refs/reviews/7/head",
+        ));
+        let json = serde_json::to_value(&pr).unwrap();
+        let saved: Issue = serde_json::from_value(json).unwrap();
+        assert_eq!(saved.work_kind(), WorkKind::PullRequest);
+        assert_eq!(saved, pr);
     }
 
     #[test]
