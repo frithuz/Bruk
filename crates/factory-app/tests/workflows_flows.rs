@@ -689,6 +689,93 @@ fn a_long_diff_path_and_worktree_name_stay_inside_the_diff_tab() {
     assert!(layout.edges(summary).right <= layout.edges(toggle).left);
 }
 
+/// A manual run has no queue item to recover its identity from. Change the
+/// tracker while it's held, then reopen Bruk for each action (BRUK-317).
+#[cfg(unix)]
+#[test]
+fn held_and_failed_runs_keep_the_original_work_key_after_changing_trackers() {
+    use factory_core::{ProjectDatabase, ProjectSettings, RunExecutionState};
+    use factory_types::{IssueSourceKind, ProjectSourceId, WorkKey, WorkKind};
+    use factory_workflows::{HeldRunRecord, HeldStep, NodePath};
+
+    for (action, number) in [("id:wf-held-resume", 1), ("id:wf-held-restart-fresh", 2)] {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let dir = temp.path().join("payments");
+        let fixed = temp.path().join("fixed");
+        let workflows = dir.join(".agents/bruk/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        let yaml = format!(
+            "id: release\nname: Release\ninputs:\n  item: {{type: issue}}\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: test -f '{}'\n",
+            fixed.display()
+        );
+        std::fs::write(workflows.join("release.yaml"), &yaml).unwrap();
+        let mut view = factory_core::WorkflowRunViewData::empty("payments", "Release");
+        view.run_number = 1;
+        view.execution_state = RunExecutionState::Frozen;
+        save_release_run(&db_path, &dir, view);
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let mut run = db.get_workflow_run_by_id("run-release-1").unwrap().unwrap();
+        let key = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 12);
+        run.work_key = Some(key.clone());
+        db.save_workflow_run(&run).unwrap();
+        let record = HeldRunRecord {
+            task: "Release".to_owned(),
+            work_key: Some(key.clone()),
+            inputs: [("item.key".to_owned(), "#12".to_owned())].into(),
+            workflow: factory_core::WorkflowDef::parse_yaml(
+                "release",
+                &yaml,
+                factory_core::DefinitionOrigin::BuiltIn,
+                "release.yaml",
+            )
+            .unwrap(),
+            before_step: HeldStep {
+                index: 0,
+                title: "Check".to_owned(),
+                path: NodePath::new().child("check"),
+            },
+            ahead: Vec::new(),
+            resume: None,
+            quiet_secs: None,
+            quiet_subagents: Vec::new(),
+            signed_out: false,
+            moved: None,
+            settings_changed: false,
+            merge_conflict: None,
+        };
+        db.save_workflow_run_hold(&run.id, Some(&record)).unwrap();
+        let mut settings = ProjectSettings::empty("payments", &dir.display().to_string(), "main");
+        settings.issue_source = IssueSourceKind::Module("itsaplan".to_owned());
+        db.save_project_settings(run.project_id, &settings).unwrap();
+
+        {
+            let mut app = start_with_db(db_path.clone());
+            open_first_run(&mut app);
+            app.wait_for(action).unwrap();
+            app.press(action).unwrap();
+            app.wait_for("id:wf-failed-retry-step").unwrap();
+            let failed = db.list_retryable_workflow_runs().unwrap();
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].0.run_number, number);
+            assert_eq!(failed[0].0.work_key.as_ref(), Some(&key));
+            assert_eq!(failed[0].1.work_key.as_ref(), Some(&key));
+        }
+        std::fs::write(fixed, "").unwrap();
+        let mut app = start_with_db(db_path.clone());
+        app.press("id:sidebar-run-history-1").unwrap();
+        let row = format!("id:runs-row-{number}");
+        app.wait_for(&row).unwrap();
+        app.press(&row).unwrap();
+        app.wait_for("id:wf-failed-retry-step").unwrap();
+        app.press("id:wf-failed-retry-step").unwrap();
+        let runs = runs_once_saved(&mut app, &db_path, |n, status| {
+            n == number && status == RunExecutionState::Succeeded
+        });
+        assert!(runs.iter().all(|run| run.work_key.as_ref() == Some(&key)));
+    }
+}
+
 /// A run held for a merge conflict between three lanes shows a Keep <lane>'s version button for
 /// each of them, with Resume and Stop Run, inside its banner: those that don't fit on a line go
 /// on to the next.
@@ -720,7 +807,7 @@ fn a_held_runs_banner_shows_every_lanes_button() {
     .unwrap();
     let record = HeldRunRecord {
         task: "Release".to_owned(),
-        issue_number: None,
+        work_key: None,
         inputs: Default::default(),
         workflow,
         before_step: HeldStep {
@@ -813,7 +900,7 @@ fn save_run_held_for_changed_settings(
     );
     let record = HeldRunRecord {
         task: workflow.to_owned(),
-        issue_number: None,
+        work_key: None,
         inputs: Default::default(),
         workflow: factory_core::WorkflowDef::parse_yaml(
             "held",

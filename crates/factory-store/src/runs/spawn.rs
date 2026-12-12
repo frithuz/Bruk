@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use factory_config::{FailedRun, ProjectSettings};
-use factory_github::{QueueRunOutcome, issue_input_values, issue_task_prompt, one_line};
+use factory_github::{QueueRunOutcome, issue_input_values, one_line};
 use factory_module_api::issues::{Issue, issue_reference};
 use factory_runner::{
     GateDecision, RunAccess, RunHoldReport, RunRetryReport, RunnerEvent, SubagentSettings,
@@ -252,37 +252,6 @@ pub(crate) fn resolve_run_inputs(
         .inputs
         .insert(factory_workflows::RUN_TITLE_INPUT.to_owned(), run_title);
     Ok(start)
-}
-
-/// The inputs a run held before Bruk kept its inputs goes on with: those runs were given then,
-/// made from its task and its issue from `source`.
-fn inputs_runs_had(
-    task: &str,
-    issue_number: Option<u32>,
-    source: &str,
-) -> BTreeMap<String, String> {
-    let mut inputs = BTreeMap::new();
-    match issue_number {
-        Some(number) => {
-            inputs.insert(
-                "prompt".to_owned(),
-                issue_task_prompt(source, &issue_reference(number, None), task, ""),
-            );
-            inputs.insert(
-                factory_workflows::RUN_TITLE_INPUT.to_owned(),
-                format!("Issue #{number}: {}", one_line(task)),
-            );
-            inputs.insert("issue.number".to_owned(), number.to_string());
-        }
-        None => {
-            inputs.insert("prompt".to_owned(), task.to_owned());
-            inputs.insert(
-                factory_workflows::RUN_TITLE_INPUT.to_owned(),
-                task.to_owned(),
-            );
-        }
-    }
-    inputs
 }
 
 /// Whether `workflow` is switched off in the project's `settings` (Project Settings ›
@@ -664,31 +633,12 @@ fn workflow_agents(request: &WorkflowRunRequest) -> Vec<StepAgent> {
     agents
 }
 
-/// The inputs the held run started with: those it kept, or,
-/// for a run held before Bruk kept them, those runs were given then.
-pub(crate) fn held_run_start(
-    core: &Core,
-    settings_state: &ProjectSettingsState,
-    held: &HeldRun,
-) -> RunStart {
-    let project_name = &held.saved.project_name;
-    let record = &held.record;
-    let inputs = if record.inputs.is_empty() {
-        let source = settings_state
-            .project_settings
-            .get(project_name)
-            .and_then(|settings| crate::issue_sources::run_issue_source(core, settings))
-            .map_or_else(
-                || "the project's issue tracker".to_owned(),
-                |source| source.name,
-            );
-        inputs_runs_had(&record.task, record.issue_number, &source)
-    } else {
-        record.inputs.clone()
-    };
+/// Resume, Retry Step and Restart Fresh keep the original target even if the
+/// project changed trackers or the run never had a queue item.
+pub(crate) fn held_run_start(record: &HeldRunRecord) -> RunStart {
     RunStart::again(
-        inputs,
-        queues().with_untracked(|queues| held.queue_key(queues.work_queues.get(project_name)?)),
+        record.inputs.clone(),
+        record.work_key.clone(),
         held_issue_key(record),
         &record.task,
     )
@@ -697,7 +647,7 @@ pub(crate) fn held_run_start(
 /// The key held run `record`'s issue was named by when the run started: what its workflow's
 /// issue input gave as `<name>.key`, unless that was `#<number>`.
 pub(crate) fn held_issue_key(record: &HeldRunRecord) -> Option<String> {
-    let number = record.issue_number?;
+    let number = record.work_key.as_ref()?.number;
     let name = record.workflow.issue_input()?;
     record
         .inputs
@@ -729,7 +679,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                         .get(&project.name)
                         .cloned()
                         .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
-                    let start = held_run_start(core, settings_state, &held);
+                    let start = held_run_start(&held.record);
                     let mut request = run_request(
                         core,
                         settings_state,
@@ -851,7 +801,6 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
         view: resumed_view,
     } = launch;
     let work_key = request.work_key.clone();
-    let issue_number = work_key.as_ref().map(|key| key.number);
     let held_workflow = request.workflow.clone();
     let held_inputs = request.inputs.clone();
     let resume = request.resume.clone();
@@ -1250,7 +1199,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 saved: persisted.clone(),
                                 record: HeldRunRecord {
                                     task: task.clone(),
-                                    issue_number,
+                                    work_key: work_key.clone(),
                                     inputs: held_inputs.clone(),
                                     workflow: held_workflow.clone(),
                                     before_step: report.before,
@@ -1273,7 +1222,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 saved: persisted.clone(),
                                 record: HeldRunRecord {
                                     task: task.clone(),
-                                    issue_number,
+                                    work_key: work_key.clone(),
                                     inputs: held_inputs.clone(),
                                     workflow: held_workflow.clone(),
                                     before_step: report.step,

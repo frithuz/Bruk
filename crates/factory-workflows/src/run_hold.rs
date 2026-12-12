@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use factory_types::{AgentProviderId, AgentSettingsChange};
+use factory_types::{AgentProviderId, AgentSettingsChange, WorkKey};
 use serde::{Deserialize, Serialize};
 
 use crate::definitions::{AgentTaskStepDef, BrukCatalog, WorkflowDef, WorkflowNodeDef};
@@ -243,10 +243,8 @@ pub struct HeldRunRecord {
     /// The run's title: its issue's title, or else its workflow's name.
     pub task: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issue_number: Option<u32>,
-    /// The inputs the run was started with, as its steps read them. Empty for a run held
-    /// before Bruk kept them, which goes on with the inputs runs were given then, made from its
-    /// task and issue.
+    pub work_key: Option<WorkKey>,
+    /// The inputs the run was started with, as its steps read them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
     /// The workflow as the run started it, which it goes on with.
@@ -994,7 +992,11 @@ steps:
         template.loop_attempt = Some(2);
         let record = HeldRunRecord {
             task: "Fix it".to_owned(),
-            issue_number: Some(7),
+            work_key: Some(WorkKey::new(
+                factory_types::ProjectSourceId::new("plan"),
+                factory_types::WorkKind::Issue,
+                7,
+            )),
             inputs: BTreeMap::from([("issue.number".to_owned(), "7".to_owned())]),
             workflow,
             before_step: HeldStep {

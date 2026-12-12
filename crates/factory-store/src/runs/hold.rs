@@ -100,17 +100,11 @@ pub(crate) struct HeldRun {
 }
 
 impl HeldRun {
-    /// Held records still store the issue number. Only the queue item linked
-    /// to this project run can be its item, even across tracker changes.
+    /// Only a queue item still linked to this run belongs to it. A manual run
+    /// can have a work key too, and a later run may have taken over the item.
     pub(crate) fn queue_key(&self, queue: &factory_github::ProjectWorkQueue) -> Option<WorkKey> {
-        let number = self.record.issue_number?;
-        queue
-            .items
-            .iter()
-            .find(|item| {
-                item.run_number == Some(self.saved.run_number) && item.work_key.number == number
-            })
-            .map(|item| item.work_key.clone())
+        let key = self.record.work_key.as_ref()?;
+        (queue.work_item(key)?.run_number == Some(self.saved.run_number)).then(|| key.clone())
     }
 
     /// The first step it would definitely reach that can't run now, with why, as Bruk's settings
@@ -1225,13 +1219,10 @@ pub fn restart_held_run_fresh(run_id: &str) {
         return;
     };
     let saved = &run.saved;
-    let start = core().with_untracked(|core| {
-        project_settings().with_untracked(|settings| held_run_start(core, settings, &run))
-    });
     let started = spawn_real_workflow_run(
         &saved.project_name,
         &saved.workflow_id,
-        RunInputs::Again(start),
+        RunInputs::Again(held_run_start(&run.record)),
         true,
     );
     let (new_run_id, new_number) = match started {
