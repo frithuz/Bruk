@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use factory_config::{AttentionRequestBody, InboxState};
 use factory_runner::approval_gate_id;
 use factory_storage::{WorkflowRunSummary, format_tokens};
-use factory_types::ProjectId;
+use factory_types::{ProjectId, WorkKey, WorkKind};
 use factory_workflows::{RunExecutionState, RunStepStatus, RunUsage, WorkflowRunViewData};
 
 use crate::runs::hold::{HeldRunBanner, HeldRuns};
@@ -41,7 +41,7 @@ pub struct ProjectRun {
     pub summary: String,
     pub state: RunExecutionState,
     pub kind: ProjectRunKind,
-    pub issue_number: Option<u32>,
+    pub work_key: Option<WorkKey>,
     pub branch_name: String,
     /// When it started, in seconds since the Unix epoch.
     pub started_at: i64,
@@ -62,7 +62,7 @@ impl ProjectRun {
             summary: run.summary.clone(),
             state: run.status,
             kind,
-            issue_number: run.issue_number,
+            work_key: run.work_key.clone(),
             branch_name: run.branch_name.clone(),
             started_at: run.started_at,
             duration_ms: Some(run.duration_ms),
@@ -88,7 +88,7 @@ impl ProjectRun {
             summary: view.map_or_else(String::new, |view| view.subtitle.trim().to_owned()),
             state: view.map_or(RunExecutionState::Running, |view| view.execution_state),
             kind: ProjectRunKind::Live,
-            issue_number: record.work_key.as_ref().map(|key| key.number),
+            work_key: record.work_key.clone(),
             branch_name: view.map_or_else(String::new, |view| view.branch_name.clone()),
             started_at: record.started_at,
             duration_ms: None,
@@ -108,8 +108,12 @@ impl ProjectRun {
     /// Its issue and branch, when it has either: `Issue #12 · Branch agent/issue-12`.
     pub fn source_label(&self) -> Option<String> {
         let parts: Vec<String> = self
-            .issue_number
-            .map(|issue| format!("Issue #{issue}"))
+            .work_key
+            .as_ref()
+            .map(|key| match key.kind {
+                WorkKind::Issue => format!("Issue #{}", key.number),
+                WorkKind::PullRequest => format!("Pull request #{}", key.number),
+            })
             .into_iter()
             .chain((!self.branch_name.is_empty()).then(|| format!("Branch {}", self.branch_name)))
             .collect();

@@ -119,7 +119,7 @@ impl RunsFilters {
             && run_matches_search(
                 &self.search,
                 run.run_number,
-                run.issue_number,
+                run.work_key.as_ref().map(|key| key.number),
                 &run.summary,
                 &run.workflow_name,
                 &run.branch_name,

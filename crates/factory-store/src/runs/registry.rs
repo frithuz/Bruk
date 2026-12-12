@@ -159,7 +159,7 @@ impl ActiveRunRecord {
             // Stopped, as that end left its view.
             status: view.execution_state,
             provider,
-            issue_number: self.work_key.as_ref().map(|key| key.number),
+            work_key: self.work_key.clone(),
             branch_name: view.branch_name.clone(),
             total_tokens: self.tokens,
             total_cost_micros: spent.spent_micros,

@@ -850,7 +850,8 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
         db,
         view: resumed_view,
     } = launch;
-    let issue_number = request.work_key.as_ref().map(|key| key.number);
+    let work_key = request.work_key.clone();
+    let issue_number = work_key.as_ref().map(|key| key.number);
     let held_workflow = request.workflow.clone();
     let held_inputs = request.inputs.clone();
     let resume = request.resume.clone();
@@ -1215,7 +1216,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             run_number,
                             status,
                             provider: provider_name,
-                            issue_number,
+                            work_key: work_key.clone(),
                             branch_name: view_snapshot.branch_name.clone(),
                             total_tokens,
                             total_cost_micros,

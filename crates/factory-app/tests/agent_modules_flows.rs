@@ -6245,7 +6245,14 @@ fn wait_started_by_itself(app: &mut App, db_path: &Path, fake: &Fake) {
     assert_eq!(fake.prompt_texts(), ["Review built"]);
     let run = saved_run(db_path, 1);
     assert_eq!(run.status, factory_core::RunExecutionState::Succeeded);
-    assert_eq!(run.issue_number, Some(7));
+    assert_eq!(
+        run.work_key,
+        Some(factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new(ISSUES),
+            factory_types::WorkKind::Issue,
+            7
+        ))
+    );
 }
 
 /// An issue the source returns completed shows in Done, beside the work Bruk finishes, as

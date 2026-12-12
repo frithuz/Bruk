@@ -457,7 +457,7 @@ fn save_held_run(db_path: &Path, root: &Path) {
         run_number: 1,
         status: factory_core::RunExecutionState::Frozen,
         provider: "Claude".to_owned(),
-        issue_number: None,
+        work_key: None,
         branch_name: String::new(),
         total_tokens: 0,
         total_cost_micros: 0,
@@ -927,7 +927,13 @@ fn save_ended_runs(
             run_number: number,
             status,
             provider: "Claude".to_owned(),
-            issue_number: (number == 12).then_some(12),
+            work_key: (number == 12).then(|| {
+                factory_types::WorkKey::new(
+                    factory_types::ProjectSourceId::new("github"),
+                    factory_types::WorkKind::Issue,
+                    12,
+                )
+            }),
             branch_name: if number == 12 {
                 "agent/issue-12".to_owned()
             } else {

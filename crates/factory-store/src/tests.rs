@@ -587,7 +587,7 @@ fn the_workspace_counts_the_runs_that_need_watching() {
         summary: String::new(),
         state,
         kind,
-        issue_number: None,
+        work_key: None,
         branch_name: String::new(),
         started_at: 0,
         duration_ms: None,
@@ -796,7 +796,7 @@ fn the_workspace_shows_what_the_project_used_this_week() {
         run_number: 1,
         status: RunExecutionState::Succeeded,
         provider: "Claude".to_owned(),
-        issue_number: None,
+        work_key: None,
         branch_name: String::new(),
         total_tokens: tokens,
         total_cost_micros: cost_micros,
@@ -1053,7 +1053,7 @@ fn a_run_bruk_quits_during_is_recorded_as_stopped_with_what_it_had_done() {
         (1_234, 840_000, 242_000)
     );
     assert_eq!((run.started_at, run.finished_at), (1_000, Some(1_242)));
-    assert_eq!(run.issue_number, Some(12));
+    assert_eq!(run.work_key, Some(github_issue(12)));
     assert_eq!(run.provider, "Codex");
     assert_eq!(run.branch_name, "release/2.8");
     // The saved view shows the run, and the step it was at, stopped.
@@ -2765,7 +2765,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
         run_number: 3,
         status: RunExecutionState::Frozen,
         provider: "Claude".to_owned(),
-        issue_number: Some(7),
+        work_key: Some(github_issue(7)),
         branch_name: String::new(),
         total_tokens: 0,
         total_cost_micros: 0,
@@ -2900,7 +2900,7 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
         run_number: 4,
         status: RunExecutionState::TimedOut,
         provider: "Claude".to_owned(),
-        issue_number: None,
+        work_key: None,
         branch_name: String::new(),
         total_tokens: 120,
         total_cost_micros: 30_000,
@@ -3037,7 +3037,7 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
         run_number: 5,
         status: RunExecutionState::Frozen,
         provider: "Antigravity".to_owned(),
-        issue_number: None,
+        work_key: None,
         branch_name: String::new(),
         total_tokens: 120,
         total_cost_micros: 30_000,
@@ -3174,7 +3174,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
         run_number: 6,
         status: RunExecutionState::SettingsChanged,
         provider: "Claude".to_owned(),
-        issue_number: None,
+        work_key: None,
         branch_name: String::new(),
         total_tokens: 120,
         total_cost_micros: 30_000,
@@ -3409,7 +3409,7 @@ fn a_run_held_for_a_merge_conflict_offers_each_lanes_version_and_resume() {
         run_number: 7,
         status: RunExecutionState::MergeConflict,
         provider: "Claude".to_owned(),
-        issue_number: None,
+        work_key: None,
         branch_name: String::new(),
         total_tokens: 0,
         total_cost_micros: 0,
@@ -3685,7 +3685,7 @@ fn the_run_count_comes_from_the_projects_saved_runs_as_bruk_loads() {
         run_number: 5,
         status: RunExecutionState::Succeeded,
         provider: "Claude".to_owned(),
-        issue_number: None,
+        work_key: None,
         branch_name: String::new(),
         total_tokens: 0,
         total_cost_micros: 0,
@@ -4733,7 +4733,7 @@ pub(crate) fn ended_fix_run(
         run_number,
         status,
         provider: "Claude".to_owned(),
-        issue_number: None,
+        work_key: None,
         branch_name: String::new(),
         total_tokens: 1_200,
         total_cost_micros: 840_000,
@@ -5211,7 +5211,7 @@ fn the_workspace_inspects_the_run_selected_and_stops_it_by_id() {
         .unwrap();
     // #1 ended after its two steps, for issue #42; #2 is held before its step Plan.
     let mut ended = ended_fix_run("run-insp-1", &web, 1, RunExecutionState::Succeeded, 10);
-    ended.issue_number = Some(42);
+    ended.work_key = Some(github_issue(42));
     ended.branch_name = "agent/fix-1".to_owned();
     ended.view.steps = vec![
         step_titled("Plan", RunStepStatus::Done),
@@ -5371,7 +5371,7 @@ fn the_workspace_inspects_the_run_selected_and_stops_it_by_id() {
     assert_eq!(controls(&held), (true, false));
 
     assert_eq!(saved.run.kind, crate::ProjectRunKind::Saved);
-    assert_eq!(saved.run.issue_number, Some(42));
+    assert_eq!(saved.run.work_key, Some(github_issue(42)));
     assert_eq!(saved.run.branch_name, "agent/fix-1");
     assert_eq!(
         saved
@@ -6566,7 +6566,7 @@ fn the_run_history_narrows_runs_by_status_workflow_and_search() {
     )))
     .unwrap();
     db.save_workflow_run(&PersistedWorkflowRun {
-        issue_number: Some(12),
+        work_key: Some(github_issue(12)),
         branch_name: "agent/issue-12".to_owned(),
         ..release(ended_fix_run(
             "run-narrow-4",

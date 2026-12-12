@@ -30,7 +30,8 @@ use factory_secrets::{
     validate_secret_value,
 };
 use factory_types::{
-    AgentProviderId, Project, ProjectId, current_unix_seconds, default_provider, micros_to_cents,
+    AgentProviderId, Project, ProjectId, ProjectSourceId, WorkKey, current_unix_seconds,
+    default_provider, micros_to_cents,
 };
 use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
@@ -57,7 +58,7 @@ pub struct PersistedWorkflowRun {
     pub run_number: u32,
     pub status: RunExecutionState,
     pub provider: String,
-    pub issue_number: Option<u32>,
+    pub work_key: Option<WorkKey>,
     pub branch_name: String,
     pub total_tokens: u64,
     /// What the run cost, in millionths of a dollar.
@@ -82,7 +83,7 @@ impl PersistedWorkflowRun {
             run_number: self.run_number,
             status: self.status,
             provider: self.provider.clone(),
-            issue_number: self.issue_number,
+            work_key: self.work_key.clone(),
             branch_name: self.branch_name.clone(),
             total_tokens: self.total_tokens,
             total_cost_micros: self.total_cost_micros,
@@ -110,7 +111,7 @@ pub struct WorkflowRunSummary {
     pub run_number: u32,
     pub status: RunExecutionState,
     pub provider: String,
-    pub issue_number: Option<u32>,
+    pub work_key: Option<WorkKey>,
     pub branch_name: String,
     pub total_tokens: u64,
     /// What the run's steps reported it cost, in millionths of a dollar.
@@ -257,12 +258,17 @@ fn placeholders(count: usize) -> String {
     vec!["?"; count].join(", ")
 }
 
+const WORKFLOW_RUN_COLUMNS: &str =
+    "id, project_id, project_name, workflow_id, workflow_name, run_number, status, provider,
+     issue_number, branch_name, total_tokens, total_cost_micros, duration_ms, summary, view_json,
+     started_at, finished_at, work_source_id, work_kind";
+
 /// The columns a [`WorkflowRunSummary`] is read from, in the order
 /// [`map_workflow_run_summary_row`] reads them: all but `view_json`.
 const WORKFLOW_RUN_SUMMARY_COLUMNS: &str =
     "id, project_id, project_name, workflow_id, workflow_name, run_number, status, provider,
      issue_number, branch_name, total_tokens, total_cost_micros, estimated_cost_micros,
-     cost_is_estimate, duration_ms, summary, started_at, finished_at, cost_unreported";
+     cost_is_estimate, duration_ms, summary, started_at, finished_at, cost_unreported, work_source_id, work_kind";
 
 const PREFERENCES_KEY: &str = "app_preferences";
 const SECRET_STORE_INSTANCE_ID_KEY: &str = "secret_store_instance_id";
@@ -293,6 +299,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_unreported_costs_in_columns,
     ProjectDatabase::keep_each_runs_events,
     ProjectDatabase::keep_credentials_of_any_kind,
+    ProjectDatabase::keep_workflow_run_work_keys,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -877,6 +884,12 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// The number alone cannot identify an older run's source or kind.
+    fn keep_workflow_run_work_keys(&self) -> Result<(), StorageError> {
+        self.add_column_if_missing("workflow_runs", "work_source_id", "TEXT")?;
+        self.add_column_if_missing("workflow_runs", "work_kind", "TEXT")
+    }
+
     /// Adds `column` to `table` in databases created before it existed.
     fn add_column_if_missing(
         &self,
@@ -1311,12 +1324,15 @@ impl ProjectDatabase {
                  id, project_id, project_name, workflow_id, workflow_name, run_number,
                  status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
                  total_cost_cents, duration_ms, summary, view_json, started_at, finished_at,
-                 estimated_cost_micros, cost_is_estimate, cost_unreported
+                 estimated_cost_micros, cost_is_estimate, cost_unreported, work_source_id, work_kind
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                       ?18, ?19, ?20, ?21)
+                       ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(id) DO UPDATE SET
                  status = excluded.status,
                  provider = excluded.provider,
+                 issue_number = excluded.issue_number,
+                 work_source_id = excluded.work_source_id,
+                 work_kind = excluded.work_kind,
                  branch_name = excluded.branch_name,
                  total_tokens = excluded.total_tokens,
                  total_cost_micros = excluded.total_cost_micros,
@@ -1328,7 +1344,7 @@ impl ProjectDatabase {
                  summary = excluded.summary,
                  view_json = excluded.view_json,
                  finished_at = excluded.finished_at,
-                 hold_json = CASE WHEN excluded.status IN (?22, ?23, ?24, ?25, ?26)
+                 hold_json = CASE WHEN excluded.status IN (?24, ?25, ?26, ?27, ?28)
                      THEN workflow_runs.hold_json ELSE NULL END",
             params![
                 run.id,
@@ -1339,7 +1355,7 @@ impl ProjectDatabase {
                 run.run_number as i64,
                 status_json,
                 run.provider,
-                run.issue_number.map(i64::from),
+                run.work_key.as_ref().map(|key| key.number),
                 run.branch_name,
                 run.total_tokens as i64,
                 run.total_cost_micros as i64,
@@ -1353,6 +1369,8 @@ impl ProjectDatabase {
                 run.view.usage.estimated_micros as i64,
                 run.view.usage.cost_is_estimate,
                 run.view.usage.cost_unreported,
+                run.work_key.as_ref().map(|key| key.source_id.as_str()),
+                run.work_key.as_ref().map(|key| key.kind.as_str()),
                 // A run that goes on, or ends, no longer keeps where it was held.
                 serde_json::to_string(&RunExecutionState::Frozen)?,
                 serde_json::to_string(&RunExecutionState::NeedsSignIn)?,
@@ -1404,16 +1422,17 @@ impl ProjectDatabase {
         &self,
         keeps: impl Fn(RunExecutionState) -> bool,
     ) -> Result<Vec<(PersistedWorkflowRun, HeldRunRecord)>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
-                    status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
-                    duration_ms, summary, view_json, started_at, finished_at, hold_json
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {WORKFLOW_RUN_COLUMNS}, hold_json
              FROM workflow_runs
              WHERE hold_json IS NOT NULL
-             ORDER BY started_at DESC, run_number DESC",
-        )?;
+             ORDER BY started_at DESC, run_number DESC"
+        ))?;
         let rows = stmt.query_map([], |row| {
-            Ok((map_workflow_run_row(row)?, row.get::<_, String>(17)?))
+            Ok((
+                map_workflow_run_row(row)?,
+                row.get::<_, String>("hold_json")?,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
@@ -1436,13 +1455,11 @@ impl ProjectDatabase {
 
     /// Loads persisted workflow runs across all projects, newest first.
     pub fn list_all_workflow_runs(&self) -> Result<Vec<PersistedWorkflowRun>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
-                    status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
-                    duration_ms, summary, view_json, started_at, finished_at
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {WORKFLOW_RUN_COLUMNS}
              FROM workflow_runs
-             ORDER BY started_at DESC, run_number DESC",
-        )?;
+             ORDER BY started_at DESC, run_number DESC"
+        ))?;
         let rows = stmt.query_map([], map_workflow_run_row)?;
         let mut out = Vec::new();
         for row in rows {
@@ -1557,11 +1574,11 @@ impl ProjectDatabase {
         let run = self
             .conn
             .query_row(
-                "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
-                        status, provider, issue_number, branch_name, total_tokens,
-                        total_cost_micros, duration_ms, summary, view_json, started_at, finished_at
+                &format!(
+                    "SELECT {WORKFLOW_RUN_COLUMNS}
                  FROM workflow_runs
-                 WHERE id = ?1",
+                 WHERE id = ?1"
+                ),
                 params![run_id],
                 map_workflow_run_row,
             )
@@ -1574,14 +1591,12 @@ impl ProjectDatabase {
         &self,
         project_id: ProjectId,
     ) -> Result<Vec<PersistedWorkflowRun>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
-                    status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
-                    duration_ms, summary, view_json, started_at, finished_at
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {WORKFLOW_RUN_COLUMNS}
              FROM workflow_runs
              WHERE project_id = ?1
-             ORDER BY started_at DESC, run_number DESC",
-        )?;
+             ORDER BY started_at DESC, run_number DESC"
+        ))?;
         let rows = stmt.query_map(params![project_id as i64], map_workflow_run_row)?;
         let mut out = Vec::new();
         for row in rows {
@@ -3140,6 +3155,21 @@ fn parse_run_status(id: &str, raw: &str) -> RunExecutionState {
     })
 }
 
+fn read_work_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<WorkKey>> {
+    let source: Option<String> = row.get("work_source_id")?;
+    let kind: Option<String> = row.get("work_kind")?;
+    let number: Option<u32> = row.get("issue_number")?;
+    let kind = kind.and_then(|kind| kind.parse().ok());
+    let (Some(source), Some(kind), Some(number)) = (source, kind, number) else {
+        return Ok(None);
+    };
+    Ok(Some(WorkKey::new(
+        ProjectSourceId::new(source),
+        kind,
+        number,
+    )))
+}
+
 fn map_workflow_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWorkflowRun> {
     let id: String = row.get(0)?;
     let status = parse_run_status(&id, &row.get::<_, String>(6)?);
@@ -3157,7 +3187,7 @@ fn map_workflow_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWo
         run_number: row.get::<_, i64>(5)? as u32,
         status,
         provider: row.get(7)?,
-        issue_number: row.get::<_, Option<i64>>(8)?.map(|n| n as u32),
+        work_key: read_work_key(row)?,
         branch_name: row.get(9)?,
         total_tokens: row.get::<_, i64>(10)? as u64,
         total_cost_micros: row.get::<_, i64>(11)? as u64,
@@ -3182,7 +3212,7 @@ fn map_workflow_run_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Wor
         run_number: row.get::<_, i64>(5)? as u32,
         status,
         provider: row.get(7)?,
-        issue_number: row.get::<_, Option<i64>>(8)?.map(|n| n as u32),
+        work_key: read_work_key(row)?,
         branch_name: row.get(9)?,
         total_tokens: row.get::<_, i64>(10)? as u64,
         total_cost_micros: row.get::<_, i64>(11)? as u64,
@@ -4758,7 +4788,7 @@ mod tests {
             run_number: 2,
             status: RunExecutionState::Succeeded,
             provider: "Codex".to_owned(),
-            issue_number: Some(7),
+            work_key: Some(github_issue(7)),
             branch_name: "agent/issue-7".to_owned(),
             total_tokens: 10_000,
             total_cost_micros: 400_000,
@@ -4771,7 +4801,7 @@ mod tests {
         let billed = PersistedWorkflowRun {
             id: "run-1".to_owned(),
             run_number: 1,
-            issue_number: None,
+            work_key: None,
             view: WorkflowRunViewData::empty("api", "Fix issue"),
             started_at: 10,
             ..estimated.clone()
@@ -4943,7 +4973,7 @@ mod tests {
                 workflow_id: workflow_id.to_owned(),
                 workflow_name: workflow_name.to_owned(),
                 status,
-                issue_number: issue,
+                work_key: issue.map(github_issue),
                 branch_name: branch.to_owned(),
                 summary: summary.to_owned(),
                 started_at: i64::from(run_number) * 10,
@@ -5056,7 +5086,7 @@ mod tests {
                     run_matches_search(
                         search,
                         run.run_number,
-                        run.issue_number,
+                        run.work_key.as_ref().map(|key| key.number),
                         &run.summary,
                         &run.workflow_name,
                         &run.branch_name,
@@ -5128,7 +5158,7 @@ mod tests {
         let project = db.register_project("api", "/work/api", "main", "").unwrap();
         let mut run = run_record("run-7", &project);
         run.run_number = 7;
-        run.issue_number = Some(12);
+        run.work_key = Some(github_issue(12));
         run.branch_name = "agent/issue-12".to_owned();
         run.view.run_number = 7;
         run.view.subtitle = "Completed 'Fix issue' (1 step)".to_owned();
@@ -5158,7 +5188,7 @@ mod tests {
             run_number: 3,
             status: RunExecutionState::Frozen,
             provider: "Claude".to_owned(),
-            issue_number: Some(7),
+            work_key: Some(github_issue(7)),
             branch_name: String::new(),
             total_tokens: 0,
             total_cost_micros: 0,
@@ -5614,6 +5644,14 @@ mod tests {
         assert_eq!(runs[1].view, WorkflowRunViewData::default());
     }
 
+    fn github_issue(number: u32) -> WorkKey {
+        WorkKey::new(
+            ProjectSourceId::new("github"),
+            factory_types::WorkKind::Issue,
+            number,
+        )
+    }
+
     /// The record of run `id` of `project`, run number 1, as saved when it ended.
     fn run_record(id: &str, project: &Project) -> PersistedWorkflowRun {
         PersistedWorkflowRun {
@@ -5625,7 +5663,7 @@ mod tests {
             run_number: 1,
             status: RunExecutionState::Succeeded,
             provider: "Claude".to_owned(),
-            issue_number: None,
+            work_key: None,
             branch_name: String::new(),
             total_tokens: 0,
             total_cost_micros: 0,
@@ -5734,6 +5772,62 @@ mod tests {
     }
 
     #[test]
+    fn run_history_keeps_work_keys_across_reopen() {
+        use factory_types::WorkKind;
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("bruk.db");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        let keys = [
+            Some(github_issue(12)),
+            Some(WorkKey::new(
+                ProjectSourceId::new("github"),
+                WorkKind::PullRequest,
+                12,
+            )),
+            Some(WorkKey::new(
+                ProjectSourceId::new("team:plan"),
+                WorkKind::Issue,
+                12,
+            )),
+            None,
+        ];
+        let mut expected = Vec::new();
+        for (index, work_key) in keys.into_iter().enumerate() {
+            let run = PersistedWorkflowRun {
+                run_number: index as u32 + 1,
+                work_key,
+                ..run_record(&format!("run-{index}"), &project)
+            };
+            db.save_workflow_run(&run).unwrap();
+            expected.push(run);
+        }
+        drop(db);
+        expected.reverse();
+        let db = ProjectDatabase::open(&path).unwrap();
+        assert_eq!(db.list_all_workflow_runs().unwrap(), expected);
+        assert_eq!(
+            db.list_workflow_runs_for_project(project.id).unwrap(),
+            expected
+        );
+        let summaries: Vec<_> = expected
+            .iter()
+            .map(PersistedWorkflowRun::to_summary)
+            .collect();
+        assert_eq!(db.list_workflow_run_summaries().unwrap(), summaries);
+        assert_eq!(
+            db.list_workflow_run_summaries_for_project(project.id, 4, 0)
+                .unwrap()
+                .runs,
+            summaries
+        );
+        for run in expected {
+            assert_eq!(db.get_workflow_run_by_id(&run.id).unwrap(), Some(run));
+        }
+    }
+
+    #[test]
     fn persists_and_lists_workflow_runs_with_cascade_delete() {
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("factory.db");
@@ -5752,7 +5846,7 @@ mod tests {
                 run_number: 1,
                 status: RunExecutionState::Succeeded,
                 provider: "Claude".to_owned(),
-                issue_number: Some(42),
+                work_key: Some(github_issue(42)),
                 branch_name: "agent/issue-42-run-1".to_owned(),
                 total_tokens: 1500,
                 total_cost_micros: 123_456,
@@ -5782,7 +5876,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cents, 12);
-        assert_eq!(runs[0].issue_number, Some(42));
+        assert_eq!(runs[0].work_key, Some(github_issue(42)));
         assert_eq!(reopened.list_all_workflow_runs().unwrap().len(), 1);
 
         assert!(reopened.delete_project(project_id).unwrap());

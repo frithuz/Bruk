@@ -519,7 +519,7 @@ fn database_with_a_long_run(temp: &TempDir) -> std::path::PathBuf {
         run_number: 1,
         status: view.execution_state,
         provider: "Claude".to_owned(),
-        issue_number: None,
+        work_key: None,
         branch_name: LONG_BRANCH.to_owned(),
         total_tokens: 0,
         total_cost_micros: 840_000,

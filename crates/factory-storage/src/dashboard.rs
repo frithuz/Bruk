@@ -2167,7 +2167,12 @@ impl PeriodTally {
                 project.succeeded += 1;
                 // Only a run of an issue resolves one: the number of an ad-hoc run Bruk once
                 // started isn't an issue's.
-                if let Some(issue) = run.issue_number.filter(|n| !is_ad_hoc_number(*n)) {
+                if let Some(issue) = run
+                    .work_key
+                    .as_ref()
+                    .map(|key| key.number)
+                    .filter(|n| !is_ad_hoc_number(*n))
+                {
                     project.issues.insert(issue);
                 }
             }
@@ -2505,7 +2510,7 @@ mod tests {
             run_number: 1,
             status: RunExecutionState::Succeeded,
             provider: "Claude".to_owned(),
-            issue_number: None,
+            work_key: None,
             branch_name: String::new(),
             total_tokens: tokens,
             total_cost_micros: cost_micros,
@@ -2968,7 +2973,13 @@ mod tests {
     fn issues_resolved_counts_each_issue_once() {
         let at = noon(12, 1);
         let of_issue = |project: &str, issue: Option<u32>, status| WorkflowRunSummary {
-            issue_number: issue,
+            work_key: issue.map(|number| {
+                factory_types::WorkKey::new(
+                    factory_types::ProjectSourceId::new("github"),
+                    factory_types::WorkKind::Issue,
+                    number,
+                )
+            }),
             status,
             ..run(project, at, 100, 0)
         };
