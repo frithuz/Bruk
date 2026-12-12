@@ -6,8 +6,9 @@ use factory_module_api::{
     CancelToken, Capability, IssueSourceId, Module, ModuleContext, ModuleError, ModuleId,
     ModuleManifest,
     issues::{
-        Issue, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
-        IssueSourceDescriptor, IssueSourceProvider, PullRequest, WorkKind, standard,
+        ISSUE_NUMBER_LIMIT, Issue, IssueFilterClause, IssueFilterQualifier, IssueList,
+        IssueProject, IssueSourceDescriptor, IssueSourceProvider, PullRequest, WorkKind,
+        WorkTarget, standard,
     },
     services::{HttpRequest, ProcessSpec, SettingsScope},
     settings::{
@@ -186,13 +187,15 @@ impl IssueSourceProvider for Tracker {
         &self,
         _ctx: &ModuleContext,
         _project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         body: &str,
         _cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
-        lock(&self.seen)
-            .calls
-            .push(format!("comment #{issue}: {body}"));
+        lock(&self.seen).calls.push(format!(
+            "comment {}#{}: {body}",
+            target.kind.as_str(),
+            target.number
+        ));
         Ok(())
     }
 
@@ -200,14 +203,16 @@ impl IssueSourceProvider for Tracker {
         &self,
         _ctx: &ModuleContext,
         _project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         add: &[String],
         remove: &[String],
         _cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
-        lock(&self.seen)
-            .calls
-            .push(format!("labels #{issue}: +{add:?} -{remove:?}"));
+        lock(&self.seen).calls.push(format!(
+            "labels {}#{}: +{add:?} -{remove:?}",
+            target.kind.as_str(),
+            target.number
+        ));
         Ok(())
     }
 }
@@ -421,24 +426,39 @@ fn project_settings_are_checked_saved_per_project_and_passed_to_every_call() {
     assert_eq!(seen.projects[0].settings["column"], "Todo");
     drop(seen);
 
-    host.comment_on_issue("tracker", &project(7), 1, "Done", &CancelToken::new())
-        .unwrap();
+    host.comment_on_issue(
+        "tracker",
+        &project(7),
+        WorkTarget::issue(1),
+        "Done",
+        &CancelToken::new(),
+    )
+    .unwrap();
     host.update_issue_labels(
         "tracker",
         &project(7),
-        1,
+        WorkTarget::issue(1),
         &["working".to_owned()],
         &[],
         &CancelToken::new(),
     )
     .unwrap();
     let err = host
-        .set_issue_status("tracker", &project(7), 1, "Done", &CancelToken::new())
+        .set_issue_status(
+            "tracker",
+            &project(7),
+            WorkTarget::issue(1),
+            "Done",
+            &CancelToken::new(),
+        )
         .unwrap_err();
     assert!(err.to_string().contains("isn't supported"), "{err}");
     assert_eq!(
         lock(&tracker.seen).calls[1..],
-        ["comment #1: Done", "labels #1: +[\"working\"] -[]"]
+        [
+            "comment issue#1: Done",
+            "labels issue#1: +[\"working\"] -[]"
+        ]
     );
 }
 
@@ -701,4 +721,71 @@ fn the_built_in_github_module_loads_as_an_issue_source() {
     assert_eq!(github.module_id, "bruk.github");
     assert_eq!(github.descriptor.name, "GitHub Issues");
     assert_eq!(github.qualifiers[&WorkKind::Issue].len(), 18);
+}
+
+#[test]
+fn an_issue_only_source_rejects_pull_request_writes() {
+    let (_home, host) = host(
+        Arc::new(MemorySettings::new()),
+        crate::offline_builtin_modules(),
+    );
+    let target = WorkTarget {
+        kind: WorkKind::PullRequest,
+        number: 7,
+    };
+    let cancel = CancelToken::new();
+    for result in [
+        host.comment_on_issue("itsaplan", &project(1), target, "Done", &cancel),
+        host.update_issue_labels(
+            "itsaplan",
+            &project(1),
+            target,
+            &["working".into()],
+            &[],
+            &cancel,
+        ),
+        host.set_issue_status("itsaplan", &project(1), target, "closed", &cancel),
+    ] {
+        assert!(
+            matches!(
+                &result,
+                Err(HostError::Module(ModuleError::Unsupported { operation })) if operation.contains("itsaplan")
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn writes_reject_out_of_range_numbers_before_calling_the_provider() {
+    let module = Arc::new(TrackerModule::new("acme.tracker", "tracker"));
+    let (_home, host) = host(Arc::new(MemorySettings::new()), vec![module.clone()]);
+    let project = project(1);
+    let cancel = CancelToken::new();
+    for kind in [WorkKind::Issue, WorkKind::PullRequest] {
+        for number in [ISSUE_NUMBER_LIMIT, u32::MAX] {
+            let target = WorkTarget { kind, number };
+            for result in [
+                host.comment_on_issue("tracker", &project, target, "Done", &cancel),
+                host.update_issue_labels(
+                    "tracker",
+                    &project,
+                    target,
+                    &["working".into()],
+                    &[],
+                    &cancel,
+                ),
+                host.set_issue_status("tracker", &project, target, "closed", &cancel),
+            ] {
+                assert!(
+                    matches!(
+                        result,
+                        Err(HostError::Module(ModuleError::InvalidInput { .. }))
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+    assert!(lock(&module.tracker().seen).calls.is_empty());
 }

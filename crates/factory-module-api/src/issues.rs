@@ -111,6 +111,30 @@ impl std::str::FromStr for WorkKind {
     }
 }
 
+/// An item within a connected source. Numbers may overlap between kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorkTarget {
+    pub kind: WorkKind,
+    pub number: u32,
+}
+
+impl WorkTarget {
+    pub const fn issue(number: u32) -> Self {
+        Self {
+            kind: WorkKind::Issue,
+            number,
+        }
+    }
+
+    /// For providers that only support issues, reject other kinds before any write.
+    pub fn issue_number(self) -> Result<u32, ModuleError> {
+        match self.kind {
+            WorkKind::Issue => Ok(self.number),
+            WorkKind::PullRequest => Err(ModuleError::unsupported("updating pull requests")),
+        }
+    }
+}
+
 /// The first number Bruk doesn't accept as an issue's: an [`Issue::number`] has to be below it.
 pub const ISSUE_NUMBER_LIMIT: u32 = 1 << 31;
 
@@ -1157,37 +1181,37 @@ pub trait IssueSourceProvider: Send + Sync {
         Err(ModuleError::unsupported("listing pull requests"))
     }
 
-    /// Posts `body` (Markdown) as a comment on issue `issue`.
+    /// Posts `body` (Markdown) as a comment on `target`.
     fn comment_on_issue(
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         body: &str,
         cancel: &CancelToken,
     ) -> Result<(), ModuleError>;
 
-    /// Adds the labels in `add` to issue `issue` and removes those in `remove`. Removing a
+    /// Adds the labels in `add` to `target` and removes those in `remove`. Removing a
     /// label the issue doesn't have succeeds. Try every change even when one fails, and say
     /// which failed.
     fn update_labels(
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         add: &[String],
         remove: &[String],
         cancel: &CancelToken,
     ) -> Result<(), ModuleError>;
 
-    /// Moves issue `issue` to `status`, the tracker's own name for a state or column (GitHub:
+    /// Moves `target` to `status`, the tracker's own name for a state or column (GitHub:
     /// `open`, `closed`, `not_planned`). An unknown status is
     /// [`ModuleError::InvalidInput`] naming the ones there are.
     fn set_status(
         &self,
         _ctx: &ModuleContext,
         _project: &IssueProject,
-        _issue: u32,
+        _target: WorkTarget,
         status: &str,
         _cancel: &CancelToken,
     ) -> Result<(), ModuleError> {

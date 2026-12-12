@@ -1,6 +1,6 @@
 //! Stable identities for tracker work within one project.
 
-pub use factory_module_api::issues::WorkKind;
+pub use factory_module_api::issues::{WorkKind, WorkTarget};
 use serde::{Deserialize, Serialize};
 
 /// The project's stable name for a configured source. It may initially be
@@ -29,6 +29,14 @@ pub struct WorkKey {
 }
 
 impl WorkKey {
+    /// The provider-local address after resolving this key's source.
+    pub fn target(&self) -> WorkTarget {
+        WorkTarget {
+            kind: self.kind,
+            number: self.number,
+        }
+    }
+
     pub fn new(source_id: ProjectSourceId, kind: WorkKind, number: u32) -> Self {
         Self {
             source_id,

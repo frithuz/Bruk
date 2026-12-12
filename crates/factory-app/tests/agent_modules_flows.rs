@@ -34,7 +34,7 @@ use factory_module_api::{
     definitions::DefinitionBundle,
     issues::{
         Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceDescriptor,
-        IssueSourceProvider,
+        IssueSourceProvider, WorkTarget,
     },
     services::{ActionTarget, Notification, NotificationAction, SettingsScope},
     settings::{
@@ -6146,7 +6146,7 @@ impl IssueSourceProvider for FakeIssueSource {
         &self,
         _ctx: &ModuleContext,
         _project: &IssueProject,
-        _issue: u32,
+        _issue: WorkTarget,
         _body: &str,
         _cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
@@ -6157,7 +6157,7 @@ impl IssueSourceProvider for FakeIssueSource {
         &self,
         _ctx: &ModuleContext,
         _project: &IssueProject,
-        _issue: u32,
+        _issue: WorkTarget,
         _add: &[String],
         _remove: &[String],
         _cancel: &CancelToken,

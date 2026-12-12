@@ -11,7 +11,7 @@ use std::{
 
 use factory_module_api::{
     CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleSettingsHandler,
-    issues::{Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceProvider},
+    issues::{Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceProvider, WorkTarget},
     secret::SecretString,
     services::{HttpError, HttpMethod, SettingsScope},
     settings::{
@@ -1533,7 +1533,7 @@ fn a_comment_goes_to_the_issues_id_with_every_handle_broken() {
         .comment_on_issue(
             &f.ctx(),
             &project,
-            12,
+            WorkTarget::issue(12),
             "Done, @ada. cc @triage and @Grace-H; mail ada@example.com. `@Override` too. @ and @@ aren't handles.",
             &CancelToken::new(),
         )
@@ -1566,7 +1566,13 @@ fn a_comment_goes_to_the_issues_id_with_every_handle_broken() {
     );
     let err = f
         .source()
-        .comment_on_issue(&f.ctx(), &project, 12, "Done", &CancelToken::new())
+        .comment_on_issue(
+            &f.ctx(),
+            &project,
+            WorkTarget::issue(12),
+            "Done",
+            &CancelToken::new(),
+        )
         .unwrap_err();
     assert!(matches!(err, ModuleError::InvalidInput { .. }), "{err:?}");
     assert_eq!(
@@ -1584,7 +1590,13 @@ fn an_empty_comment_is_refused_and_a_long_one_is_cut_to_what_its_a_plan_takes() 
     for body in ["", "  \n\t "] {
         let err = f
             .source()
-            .comment_on_issue(&f.ctx(), &project, 12, body, &CancelToken::new())
+            .comment_on_issue(
+                &f.ctx(),
+                &project,
+                WorkTarget::issue(12),
+                body,
+                &CancelToken::new(),
+            )
             .unwrap_err();
         assert!(matches!(err, ModuleError::InvalidInput { .. }), "{err:?}");
         assert_eq!(
@@ -1604,7 +1616,7 @@ fn an_empty_comment_is_refused_and_a_long_one_is_cut_to_what_its_a_plan_takes() 
         .comment_on_issue(
             &f.ctx(),
             &project,
-            12,
+            WorkTarget::issue(12),
             &"word ".repeat(12_000),
             &CancelToken::new(),
         )
@@ -1688,7 +1700,7 @@ fn labels_are_set_by_id_in_one_patch_creating_those_the_project_hasnt_got() {
         .update_labels(
             &f.ctx(),
             &project,
-            12,
+            WorkTarget::issue(12),
             &strings(&["Agent-Working", "needs-review", " "]),
             &strings(&["AGENT-READY", "wontfix"]),
             &CancelToken::new(),
@@ -1711,7 +1723,7 @@ fn labels_are_set_by_id_in_one_patch_creating_those_the_project_hasnt_got() {
         .update_labels(
             &f.ctx(),
             &project,
-            12,
+            WorkTarget::issue(12),
             &strings(&["BUG"]),
             &strings(&["agent-working", "nonexistent"]),
             &CancelToken::new(),
@@ -1725,7 +1737,7 @@ fn labels_are_set_by_id_in_one_patch_creating_those_the_project_hasnt_got() {
         .update_labels(
             &f.ctx(),
             &project,
-            12,
+            WorkTarget::issue(12),
             &strings(&[" "]),
             &[],
             &CancelToken::new(),
@@ -1767,7 +1779,7 @@ fn a_label_someone_has_just_made_is_read_again_and_set() {
         .update_labels(
             &f.ctx(),
             &project,
-            12,
+            WorkTarget::issue(12),
             &strings(&["agent-working"]),
             &[],
             &CancelToken::new(),
@@ -1806,7 +1818,7 @@ fn a_label_that_cant_be_created_is_reported_while_the_other_changes_apply() {
         f.source().update_labels(
             &f.ctx(),
             &project,
-            12,
+            WorkTarget::issue(12),
             &strings(&["needs-review", "agent-working"]),
             &strings(&["agent-ready"]),
             &CancelToken::new(),
@@ -1865,7 +1877,13 @@ fn a_status_moves_the_issue_to_the_first_column_of_its_state_or_by_name() {
         f.respond(&details_url(12), found(12, from, json!([])));
         let before = f.urls().len();
         f.source()
-            .set_status(&f.ctx(), &project, 12, status, &CancelToken::new())
+            .set_status(
+                &f.ctx(),
+                &project,
+                WorkTarget::issue(12),
+                status,
+                &CancelToken::new(),
+            )
             .unwrap_or_else(|err| panic!("{status}: {err}"));
         assert_eq!(
             f.urls()[before..],
@@ -1890,7 +1908,13 @@ fn a_status_moves_the_issue_to_the_first_column_of_its_state_or_by_name() {
         f.respond(&details_url(12), found(12, from, json!([])));
         let patches = sent(&f, HttpMethod::Patch).len();
         f.source()
-            .set_status(&f.ctx(), &project, 12, status, &CancelToken::new())
+            .set_status(
+                &f.ctx(),
+                &project,
+                WorkTarget::issue(12),
+                status,
+                &CancelToken::new(),
+            )
             .unwrap();
         assert_eq!(
             sent(&f, HttpMethod::Patch).len(),
@@ -1906,7 +1930,13 @@ fn an_unknown_status_names_the_states_and_the_projects_columns() {
     let project = changing(&f);
     let err = f
         .source()
-        .set_status(&f.ctx(), &project, 12, "doing", &CancelToken::new())
+        .set_status(
+            &f.ctx(),
+            &project,
+            WorkTarget::issue(12),
+            "doing",
+            &CancelToken::new(),
+        )
         .unwrap_err();
     assert!(matches!(err, ModuleError::InvalidInput { .. }), "{err:?}");
     assert_eq!(
@@ -1929,7 +1959,13 @@ fn an_unknown_status_names_the_states_and_the_projects_columns() {
     f.respond(PROJECT, without_canceled);
     let err = f
         .source()
-        .set_status(&f.ctx(), &project, 12, "not_planned", &CancelToken::new())
+        .set_status(
+            &f.ctx(),
+            &project,
+            WorkTarget::issue(12),
+            "not_planned",
+            &CancelToken::new(),
+        )
         .unwrap_err();
     assert_eq!(
         message(&err),
@@ -1948,7 +1984,13 @@ fn a_move_its_a_plan_refuses_says_why_in_plain_words() {
             .respond_to(HttpMethod::Patch, ISSUE_12, error(409, body));
         let err = f
             .source()
-            .set_status(&f.ctx(), &project, 12, status, &CancelToken::new())
+            .set_status(
+                &f.ctx(),
+                &project,
+                WorkTarget::issue(12),
+                status,
+                &CancelToken::new(),
+            )
             .unwrap_err();
         assert!(matches!(err, ModuleError::Other { .. }), "{err:?}");
         message(&err)
@@ -1982,7 +2024,7 @@ fn an_issue_moved_to_another_project_gets_comments_but_keeps_its_labels_and_colu
     );
     let cancel = CancelToken::new();
     f.source()
-        .comment_on_issue(&f.ctx(), &project, 12, "Done", &cancel)
+        .comment_on_issue(&f.ctx(), &project, WorkTarget::issue(12), "Done", &cancel)
         .unwrap();
     assert_eq!(
         sent(&f, HttpMethod::Post),
@@ -1994,7 +2036,7 @@ fn an_issue_moved_to_another_project_gets_comments_but_keeps_its_labels_and_colu
         .update_labels(
             &f.ctx(),
             &project,
-            12,
+            WorkTarget::issue(12),
             &strings(&["agent-working"]),
             &[],
             &cancel,
@@ -2007,7 +2049,13 @@ fn an_issue_moved_to_another_project_gets_comments_but_keeps_its_labels_and_colu
     );
     let err = f
         .source()
-        .set_status(&f.ctx(), &project, 12, "started", &cancel)
+        .set_status(
+            &f.ctx(),
+            &project,
+            WorkTarget::issue(12),
+            "started",
+            &cancel,
+        )
         .unwrap_err();
     assert_eq!(
         message(&err),
@@ -2030,20 +2078,20 @@ fn an_unknown_issue_number_is_not_found_by_its_identifier() {
     let ctx = f.ctx();
     let errors = [
         source
-            .comment_on_issue(&ctx, &project, 99, "Done", &cancel)
+            .comment_on_issue(&ctx, &project, WorkTarget::issue(99), "Done", &cancel)
             .unwrap_err(),
         source
             .update_labels(
                 &ctx,
                 &project,
-                99,
+                WorkTarget::issue(99),
                 &strings(&["agent-working"]),
                 &[],
                 &cancel,
             )
             .unwrap_err(),
         source
-            .set_status(&ctx, &project, 99, "closed", &cancel)
+            .set_status(&ctx, &project, WorkTarget::issue(99), "closed", &cancel)
             .unwrap_err(),
     ];
     for err in errors {

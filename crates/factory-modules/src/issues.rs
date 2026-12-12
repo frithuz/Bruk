@@ -13,7 +13,7 @@ use factory_module_api::{
     CancelToken, IssueSourceId, ModuleContext, ModuleError, ModuleId,
     issues::{
         ISSUE_NUMBER_LIMIT, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
-        IssueSourceDescriptor, IssueSourceProvider, WorkKind,
+        IssueSourceDescriptor, IssueSourceProvider, WorkKind, WorkTarget,
     },
     services::SettingsScope,
     settings::{SettingsMap, SettingsSchema},
@@ -385,43 +385,69 @@ impl ModuleHost {
         Ok(Self::usable(source, WorkKind::PullRequest, list))
     }
 
-    /// Comments `body` on issue `issue` of `project` in `source`. Blocks.
+    fn prepare_mutation(
+        &self,
+        source: &str,
+        project: &IssueProject,
+        target: WorkTarget,
+    ) -> Result<Prepared, HostError> {
+        if target.number >= ISSUE_NUMBER_LIMIT {
+            return Err(HostError::Module(ModuleError::invalid_input(format!(
+                "work number {} must be below {ISSUE_NUMBER_LIMIT}",
+                target.number
+            ))));
+        }
+        let prepared = self.prepare(source, project)?;
+        if !prepared.source.info.descriptor.supports(target.kind) {
+            let kind = match target.kind {
+                WorkKind::Issue => "issue",
+                WorkKind::PullRequest => "pull request",
+            };
+            return Err(HostError::Module(ModuleError::unsupported(format!(
+                "updating {kind} #{} in `{source}`",
+                target.number
+            ))));
+        }
+        Ok(prepared)
+    }
+
+    /// Comments `body` on `target` of `project` in `source`. Blocks.
     pub fn comment_on_issue(
         &self,
         source: &str,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         body: &str,
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
-        let prepared = self.prepare(source, project)?;
+        let prepared = self.prepare_mutation(source, project, target)?;
         self.call("commenting on an issue", || {
             prepared.source.provider.comment_on_issue(
                 &prepared.source.ctx,
                 &prepared.project,
-                issue,
+                target,
                 body,
                 cancel,
             )
         })
     }
 
-    /// Adds the labels in `add` to issue `issue` and removes those in `remove`. Blocks.
+    /// Adds the labels in `add` to `target` and removes those in `remove`. Blocks.
     pub fn update_issue_labels(
         &self,
         source: &str,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         add: &[String],
         remove: &[String],
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
-        let prepared = self.prepare(source, project)?;
+        let prepared = self.prepare_mutation(source, project, target)?;
         self.call("changing an issue's labels", || {
             prepared.source.provider.update_labels(
                 &prepared.source.ctx,
                 &prepared.project,
-                issue,
+                target,
                 add,
                 remove,
                 cancel,
@@ -429,21 +455,21 @@ impl ModuleHost {
         })
     }
 
-    /// Moves issue `issue` to `status`. Blocks.
+    /// Moves `target` to `status`. Blocks.
     pub fn set_issue_status(
         &self,
         source: &str,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         status: &str,
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
-        let prepared = self.prepare(source, project)?;
+        let prepared = self.prepare_mutation(source, project, target)?;
         self.call("setting an issue's status", || {
             prepared.source.provider.set_status(
                 &prepared.source.ctx,
                 &prepared.project,
-                issue,
+                target,
                 status,
                 cancel,
             )

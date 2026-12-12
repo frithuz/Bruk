@@ -43,10 +43,7 @@ pub(crate) fn spawn_working_label_update(project_name: &str, key: &WorkKey, add:
                 return None;
             }
             let settings = settings_state.project_settings.get(project_name)?;
-            if !settings.source_connected
-                || !settings.add_working_label
-                || key.kind != factory_types::WorkKind::Issue
-            {
+            if !settings.source_connected || !settings.add_working_label {
                 return None;
             }
             run_issue_source(core, settings, key)
@@ -57,10 +54,10 @@ pub(crate) fn spawn_working_label_update(project_name: &str, key: &WorkKey, add:
         return;
     };
     let work_key = key.clone();
-    let issue_number = key.number;
+    let target = key.target();
     let issue = queues().with_untracked(|queues| {
         queues.work_queues.get(project_name).map_or_else(
-            || format!("#{issue_number}"),
+            || format!("#{}", key.number),
             |queue| queue.work_reference(key),
         )
     });
@@ -79,7 +76,7 @@ pub(crate) fn spawn_working_label_update(project_name: &str, key: &WorkKey, add:
                 host.update_issue_labels(
                     &source.id,
                     &source.project,
-                    issue_number,
+                    target,
                     &add_labels,
                     &remove_labels,
                     &CancelToken::new(),

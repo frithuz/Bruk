@@ -4,7 +4,7 @@ use factory_module_api::{
     CancelToken, IssueSourceId, ModuleContext, ModuleError,
     issues::{
         IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject, IssueSourceDescriptor,
-        IssueSourceProvider, WorkKind,
+        IssueSourceProvider, WorkKind, WorkTarget,
     },
     services::LogLevel,
     settings::{
@@ -172,10 +172,11 @@ impl IssueSourceProvider for GitHubIssues {
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         body: &str,
         cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
+        let issue = target.issue_number()?;
         let repo = repo_of(project)?;
         Connection::open(ctx, project)?.comment(ctx, &repo, issue, body, cancel)?;
         ctx.log().log(
@@ -193,11 +194,12 @@ impl IssueSourceProvider for GitHubIssues {
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         add: &[String],
         remove: &[String],
         cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
+        let issue = target.issue_number()?;
         let repo = repo_of(project)?;
         let connection = Connection::open(ctx, project)?;
         let mut failures = Vec::new();
@@ -236,10 +238,11 @@ impl IssueSourceProvider for GitHubIssues {
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         status: &str,
         cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
+        let issue = target.issue_number()?;
         let Some(parsed) = Status::parse(status) else {
             return Err(ModuleError::invalid_input(format!(
                 "GitHub issues can be {}, not `{}`",

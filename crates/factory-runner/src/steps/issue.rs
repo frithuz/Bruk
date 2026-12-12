@@ -3,7 +3,7 @@
 
 use std::{sync::Arc, time::Instant};
 
-use factory_module_api::issues::issue_reference;
+use factory_module_api::issues::{WorkTarget, issue_reference};
 use factory_workflows::{
     definitions::{CommentOnIssueStepDef, SetIssueStatusStepDef},
     node_path::NodePath,
@@ -32,15 +32,10 @@ impl Step for SetIssueStatusStepDef {
 /// redirect a saved run to another tracker with the same issue number.
 fn issue_target(
     request: &crate::WorkflowRunRequest,
-) -> Result<Option<(&RunIssueSource, u32)>, RunnerError> {
+) -> Result<Option<(&RunIssueSource, WorkTarget)>, RunnerError> {
     let Some(key) = &request.work_key else {
         return Ok(None);
     };
-    if key.kind != factory_types::WorkKind::Issue {
-        return Err(RunnerError::Process(
-            "Issue steps cannot update a pull request".to_owned(),
-        ));
-    }
     let source = request
         .issue_source
         .as_ref()
@@ -51,7 +46,7 @@ fn issue_target(
                 key.source_id.as_str()
             ))
         })?;
-    Ok(Some((source, key.number)))
+    Ok(Some((source, key.target())))
 }
 
 fn comment_on_issue(
@@ -79,24 +74,25 @@ fn comment_on_issue(
 
     let outcome = match target {
         Err(err) => Err(err),
-        Ok(Some((source, issue_no))) => issue_source_host(env, step_index, node_path, source)
-            .and_then(|host| {
+        Ok(Some((source, item))) => {
+            issue_source_host(env, step_index, node_path, source).and_then(|host| {
                 host.comment_on_issue(
                     &source.id,
                     &source.project,
-                    issue_no,
+                    item,
                     &body,
                     env.control.agent_cancel(),
                 )
                 .map(|()| {
                     format!(
                         "Posted comment on {} in {}",
-                        run_issue(env, issue_no),
+                        run_issue(env, item.number),
                         source.name
                     )
                 })
                 .map_err(|err| RunnerError::Process(env.redactor.redact(&err.to_string())))
-            }),
+            })
+        }
         Ok(None) => Ok(format!("Comment prepared (no linked issue): {body}")),
     };
 
@@ -149,15 +145,15 @@ fn set_issue_status(
 
     let outcome = match target {
         Err(err) => Err(err),
-        Ok(Some((source, issue_no))) => issue_source_host(env, step_index, node_path, source)
-            .and_then(|host| {
+        Ok(Some((source, item))) => {
+            issue_source_host(env, step_index, node_path, source).and_then(|host| {
                 let cancel = env.control.agent_cancel();
                 let mut failures = Vec::new();
                 if (!step.add_labels.is_empty() || !step.remove_labels.is_empty())
                     && let Err(err) = host.update_issue_labels(
                         &source.id,
                         &source.project,
-                        issue_no,
+                        item,
                         &step.add_labels,
                         &step.remove_labels,
                         cancel,
@@ -167,12 +163,12 @@ fn set_issue_status(
                 }
                 if let Some(status) = &status
                     && let Err(err) =
-                        host.set_issue_status(&source.id, &source.project, issue_no, status, cancel)
+                        host.set_issue_status(&source.id, &source.project, item, status, cancel)
                 {
                     failures.push(format!("couldn't move it to '{status}': {err}"));
                 }
                 if failures.is_empty() {
-                    let issue = run_issue(env, issue_no);
+                    let issue = run_issue(env, item.number);
                     Ok(match &status {
                         Some(status) => format!(
                             "Updated {issue} in {} and moved it to '{status}'",
@@ -185,7 +181,8 @@ fn set_issue_status(
                         env.redactor.redact(&failures.join("; ")),
                     ))
                 }
-            }),
+            })
+        }
         Ok(None) => Ok("No linked issue; labels unchanged".to_owned()),
     };
 
@@ -231,7 +228,7 @@ fn issue_source_host(
 
 /// What an issue step shows about where it acts.
 fn issue_step_info(
-    target: &Result<Option<(&RunIssueSource, u32)>, RunnerError>,
+    target: &Result<Option<(&RunIssueSource, WorkTarget)>, RunnerError>,
     config: &str,
 ) -> StepAgentInfo {
     let source = match target {

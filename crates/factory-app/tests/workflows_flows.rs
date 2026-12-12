@@ -2256,7 +2256,7 @@ mod its_a_plan {
         ProgressSink,
         issues::{
             IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
-            IssueSourceDescriptor, IssueSourceProvider, WorkKind,
+            IssueSourceDescriptor, IssueSourceProvider, WorkKind, WorkTarget,
         },
         services::{
             DownloadOutcome, DownloadRequest, HttpError, HttpRequest, HttpResponse, HttpService,
@@ -2626,7 +2626,7 @@ mod its_a_plan {
             &self,
             ctx: &ModuleContext,
             project: &IssueProject,
-            issue: u32,
+            issue: WorkTarget,
             body: &str,
             cancel: &CancelToken,
         ) -> Result<(), ModuleError> {
@@ -2638,7 +2638,7 @@ mod its_a_plan {
             &self,
             ctx: &ModuleContext,
             project: &IssueProject,
-            issue: u32,
+            issue: WorkTarget,
             add: &[String],
             remove: &[String],
             cancel: &CancelToken,
@@ -2657,7 +2657,7 @@ mod its_a_plan {
             &self,
             ctx: &ModuleContext,
             project: &IssueProject,
-            issue: u32,
+            issue: WorkTarget,
             status: &str,
             cancel: &CancelToken,
         ) -> Result<(), ModuleError> {

@@ -4722,6 +4722,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use factory_module_api::issues::{WorkKind, WorkTarget};
     use factory_module_api::steps::StepKind;
     use factory_secrets::{
         EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, SecretSource, SecretState,
@@ -6221,6 +6222,7 @@ mod tests {
                 "Tracker",
                 "Tk",
             )
+            .with_work_kinds([WorkKind::Issue, WorkKind::PullRequest])
         }
 
         fn settings_schema(
@@ -6250,14 +6252,16 @@ mod tests {
             &self,
             _ctx: &factory_module_api::ModuleContext,
             project: &IssueProject,
-            issue: u32,
+            target: WorkTarget,
             body: &str,
             _cancel: &CancelToken,
         ) -> Result<(), factory_module_api::ModuleError> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("comment {}#{issue}: {body}", project.name));
+            self.calls.lock().unwrap().push(format!(
+                "comment {} {}#{}: {body}",
+                project.name,
+                target.kind.as_str(),
+                target.number
+            ));
             match &self.comment_error {
                 Some(error) => Err(factory_module_api::ModuleError::other(error.clone())),
                 None => Ok(()),
@@ -6268,15 +6272,16 @@ mod tests {
             &self,
             _ctx: &factory_module_api::ModuleContext,
             _project: &IssueProject,
-            issue: u32,
+            target: WorkTarget,
             add: &[String],
             remove: &[String],
             _cancel: &CancelToken,
         ) -> Result<(), factory_module_api::ModuleError> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("labels #{issue}: +{add:?} -{remove:?}"));
+            self.calls.lock().unwrap().push(format!(
+                "labels {}#{}: +{add:?} -{remove:?}",
+                target.kind.as_str(),
+                target.number
+            ));
             match &self.label_error {
                 Some(error) if !add.is_empty() => {
                     Err(factory_module_api::ModuleError::other(error.clone()))
@@ -6289,14 +6294,15 @@ mod tests {
             &self,
             _ctx: &factory_module_api::ModuleContext,
             _project: &IssueProject,
-            issue: u32,
+            target: WorkTarget,
             status: &str,
             _cancel: &CancelToken,
         ) -> Result<(), factory_module_api::ModuleError> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("status #{issue}: {status}"));
+            self.calls.lock().unwrap().push(format!(
+                "status {}#{}: {status}",
+                target.kind.as_str(),
+                target.number
+            ));
             Ok(())
         }
     }
@@ -7113,10 +7119,10 @@ mod tests {
         assert_eq!(
             *issues.calls.lock().unwrap(),
             [
-                "comment repo#7: Working on it",
-                "labels #7: +[] -[\"agent-ready\"]",
-                "status #7: closed",
-                "labels #7: +[\"triage\"] -[]",
+                "comment repo issue#7: Working on it",
+                "labels issue#7: +[] -[\"agent-ready\"]",
+                "status issue#7: closed",
+                "labels issue#7: +[\"triage\"] -[]",
             ]
         );
         assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
@@ -7198,7 +7204,61 @@ mod tests {
     }
 
     #[test]
-    fn issue_steps_never_redirect_missing_sources_or_pull_requests_to_an_issue() {
+    fn issue_steps_keep_same_numbered_issues_and_pull_requests_separate() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let issues = fake_issues(None, None);
+        let request = |name: &str, status: &str| {
+            tool_only_request(
+                &repo,
+                vec![
+                    WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+                        id: "comment".to_owned(),
+                        name: "Comment".to_owned(),
+                        body: name.to_owned(),
+                        on_failure: None,
+                    }),
+                    WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
+                        id: "update".to_owned(),
+                        name: "Update".to_owned(),
+                        add_labels: vec![name.to_owned()],
+                        remove_labels: vec!["agent-working".to_owned()],
+                        status: Some(status.to_owned()),
+                        on_failure: None,
+                    }),
+                ],
+                temp.path().join(name),
+            )
+        };
+        let mut issue = request("triage", "open");
+        let _host = with_issue_source(&mut issue, temp.path(), issues.clone());
+        let mut pr = request("review", "merged");
+        pr.agent_modules = issue.agent_modules.clone();
+        pr.issue_source = issue.issue_source.clone();
+        pr.work_key = issue.work_key.clone();
+        pr.work_key.as_mut().unwrap().kind = WorkKind::PullRequest;
+        for req in [issue, pr] {
+            assert_eq!(
+                run_status(&run_to_end(req)),
+                Some(RunExecutionState::Succeeded)
+            );
+        }
+        assert_eq!(
+            *issues.calls.lock().unwrap(),
+            [
+                "comment repo issue#7: triage",
+                "labels issue#7: +[\"triage\"] -[\"agent-working\"]",
+                "status issue#7: open",
+                "comment repo pull_request#7: review",
+                "labels pull_request#7: +[\"review\"] -[\"agent-working\"]",
+                "status pull_request#7: merged",
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_steps_never_redirect_missing_sources() {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -7215,9 +7275,6 @@ mod tests {
         let issues = fake_issues(None, None);
         let other = other_issues();
         let _host = with_issue_sources(&mut req, temp.path(), issues.clone(), other.clone());
-        let mut pr = req.clone();
-        pr.work_key.as_mut().unwrap().kind = factory_types::WorkKind::PullRequest;
-        assert!(run_error(&run_to_end(pr)).unwrap().contains("pull request"));
 
         // Even an ID matching a registered module isn't a configured connection.
         req.work_key.as_mut().unwrap().source_id = factory_types::ProjectSourceId::new("other");
@@ -7793,7 +7850,7 @@ mod tests {
         );
         assert_eq!(
             *issues.calls.lock().unwrap(),
-            ["comment repo#7: Out of attempts"]
+            ["comment repo issue#7: Out of attempts"]
         );
         // Two attempts, then the on_failure step, and nothing after it.
         assert_eq!(steps_started(&events), 3, "{events:#?}");
@@ -8180,7 +8237,7 @@ mod tests {
         assert_eq!(steps_started(&events), 3, "{events:#?}");
         assert_eq!(
             *issues.calls.lock().unwrap(),
-            ["comment repo#7: Out of attempts"]
+            ["comment repo issue#7: Out of attempts"]
         );
         assert!(
             !events.iter().any(

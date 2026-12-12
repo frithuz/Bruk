@@ -97,7 +97,12 @@ one settings map per project between them, so their field ids must differ.
 | `update_labels` | *Set issue status* steps' labels, and the `agent-working` label while a run works on an issue, when the project adds it |
 | `set_status` | *Set issue status* steps' `status:`, in the tracker's own words (GitHub: `open`, `closed`, `not_planned`) |
 
-Bruk calls them from worker threads while the module is on, holding the module busy, so it can't
+For comments, labels and status, Bruk passes a `WorkTarget` with the item's `kind` and `number`.
+Use both when choosing what to update. An issue and a pull request can share a number.
+If your source handles only issues, `target.issue_number()?` rejects pull requests before you
+send a change. Bruk only requests changes for kinds the source declares in its descriptor.
+
+Bruk calls these methods from worker threads while the module is on, holding the module busy, so it can't
 be turned off under a sync. Errors are shown to people with the secrets the module read removed.
 
 ## Settings pages

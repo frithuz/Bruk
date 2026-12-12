@@ -11,7 +11,7 @@ use factory_module_api::{
     CancelToken, IssueSourceId, ModuleContext, ModuleError,
     issues::{
         IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject, IssueSourceDescriptor,
-        IssueSourceProvider, WorkKind, effective_clauses,
+        IssueSourceProvider, WorkKind, WorkTarget, effective_clauses,
     },
     services::LogLevel,
     settings::{
@@ -710,10 +710,11 @@ impl IssueSourceProvider for ItsAPlanIssues {
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         body: &str,
         cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
+        let issue = target.issue_number()?;
         let comment = Comment::new(body)?;
         self.change(ctx, project, cancel, |changes| {
             changes.comment(issue, &comment)
@@ -724,11 +725,12 @@ impl IssueSourceProvider for ItsAPlanIssues {
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         add: &[String],
         remove: &[String],
         cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
+        let issue = target.issue_number()?;
         let Some(change) = LabelChange::new(add, remove) else {
             return Ok(());
         };
@@ -743,10 +745,11 @@ impl IssueSourceProvider for ItsAPlanIssues {
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
-        issue: u32,
+        target: WorkTarget,
         status: &str,
         cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
+        let issue = target.issue_number()?;
         self.change(ctx, project, cancel, |changes| {
             changes.set_status(issue, status)
         })

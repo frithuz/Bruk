@@ -8,7 +8,9 @@ use std::{
 
 use factory_module_api::{
     CancelToken, Module, ModuleContext, ModuleError,
-    issues::{IssueFilterClause, IssueList, IssueProject, IssueSourceProvider, standard},
+    issues::{
+        IssueFilterClause, IssueList, IssueProject, IssueSourceProvider, WorkTarget, standard,
+    },
     services::{HttpMethod, ProcessOutput, ProcessSpec},
     settings::SettingsMap,
     testing::{HttpFixture, TestHost},
@@ -520,26 +522,44 @@ fn writes_comments_labels_and_status_back_with_gh() {
     let ctx = f.ctx();
     let cancel = CancelToken::new();
     source
-        .comment_on_issue(&ctx, &cli_project(), 7, "Run #3 finished.", &cancel)
+        .comment_on_issue(
+            &ctx,
+            &cli_project(),
+            WorkTarget::issue(7),
+            "Run #3 finished.",
+            &cancel,
+        )
         .unwrap();
     source
         .update_labels(
             &ctx,
             &cli_project(),
-            7,
+            WorkTarget::issue(7),
             &["agent-working".to_owned()],
             &["agent-ready".to_owned(), " ".to_owned()],
             &cancel,
         )
         .unwrap();
     source
-        .set_status(&ctx, &cli_project(), 7, "closed", &cancel)
+        .set_status(
+            &ctx,
+            &cli_project(),
+            WorkTarget::issue(7),
+            "closed",
+            &cancel,
+        )
         .unwrap();
     source
-        .set_status(&ctx, &cli_project(), 7, "not planned", &cancel)
+        .set_status(
+            &ctx,
+            &cli_project(),
+            WorkTarget::issue(7),
+            "not planned",
+            &cancel,
+        )
         .unwrap();
     source
-        .set_status(&ctx, &cli_project(), 7, "open", &cancel)
+        .set_status(&ctx, &cli_project(), WorkTarget::issue(7), "open", &cancel)
         .unwrap();
     assert_eq!(
         f.gh_args(),
@@ -554,7 +574,13 @@ fn writes_comments_labels_and_status_back_with_gh() {
     );
 
     let err = source
-        .set_status(&ctx, &cli_project(), 7, "In review", &cancel)
+        .set_status(
+            &ctx,
+            &cli_project(),
+            WorkTarget::issue(7),
+            "In review",
+            &cancel,
+        )
         .unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -583,7 +609,7 @@ fn every_label_change_is_tried_and_the_failures_named() {
         .update_labels(
             &f.ctx(),
             &cli_project(),
-            7,
+            WorkTarget::issue(7),
             &["missing".to_owned(), "bug".to_owned()],
             &[],
             &CancelToken::new(),
@@ -652,20 +678,32 @@ fn the_token_sign_in_calls_the_rest_api_with_the_picked_token() {
         HttpFixture::status(200),
     );
     source
-        .comment_on_issue(&ctx, &token_project(), 12, "Done.", &cancel)
+        .comment_on_issue(
+            &ctx,
+            &token_project(),
+            WorkTarget::issue(12),
+            "Done.",
+            &cancel,
+        )
         .unwrap();
     source
         .update_labels(
             &ctx,
             &token_project(),
-            12,
+            WorkTarget::issue(12),
             &["agent-working".to_owned()],
             &["agent ready".to_owned()],
             &cancel,
         )
         .unwrap();
     source
-        .set_status(&ctx, &token_project(), 12, "not_planned", &cancel)
+        .set_status(
+            &ctx,
+            &token_project(),
+            WorkTarget::issue(12),
+            "not_planned",
+            &cancel,
+        )
         .unwrap();
     let sent: Vec<(HttpMethod, String, Option<serde_json::Value>)> = f
         .host
