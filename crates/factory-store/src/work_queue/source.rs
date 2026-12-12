@@ -1,7 +1,9 @@
 //! Discovering work for each project source and enabled intake kind, and
 //! the label that marks an issue an agent is working on.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use factory_github::AGENT_WORKING_LABEL;
 use factory_module_api::{
@@ -217,34 +219,85 @@ fn prepare_project_sync(project_name: &str) -> Vec<SyncJob> {
     let Some(settings) = settings else {
         return Vec::new();
     };
-    let mut targets = settings
+    let targets: Vec<_> = settings
         .sources
         .iter()
-        .filter(|source| demo || super::source_available(&settings, source))
-        .peekable();
-    if targets.peek().is_none() {
-        let message = if !settings.intakes.iter().any(|row| row.enabled)
-            && settings.sources.first().is_some()
-        {
-            "Enable an intake before syncing.".to_owned()
+        .filter(|source| {
+            demo || settings
+                .intakes
+                .iter()
+                .any(|row| row.enabled && row.source_id == source.id)
+        })
+        .take(if demo { 1 } else { usize::MAX })
+        .collect();
+    if targets.is_empty() {
+        let message = if settings.sources.first().is_some() {
+            "Enable an intake before syncing."
         } else {
-            settings
-                .sources
-                .first()
-                .and_then(|source| {
-                    issue_source_unavailable(&factory_types::IssueSourceKind::Module(
-                        source.module_source_id.clone(),
-                    ))
-                })
-                .unwrap_or_else(|| "Configure a source before syncing.".to_owned())
+            "Configure a source before syncing."
         };
-        shell().update(|shell| shell.status_message = Some(message));
+        shell().update(|shell| shell.status_message = Some(message.to_owned()));
         return Vec::new();
     }
-    targets
-        .take(if demo { 1 } else { usize::MAX })
-        .filter_map(|source| prepare_sync(SyncKey::new(project_name, &source.id), SyncKind::Sync))
-        .collect()
+    let mut jobs = Vec::new();
+    let report = SyncReport::default();
+    for source in &targets {
+        let key = SyncKey::new(project_name, &source.id);
+        let job = prepare_sync(key.clone(), SyncKind::Sync);
+        if targets.len() > 1 {
+            let status = match &job {
+                Some(job) => format!("{} syncing", job.source_name),
+                None if queues().with_untracked(|q| q.syncing.contains(&key)) => {
+                    format!("{} already syncing", source.module_source_id)
+                }
+                None => {
+                    let module = crate::host::module_host()
+                        .and_then(|host| host.module_for_issue_source(&source.module_source_id));
+                    match module {
+                        Some(module) if !module.enabled => {
+                            format!("{} turned off", module.manifest.name)
+                        }
+                        _ => format!("{} failed", source.module_source_id),
+                    }
+                }
+            };
+            report.0.borrow_mut().push((source.id.clone(), status));
+        }
+        if let Some(mut job) = job {
+            if targets.len() > 1 {
+                job.report = Some(report.clone());
+            }
+            jobs.push(job);
+        }
+    }
+    if targets.len() > 1 {
+        report.show();
+    }
+    jobs
+}
+
+/// One manual sync's results in project order, shared only by its UI callbacks.
+/// A check or another project's sync cannot contribute to this report.
+#[derive(Clone, Default)]
+struct SyncReport(Rc<RefCell<Vec<(ProjectSourceId, String)>>>);
+
+impl SyncReport {
+    fn finish(&self, source: &ProjectSourceId, message: String) {
+        if let Some((_, status)) = self.0.borrow_mut().iter_mut().find(|(id, _)| id == source) {
+            *status = message;
+        }
+        self.show();
+    }
+
+    fn show(&self) {
+        let results = self.0.borrow();
+        let summary = results
+            .iter()
+            .map(|(_, status)| status.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        shell().update(|shell| shell.status_message = Some(summary));
+    }
 }
 
 pub(crate) fn sync_source(key: SyncKey, kind: SyncKind) {
@@ -254,6 +307,7 @@ pub(crate) fn sync_source(key: SyncKey, kind: SyncKind) {
 }
 
 struct SyncJob {
+    report: Option<SyncReport>,
     key: SyncKey,
     kind: SyncKind,
     source: String,
@@ -374,6 +428,16 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                         let source = connection.module_source_id.clone();
                         let module_source = factory_types::IssueSourceKind::Module(source.clone());
                         if let Some(why) = issue_source_unavailable(&module_source) {
+                            if let Some(source) = settings_state.project_settings.get_mut(project_name)
+                                .and_then(|settings| settings.sources.settings_mut(&key.source))
+                            {
+                                source.apply_sync_error(&why);
+                                settings_state.persist_project_settings_by_name(core, project_name);
+                            }
+                            if let Some(queue) = queues.work_queues.get_mut(project_name) {
+                                queue.begin_source_sync(&key.source);
+                                queues.persist_work_queue_by_name(core, project_name);
+                            }
                             fail(shell, settings_state, why);
                             return;
                         }
@@ -409,6 +473,7 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                             .map(|queue| queue.begin_source_sync(&key.source))
                             .unwrap_or_default();
                         background_job = Some(SyncJob {
+                            report: None,
                             known,
                             listings,
                             key: key.clone(),
@@ -560,6 +625,7 @@ fn sync_summary(list: &IssueList, diff: &factory_github::work_queue::IntakeDiff)
 
 fn launch_sync(job: SyncJob) {
     let SyncJob {
+        report,
         key,
         kind,
         source,
@@ -631,6 +697,7 @@ fn launch_sync(job: SyncJob) {
             let result = flatten_worker_result(result);
 
             let mut auto_started_issues = Vec::new();
+            let mut status = "skipped";
             batch(|| {
                 core().with_untracked(|core| {
                     shell().update(|shell| {
@@ -668,6 +735,7 @@ fn launch_sync(job: SyncJob) {
                                 }
                                 match result {
                                     Ok(summary) => {
+                                        status = "synced";
                                         log::info!(target: "bruk::work_queue", "work_queue.sync.done project={project_name:?} source={source} kind={kind:?} summary={summary:?} auto_started={}", auto_started_issues.len());
                                         if !quiet {
                                             shell.status_message = Some(summary.clone());
@@ -676,6 +744,7 @@ fn launch_sync(job: SyncJob) {
                                         }
                                     }
                                     Err(message) => {
+                                        status = "failed";
                                         log::warn!(
                                             target: "bruk::work_queue",
                                             "work_queue.sync.failed project={project_name:?} source={source} kind={kind:?} err={message}"
@@ -694,6 +763,9 @@ fn launch_sync(job: SyncJob) {
                     })
                 })
             });
+            if let Some(report) = report {
+                report.finish(&source_id, format!("{source_name} {status}"));
+            }
             // The next check comes an interval after this sync, however it went.
             note_sync_ended(&key);
 

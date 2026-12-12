@@ -395,6 +395,9 @@ pub(crate) fn take_matching_work(
         return Vec::new();
     }
     let slots = (settings.max_concurrent_runs as usize).saturating_sub(queue.busy_slots());
+    // A module may have been turned off since its items were verified.
+    // Finishing a run can trigger this pass without a fresh sync.
+    let host = crate::host::module_host();
     let candidates: Vec<_> = queue
         .items
         .iter()
@@ -402,6 +405,12 @@ pub(crate) fn take_matching_work(
             Some(&item.work_key) != passing_over
                 && !waiting.contains_key(&item.workflow_name)
                 && queue.automatic_start_allowed(item)
+                && host.as_ref().is_none_or(|host| {
+                    settings
+                        .sources
+                        .get(&item.work_key.source_id)
+                        .is_some_and(|source| host.issue_source(&source.module_source_id).is_some())
+                })
         })
         .take(slots)
         .map(|item| item.work_key.clone())

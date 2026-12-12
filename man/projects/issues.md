@@ -1,14 +1,13 @@
 # Issues and intake
 
-A project can take its work from an issue tracker, synced into its Work Queue. Issue sources come
-from modules: Project Settings › Issues & intake lists the sources of the modules that are on, each
-with its module named on it, [GitHub Issues](#github-issues) and [It's a Plan](#its-a-plan) among
-them. The source a project picks draws its settings page there, checks it and keeps it for that
-project.
+A project can take work from several issue trackers at once. Each source adds its work to the
+same Work Queue. Project Settings › Issues & intake lists the sources that enabled modules
+provide, including [GitHub Issues](#github-issues) and [It's a Plan](#its-a-plan). Each source
+keeps its own settings for the project.
 
-The Work Queue's sync, **Test & Sync**, the `agent-working` label and the *Comment on issue* and
-*Set issue status* workflow steps (whose `status:` moves the issue, as `closed`) go through the
-project's source while its module is on, and the module can't be turned off in the middle of a sync.
+The `agent-working` label and the *Comment on issue* and *Set issue status* workflow steps go
+through the source the work came from. Its module needs to be on, and you can't turn it off
+in the middle of a sync.
 
 ## Intake
 
@@ -82,16 +81,25 @@ on the issues the source lists, and leaves the source's own (GitHub's `involves:
 
 ## Syncing
 
-Bruk syncs a project's issues when you press **Sync** (on the Work Queue, Project › Sync Issues or
-the command palette) or **Test & Sync**, after held issues are resumed, and by itself: once a
-project's issues have synced one of those ways, Bruk checks it for new ones when it starts, once
-its modules have, and then every **Check for new issues every N minutes**, in the background,
-whichever project is open. A check starts matching work as a sync does, and what it finds shows in
-the Work Queue and in the source's status under Issues & intake, not on the status line. One
-project's syncs never overlap: Sync and Test & Sync are unavailable while a check runs, and the
-next check comes N minutes after the last sync, Sync's included, ended. A check that fails tries again at the next one, its
-error showing meanwhile. A project that's archived, or whose source's module is turned off, isn't
-checked.
+**Sync** on the Work Queue, **Project › Sync Issues** and the command palette check every
+source with an enabled intake. Bruk also syncs after you resume held issues. **Test & Sync**
+checks just the source you press it for. With no enabled intakes it tests the connection alone.
+
+Sources can sync at the same time. If one is already syncing, **Sync** checks the others.
+Each list updates only its own source and kind of work. For example, a list of pull requests
+leaves issues alone. Turning off the last intake for one kind stops those checks and clears
+its waiting and unmatched work. Runs and history stay.
+
+The status line shows how each source did. If one fails or its module is off, look under
+**Project Settings › Issues & intake** for the reason. Bruk keeps that source's waiting work
+and starts only work it could verify. The other sources can still queue and start work, up to
+the project's shared limit for runs at once.
+
+Once a source has synced successfully, Bruk checks it in the background at launch and then
+every **Check for new issues every N minutes**, whichever project is open. Each source counts
+from the end of its own last sync or check, even one that failed. Background checks update the
+Work Queue and each source's status and can start matching work. They leave the status line
+alone. Bruk skips archived projects and sources whose modules are off.
 
 ## Done
 

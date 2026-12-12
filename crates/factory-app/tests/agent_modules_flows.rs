@@ -6076,6 +6076,7 @@ impl Module for FakeIssuesModule {
 
     fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
         vec![Arc::new(FakeIssueSource {
+            offline: false,
             completed: self.completed,
             untrusted: self.untrusted,
             words: self.words.clone(),
@@ -6084,6 +6085,7 @@ impl Module for FakeIssuesModule {
 }
 
 struct FakeIssueSource {
+    offline: bool,
     completed: bool,
     untrusted: bool,
     words: Option<IssueSourceDescriptor>,
@@ -6091,6 +6093,13 @@ struct FakeIssueSource {
 
 impl IssueSourceProvider for FakeIssueSource {
     fn descriptor(&self) -> IssueSourceDescriptor {
+        if self.offline {
+            return IssueSourceDescriptor::new(
+                IssueSourceId::from_static("board"),
+                "Fake Board",
+                "FB",
+            );
+        }
         let mut descriptor =
             IssueSourceDescriptor::new(IssueSourceId::from_static(ISSUES), "Fake Issues", "FI");
         if let Some(words) = &self.words {
@@ -6115,6 +6124,9 @@ impl IssueSourceProvider for FakeIssueSource {
         _filters: &[IssueFilterClause],
         _cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
+        if self.offline {
+            return Err(ModuleError::other("Board unavailable"));
+        }
         let mut issues = vec![
             Issue::new(7, "Fix the login page", "https://example.com/acme/held/7")
                 .with_author("alice")
@@ -6259,6 +6271,103 @@ fn wait_started_by_itself(app: &mut App, db_path: &Path, fake: &Fake) {
             7
         ))
     );
+}
+
+/// A second tracker whose previously queued issue must wait when its check fails.
+struct OfflineBoard;
+
+impl Module for OfflineBoard {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::new("test.board").unwrap(), "Fake Board", "1.0.0")
+            .with_issue_source(IssueSourceId::from_static("board"))
+    }
+
+    fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
+        vec![Arc::new(FakeIssueSource {
+            offline: true,
+            completed: false,
+            untrusted: false,
+            words: None,
+        })]
+    }
+}
+
+fn sync_with_unavailable_board(disabled: bool) {
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind};
+    let fake = Fake::ready();
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(FakeIssuesModule::new(false)),
+        Arc::new(OfflineBoard),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let repo = temp.path().join("mixed");
+    write_held_workflow(&repo, "review-it", false, None);
+    let project = add_intake_project(&path, "mixed", &repo, "review-it");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let mut settings = db.load_project_settings(project).unwrap().unwrap();
+    let board = ProjectSourceId::new("local-board");
+    settings
+        .sources
+        .add(factory_config::ProjectSource::new(board.clone(), "board"))
+        .unwrap();
+    let mut row = ProjectIntake::new("Board", board.clone(), WorkKind::Issue);
+    row.workflow_name = Some("review-it".into());
+    settings.intakes.add(row).unwrap();
+    db.save_project_settings(project, &settings).unwrap();
+
+    let mut queue = factory_github::ProjectWorkQueue::empty("mixed");
+    queue.intakes = settings.intakes;
+    queue.apply_issue_list(
+        &board,
+        WorkKind::Issue,
+        "Fake Board",
+        &IssueList::new(
+            "Board",
+            vec![Issue::new(7, "Stale work", "").with_author_trusted(true)],
+        ),
+    );
+    let stale = WorkKey::new(board.clone(), WorkKind::Issue, 7);
+    assert!(queue.automatic_start_allowed(queue.work_item(&stale).unwrap()));
+    db.save_project_work_queue(project, &queue).unwrap();
+
+    let mut app = start_with_claude(path.clone());
+    if disabled {
+        switch_agent_module(&mut app, "board", "Board", false);
+    }
+    sync_intake(&mut app);
+    let (status, reason) = if disabled {
+        ("turned off", "turned off")
+    } else {
+        ("failed", "Board unavailable")
+    };
+    app.wait_for_within(&format!("Fake Issues synced · Fake Board {status}"), WAIT)
+        .unwrap();
+    wait_started_by_itself(&mut app, &path, &fake);
+    let saved = db.load_project_settings(project).unwrap().unwrap();
+    assert!(saved.sources.first().unwrap().settings.connected);
+    let board = &saved.sources.get(&board).unwrap().settings;
+    assert!(!board.connected);
+    assert!(board.last_error.as_deref().unwrap().contains(reason));
+    let queue = db.load_project_work_queue(project).unwrap().unwrap();
+    let waiting = queue.work_item(&stale).unwrap();
+    assert_eq!(
+        waiting.stage,
+        factory_github::WorkQueueStage::ReadyForAgents
+    );
+    assert!(!queue.automatic_start_allowed(waiting));
+    assert_eq!(db.list_all_workflow_runs().unwrap().len(), 1);
+}
+
+#[test]
+fn sync_starts_healthy_work_when_another_source_fails() {
+    sync_with_unavailable_board(false);
+}
+
+#[test]
+fn sync_starts_healthy_work_when_another_module_is_off() {
+    sync_with_unavailable_board(true);
 }
 
 /// An issue the source returns completed shows in Done, beside the work Bruk finishes, as
