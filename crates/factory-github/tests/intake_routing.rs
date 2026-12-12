@@ -108,34 +108,78 @@ fn removing_intakes_only_clears_the_last_enabled_source_and_kind_pair() {
 }
 
 #[test]
-fn only_shared_filters_can_be_verified_by_a_single_listing() {
+fn complete_base_keeps_unmatched_and_verifies_each_remote_intake_in_order() {
     use factory_module_api::issues::{Issue, IssueFilterClause, IssueList};
-    use factory_types::{ProjectSourceId, WorkKey, WorkKind};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind, intake::IntakeListing};
     let source = ProjectSourceId::new("project");
     let mut queue = ProjectWorkQueue::empty("web");
     queue.trusted_authors_only = false;
-    let issue = Issue::new(1, "Item", "");
-    let key = WorkKey::new(source.clone(), WorkKind::Issue, 1);
-    let mut first = ProjectIntake::new("Backend", source.clone(), WorkKind::Issue);
-    let mut second = ProjectIntake::new("Team", source.clone(), WorkKind::Issue);
-    let shared = IssueFilterClause::raw("team", "eng", false);
-    first.filters = vec![
-        shared.clone(),
-        IssueFilterClause::raw("area", "backend", false),
-    ];
-    second.filters.push(shared.clone());
-    let second_id = second.id;
-    queue.intakes.add(first).unwrap();
-    queue.intakes.add(second).unwrap();
-    assert_eq!(queue.intakes.listing_filters(&source, key.kind), [shared]);
-    let list = IssueList::new("project", vec![issue]);
-    queue.apply_issue_list(&source, key.kind, "Tracker", &list);
-    assert!(queue.work_item(&key).is_none());
-    queue.apply_issue_list(
-        &source,
-        key.kind,
-        "Tracker",
-        &list.with_server_filtered(true),
-    );
-    assert_eq!(queue.work_item(&key).unwrap().intake_id, Some(second_id));
+    let mut make = |name, clause| {
+        let mut row = ProjectIntake::new(name, source.clone(), WorkKind::Issue);
+        row.filters.push(clause);
+        queue.intakes.add(row.clone()).unwrap();
+        row
+    };
+    let local = make("Bugs", IssueFilterClause::label("bug"));
+    let backend = make("Backend", IssueFilterClause::raw("area", "backend", false));
+    let team = make("Team", IssueFilterClause::raw("team", "eng", false));
+    let rows = [local.clone(), backend.clone(), team.clone()];
+    let mut calls = Vec::new();
+    let listing = IntakeListing::read(&rows, |filters| {
+        calls.push(filters.to_vec());
+        let numbers = match calls.len() {
+            1 => vec![1, 2, 3, 4],
+            2 => vec![1, 2],
+            3 => vec![2, 3],
+            _ => panic!("unexpected query"),
+        };
+        Ok(IssueList::new(
+            "project",
+            numbers
+                .into_iter()
+                .map(|n| {
+                    let issue = Issue::new(n, "Item", "");
+                    if n == 1 {
+                        issue.with_label("bug")
+                    } else {
+                        issue
+                    }
+                })
+                .collect(),
+        )
+        .with_server_filtered(true))
+    })
+    .unwrap();
+    assert_eq!(calls, [vec![], backend.filters, team.filters]);
+    let diff = queue.apply_intake_listing(&source, WorkKind::Issue, "Tracker", &listing);
+    assert_eq!((diff.total_open, diff.unmatched_count), (4, 1));
+    for (number, id) in [(1, local.id), (2, backend.id), (3, team.id)] {
+        let key = WorkKey::new(source.clone(), WorkKind::Issue, number);
+        assert_eq!(queue.work_item(&key).unwrap().intake_id, Some(id));
+    }
+    assert_eq!(queue.unmatched_issues[0].work_key.number, 4);
+}
+
+#[test]
+fn partial_base_queries_standard_filters_and_merges_hits_once() {
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList};
+    use factory_types::{ProjectSourceId, WorkKind, intake::IntakeListing};
+    let source = ProjectSourceId::new("project");
+    let mut row = ProjectIntake::new("Bugs", source.clone(), WorkKind::Issue);
+    row.filters.push(IssueFilterClause::label("bug"));
+    let listing = IntakeListing::read(std::slice::from_ref(&row), |filters| {
+        let bug = |n| Issue::new(n, "Item", "").with_label("bug");
+        if filters.is_empty() {
+            return Ok(IssueList::new("project", vec![bug(1)]).with_complete(false));
+        }
+        assert_eq!(filters, row.filters);
+        Ok(IssueList::new("project", vec![bug(1), bug(2)]).with_server_filtered(true))
+    })
+    .unwrap();
+    assert!(!listing.list.complete);
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.trusted_authors_only = false;
+    queue.intakes.add(row).unwrap();
+    let diff = queue.apply_intake_listing(&source, WorkKind::Issue, "Tracker", &listing);
+    assert_eq!((diff.total_open, diff.ready_count), (2, 2));
 }

@@ -7,7 +7,8 @@ use factory_module_api::{
     issues::{IssueFilterClause, IssueList},
 };
 use factory_modules::{HOST_START_LIMIT, HostError, ModuleHostSlot};
-use factory_types::{ProjectSourceId, WorkKey, WorkKind, current_unix_seconds};
+use factory_types::intake::IntakeListing;
+use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind, current_unix_seconds};
 use nsh_core::prelude::*;
 
 use crate::events::{AppEvent, publish};
@@ -243,7 +244,7 @@ struct SyncJob {
 #[derive(Debug, PartialEq, Eq)]
 struct Listing {
     kind: WorkKind,
-    filters: Vec<IssueFilterClause>,
+    rows: Vec<ProjectIntake>,
 }
 
 impl Listing {
@@ -253,7 +254,11 @@ impl Listing {
             .filter(|&kind| intakes.discovers(source, kind))
             .map(|kind| Self {
                 kind,
-                filters: intakes.listing_filters(source, kind),
+                rows: intakes
+                    .iter()
+                    .filter(|row| row.enabled && &row.source_id == source && row.kind == kind)
+                    .cloned()
+                    .collect(),
             })
             .collect()
     }
@@ -394,7 +399,7 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
     background_job
 }
 
-type ListingResult = (Listing, Result<IssueList, String>);
+type ListingResult = (Listing, Result<IntakeListing, String>);
 
 /// Keep successful lists even if another kind failed. A disabled intake or a
 /// changed search makes only that pair's in-flight response obsolete.
@@ -433,12 +438,12 @@ fn apply_listings<'a>(
                 let queue = queue();
                 apply_project_settings_to_queue(settings, queue);
                 for (kind, list) in lists {
-                    let diff = queue.apply_issue_list(source_id, kind, source_name, &list);
+                    let diff = queue.apply_intake_listing(source_id, kind, source_name, &list);
                     settings
                         .sources
                         .settings_mut(source_id)?
                         .apply_sync_success(kind, diff.total_open as u32, now);
-                    summaries.push(sync_summary(&list, &diff));
+                    summaries.push(sync_summary(&list.list, &diff));
                 }
             }
         }
@@ -506,7 +511,7 @@ fn launch_sync(job: SyncJob) {
             with_host(&slot, |host| {
                 let cancel = CancelToken::new();
                 let fetch = |kind, filters: &[IssueFilterClause]| match kind {
-                    WorkKind::Issue if from_settings => {
+                    WorkKind::Issue if from_settings && filters.is_empty() => {
                         host.test_and_sync_issues(&source, &project, filters, &cancel)
                     }
                     WorkKind::Issue => host.list_issues(&source, &project, filters, &cancel),
@@ -526,8 +531,10 @@ fn launch_sync(job: SyncJob) {
                 Ok(listings
                     .into_iter()
                     .map(|listing| {
-                        let result = fetch(listing.kind, &listing.filters);
-                        (listing, result.map_err(|err| host_error(&err)))
+                        let result = IntakeListing::read(&listing.rows, |filters| {
+                            fetch(listing.kind, filters).map_err(|err| host_error(&err))
+                        });
+                        (listing, result)
                     })
                     .collect::<Vec<_>>())
             })
@@ -623,6 +630,62 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn earlier_search_failure_preserves_existing_work_and_blocks_fallback() {
+        use factory_module_api::issues::Issue;
+        let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
+        let repo = settings.sources.first().unwrap().id.clone();
+        let mut first = ProjectIntake::new("Team", repo.clone(), WorkKind::Issue);
+        first
+            .filters
+            .push(IssueFilterClause::raw("team", "eng", false));
+        settings.intakes.add(first).unwrap();
+        settings
+            .intakes
+            .add(ProjectIntake::new(
+                "Fallback",
+                repo.clone(),
+                WorkKind::Issue,
+            ))
+            .unwrap();
+        let mut queue = factory_github::ProjectWorkQueue::empty("web");
+        queue.intakes = settings.intakes.clone();
+        let issue = |n| Issue::new(n, "Work", "").with_author_trusted(true);
+        queue.apply_issue_list(
+            &repo,
+            WorkKind::Issue,
+            "Tracker",
+            &IssueList::new("web", vec![issue(1)]),
+        );
+        let before = queue.items.clone();
+        assert_eq!(before.len(), 1);
+        for failure in [
+            Err("offline".to_owned()),
+            Ok(IssueList::new("web", vec![])),
+            Ok(IssueList::new("web", vec![])
+                .with_server_filtered(true)
+                .with_complete(false)),
+        ] {
+            let listing = Listing::for_source(&settings.intakes, &repo).pop().unwrap();
+            let result = IntakeListing::read(&listing.rows, |filters| {
+                if filters.is_empty() {
+                    Ok(IssueList::new("web", vec![issue(2)]))
+                } else {
+                    failure.clone()
+                }
+            });
+            let outcome = apply_listings(
+                Ok(vec![(listing, result)]),
+                &mut settings,
+                &repo,
+                "Tracker",
+                || &mut queue,
+            );
+            assert!(matches!(outcome, Some((false, Err(_)))));
+            assert_eq!(queue.items, before);
+        }
+    }
+
+    #[test]
     fn disabling_issues_during_sync_keeps_the_requested_pull_requests() {
         use factory_module_api::issues::{Issue, PullRequest};
         use factory_types::ProjectIntake;
@@ -662,7 +725,10 @@ mod tests {
                         "refs/pull/1/head",
                     ));
                 }
-                (listing, Ok(IssueList::new("web", vec![issue])))
+                let result = IntakeListing::read(&listing.rows, |_| {
+                    Ok(IssueList::new("web", vec![issue.clone()]))
+                });
+                (listing, result)
             })
             .collect();
         let mut queue = factory_github::ProjectWorkQueue::empty("web");

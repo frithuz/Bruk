@@ -38,17 +38,16 @@
 //!
 //! # Filters
 //!
-//! People narrow what becomes work with intake filters, and route issues to workflows with intake
-//! rules, both made of [`IssueFilterClause`]s. A source says which qualifiers it supports
-//! ([`IssueSourceProvider::filter_qualifiers`]), and the intake editors offer exactly those.
+//! An intake combines [`IssueFilterClause`]s using the qualifiers offered by
+//! [`IssueSourceProvider::filter_qualifiers`]. Bruk requests an unfiltered list
+//! first, so work that matches no intake can still appear in Unmatched.
 //!
-//! Bruk passes the project's intake filters to the source when it lists issues, and the source
-//! applies what it can ([`IssueList::server_filtered`]). Bruk also checks clauses on the issues
-//! it gets back, and evaluates intake rules itself, for the *standard qualifiers*
-//! ([`standard`]): labels, assignees, the author, the milestone, text in the title or body, the
-//! comment count, dates, and search expressions made of those. A source can offer qualifiers of
-//! its own as well (GitHub's `involves:`); only the source can check those, so Bruk relies on the
-//! source to apply them when it lists issues, and a rule that uses one never matches.
+//! Bruk checks [standard qualifiers](standard) locally. It requests a filtered
+//! list for each intake that needs a source answer (such as GitHub's `involves:`)
+//! and for each filtered intake when the initial list is incomplete. Set
+//! [`IssueList::server_filtered`] when the source applied the filters. A hit
+//! verifies source-only conditions for that intake alone. If a required search
+//! fails, Bruk leaves that source and work kind unchanged until the next sync.
 //!
 //! # Issue keys
 //!

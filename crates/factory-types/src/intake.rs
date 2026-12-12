@@ -1,6 +1,8 @@
 //! Ordered project intakes shared by settings and the work queue.
 
-use factory_module_api::issues::{Issue, IssueFilterClause};
+use std::collections::{BTreeMap, BTreeSet};
+
+use factory_module_api::issues::{Issue, IssueFilterClause, IssueList};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -85,6 +87,83 @@ pub enum IntakeRoute<'a> {
     },
 }
 
+/// A single source and kind, including work that did not match any intake.
+/// Provider evidence is scoped to this read and to the intake that requested it.
+#[derive(Debug)]
+pub struct IntakeListing {
+    pub list: IssueList,
+    pub matches: ProviderMatches,
+}
+
+#[derive(Debug, Default)]
+pub struct ProviderMatches(BTreeMap<IntakeId, BTreeSet<u32>>);
+
+impl ProviderMatches {
+    pub fn contains(&self, id: IntakeId, number: u32) -> bool {
+        self.0.get(&id).is_some_and(|hits| hits.contains(&number))
+    }
+}
+
+impl IntakeListing {
+    /// Read a pair atomically. A failed search must never look like zero hits
+    /// and hand work to an intake further down the list.
+    pub fn read(
+        rows: &[ProjectIntake],
+        mut fetch: impl FnMut(&[IssueFilterClause]) -> Result<IssueList, String>,
+    ) -> Result<Self, String> {
+        let mut list = fetch(&[])?;
+        let mut seen: BTreeSet<_> = list.issues.iter().map(|issue| issue.number).collect();
+        let mut matches = ProviderMatches::default();
+        let mut uncertain = Vec::new();
+        for row in rows {
+            if row.filters.is_empty()
+                || (list.complete && !list.issues.iter().any(|issue| needs_source(row, issue)))
+            {
+                continue;
+            }
+            let result = fetch(&row.filters).map_err(|error| format!("{} — {error}", row.name))?;
+            if !result.server_filtered || !result.complete {
+                uncertain.push(row);
+            }
+            for issue in result.issues {
+                if result.server_filtered {
+                    matches.0.entry(row.id).or_default().insert(issue.number);
+                }
+                if !list.complete && seen.insert(issue.number) {
+                    list.issues.push(issue);
+                }
+            }
+        }
+        // Later queries can find candidates outside the base page. A partial
+        // search proves membership for its hits only, never absence.
+        for row in uncertain {
+            if list
+                .issues
+                .iter()
+                .any(|issue| needs_source(row, issue) && !matches.contains(row.id, issue.number))
+            {
+                return Err(format!(
+                    "Could not verify all matches for intake '{}'",
+                    row.name
+                ));
+            }
+        }
+        Ok(Self { list, matches })
+    }
+}
+
+fn needs_source(row: &ProjectIntake, issue: &Issue) -> bool {
+    let mut unknown = false;
+    for clause in &row.filters {
+        match clause.matches(issue) {
+            Some(false) => return false,
+            Some(true) => {}
+            None => unknown = true,
+        }
+    }
+    unknown
+}
+
 /// Validates saved rows and edits identically. Only the collection can change order.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<ProjectIntake>")]
@@ -117,8 +196,8 @@ impl ProjectIntakes {
             .any(|row| row.enabled && &row.source_id == source && row.kind == kind)
     }
 
-    /// Only filters shared by every eligible intake may narrow a single listing.
-    pub fn listing_filters(
+    /// Common conditions explain why no intake matched an item.
+    pub fn common_filters(
         &self,
         source: &ProjectSourceId,
         kind: WorkKind,

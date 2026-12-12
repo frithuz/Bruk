@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use factory_types::intake::{IntakeListing, ProviderMatches};
 use factory_types::{
     GITHUB_ISSUE_SOURCE, IntakeId, IntakeRoute, ProjectIntake, ProjectIntakes, ProjectSourceId,
     WorkKey, WorkKind,
@@ -1038,7 +1039,7 @@ impl ProjectWorkQueue {
         &self,
         issue: &Issue,
         filters: &[IssueFilterClause],
-        server_filtered: bool,
+        matches: &ProviderMatches,
     ) -> Option<String> {
         if self.trusted_authors_only && !issue.author_trusted {
             let trusted = self.trusted_authors_phrase();
@@ -1052,7 +1053,11 @@ impl ProjectWorkQueue {
                 Some(true) => {}
                 Some(false) => return Some(clause.mismatch_reason_in(&self.qualifiers)),
                 None => {
-                    if !server_filtered {
+                    if !self
+                        .intakes
+                        .iter()
+                        .any(|row| matches.contains(row.id, issue.number))
+                    {
                         return Some(clause.mismatch_reason_in(&self.qualifiers));
                     }
                 }
@@ -1065,21 +1070,17 @@ impl ProjectWorkQueue {
         &self,
         key: &WorkKey,
         issue: &Issue,
-        verified: &[IssueFilterClause],
+        matches: &ProviderMatches,
     ) -> Option<Assignment> {
         if key.kind != issue.work_kind() {
             return None;
         }
-        let route = if verified.is_empty() {
-            self.intakes.route(&key.source_id, issue)
-        } else {
-            self.intakes.route_with(
-                &key.source_id,
-                issue,
-                |_| true,
-                |_, clause| verified.contains(clause),
-            )
-        }?;
+        let route = self.intakes.route_with(
+            &key.source_id,
+            issue,
+            |_| true,
+            |id, _| matches.contains(id, issue.number),
+        )?;
         let (id, workflow) = match route {
             IntakeRoute::Assigned {
                 intake_id,
@@ -1142,6 +1143,39 @@ impl ProjectWorkQueue {
         tracker_name: &str,
         list: &IssueList,
     ) -> IntakeDiff {
+        self.apply_listing(
+            source_id,
+            kind,
+            tracker_name,
+            list,
+            &ProviderMatches::default(),
+        )
+    }
+
+    pub fn apply_intake_listing(
+        &mut self,
+        source_id: &ProjectSourceId,
+        kind: WorkKind,
+        tracker_name: &str,
+        listing: &IntakeListing,
+    ) -> IntakeDiff {
+        self.apply_listing(
+            source_id,
+            kind,
+            tracker_name,
+            &listing.list,
+            &listing.matches,
+        )
+    }
+
+    fn apply_listing(
+        &mut self,
+        source_id: &ProjectSourceId,
+        kind: WorkKind,
+        tracker_name: &str,
+        list: &IssueList,
+        matches: &ProviderMatches,
+    ) -> IntakeDiff {
         if !self.intakes.discovers(source_id, kind) {
             return IntakeDiff {
                 total_open: 0,
@@ -1158,7 +1192,7 @@ impl ProjectWorkQueue {
             ListingScope { source_id, kind },
             &list.source_label,
             &list.issues,
-            list.server_filtered,
+            matches,
             list.complete,
         )
     }
@@ -1177,7 +1211,7 @@ impl ProjectWorkQueue {
             },
             source_label,
             issues,
-            false,
+            &ProviderMatches::default(),
             true,
         )
     }
@@ -1187,7 +1221,7 @@ impl ProjectWorkQueue {
         scope: ListingScope<'_>,
         source_label: &str,
         issues: &[Issue],
-        server_filtered: bool,
+        matches: &ProviderMatches,
         complete: bool,
     ) -> IntakeDiff {
         let label = source_label.trim();
@@ -1196,8 +1230,8 @@ impl ProjectWorkQueue {
         }
         let (completed, open): (Vec<&Issue>, Vec<&Issue>) =
             issues.iter().partition(|issue| issue.is_completed());
-        let filters = self.intakes.listing_filters(scope.source_id, scope.kind);
-        self.apply_completed_issues(scope, &completed, &filters, server_filtered, complete);
+        let filters = self.intakes.common_filters(scope.source_id, scope.kind);
+        self.apply_completed_issues(scope, &completed, &filters, matches, complete);
 
         // Remove ReadyForAgents tracker items that were closed in the tracker (or no longer
         // match a server-side search filter), keeping already-active work. Only a complete list
@@ -1236,12 +1270,8 @@ impl ProjectWorkQueue {
             } else {
                 issue.body.clone()
             };
-            let failure = self.listing_failure(issue, &filters, server_filtered);
-            let mut assignment = self.assignment(
-                &work_key,
-                issue,
-                if server_filtered { &filters } else { &[] },
-            );
+            let failure = self.listing_failure(issue, &filters, matches);
+            let mut assignment = self.assignment(&work_key, issue, matches);
             let primary_badge = self.pick_primary_badge(issue, assignment.as_ref());
 
             // Check if this issue is already tracked in `self.items`.
@@ -1350,7 +1380,7 @@ impl ProjectWorkQueue {
         scope: ListingScope<'_>,
         completed: &[&Issue],
         filters: &[IssueFilterClause],
-        server_filtered: bool,
+        matches: &ProviderMatches,
         complete: bool,
     ) {
         let tracker = match self.tracker_name.trim() {
@@ -1397,10 +1427,7 @@ impl ProjectWorkQueue {
                 continue;
             }
 
-            if self
-                .listing_failure(issue, filters, server_filtered)
-                .is_some()
-            {
+            if self.listing_failure(issue, filters, matches).is_some() {
                 continue;
             }
             let label = self.pick_primary_badge(issue, None);
@@ -1859,7 +1886,7 @@ impl ProjectWorkQueue {
                 }
             });
         let assignment = self
-            .assignment(key, &synthetic_issue, &[])
+            .assignment(key, &synthetic_issue, &ProviderMatches::default())
             .unwrap_or_else(Assignment::manual);
         let primary_label = self.pick_primary_badge(&synthetic_issue, Some(&assignment));
         let (description, issue_url) = self
@@ -1905,7 +1932,7 @@ impl ProjectWorkQueue {
         }
         let mut next = self.sync_backlog.remove(0);
         let issue = self.issue_from_item(&next).with_label("agent-ready");
-        self.assignment(&next.work_key, &issue, &[])?
+        self.assignment(&next.work_key, &issue, &ProviderMatches::default())?
             .apply(&mut next);
         self.items.push(next.clone());
         self.refresh_ready_labels();
@@ -2040,14 +2067,14 @@ impl ProjectWorkQueue {
                 kept.push(item);
                 continue;
             }
-            if let Some(assignment) = self.assignment(key, &issue, &[]) {
+            if let Some(assignment) = self.assignment(key, &issue, &ProviderMatches::default()) {
                 assignment.apply(&mut item);
             } else if self.queued_by_hand(&item) {
                 Assignment::manual().apply(&mut item);
             } else {
-                let filters = current.listing_filters(&key.source_id, key.kind);
+                let filters = current.common_filters(&key.source_id, key.kind);
                 let reason = self
-                    .listing_failure(&issue, &filters, false)
+                    .listing_failure(&issue, &filters, &ProviderMatches::default())
                     .unwrap_or_else(|| "No matching intake".into());
                 self.unmatched_details
                     .insert(key.clone(), (item.description, item.issue_url));
