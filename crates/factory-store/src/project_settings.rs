@@ -258,8 +258,6 @@ impl Workflows {
         intakes: &factory_types::ProjectIntakes,
         editing: Option<&factory_workflows::WorkflowDef>,
     ) -> Vec<String> {
-        use factory_types::WorkKind;
-
         // Demo workflows live only in the overview. Real editor inputs come from the
         // document being saved, even if the catalog has reloaded since it was opened.
         let demo = core
@@ -302,10 +300,7 @@ impl Workflows {
                 };
                 let reason = match inputs {
                     None => "the workflow was not found".to_owned(),
-                    Some(inputs) => match intake.kind {
-                        WorkKind::Issue => factory_workflows::issue_problem(&inputs)?,
-                        WorkKind::PullRequest => "it has no input of type pull_request".to_owned(),
-                    },
+                    Some(inputs) => factory_workflows::intake_problem(&inputs, intake.kind)?,
                 };
                 Some(format!(
                     "Intake '{}' can't run '{}': {reason}.",

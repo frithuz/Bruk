@@ -3311,7 +3311,7 @@ pub fn inputs_summary(inputs: &[WorkflowInputSpec]) -> String {
     let described: Vec<String> = inputs
         .iter()
         .map(|input| {
-            let kind = if input.issue { "issue" } else { "text" };
+            let kind = input.work_kind.map_or("text", |kind| kind.as_str());
             match (&input.default, input.required) {
                 (Some(default), _) => format!("{} ({kind}, default \"{default}\")", input.name),
                 (None, true) => format!("{} ({kind}, required)", input.name),

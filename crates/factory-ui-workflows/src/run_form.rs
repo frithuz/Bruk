@@ -45,8 +45,8 @@ pub fn run_form_card(
         );
     }
     for spec in &inputs {
-        card = card.child(if spec.issue {
-            issue_input(prefix, spec).into_element()
+        card = card.child(if let Some(kind) = spec.work_kind {
+            issue_input(prefix, spec, kind).into_element()
         } else {
             text_input(prefix, spec).into_element()
         });
@@ -163,19 +163,27 @@ fn text_input(prefix: &'static str, spec: &WorkflowInputSpec) -> impl IntoElemen
 
 /// A pick of the project's issues for an input of type `issue`: a search, and the issues it
 /// finds, the picked one marked. Picking it again unpicks it.
-fn issue_input(prefix: &'static str, spec: &WorkflowInputSpec) -> impl IntoElement + use<> {
+fn issue_input(
+    prefix: &'static str,
+    spec: &WorkflowInputSpec,
+    kind: factory_types::WorkKind,
+) -> impl IntoElement + use<> {
     let name = spec.name.clone();
+    let plural = match kind {
+        factory_types::WorkKind::Issue => "issues",
+        factory_types::WorkKind::PullRequest => "pull requests",
+    };
     let search_value = spec.name.clone();
     let search_change = spec.name.clone();
     view()
         .gap(px(4.0))
-        .child(input_label(spec, "issue"))
+        .child(input_label(spec, kind.as_str()))
         .child(
             input()
                 .test_id(&format!("{prefix}-run-issue-search-{}", spec.name))
                 .value(move || store::run_form_issue_search(&search_value))
                 .on_change(move |next: &str| store::set_run_form_issue_search(&search_change, next))
-                .placeholder("Search the project's issues")
+                .placeholder(format!("Search the project's {plural}"))
                 .px(px(9.0))
                 .py(px(6.0))
                 .rounded(px(7.0))
@@ -186,13 +194,15 @@ fn issue_input(prefix: &'static str, spec: &WorkflowInputSpec) -> impl IntoEleme
                 .text_color(palette::text_primary()),
         )
         .child(dynamic(move || {
-            let issues = store::run_form_issues(&name);
+            let issues = store::run_form_issues(&name, kind);
             if issues.is_empty() {
                 return view()
                     .child(
-                        text("No issues to pick: sync the project's issues from the Work Queue.")
-                            .text_size(px(11.0))
-                            .text_color(palette::text_muted()),
+                        text(format!(
+                            "No {plural} to pick. Sync the project from the Work Queue."
+                        ))
+                        .text_size(px(11.0))
+                        .text_color(palette::text_muted()),
                     )
                     .into_element();
             }

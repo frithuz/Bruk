@@ -13,7 +13,8 @@ use factory_runner::{
 use factory_secrets::{SecretFix, SecretProblem};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{
-    AgentProviderId, Project, ProviderLabel, WorkKey, current_unix_seconds, default_provider,
+    AgentProviderId, Project, ProviderLabel, WorkKey, WorkKind, current_unix_seconds,
+    default_provider,
 };
 use factory_workflows::{
     BrukCatalog, HeldRunRecord, RecentRunStatus, RunExecutionState, RunOutcomeDot, RunResume,
@@ -181,16 +182,31 @@ pub(crate) fn resolve_run_inputs(
     given: RunInputs,
     issue: impl Fn(&WorkKey) -> Option<Issue>,
 ) -> Result<RunStart, NotStarted> {
+    // PR runs must never fall through to the project's ordinary checkout.
+    let check_checkout = |key: &WorkKey| {
+        if key.kind == WorkKind::PullRequest {
+            return Err(NotStarted::Failed(
+                "Pull request runs need an isolated checkout.".into(),
+            ));
+        }
+        Ok(())
+    };
     let values = match given {
-        RunInputs::Again(start) => return Ok(start),
+        RunInputs::Again(start) => {
+            if let Some(key) = &start.work_key {
+                check_checkout(key)?;
+            }
+            return Ok(start);
+        }
         RunInputs::Issue(key) => {
-            if let Some(reason) = workflow.issue_problem() {
-                return Err(NotStarted::NotForIssues {
+            if let Some(reason) = workflow.intake_problem(key.kind) {
+                return Err(NotStarted::Incompatible {
+                    kind: key.kind,
                     workflow: workflow.name.clone(),
                     reason,
                 });
             }
-            let input = workflow.issue_input().unwrap_or_default().to_owned();
+            let input = workflow.work_input(key.kind).unwrap_or_default().to_owned();
             BTreeMap::from([(input, RunValue::Issue(key))])
         }
         RunInputs::Given(values) => values,
@@ -206,8 +222,10 @@ pub(crate) fn resolve_run_inputs(
     let mut missing = Vec::new();
     for (name, param) in &workflow.inputs {
         let key = match values.get(name) {
-            Some(RunValue::Issue(key)) if param.is_issue() => key,
-            Some(RunValue::Text(value)) if !param.is_issue() && !value.trim().is_empty() => {
+            Some(RunValue::Issue(key)) if param.work_kind() == Some(key.kind) => key,
+            Some(RunValue::Text(value))
+                if param.work_kind().is_none() && !value.trim().is_empty() =>
+            {
                 start.inputs.insert(name.clone(), value.trim().to_owned());
                 continue;
             }
@@ -218,6 +236,7 @@ pub(crate) fn resolve_run_inputs(
                 continue;
             }
         };
+        check_checkout(key)?;
         let Some(found) = issue(key) else {
             return Err(NotStarted::Failed(format!(
                 "Couldn't start '{}': {} {} #{} isn't one of the project's issues",
@@ -275,7 +294,11 @@ pub(crate) enum NotStarted {
     /// Its workflow is switched off in Project Settings › Workflows.
     SwitchedOff(String),
     /// It was for an issue, and an issue can't run its workflow, for `reason`.
-    NotForIssues { workflow: String, reason: String },
+    Incompatible {
+        workflow: String,
+        kind: WorkKind,
+        reason: String,
+    },
     /// Required inputs of its workflow, without a default, weren't given.
     MissingInputs {
         workflow: String,
@@ -291,7 +314,11 @@ impl NotStarted {
         match self {
             Self::HeldBack(hold) => hold.refusal(),
             Self::SwitchedOff(workflow) => switched_off_message(workflow),
-            Self::NotForIssues { workflow, reason } => not_for_issues_message(workflow, reason),
+            Self::Incompatible {
+                workflow,
+                kind,
+                reason,
+            } => incompatible_message(workflow, *kind, reason),
             Self::MissingInputs { workflow, inputs } => {
                 let names = inputs
                     .iter()
@@ -310,7 +337,7 @@ impl NotStarted {
     pub(crate) fn item_waits(&self) -> bool {
         matches!(
             self,
-            Self::HeldBack(_) | Self::SwitchedOff(_) | Self::NotForIssues { .. }
+            Self::HeldBack(_) | Self::SwitchedOff(_) | Self::Incompatible { .. }
         )
     }
 }
@@ -324,7 +351,10 @@ pub(crate) fn switched_off_message(workflow: &str) -> String {
 }
 
 /// Why intake sends no issue to a workflow, `reason` saying why an issue can't run it.
-pub(crate) fn not_for_issues_message(workflow: &str, reason: &str) -> String {
+pub(crate) fn incompatible_message(workflow: &str, kind: WorkKind, reason: &str) -> String {
+    if kind == WorkKind::PullRequest {
+        return format!("A pull request can't run '{workflow}': {reason}.");
+    }
     format!(
         "An issue can't run '{workflow}': {reason}. Intake only sends issues to a workflow with an input of type issue and no other required input without a default."
     )

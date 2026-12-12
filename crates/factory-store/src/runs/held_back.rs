@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueStage};
-use factory_types::{AgentProviderId, ProjectId, WorkKey, default_provider};
+use factory_types::{AgentProviderId, ProjectId, WorkKey, WorkKind, default_provider};
 use factory_workflows::{
     BrukCatalog, RunExecutionState, StepAgentDefaults, WorkflowDef, WorkflowGraph,
     case_agent_steps, definite_agent_steps_from_start,
@@ -35,7 +35,7 @@ use nsh_core::prelude::*;
 
 use crate::chats::access::{ChatLock, ChatLockAction, FrozenChat, SignInNeeded};
 use crate::project_settings::{ProjectSettingsState, project_settings};
-use crate::runs::spawn::{not_for_issues_message, switched_off_message, workflow_switched_off};
+use crate::runs::spawn::{incompatible_message, switched_off_message, workflow_switched_off};
 use crate::state::{Core, core};
 use crate::work_queue::{Queues, queues, start_matching_work};
 use crate::workflow_editor::workflow_editors;
@@ -162,7 +162,11 @@ pub enum QueueWait {
     /// Its workflow is switched off in Project Settings › Workflows.
     SwitchedOff { workflow: String },
     /// An issue can't run its workflow, for `reason` (it has no input of type issue, say).
-    NotForIssues { workflow: String, reason: String },
+    Incompatible {
+        workflow: String,
+        kind: WorkKind,
+        reason: String,
+    },
     /// Its workflow is held back.
     HeldBack(WorkflowHold),
 }
@@ -173,7 +177,14 @@ impl QueueWait {
     pub fn label(&self) -> &'static str {
         match self {
             Self::SwitchedOff { .. } => "Off",
-            Self::NotForIssues { .. } => "Can't take issues",
+            Self::Incompatible {
+                kind: WorkKind::Issue,
+                ..
+            } => "Can't take issues",
+            Self::Incompatible {
+                kind: WorkKind::PullRequest,
+                ..
+            } => "Can't take pull requests",
             Self::HeldBack(hold) => hold.label(),
         }
     }
@@ -182,7 +193,11 @@ impl QueueWait {
     pub fn message(&self) -> String {
         match self {
             Self::SwitchedOff { workflow } => switched_off_message(workflow),
-            Self::NotForIssues { workflow, reason } => not_for_issues_message(workflow, reason),
+            Self::Incompatible {
+                workflow,
+                kind,
+                reason,
+            } => incompatible_message(workflow, *kind, reason),
             Self::HeldBack(hold) => hold.refusal(),
         }
     }
@@ -372,6 +387,7 @@ pub(crate) fn project_queue_wait(
     workflows: &Workflows,
     project_name: &str,
     workflow: &str,
+    kind: WorkKind,
 ) -> Option<QueueWait> {
     if core.demo_mode {
         return None;
@@ -384,8 +400,9 @@ pub(crate) fn project_queue_wait(
             workflow: workflow.name.clone(),
         });
     }
-    if let Some(reason) = workflow.issue_problem() {
-        return Some(QueueWait::NotForIssues {
+    if let Some(reason) = workflow.intake_problem(kind) {
+        return Some(QueueWait::Incompatible {
+            kind,
             workflow: workflow.name.clone(),
             reason,
         });
@@ -396,11 +413,15 @@ pub(crate) fn project_queue_wait(
 
 /// Why an issue of project `project_name` waiting for the workflow `workflow` doesn't start, if
 /// it doesn't, read untracked: for what starts runs.
-pub(crate) fn queue_wait_untracked(project_name: &str, workflow: &str) -> Option<QueueWait> {
+pub(crate) fn queue_wait_untracked(
+    project_name: &str,
+    workflow: &str,
+    kind: WorkKind,
+) -> Option<QueueWait> {
     core().with_untracked(|core| {
         project_settings().with_untracked(|settings| {
             workflows().with_untracked(|workflows| {
-                project_queue_wait(core, settings, workflows, project_name, workflow)
+                project_queue_wait(core, settings, workflows, project_name, workflow, kind)
             })
         })
     })
@@ -413,17 +434,18 @@ pub(crate) fn waiting_queue_workflows(
     settings: &ProjectSettingsState,
     workflows: &Workflows,
     queue: &ProjectWorkQueue,
-) -> BTreeMap<String, QueueWait> {
-    let names: BTreeSet<&str> = queue
+) -> BTreeMap<(String, WorkKind), QueueWait> {
+    let names: BTreeSet<(&str, WorkKind)> = queue
         .items_in_stage(WorkQueueStage::ReadyForAgents)
         .into_iter()
-        .map(|item| item.workflow_name.as_str())
+        .map(|item| (item.workflow_name.as_str(), item.work_key.kind))
         .collect();
     names
         .into_iter()
-        .filter_map(|name| {
-            let wait = project_queue_wait(core, settings, workflows, &queue.project_name, name)?;
-            Some((name.to_owned(), wait))
+        .filter_map(|(name, kind)| {
+            let wait =
+                project_queue_wait(core, settings, workflows, &queue.project_name, name, kind)?;
+            Some(((name.to_owned(), kind), wait))
         })
         .collect()
 }
@@ -467,7 +489,14 @@ pub fn work_queue_item_wait(key: &WorkKey) -> Option<QueueWait> {
                     if item.stage != WorkQueueStage::ReadyForAgents {
                         return None;
                     }
-                    project_queue_wait(core, settings, workflows, &project, &item.workflow_name)
+                    project_queue_wait(
+                        core,
+                        settings,
+                        workflows,
+                        &project,
+                        &item.workflow_name,
+                        item.work_key.kind,
+                    )
                 })
             })
         })
@@ -493,7 +522,7 @@ fn held_back_auto_started_work(
     settings: &ProjectSettingsState,
     workflows: &Workflows,
     queues: &Queues,
-) -> BTreeMap<String, BTreeSet<String>> {
+) -> BTreeMap<String, BTreeSet<(String, WorkKind)>> {
     if core.demo_mode {
         return BTreeMap::new();
     }
@@ -507,9 +536,10 @@ fn held_back_auto_started_work(
                 .is_some_and(|ps| ps.auto_start_matching_work && !ps.archived)
         })
         .filter_map(|(name, queue)| {
-            let held: BTreeSet<String> = waiting_queue_workflows(core, settings, workflows, queue)
-                .into_keys()
-                .collect();
+            let held: BTreeSet<(String, WorkKind)> =
+                waiting_queue_workflows(core, settings, workflows, queue)
+                    .into_keys()
+                    .collect();
             (!held.is_empty()).then(|| (name.clone(), held))
         })
         .collect()
@@ -520,7 +550,7 @@ fn held_back_auto_started_work(
 /// start matching work by themselves, as many as the project runs at once. Call it once, from
 /// inside the window.
 pub fn watch_held_back_work() {
-    let held: RefCell<BTreeMap<String, BTreeSet<String>>> = RefCell::default();
+    let held: RefCell<BTreeMap<String, BTreeSet<(String, WorkKind)>>> = RefCell::default();
     effect(move || {
         let now = core().with(|core| {
             project_settings().with(|settings| {

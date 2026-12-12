@@ -1350,7 +1350,7 @@ fn intake_rule_row(order: usize, rule: &ProjectIntake) -> impl IntoElement {
     let problem = rule
         .workflow_name
         .as_deref()
-        .and_then(store::intake_workflow_problem);
+        .and_then(|name| store::intake_workflow_problem(name, rule.kind));
     let condition = if rule.filters.is_empty() {
         "matches all".into()
     } else {

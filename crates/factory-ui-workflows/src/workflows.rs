@@ -820,7 +820,10 @@ fn workflow_table_row(
     let mut inputs_col = table_column(INPUTS_COLUMN_WIDTH, INPUTS_COLUMN_MIN_WIDTH)
         .test_id(&format!("{row_test_id}-inputs"))
         .gap(px(3.5));
-    let mut issue_lines = workflow.inputs.iter().map(|input| input.issue);
+    let mut issue_lines = workflow
+        .inputs
+        .iter()
+        .map(|input| input.work_kind.is_some());
     for line in workflow.input_lines() {
         let icon_el: AnyElement = if issue_lines.next().unwrap_or(false) {
             icons::work_queue(palette::text_muted()).into_element()

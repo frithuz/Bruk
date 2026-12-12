@@ -1,7 +1,7 @@
 //! Per-project Workflows overview domain model, run-outcome strip, step summaries,
 //! template constructors, and mocked fixtures matching `12 Workflows.png`.
 
-use factory_types::ProviderLabel;
+use factory_types::{ProviderLabel, WorkKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -308,7 +308,9 @@ impl WorkflowOverviewEntry {
 
     /// How a run of it starts: `"Intake or Run…"` for one an issue can run, else `"Run… only"`.
     pub fn starts_from_label(&self) -> &'static str {
-        if self.takes_issues() {
+        if self.takes_issues()
+            || crate::intake_problem(&self.inputs, WorkKind::PullRequest).is_none()
+        {
             "Intake or Run…"
         } else {
             "Run… only"
@@ -325,8 +327,9 @@ impl WorkflowOverviewEntry {
             .iter()
             .map(|input| {
                 let mut line = input.name.clone();
-                if input.issue {
-                    line.push_str(" · issue");
+                if let Some(kind) = input.work_kind {
+                    line.push_str(" · ");
+                    line.push_str(kind.as_str());
                 }
                 if input.needs_value() {
                     line.push_str(" · required");

@@ -50,7 +50,7 @@ pub(crate) fn run_form() -> Signal<RunForm> {
 pub(crate) fn reset_run_form(project: &str, workflow_id: &str, inputs: &[WorkflowInputSpec]) {
     let values = inputs
         .iter()
-        .filter(|input| !input.issue)
+        .filter(|input| input.work_kind.is_none())
         .filter_map(|input| Some((input.name.clone(), RunValue::Text(input.default.clone()?))))
         .collect();
     run_form().set(RunForm {
@@ -141,7 +141,7 @@ pub(crate) fn issue_matches_search(issue: &Issue, search: &str) -> bool {
 /// The selected project's issues the issue pick of the input `name` lists: those the work queue
 /// knows (synced, queued or unmatched), newest first, narrowed to what's searched for, and the
 /// one picked whatever the search.
-pub fn run_form_issues(name: &str) -> Vec<(WorkKey, Issue)> {
+pub fn run_form_issues(name: &str, kind: factory_types::WorkKind) -> Vec<(WorkKey, Issue)> {
     let search = run_form_issue_search(name).trim().to_lowercase();
     let picked = run_form_issue(name);
     core().with(|core| {
@@ -151,11 +151,11 @@ pub fn run_form_issues(name: &str) -> Vec<(WorkKey, Issue)> {
             let mut listed: Vec<_> = known
                 .iter()
                 .rev()
-                .filter(|(_, issue)| issue_matches_search(issue, &search))
+                .filter(|(key, issue)| key.kind == kind && issue_matches_search(issue, &search))
                 .take(ISSUES_LISTED)
                 .map(|(key, issue)| (key.clone(), issue.clone()))
                 .collect();
-            if let Some(key) = picked
+            if let Some(key) = picked.filter(|key| key.kind == kind)
                 && !listed.iter().any(|(listed, _)| *listed == key)
                 && let Some(issue) = known.remove(&key)
             {
@@ -196,8 +196,8 @@ fn missing_inputs(
         .filter(|input| input.needs_value())
         .filter(|input| {
             values.get(&input.name).is_none_or(|value| match value {
-                RunValue::Text(text) => input.issue || text.trim().is_empty(),
-                RunValue::Issue(_) => !input.issue,
+                RunValue::Text(text) => input.work_kind.is_some() || text.trim().is_empty(),
+                RunValue::Issue(key) => input.work_kind != Some(key.kind),
             })
         })
         .map(|input| input.name.clone())
@@ -290,7 +290,7 @@ fn start_demo_run(workflow_id: &str, values: &BTreeMap<String, RunValue>) -> boo
                     let issue_title = entry
                         .inputs
                         .iter()
-                        .find(|input| input.issue)
+                        .find(|input| input.work_kind.is_some())
                         .and_then(|input| values.get(&input.name))
                         .and_then(|value| {
                             let RunValue::Issue(key) = value else {

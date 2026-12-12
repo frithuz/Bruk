@@ -35,7 +35,7 @@ use factory_module_api::{
 };
 use factory_types::{
     AgentProviderId, ClaudeModelOption, ExitField, ExitOperator, GateChoice, LoopRepeatMode,
-    LoopWaitBetween, ProjectSandboxMode, ProviderLabel, is_retired_provider,
+    LoopWaitBetween, ProjectSandboxMode, ProviderLabel, WorkKind, is_retired_provider,
 };
 
 use crate::graph::{GraphProblem, WorkflowGraph};
@@ -717,7 +717,12 @@ pub struct InputParamDef {
 impl InputParamDef {
     /// Whether it takes an issue (`type: issue`) rather than text.
     pub fn is_issue(&self) -> bool {
-        self.r#type.trim().eq_ignore_ascii_case(ISSUE_INPUT_TYPE)
+        self.work_kind() == Some(WorkKind::Issue)
+    }
+
+    /// The kind of work this input accepts, or None for a text input.
+    pub fn work_kind(&self) -> Option<WorkKind> {
+        self.r#type.trim().to_ascii_lowercase().parse().ok()
     }
 
     /// Whether a run has to be given it: it's required and has no default.
@@ -730,9 +735,9 @@ impl InputParamDef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowInputSpec {
     pub name: String,
-    /// Whether it takes an issue (`type: issue`) rather than text.
+    /// The work accepted by this input. Text inputs have no work kind.
     #[serde(default)]
-    pub issue: bool,
+    pub work_kind: Option<WorkKind>,
     #[serde(default)]
     pub required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -746,7 +751,7 @@ impl WorkflowInputSpec {
     pub fn text(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            issue: false,
+            work_kind: None,
             required: false,
             default: None,
             description: String::new(),
@@ -756,7 +761,7 @@ impl WorkflowInputSpec {
     /// An input named `name` that takes an issue.
     pub fn issue(name: impl Into<String>) -> Self {
         Self {
-            issue: true,
+            work_kind: Some(WorkKind::Issue),
             ..Self::text(name)
         }
     }
@@ -786,12 +791,18 @@ impl WorkflowInputSpec {
 /// can't run it: ": intake sends an issue only to a workflow with an input of type `issue`,
 /// which gets the issue, and no other required input without a default.
 pub fn issue_problem(inputs: &[WorkflowInputSpec]) -> Option<String> {
-    let Some(issue_input) = inputs.iter().find(|input| input.issue) else {
-        return Some("it has no input of type issue".to_owned());
+    intake_problem(inputs, WorkKind::Issue)
+}
+
+/// Intake fills the first matching input by name. All remaining inputs must
+/// be optional or have defaults, even if they take the same kind of work.
+pub fn intake_problem(inputs: &[WorkflowInputSpec], kind: WorkKind) -> Option<String> {
+    let Some(target) = inputs.iter().find(|input| input.work_kind == Some(kind)) else {
+        return Some(format!("it has no input of type {}", kind.as_str()));
     };
     inputs
         .iter()
-        .filter(|input| input.name != issue_input.name)
+        .filter(|input| input.name != target.name)
         .find(|input| input.needs_value())
         .map(|input| format!("its input '{}' is required and has no default", input.name))
 }
@@ -1910,7 +1921,7 @@ impl WorkflowDef {
             .iter()
             .map(|(name, param)| WorkflowInputSpec {
                 name: name.clone(),
-                issue: param.is_issue(),
+                work_kind: param.work_kind(),
                 required: param.required,
                 default: param.default.clone(),
                 description: param.description.clone(),
@@ -1929,16 +1940,24 @@ impl WorkflowDef {
 
     /// The input that gets the issue a run is for: its first input of type `issue`, by name.
     pub fn issue_input(&self) -> Option<&str> {
+        self.work_input(WorkKind::Issue)
+    }
+
+    pub fn work_input(&self, kind: WorkKind) -> Option<&str> {
         self.inputs
             .iter()
-            .find(|(_, param)| param.is_issue())
+            .find(|(_, param)| param.work_kind() == Some(kind))
             .map(|(name, _)| name.as_str())
     }
 
     /// Why an issue can't run it, if it can't, to follow "An issue can't run it: " (see
     /// [`issue_problem`]).
     pub fn issue_problem(&self) -> Option<String> {
-        issue_problem(&self.input_specs())
+        self.intake_problem(WorkKind::Issue)
+    }
+
+    pub fn intake_problem(&self, kind: WorkKind) -> Option<String> {
+        intake_problem(&self.input_specs(), kind)
     }
 
     /// The `{{ }}` expressions its steps render that read an input it doesn't declare, each
@@ -7415,6 +7434,37 @@ steps:
             "wf.yaml",
         );
         assert!(through_env.is_ok(), "{through_env:?}");
+    }
+
+    #[test]
+    fn intake_fills_only_the_first_input_matching_the_work_kind() {
+        for (kind, other) in [
+            (WorkKind::Issue, WorkKind::PullRequest),
+            (WorkKind::PullRequest, WorkKind::Issue),
+        ] {
+            let yaml = format!(
+                "id: wf\nname: Wf\ninputs:\n  target: {{type: {}, required: true}}\n  version: {{required: true, default: latest}}\nsteps: []",
+                kind.as_str()
+            );
+            let mut workflow =
+                WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+            assert_eq!(workflow.work_input(kind), Some("target"));
+            assert_eq!(workflow.intake_problem(kind), None);
+            assert_eq!(workflow.work_input(other), None);
+            assert_eq!(
+                workflow.intake_problem(other),
+                Some(format!("it has no input of type {}", other.as_str()))
+            );
+            let extra = workflow.inputs.get_mut("version").unwrap();
+            extra.default = None;
+            for ty in ["string", kind.as_str(), other.as_str()] {
+                workflow.inputs.get_mut("version").unwrap().r#type = ty.into();
+                assert_eq!(
+                    workflow.intake_problem(kind).as_deref(),
+                    Some("its input 'version' is required and has no default")
+                );
+            }
+        }
     }
 
     /// Intake sends an issue only to a workflow with an input of type `issue` and no other

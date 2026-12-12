@@ -364,7 +364,7 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
     )
     .unwrap_err();
     assert!(
-        matches!(&refused, NotStarted::NotForIssues { reason, .. } if reason == "it has no input of type issue"),
+        matches!(&refused, NotStarted::Incompatible { reason, .. } if reason == "it has no input of type issue"),
         "{refused:?}"
     );
 }
@@ -957,7 +957,7 @@ fn the_workspace_says_what_needs_fixing_in_the_project() {
     assert_eq!(
         found.intake_problem.as_deref(),
         Some(
-            "An issue can't run 'Tag': it has no input of type issue. Issues intake sends there wait in the Work queue."
+            "An issue can't run 'Tag': it has no input of type issue. Items sent there wait in the Work queue."
         )
     );
 
@@ -2344,9 +2344,10 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
         .project_settings
         .insert("web".to_owned(), settings.clone());
     let held = waiting_queue_workflows(&s.core, &s.settings, &s.workflows, &queue);
-    assert_eq!(held.keys().collect::<Vec<_>>(), ["Review it"]);
-    assert!(matches!(held["Review it"], QueueWait::HeldBack(_)));
-    assert_eq!(held["Review it"].label(), "Frozen");
+    let review_key = ("Review it".to_owned(), factory_types::WorkKind::Issue);
+    assert_eq!(held.len(), 1);
+    assert!(matches!(held[&review_key], QueueWait::HeldBack(_)));
+    assert_eq!(held[&review_key].label(), "Frozen");
 
     // Codex added (the module host hasn't started in a unit test, so nothing is held for a
     // module's sake), the workflow can run.
@@ -2370,10 +2371,11 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
             enabled: false,
         });
     let waiting = waiting_queue_workflows(&s.core, &s.settings, &s.workflows, &queue);
-    assert_eq!(waiting.keys().collect::<Vec<_>>(), ["Build only"]);
-    assert_eq!(waiting["Build only"].label(), "Off");
+    let build_key = ("Build only".to_owned(), factory_types::WorkKind::Issue);
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[&build_key].label(), "Off");
     assert_eq!(
-        waiting["Build only"].message(),
+        waiting[&build_key].message(),
         "'Build only' is switched off. Switch it on in Project Settings \u{203a} Workflows to run it."
     );
     s.settings
@@ -6017,7 +6019,7 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
     queue.start_issue(&github_issue(3)).unwrap();
     // Docs is switched off, so #2 waits.
     let waiting = BTreeMap::from([(
-        "Docs".to_owned(),
+        ("Docs".to_owned(), factory_types::WorkKind::Issue),
         crate::runs::held_back::QueueWait::SwitchedOff {
             workflow: "Docs".to_owned(),
         },
@@ -7101,6 +7103,61 @@ fn project_sources_round_trip_and_resolve_by_project_id() {
 }
 
 #[test]
+fn intake_waits_are_specific_to_both_workflow_and_work_kind() {
+    use crate::runs::held_back::waiting_queue_workflows;
+    use factory_module_api::issues::{Issue, IssueList, PullRequest};
+    use factory_types::WorkKind;
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let mut state = state_for(&temp.path().join("factory.db"));
+    let dir = temp.path().join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut queue = ProjectWorkQueue::empty("web");
+    let mut prs = issue_intake("build", None);
+    prs.name = "PR builds".into();
+    prs.kind = WorkKind::PullRequest;
+    queue.intakes =
+        factory_types::ProjectIntakes::try_from(vec![issue_intake("build", None), prs]).unwrap();
+    let item = Issue::new(1, "Build", "").with_author_trusted(true);
+    queue.apply_issues("github", std::slice::from_ref(&item));
+    let pr = item.with_pull_request(PullRequest::new(
+        "feature",
+        "main",
+        "abc",
+        false,
+        "refs/pull/1/head",
+    ));
+    queue.apply_issue_list(
+        &github_issue(1).source_id,
+        WorkKind::PullRequest,
+        "github",
+        &IssueList::new("repo", vec![pr]),
+    );
+    assert_eq!(queue.waiting_count(), 2);
+    for (accepted, rejected) in [
+        (WorkKind::Issue, WorkKind::PullRequest),
+        (WorkKind::PullRequest, WorkKind::Issue),
+    ] {
+        std::fs::write(dir.join("build.yaml"), format!(
+            "id: build\nname: Build\ninputs:\n  target: {{type: {}}}\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n", accepted.as_str()
+        )).unwrap();
+        state.workflows.catalogs.insert(
+            "web".into(),
+            factory_workflows::BrukCatalog::load_for_project(temp.path()),
+        );
+        let waits = waiting_queue_workflows(&state.core, &state.settings, &state.workflows, &queue);
+        assert_eq!(waits.len(), 1);
+        assert!(
+            waits[&("build".into(), rejected)]
+                .message()
+                .contains(rejected.as_str())
+        );
+    }
+}
+
+#[test]
 fn intake_assignments_are_checked_on_save_and_in_the_workflow_editor() {
     use factory_types::{ProjectIntake, ProjectIntakes, ProjectSourceId, WorkKind};
 
@@ -7125,6 +7182,13 @@ steps:
     command: 'true'
 ";
     std::fs::write(&path, yaml).unwrap();
+    std::fs::write(
+        dir.join("check-pr.yaml"),
+        yaml.replace("publish", "check-pr")
+            .replace("Publish notes", "Check PR")
+            .replace("type: issue", "type: pull_request"),
+    )
+    .unwrap();
     let db_path = temp.path().join("factory.db");
     let runtime = Runtime::default();
     let _entered = runtime.enter();
@@ -7140,6 +7204,21 @@ steps:
     second.workflow_name = Some("Publish notes".into());
     let manual = ProjectIntake::new("Manual", source, WorkKind::PullRequest);
     let rows = |row| ProjectIntakes::try_from(vec![first.clone(), row, manual.clone()]).unwrap();
+    let mut review = second.clone();
+    review.workflow_name = Some("check-pr".into());
+    assert!(!crate::save_project_intakes(rows(review.clone())));
+    assert!(
+        crate::project_settings_error()
+            .unwrap()
+            .contains("no input of type issue")
+    );
+    review.kind = WorkKind::PullRequest;
+    assert!(crate::save_project_intakes(rows(review)));
+    assert_eq!(
+        crate::intake_workflow_problem("check-pr", WorkKind::PullRequest),
+        None
+    );
+    assert!(crate::intake_workflow_problem("check-pr", WorkKind::Issue).is_some());
     let valid = rows(second.clone());
     assert!(crate::save_project_intakes(valid.clone()));
     let mut wrong_kind = second;

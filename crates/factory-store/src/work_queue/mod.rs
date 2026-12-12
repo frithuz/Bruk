@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueError, WorkQueueStage, WorkQueueViewMode};
 use factory_secrets::SecretFix;
-use factory_types::{ProjectId, WorkKey};
+use factory_types::{ProjectId, WorkKey, WorkKind};
 use factory_workflows::ProjectWorkflowsOverview;
 use nsh_core::prelude::*;
 
@@ -278,7 +278,9 @@ pub fn start_work_queue_issue(key: &WorkKey) {
                             .get(&name)
                             .and_then(|queue| queue.work_item(key))
                             .filter(|item| item.stage == WorkQueueStage::ReadyForAgents)
-                            .and_then(|item| queue_wait_untracked(&name, &item.workflow_name))
+                            .and_then(|item| {
+                                queue_wait_untracked(&name, &item.workflow_name, item.work_key.kind)
+                            })
                     {
                         let issue = queues.work_queues.get(&name).map_or_else(
                             || format!("#{}", key.number),
@@ -388,7 +390,7 @@ pub(crate) fn start_queue_item_run(project_name: &str, key: &WorkKey, announce: 
 pub(crate) fn take_matching_work(
     queue: &mut ProjectWorkQueue,
     settings: &ProjectSettings,
-    waiting: &BTreeMap<String, QueueWait>,
+    waiting: &BTreeMap<(String, WorkKind), QueueWait>,
     passing_over: Option<&WorkKey>,
 ) -> Vec<WorkKey> {
     if !settings.starts_matching_work_automatically() {
@@ -403,7 +405,7 @@ pub(crate) fn take_matching_work(
         .iter()
         .filter(|item| {
             Some(&item.work_key) != passing_over
-                && !waiting.contains_key(&item.workflow_name)
+                && !waiting.contains_key(&(item.workflow_name.clone(), item.work_key.kind))
                 && queue.automatic_start_allowed(item)
                 && host.as_ref().is_none_or(|host| {
                     settings
@@ -473,13 +475,16 @@ pub fn start_next_queued_issue() {
                         })
                     };
                     let queue = queues.ensure_queue_mut(core, &name);
-                    let next = queue
-                        .start_next_queued_where(|item| !held.contains_key(&item.workflow_name));
+                    let next = queue.start_next_queued_where(|item| {
+                        !held.contains_key(&(item.workflow_name.clone(), item.work_key.kind))
+                    });
                     if let Err(WorkQueueError::NoQueuedIssues) = next
                         && let Some(wait) = queue
                             .items_in_stage(WorkQueueStage::ReadyForAgents)
                             .first()
-                            .and_then(|item| held.get(&item.workflow_name))
+                            .and_then(|item| {
+                                held.get(&(item.workflow_name.clone(), item.work_key.kind))
+                            })
                     {
                         shell.status_message =
                             Some(format!("No queued issue can start: {}", wait.message()));
@@ -734,7 +739,7 @@ pub fn open_work_queue_issue_url(url: &str) {
 /// Why intake can't send issues to the selected project's workflow `workflow_name` (its name or
 /// id), when an issue can't run it: Project Settings › Issues & intake flags the rules and
 /// fallback that name it. `None` for a workflow the project doesn't have.
-pub fn intake_workflow_problem(workflow_name: &str) -> Option<String> {
+pub fn intake_workflow_problem(workflow_name: &str, kind: WorkKind) -> Option<String> {
     if workflow_name.trim().is_empty() {
         return None;
     }
@@ -742,7 +747,7 @@ pub fn intake_workflow_problem(workflow_name: &str) -> Option<String> {
         workflows().with(|workflows| {
             let project = core.selected_project_name();
             let overview = workflows.workflows_overview_for_name(core, &project);
-            overview_intake_problem(&overview, workflow_name)
+            overview_intake_problem(&overview, workflow_name, kind)
         })
     })
 }
@@ -753,6 +758,7 @@ pub fn intake_workflow_problem(workflow_name: &str) -> Option<String> {
 pub(crate) fn overview_intake_problem(
     overview: &ProjectWorkflowsOverview,
     workflow_name: &str,
+    kind: WorkKind,
 ) -> Option<String> {
     let workflow_name = workflow_name.trim();
     if workflow_name.is_empty() {
@@ -762,8 +768,12 @@ pub(crate) fn overview_intake_problem(
         .workflows
         .iter()
         .find(|entry| entry.name == workflow_name || entry.id == workflow_name)?;
-    let reason = entry.issue_problem()?;
-    Some(format!("An issue can't run '{}': {reason}.", entry.name))
+    let reason = factory_workflows::intake_problem(&entry.inputs, kind)?;
+    let subject = match kind {
+        WorkKind::Issue => "An issue",
+        WorkKind::PullRequest => "A pull request",
+    };
+    Some(format!("{subject} can't run '{}': {reason}.", entry.name))
 }
 
 pub fn has_queued_work_issues() -> bool {

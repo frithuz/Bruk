@@ -30,7 +30,7 @@ pub use definitions::{
     OpenPullRequestStepDef, PROJECT_NAMESPACE, ParallelNodeDef, RUN_TITLE_INPUT, ResolvedAgent,
     SetIssueStatusStepDef, ShellCommandStepDef, SkillDef, SubagentProblem, TRIGGERS_DO_NOTHING,
     UndeclaredInput, UnloadedDefinition, UnloadedKind, WorkflowDef, WorkflowInputSpec,
-    WorkflowNodeDef, check_step_ids, invalid_branch_cases, invalid_gate_choices,
+    WorkflowNodeDef, check_step_ids, intake_problem, invalid_branch_cases, invalid_gate_choices,
     invalid_module_steps, invalid_parallel_blocks, invalid_step_ids, issue_problem,
     sync_project_workflows_from_catalog, validate_identifier,
 };

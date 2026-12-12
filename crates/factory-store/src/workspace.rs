@@ -809,14 +809,14 @@ fn intake_problem_notice(
     let problems: Vec<String> = settings
         .intakes
         .iter()
-        .filter(|row| row.enabled && row.kind == factory_types::WorkKind::Issue)
-        .filter_map(|row| row.workflow_name.as_deref().map(str::trim))
-        .filter(|name| named.insert(*name))
-        .filter_map(|name| overview_intake_problem(overview, name))
+        .filter(|row| row.enabled)
+        .filter_map(|row| Some((row.workflow_name.as_deref()?.trim(), row.kind)))
+        .filter(|pair| named.insert(*pair))
+        .filter_map(|(name, kind)| overview_intake_problem(overview, name, kind))
         .collect();
     (!problems.is_empty()).then(|| {
         format!(
-            "{} Issues intake sends there wait in the Work queue.",
+            "{} Items sent there wait in the Work queue.",
             problems.join(" ")
         )
     })
