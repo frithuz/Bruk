@@ -10,7 +10,7 @@ people press Sync and, once they have synced, by itself at launch and every few 
 issue status*, and the `agent-working` label (when the project adds it while a run is active), go
 through it to the run's issue. While the module is off,
 its sources leave Project Settings, a project that uses one says the module is turned off, and its
-syncs and issue steps fail saying so. Bruk's own module sources are GitHub Issues
+syncs and issue steps fail saying so. Bruk's own module sources are GitHub
 (`crates/factory-module-github`) and It's a Plan (`crates/factory-module-itsaplan`), whose
 server and API key can also be set on its module's pane, for every project that leaves them blank.
 
@@ -175,7 +175,7 @@ unless you say), goes in the switch that queues only their issues (**Only queue 
 members**) and in why anyone else's wait in Unmatched (*Opened by @bob, not one of the project's
 board members*, or *Opened by someone not among the project's board members* for an issue without
 an author). `with_trusted_authors_description(…)` replaces Bruk's line under the switch, to say who
-counts and where people choose; GitHub Issues says "members and collaborators" and keeps Bruk's
+counts and where people choose; GitHub says "members and collaborators" and keeps Bruk's
 line, and It's a Plan points to the choices on its settings page.
 Return `with_complete(false)` when the list stopped short of every match, and Bruk takes nothing out
 of the queue because the list lacks it.

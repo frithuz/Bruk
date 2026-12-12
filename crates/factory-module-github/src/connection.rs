@@ -214,6 +214,49 @@ impl Connection {
         }
     }
 
+    pub(crate) fn set_pull_request_open(
+        &self,
+        ctx: &ModuleContext,
+        repo: &str,
+        number: u32,
+        open: bool,
+        cancel: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        match self {
+            Self::Cli { gh } => {
+                let command = if open { "reopen" } else { "close" };
+                run_gh(
+                    ctx,
+                    gh,
+                    vec![
+                        "pr".into(),
+                        command.into(),
+                        number.to_string(),
+                        "--repo".into(),
+                        repo.into(),
+                    ],
+                    &format!("gh pr {command}"),
+                    cancel,
+                )
+                .map(drop)
+            }
+            Self::Token { token } => {
+                let state = if open { "open" } else { "closed" };
+                rest(
+                    ctx,
+                    token,
+                    HttpMethod::Patch,
+                    &format!("repos/{repo}/pulls/{number}"),
+                    &[],
+                    Some(json!({ "state": state })),
+                    cancel,
+                )
+                .map(drop)
+                .map_err(ModuleError::from)
+            }
+        }
+    }
+
     pub(crate) fn set_status(
         &self,
         ctx: &ModuleContext,

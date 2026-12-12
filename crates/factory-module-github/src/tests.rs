@@ -171,7 +171,7 @@ fn the_module_loads_with_its_issue_source() {
     assert_eq!(manifest.contributions.issue_sources, ["github"]);
     let descriptor = f.source().descriptor();
     assert_eq!(descriptor.id, "github");
-    assert_eq!(descriptor.name, "GitHub Issues");
+    assert_eq!(descriptor.name, "GitHub");
     assert_eq!(descriptor.badge, "GH");
     assert_eq!(
         descriptor.trusted_authors_phrase(),
@@ -1154,4 +1154,98 @@ fn inaccessible_or_ambiguous_work_is_a_lookup_error() {
         HttpFixture::json(&rest_issue(7)),
     );
     assert!(!lookup().unwrap().unwrap().is_completed());
+}
+
+#[test]
+fn pull_requests_share_issue_comments_and_labels_but_have_their_own_status() {
+    let f = Fixture::new();
+    let source = f.source();
+    let ctx = f.ctx();
+    let cancel = CancelToken::new();
+    let target = WorkTarget {
+        kind: WorkKind::PullRequest,
+        number: 17,
+    };
+    let write = |project: &IssueProject| {
+        source
+            .comment_on_issue(&ctx, project, target, "Reviewed", &cancel)
+            .unwrap();
+        source
+            .update_labels(
+                &ctx,
+                project,
+                target,
+                &["ready".into()],
+                &["waiting".into()],
+                &cancel,
+            )
+            .unwrap();
+        for status in ["closed", "open"] {
+            source
+                .set_status(&ctx, project, target, status, &cancel)
+                .unwrap();
+        }
+        for status in ["merged", "not_planned", "completed"] {
+            assert!(matches!(
+                source.set_status(&ctx, project, target, status, &cancel),
+                Err(ModuleError::InvalidInput { .. })
+            ));
+        }
+    };
+    write(&cli_project());
+    assert_eq!(
+        f.gh_args(),
+        [
+            "issue comment 17 --repo acme/api --body Reviewed",
+            "issue edit 17 --repo acme/api --add-label ready",
+            "issue edit 17 --repo acme/api --remove-label waiting",
+            "pr close 17 --repo acme/api",
+            "pr reopen 17 --repo acme/api",
+        ]
+    );
+
+    f.host.secrets().insert_picked("secret-7", "ghp_test_0123");
+    let expected = [
+        (
+            HttpMethod::Post,
+            "issues/17/comments",
+            Some(json!({"body": "Reviewed"})),
+        ),
+        (
+            HttpMethod::Post,
+            "issues/17/labels",
+            Some(json!({"labels": ["ready"]})),
+        ),
+        (HttpMethod::Delete, "issues/17/labels/waiting", None),
+        (
+            HttpMethod::Patch,
+            "pulls/17",
+            Some(json!({"state": "closed"})),
+        ),
+        (
+            HttpMethod::Patch,
+            "pulls/17",
+            Some(json!({"state": "open"})),
+        ),
+    ];
+    for (method, path, _) in &expected {
+        f.host.http().respond_to(
+            *method,
+            api(&format!("repos/acme/api/{path}")),
+            HttpFixture::status(200),
+        );
+    }
+    write(&token_project());
+    let sent = f.host.http().requests();
+    assert_eq!(sent.len(), expected.len());
+    for (req, (method, path, body)) in sent.iter().zip(expected) {
+        assert_eq!(req.method, method);
+        assert_eq!(req.url, api(&format!("repos/acme/api/{path}")));
+        assert_eq!(
+            req.body
+                .as_deref()
+                .map(|b| serde_json::from_slice::<serde_json::Value>(b).unwrap()),
+            body
+        );
+    }
 }

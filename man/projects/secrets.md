@@ -29,7 +29,7 @@ What each kind is for:
 
 - **GitHub tokens** are what a project can sign in to GitHub with. Pick one for pull requests
   under Project Settings › General › Pull requests, or for the
-  [GitHub Issues](issues.md#github-issues) source. A GitHub token's row lists the projects that
+  [GitHub](issues.md#github) source. A GitHub token's row lists the projects that
   sign in with it. **Use a Token Instead...** on a project's Sign-in row saves the token you paste
   as a GitHub token named after the project, e.g. *web GitHub token*.
 - **API keys** and **Other** credentials are for modules. A module's secret picker lists the app

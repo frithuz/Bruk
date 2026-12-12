@@ -1,4 +1,4 @@
-//! The GitHub Issues source.
+//! The GitHub source.
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use factory_module_api::{
@@ -26,18 +26,18 @@ use crate::{
 /// Issues read per page.
 const ISSUES_PER_PAGE: usize = 100;
 
-/// GitHub Issues: one repository's open issues.
-pub struct GitHubIssues {
+/// One repository's issues and pull requests.
+pub struct GitHubSource {
     _private: (),
 }
 
-impl GitHubIssues {
+impl GitHubSource {
     pub fn new() -> Self {
         Self { _private: () }
     }
 }
 
-impl Default for GitHubIssues {
+impl Default for GitHubSource {
     fn default() -> Self {
         Self::new()
     }
@@ -53,10 +53,11 @@ fn repo_of(project: &IssueProject) -> Result<String, ModuleError> {
     normalize_repo_slug(raw).map_err(ModuleError::invalid_input)
 }
 
-impl IssueSourceProvider for GitHubIssues {
+impl IssueSourceProvider for GitHubSource {
     fn descriptor(&self) -> IssueSourceDescriptor {
-        IssueSourceDescriptor::new(IssueSourceId::from_static(SOURCE_ID), "GitHub Issues", "GH")
-            .with_description("Issues and labels from one repository")
+        IssueSourceDescriptor::new(IssueSourceId::from_static(SOURCE_ID), "GitHub", "GH")
+            .with_work_kinds([WorkKind::Issue, WorkKind::PullRequest])
+            .with_description("Issues and pull requests from one repository")
             .with_trusted_authors("members and collaborators")
     }
 
@@ -77,7 +78,7 @@ impl IssueSourceProvider for GitHubIssues {
                 multiline: false,
             },
         )
-        .with_description("The repository whose open issues become work.")
+        .with_description("The repository whose issues and pull requests become work.")
         .with_required(true);
         if let Some(detected) = project.git_remote_url.as_deref().and_then(parse_repo_slug) {
             repository = repository.with_default(serde_json::Value::String(detected));
@@ -102,7 +103,7 @@ impl IssueSourceProvider for GitHubIssues {
                 placeholder: Some("Choose a GitHub token".to_owned()),
             },
         )
-        .with_description("Needs read and write access to the repository's issues.")
+        .with_description("Grant read access to Issues, Pull requests or both for sync. Grant write access for comments, labels and status changes.")
         .with_required(true)
         .with_visible_when(FieldCondition::equals(
             settings::SIGN_IN,
@@ -208,7 +209,7 @@ impl IssueSourceProvider for GitHubIssues {
         body: &str,
         cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
-        let issue = target.issue_number()?;
+        let issue = target.number;
         let repo = repo_of(project)?;
         Connection::open(ctx, project)?.comment(ctx, &repo, issue, body, cancel)?;
         ctx.log().log(
@@ -231,7 +232,7 @@ impl IssueSourceProvider for GitHubIssues {
         remove: &[String],
         cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
-        let issue = target.issue_number()?;
+        let issue = target.number;
         let repo = repo_of(project)?;
         let connection = Connection::open(ctx, project)?;
         let mut failures = Vec::new();
@@ -274,7 +275,25 @@ impl IssueSourceProvider for GitHubIssues {
         status: &str,
         cancel: &CancelToken,
     ) -> Result<(), ModuleError> {
-        let issue = target.issue_number()?;
+        if target.kind == WorkKind::PullRequest {
+            let open = match status.trim().to_ascii_lowercase().as_str() {
+                "open" => true,
+                "closed" => false,
+                _ => {
+                    return Err(ModuleError::invalid_input(
+                        "GitHub pull requests can be `open` or `closed`.",
+                    ));
+                }
+            };
+            let repo = repo_of(project)?;
+            return Connection::open(ctx, project)?.set_pull_request_open(
+                ctx,
+                &repo,
+                target.number,
+                open,
+                cancel,
+            );
+        }
         let Some(parsed) = Status::parse(status) else {
             return Err(ModuleError::invalid_input(format!(
                 "GitHub issues can be {}, not `{}`",
@@ -283,7 +302,7 @@ impl IssueSourceProvider for GitHubIssues {
             )));
         };
         let repo = repo_of(project)?;
-        Connection::open(ctx, project)?.set_status(ctx, &repo, issue, parsed, cancel)
+        Connection::open(ctx, project)?.set_status(ctx, &repo, target.number, parsed, cancel)
     }
 }
 

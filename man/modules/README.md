@@ -1,6 +1,6 @@
 # Modules
 
-Modules extend Bruk. Its own agents (Claude, Codex and Antigravity), GitHub Issues and OpenRouter
+Modules extend Bruk. Its own agents (Claude, Codex and Antigravity), GitHub and OpenRouter
 are all modules, built into the app.
 
 - [Managing modules](managing.md): turning modules on and off in Settings › Modules, and what

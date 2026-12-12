@@ -366,7 +366,7 @@ impl ProjectWorkQueue {
 
         Self {
             project_name: "api-gateway".to_owned(),
-            tracker_name: "GitHub Issues".to_owned(),
+            tracker_name: "GitHub".to_owned(),
             repo_slug: slug.to_owned(),
             intakes: sample_intakes(),
             workflows: vec![
@@ -638,7 +638,7 @@ impl ProjectWorkQueue {
 
         Self {
             project_name: "marketing-site".to_owned(),
-            tracker_name: "GitHub Issues".to_owned(),
+            tracker_name: "GitHub".to_owned(),
             repo_slug: slug.to_owned(),
             intakes: sample_intakes(),
             workflows: vec![
@@ -841,7 +841,7 @@ impl ProjectWorkQueue {
 
         Self {
             project_name: project_name.to_owned(),
-            tracker_name: "GitHub Issues".to_owned(),
+            tracker_name: "GitHub".to_owned(),
             repo_slug: slug,
             intakes: sample_intakes(),
             workflows: vec![
@@ -918,7 +918,7 @@ impl ProjectWorkQueue {
     }
 
     /// Short tracker label for the sidebar badge: the issue source's name without a trailing
-    /// `Issues` (`GitHub` for GitHub Issues, `It's a Plan` for It's a Plan), or empty before
+    /// `Issues` (`Acme` for Acme Issues), or empty before
     /// any sync.
     pub fn tracker_short_label(&self) -> String {
         let name = self.tracker_name.trim();
@@ -2244,8 +2244,8 @@ mod tests {
     fn the_short_tracker_label_drops_a_trailing_issues() {
         let mut queue = ProjectWorkQueue::empty("app");
         assert_eq!(queue.tracker_short_label(), "");
-        queue.tracker_name = "GitHub Issues".to_owned();
-        assert_eq!(queue.tracker_short_label(), "GitHub");
+        queue.tracker_name = "Acme Issues".to_owned();
+        assert_eq!(queue.tracker_short_label(), "Acme");
         queue.tracker_name = "It's a Plan".to_owned();
         assert_eq!(queue.tracker_short_label(), "It's a Plan");
     }
@@ -2392,7 +2392,7 @@ mod tests {
     fn sample_api_gateway_matches_reference_mockup() {
         let queue = ProjectWorkQueue::for_project("api-gateway");
 
-        assert_eq!(queue.tracker_name, "GitHub Issues");
+        assert_eq!(queue.tracker_name, "GitHub");
         assert_eq!(queue.repo_slug, "acme/api-gateway");
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 3);
         assert_eq!(queue.stage_count(WorkQueueStage::InProgress), 2);
@@ -2665,7 +2665,7 @@ mod tests {
         queue.apply_issue_list(
             &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
             WorkKind::Issue,
-            "GitHub Issues",
+            "GitHub",
             &snapshot(first, true),
         );
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 2);
@@ -2674,7 +2674,7 @@ mod tests {
         let diff = queue.apply_issue_list(
             &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
             WorkKind::Issue,
-            "GitHub Issues",
+            "GitHub",
             &snapshot(vec![ready_issue(1, "alice", Some("MEMBER"))], false),
         );
         assert_eq!(diff.ready_count, 2);
@@ -2684,7 +2684,7 @@ mod tests {
         let diff = queue.apply_issue_list(
             &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
             WorkKind::Issue,
-            "GitHub Issues",
+            "GitHub",
             &snapshot(vec![ready_issue(1, "alice", Some("MEMBER"))], true),
         );
         assert_eq!(diff.ready_count, 2);
@@ -2703,7 +2703,7 @@ mod tests {
         queue.apply_issue_list(
             &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
             WorkKind::Issue,
-            "GitHub Issues",
+            "GitHub",
             &snapshot(
                 vec![
                     ready_issue(1, "alice", Some("MEMBER")),
@@ -2732,7 +2732,7 @@ mod tests {
         queue.apply_issue_list(
             &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
             WorkKind::Issue,
-            "GitHub Issues",
+            "GitHub",
             &snapshot(vec![unlabeled(3)], false),
         );
         assert_eq!(recorded(&queue), (vec![1, 2, 3, 4], vec![3, 4]));
@@ -2741,7 +2741,7 @@ mod tests {
         queue.apply_issue_list(
             &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
             WorkKind::Issue,
-            "GitHub Issues",
+            "GitHub",
             &snapshot(vec![unlabeled(3)], true),
         );
         assert!(queue.work_item(&sample_issue(2)).is_some());
@@ -3075,7 +3075,7 @@ mod tests {
     #[test]
     fn issues_from_untrusted_authors_wait_in_unmatched_unless_the_project_allows_anyone() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        // As GitHub Issues' descriptor names them.
+        // As GitHub's descriptor names them.
         queue
             .source_rules
             .entry(sample_issue(1).source_id)
@@ -3715,8 +3715,8 @@ mod tests {
             "Completed in It's a Plan · Jan 9"
         );
         assert_eq!(
-            completed_status_text("GitHub Issues", "2026-12-31"),
-            "Completed in GitHub Issues · Dec 31"
+            completed_status_text("GitHub", "2026-12-31"),
+            "Completed in GitHub · Dec 31"
         );
         for not_a_day in [
             "yesterday",

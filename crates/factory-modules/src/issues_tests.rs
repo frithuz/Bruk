@@ -765,8 +765,13 @@ fn the_built_in_github_module_loads_as_an_issue_source() {
     assert!(host.failures().is_empty(), "{:?}", host.failures());
     let github = host.issue_source("github").unwrap();
     assert_eq!(github.module_id, "bruk.github");
-    assert_eq!(github.descriptor.name, "GitHub Issues");
+    assert_eq!(github.descriptor.name, "GitHub");
     assert_eq!(github.qualifiers[&WorkKind::Issue].len(), 18);
+    assert!(
+        github.qualifiers[&WorkKind::PullRequest]
+            .iter()
+            .any(|q| q.id == "review-requested")
+    );
 }
 
 #[test]

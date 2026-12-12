@@ -2,7 +2,7 @@
 
 A project can take work from several issue trackers at once. Each source adds its work to the
 same Work Queue. Project Settings › Issues & intake lists the sources that enabled modules
-provide, including [GitHub Issues](#github-issues) and [It's a Plan](#its-a-plan). Each source
+provide, including [GitHub](#github) and [It's a Plan](#its-a-plan). Each source
 keeps its own settings for the project.
 
 The `agent-working` label and the *Comment on issue* and *Set issue status* workflow steps go
@@ -18,7 +18,7 @@ which workflow each one runs:
   where you can still queue it yourself. So does one whose author the source doesn't trust, while
   **Only queue issues from …** is on, as it is unless turned off. The switch, and why such an issue
   waits ("Opened by @bob, not one of the project's members and collaborators"), name those people
-  in the source's words: **members and collaborators** for GitHub Issues, and **trusted authors**
+  in the source's words: **members and collaborators** for GitHub, and **trusted authors**
   for It's a Plan, whose projects each choose who they are (see
   [Trusted authors](#trusted-authors)).
 - **Intake rules**, in order: an issue runs the workflow of the first rule it matches, else the
@@ -42,7 +42,7 @@ which workflow each one runs:
 - **Check for new issues every N minutes** (1 to 60, 5 unless changed) is how often Bruk syncs the
   project by itself (see [Syncing](#syncing)).
 - **Update the issue as work moves**: **Add the label agent-working while a run is active**, and,
-  with a GitHub Issues source, **Link the pull request so merging closes the issue**, which adds
+  with a GitHub source, **Link the pull request so merging closes the issue**, which adds
   "Closes #N" to the pull request a run opens. Only GitHub can close an issue from a pull request,
   so it isn't shown for other sources, and neither is the line saying so in an issue's inspector.
 
@@ -103,40 +103,50 @@ alone. Bruk skips archived projects and sources whose modules are off.
 
 ## Done
 
-The Work Queue's **Done** column holds the issues Bruk's runs finished, which **Re-queue Issue**
-sends back to Ready for agents, and, from a source that returns them (GitHub Issues doesn't),
-issues completed in the tracker, each saying so and on which day. How far back those go is up to
-the source. A completed issue is only shown: it's never queued or started, Run… doesn't offer it,
-intake rules don't route it, it isn't counted among the open issues, and its inspector names no
-workflow or rule. Re-queue Issue isn't offered for an issue the tracker completed, even one a run
-finished. Only those that pass the search filters show (and,
-with **Only queue issues from …** on, only those from someone the source trusts). An issue waiting in Ready for agents, Unmatched or Needs setup when the tracker completes
-it moves to Done. One in progress or waiting on you keeps its run.
+The Work Queue's **Done** column holds work Bruk's runs finished and work the tracker reports
+as complete. Each tracker decides how far back to look. Items completed in the tracker show
+their completion date and stay out of the open count, intake routing and **Run…**. They must
+pass the search filters and any trusted author check. **Re-queue Issue** is available for work
+a run finished while the item is still open in the tracker.
+
+When the tracker completes an item waiting in Ready for agents, Unmatched or Needs setup, it
+moves to Done. An item in progress or waiting on you keeps its run.
 
 When a list omits work Bruk knows about, Bruk checks each missing item individually, even
 outside the source's date range. If a check fails or the source can't find the item, it stays
 where it was and that sync won't start it. Bruk checks again on the next sync. A confirmed
 reopening sends the item back through intake.
 
-## GitHub Issues
+## GitHub
 
-The built-in GitHub Issues module (`bruk.github`) makes a repository's open issues a project's work.
-Its settings, per project under Project Settings › Issues & intake, are:
+The built-in GitHub module (`bruk.github`) brings issues and pull requests from one repository
+into the Work Queue. Each kind has its own intakes. Both use the same connection under
+**Project Settings › Issues & intake**.
 
-- **Repository**, filled in from the project's `origin`.
-- **Sign in with**: **GitHub CLI (gh)**, your own `gh`, found on your login shell's `PATH` and run
-  with its prompts off, or a **Personal access token** picked from the GitHub token
-  [credentials](secrets.md#credentials) in Settings › Secrets and sent to `api.github.com`, with no `gh` needed. The token needs read and
-  write access to the repository's issues.
+- **Repository** starts with the repository from the project's `origin`.
+- **Sign in with** lets you use **GitHub CLI (gh)** or a **Personal access token**. Bruk finds
+  `gh` on your login shell's `PATH` and runs it with prompts off. Choose a token from the GitHub
+  [credentials](secrets.md#credentials) in Settings › Secrets to connect directly to
+  `api.github.com` without `gh`. Give the token read access to **Issues**, **Pull requests** or
+  both, depending on what you sync. Give it write access for comments, labels and status changes.
+- **Days of completed work** controls how far back Bruk looks for closed issues and closed or
+  merged pull requests to show in [Done](#done). The default is 7 days and the maximum is 90.
+  Set it to 0 to skip discovery of completed work. Bruk still checks for closure of items it
+  already knows about.
 
-A sync lists the repository's open issues, oldest first, or searches them when the project has
-intake filters (GitHub's search applies every one, `involves:` and the like included), up to 1000,
-leaving out pull requests and other repositories' issues. An issue's author is trusted when GitHub
-says they're the repository's owner, a member of its organization or a collaborator.
+Bruk lists open work oldest first, up to 1,000 results per kind. Recent closures have a separate
+limit of 1,000 per kind. Bruk trusts authors GitHub identifies as the repository owner, a member
+of its organization or a collaborator.
 
-A project's GitHub repository and sign-in from before GitHub Issues was a module became the GitHub
-module's settings for it on the first launch after the change. Pull requests keep using them, under
-Project Settings › General › Pull requests.
+Both kinds support filters such as `label:`, `author:`, `involves:` and `commenter:`. Issues
+also support **Issue type**. For pull requests, use **Base branch** (`base:main`) for the target
+branch, **Head branch** (`head:docs`) for the source branch, **Draft** (`draft:false`) to skip
+drafts, **Review** (`review:approved`) for review status or **Review requested**
+(`review-requested:@me`) for a reviewer. GitHub checks these filters in search.
+
+Comments on pull requests appear in the conversation. Labels, including `agent-working`, work
+as they do on issues. **Set issue status** accepts `open` and `closed` for pull requests.
+Closing a pull request leaves it unmerged. Only issues also accept `not_planned`.
 
 ## It's a Plan
 
@@ -212,7 +222,7 @@ page, and **Only queue issues from trusted authors** holds everyone else's in Un
   GitLab, Gitea, Forgejo or Bitbucket, whoever opened them there.
 
 An issue is trusted when any choice that's on covers it, so the defaults trust the project's people
-and nobody else, as GitHub Issues does. Search filters (`author:`, `label:`, `state:` and the
+and nobody else, as GitHub does. Search filters (`author:`, `label:`, `state:` and the
 rest) narrow what's queued further.
 
 ### Comments, labels and status

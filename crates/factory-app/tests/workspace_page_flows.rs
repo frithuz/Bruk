@@ -780,7 +780,7 @@ fn demo_mode_sums_up_the_sample_project_on_its_workspace() {
     );
     assert!(
         app.screen()
-            .matches("id:workspace-queue-summary >> text:GitHub Issues \u{b7} acme/api-gateway")
+            .matches("id:workspace-queue-summary >> text:GitHub \u{b7} acme/api-gateway")
             .unwrap()
     );
     assert!(
@@ -828,7 +828,7 @@ fn demo_mode_sums_up_the_sample_project_on_its_workspace() {
     app.press("id:sidebar-project-1").unwrap();
     app.wait_for("id:workspace-open-work-queue").unwrap();
     app.press("id:workspace-open-work-queue").unwrap();
-    app.wait_for("api-gateway \u{b7} GitHub Issues \u{b7} acme/api-gateway")
+    app.wait_for("api-gateway \u{b7} GitHub \u{b7} acme/api-gateway")
         .unwrap();
 }
 
@@ -879,7 +879,7 @@ fn projects_open_on_the_workspace_and_preferences_offer_it_as_the_landing_view()
     );
     assert!(!app.screen().matches("Run inspector").unwrap());
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("api-gateway · GitHub Issues · acme/api-gateway")
+    app.wait_for("api-gateway · GitHub · acme/api-gateway")
         .unwrap();
     app.press_key("mod+y").unwrap();
     app.wait_for("id:runs-empty").unwrap();

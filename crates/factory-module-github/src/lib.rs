@@ -1,13 +1,14 @@
-//! Bruk's GitHub Issues module (`bruk.github`, issue source `github`).
+//! Bruk's GitHub module (`bruk.github`, issue source `github`).
 //!
-//! A project that takes its work from GitHub Issues names a repository on its settings page
+//! A project that takes its work from GitHub names a repository on its settings page
 //! (Project Settings › Issues & intake), filled in from the project's `origin` remote, and signs
 //! in one of two ways:
 //!
 //! - **GitHub CLI**: the module runs the user's own `gh`, found on the login shell's `PATH`, with
 //!   its prompts and verbose output off (`GH_PROMPT_DISABLED`, no `GH_DEBUG`). It reads issues
 //!   with `gh api` and changes them with `gh issue edit`, `gh issue comment`, `gh issue close`
-//!   and `gh issue reopen`. Bruk never sees the token `gh` uses.
+//!   and `gh issue reopen`. Pull requests share issue comments and labels, with `gh pr close`
+//!   and `gh pr reopen` for status. Bruk never sees the token `gh` uses.
 //! - **Personal access token**: a token picked from Bruk's secrets (a secret picker field), sent
 //!   to `api.github.com` over the host's HTTPS. `gh` isn't needed.
 //!
@@ -41,7 +42,7 @@ use factory_module_api::{
 
 pub use qualifiers::{filter_qualifiers, search_query};
 pub use repo::{normalize_repo_slug, parse_repo_slug};
-pub use source::GitHubIssues;
+pub use source::GitHubSource;
 
 /// The module's id, which names its settings and log category.
 pub const MODULE_ID: &str = "bruk.github";
@@ -82,13 +83,13 @@ pub mod settings {
 
 /// The GitHub module.
 pub struct GitHubModule {
-    source: Arc<GitHubIssues>,
+    source: Arc<GitHubSource>,
 }
 
 impl GitHubModule {
     pub fn new() -> Self {
         Self {
-            source: Arc::new(GitHubIssues::new()),
+            source: Arc::new(GitHubSource::new()),
         }
     }
 }
@@ -107,7 +108,7 @@ impl Module for GitHubModule {
             env!("CARGO_PKG_VERSION"),
         )
         .with_description(
-            "Issues from a GitHub repository as a project's work, with comments, labels and status, through your GitHub CLI sign-in or a personal access token.",
+            "Issues and pull requests from a GitHub repository as a project's work, with comments, labels and status, through your GitHub CLI sign-in or a personal access token.",
         )
         .with_capability(Capability::process_with_login_shell_path())
         .with_capability(Capability::network([API_HOST]))

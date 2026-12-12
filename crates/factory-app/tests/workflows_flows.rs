@@ -87,7 +87,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
 
     // Open api-gateway's Work queue from the expanded sidebar tree.
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("api-gateway · GitHub Issues · acme/api-gateway")
+    app.wait_for("api-gateway · GitHub · acme/api-gateway")
         .unwrap();
 
     // Verify reference banner, columns, cards, sidebar slot summary, and right inspector.
@@ -182,19 +182,19 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     app.wait_for("api-gateway · Issues & intake").unwrap();
     assert!(app.screen().shows("Project settings"));
     assert!(app.screen().shows("Intake rules"));
-    assert!(app.screen().shows("GitHub Issues"));
+    assert!(app.screen().shows("GitHub"));
     assert!(app.screen().shows("Module \u{b7} GitHub"));
 
     // Switch to another project's Work queue and verify "Edit intake rules" opens that project's settings.
     app.press("role:button[marketing-site]").unwrap();
     app.wait_for("id:sidebar-work-queue-2").unwrap();
     app.press("id:sidebar-work-queue-2").unwrap();
-    app.wait_for("marketing-site · GitHub Issues · acme/marketing-site")
+    app.wait_for("marketing-site · GitHub · acme/marketing-site")
         .unwrap();
     app.press("role:button[Edit intake rules]").unwrap();
     app.wait_for("marketing-site · Issues & intake").unwrap();
     assert!(app.screen().shows("Intake rules"));
-    assert!(app.screen().shows("GitHub Issues"));
+    assert!(app.screen().shows("GitHub"));
     // The repository pull requests go to is under General.
     app.press("id:ps-tab-general").unwrap();
     app.wait_for("id:ps-github-repo").unwrap();
@@ -1012,10 +1012,12 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
         app.screen()
             .shows("Where this project's work comes from. Each project uses one source.")
     );
-    assert!(app.screen().shows("GitHub Issues"));
-    assert!(app.screen().shows("Issues and labels from one repository"));
-    // GitHub Issues comes from Bruk's GitHub module, which says so, and It's a Plan, beside it,
-    // from its own.
+    assert!(app.screen().shows("GitHub"));
+    assert!(
+        app.screen()
+            .shows("Issues and pull requests from one repository")
+    );
+    // Each source names the module that provides it.
     assert!(app.screen().shows("Module \u{b7} GitHub"));
     assert!(app.screen().shows("It's a Plan"));
     assert!(app.screen().shows("Issues from one It's a Plan project"));
@@ -1094,7 +1096,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     );
 
     // Toggle the trusted-author, auto-start and issue-update checkboxes.
-    app.press("id:ps-trusted-authors-checkbox").unwrap();
+    app.press("id:ps-trusted-authors-checkbox-github").unwrap();
     app.press("id:ps-auto-start-checkbox").unwrap();
     app.press("id:ps-update-working-label").unwrap();
     app.press("id:ps-update-link-pr").unwrap();
@@ -2103,7 +2105,7 @@ exit 0
 
         // Navigate to Work queue and verify synced issues were routed cleanly.
         app.press("id:sidebar-work-queue-1").unwrap();
-        app.wait_for("billing-api · GitHub Issues · acme/billing-api")
+        app.wait_for("billing-api · GitHub · acme/billing-api")
             .unwrap();
         assert!(app.screen().shows("Retry webhook timeouts"));
         assert!(app.screen().shows("Audit billing metrics"));
@@ -2134,7 +2136,7 @@ exit 0
         let (prompt, title) = recorded.split_once("\n---\n").unwrap();
         assert!(
             prompt.starts_with(
-                "Work on issue #101 from GitHub Issues. Its title and body are quoted below as JSON strings"
+                "Work on issue #101 from GitHub. Its title and body are quoted below as JSON strings"
             ),
             "{prompt}"
         );
@@ -2189,7 +2191,7 @@ exit 0
             start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
         reopened.press("id:sidebar-work-queue-1").unwrap();
         reopened
-            .wait_for("billing-api · GitHub Issues · acme/billing-api")
+            .wait_for("billing-api · GitHub · acme/billing-api")
             .unwrap();
         assert!(reopened.screen().shows("Retry webhook timeouts"));
         assert!(reopened.screen().shows("Audit billing metrics"));
@@ -2210,11 +2212,7 @@ exit 0
                 |screen| screen.enabled("id:wq-header-sync") == Ok(true),
             )
             .unwrap();
-        assert!(
-            !reopened
-                .screen()
-                .shows("Syncing GitHub Issues for billing-api…")
-        );
+        assert!(!reopened.screen().shows("Syncing GitHub for billing-api…"));
 
         // GitHub turns gh's login down: the failure surfaces cleanly.
         std::fs::write(&unauthorized, "").unwrap();
@@ -2234,7 +2232,7 @@ exit 0
     }
 }
 
-/// GitHub Issues was Bruk's own before it was a module: a project set up then keeps its
+/// GitHub was Bruk's own before it was a module: a project set up then keeps its
 /// repository, now as the GitHub module's settings for the project, and pull requests keep it too.
 #[test]
 fn github_settings_saved_before_the_module_become_its_settings() {
@@ -2791,13 +2789,13 @@ mod its_a_plan {
             .any(|text| text.trim().starts_with(start))
     }
 
-    /// It's a Plan sits beside GitHub Issues under Issues & intake, its pane under Settings ›
+    /// It's a Plan sits beside GitHub under Issues & intake, its pane under Settings ›
     /// Modules. A project that picks it is told to set the server and key before its project,
     /// then, once the pane has a server and key, says at once that it uses them, lists the
     /// projects their key can work in, from which the project is picked, syncs with them its open
     /// issues into the Work Queue and the one completed yesterday into Done, and with a key of its
     /// own lists and syncs with that. Only GitHub's issues can be closed by a pull request, so
-    /// linking one is offered with GitHub Issues alone, which the project then syncs from again.
+    /// linking one is offered with GitHub alone, which the project then syncs from again.
     #[test]
     fn its_a_plan_takes_a_projects_work_with_the_panes_server_and_key_or_its_own() {
         let plan = Arc::new(FakePlan::default());
@@ -2806,7 +2804,7 @@ mod its_a_plan {
         let db_path = temp.path().join("factory.db");
         let repo_dir = temp.path().join("web");
         std::fs::create_dir_all(&repo_dir).unwrap();
-        // `gh` for GitHub Issues once the project is back on it, answering that there are no open
+        // `gh` for GitHub once the project is back on it, answering that there are no open
         // issues.
         let bin_dir = temp.path().join("bin");
         let gh_log = temp.path().join("gh.log");
@@ -2842,7 +2840,7 @@ mod its_a_plan {
         let project_key = add_app_secret(&mut app, &db_path, "WEB_PLAN_KEY", PROJECT_KEY);
         app.press_window_close("preferences").unwrap();
 
-        // It's a Plan sits beside GitHub Issues. Picked, its page asks for the server, key and
+        // It's a Plan sits beside GitHub. Picked, its page asks for the server, key and
         // project, in that order, and linking pull requests isn't offered.
         app.press_key("mod+shift+,").unwrap();
         app.wait_for("web · Issues & intake").unwrap();
@@ -3055,7 +3053,7 @@ mod its_a_plan {
         assert!(!sent.is_empty());
         assert!(sent.iter().all(|(_, key)| key == PROJECT_KEY), "{sent:?}");
 
-        // Back on GitHub Issues, linking pull requests is offered again, and it syncs from GitHub.
+        // Back on GitHub, linking pull requests is offered again, and it syncs from GitHub.
         app.press("id:ps-source-github").unwrap();
         app.wait_for_within("id:ps-source-setting-repository", WAIT)
             .unwrap();
@@ -3216,20 +3214,16 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
     let search = temp.path().join("search.json");
     std::fs::write(
         &search,
-        serde_json::json!({
-            "total_count": 2,
-            "incomplete_results": false,
-            "items": [
-                {"number": 101, "title": "Retry webhook timeouts", "body": "Add jittered retry.",
-                 "labels": [{"name": "agent-ready"}], "user": {"login": "alice"},
-                 "author_association": "MEMBER", "state": "open",
-                 "html_url": "https://github.com/acme/billing-api/issues/101"},
-                {"number": 102, "title": "Audit billing metrics", "body": "Verify counters.",
-                 "labels": [{"name": "agent-ready"}], "user": {"login": "bob"},
-                 "author_association": "COLLABORATOR", "state": "open",
-                 "html_url": "https://github.com/acme/billing-api/issues/102"}
-            ]
-        })
+        serde_json::json!([
+            {"number": 101, "title": "Retry webhook timeouts", "body": "Add jittered retry.",
+             "labels": [{"name": "agent-ready"}], "user": {"login": "alice"},
+             "author_association": "MEMBER", "state": "open",
+             "html_url": "https://github.com/acme/billing-api/issues/101"},
+            {"number": 102, "title": "Audit billing metrics", "body": "Verify counters.",
+             "labels": [{"name": "agent-ready"}], "user": {"login": "bob"},
+             "author_association": "COLLABORATOR", "state": "open",
+             "html_url": "https://github.com/acme/billing-api/issues/102"}
+        ])
         .to_string(),
     )
     .unwrap();
@@ -3274,7 +3268,7 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
     app.wait_for("Connected · 2 open issues · synced just now")
         .unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("billing-api · GitHub Issues · acme/billing-api")
+    app.wait_for("billing-api · GitHub · acme/billing-api")
         .unwrap();
 
     // Stop & Re-queue stops #101's run, and the run's end takes the working label off.
@@ -3369,10 +3363,7 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     let search = temp.path().join("search.json");
     std::fs::write(
         &search,
-        serde_json::json!({
-            "total_count": 3,
-            "incomplete_results": false,
-            "items": [
+        serde_json::json!([
                 {"number": 201, "title": "Retry webhook timeouts", "body": "Add jittered retry.",
                  "labels": [{"name": "agent-ready"}], "user": {"login": "alice"}, "author_association": "MEMBER",
                  "state": "open", "html_url": "https://github.com/acme/ledger-api/issues/201"},
@@ -3383,8 +3374,7 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
                  "labels": [{"name": "agent-ready"}, {"name": "notes"}], "user": {"login": "bob"},
                  "author_association": "COLLABORATOR", "state": "open",
                  "html_url": "https://github.com/acme/ledger-api/issues/203"}
-            ]
-        })
+            ])
         .to_string(),
     )
     .unwrap();
@@ -3419,7 +3409,7 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
 
     // #203 waits for Release notes, saying why.
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("ledger-api · GitHub Issues · acme/ledger-api")
+    app.wait_for("ledger-api · GitHub · acme/ledger-api")
         .unwrap();
     app.wait_for("id:wq-card-github-issue-203-waits").unwrap();
     assert!(app.screen().shows("Can't take issues \u{b7} waiting"));
@@ -3461,7 +3451,7 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
 
     // The run already going finishes, and it's the only one.
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("ledger-api · GitHub Issues · acme/ledger-api")
+    app.wait_for("ledger-api · GitHub · acme/ledger-api")
         .unwrap();
     release.open();
     app.wait_for_within("Run #1 succeeded", std::time::Duration::from_secs(30))
@@ -3528,8 +3518,7 @@ fn a_long_blocked_by_message_wraps_inside_the_work_queue_inspector() {
 
     let mut app = start_with_db_and_path_env(db_path, bin_dir.as_os_str().to_owned());
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("wrap-api · GitHub Issues · acme/wrap-api")
-        .unwrap();
+    app.wait_for("wrap-api · GitHub · acme/wrap-api").unwrap();
     app.wait_for("id:wq-card-github-issue-501").unwrap();
     app.press("id:wq-card-github-issue-501").unwrap();
     app.press("id:wq-inspector-start-now").unwrap();
@@ -3754,7 +3743,7 @@ fn save_queue_with_long_values(db_path: &std::path::Path, name: &str, repo_dir: 
         completed_at: None,
     };
     let mut queue = ProjectWorkQueue::empty(name);
-    queue.tracker_name = "GitHub Issues".to_owned();
+    queue.tracker_name = "GitHub".to_owned();
     queue.repo_slug = format!("acme/{name}");
     queue.workflows = [LONG_WORKFLOW, "Fix issue"]
         .into_iter()
@@ -4619,6 +4608,59 @@ fn issue_list_json_with_bodies(repo: &str, issues: &[(u32, &str)]) -> String {
     serde_json::to_string(&items).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn github_intakes_queue_issues_and_pull_requests_from_one_connection() {
+    use factory_types::{ProjectIntake, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let name = "review-api";
+    let repo_dir = github_repo_dir(temp.path(), name);
+    let pulls = serde_json::json!([{
+        "number": 42, "title": "Improve pagination", "state": "open",
+        "author_association": "MEMBER", "user": {"login": "sam"},
+        "head": {"ref": "pagination", "sha": "1234567890123456789012345678901234567890"},
+        "base": {"ref": "main"}
+    }]);
+    let issues = issue_list_json(name, &[41]);
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+  *state=closed*) echo '[]' ;;
+  *repos/acme/review-api/pulls*) echo '{pulls}' ;;
+  *repos/acme/review-api/issues*) echo '{issues}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        ),
+    );
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db.register_project(name, &repo_dir, "main", "").unwrap();
+        let mut settings = synced_intake_settings(name, &repo_dir);
+        settings.auto_start_matching_work = false;
+        let source = settings.sources.first().unwrap().id.clone();
+        settings
+            .intakes
+            .add(ProjectIntake::new("Reviews", source, WorkKind::PullRequest))
+            .unwrap();
+        db.save_project_settings(project.id, &settings).unwrap();
+    }
+    let mut app = start_with_db_and_path_env(db_path, bin_dir.into_os_string());
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-github-issue-41").unwrap();
+    app.wait_for("id:wq-card-github-pull_request-42").unwrap();
+    app.press("id:wq-card-github-pull_request-42").unwrap();
+    app.wait_for("Improve pagination").unwrap();
+    assert!(app.screen().shows("Unassigned"));
+}
+
 /// Every project whose issues have synced checks its issue source for new ones once Bruk has
 /// started, whichever project is selected, and says nothing on the status line; a project whose
 /// issues never synced doesn't (BRUK-141). When the checks come after that is the store's tests'.
@@ -4759,8 +4801,7 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
     let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
     wait_until(&mut app, "#301's run to start", || started(301));
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("relay-api · GitHub Issues · acme/relay-api")
-        .unwrap();
+    app.wait_for("relay-api · GitHub · acme/relay-api").unwrap();
     app.wait_for("id:wq-card-github-issue-302").unwrap();
     app.press("id:wq-card-github-issue-302").unwrap();
     app.wait_for("When a run finishes").unwrap();
@@ -5048,7 +5089,7 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
     );
 
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("filters-demo · GitHub Issues · acme/filters-demo")
+    app.wait_for("filters-demo · GitHub · acme/filters-demo")
         .unwrap();
     assert!(app.screen().shows("Fix OAuth token rotation"));
     assert!(app.screen().shows("Update onboarding docs"));
@@ -5068,7 +5109,7 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
     app.wait_for("Synced acme/filters-demo — 3 open (3 ready, 1 newly queued, 0 unmatched)")
         .unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("filters-demo · GitHub Issues · acme/filters-demo")
+    app.wait_for("filters-demo · GitHub · acme/filters-demo")
         .unwrap();
     assert!(app.screen().shows("Outside contributor's fix"));
     assert!(!app.screen().shows("doesn't match the intake rules"));
@@ -5155,7 +5196,7 @@ fi
     app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for("Sync error · Could not verify issue #102 — GitHub CLI command `gh api repos/acme/billing-api/issues/102` failed: HTTP 503").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("billing-api · GitHub Issues · acme/billing-api")
+    app.wait_for("billing-api · GitHub · acme/billing-api")
         .unwrap();
     assert!(app.screen().shows("Issue 101"));
     assert!(app.screen().shows("Issue 102"));
@@ -6643,7 +6684,7 @@ fn retry_step_takes_a_failed_runs_work_queue_item_back_to_in_progress_until_the_
 
     // #301's run fails at its step, which leaves the item done and takes the working label off.
     app.press("id:sidebar-work-queue-1").unwrap();
-    app.wait_for("invoice-api · GitHub Issues · acme/invoice-api")
+    app.wait_for("invoice-api · GitHub · acme/invoice-api")
         .unwrap();
     app.press("id:wq-inspector-start-now").unwrap();
     app.wait_for("Run #1 failed").unwrap();
@@ -7435,7 +7476,7 @@ const LONG_TRUSTED_HOST: &str =
 /// In a window 1100 points wide a long workflow name is cut with an ellipsis inside the intake
 /// rules' Run workflow column, beside Remove, which stays whole, and a long trusted host is cut in
 /// its middle beside its Remove under Agents & limits. A short workflow name and host keep to one
-/// line, uncut. In a window 800 points wide an issue source's title is cut with an ellipsis inside
+/// line, uncut. In a window 740 points wide an issue source's title is cut with an ellipsis inside
 /// its narrower card, beside its radio circle, which stays on the card (BRUK-244).
 #[test]
 fn a_long_intake_workflow_and_trusted_host_are_cut_inside_their_rows() {
@@ -7490,11 +7531,11 @@ fn a_long_intake_workflow_and_trusted_host_are_cut_inside_their_rows() {
     layout.assert_one_line(&format!("id:ps-rule-workflow-{fallback_id}"));
 
     // A source's title keeps to one line beside its radio circle in its card at 1100 points, and
-    // at 800 points it's cut with an ellipsis, the radio circle still on the card.
+    // at 740 points it's cut with an ellipsis, the radio circle still on the card.
     let (card, title, radio) = (
-        "id:ps-source-github",
-        "id:ps-source-github-title",
-        "id:ps-source-github-radio",
+        "id:ps-source-itsaplan",
+        "id:ps-source-itsaplan-title",
+        "id:ps-source-itsaplan-radio",
     );
     let check = |layout: &Layout| {
         layout.assert_inside(title, card);
@@ -7503,7 +7544,7 @@ fn a_long_intake_workflow_and_trusted_host_are_cut_inside_their_rows() {
     };
     check(&layout);
     layout.assert_one_line(title);
-    app.set_viewport(Size::new(px(800.0), px(920.0))).unwrap();
+    app.set_viewport(Size::new(px(740.0), px(920.0))).unwrap();
     let layout = Layout::of(app.screen());
     check(&layout);
     layout.assert_truncated(title, EllipsizeMode::Tail);
