@@ -58,9 +58,13 @@ impl SourceSettings {
     }
 
     pub fn apply_sync_success(&mut self, kind: WorkKind, count: u32, synced_at: i64) {
+        self.open_counts.insert(kind, count);
+        self.apply_verification_success(synced_at);
+    }
+
+    pub fn apply_verification_success(&mut self, synced_at: i64) {
         self.connected = true;
         self.last_error = None;
-        self.open_counts.insert(kind, count);
         self.last_synced_at = Some(synced_at);
         self.last_synced_label = format_synced_relative(synced_at, current_unix_seconds());
     }

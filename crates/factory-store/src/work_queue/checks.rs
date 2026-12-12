@@ -99,7 +99,9 @@ fn scheduled_sources<'a>(
         .sources
         .iter()
         .filter(move |source| {
-            checking && source.settings.last_synced_at.is_some() && super::source_available(source)
+            checking
+                && source.settings.last_synced_at.is_some()
+                && super::source_available(settings, source)
         })
         .map(|source| SyncKey::new(&settings.project_name, &source.id))
 }

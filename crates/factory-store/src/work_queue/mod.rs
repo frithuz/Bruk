@@ -182,7 +182,7 @@ pub fn all_issue_sources_syncing() -> bool {
     let mut enabled = settings
         .sources
         .iter()
-        .filter(|source| source_available(source));
+        .filter(|source| source_available(&settings, source));
     queues().with(|queues| {
         let mut busy = enabled.by_ref().map(|source| {
             queues
@@ -193,11 +193,18 @@ pub fn all_issue_sources_syncing() -> bool {
     })
 }
 
-pub(crate) fn source_available(source: &factory_config::ProjectSource) -> bool {
-    crate::issue_sources::issue_source_unavailable(&factory_types::IssueSourceKind::Module(
-        source.module_source_id.clone(),
-    ))
-    .is_none()
+pub(crate) fn source_available(
+    settings: &ProjectSettings,
+    source: &factory_config::ProjectSource,
+) -> bool {
+    settings
+        .intakes
+        .iter()
+        .any(|row| row.enabled && row.source_id == source.id)
+        && crate::issue_sources::issue_source_unavailable(&factory_types::IssueSourceKind::Module(
+            source.module_source_id.clone(),
+        ))
+        .is_none()
 }
 
 pub fn project_issue_source_syncing(id: &factory_types::ProjectSourceId) -> bool {

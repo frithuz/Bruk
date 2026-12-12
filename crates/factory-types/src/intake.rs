@@ -111,6 +111,12 @@ impl ProjectIntakes {
         self.iter().find(|row| row.id == id)
     }
 
+    /// A source without an enabled intake can still be tested in settings.
+    pub fn discovers(&self, source: &ProjectSourceId, kind: WorkKind) -> bool {
+        self.iter()
+            .any(|row| row.enabled && &row.source_id == source && row.kind == kind)
+    }
+
     /// Only filters shared by every eligible intake may narrow a single listing.
     pub fn listing_filters(
         &self,

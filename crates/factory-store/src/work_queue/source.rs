@@ -1,10 +1,13 @@
-//! Bringing a project's issues into its work queue from its issue source (`issues.backend`), and
+//! Discovering work for each project source and enabled intake kind, and
 //! the label that marks an issue an agent is working on.
 
 use factory_github::AGENT_WORKING_LABEL;
-use factory_module_api::{CancelToken, issues::IssueFilterClause};
+use factory_module_api::{
+    CancelToken,
+    issues::{IssueFilterClause, IssueList},
+};
 use factory_modules::{HOST_START_LIMIT, HostError, ModuleHostSlot};
-use factory_types::{ProjectSourceId, WorkKey, current_unix_seconds};
+use factory_types::{ProjectSourceId, WorkKey, WorkKind, current_unix_seconds};
 use nsh_core::prelude::*;
 
 use crate::events::{AppEvent, publish};
@@ -193,18 +196,24 @@ fn prepare_project_sync(project_name: &str) -> Vec<SyncJob> {
     let mut targets = settings
         .sources
         .iter()
-        .filter(|source| demo || super::source_available(source))
+        .filter(|source| demo || super::source_available(&settings, source))
         .peekable();
     if targets.peek().is_none() {
-        let message = settings
-            .sources
-            .first()
-            .and_then(|source| {
-                issue_source_unavailable(&factory_types::IssueSourceKind::Module(
-                    source.module_source_id.clone(),
-                ))
-            })
-            .unwrap_or_else(|| "Configure a source before syncing.".to_owned());
+        let message = if !settings.intakes.iter().any(|row| row.enabled)
+            && settings.sources.first().is_some()
+        {
+            "Enable an intake before syncing.".to_owned()
+        } else {
+            settings
+                .sources
+                .first()
+                .and_then(|source| {
+                    issue_source_unavailable(&factory_types::IssueSourceKind::Module(
+                        source.module_source_id.clone(),
+                    ))
+                })
+                .unwrap_or_else(|| "Configure a source before syncing.".to_owned())
+        };
         shell().update(|shell| shell.status_message = Some(message));
         return Vec::new();
     }
@@ -228,7 +237,26 @@ struct SyncJob {
     /// The module the source comes from, whose pane can hold settings the source uses.
     module: Option<String>,
     project: factory_module_api::issues::IssueProject,
+    listings: Vec<Listing>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Listing {
+    kind: WorkKind,
     filters: Vec<IssueFilterClause>,
+}
+
+impl Listing {
+    fn for_source(intakes: &factory_types::ProjectIntakes, source: &ProjectSourceId) -> Vec<Self> {
+        [WorkKind::Issue, WorkKind::PullRequest]
+            .into_iter()
+            .filter(|&kind| intakes.discovers(source, kind))
+            .map(|kind| Self {
+                kind,
+                filters: intakes.listing_filters(source, kind),
+            })
+            .collect()
+    }
 }
 
 /// Reserve this source on the UI thread before starting its worker.
@@ -310,7 +338,10 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                             fail(shell, settings_state, "Configure a source before syncing.".to_owned());
                             return;
                         };
-                        let source_id = connection.id.clone();
+                        let listings = Listing::for_source(&settings.intakes, &connection.id);
+                        if listings.is_empty() && !from_settings {
+                            return;
+                        }
                         let source = connection.module_source_id.clone();
                         let module_source = factory_types::IssueSourceKind::Module(source.clone());
                         if let Some(why) = issue_source_unavailable(&module_source) {
@@ -346,7 +377,7 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                         }
 
                         background_job = Some(SyncJob {
-                            filters: settings.intakes.listing_filters(&source_id, factory_types::WorkKind::Issue),
+                            listings,
                             key: key.clone(),
                             kind,
                             source,
@@ -363,6 +394,83 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
     background_job
 }
 
+type ListingResult = (Listing, Result<IssueList, String>);
+
+/// Keep successful lists even if another kind failed. A disabled intake or a
+/// changed search makes only that pair's in-flight response obsolete.
+fn apply_listings<'a>(
+    results: Result<Vec<ListingResult>, String>,
+    settings: &mut factory_config::ProjectSettings,
+    source_id: &ProjectSourceId,
+    source_name: &str,
+    queue: impl FnOnce() -> &'a mut factory_github::ProjectWorkQueue,
+) -> Option<(bool, Result<String, String>)> {
+    let current = Listing::for_source(&settings.intakes, source_id);
+    let mut errors = Vec::new();
+    let mut summaries = Vec::new();
+
+    let now = current_unix_seconds();
+    match results {
+        Err(message) => errors.push(message),
+        Ok(results) if results.is_empty() => {
+            settings
+                .sources
+                .settings_mut(source_id)?
+                .apply_verification_success(now);
+            return Some((false, Ok(format!("Verified {source_name}"))));
+        }
+        Ok(results) => {
+            let mut lists = Vec::new();
+            for (listing, result) in results {
+                if current.contains(&listing) {
+                    match result {
+                        Ok(list) => lists.push((listing.kind, list)),
+                        Err(message) => errors.push(message),
+                    }
+                }
+            }
+            if !lists.is_empty() {
+                let queue = queue();
+                apply_project_settings_to_queue(settings, queue);
+                for (kind, list) in lists {
+                    let diff = queue.apply_issue_list(source_id, kind, source_name, &list);
+                    settings
+                        .sources
+                        .settings_mut(source_id)?
+                        .apply_sync_success(kind, diff.total_open as u32, now);
+                    summaries.push(sync_summary(&list, &diff));
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        let message = errors.join(" · ");
+        settings
+            .sources
+            .settings_mut(source_id)?
+            .apply_sync_error(&message);
+        return Some((!summaries.is_empty(), Err(message)));
+    }
+    (!summaries.is_empty()).then(|| (true, Ok(summaries.join(" · "))))
+}
+
+fn sync_summary(list: &IssueList, diff: &factory_github::work_queue::IntakeDiff) -> String {
+    let partial = if list.complete {
+        ""
+    } else {
+        " · only part of the list was read, so nothing left Ready for agents"
+    };
+    let newly = if diff.newly_queued.is_empty() {
+        String::new()
+    } else {
+        format!("{} newly queued, ", diff.newly_queued.len())
+    };
+    format!(
+        "Synced {} — {} open ({} ready, {newly}{} unmatched){partial}",
+        list.source_label, diff.total_open, diff.ready_count, diff.unmatched_count
+    )
+}
+
 fn launch_sync(job: SyncJob) {
     let SyncJob {
         key,
@@ -371,7 +479,7 @@ fn launch_sync(job: SyncJob) {
         source_name,
         module,
         project,
-        filters,
+        listings,
     } = job;
     let project_name = key.project.clone();
     let source_id = key.source.clone();
@@ -381,7 +489,6 @@ fn launch_sync(job: SyncJob) {
         target: "bruk::work_queue",
         "work_queue.sync.start project={project_name:?} source={source} kind={kind:?}"
     );
-    let listing_filters = filters.clone();
     let saves_key = (project_name.clone(), source.clone());
     let saves = crate::issue_sources::source_saves();
     let pane_saves = crate::module_pages::pane_saves();
@@ -398,11 +505,31 @@ fn launch_sync(job: SyncJob) {
             let source = saves_key.1;
             with_host(&slot, |host| {
                 let cancel = CancelToken::new();
-                if from_settings {
-                    host.test_and_sync_issues(&source, &project, &filters, &cancel)
-                } else {
-                    host.list_issues(&source, &project, &filters, &cancel)
+                let fetch = |kind, filters: &[IssueFilterClause]| match kind {
+                    WorkKind::Issue if from_settings => {
+                        host.test_and_sync_issues(&source, &project, filters, &cancel)
+                    }
+                    WorkKind::Issue => host.list_issues(&source, &project, filters, &cancel),
+                    WorkKind::PullRequest => {
+                        host.list_pull_requests(&source, &project, filters, &cancel)
+                    }
+                };
+                // A requested listing already tests the connection. With no
+                // intakes, verify a supported kind and discard the returned list.
+                if from_settings && listings.is_empty() {
+                    let kind = host
+                        .issue_source(&source)
+                        .and_then(|info| info.descriptor.work_kinds.first().copied())
+                        .unwrap_or(WorkKind::Issue);
+                    fetch(kind, &[])?;
                 }
+                Ok(listings
+                    .into_iter()
+                    .map(|listing| {
+                        let result = fetch(listing.kind, &listing.filters);
+                        (listing, result.map_err(|err| host_error(&err)))
+                    })
+                    .collect::<Vec<_>>())
             })
         },
         move |result| {
@@ -425,113 +552,43 @@ fn launch_sync(job: SyncJob) {
                                 if !settings.sources.get(&source_id).is_some_and(|s| s.module_source_id == source) {
                                     return;
                                 }
-                                // A listing narrowed by old filters cannot prove a new server-only
-                                // condition or retire work outside the old search.
-                                if settings.intakes.listing_filters(&source_id, factory_types::WorkKind::Issue) != listing_filters {
-                                    return;
-                                }
-                                let Some(connection) = settings.sources.settings_mut(&source_id) else {
+                                let Some((updated, result)) = apply_listings(
+                                    result,
+                                    settings,
+                                    &source_id,
+                                    &source_name,
+                                    || queues.ensure_queue_mut(core, &project_name),
+                                ) else {
                                     return;
                                 };
+                                if updated {
+                                    if settings.auto_start_matching_work && !settings.archived {
+                                        let settings = settings.clone();
+                                        let queue = queues.ensure_queue_mut(core, &project_name);
+                                        let held = workflows().with_untracked(|workflows| {
+                                            waiting_queue_workflows(core, settings_state, workflows, queue)
+                                        });
+                                        auto_started_issues = take_matching_work(queue, &settings, &held, None);
+                                    }
+                                    if core.selected_project_name() == project_name {
+                                        queues.sync_selected_issue_for_active_project(core);
+                                    }
+                                    queues.persist_work_queue_by_name(core, &project_name);
+                                }
                                 match result {
-                                    Ok(list) => {
-                                        // Issues the tracker completed show in Done, not as open.
-                                        let open_count = list
-                                            .issues
-                                            .iter()
-                                            .filter(|issue| !issue.is_completed())
-                                            .count()
-                                            as u32;
-                                        connection.apply_sync_success(
-                                            factory_types::WorkKind::Issue,
-                                            open_count,
-                                            current_unix_seconds(),
-                                        );
-                                        let settings_snapshot =
-                                            settings_state.project_settings.get(&project_name).cloned();
-                                        let diff = {
-                                            let queue = queues.ensure_queue_mut(core, &project_name);
-                                            if let Some(ref settings) = settings_snapshot {
-                                                apply_project_settings_to_queue(settings, queue);
-                                            }
-                                            let diff = queue.apply_issue_list(&source_id, factory_types::WorkKind::Issue, &source_name, &list);
-                                            if let Some(ref settings) = settings_snapshot
-                                                && settings.auto_start_matching_work
-                                                && !settings.archived
-                                            {
-                                                // Issues whose workflow is switched off, can't
-                                                // take issues or is held back (BRUK-106) wait in
-                                                // Ready for agents until it can run them.
-                                                let held = workflows().with_untracked(|workflows| {
-                                                    waiting_queue_workflows(
-                                                        core,
-                                                        settings_state,
-                                                        workflows,
-                                                        queue,
-                                                    )
-                                                });
-                                                if !held.is_empty() {
-                                                    log::info!(
-                                                        target: "bruk::work_queue",
-                                                        "work_queue.sync.waiting project={project_name:?} workflows={:?}",
-                                                        held.keys().collect::<Vec<_>>()
-                                                    );
-                                                }
-                                                auto_started_issues =
-                                                    take_matching_work(queue, settings, &held, None);
-                                            }
-                                            diff
-                                        };
-
-                                        if core.selected_project_name() == project_name {
-                                            queues.sync_selected_issue_for_active_project(core);
-                                        }
-                                        settings_state
-                                            .persist_project_settings_by_name(core, &project_name);
-                                        queues.persist_work_queue_by_name(core, &project_name);
-
-                                        let partial = if list.complete {
-                                            ""
-                                        } else {
-                                            " · only part of the list was read, so nothing left Ready for agents"
-                                        };
-                                        let newly = if diff.newly_queued.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!("{} newly queued, ", diff.newly_queued.len())
-                                        };
-                                        let summary = format!(
-                                            "Synced {} — {} open ({} ready, {newly}{} unmatched){partial}",
-                                            list.source_label,
-                                            diff.total_open,
-                                            diff.ready_count,
-                                            diff.unmatched_count
-                                        );
+                                    Ok(summary) => {
+                                        log::info!(target: "bruk::work_queue", "work_queue.sync.done project={project_name:?} source={source} kind={kind:?} summary={summary:?} auto_started={}", auto_started_issues.len());
                                         if !quiet {
                                             shell.status_message = Some(summary.clone());
                                             settings_state.project_settings_error = None;
                                             settings_state.project_settings_feedback = Some(summary);
                                         }
-                                        log::info!(
-                                            target: "bruk::work_queue",
-                                            "work_queue.sync.done project={project_name:?} source={source} kind={kind:?} label={} open={} complete={} ready={} newly_queued={} unmatched={} auto_started={}",
-                                            list.source_label,
-                                            diff.total_open,
-                                            list.complete,
-                                            diff.ready_count,
-                                            diff.newly_queued.len(),
-                                            diff.unmatched_count,
-                                            auto_started_issues.len()
-                                        );
                                     }
                                     Err(message) => {
                                         log::warn!(
                                             target: "bruk::work_queue",
                                             "work_queue.sync.failed project={project_name:?} source={source} kind={kind:?} err={message}"
                                         );
-                                        connection.apply_sync_error(&message);
-                                        settings_state
-                                            .persist_project_settings_by_name(core, &project_name);
                                         if !quiet {
                                             shell.status_message =
                                                 Some(format!("{source_name} sync failed: {message}"));
@@ -540,6 +597,7 @@ fn launch_sync(job: SyncJob) {
                                         }
                                     }
                                 }
+                                settings_state.persist_project_settings_by_name(core, &project_name);
                             })
                         })
                     })
@@ -563,6 +621,65 @@ mod tests {
     use factory_storage::ProjectDatabase;
     use nsh_core::element::Runtime;
     use tempfile::TempDir;
+
+    #[test]
+    fn disabling_issues_during_sync_keeps_the_requested_pull_requests() {
+        use factory_module_api::issues::{Issue, PullRequest};
+        use factory_types::ProjectIntake;
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
+        let repo = settings.sources.first().unwrap().id.clone();
+        let issue = ProjectIntake::new("Bugs", repo.clone(), WorkKind::Issue);
+        let id = issue.id;
+        settings.intakes.add(issue).unwrap();
+        for name in ["Reviews", "Fallback"] {
+            settings
+                .intakes
+                .add(ProjectIntake::new(
+                    name,
+                    repo.clone(),
+                    WorkKind::PullRequest,
+                ))
+                .unwrap();
+        }
+        let listings = Listing::for_source(&settings.intakes, &repo);
+        assert_eq!(listings.len(), 2);
+        settings
+            .intakes
+            .edit(id, |row| row.enabled = false)
+            .unwrap();
+        let results = listings
+            .into_iter()
+            .map(|listing| {
+                let mut issue = Issue::new(1, "Work", "").with_author_trusted(true);
+                if listing.kind == WorkKind::PullRequest {
+                    issue = issue.with_pull_request(PullRequest::new(
+                        "fix",
+                        "main",
+                        "abc",
+                        false,
+                        "refs/pull/1/head",
+                    ));
+                }
+                (listing, Ok(IssueList::new("web", vec![issue])))
+            })
+            .collect();
+        let mut queue = factory_github::ProjectWorkQueue::empty("web");
+        let (updated, summary) =
+            apply_listings(Ok(results), &mut settings, &repo, "Tracker", || &mut queue).unwrap();
+        assert!(updated && summary.is_ok());
+        assert_eq!(queue.known_work().len(), 1);
+        assert_eq!(
+            queue.items[0].work_key,
+            WorkKey::new(repo.clone(), WorkKind::PullRequest, 1)
+        );
+        assert_eq!(
+            settings.sources.get(&repo).unwrap().settings.open_counts,
+            std::collections::BTreeMap::from([(WorkKind::PullRequest, 1)])
+        );
+    }
+
     #[test]
     fn manual_sync_launches_idle_sources_while_a_source_test_is_pending() {
         let temp = TempDir::new().unwrap();
@@ -581,6 +698,14 @@ mod tests {
                 "itsaplan",
             ))
             .unwrap();
+        settings
+            .intakes
+            .add(factory_types::ProjectIntake::new(
+                "Issues",
+                repo.clone(),
+                WorkKind::Issue,
+            ))
+            .unwrap();
         db.save_project_settings(project.id, &settings).unwrap();
         let runtime = Runtime::default();
         let _entered = runtime.enter();
@@ -588,8 +713,20 @@ mod tests {
         update_app_state(|s| s.set(state));
 
         let key = SyncKey::new("web", &board);
+        assert!(prepare_sync(key.clone(), SyncKind::Check).is_none());
+        assert!(prepare_sync(key.clone(), SyncKind::Sync).is_none());
         let test = prepare_sync(key.clone(), SyncKind::TestAndSync).unwrap();
         assert_eq!(test.source, "itsaplan");
+        assert!(test.listings.is_empty());
+        assert!(matches!(
+            apply_listings(Ok(Vec::new()), &mut settings, &board, "Board", || panic!(
+                "verification must not touch the queue"
+            )),
+            Some((false, Ok(_)))
+        ));
+        let verified = &settings.sources.get(&board).unwrap().settings;
+        assert!(verified.connected);
+        assert!(verified.open_counts.is_empty());
         assert!(crate::project_issue_source_syncing(&board));
         assert!(!crate::project_issue_source_syncing(&repo));
         assert!(!crate::all_issue_sources_syncing());

@@ -1142,6 +1142,14 @@ impl ProjectWorkQueue {
         tracker_name: &str,
         list: &IssueList,
     ) -> IntakeDiff {
+        if !self.intakes.discovers(source_id, kind) {
+            return IntakeDiff {
+                total_open: 0,
+                newly_queued: Vec::new(),
+                ready_count: 0,
+                unmatched_count: 0,
+            };
+        }
         let tracker = tracker_name.trim();
         if !tracker.is_empty() {
             self.tracker_name = tracker.to_owned();
@@ -1204,7 +1212,7 @@ impl ProjectWorkQueue {
         }
         let items = &self.items;
         self.manually_queued_work
-            .retain(|key| items.iter().any(|item| item.work_key == *key));
+            .retain(|key| !scope.contains(key) || items.iter().any(|item| item.work_key == *key));
 
         let mut next_unmatched = std::mem::take(&mut self.unmatched_issues);
         next_unmatched.retain(|item| !scope.contains(&item.work_key));
@@ -1316,8 +1324,18 @@ impl ProjectWorkQueue {
         IntakeDiff {
             total_open: issues.len() - completed.len(),
             newly_queued,
-            ready_count: self.stage_count(WorkQueueStage::ReadyForAgents),
-            unmatched_count: self.unmatched_issues.len(),
+            ready_count: self
+                .items
+                .iter()
+                .filter(|item| {
+                    scope.contains(&item.work_key) && item.stage == WorkQueueStage::ReadyForAgents
+                })
+                .count(),
+            unmatched_count: self
+                .unmatched_issues
+                .iter()
+                .filter(|item| scope.contains(&item.work_key))
+                .count(),
         }
     }
 
@@ -3243,6 +3261,58 @@ mod tests {
         }
         assert_eq!(queue.work_reference(&keys[0]), "#12");
         assert_eq!(queue.work_reference(&keys[2]), "MKT-12");
+    }
+
+    #[test]
+    fn empty_listing_retires_only_its_own_waiting_work_and_tracker_completions() {
+        let mut queue = completing_queue();
+        let repo = ProjectSourceId::new("team:repo");
+        let other = ProjectSourceId::new("marketing");
+        for (source, kind) in [
+            (&other, WorkKind::Issue),
+            (&repo, WorkKind::PullRequest),
+            (&repo, WorkKind::Issue),
+        ] {
+            let issues = [bug(1), bug(2), completed(bug(3)), bug(4)]
+                .into_iter()
+                .map(|issue| {
+                    if kind == WorkKind::PullRequest {
+                        issue.with_pull_request(factory_module_api::issues::PullRequest::new(
+                            "fix",
+                            "main",
+                            "abc",
+                            false,
+                            "refs/pull/1/head",
+                        ))
+                    } else {
+                        issue
+                    }
+                })
+                .collect();
+            let diff = queue.apply_issue_list(source, kind, "Tracker", &snapshot(issues, true));
+            assert_eq!(diff.ready_count, 3);
+            queue
+                .skip_issue(&WorkKey::new(source.clone(), kind, 2))
+                .unwrap();
+            let key = WorkKey::new(source.clone(), kind, 4);
+            let run = queue.start_issue(&key).unwrap();
+            assert!(queue.finish_item_run(&key, run, QueueRunOutcome::Succeeded));
+        }
+
+        let mut expected = queue.clone();
+        let retired =
+            |key: &WorkKey| key.source_id == repo && key.kind == WorkKind::Issue && key.number < 4;
+        expected.items.retain(|item| !retired(&item.work_key));
+        expected
+            .unmatched_issues
+            .retain(|item| !retired(&item.work_key));
+        expected.issue_snapshots.retain(|key, _| !retired(key));
+        expected.issue_labels.retain(|key, _| !retired(key));
+        expected.unmatched_details.retain(|key, _| !retired(key));
+        let diff =
+            queue.apply_issue_list(&repo, WorkKind::Issue, "Tracker", &snapshot(vec![], true));
+        assert_eq!((diff.ready_count, diff.unmatched_count), (0, 0));
+        assert_eq!(queue, expected);
     }
 
     fn plan_issue(number: u32) -> WorkKey {
