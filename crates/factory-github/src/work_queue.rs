@@ -297,16 +297,16 @@ pub struct ProjectWorkQueue {
     pub next_run_number: u32,
     sync_backlog: Vec<WorkQueueItem>,
     #[serde(default)]
-    issue_labels: BTreeMap<u32, Vec<String>>,
+    issue_labels: BTreeMap<WorkKey, Vec<String>>,
     issue_snapshots: BTreeMap<WorkKey, Issue>,
     #[serde(default)]
     unmatched_details: BTreeMap<WorkKey, (String, String)>,
     #[serde(default)]
-    skipped_issue_numbers: Vec<u32>,
+    skipped_work: BTreeSet<WorkKey>,
     /// Issues people queued themselves from Unmatched. Syncs keep them queued even when they
     /// don't pass the intake filters or come from an author the project doesn't trust.
     #[serde(default)]
-    manually_queued_issue_numbers: Vec<u32>,
+    manually_queued_work: BTreeSet<WorkKey>,
     /// Whether only issues from authors the source trusts (on GitHub, the repository's owner,
     /// members and collaborators) are queued. Anyone else's issues wait in Unmatched, where people
     /// can still queue them.
@@ -372,8 +372,8 @@ impl ProjectWorkQueue {
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
-            skipped_issue_numbers: Vec::new(),
-            manually_queued_issue_numbers: Vec::new(),
+            skipped_work: BTreeSet::new(),
+            manually_queued_work: BTreeSet::new(),
             trusted_authors_only: true,
             qualifiers: Vec::new(),
             trusted_authors: String::new(),
@@ -622,8 +622,8 @@ impl ProjectWorkQueue {
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
-            skipped_issue_numbers: Vec::new(),
-            manually_queued_issue_numbers: Vec::new(),
+            skipped_work: BTreeSet::new(),
+            manually_queued_work: BTreeSet::new(),
             trusted_authors_only: true,
             qualifiers: Vec::new(),
             trusted_authors: String::new(),
@@ -763,8 +763,8 @@ impl ProjectWorkQueue {
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
-            skipped_issue_numbers: Vec::new(),
-            manually_queued_issue_numbers: Vec::new(),
+            skipped_work: BTreeSet::new(),
+            manually_queued_work: BTreeSet::new(),
             trusted_authors_only: true,
             qualifiers: Vec::new(),
             trusted_authors: String::new(),
@@ -863,8 +863,8 @@ impl ProjectWorkQueue {
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
-            skipped_issue_numbers: Vec::new(),
-            manually_queued_issue_numbers: Vec::new(),
+            skipped_work: BTreeSet::new(),
+            manually_queued_work: BTreeSet::new(),
             trusted_authors_only: true,
             qualifiers: Vec::new(),
             trusted_authors: String::new(),
@@ -931,8 +931,8 @@ impl ProjectWorkQueue {
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
-            skipped_issue_numbers: Vec::new(),
-            manually_queued_issue_numbers: Vec::new(),
+            skipped_work: BTreeSet::new(),
+            manually_queued_work: BTreeSet::new(),
             trusted_authors_only: true,
             qualifiers: Vec::new(),
             trusted_authors: String::new(),
@@ -1249,7 +1249,7 @@ impl ProjectWorkQueue {
     /// issue, and showing those the tracker completed ([`Issue::completed_at`]) in Done.
     ///
     /// Preserves in-flight items (`InProgress`, `NeedsYou`, `DoneThisWeek`),
-    /// manual workflow overrides, and explicitly skipped issue numbers while reconciling
+    /// manual workflow overrides, and explicitly skipped work while reconciling
     /// `ReadyForAgents` and `unmatched_issues` against the current intake filters and rules.
     pub fn apply_issues(&mut self, source_label: &str, issues: &[Issue]) -> IntakeDiff {
         self.apply_issues_internal(
@@ -1292,8 +1292,8 @@ impl ProjectWorkQueue {
             });
         }
         let items = &self.items;
-        self.manually_queued_issue_numbers
-            .retain(|num| items.iter().any(|item| item.work_key.number == *num));
+        self.manually_queued_work
+            .retain(|key| items.iter().any(|item| item.work_key == *key));
 
         let mut next_unmatched = std::mem::take(&mut self.unmatched_issues);
         next_unmatched.retain(|item| !scope.contains(&item.work_key));
@@ -1309,7 +1309,8 @@ impl ProjectWorkQueue {
             {
                 self.items.remove(idx);
             }
-            self.issue_labels.insert(issue.number, issue.labels.clone());
+            self.issue_labels
+                .insert(work_key.clone(), issue.labels.clone());
             self.issue_snapshots.insert(work_key.clone(), issue.clone());
             let description = if issue.body.trim().is_empty() {
                 "No description provided.".to_owned()
@@ -1366,7 +1367,7 @@ impl ProjectWorkQueue {
             }
 
             // Issue is not in `self.items` yet.
-            if self.skipped_issue_numbers.contains(&issue.number) {
+            if self.skipped_work.contains(&work_key) {
                 self.unmatched_details
                     .insert(work_key.clone(), (description, issue.url.clone()));
                 next_unmatched.push(UnmatchedIssue {
@@ -1460,7 +1461,8 @@ impl ProjectWorkQueue {
             };
             // Recorded completed, so nothing starts, re-queues or offers it to run, even while
             // a run it already had keeps going.
-            self.issue_labels.insert(issue.number, issue.labels.clone());
+            self.issue_labels
+                .insert(work_key.clone(), issue.labels.clone());
             self.issue_snapshots
                 .insert(work_key.clone(), (*issue).clone());
             self.unmatched_details.remove(&work_key);
@@ -1487,8 +1489,7 @@ impl ProjectWorkQueue {
                     item.agent_provider = None;
                     item.status_text = status_text;
                     item.completed_at = Some(completed_at);
-                    self.manually_queued_issue_numbers
-                        .retain(|number| *number != issue.number);
+                    self.manually_queued_work.remove(&work_key);
                 }
                 continue;
             }
@@ -1547,9 +1548,8 @@ impl ProjectWorkQueue {
                     .map(|issue| issue.work_key.clone()),
             )
             .collect();
-        let numbers: BTreeSet<u32> = in_sight.iter().map(|key| key.number).collect();
         self.issue_labels
-            .retain(|number, _| numbers.contains(number));
+            .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.issue_snapshots
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.unmatched_details
@@ -1767,12 +1767,12 @@ impl ProjectWorkQueue {
     }
 
     /// Removes a queued issue from `ReadyForAgents` and records it under unmatched issues.
-    pub fn skip_issue(&mut self, issue_number: u32) -> Result<(), WorkQueueError> {
+    pub fn skip_issue(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
         let idx = self
             .items
             .iter()
-            .position(|item| item.work_key.number == issue_number)
-            .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
+            .position(|item| item.work_key == *key)
+            .ok_or(WorkQueueError::IssueNotFound(key.number))?;
 
         if self.items[idx].stage != WorkQueueStage::ReadyForAgents {
             return Err(WorkQueueError::InvalidStageTransition(
@@ -1781,17 +1781,11 @@ impl ProjectWorkQueue {
         }
 
         let removed = self.items.remove(idx);
-        self.manually_queued_issue_numbers
-            .retain(|num| *num != removed.work_key.number);
-        if !self
-            .skipped_issue_numbers
-            .contains(&removed.work_key.number)
-        {
-            self.skipped_issue_numbers.push(removed.work_key.number);
-        }
+        self.manually_queued_work.remove(key);
+        self.skipped_work.insert(key.clone());
         let labels = self
             .issue_labels
-            .get(&removed.work_key.number)
+            .get(key)
             .cloned()
             .unwrap_or_else(|| vec![removed.label.clone()]);
         self.unmatched_details.insert(
@@ -2013,23 +2007,16 @@ impl ProjectWorkQueue {
     }
 
     /// Promotes an unmatched issue into `ReadyForAgents` using current intake rules.
-    pub fn queue_unmatched_issue(&mut self, issue_number: u32) -> Result<(), WorkQueueError> {
+    pub fn queue_unmatched_issue(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
         let idx = self
             .unmatched_issues
             .iter()
-            .position(|issue| issue.work_key.number == issue_number)
-            .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
+            .position(|issue| issue.work_key == *key)
+            .ok_or(WorkQueueError::IssueNotFound(key.number))?;
 
         let unmatched = self.unmatched_issues.remove(idx);
-        self.skipped_issue_numbers
-            .retain(|num| *num != unmatched.work_key.number);
-        if !self
-            .manually_queued_issue_numbers
-            .contains(&unmatched.work_key.number)
-        {
-            self.manually_queued_issue_numbers
-                .push(unmatched.work_key.number);
-        }
+        self.skipped_work.remove(key);
+        self.manually_queued_work.insert(key.clone());
         let synthetic_issue = self
             .issue_snapshots
             .get(&unmatched.work_key)
@@ -2267,10 +2254,7 @@ impl ProjectWorkQueue {
     /// keep such an issue queued whatever the intake filters say.
     fn queued_by_hand(&self, item: &WorkQueueItem) -> bool {
         item.matched_rule.starts_with("manual override")
-            || item.description.starts_with("Manually queued")
-            || self
-                .manually_queued_issue_numbers
-                .contains(&item.work_key.number)
+            || self.manually_queued_work.contains(&item.work_key)
     }
 
     /// The issue `item` stands for, from what the queue knows of it, for an item no sync has
@@ -2284,7 +2268,7 @@ impl ProjectWorkQueue {
         .with_body(item.description.clone())
         .with_labels(
             self.issue_labels
-                .get(&item.work_key.number)
+                .get(&item.work_key)
                 .cloned()
                 .unwrap_or_else(|| vec![item.label.clone()]),
         );
@@ -2543,7 +2527,7 @@ mod tests {
         assert_eq!(queue.queue_position(334), Some((1, 2)));
 
         // Skip #334 -> moves to unmatched issues.
-        queue.skip_issue(334).unwrap();
+        queue.skip_issue(&sample_issue(334)).unwrap();
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 1);
         assert_eq!(queue.unmatched_issues.len(), 10);
         assert_eq!(queue.unmatched_issues[0].work_key.number, 334);
@@ -2566,7 +2550,7 @@ mod tests {
         assert_eq!(synced.work_key.number, 340);
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 4);
 
-        queue.queue_unmatched_issue(338).unwrap();
+        queue.queue_unmatched_issue(&sample_issue(338)).unwrap();
         assert_eq!(queue.unmatched_issues.len(), 8);
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 5);
     }
@@ -2641,7 +2625,7 @@ mod tests {
 
         // Start #10, skip #11, and re-sync: #10 stays InProgress and #11 stays skipped.
         queue.start_issue(10).unwrap();
-        queue.skip_issue(11).unwrap();
+        queue.skip_issue(&sample_issue(11)).unwrap();
         let diff2 = queue.apply_issues("acme/my-app", &issues);
         assert!(diff2.newly_queued.is_empty());
         assert_eq!(queue.item(10).unwrap().stage, WorkQueueStage::InProgress);
@@ -2822,7 +2806,7 @@ mod tests {
         queue.start_issue(1).unwrap();
         let recorded = |queue: &ProjectWorkQueue| {
             let snapshots: Vec<u32> = queue.issue_snapshots.keys().map(|key| key.number).collect();
-            let labels: Vec<u32> = queue.issue_labels.keys().copied().collect();
+            let labels: Vec<u32> = queue.issue_labels.keys().map(|key| key.number).collect();
             assert_eq!(snapshots, labels);
             let details: Vec<u32> = queue
                 .unmatched_details
@@ -2935,14 +2919,14 @@ mod tests {
         assert_eq!(queue.known_issue(14).unwrap().reference(), "MKT-14");
 
         // Skipped, it keeps its key in Unmatched; queued from there, in Ready for agents.
-        queue.skip_issue(12).unwrap();
+        queue.skip_issue(&sample_issue(12)).unwrap();
         let skipped = queue
             .unmatched_issues
             .iter()
             .find(|issue| issue.work_key.number == 12)
             .unwrap();
         assert_eq!(skipped.reference(), "MKT-12");
-        queue.queue_unmatched_issue(14).unwrap();
+        queue.queue_unmatched_issue(&sample_issue(14)).unwrap();
         assert_eq!(queue.item(14).unwrap().reference(), "MKT-14");
 
         // Started, it's named by its key when it can't start again.
@@ -3010,8 +2994,8 @@ mod tests {
         assert_eq!(queue.waiting_count(), 4);
         queue.reassign_workflow(3, "Release prep").unwrap();
         // #4 goes back to Unmatched and people queue it from there themselves.
-        queue.skip_issue(4).unwrap();
-        queue.queue_unmatched_issue(4).unwrap();
+        queue.skip_issue(&sample_issue(4)).unwrap();
+        queue.queue_unmatched_issue(&sample_issue(4)).unwrap();
 
         // No rule takes #1 any more and there's no fallback: it doesn't keep waiting for Fix issue.
         queue.update_intake_rules(
@@ -3195,7 +3179,7 @@ mod tests {
         );
 
         // People can still queue one themselves, and it stays queued through later syncs.
-        queue.queue_unmatched_issue(4).unwrap();
+        queue.queue_unmatched_issue(&sample_issue(4)).unwrap();
         queue.apply_issues("acme/my-app", &issues);
         assert_eq!(
             queue.item(4).map(|item| item.stage),
@@ -3279,6 +3263,50 @@ mod tests {
             String::new(),
         );
         queue
+    }
+
+    #[test]
+    fn skips_manual_entries_and_labels_survive_reload_by_work_key() {
+        let mut queue = completing_queue();
+        let repo = ProjectSourceId::new("team:repo");
+        let skipped = WorkKey::new(repo.clone(), WorkKind::Issue, 12);
+        let manual = WorkKey::new(repo, WorkKind::PullRequest, 12);
+        let other = WorkKey::new(ProjectSourceId::new("marketing"), WorkKind::Issue, 12);
+        let sync = |queue: &mut ProjectWorkQueue, key: &WorkKey, labels: &[&str]| {
+            queue.apply_issue_list(
+                &key.source_id,
+                key.kind,
+                "Tracker",
+                &snapshot(
+                    vec![
+                        labeled_issue(key.number, labels)
+                            .with_body("Manually queued by text alone"),
+                    ],
+                    true,
+                ),
+            );
+        };
+        sync(&mut queue, &skipped, &["agent-ready", "bug", "ui"]);
+        sync(&mut queue, &manual, &["review"]);
+        sync(&mut queue, &other, &["agent-ready", "bug", "docs"]);
+        queue.skip_issue(&skipped).unwrap();
+        assert_eq!(
+            queue.unmatched_issues[0].labels,
+            ["agent-ready", "bug", "ui"]
+        );
+        queue.queue_unmatched_issue(&manual).unwrap();
+        let saved = serde_json::to_string(&queue).unwrap();
+        let mut queue: ProjectWorkQueue = serde_json::from_str(&saved).unwrap();
+        assert_eq!(queue.issue_labels[&other], ["agent-ready", "bug", "docs"]);
+        assert_eq!(queue.issue_labels[&manual], ["review"]);
+        assert_eq!(queue.issue_labels[&skipped], ["agent-ready", "bug", "ui"]);
+        sync(&mut queue, &skipped, &["agent-ready", "bug"]);
+        sync(&mut queue, &manual, &["review"]);
+        sync(&mut queue, &other, &["docs"]);
+        assert_eq!(queue.items.len(), 1);
+        assert_eq!(queue.items[0].work_key, manual);
+        assert_eq!(queue.skipped_work, BTreeSet::from([skipped]));
+        assert_eq!(queue.manually_queued_work, BTreeSet::from([manual]));
     }
 
     #[test]

@@ -1017,11 +1017,12 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
             ),
     )
     .child({
+        let work_key = issue.work_key.clone();
         let queue_btn_id = format!("wq-queue-unmatched-{issue_number}");
         button()
             .test_id(&queue_btn_id)
             .accessibility_label(format!("Queue {reference}"))
-            .on_press(move || store::queue_unmatched_work_issue(issue_number))
+            .on_press(move || store::queue_unmatched_work_issue(&work_key))
             .px(px(9.0))
             .py(px(3.5))
             .rounded(px(6.5))
@@ -1402,6 +1403,7 @@ fn inspector_actions(
     picker_open: bool,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
+    let skip_key = item.work_key.clone();
     let issue_number = item.work_key.number;
 
     match item.stage {
@@ -1463,7 +1465,7 @@ fn inspector_actions(
                                 .accessibility_label("Skip")
                                 .on_press(move || {
                                     workflow_picker_open.set(false);
-                                    store::skip_work_queue_issue(issue_number);
+                                    store::skip_work_queue_issue(&skip_key);
                                 })
                                 .px(px(11.0))
                                 .py(px(6.0))

@@ -2907,7 +2907,11 @@ fn wait_for_working_label(app: &mut App, project: &str, issue: u32, added: bool)
         *event
             == AppEvent::IssueLabelChanged {
                 project: project.to_owned(),
-                issue,
+                work_key: factory_types::WorkKey::new(
+                    factory_types::ProjectSourceId::new("github"),
+                    factory_types::WorkKind::Issue,
+                    issue,
+                ),
                 label: "agent-working".to_owned(),
                 added,
             }

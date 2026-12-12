@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use factory_chat::ChatSessionStatus;
 use factory_config::AgentModuleCheck;
-use factory_types::AgentProviderId;
+use factory_types::{AgentProviderId, WorkKey};
 use factory_workflows::RunExecutionState;
 use nsh_core::prelude::*;
 
@@ -48,11 +48,11 @@ pub enum AppEvent {
         agent: AgentProviderId,
         status: AgentModuleCheck,
     },
-    /// Issue `issue` of project `project` gained `label` (`added`) or lost it, through the
+    /// Work item `work_key` of project `project` gained `label` (`added`) or lost it, through the
     /// project's issue source, whose call has returned.
     IssueLabelChanged {
         project: String,
-        issue: u32,
+        work_key: WorkKey,
         label: String,
         added: bool,
     },
@@ -525,26 +525,40 @@ mod published {
         let temp = TempDir::new().unwrap();
         let (runtime, feed) = bruk(&temp);
         let _entered = runtime.enter();
-        crate::work_queue::source::working_label_updated("web", 42, "#42", true, Ok(()));
-        crate::work_queue::source::working_label_updated("web", 42, "#42", false, Ok(()));
+        use crate::work_queue::source::working_label_updated;
+        use factory_types::{ProjectSourceId, WorkKind};
+        let repo = ProjectSourceId::new("team:repo");
+        let issue = WorkKey::new(repo.clone(), WorkKind::Issue, 42);
+        let pr = WorkKey::new(repo, WorkKind::PullRequest, 42);
+        let plan = WorkKey::new(ProjectSourceId::new("marketing"), WorkKind::Issue, 42);
+        working_label_updated("web", issue.clone(), "#42", true, Ok(()));
+        working_label_updated("web", pr.clone(), "#42", false, Ok(()));
+        working_label_updated("web", plan.clone(), "MKT-42", true, Ok(()));
         // A change the source refused changed nothing: the status line says why.
-        crate::work_queue::source::working_label_updated(
+        working_label_updated(
             "web",
-            43,
-            "#43",
+            issue.clone(),
+            "#42",
             true,
             Err("gh: not found".to_owned()),
         );
-        let changed = |added| AppEvent::IssueLabelChanged {
+        let changed = |work_key, added| AppEvent::IssueLabelChanged {
             project: "web".to_owned(),
-            issue: 42,
+            work_key,
             label: factory_github::AGENT_WORKING_LABEL.to_owned(),
             added,
         };
-        assert_eq!(feed.heard(), [changed(true), changed(false)]);
+        assert_eq!(
+            feed.heard(),
+            [
+                changed(issue, true),
+                changed(pr, false),
+                changed(plan, true)
+            ]
+        );
         assert_eq!(
             crate::shell::shell().with_untracked(|shell| shell.status_message.clone()),
-            Some("Could not add 'agent-working' label on #43: gh: not found".to_owned())
+            Some("Could not add 'agent-working' label on #42: gh: not found".to_owned())
         );
     }
 

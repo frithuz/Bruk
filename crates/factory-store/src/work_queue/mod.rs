@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueError, WorkQueueStage, WorkQueueViewMode};
 use factory_secrets::SecretFix;
-use factory_types::ProjectId;
+use factory_types::{ProjectId, WorkKey};
 use factory_workflows::ProjectWorkflowsOverview;
 use nsh_core::prelude::*;
 
@@ -488,16 +488,16 @@ pub fn reassign_work_queue_workflow(issue_number: u32, workflow_name: &str) {
     });
 }
 
-pub fn skip_work_queue_issue(issue_number: u32) {
+pub fn skip_work_queue_issue(key: &WorkKey) {
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.skip_issue(issue_number) {
+                    match queue.skip_issue(key) {
                         Ok(()) => {
-                            let issue = queue.issue_reference(issue_number);
+                            let issue = queue.work_reference(key);
                             let next_selected = queue.default_selected_issue();
                             queues.work_queue_selected_issue = next_selected;
                             shell.status_message = Some(format!("Skipped issue {issue}"));
@@ -641,17 +641,17 @@ pub fn requeue_work_queue_issue(issue_number: u32) {
     });
 }
 
-pub fn queue_unmatched_work_issue(issue_number: u32) {
+pub fn queue_unmatched_work_issue(key: &WorkKey) {
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.queue_unmatched_issue(issue_number) {
+                    match queue.queue_unmatched_issue(key) {
                         Ok(()) => {
-                            let issue = queue.issue_reference(issue_number);
-                            queues.work_queue_selected_issue = Some(issue_number);
+                            let issue = queue.work_reference(key);
+                            queues.work_queue_selected_issue = Some(key.number);
                             shell.status_message =
                                 Some(format!("Added issue {issue} to Ready for agents"));
                             queues.persist_active_work_queue(core);

@@ -4,7 +4,7 @@
 use factory_github::AGENT_WORKING_LABEL;
 use factory_module_api::{CancelToken, issues::IssueFilterClause};
 use factory_modules::{HOST_START_LIMIT, HostError, ModuleHostSlot};
-use factory_types::current_unix_seconds;
+use factory_types::{WorkKey, current_unix_seconds};
 use nsh_core::prelude::*;
 
 use crate::events::{AppEvent, publish};
@@ -52,12 +52,14 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
     let Some((source, project)) = job else {
         return;
     };
-    let issue = queues().with_untracked(|queues| {
-        queues.work_queues.get(project_name).map_or_else(
-            || format!("#{issue_number}"),
-            |queue| queue.issue_reference(issue_number),
-        )
-    });
+    // Until run inputs carry the key, refuse ambiguous label changes. Capture
+    // the identity before dispatch so a later sync cannot change the event.
+    let Some((work_key, issue)) = queues().with_untracked(|queues| {
+        let item = queues.work_queues.get(project_name)?.item(issue_number)?;
+        Some((item.work_key.clone(), item.reference()))
+    }) else {
+        return;
+    };
     let slot = module_host_slot();
     let project_name = project_name.to_owned();
     run_in_background(
@@ -83,7 +85,7 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
         move |result| {
             working_label_updated(
                 &project_name,
-                issue_number,
+                work_key,
                 &issue,
                 add,
                 flatten_worker_result(result),
@@ -93,12 +95,12 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
 }
 
 /// The call to project `project_name`'s issue source that added the working label to issue
-/// `issue_number` (`issue`, as the project refers to it) or removed it returned `result`: it
+/// `work_key` (`issue`, as the project refers to it) or removed it returned `result`: it
 /// says so to this Bruk's subscribers ([`AppEvent::IssueLabelChanged`]), or why it didn't on the
 /// status line. On the UI thread.
 pub(crate) fn working_label_updated(
     project_name: &str,
-    issue_number: u32,
+    work_key: WorkKey,
     issue: &str,
     add: bool,
     result: Result<(), String>,
@@ -106,7 +108,7 @@ pub(crate) fn working_label_updated(
     match result {
         Ok(()) => publish(AppEvent::IssueLabelChanged {
             project: project_name.to_owned(),
-            issue: issue_number,
+            work_key,
             label: AGENT_WORKING_LABEL.to_owned(),
             added: add,
         }),
