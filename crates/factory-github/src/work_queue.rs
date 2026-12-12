@@ -1057,20 +1057,6 @@ impl ProjectWorkQueue {
         self.issue_snapshots.get(key)
     }
 
-    // Until manual run inputs carry work keys (BRUK-315), never
-    // guess which item a number names if multiple sources or kinds match.
-    fn unique_key(&self, number: u32) -> Option<&WorkKey> {
-        let mut keys = self
-            .items
-            .iter()
-            .map(|item| &item.work_key)
-            .chain(self.unmatched_issues.iter().map(|item| &item.work_key))
-            .chain(self.issue_snapshots.keys())
-            .filter(|key| key.number == number);
-        let first = keys.next()?;
-        keys.all(|key| key == first).then_some(first)
-    }
-
     /// Default issue selected when opening the queue.
     pub fn default_selected_issue(&self) -> Option<WorkKey> {
         for stage in WorkQueueStage::ALL {
@@ -2090,9 +2076,9 @@ impl ProjectWorkQueue {
         issues
     }
 
-    /// The issue numbered `issue_number` among [`Self::known_issues`].
-    pub fn known_issue(&self, issue_number: u32) -> Option<Issue> {
-        self.known_work().remove(self.unique_key(issue_number)?)
+    /// The exact item among [`Self::known_work`].
+    pub fn known_issue(&self, key: &WorkKey) -> Option<Issue> {
+        self.known_work().remove(key)
     }
 
     pub fn work_reference(&self, key: &WorkKey) -> String {
@@ -2930,7 +2916,10 @@ mod tests {
         assert_eq!(queue.work_reference(&sample_issue(14)), "MKT-14");
         assert_eq!(queue.work_reference(&sample_issue(3)), "#3");
         assert_eq!(queue.work_reference(&sample_issue(99)), "#99");
-        assert_eq!(queue.known_issue(14).unwrap().reference(), "MKT-14");
+        assert_eq!(
+            queue.known_issue(&sample_issue(14)).unwrap().reference(),
+            "MKT-14"
+        );
 
         // Skipped, it keeps its key in Unmatched; queued from there, in Ready for agents.
         queue.skip_issue(&sample_issue(12)).unwrap();
@@ -2976,12 +2965,15 @@ mod tests {
         let known = queue.known_issues();
         let numbers: Vec<u32> = known.iter().map(|issue| issue.number).collect();
         assert_eq!(numbers, [2, 1]);
-        assert_eq!(queue.known_issue(1).unwrap().body, "Retry on 503.");
-        assert!(queue.known_issue(3).is_none());
+        assert_eq!(
+            queue.known_issue(&sample_issue(1)).unwrap().body,
+            "Retry on 503."
+        );
+        assert!(queue.known_issue(&sample_issue(3)).is_none());
 
         // An issue the queue holds without a sync's details is still known, by what it holds.
         let sample = ProjectWorkQueue::for_project("api-gateway");
-        let known = sample.known_issue(331).unwrap();
+        let known = sample.known_issue(&sample_issue(331)).unwrap();
         assert_eq!(known.title, "Add request ID to error responses");
         assert!(sample.known_issues().iter().all(|issue| {
             sample
@@ -3661,8 +3653,8 @@ mod tests {
         );
         assert_eq!(diff.total_open, 1);
         assert_eq!(known(&queue), [1]);
-        assert!(queue.known_issue(2).is_none());
-        assert!(queue.known_issue(3).is_none());
+        assert!(queue.known_issue(&plan_issue(2)).is_none());
+        assert!(queue.known_issue(&plan_issue(3)).is_none());
 
         // Nor one a run is still working on.
         queue.start_issue(&plan_issue(1)).unwrap();
@@ -3727,7 +3719,7 @@ mod tests {
         assert_eq!(item.stage, WorkQueueStage::ReadyForAgents);
         assert_eq!(item.completed_at, None);
         assert_eq!(item.workflow_name, "Fix issue");
-        assert_eq!(queue.known_issue(1).unwrap().number, 1);
+        assert_eq!(queue.known_issue(&plan_issue(1)).unwrap().number, 1);
     }
 
     #[test]

@@ -88,7 +88,7 @@ impl ProjectRun {
             summary: view.map_or_else(String::new, |view| view.subtitle.trim().to_owned()),
             state: view.map_or(RunExecutionState::Running, |view| view.execution_state),
             kind: ProjectRunKind::Live,
-            issue_number: record.issue_number,
+            issue_number: record.work_key.as_ref().map(|key| key.number),
             branch_name: view.map_or_else(String::new, |view| view.branch_name.clone()),
             started_at: record.started_at,
             duration_ms: None,

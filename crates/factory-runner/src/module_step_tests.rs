@@ -244,7 +244,11 @@ fn request(
         },
         catalog: BrukCatalog::builtin_only(),
         inputs: BTreeMap::new(),
-        issue_number: Some(12),
+        work_key: Some(factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("github"),
+            factory_types::WorkKind::Issue,
+            12,
+        )),
         issue_key: None,
         issue_source: None,
         github_repo: None,

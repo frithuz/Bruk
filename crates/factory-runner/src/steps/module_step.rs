@@ -228,7 +228,7 @@ fn run_module_step(
             Some(env.request.project_id),
             env.request.project_name.clone(),
         )
-        .with_issue_number(env.request.issue_number)
+        .with_issue_number(env.request.work_key.as_ref().map(|key| key.number))
         .with_attempt(attempt)
         .with_environment(environment)
         .with_redactor(Arc::new(env.redactor.clone()));

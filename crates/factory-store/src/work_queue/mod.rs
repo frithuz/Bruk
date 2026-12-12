@@ -18,7 +18,7 @@ use crate::inbox::inbox;
 use crate::inbox::setup::close_notifications;
 use crate::project_settings::project_settings;
 use crate::runs::held_back::{QueueWait, queue_wait_untracked, waiting_queue_workflows};
-use crate::runs::registry::{QueueItem, runner_registry};
+use crate::runs::registry::runner_registry;
 use crate::runs::spawn::{RunInputs, spawn_real_workflow_run};
 use crate::shell::{ActiveView, set_status_message, shell};
 use crate::state::{Core, PathLookup, core};
@@ -276,17 +276,6 @@ pub(crate) fn start_queue_item_run(project_name: &str, key: &WorkKey, announce: 
         RunInputs::Issue(key.clone()),
         false,
     );
-    if let Ok((run_id, _)) = &result
-        && let Ok(mut reg) = runner_registry().lock()
-    {
-        let db = core().with_untracked(|core| core.db.clone());
-        reg.queue_items
-            .retain(|_, item| !item.is(db.as_ref(), project_name, key));
-        reg.queue_items.insert(
-            run_id.clone(),
-            QueueItem::new(db.as_ref(), project_name, key),
-        );
-    }
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {

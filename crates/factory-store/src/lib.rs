@@ -238,9 +238,9 @@ pub use reset::{
     reset_unavailable, resetting,
 };
 pub use run_form::{
-    run_form_inputs, run_form_issue_search, run_form_issues, run_form_missing, run_form_value,
-    set_run_form_issue_search, set_run_form_value, start_run_from_form, workflow_switched_off,
-    workflow_switched_off_message,
+    run_form_inputs, run_form_issue, run_form_issue_search, run_form_issues, run_form_missing,
+    run_form_value, set_run_form_issue_search, set_run_form_value, start_run_from_form,
+    toggle_run_form_issue, workflow_switched_off, workflow_switched_off_message,
 };
 pub use runs::held_back::{
     BranchHold, QueueWait, WorkflowHold, active_workflow_editor_branch_holds,

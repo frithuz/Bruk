@@ -1191,8 +1191,10 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     assert!(!app.screen().enabled("id:wfo-run-start").unwrap());
     app.type_text("id:wfo-run-issue-search-issue", "331")
         .unwrap();
-    app.wait_for("id:wfo-run-issue-issue-331").unwrap();
-    app.press("id:wfo-run-issue-issue-331").unwrap();
+    app.wait_for("id:wfo-run-issue-issue-github-issue-331")
+        .unwrap();
+    app.press("id:wfo-run-issue-issue-github-issue-331")
+        .unwrap();
     assert!(app.screen().enabled("id:wfo-run-start").unwrap());
     app.press("id:wfo-run-start").unwrap();
     app.wait_for("Started run #45 (Fix issue)").unwrap();

@@ -371,7 +371,8 @@ pub struct WorkflowRunRequest {
     pub workflow: WorkflowDef,
     pub catalog: BrukCatalog,
     pub inputs: BTreeMap<String, String>,
-    pub issue_number: Option<u32>,
+    /// Tracker item selected for this run, absent for ad hoc runs.
+    pub work_key: Option<factory_types::WorkKey>,
     /// The key the run's issue's source names it by
     /// ([`Issue::key`](factory_module_api::issues::Issue::key), `MKT-12`), which the issue steps
     /// name it by. `None` names it `#<number>`.
@@ -1610,7 +1611,7 @@ pub fn execute_workflow_blocking(
                 planned.len(),
                 branch_name,
                 is_isolated_worktree,
-                request.issue_number,
+                request.work_key.as_ref().map(|key| key.number),
             );
             let _ = tx.send(RunnerEvent::RunStarted {
                 run_id: request.run_id.clone(),
@@ -3995,7 +3996,7 @@ fn prepare_checkout(
     } else {
         request.branch_prefix.trim()
     };
-    let wanted_branch = match request.issue_number {
+    let wanted_branch = match request.work_key.as_ref().map(|key| key.number) {
         Some(issue_no) => format!("{prefix}issue-{issue_no}-run-{}", request.run_number),
         None => format!("{prefix}{}-run-{}", request.workflow.id, request.run_number),
     };
@@ -6077,7 +6078,7 @@ mod tests {
             },
             catalog: BrukCatalog::builtin_only(),
             inputs: BTreeMap::new(),
-            issue_number: None,
+            work_key: None,
             issue_key: None,
             issue_source: None,
             github_repo: None,
@@ -6319,7 +6320,11 @@ mod tests {
             factory_modules::ModuleHostSlot::running(Arc::clone(&host)),
             Vec::<AgentProviderId>::new(),
         );
-        req.issue_number = Some(7);
+        req.work_key = Some(factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("tracker"),
+            factory_types::WorkKind::Issue,
+            7,
+        ));
         req.issue_source = Some(RunIssueSource {
             id: "tracker".to_owned(),
             name: "Tracker".to_owned(),
@@ -7180,7 +7185,7 @@ mod tests {
             })],
             temp.path().join("rt2"),
         );
-        req.issue_number = None;
+        req.work_key = None;
         assert_eq!(
             run_status(&run_to_end(req)),
             Some(RunExecutionState::Succeeded)

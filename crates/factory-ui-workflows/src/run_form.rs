@@ -14,7 +14,7 @@ use factory_workflows::WorkflowInputSpec;
 /// `blocked` (the workflow is switched off or held back), which the page says beside it.
 /// `on_cancel` closes it. Its test ids start with `prefix`: `<prefix>-run-card`,
 /// `<prefix>-run-input-<name>`, `<prefix>-run-issue-search-<name>`,
-/// `<prefix>-run-issue-<name>-<number>` and `<prefix>-run-start`.
+/// `<prefix>-run-issue-<name>-<source>-<kind>-<number>` and `<prefix>-run-start`.
 pub fn run_form_card(
     prefix: &'static str,
     workflow_id: &str,
@@ -197,21 +197,33 @@ fn issue_input(prefix: &'static str, spec: &WorkflowInputSpec) -> impl IntoEleme
                     .into_element();
             }
             let mut list = view().gap(px(3.0));
-            for issue in issues {
-                let number = issue.number.to_string();
+            for (key, issue) in issues {
+                let reference = format!(
+                    "{} {} {}",
+                    key.source_id.as_str(),
+                    match key.kind {
+                        factory_types::WorkKind::Issue => "issue",
+                        factory_types::WorkKind::PullRequest => "PR",
+                    },
+                    issue.reference()
+                );
+                let id = format!(
+                    "{}-{}-{}",
+                    key.source_id.as_str(),
+                    key.kind.as_str(),
+                    key.number
+                );
                 let input_name = name.clone();
                 let picked_bg = name.clone();
                 let picked_border = name.clone();
-                let number_bg = number.clone();
-                let number_border = number.clone();
+                let key_bg = key.clone();
+                let key_border = key.clone();
                 list = list.child(
                     button()
-                        .test_id(&format!("{prefix}-run-issue-{name}-{number}"))
-                        .accessibility_label(format!("{} {}", issue.reference(), issue.title))
+                        .test_id(&format!("{prefix}-run-issue-{name}-{id}"))
+                        .accessibility_label(format!("{reference} {}", issue.title))
                         .on_press(move || {
-                            let picked = store::run_form_value(&input_name) == number;
-                            let value = if picked { "" } else { number.as_str() };
-                            store::set_run_form_value(&input_name, value);
+                            store::toggle_run_form_issue(&input_name, &key);
                         })
                         .flex_row()
                         .items_center()
@@ -221,21 +233,21 @@ fn issue_input(prefix: &'static str, spec: &WorkflowInputSpec) -> impl IntoEleme
                         .rounded(px(6.0))
                         .border_1()
                         .border_color(move || {
-                            if store::run_form_value(&picked_border) == number_border {
+                            if store::run_form_issue(&picked_border).as_ref() == Some(&key_border) {
                                 palette::nav_active_bg()
                             } else {
                                 palette::border_color()
                             }
                         })
                         .bg(move || {
-                            if store::run_form_value(&picked_bg) == number_bg {
+                            if store::run_form_issue(&picked_bg).as_ref() == Some(&key_bg) {
                                 palette::card_selected_bg()
                             } else {
                                 palette::control_bg()
                             }
                         })
                         .child(
-                            text(issue.reference())
+                            text(reference)
                                 .flex_shrink_0()
                                 .text_size(px(11.5))
                                 .tabular_nums()

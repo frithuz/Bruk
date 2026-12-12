@@ -66,7 +66,7 @@ fn open_pull_request(
     };
     let mut body = env.redactor.redact(&ctx.render(&step.body));
     if env.request.link_pr_closes_issue
-        && let Some(issue_no) = env.request.issue_number
+        && let Some(issue_no) = env.request.work_key.as_ref().map(|key| key.number)
         && !body.contains(&format!("#{issue_no}"))
     {
         body.push_str(&format!("\n\nCloses #{issue_no}"));

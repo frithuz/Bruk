@@ -1226,9 +1226,7 @@ pub fn restart_held_run_fresh(run_id: &str) {
     };
     let saved = &run.saved;
     let start = core().with_untracked(|core| {
-        project_settings().with_untracked(|settings| {
-            held_run_start(core, settings, &saved.project_name, &run.record)
-        })
+        project_settings().with_untracked(|settings| held_run_start(core, settings, &run))
     });
     let started = spawn_real_workflow_run(
         &saved.project_name,

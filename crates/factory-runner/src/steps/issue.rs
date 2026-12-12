@@ -51,7 +51,7 @@ fn comment_on_issue(
         git_info: Box::new(current_git_info(env)),
     });
 
-    let outcome = match (source, env.request.issue_number) {
+    let outcome = match (source, env.request.work_key.as_ref().map(|key| key.number)) {
         (Some(source), Some(issue_no)) => issue_source_host(env, step_index, node_path, &source)
             .and_then(|host| {
                 host.comment_on_issue(
@@ -120,7 +120,7 @@ fn set_issue_status(
         git_info: Box::new(current_git_info(env)),
     });
 
-    let outcome = match (source, env.request.issue_number) {
+    let outcome = match (source, env.request.work_key.as_ref().map(|key| key.number)) {
         (Some(source), Some(issue_no)) => issue_source_host(env, step_index, node_path, &source)
             .and_then(|host| {
                 let cancel = env.control.agent_cancel();

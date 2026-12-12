@@ -851,8 +851,10 @@ fn the_workspace_starts_a_sample_workflow_from_its_inputs() {
     assert!(!app.screen().enabled("id:workspace-run-start").unwrap());
     app.type_text("id:workspace-run-issue-search-issue", "331")
         .unwrap();
-    app.wait_for("id:workspace-run-issue-issue-331").unwrap();
-    app.press("id:workspace-run-issue-issue-331").unwrap();
+    app.wait_for("id:workspace-run-issue-issue-github-issue-331")
+        .unwrap();
+    app.press("id:workspace-run-issue-issue-github-issue-331")
+        .unwrap();
     assert!(app.screen().enabled("id:workspace-run-start").unwrap());
     app.press("id:workspace-run-start").unwrap();
     app.wait_for("Started run #45 (Fix issue)").unwrap();

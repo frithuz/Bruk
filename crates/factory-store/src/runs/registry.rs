@@ -86,7 +86,7 @@ pub(crate) struct ActiveRunRecord {
     pub(crate) workflow_id: String,
     pub(crate) workflow_name: String,
     pub(crate) run_number: u32,
-    pub(crate) issue_number: Option<u32>,
+    pub(crate) work_key: Option<WorkKey>,
     /// The provider the record names when the run's view names none.
     pub(crate) default_provider: String,
     pub(crate) started_at: i64,
@@ -159,7 +159,7 @@ impl ActiveRunRecord {
             // Stopped, as that end left its view.
             status: view.execution_state,
             provider,
-            issue_number: self.issue_number,
+            issue_number: self.work_key.as_ref().map(|key| key.number),
             branch_name: view.branch_name.clone(),
             total_tokens: self.tokens,
             total_cost_micros: spent.spent_micros,
@@ -174,6 +174,21 @@ impl ActiveRunRecord {
 }
 
 impl RunnerRegistry {
+    /// Only intake owns a queue item. Picking that same item in Run… still
+    /// gives the run its identity without transferring queue ownership.
+    pub(crate) fn register(&mut self, run_id: String, run: ActiveRun, from_queue: bool) {
+        let record = &run.record;
+        if from_queue && let Some(key) = &record.work_key {
+            let db = record.db.as_ref();
+            let project = &record.project_name;
+            self.queue_items
+                .retain(|_, item| !item.is(db, project, key));
+            self.queue_items
+                .insert(run_id.clone(), QueueItem::new(db, project, key));
+        }
+        self.active_runs.insert(run_id, run);
+    }
+
     /// The run number a new run of the project at `project_root` gets: the database's next
     /// number, or past any number already handed out to a run still going in this session.
     pub(crate) fn next_run_number(&self, project_root: &Path, next_in_database: u32) -> u32 {

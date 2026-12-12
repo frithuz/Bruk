@@ -11,11 +11,14 @@ use std::collections::BTreeMap;
 
 use factory_config::ProjectSettings;
 use factory_module_api::issues::Issue;
+use factory_types::WorkKey;
 use factory_workflows::{WorkflowInputSpec, WorkflowOverviewEntry};
 use nsh_core::prelude::*;
 
 use crate::project_settings::project_settings;
-use crate::runs::spawn::{NotStarted, RunInputs, spawn_real_workflow_run, switched_off_message};
+use crate::runs::spawn::{
+    NotStarted, RunInputs, RunValue, spawn_real_workflow_run, switched_off_message,
+};
 use crate::shell::shell;
 use crate::state::{Core, core};
 use crate::work_queue::queues;
@@ -27,12 +30,12 @@ use crate::workspace::workspace;
 const ISSUES_LISTED: usize = 8;
 
 /// What Run… has been given so far: the workflow it's for and the value of each of its inputs,
-/// an issue input's being its issue's number.
+/// an issue input's being its work key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RunForm {
     pub(crate) project: String,
     pub(crate) workflow_id: String,
-    pub(crate) values: BTreeMap<String, String>,
+    pub(crate) values: BTreeMap<String, RunValue>,
     /// What each issue input's pick is narrowed to, by input name.
     pub(crate) issue_searches: BTreeMap<String, String>,
 }
@@ -48,7 +51,7 @@ pub(crate) fn reset_run_form(project: &str, workflow_id: &str, inputs: &[Workflo
     let values = inputs
         .iter()
         .filter(|input| !input.issue)
-        .filter_map(|input| Some((input.name.clone(), input.default.clone()?)))
+        .filter_map(|input| Some((input.name.clone(), RunValue::Text(input.default.clone()?))))
         .collect();
     run_form().set(RunForm {
         project: project.to_owned(),
@@ -78,16 +81,35 @@ pub fn run_form_inputs(workflow_id: &str) -> Vec<WorkflowInputSpec> {
     })
 }
 
-/// What Run… has for the input `name`: text, or an issue's number.
 pub fn run_form_value(name: &str) -> String {
-    run_form().with(|form| form.values.get(name).cloned().unwrap_or_default())
+    run_form().with(|form| match form.values.get(name) {
+        Some(RunValue::Text(value)) => value.clone(),
+        _ => String::new(),
+    })
 }
 
-/// Gives the input `name` `value` in Run…: text, or an issue's number.
 pub fn set_run_form_value(name: &str, value: &str) {
-    let (name, value) = (name.to_owned(), value.to_owned());
     run_form().update(|form| {
-        form.values.insert(name, value);
+        form.values
+            .insert(name.to_owned(), RunValue::Text(value.to_owned()));
+    });
+}
+
+pub fn run_form_issue(name: &str) -> Option<WorkKey> {
+    run_form().with(|form| match form.values.get(name) {
+        Some(RunValue::Issue(key)) => Some(key.clone()),
+        _ => None,
+    })
+}
+
+pub fn toggle_run_form_issue(name: &str, key: &WorkKey) {
+    run_form().update(|form| {
+        if matches!(form.values.get(name), Some(RunValue::Issue(picked)) if picked == key) {
+            form.values.remove(name);
+        } else {
+            form.values
+                .insert(name.to_owned(), RunValue::Issue(key.clone()));
+        }
     });
 }
 
@@ -119,25 +141,25 @@ pub(crate) fn issue_matches_search(issue: &Issue, search: &str) -> bool {
 /// The selected project's issues the issue pick of the input `name` lists: those the work queue
 /// knows (synced, queued or unmatched), newest first, narrowed to what's searched for, and the
 /// one picked whatever the search.
-pub fn run_form_issues(name: &str) -> Vec<Issue> {
+pub fn run_form_issues(name: &str) -> Vec<(WorkKey, Issue)> {
     let search = run_form_issue_search(name).trim().to_lowercase();
-    let picked = run_form_value(name);
+    let picked = run_form_issue(name);
     core().with(|core| {
         queues().with(|queues| {
             let project = core.selected_project_name();
-            let known = queues.queue_for_name(core, &project).known_issues();
-            let mut listed: Vec<Issue> = known
+            let mut known = queues.queue_for_name(core, &project).known_work();
+            let mut listed: Vec<_> = known
                 .iter()
-                .filter(|issue| issue_matches_search(issue, &search))
+                .rev()
+                .filter(|(_, issue)| issue_matches_search(issue, &search))
                 .take(ISSUES_LISTED)
-                .cloned()
+                .map(|(key, issue)| (key.clone(), issue.clone()))
                 .collect();
-            if let Some(issue) = known
-                .into_iter()
-                .find(|issue| issue.number.to_string() == picked)
-                && !listed.iter().any(|listed| listed.number == issue.number)
+            if let Some(key) = picked
+                && !listed.iter().any(|(listed, _)| *listed == key)
+                && let Some(issue) = known.remove(&key)
             {
-                listed.insert(0, issue);
+                listed.insert(0, (key, issue));
             }
             listed
         })
@@ -155,7 +177,7 @@ pub fn run_form_missing(workflow_id: &str) -> Vec<String> {
 impl RunForm {
     /// What Run… was given, when it's for the workflow `workflow_id` of project `project`;
     /// nothing otherwise.
-    fn values_for(&self, project: &str, workflow_id: &str) -> BTreeMap<String, String> {
+    fn values_for(&self, project: &str, workflow_id: &str) -> BTreeMap<String, RunValue> {
         if self.project == project && self.workflow_id == workflow_id {
             self.values.clone()
         } else {
@@ -165,14 +187,18 @@ impl RunForm {
 }
 
 /// The inputs of `inputs` that need a value and have none in `values`.
-fn missing_inputs(inputs: &[WorkflowInputSpec], values: &BTreeMap<String, String>) -> Vec<String> {
+fn missing_inputs(
+    inputs: &[WorkflowInputSpec],
+    values: &BTreeMap<String, RunValue>,
+) -> Vec<String> {
     inputs
         .iter()
         .filter(|input| input.needs_value())
         .filter(|input| {
-            values
-                .get(&input.name)
-                .is_none_or(|value| value.trim().is_empty())
+            values.get(&input.name).is_none_or(|value| match value {
+                RunValue::Text(text) => input.issue || text.trim().is_empty(),
+                RunValue::Issue(_) => !input.issue,
+            })
         })
         .map(|input| input.name.clone())
         .collect()
@@ -233,7 +259,7 @@ pub fn start_run_from_form(workflow_id: &str) -> bool {
 
 /// Demo Mode's Run…, which starts no real run: the workflow's overview counts one, titled after
 /// its issue, when it could start.
-fn start_demo_run(workflow_id: &str, values: &BTreeMap<String, String>) -> bool {
+fn start_demo_run(workflow_id: &str, values: &BTreeMap<String, RunValue>) -> bool {
     let mut started = false;
     batch(|| {
         core().with_untracked(|core| {
@@ -266,12 +292,14 @@ fn start_demo_run(workflow_id: &str, values: &BTreeMap<String, String>) -> bool 
                         .iter()
                         .find(|input| input.issue)
                         .and_then(|input| values.get(&input.name))
-                        .and_then(|number| number.trim().parse::<u32>().ok())
-                        .and_then(|number| {
+                        .and_then(|value| {
+                            let RunValue::Issue(key) = value else {
+                                return None;
+                            };
                             queues().with_untracked(|queues| {
                                 queues
                                     .queue_for_name(core, &project)
-                                    .known_issue(number)
+                                    .known_issue(key)
                                     .map(|issue| issue.title)
                             })
                         });
