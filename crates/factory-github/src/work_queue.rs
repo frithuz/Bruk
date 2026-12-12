@@ -226,25 +226,26 @@ pub struct ProjectWorkQueue {
     /// don't pass the intake filters or come from an author the project doesn't trust.
     #[serde(default)]
     manually_queued_work: BTreeSet<WorkKey>,
-    /// Whether only issues from authors the source trusts (on GitHub, the repository's owner,
-    /// members and collaborators) are queued. Anyone else's issues wait in Unmatched, where people
-    /// can still queue them.
-    #[serde(default = "trusted_authors_only_by_default")]
-    pub trusted_authors_only: bool,
-    /// The filter qualifiers of the project's issue source, for how clauses read in summaries and
-    /// reasons. Not saved: set from the source whenever the project's settings are applied.
+    /// Restored from project connections and module descriptors, never from saved queue data.
     #[serde(skip)]
-    pub qualifiers: Vec<IssueFilterQualifier>,
-    /// What the project's issue source calls the authors it trusts (`"members and
-    /// collaborators"`), for why anyone else's issues wait in Unmatched; blank for
-    /// [`DEFAULT_TRUSTED_AUTHORS`]. Not saved: set from the source whenever the project's settings
-    /// are applied.
-    #[serde(skip)]
-    pub trusted_authors: String,
+    pub source_rules: BTreeMap<ProjectSourceId, QueueSourceRules>,
 }
 
-fn trusted_authors_only_by_default() -> bool {
-    true
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueSourceRules {
+    pub trusted_authors_only: bool,
+    pub trusted_authors: String,
+    pub qualifiers: BTreeMap<WorkKind, Vec<IssueFilterQualifier>>,
+}
+
+impl Default for QueueSourceRules {
+    fn default() -> Self {
+        Self {
+            trusted_authors_only: true,
+            trusted_authors: DEFAULT_TRUSTED_AUTHORS.into(),
+            qualifiers: BTreeMap::new(),
+        }
+    }
 }
 
 fn sample_issue(number: u32) -> WorkKey {
@@ -336,9 +337,7 @@ impl ProjectWorkQueue {
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
-            trusted_authors_only: true,
-            qualifiers: Vec::new(),
-            trusted_authors: String::new(),
+            source_rules: BTreeMap::new(),
         }
     }
 
@@ -589,9 +588,7 @@ impl ProjectWorkQueue {
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
-            trusted_authors_only: true,
-            qualifiers: Vec::new(),
-            trusted_authors: String::new(),
+            source_rules: BTreeMap::new(),
             sync_backlog: vec![
                 WorkQueueItem {
                     work_key: sample_issue(340),
@@ -730,9 +727,7 @@ impl ProjectWorkQueue {
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
-            trusted_authors_only: true,
-            qualifiers: Vec::new(),
-            trusted_authors: String::new(),
+            source_rules: BTreeMap::new(),
         }
     }
 
@@ -828,9 +823,7 @@ impl ProjectWorkQueue {
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
-            trusted_authors_only: true,
-            qualifiers: Vec::new(),
-            trusted_authors: String::new(),
+            source_rules: BTreeMap::new(),
         }
     }
 
@@ -892,9 +885,7 @@ impl ProjectWorkQueue {
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
-            trusted_authors_only: true,
-            qualifiers: Vec::new(),
-            trusted_authors: String::new(),
+            source_rules: BTreeMap::new(),
         }
     }
 
@@ -1026,39 +1017,44 @@ impl ProjectWorkQueue {
         None
     }
 
-    /// What the project's issue source calls the authors it trusts: [`Self::trusted_authors`],
-    /// or [`DEFAULT_TRUSTED_AUTHORS`] while that's blank.
-    pub fn trusted_authors_phrase(&self) -> &str {
-        match self.trusted_authors.trim() {
-            "" => DEFAULT_TRUSTED_AUTHORS,
-            phrase => phrase,
-        }
-    }
-
-    fn listing_failure(
-        &self,
-        issue: &Issue,
-        filters: &[IssueFilterClause],
-        matches: &ProviderMatches,
-    ) -> Option<String> {
-        if self.trusted_authors_only && !issue.author_trusted {
-            let trusted = self.trusted_authors_phrase();
+    fn author_failure(&self, key: &WorkKey, issue: &Issue) -> Option<String> {
+        let rules = self.source_rules.get(&key.source_id);
+        if !issue.author_trusted && rules.is_none_or(|rules| rules.trusted_authors_only) {
+            let trusted = rules.map_or(DEFAULT_TRUSTED_AUTHORS, |rules| {
+                rules.trusted_authors.as_str()
+            });
             return Some(match issue.author.as_deref() {
                 Some(author) => format!("Opened by @{author}, not one of the project's {trusted}"),
                 None => format!("Opened by someone not among the project's {trusted}"),
             });
         }
+        None
+    }
+
+    fn filter_failure(
+        &self,
+        key: &WorkKey,
+        issue: &Issue,
+        filters: &[IssueFilterClause],
+        matches: &ProviderMatches,
+    ) -> Option<String> {
+        let qualifiers = self
+            .source_rules
+            .get(&key.source_id)
+            .and_then(|rules| rules.qualifiers.get(&key.kind))
+            .map_or(&[][..], Vec::as_slice);
         for clause in filters {
             match clause.matches(issue) {
                 Some(true) => {}
-                Some(false) => return Some(clause.mismatch_reason_in(&self.qualifiers)),
+                Some(false) => return Some(clause.mismatch_reason_in(qualifiers)),
                 None => {
-                    if !self
-                        .intakes
-                        .iter()
-                        .any(|row| matches.contains(row.id, issue.number))
-                    {
-                        return Some(clause.mismatch_reason_in(&self.qualifiers));
+                    if !self.intakes.iter().any(|row| {
+                        row.enabled
+                            && row.source_id == key.source_id
+                            && row.kind == key.kind
+                            && matches.contains(row.id, issue.number)
+                    }) {
+                        return Some(clause.mismatch_reason_in(qualifiers));
                     }
                 }
             }
@@ -1263,7 +1259,7 @@ impl ProjectWorkQueue {
             } else {
                 issue.body.clone()
             };
-            let failure = self.listing_failure(issue, &filters, matches);
+            let failure = self.author_failure(&work_key, issue);
             let mut assignment = self.assignment(&work_key, issue, matches);
             let primary_badge = self.pick_primary_badge(issue, assignment.as_ref());
 
@@ -1310,12 +1306,15 @@ impl ProjectWorkQueue {
             let (Some(assignment), None) = (assignment, &failure) else {
                 self.unmatched_details
                     .insert(work_key.clone(), (description, issue.url.clone()));
+                let reason = failure
+                    .or_else(|| self.filter_failure(&work_key, issue, &filters, matches))
+                    .unwrap_or_else(|| "No matching intake".into());
                 next_unmatched.push(UnmatchedIssue {
                     work_key,
                     key: issue.key.clone(),
                     title: issue.title.clone(),
                     labels: issue.labels.clone(),
-                    reason: failure.unwrap_or_else(|| "No matching intake".into()),
+                    reason,
                 });
                 continue;
             };
@@ -1421,7 +1420,11 @@ impl ProjectWorkQueue {
                 continue;
             }
 
-            if self.listing_failure(issue, filters, matches).is_some() {
+            if self.author_failure(&work_key, issue).is_some()
+                || self
+                    .filter_failure(&work_key, issue, filters, matches)
+                    .is_some()
+            {
                 continue;
             }
             let label = self.pick_primary_badge(issue, None);
@@ -2037,22 +2040,28 @@ impl ProjectWorkQueue {
                 kept.push(item);
                 continue;
             }
-            let issue = self
-                .snapshot(key)
-                .cloned()
-                .unwrap_or_else(|| self.issue_from_item(&item));
             if item.matched_rule.starts_with("manual override") {
                 kept.push(item);
                 continue;
             }
-            if let Some(assignment) = self.assignment(key, &issue, &ProviderMatches::default()) {
+            // Demo cards have no provider snapshot to recheck.
+            let snapshot = self.snapshot(key);
+            let failure = snapshot.and_then(|issue| self.author_failure(key, issue));
+            let issue = snapshot
+                .cloned()
+                .unwrap_or_else(|| self.issue_from_item(&item));
+            if (failure.is_none() || self.queued_by_hand(&item))
+                && let Some(assignment) = self.assignment(key, &issue, &ProviderMatches::default())
+            {
                 assignment.apply(&mut item);
             } else if self.queued_by_hand(&item) {
                 Assignment::manual().apply(&mut item);
             } else {
                 let filters = current.common_filters(&key.source_id, key.kind);
-                let reason = self
-                    .listing_failure(&issue, &filters, &ProviderMatches::default())
+                let reason = failure
+                    .or_else(|| {
+                        self.filter_failure(key, &issue, &filters, &ProviderMatches::default())
+                    })
                     .unwrap_or_else(|| "No matching intake".into());
                 self.unmatched_details
                     .insert(key.clone(), (item.description, item.issue_url));
@@ -3024,9 +3033,12 @@ mod tests {
     #[test]
     fn issues_from_untrusted_authors_wait_in_unmatched_unless_the_project_allows_anyone() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        assert!(queue.trusted_authors_only, "on by default");
         // As GitHub Issues' descriptor names them.
-        queue.trusted_authors = "members and collaborators".to_owned();
+        queue
+            .source_rules
+            .entry(sample_issue(1).source_id)
+            .or_default()
+            .trusted_authors = "members and collaborators".to_owned();
         configure(&mut queue, vec![intake("Fix issue", &[])]);
         let mut anonymous = ready_issue(6, "", None);
         anonymous.author = None;
@@ -3089,7 +3101,11 @@ mod tests {
         );
 
         // With the check off, everyone's issues are queued.
-        queue.trusted_authors_only = false;
+        queue
+            .source_rules
+            .entry(sample_issue(1).source_id)
+            .or_default()
+            .trusted_authors_only = false;
         let diff = queue.apply_issues("acme/my-app", &demoted);
         assert_eq!(diff.newly_queued, [2, 3, 5, 6].map(sample_issue));
         assert!(queue.unmatched_issues.is_empty());
@@ -3111,7 +3127,6 @@ mod tests {
         };
 
         // Until the project's settings name the source's words, Bruk's own.
-        assert_eq!(queue.trusted_authors_phrase(), "trusted authors");
         queue.apply_issues("acme.MKT", &issues);
         assert_eq!(
             reasons(&queue),
@@ -3121,7 +3136,11 @@ mod tests {
             ]
         );
 
-        queue.trusted_authors = "board members".to_owned();
+        queue
+            .source_rules
+            .entry(sample_issue(1).source_id)
+            .or_default()
+            .trusted_authors = "board members".to_owned();
         queue.apply_issues("acme.MKT", &issues);
         assert_eq!(
             reasons(&queue),
@@ -3134,8 +3153,7 @@ mod tests {
         // The words come from the source each time settings are applied, never from what's saved.
         let loaded: ProjectWorkQueue =
             serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
-        assert_eq!(loaded.trusted_authors, "");
-        assert_eq!(loaded.trusted_authors_phrase(), "trusted authors");
+        assert!(loaded.source_rules.is_empty());
     }
 
     /// `issue`, completed in the tracker on 5 December.
@@ -3547,7 +3565,11 @@ mod tests {
         assert!(queue.unmatched_issues.is_empty());
 
         // A project that queues anyone's issues shows the untrusted author's too.
-        queue.trusted_authors_only = false;
+        queue
+            .source_rules
+            .entry(plan_issue(1).source_id)
+            .or_default()
+            .trusted_authors_only = false;
         sync_from_plan(&mut queue, issues(), true);
         assert_eq!(done_numbers(&queue), [3, 2]);
         assert!(queue.unmatched_issues.is_empty());
@@ -3665,7 +3687,6 @@ mod tests {
             );
         }
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.trusted_authors_only = false;
         queue.apply_issues("acme/my-app", &[completed(bug(1))]);
         assert_eq!(
             queue.work_item(&sample_issue(1)).unwrap().status_text,

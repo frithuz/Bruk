@@ -683,15 +683,14 @@ pub fn toggle_project_auto_start() {
     }
 }
 
-/// Turns the check that only queues issues from the repository's owner, members and
-/// collaborators on or off. It applies from the next sync.
-pub fn toggle_project_trusted_authors_only() {
+/// Change automatic intake for one connection from its next sync.
+pub fn toggle_project_trusted_authors_only(source_id: &ProjectSourceId) {
     batch(|| {
         core().with_untracked(|core| {
             queues().update(|queues| {
                 project_settings().update(|settings_state| {
                     let settings = settings_state.ensure_project_settings_mut(core);
-                    if let Some(source) = settings.sources.first_settings_mut() {
+                    if let Some(source) = settings.sources.settings_mut(source_id) {
                         source.trusted_authors_only = !source.trusted_authors_only;
                     }
                     settings_state.project_settings_error = None;
@@ -1104,24 +1103,22 @@ pub(crate) fn apply_project_settings_to_queue(
     queue: &mut ProjectWorkQueue,
 ) {
     queue.max_agent_slots = settings.max_concurrent_runs;
-    queue.trusted_authors_only = settings
-        .sources
-        .first()
-        .is_none_or(|s| s.settings.trusted_authors_only);
     queue.intakes = settings.intakes.clone();
-    queue.qualifiers.clear();
-    queue.trusted_authors = String::new();
-    if let Some(source) = settings.sources.first()
-        && let Some(mut info) = crate::issue_sources::issue_sources_untracked()
-            .into_iter()
+    let descriptors = crate::issue_sources::issue_sources_untracked();
+    queue.source_rules.clear();
+    for source in settings.sources.iter() {
+        let rules = queue.source_rules.entry(source.id.clone()).or_default();
+        rules.trusted_authors_only = source.settings.trusted_authors_only;
+        if let Some(info) = descriptors
+            .iter()
             .find(|info| info.descriptor.id.as_str() == source.module_source_id)
-    {
-        queue.qualifiers = info
-            .qualifiers
-            .remove(&factory_types::WorkKind::Issue)
-            .unwrap_or_default();
-        queue.trusted_authors = info.descriptor.trusted_authors_phrase().to_owned();
-        queue.tracker_name = info.descriptor.name;
+        {
+            rules.qualifiers.clone_from(&info.qualifiers);
+            rules.trusted_authors = info.descriptor.trusted_authors_phrase().to_owned();
+            if settings.sources.first() == Some(source) {
+                queue.tracker_name.clone_from(&info.descriptor.name);
+            }
+        }
     }
 }
 

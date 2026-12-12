@@ -1446,67 +1446,66 @@ fn intake_rule_row(order: usize, rule: &ProjectIntake) -> impl IntoElement {
 /// What's under the trusted authors switch when the project's source has nothing of its own to say.
 const TRUSTED_AUTHORS_NOTE: &str = "Anyone can open an issue. Issues from others wait in Unmatched, where you can still queue them yourself.";
 
-/// The active project's source's words for the authors it trusts, and what it says under the
-/// switch: Bruk's own for a source no module that is on offers.
-fn trusted_authors_words(source: Option<IssueSourceKind>) -> (String, String) {
-    match source.and_then(|s| store::issue_source(s.module_source())) {
-        Some(info) => (
-            info.descriptor.trusted_authors_phrase().to_owned(),
-            info.descriptor
-                .trusted_authors_note()
-                .unwrap_or(TRUSTED_AUTHORS_NOTE)
-                .to_owned(),
-        ),
-        None => (
-            DEFAULT_TRUSTED_AUTHORS.to_owned(),
-            TRUSTED_AUTHORS_NOTE.to_owned(),
-        ),
-    }
-}
-
 fn trusted_authors_card() -> impl IntoElement {
     dynamic(|| {
         let settings = store::active_project_settings();
-        let checked = settings
-            .sources
-            .first()
-            .is_none_or(|s| s.settings.trusted_authors_only);
-        let (trusted, note) = trusted_authors_words(settings.issue_source());
-        let title = format!("Only queue issues from {trusted}");
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(16.0))
-            .px(px(16.0))
-            .py(px(13.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::card_bg())
-            .child(
+        let multiple = settings.sources.iter().nth(1).is_some();
+        let mut cards = view().gap(px(12.0));
+        for source in settings.sources.iter() {
+            let id = source.id.clone();
+            let info = store::issue_source(&source.module_source_id);
+            let descriptor = info.as_ref().map(|info| &info.descriptor);
+            let trusted =
+                descriptor.map_or(DEFAULT_TRUSTED_AUTHORS, |d| d.trusted_authors_phrase());
+            let note = descriptor
+                .and_then(|d| d.trusted_authors_note())
+                .unwrap_or(TRUSTED_AUTHORS_NOTE)
+                .to_owned();
+            let mut title = format!("Only queue issues from {trusted}");
+            let mut test_id = "ps-trusted-authors-checkbox".to_owned();
+            if multiple {
+                let name = descriptor.map_or(source.module_source_id.as_str(), |d| d.name.as_str());
+                title = format!("{name} · {title}");
+                test_id = format!("{test_id}-{}", id.as_str());
+            }
+            cards = cards.child(
                 view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap(px(2.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .px(px(16.0))
+                    .py(px(13.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(palette::border_color())
+                    .bg(palette::card_bg())
                     .child(
-                        text(title.clone())
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text_primary()),
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                text(title.clone())
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::text_primary()),
+                            )
+                            .child(
+                                text(note)
+                                    .text_size(px(11.5))
+                                    .text_color(palette::text_muted()),
+                            ),
                     )
-                    .child(
-                        text(note)
-                            .text_size(px(11.5))
-                            .text_color(palette::text_muted()),
-                    ),
-            )
-            .child(macos_checkbox(
-                "ps-trusted-authors-checkbox",
-                title,
-                checked,
-                store::toggle_project_trusted_authors_only,
-            ))
+                    .child(macos_checkbox(
+                        &test_id,
+                        title,
+                        source.settings.trusted_authors_only,
+                        move || store::toggle_project_trusted_authors_only(&id),
+                    )),
+            );
+        }
+        cards
     })
 }
 
@@ -3375,7 +3374,7 @@ fn macos_switch(
 }
 
 fn macos_checkbox(
-    test_id: &'static str,
+    test_id: &str,
     label: impl Into<String>,
     checked: bool,
     on_toggle: impl Fn() + 'static,

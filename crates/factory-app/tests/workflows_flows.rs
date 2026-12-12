@@ -21,13 +21,17 @@ fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     let project = db.register_project("app", repo, "main", "").unwrap();
     let mut queue = ProjectWorkQueue::empty("app");
-    queue.trusted_authors_only = false;
 
     let github = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 12);
     let plan = WorkKey::new(ProjectSourceId::new("itsaplan"), WorkKind::Issue, 12);
     for (key, issue) in [
-        (&github, Issue::new(12, "Bug", "")),
-        (&plan, Issue::new(12, "Request", "").with_key("MKT-12")),
+        (&github, Issue::new(12, "Bug", "").with_author_trusted(true)),
+        (
+            &plan,
+            Issue::new(12, "Request", "")
+                .with_author_trusted(true)
+                .with_key("MKT-12"),
+        ),
     ] {
         let mut row = factory_types::ProjectIntake::new(
             key.source_id.as_str(),

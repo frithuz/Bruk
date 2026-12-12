@@ -5939,7 +5939,6 @@ fn automatic_start_passes_over_only_the_stopped_trackers_issue() {
     use factory_module_api::issues::{Issue, IssueList};
 
     let mut queue = ProjectWorkQueue::empty("web");
-    queue.trusted_authors_only = false;
     queue.intakes.add(issue_intake("Fix issue", None)).unwrap();
     let mut row = issue_intake("Fix issue", None);
     row.name = "Plan".into();
@@ -5947,14 +5946,21 @@ fn automatic_start_passes_over_only_the_stopped_trackers_issue() {
     queue.intakes.add(row).unwrap();
     let github = github_issue(12);
     let plan = plan_issue(12);
-    queue.apply_issues("acme/web", &[Issue::new(12, "Bug", "")]);
+    queue.apply_issues(
+        "acme/web",
+        &[Issue::new(12, "Bug", "").with_author_trusted(true)],
+    );
     queue.apply_issue_list(
         &plan.source_id,
         plan.kind,
         "It's a Plan",
         &IssueList::new(
             "acme.MKT",
-            vec![Issue::new(12, "Request", "").with_key("MKT-12")],
+            vec![
+                Issue::new(12, "Request", "")
+                    .with_author_trusted(true)
+                    .with_key("MKT-12"),
+            ],
         ),
     );
     let run = queue.start_issue(&github).unwrap();
@@ -5984,7 +5990,6 @@ fn automatic_start_passes_over_only_the_stopped_trackers_issue() {
 #[test]
 fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on() {
     let mut queue = ProjectWorkQueue::empty("web");
-    queue.trusted_authors_only = false;
     queue.intakes = factory_types::ProjectIntakes::try_from(vec![
         issue_intake("Docs", Some("docs")),
         issue_intake("Fix issue", None),
@@ -5996,6 +6001,7 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
             format!("Issue {number}"),
             format!("https://github.com/acme/web/issues/{number}"),
         )
+        .with_author_trusted(true)
         .with_labels(labels.iter().map(|label| (*label).to_owned()))
     };
     queue.apply_issues(
@@ -6202,7 +6208,6 @@ fn auto_start_off_item(s: &AppState) -> Option<Vec<u32>> {
 /// Web's work queue, its issues #1 to #3 queued for Fix issue.
 fn queued_web_issues() -> ProjectWorkQueue {
     let mut queue = ProjectWorkQueue::empty("web");
-    queue.trusted_authors_only = false;
     queue.intakes.add(issue_intake("Fix issue", None)).unwrap();
     let issues: Vec<_> = (1..=3)
         .map(|number| {
@@ -6211,6 +6216,7 @@ fn queued_web_issues() -> ProjectWorkQueue {
                 format!("Issue {number}"),
                 format!("https://github.com/acme/web/issues/{number}"),
             )
+            .with_author_trusted(true)
         })
         .collect();
     queue.apply_issues("acme/web", &issues);
@@ -6950,6 +6956,98 @@ fn the_run_history_opens_on_its_project_and_opens_any_run_on_any_page() {
 }
 
 #[test]
+fn intake_trust_follows_each_connection_and_disabling_a_kind_only_clears_its_waiting_work() {
+    use factory_config::{ProjectSource, ProjectSources};
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList, PullRequest};
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind};
+
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let mut settings = factory_config::ProjectSettings::empty("Tools", "", "main");
+    let repo = ProjectSourceId::new("team:repo");
+    let board = ProjectSourceId::new("marketing");
+    let mut plan = ProjectSource::new(board.clone(), "itsaplan");
+    plan.settings.trusted_authors_only = false;
+    settings.sources =
+        ProjectSources::try_from(vec![plan, ProjectSource::new(repo.clone(), "github")]).unwrap();
+    let mut issues = ProjectIntake::new("Bugs", repo.clone(), WorkKind::Issue);
+    issues.filters.push(IssueFilterClause::label("bug"));
+    let issues_id = issues.id;
+    settings.intakes = factory_types::ProjectIntakes::try_from(vec![
+        issues,
+        ProjectIntake::new("Review", repo.clone(), WorkKind::PullRequest),
+        ProjectIntake::new("Plan", board.clone(), WorkKind::Issue),
+    ])
+    .unwrap();
+    let mut queue = ProjectWorkQueue::empty("Tools");
+    crate::project_settings::apply_project_settings_to_queue(&settings, &mut queue);
+    let issue = Issue::new(1, "Work", "").with_label("bug");
+    let trusted = Issue::new(2, "Trusted", "")
+        .with_author_trusted(true)
+        .with_label("bug");
+    let pr = |i: Issue| {
+        i.with_pull_request(PullRequest::new(
+            "fix",
+            "main",
+            "abc",
+            false,
+            "refs/pull/1/head",
+        ))
+    };
+    let diff = queue.apply_issue_list(
+        &board,
+        WorkKind::Issue,
+        "Plan",
+        &IssueList::new("board", vec![issue.clone()]),
+    );
+    assert_eq!((diff.ready_count, diff.unmatched_count), (1, 0));
+    let diff = queue.apply_issue_list(
+        &repo,
+        WorkKind::PullRequest,
+        "GitHub",
+        &IssueList::new("repo", vec![pr(issue.clone()), pr(trusted.clone())]),
+    );
+    assert_eq!((diff.ready_count, diff.unmatched_count), (1, 1));
+    let diff = queue.apply_issue_list(
+        &repo,
+        WorkKind::Issue,
+        "GitHub",
+        &IssueList::new(
+            "repo",
+            vec![
+                issue,
+                trusted,
+                Issue::new(3, "Docs", "").with_author_trusted(true),
+            ],
+        ),
+    );
+    assert_eq!((diff.ready_count, diff.unmatched_count), (1, 2));
+    let key = |kind, n| WorkKey::new(repo.clone(), kind, n);
+    let before = settings.intakes.clone();
+    settings
+        .intakes
+        .edit(issues_id, |row| row.enabled = false)
+        .unwrap();
+    queue.reconcile_intakes(&before, &settings.intakes);
+    for n in 1..=3 {
+        assert!(queue.known_issue(&key(WorkKind::Issue, n)).is_none());
+    }
+    assert_eq!(queue.items.len(), 2);
+    assert!(
+        queue
+            .work_item(&WorkKey::new(board, WorkKind::Issue, 1))
+            .is_some()
+    );
+    assert!(queue.work_item(&key(WorkKind::PullRequest, 2)).is_some());
+    assert_eq!(queue.unmatched_issues.len(), 1);
+    assert_eq!(
+        queue.unmatched_issues[0].work_key,
+        key(WorkKind::PullRequest, 1)
+    );
+    assert!(queue.known_issue(&key(WorkKind::PullRequest, 1)).is_some());
+}
+
+#[test]
 fn project_sources_round_trip_and_resolve_by_project_id() {
     use factory_config::{ProjectSource, ProjectSources};
     use factory_types::{ProjectSourceId, WorkKey, WorkKind};
@@ -7169,13 +7267,14 @@ fn intake_edits_persist_routing_and_leave_run_history_alone() {
     settings.intakes = rows.clone();
     let mut queue = ProjectWorkQueue::empty("web");
     queue.intakes = rows.clone();
-    queue.trusted_authors_only = false;
     queue.apply_issues(
         "acme/web",
         &[
-            Issue::new(1, "Bug", "").with_labels(["bug"]),
-            Issue::new(2, "Docs", ""),
-            Issue::new(3, "Done", ""),
+            Issue::new(1, "Bug", "")
+                .with_author_trusted(true)
+                .with_labels(["bug"]),
+            Issue::new(2, "Docs", "").with_author_trusted(true),
+            Issue::new(3, "Done", "").with_author_trusted(true),
         ],
     );
     queue.reconcile_intakes(&ProjectIntakes::default(), &rows);
@@ -7339,7 +7438,6 @@ fn source_removal_persists_only_its_own_pending_work_and_intake_changes() {
     ])
     .unwrap();
     let mut queue = ProjectWorkQueue::empty("web");
-    queue.trusted_authors_only = false;
 
     for (id, kind) in [
         (&source, WorkKind::Issue),
@@ -7349,7 +7447,9 @@ fn source_removal_persists_only_its_own_pending_work_and_intake_changes() {
         let mut row = ProjectIntake::new(format!("{id:?} {kind:?}"), id.clone(), kind);
         row.filters.push(IssueFilterClause::label("bug"));
         queue.intakes.add(row).unwrap();
-        let mut ready = Issue::new(1, "Ready", "").with_labels(["bug"]);
+        let mut ready = Issue::new(1, "Ready", "")
+            .with_author_trusted(true)
+            .with_labels(["bug"]);
         if kind == WorkKind::PullRequest {
             ready = ready.with_pull_request(factory_module_api::issues::PullRequest::new(
                 "fix",

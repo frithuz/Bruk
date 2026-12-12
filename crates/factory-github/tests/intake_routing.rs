@@ -36,7 +36,6 @@ fn removing_intakes_only_clears_the_last_enabled_source_and_kind_pair() {
     use factory_module_api::issues::{Issue, IssueList, PullRequest};
     use factory_types::{ProjectSourceId, WorkKey, WorkKind};
     let mut queue = ProjectWorkQueue::empty("project");
-    queue.trusted_authors_only = false;
     let source = ProjectSourceId::new("repo");
     let key = |number| WorkKey::new(source.clone(), WorkKind::Issue, number);
     let other = ProjectSourceId::new("other");
@@ -55,7 +54,7 @@ fn removing_intakes_only_clears_the_last_enabled_source_and_kind_pair() {
             .unwrap();
         let issues = (1..=6)
             .map(|number| {
-                let issue = Issue::new(number, "Work", "");
+                let issue = Issue::new(number, "Work", "").with_author_trusted(true);
                 if kind == WorkKind::PullRequest {
                     issue.with_pull_request(PullRequest::new(
                         "fix",
@@ -113,7 +112,6 @@ fn complete_base_keeps_unmatched_and_verifies_each_remote_intake_in_order() {
     use factory_types::{ProjectSourceId, WorkKey, WorkKind, intake::IntakeListing};
     let source = ProjectSourceId::new("project");
     let mut queue = ProjectWorkQueue::empty("web");
-    queue.trusted_authors_only = false;
     let mut make = |name, clause| {
         let mut row = ProjectIntake::new(name, source.clone(), WorkKind::Issue);
         row.filters.push(clause);
@@ -138,7 +136,7 @@ fn complete_base_keeps_unmatched_and_verifies_each_remote_intake_in_order() {
             numbers
                 .into_iter()
                 .map(|n| {
-                    let issue = Issue::new(n, "Item", "");
+                    let issue = Issue::new(n, "Item", "").with_author_trusted(true);
                     if n == 1 {
                         issue.with_label("bug")
                     } else {
@@ -168,7 +166,11 @@ fn partial_base_queries_standard_filters_and_merges_hits_once() {
     let mut row = ProjectIntake::new("Bugs", source.clone(), WorkKind::Issue);
     row.filters.push(IssueFilterClause::label("bug"));
     let listing = IntakeListing::read(std::slice::from_ref(&row), |filters| {
-        let bug = |n| Issue::new(n, "Item", "").with_label("bug");
+        let bug = |n| {
+            Issue::new(n, "Item", "")
+                .with_author_trusted(true)
+                .with_label("bug")
+        };
         if filters.is_empty() {
             return Ok(IssueList::new("project", vec![bug(1)]).with_complete(false));
         }
@@ -178,7 +180,6 @@ fn partial_base_queries_standard_filters_and_merges_hits_once() {
     .unwrap();
     assert!(!listing.list.complete);
     let mut queue = ProjectWorkQueue::empty("web");
-    queue.trusted_authors_only = false;
     queue.intakes.add(row).unwrap();
     let diff = queue.apply_intake_listing(&source, WorkKind::Issue, "Tracker", &listing);
     assert_eq!((diff.total_open, diff.ready_count), (2, 2));
