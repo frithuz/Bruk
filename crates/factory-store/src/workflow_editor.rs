@@ -809,24 +809,17 @@ pub fn validate_workflow_editor() {
                             report.add_issues(doc.module_step_issues(&step_types));
                             report.add_warnings(doc.module_step_warnings(&step_types));
                         }
-                        // Intake sends issues only to a workflow an issue can run, as saved.
-                        let (project, workflow_id) = &editors.active_workflow_editor_key;
-                        let intake = project_settings().with_untracked(|settings| {
-                            settings.project_settings.get(project).cloned()
+                        let project = &editors.active_workflow_editor_key.0;
+                        project_settings().with_untracked(|settings| {
+                            if let Some(settings) = settings.project_settings.get(project) {
+                                report.add_issues(workflows.intake_assignment_issues(
+                                    core,
+                                    project,
+                                    &settings.intakes,
+                                    Some(&doc.to_workflow_def()),
+                                ));
+                            }
                         });
-                        let problem = workflows
-                            .workflows_overview_for_name(core, project)
-                            .workflow(workflow_id)
-                            .and_then(|entry| entry.issue_problem());
-                        if let Some(settings) = intake
-                            && let Some(reason) = problem
-                        {
-                            report.add_warnings(intake_rule_warnings(
-                                &settings,
-                                &doc.workflow_name,
-                                &reason,
-                            ));
-                        }
                         let summary = report.summary.clone();
                         editors.workflow_editor_validation = Some(report);
                         shell.status_message = Some(summary);
@@ -835,36 +828,6 @@ pub fn validate_workflow_editor() {
             })
         })
     });
-}
-
-/// What Validate warns of a workflow named `workflow_name` that an issue can't run, for
-/// `reason`: each intake rule of the project's `settings` that sends issues to it, and its
-/// fallback workflow when that's it.
-fn intake_rule_warnings(
-    settings: &factory_config::ProjectSettings,
-    workflow_name: &str,
-    reason: &str,
-) -> Vec<String> {
-    settings
-        .intake_rules
-        .iter()
-        .filter(|rule| rule.workflow_name.trim() == workflow_name)
-        .map(|rule| {
-            let what = if rule.is_fallback() {
-                "The fallback workflow".to_owned()
-            } else {
-                format!(
-                    "Intake rule '{}'",
-                    rule.condition_text(&crate::issue_sources::issue_source_qualifiers_untracked(
-                        settings, factory_types::WorkKind::Issue,
-                    ))
-                )
-            };
-            format!(
-                "{what} sends issues to this workflow, but an issue can't run it: {reason}. Those issues wait in the Work Queue."
-            )
-        })
-        .collect()
 }
 
 /// The sandbox mode `project`'s steps run in when their agent definition names none.
@@ -913,10 +876,22 @@ pub fn save_workflow_editor() {
                     workflows().update(|workflows| {
                         workflow_editors().update(|editors| {
                             let (project, workflow_id) = editors.active_workflow_editor_key.clone();
+                            let wf_def = editors.ensure_workflow_editor_mut(core).to_workflow_def();
+                            if let Some(settings) = settings.project_settings.get(&project) {
+                                let issues = workflows.intake_assignment_issues(
+                                    core, &project, &settings.intakes, Some(&wf_def),
+                                );
+                                if !issues.is_empty() {
+                                    let mut report = editors.ensure_workflow_editor_mut(core).validate();
+                                    report.add_issues(issues);
+                                    shell.status_message = Some(report.summary.clone());
+                                    editors.workflow_editor_validation = Some(report);
+                                    return;
+                                }
+                            }
                             if !core.demo_mode
                                 && let Some(project_root) = core.project_root_by_name(&project)
                             {
-                                let wf_def = editors.ensure_workflow_editor_mut(core).to_workflow_def();
                                 let was_copy_on_edit = editors
                                     .ensure_workflow_editor_mut(core)
                                     .origin

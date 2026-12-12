@@ -6980,3 +6980,78 @@ fn project_sources_round_trip_and_resolve_by_project_id() {
     let missing = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 12);
     assert!(crate::issue_sources::run_issue_source(&state.core, loaded, &missing).is_none());
 }
+
+#[test]
+fn intake_assignments_are_checked_on_save_and_in_the_workflow_editor() {
+    use factory_types::{ProjectIntake, ProjectIntakes, ProjectSourceId, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("web");
+    let dir = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("publish.yaml");
+    let yaml = "id: publish
+name: Publish notes
+inputs:
+  ticket:
+    type: issue
+    required: true
+  version:
+    required: true
+    default: latest
+steps:
+  - kind: shell_command
+    id: notes
+    name: Notes
+    command: 'true'
+";
+    std::fs::write(&path, yaml).unwrap();
+    let db_path = temp.path().join("factory.db");
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let state = state_for(&db_path);
+    update_app_state(|s| {
+        s.set(state);
+        assert!(s.register_project_with_branch("web", &repo.display().to_string(), "main"));
+    });
+    let source = ProjectSourceId::new("github");
+    let mut first = ProjectIntake::new("Bugs", source.clone(), WorkKind::Issue);
+    first.workflow_name = Some("fix-issue".into());
+    let mut second = ProjectIntake::new("Notes", source.clone(), WorkKind::Issue);
+    second.workflow_name = Some("Publish notes".into());
+    let manual = ProjectIntake::new("Manual", source, WorkKind::PullRequest);
+    let rows = |row| ProjectIntakes::try_from(vec![first.clone(), row, manual.clone()]).unwrap();
+    let valid = rows(second.clone());
+    assert!(crate::save_project_intakes(valid.clone()));
+    let mut wrong_kind = second;
+    wrong_kind.kind = WorkKind::PullRequest;
+    assert!(!crate::save_project_intakes(rows(wrong_kind)));
+    let problem = crate::project_settings_error().unwrap();
+    assert!(problem.contains("Notes") && problem.contains("pull_request"));
+    assert_eq!(crate::active_project_settings().intakes, valid);
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let id = db.list_projects().unwrap()[0].id;
+    assert_eq!(
+        db.load_project_settings(id).unwrap().unwrap().intakes,
+        valid
+    );
+
+    // A catalog reload can invalidate an assignment that was valid when saved.
+    let changed = yaml.replace("    default: latest\n", "");
+    std::fs::write(&path, &changed).unwrap();
+    update_app_state(|s| {
+        s.workflows
+            .reload_catalog_for_project(s.core, s.settings, "web");
+    });
+    assert!(!crate::save_project_intakes(valid.clone()));
+    let problem = crate::project_settings_error().unwrap();
+    assert!(problem.contains("Notes") && problem.contains("'version' is required"));
+    crate::open_workflow_editor_from_overview("publish");
+    for action in [crate::validate_workflow_editor, crate::save_workflow_editor] {
+        action();
+        let report = crate::workflow_editor_validation().unwrap();
+        assert!(!report.is_valid);
+        assert_eq!(report.issues, [problem.clone()]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    }
+}

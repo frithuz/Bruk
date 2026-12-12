@@ -3438,22 +3438,6 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     assert!(!app.screen().enabled("id:wfe-header-run").unwrap());
     app.press("id:wfe-header-back").unwrap();
 
-    // Validate on Release notes warns about the rule that sends it issues.
-    app.wait_for("id:wfo-row-release-notes").unwrap();
-    app.press("id:wfo-row-release-notes").unwrap();
-    app.press("id:wfo-inspector-edit").unwrap();
-    app.wait_for("id:wfe-header-validate").unwrap();
-    app.press("id:wfe-header-validate").unwrap();
-    app.wait_for(
-        "\u{2022} Warning: Intake rule 'has label notes' sends issues to this workflow, but an issue can't run it: its input 'version' is required and has no default. Those issues wait in the Work Queue.",
-    )
-    .unwrap();
-    assert!(
-        app.screen()
-            .shows("Valid workflow \u{2014} 1 steps, ready to run, with 1 warning.")
-    );
-    app.press("id:wfe-header-back").unwrap();
-
     // The run already going finishes, and it's the only one.
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("ledger-api · GitHub Issues · acme/ledger-api")

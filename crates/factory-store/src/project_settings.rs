@@ -27,6 +27,7 @@ use crate::secrets::secrets;
 use crate::shell::{ActiveView, shell};
 use crate::state::{Core, core};
 use crate::work_queue::{Queues, queues};
+use crate::workflows_overview::{Workflows, workflows};
 
 /// Each project's settings, the Project Settings page's tab and messages, and the MCP server errors
 /// agents reported.
@@ -247,6 +248,106 @@ pub fn set_project_github_repo(repo: &str) {
             })
         })
     });
+}
+
+impl Workflows {
+    /// Check every assignment when saving settings. The editor checks only assignments
+    /// to its workflow, so an unrelated broken intake cannot prevent an edit.
+    pub(crate) fn intake_assignment_issues(
+        &self,
+        core: &Core,
+        project: &str,
+        intakes: &factory_types::ProjectIntakes,
+        editing: Option<&factory_workflows::WorkflowDef>,
+    ) -> Vec<String> {
+        use factory_types::WorkKind;
+
+        // Demo workflows live only in the overview. Real editor inputs come from the
+        // document being saved, even if the catalog has reloaded since it was opened.
+        let demo = core
+            .demo_mode
+            .then(|| self.workflows_overview_for_name(core, project));
+        intakes
+            .iter()
+            .filter_map(|intake| {
+                let name = intake.workflow_name.as_deref()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let inputs = if let Some(overview) = &demo {
+                    let entry = overview.workflow(name).or_else(|| {
+                        overview
+                            .workflows
+                            .iter()
+                            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+                    });
+                    if editing.is_some_and(|doc| entry.is_none_or(|entry| entry.id != doc.id)) {
+                        return None;
+                    }
+                    entry.map(|entry| entry.inputs.clone())
+                } else {
+                    let workflow = self
+                        .catalogs
+                        .get(project)
+                        .and_then(|catalog| catalog.resolve_workflow_by_id_or_name(name));
+                    if let Some(doc) = editing {
+                        if workflow.map_or_else(
+                            || doc.id != name && !doc.name.eq_ignore_ascii_case(name),
+                            |workflow| workflow.id != doc.id,
+                        ) {
+                            return None;
+                        }
+                        Some(doc.input_specs())
+                    } else {
+                        workflow.map(factory_workflows::WorkflowDef::input_specs)
+                    }
+                };
+                let reason = match inputs {
+                    None => "the workflow was not found".to_owned(),
+                    Some(inputs) => match intake.kind {
+                        WorkKind::Issue => factory_workflows::issue_problem(&inputs)?,
+                        WorkKind::PullRequest => "it has no input of type pull_request".to_owned(),
+                    },
+                };
+                Some(format!(
+                    "Intake '{}' can't run '{}': {reason}.",
+                    intake.name, name
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Save the entire ordered list only if all assigned workflows accept their intake's work.
+pub fn save_project_intakes(intakes: factory_types::ProjectIntakes) -> bool {
+    let mut saved = false;
+    batch(|| {
+        core().with_untracked(|core| {
+            let project = core.selected_project_name();
+            let issues = workflows().with_untracked(|workflows| {
+                workflows.intake_assignment_issues(core, &project, &intakes, None)
+            });
+            project_settings().update(|state| {
+                state.project_settings_feedback = None;
+                if !issues.is_empty() {
+                    state.project_settings_error = Some(issues.join(" "));
+                    return;
+                }
+                state.project_settings_error = None;
+                let previous = std::mem::replace(
+                    &mut state.ensure_project_settings_mut(core).intakes,
+                    intakes,
+                );
+                state.persist_active_project_settings(core);
+                if state.project_settings_error.is_some() {
+                    state.ensure_project_settings_mut(core).intakes = previous;
+                    return;
+                }
+                saved = true;
+            })
+        })
+    });
+    saved
 }
 
 pub fn set_project_fallback_workflow(workflow: &str) {
