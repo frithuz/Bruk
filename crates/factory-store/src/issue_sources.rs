@@ -17,7 +17,9 @@ use factory_module_api::{
 };
 pub use factory_modules::IssueSourceInfo;
 use factory_modules::{HOST_START_LIMIT, HostError, HostState, HostWaitError, ModuleHost};
-use factory_types::{GITHUB_ISSUE_SOURCE, IssueSourceAuthMode, IssueSourceKind};
+use factory_types::{
+    GITHUB_ISSUE_SOURCE, IssueSourceAuthMode, IssueSourceKind, ProjectSourceId, WorkKey,
+};
 use nsh_core::prelude::*;
 use serde_json::Value;
 
@@ -212,26 +214,36 @@ pub(crate) fn issue_project(core: &Core, settings: &ProjectSettings) -> Option<I
     Some(project)
 }
 
-/// Project `settings`'s issue source as a run's issue steps reach it; `None` when Bruk doesn't
-/// keep the project (Demo Mode's samples).
+/// Single-source settings seed the project's connection ID from the module source.
+/// Sync and mutation lookup must use the same mapping.
+pub(crate) fn project_source(settings: &ProjectSettings) -> (ProjectSourceId, &str) {
+    let id = settings.issue_source.module_source();
+    (ProjectSourceId::new(id), id)
+}
+
 pub(crate) fn run_issue_source(
     core: &Core,
     settings: &ProjectSettings,
+    key: &WorkKey,
 ) -> Option<factory_runner::RunIssueSource> {
-    let id = settings.issue_source.module_source();
+    let (source_id, id) = project_source(settings);
     let info = issue_sources_untracked()
         .into_iter()
         .find(|info| info.descriptor.id.as_str() == id);
-    Some(factory_runner::RunIssueSource {
-        id: id.to_owned(),
-        name: info
-            .as_ref()
-            .map_or_else(|| id.to_owned(), |info| info.descriptor.name.clone()),
-        module_name: info
-            .as_ref()
-            .map_or_else(|| id.to_owned(), |info| info.module_name.clone()),
-        project: issue_project(core, settings)?,
-    })
+    factory_runner::RunIssueSource::for_work(
+        key,
+        [factory_runner::RunIssueSource {
+            source_id,
+            id: id.to_owned(),
+            name: info
+                .as_ref()
+                .map_or_else(|| id.to_owned(), |info| info.descriptor.name.clone()),
+            module_name: info
+                .as_ref()
+                .map_or_else(|| id.to_owned(), |info| info.module_name.clone()),
+            project: issue_project(core, settings)?,
+        }],
+    )
 }
 
 /// The settings page of the active project's issue source.

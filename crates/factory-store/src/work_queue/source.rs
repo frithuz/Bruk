@@ -9,7 +9,9 @@ use nsh_core::prelude::*;
 
 use crate::events::{AppEvent, publish};
 use crate::host::module_host_slot;
-use crate::issue_sources::{host_error, issue_project, issue_source_unavailable};
+use crate::issue_sources::{
+    host_error, issue_project, issue_source_unavailable, project_source, run_issue_source,
+};
 use crate::jobs::{flatten_worker_result, run_in_background};
 use crate::project_settings::{apply_project_settings_to_queue, project_settings};
 use crate::runs::held_back::waiting_queue_workflows;
@@ -41,19 +43,17 @@ pub(crate) fn spawn_working_label_update(project_name: &str, key: &WorkKey, add:
                 return None;
             }
             let settings = settings_state.project_settings.get(project_name)?;
-            let source = settings.issue_source.module_source().to_owned();
             if !settings.source_connected
                 || !settings.add_working_label
-                || !settings.issue_source.is_source(key.source_id.as_str())
                 || key.kind != factory_types::WorkKind::Issue
             {
                 return None;
             }
-            Some((source, issue_project(core, settings)?))
+            run_issue_source(core, settings, key)
         })
     });
 
-    let Some((source, project)) = job else {
+    let Some(source) = job else {
         return;
     };
     let work_key = key.clone();
@@ -77,8 +77,8 @@ pub(crate) fn spawn_working_label_update(project_name: &str, key: &WorkKey, add:
             };
             with_host(&slot, |host| {
                 host.update_issue_labels(
-                    &source,
-                    &project,
+                    &source.id,
+                    &source.project,
                     issue_number,
                     &add_labels,
                     &remove_labels,
@@ -162,6 +162,7 @@ pub(crate) fn sync_selected_project_issues(kind: SyncKind) {
 pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
     struct SyncJob {
         project_name: String,
+        source_id: factory_types::ProjectSourceId,
         source: String,
         source_name: String,
         /// The module the source comes from, whose pane can hold settings the source uses.
@@ -242,7 +243,8 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                             return;
                         }
 
-                        let source = settings.issue_source.module_source().to_owned();
+                        let (source_id, source) = project_source(&settings);
+                        let source = source.to_owned();
                         if let Some(why) = issue_source_unavailable(&settings.issue_source) {
                             fail(shell, settings_state, why);
                             return;
@@ -278,6 +280,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                         background_job = Some(SyncJob {
                             filters: settings.effective_intake_filter_clauses(),
                             project_name: settings.project_name,
+                            source_id,
                             source,
                             source_name,
                             module,
@@ -291,6 +294,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
 
     let Some(SyncJob {
         project_name,
+        source_id,
         source,
         source_name,
         module,
@@ -364,7 +368,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                                             if let Some(ref settings) = settings_snapshot {
                                                 apply_project_settings_to_queue(settings, queue);
                                             }
-                                            let diff = queue.apply_issue_list(&factory_types::ProjectSourceId::new(&source), factory_types::WorkKind::Issue, &source_name, &list);
+                                            let diff = queue.apply_issue_list(&source_id, factory_types::WorkKind::Issue, &source_name, &list);
                                             if let Some(ref settings) = settings_snapshot
                                                 && settings.auto_start_matching_work
                                                 && !settings.archived

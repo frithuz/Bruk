@@ -377,9 +377,8 @@ pub struct WorkflowRunRequest {
     /// ([`Issue::key`](factory_module_api::issues::Issue::key), `MKT-12`), which the issue steps
     /// name it by. `None` names it `#<number>`.
     pub issue_key: Option<String>,
-    /// The project's issue source (`issues.backend`), which the issue steps comment on, label
-    /// and move the run's issue through. `None` when the run has none to reach (Demo Mode's
-    /// sample projects, which Bruk doesn't keep).
+    /// The configured source matching the saved work key. Missing for ad hoc runs
+    /// and when the original connection is no longer configured.
     pub issue_source: Option<RunIssueSource>,
     /// The repository pull requests are opened on.
     pub github_repo: Option<String>,
@@ -471,7 +470,9 @@ pub use factory_modules::SubagentSettings;
 /// The issue source a run's issue comes from, for the issue steps.
 #[derive(Debug, Clone)]
 pub struct RunIssueSource {
-    /// The source's id (`github`).
+    /// The connection within this project, as recorded on the work key.
+    pub source_id: factory_types::ProjectSourceId,
+    /// The module's issue source id (`github`).
     pub id: String,
     /// Its name, for the steps' details (`GitHub Issues`).
     pub name: String,
@@ -479,6 +480,18 @@ pub struct RunIssueSource {
     pub module_name: String,
     /// The project, as the source is told about it.
     pub project: IssueProject,
+}
+
+impl RunIssueSource {
+    /// Resolve the original project connection, independent of source order or module ID.
+    pub fn for_work(
+        key: &factory_types::WorkKey,
+        sources: impl IntoIterator<Item = Self>,
+    ) -> Option<Self> {
+        sources
+            .into_iter()
+            .find(|source| source.source_id == key.source_id)
+    }
 }
 
 impl GateDecision {
@@ -6195,6 +6208,7 @@ mod tests {
     /// An issue source for the issue steps: it records what it's asked, fails a comment with
     /// `comment_error` and an added label with `label_error`.
     struct FakeIssues {
+        id: &'static str,
         calls: Mutex<Vec<String>>,
         comment_error: Option<String>,
         label_error: Option<String>,
@@ -6203,7 +6217,7 @@ mod tests {
     impl factory_module_api::issues::IssueSourceProvider for FakeIssues {
         fn descriptor(&self) -> factory_module_api::issues::IssueSourceDescriptor {
             factory_module_api::issues::IssueSourceDescriptor::new(
-                factory_module_api::IssueSourceId::from_static("tracker"),
+                factory_module_api::IssueSourceId::from_static(self.id),
                 "Tracker",
                 "Tk",
             )
@@ -6287,7 +6301,7 @@ mod tests {
         }
     }
 
-    struct FakeIssuesModule(Arc<FakeIssues>);
+    struct FakeIssuesModule(Arc<FakeIssues>, Arc<FakeIssues>);
 
     impl factory_module_api::Module for FakeIssuesModule {
         fn manifest(&self) -> factory_module_api::ModuleManifest {
@@ -6296,11 +6310,12 @@ mod tests {
                 "Tracker Kit",
                 "1",
             )
-            .with_issue_source(factory_module_api::IssueSourceId::from_static("tracker"))
+            .with_issue_source(factory_module_api::IssueSourceId::from_static(self.0.id))
+            .with_issue_source(factory_module_api::IssueSourceId::from_static(self.1.id))
         }
 
         fn issue_sources(&self) -> Vec<Arc<dyn factory_module_api::issues::IssueSourceProvider>> {
-            vec![Arc::clone(&self.0) as Arc<dyn factory_module_api::issues::IssueSourceProvider>]
+            vec![self.0.clone(), self.1.clone()]
         }
     }
 
@@ -6311,9 +6326,27 @@ mod tests {
         temp: &Path,
         issues: Arc<FakeIssues>,
     ) -> Arc<factory_modules::ModuleHost> {
+        with_issue_sources(req, temp, issues, other_issues())
+    }
+
+    fn other_issues() -> Arc<FakeIssues> {
+        Arc::new(FakeIssues {
+            id: "other",
+            calls: Mutex::new(Vec::new()),
+            comment_error: None,
+            label_error: None,
+        })
+    }
+
+    fn with_issue_sources(
+        req: &mut WorkflowRunRequest,
+        temp: &Path,
+        issues: Arc<FakeIssues>,
+        other: Arc<FakeIssues>,
+    ) -> Arc<factory_modules::ModuleHost> {
         let host = Arc::new(factory_modules::ModuleHost::start(
             factory_modules::ModuleHostConfig::new(temp.join("modules")),
-            vec![Arc::new(FakeIssuesModule(issues))],
+            vec![Arc::new(FakeIssuesModule(other, issues))],
         ));
         assert!(host.failures().is_empty(), "{:?}", host.failures());
         req.agent_modules = AgentModules::new(
@@ -6321,21 +6354,30 @@ mod tests {
             Vec::<AgentProviderId>::new(),
         );
         req.work_key = Some(factory_types::WorkKey::new(
-            factory_types::ProjectSourceId::new("tracker"),
+            factory_types::ProjectSourceId::new("marketing"),
             factory_types::WorkKind::Issue,
             7,
         ));
-        req.issue_source = Some(RunIssueSource {
+        let original = RunIssueSource {
+            source_id: factory_types::ProjectSourceId::new("marketing"),
             id: "tracker".to_owned(),
             name: "Tracker".to_owned(),
             module_name: "Tracker Kit".to_owned(),
             project: IssueProject::new(1, "repo", temp),
-        });
+        };
+        let other = RunIssueSource {
+            source_id: factory_types::ProjectSourceId::new("engineering"),
+            id: "other".to_owned(),
+            ..original.clone()
+        };
+        req.issue_source =
+            RunIssueSource::for_work(req.work_key.as_ref().unwrap(), [other, original]);
         host
     }
 
     fn fake_issues(comment_error: Option<&str>, label_error: Option<&str>) -> Arc<FakeIssues> {
         Arc::new(FakeIssues {
+            id: "tracker",
             calls: Mutex::new(Vec::new()),
             comment_error: comment_error.map(str::to_owned),
             label_error: label_error.map(str::to_owned),
@@ -7026,7 +7068,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_steps_go_through_the_projects_issue_source_and_failed_label_updates_fail_the_step() {
+    fn issue_steps_write_only_to_the_original_source_and_failed_label_updates_fail_the_step() {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -7059,9 +7101,15 @@ mod tests {
             temp.path().join("rt"),
         );
         let issues = fake_issues(None, Some("'triage' not found"));
-        let _host = with_issue_source(&mut req, temp.path(), Arc::clone(&issues));
+        let other = other_issues();
+        let _host = with_issue_sources(
+            &mut req,
+            temp.path(),
+            Arc::clone(&issues),
+            Arc::clone(&other),
+        );
         let events = run_to_end(req);
-
+        assert!(other.calls.lock().unwrap().is_empty());
         assert_eq!(
             *issues.calls.lock().unwrap(),
             [
@@ -7147,6 +7195,42 @@ mod tests {
                 "Updated labels on MKT-7 in Tracker",
             ]
         );
+    }
+
+    #[test]
+    fn issue_steps_never_redirect_missing_sources_or_pull_requests_to_an_issue() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut req = tool_only_request(
+            &repo,
+            vec![WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+                id: "comment".to_owned(),
+                name: "Comment".to_owned(),
+                body: "Working on it".to_owned(),
+                on_failure: None,
+            })],
+            temp.path().join("rt"),
+        );
+        let issues = fake_issues(None, None);
+        let other = other_issues();
+        let _host = with_issue_sources(&mut req, temp.path(), issues.clone(), other.clone());
+        let mut pr = req.clone();
+        pr.work_key.as_mut().unwrap().kind = factory_types::WorkKind::PullRequest;
+        assert!(run_error(&run_to_end(pr)).unwrap().contains("pull request"));
+
+        // Even an ID matching a registered module isn't a configured connection.
+        req.work_key.as_mut().unwrap().source_id = factory_types::ProjectSourceId::new("other");
+        req.issue_source =
+            RunIssueSource::for_work(req.work_key.as_ref().unwrap(), req.issue_source);
+        assert!(req.issue_source.is_none());
+        assert!(
+            run_error(&run_to_end(req))
+                .unwrap()
+                .contains("no longer configured")
+        );
+        assert!(issues.calls.lock().unwrap().is_empty());
+        assert!(other.calls.lock().unwrap().is_empty());
     }
 
     #[test]

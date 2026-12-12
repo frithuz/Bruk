@@ -28,6 +28,32 @@ impl Step for SetIssueStatusStepDef {
     }
 }
 
+/// Only an ad hoc run can skip an issue step. A missing connection must never
+/// redirect a saved run to another tracker with the same issue number.
+fn issue_target(
+    request: &crate::WorkflowRunRequest,
+) -> Result<Option<(&RunIssueSource, u32)>, RunnerError> {
+    let Some(key) = &request.work_key else {
+        return Ok(None);
+    };
+    if key.kind != factory_types::WorkKind::Issue {
+        return Err(RunnerError::Process(
+            "Issue steps cannot update a pull request".to_owned(),
+        ));
+    }
+    let source = request
+        .issue_source
+        .as_ref()
+        .filter(|source| source.source_id == key.source_id)
+        .ok_or_else(|| {
+            RunnerError::Process(format!(
+                "The original issue source '{}' is no longer configured for this project",
+                key.source_id.as_str()
+            ))
+        })?;
+    Ok(Some((source, key.number)))
+}
+
 fn comment_on_issue(
     env: &mut StepEnv<'_>,
     step: &CommentOnIssueStepDef,
@@ -37,7 +63,7 @@ fn comment_on_issue(
     let node_path = &input.path;
     let started = Instant::now();
     let body = env.redactor.redact(&input.template.render(&step.body));
-    let source = env.request.issue_source.clone();
+    let target = issue_target(env.request);
 
     let _ = env.tx.send(RunnerEvent::StepStarted {
         step_index,
@@ -47,12 +73,13 @@ fn comment_on_issue(
         actor_badge: "Issue source".to_owned(),
         attempt: None,
         max_attempts: None,
-        agent_info: Box::new(issue_step_info(source.as_ref(), "Issue comment")),
+        agent_info: Box::new(issue_step_info(&target, "Issue comment")),
         git_info: Box::new(current_git_info(env)),
     });
 
-    let outcome = match (source, env.request.work_key.as_ref().map(|key| key.number)) {
-        (Some(source), Some(issue_no)) => issue_source_host(env, step_index, node_path, &source)
+    let outcome = match target {
+        Err(err) => Err(err),
+        Ok(Some((source, issue_no))) => issue_source_host(env, step_index, node_path, source)
             .and_then(|host| {
                 host.comment_on_issue(
                     &source.id,
@@ -70,7 +97,7 @@ fn comment_on_issue(
                 })
                 .map_err(|err| RunnerError::Process(env.redactor.redact(&err.to_string())))
             }),
-        _ => Ok(format!("Comment prepared (no linked issue): {body}")),
+        Ok(None) => Ok(format!("Comment prepared (no linked issue): {body}")),
     };
 
     let msg = finish_issue_step(env, step_index, node_path, started, outcome)?;
@@ -93,7 +120,7 @@ fn set_issue_status(
     let step_index = input.index;
     let node_path = &input.path;
     let started = Instant::now();
-    let source = env.request.issue_source.clone();
+    let target = issue_target(env.request);
     let status = step
         .status
         .as_deref()
@@ -110,7 +137,7 @@ fn set_issue_status(
         attempt: None,
         max_attempts: None,
         agent_info: Box::new(issue_step_info(
-            source.as_ref(),
+            &target,
             if status.is_some() {
                 "Labels and status"
             } else {
@@ -120,8 +147,9 @@ fn set_issue_status(
         git_info: Box::new(current_git_info(env)),
     });
 
-    let outcome = match (source, env.request.work_key.as_ref().map(|key| key.number)) {
-        (Some(source), Some(issue_no)) => issue_source_host(env, step_index, node_path, &source)
+    let outcome = match target {
+        Err(err) => Err(err),
+        Ok(Some((source, issue_no))) => issue_source_host(env, step_index, node_path, source)
             .and_then(|host| {
                 let cancel = env.control.agent_cancel();
                 let mut failures = Vec::new();
@@ -158,7 +186,7 @@ fn set_issue_status(
                     ))
                 }
             }),
-        _ => Ok("No linked issue; labels unchanged".to_owned()),
+        Ok(None) => Ok("No linked issue; labels unchanged".to_owned()),
     };
 
     finish_issue_step(env, step_index, node_path, started, outcome)?;
@@ -202,7 +230,14 @@ fn issue_source_host(
 }
 
 /// What an issue step shows about where it acts.
-fn issue_step_info(source: Option<&RunIssueSource>, config: &str) -> StepAgentInfo {
+fn issue_step_info(
+    target: &Result<Option<(&RunIssueSource, u32)>, RunnerError>,
+    config: &str,
+) -> StepAgentInfo {
+    let source = match target {
+        Ok(Some((source, _))) => Some(*source),
+        _ => None,
+    };
     StepAgentInfo {
         agent_name: source.map_or_else(|| "Issue source".to_owned(), |s| s.name.clone()),
         agent_scope: None,
