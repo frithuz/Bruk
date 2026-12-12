@@ -1255,7 +1255,7 @@ pub fn restart_held_run_fresh(run_id: &str) {
                     if let Some(item) = queue
                         .items
                         .iter_mut()
-                        .find(|item| item.issue_number == issue)
+                        .find(|item| item.work_key.number == issue)
                     {
                         item.run_number = Some(new_number);
                         item.status_text = format!("Run #{new_number} started");

@@ -655,7 +655,11 @@ fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
     use factory_github::WorkQueueItem;
 
     let item = |number: u32, stage: WorkQueueStage| WorkQueueItem {
-        issue_number: number,
+        work_key: factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("github"),
+            factory_types::WorkKind::Issue,
+            number,
+        ),
         key: None,
         title: format!("Issue {number}"),
         description: String::new(),
@@ -703,7 +707,7 @@ fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
         Some("Automatic intake on")
     );
 
-    queue.items.retain(|item| item.issue_number != 5);
+    queue.items.retain(|item| item.work_key.number != 5);
     settings.auto_start_matching_work = false;
     let summary = WorkspaceQueue::of(&queue, &settings);
     assert_eq!(
@@ -2696,7 +2700,11 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
     let claude = AgentProviderId::from_static("claude");
     let mut queue = ProjectWorkQueue::empty("web");
     queue.items.push(WorkQueueItem {
-        issue_number: 7,
+        work_key: factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("github"),
+            factory_types::WorkKind::Issue,
+            7,
+        ),
         key: None,
         title: "Fix the login page".to_owned(),
         description: String::new(),
@@ -3571,7 +3579,11 @@ fn an_ad_hoc_run_a_queue_saved_is_dropped_as_bruk_loads() {
         .unwrap();
     let mut saved = ProjectWorkQueue::empty("web");
     let ad_hoc = factory_github::WorkQueueItem {
-        issue_number: factory_github::work_queue::FIRST_AD_HOC_NUMBER + 2,
+        work_key: factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("github"),
+            factory_types::WorkKind::Issue,
+            factory_github::work_queue::FIRST_AD_HOC_NUMBER + 2,
+        ),
         key: None,
         title: "Cut v2.4".to_owned(),
         description: "Ad-hoc run launched with workflow 'Release prep'.".to_owned(),
@@ -3586,7 +3598,11 @@ fn an_ad_hoc_run_a_queue_saved_is_dropped_as_bruk_loads() {
         completed_at: None,
     };
     let issue = factory_github::WorkQueueItem {
-        issue_number: 3,
+        work_key: factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("github"),
+            factory_types::WorkKind::Issue,
+            3,
+        ),
         title: "Fix the login page".to_owned(),
         description: "It 500s.".to_owned(),
         label: "bug".to_owned(),
@@ -4313,7 +4329,11 @@ fn a_work_queue_item_is_only_its_own_bruks() {
         .unwrap();
     let mut queue = ProjectWorkQueue::empty("web");
     queue.items.push(WorkQueueItem {
-        issue_number: 7,
+        work_key: factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("github"),
+            factory_types::WorkKind::Issue,
+            7,
+        ),
         key: None,
         title: "Fix the login page".to_owned(),
         description: String::new(),
@@ -5891,7 +5911,7 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
         queue
             .items_in_stage(WorkQueueStage::ReadyForAgents)
             .iter()
-            .map(|item| item.issue_number)
+            .map(|item| item.work_key.number)
             .collect::<Vec<_>>()
     };
     assert_eq!(ready(&queue), [1, 2, 4]);

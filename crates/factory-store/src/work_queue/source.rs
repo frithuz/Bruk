@@ -199,7 +199,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                             let slug = queue.repo_slug.clone();
                             let msg = match queue.sync_issues() {
                                 Some(imported) => {
-                                    queues.work_queue_selected_issue = Some(imported.issue_number);
+                                    queues.work_queue_selected_issue = Some(imported.work_key.number);
                                     format!(
                                         "Synced {slug} — queued {} {}",
                                         imported.reference(),
@@ -358,7 +358,7 @@ pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
                                             if let Some(ref settings) = settings_snapshot {
                                                 apply_project_settings_to_queue(settings, queue);
                                             }
-                                            let diff = queue.apply_issue_list(&source_name, &list);
+                                            let diff = queue.apply_issue_list(&factory_types::ProjectSourceId::new(&source), factory_types::WorkKind::Issue, &source_name, &list);
                                             if let Some(ref settings) = settings_snapshot
                                                 && settings.auto_start_matching_work
                                                 && !settings.archived

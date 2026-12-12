@@ -395,7 +395,7 @@ fn lane_container(
         );
     } else {
         for item in items {
-            let is_selected = selected_issue == Some(item.issue_number);
+            let is_selected = selected_issue == Some(item.work_key.number);
             lane = lane.child(issue_card(item, is_selected, workflow_picker_open));
         }
     }
@@ -408,7 +408,7 @@ fn issue_card(
     is_selected: bool,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
-    let issue_number = item.issue_number;
+    let issue_number = item.work_key.number;
     let stage = item.stage;
     let is_next_in_queue =
         stage == WorkQueueStage::ReadyForAgents && item.status_text == "Next in queue";
@@ -744,7 +744,7 @@ fn list_view(
         } else {
             let total = items.len();
             for (idx, item) in items.into_iter().enumerate() {
-                let is_selected = selected_issue == Some(item.issue_number);
+                let is_selected = selected_issue == Some(item.work_key.number);
                 let is_last = idx + 1 == total;
                 group = group.child(list_issue_row(
                     item,
@@ -767,7 +767,7 @@ fn list_issue_row(
     is_last: bool,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
-    let issue_number = item.issue_number;
+    let issue_number = item.work_key.number;
     let stage = item.stage;
     let workflow_line = match item.run_number {
         Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
@@ -957,7 +957,7 @@ fn unmatched_issues_footer(queue: &ProjectWorkQueue, expanded: bool) -> impl Int
 }
 
 fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElement {
-    let issue_number = issue.issue_number;
+    let issue_number = issue.work_key.number;
     let reference = issue.reference();
     let mut row = view()
         .flex_row()
@@ -1083,7 +1083,7 @@ fn inspector_content(
     picker_open: bool,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
-    let issue_number = item.issue_number;
+    let issue_number = item.work_key.number;
     let issue_url = item.issue_url.clone();
     // Named after the project's issue source (`GitHub` for GitHub Issues).
     let tracker_short = match queue.tracker_short_label() {
@@ -1402,7 +1402,7 @@ fn inspector_actions(
     picker_open: bool,
     workflow_picker_open: Signal<bool>,
 ) -> impl IntoElement {
-    let issue_number = item.issue_number;
+    let issue_number = item.work_key.number;
 
     match item.stage {
         WorkQueueStage::ReadyForAgents => {

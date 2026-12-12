@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use factory_types::{GITHUB_ISSUE_SOURCE, ProjectSourceId, WorkKey, WorkKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -179,7 +180,7 @@ pub enum NextIssueCheck {
 /// One issue card in a project's work queue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkQueueItem {
-    pub issue_number: u32,
+    pub work_key: WorkKey,
     /// The source's own name for the issue ([`Issue::key`]), which Bruk names it by: `MKT-12`.
     /// `None` names it `#<number>`, as for an item saved before items had one.
     #[serde(default)]
@@ -221,21 +222,21 @@ impl WorkQueueItem {
 
     /// How the item is named on its card: its source's key (`MKT-12`), or else `#42`.
     pub fn reference(&self) -> String {
-        issue_reference(self.issue_number, self.key.as_deref())
+        issue_reference(self.work_key.number, self.key.as_deref())
     }
 
     /// Whether this is an ad-hoc run a queue saved before they went, rather than an issue.
     fn is_saved_ad_hoc_run(&self) -> bool {
         let launched_ad_hoc = self.matched_rule.starts_with("ad-hoc →")
             || self.description.starts_with("Ad-hoc run launched");
-        is_ad_hoc_number(self.issue_number) || (self.label == "ad-hoc" && launched_ad_hoc)
+        is_ad_hoc_number(self.work_key.number) || (self.label == "ad-hoc" && launched_ad_hoc)
     }
 }
 
 /// An open issue in the tracker that currently does not match intake rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnmatchedIssue {
-    pub issue_number: u32,
+    pub work_key: WorkKey,
     /// As [`WorkQueueItem::key`].
     #[serde(default)]
     pub key: Option<String>,
@@ -247,7 +248,7 @@ pub struct UnmatchedIssue {
 impl UnmatchedIssue {
     /// How the issue is named in Unmatched: as [`WorkQueueItem::reference`].
     pub fn reference(&self) -> String {
-        issue_reference(self.issue_number, self.key.as_deref())
+        issue_reference(self.work_key.number, self.key.as_deref())
     }
 }
 
@@ -274,7 +275,7 @@ pub enum WorkQueueError {
 pub struct IntakeDiff {
     /// The open issues listed, leaving out those the tracker completed.
     pub total_open: usize,
-    pub newly_queued: Vec<u32>,
+    pub newly_queued: Vec<WorkKey>,
     pub ready_count: usize,
     pub unmatched_count: usize,
 }
@@ -297,10 +298,9 @@ pub struct ProjectWorkQueue {
     sync_backlog: Vec<WorkQueueItem>,
     #[serde(default)]
     issue_labels: BTreeMap<u32, Vec<String>>,
-    #[serde(default, deserialize_with = "deserialize_snapshots")]
-    issue_snapshots: BTreeMap<u32, Issue>,
+    issue_snapshots: BTreeMap<WorkKey, Issue>,
     #[serde(default)]
-    unmatched_details: BTreeMap<u32, (String, String)>,
+    unmatched_details: BTreeMap<WorkKey, (String, String)>,
     #[serde(default)]
     skipped_issue_numbers: Vec<u32>,
     /// Issues people queued themselves from Unmatched. Syncs keep them queued even when they
@@ -328,36 +328,29 @@ fn trusted_authors_only_by_default() -> bool {
     true
 }
 
-/// The issues saved with a queue. Queues saved while Bruk read GitHub itself kept GitHub's
-/// `author_association` rather than whether the author is trusted, which this works out the
-/// way Bruk did then.
-fn deserialize_snapshots<'de, D>(deserializer: D) -> Result<BTreeMap<u32, Issue>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    const TRUSTED: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
-    let raw = BTreeMap::<u32, serde_json::Value>::deserialize(deserializer)?;
-    raw.into_iter()
-        .map(|(number, mut value)| {
-            if let Some(object) = value.as_object_mut()
-                && !object.contains_key("author_trusted")
-                && let Some(association) = object.remove("author_association")
-            {
-                let trusted = association.as_str().is_some_and(|association| {
-                    TRUSTED
-                        .iter()
-                        .any(|trusted| association.trim().eq_ignore_ascii_case(trusted))
-                });
-                object.insert(
-                    "author_trusted".to_owned(),
-                    serde_json::Value::Bool(trusted),
-                );
-            }
-            serde_json::from_value(value)
-                .map(|issue| (number, issue))
-                .map_err(serde::de::Error::custom)
-        })
-        .collect()
+fn sample_issue(number: u32) -> WorkKey {
+    WorkKey::new(
+        ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
+        WorkKind::Issue,
+        number,
+    )
+}
+
+/// One listing only describes a single number space within a project.
+#[derive(Clone, Copy)]
+struct ListingScope<'a> {
+    source_id: &'a ProjectSourceId,
+    kind: WorkKind,
+}
+
+impl ListingScope<'_> {
+    fn key(self, number: u32) -> WorkKey {
+        WorkKey::new(self.source_id.clone(), self.kind, number)
+    }
+
+    fn contains(self, key: &WorkKey) -> bool {
+        key.source_id == *self.source_id && key.kind == self.kind
+    }
 }
 
 impl ProjectWorkQueue {
@@ -439,7 +432,7 @@ impl ProjectWorkQueue {
             ],
             items: vec![
                 WorkQueueItem {
-                    issue_number: 331,
+                    work_key: sample_issue(331),
                     key: None,
                     title: "Add request ID to error responses".to_owned(),
                     description: "Error bodies should include the X-Request-Id we already log, so support can match reports to traces.".to_owned(),
@@ -454,7 +447,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 334,
+                    work_key: sample_issue(334),
                     key: None,
                     title: "Retry once on 503 from the auth service".to_owned(),
                     description: "Transient 503 responses from the upstream auth service should be retried once with a short jittered backoff before surfacing 502 to callers.".to_owned(),
@@ -469,7 +462,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 329,
+                    work_key: sample_issue(329),
                     key: None,
                     title: "Document the rate-limit headers".to_owned(),
                     description: "Add X-RateLimit-Limit, X-RateLimit-Remaining, and Retry-After examples to the OpenAPI spec and developer guide.".to_owned(),
@@ -484,7 +477,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 325,
+                    work_key: sample_issue(325),
                     key: None,
                     title: "Move CI to Node 24".to_owned(),
                     description: "Update GitHub Actions workflows, Dockerfile base image, and package engines from Node 20 LTS to Node 24.".to_owned(),
@@ -499,7 +492,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 322,
+                    work_key: sample_issue(322),
                     key: None,
                     title: "Expose rate-limit headers".to_owned(),
                     description: "Forward Redis token bucket quota headers on all public gateway routes and add integration coverage.".to_owned(),
@@ -514,7 +507,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 318,
+                    work_key: sample_issue(318),
                     key: None,
                     title: "Flaky session refresh test".to_owned(),
                     description: "Stabilize the concurrent token refresh integration test by replacing wall-clock sleeps with deterministic clock ticks.".to_owned(),
@@ -529,7 +522,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 310,
+                    work_key: sample_issue(310),
                     key: None,
                     title: "Return 429 instead of 500 on burst".to_owned(),
                     description: "Map Redis limiter rejections cleanly to HTTP 429 with a Retry-After header instead of propagating an unhandled 500.".to_owned(),
@@ -544,7 +537,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 307,
+                    work_key: sample_issue(307),
                     key: None,
                     title: "Typo in auth error message".to_owned(),
                     description: "Fix spelling of 'unauthorized' in JWT verification middleware error payloads.".to_owned(),
@@ -561,63 +554,63 @@ impl ProjectWorkQueue {
             ],
             unmatched_issues: vec![
                 UnmatchedIssue {
-                    issue_number: 338,
+                    work_key: sample_issue(338),
                     key: None,
                     title: "Evaluate Envoy vs custom Rust ingress proxy".to_owned(),
                     labels: vec!["rfc".to_owned(), "architecture".to_owned()],
                     reason: "Missing label agent-ready".to_owned(),
                 },
                 UnmatchedIssue {
-                    issue_number: 336,
+                    work_key: sample_issue(336),
                     key: None,
                     title: "Add per-tenant circuit breaker metrics".to_owned(),
                     labels: vec!["feature".to_owned(), "observability".to_owned()],
                     reason: "Missing label agent-ready".to_owned(),
                 },
                 UnmatchedIssue {
-                    issue_number: 333,
+                    work_key: sample_issue(333),
                     key: None,
                     title: "Investigate occasional TLS handshake spike in eu-west".to_owned(),
                     labels: vec!["investigation".to_owned()],
                     reason: "Missing label agent-ready".to_owned(),
                 },
                 UnmatchedIssue {
-                    issue_number: 330,
+                    work_key: sample_issue(330),
                     key: None,
                     title: "Support multiple JWKS signing keys during rotation".to_owned(),
                     labels: vec!["security".to_owned(), "needs-design".to_owned()],
                     reason: "Missing label agent-ready".to_owned(),
                 },
                 UnmatchedIssue {
-                    issue_number: 328,
+                    work_key: sample_issue(328),
                     key: None,
                     title: "Audit deprecated v1 billing routes for removal".to_owned(),
                     labels: vec!["chore".to_owned()],
                     reason: "Missing label agent-ready".to_owned(),
                 },
                 UnmatchedIssue {
-                    issue_number: 326,
+                    work_key: sample_issue(326),
                     key: None,
                     title: "Benchmark gzip vs zstd response compression".to_owned(),
                     labels: vec!["perf".to_owned()],
                     reason: "Missing label agent-ready".to_owned(),
                 },
                 UnmatchedIssue {
-                    issue_number: 324,
+                    work_key: sample_issue(324),
                     key: None,
                     title: "Clarify SLA wording in partner webhook docs".to_owned(),
                     labels: vec!["docs".to_owned(), "needs-pm".to_owned()],
                     reason: "Missing label agent-ready".to_owned(),
                 },
                 UnmatchedIssue {
-                    issue_number: 320,
+                    work_key: sample_issue(320),
                     key: None,
                     title: "Migrate staging Redis cluster to Valkey 8".to_owned(),
                     labels: vec!["infra".to_owned()],
                     reason: "Missing label agent-ready".to_owned(),
                 },
                 UnmatchedIssue {
-                    issue_number: 319,
+                    work_key: sample_issue(319),
                     key: None,
                     title: "Draft Q4 API deprecation schedule".to_owned(),
                     labels: vec!["planning".to_owned()],
@@ -636,7 +629,7 @@ impl ProjectWorkQueue {
             trusted_authors: String::new(),
             sync_backlog: vec![
                 WorkQueueItem {
-                    issue_number: 340,
+                    work_key: sample_issue(340),
                     key: None,
                     title: "Propagate traceparent header to downstream gRPC calls".to_owned(),
                     description: "Ensure incoming W3C traceparent headers are forwarded on gRPC metadata so spans link across services.".to_owned(),
@@ -651,7 +644,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 342,
+                    work_key: sample_issue(342),
                     key: None,
                     title: "Document webhook signature verification examples".to_owned(),
                     description: "Add Rust, TypeScript, and Go verification snippets to the webhook docs.".to_owned(),
@@ -703,7 +696,7 @@ impl ProjectWorkQueue {
             ],
             items: vec![
                 WorkQueueItem {
-                    issue_number: 118,
+                    work_key: sample_issue(118),
                     key: None,
                     title: "Preload hero font to fix mobile LCP regression".to_owned(),
                     description: "Add font preload links and subset latin glyphs so mobile LCP returns under 1.8s.".to_owned(),
@@ -718,7 +711,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 115,
+                    work_key: sample_issue(115),
                     key: None,
                     title: "Update enterprise pricing FAQ copy".to_owned(),
                     description: "Refresh annual billing FAQ answers and add SOC2 Type II compliance note.".to_owned(),
@@ -733,7 +726,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 112,
+                    work_key: sample_issue(112),
                     key: None,
                     title: "Fix broken changelog RSS timestamps".to_owned(),
                     description: "Emit RFC 2822 dates in the generated changelog RSS feed.".to_owned(),
@@ -750,14 +743,14 @@ impl ProjectWorkQueue {
             ],
             unmatched_issues: vec![
                 UnmatchedIssue {
-                    issue_number: 121,
+                    work_key: sample_issue(121),
                     key: None,
                     title: "Explore interactive pricing calculator redesign".to_owned(),
                     labels: vec!["design".to_owned()],
                     reason: "Missing label agent-ready".to_owned(),
                 },
                 UnmatchedIssue {
-                    issue_number: 119,
+                    work_key: sample_issue(119),
                     key: None,
                     title: "Add Japanese localization scaffolding".to_owned(),
                     labels: vec!["i18n".to_owned()],
@@ -812,7 +805,7 @@ impl ProjectWorkQueue {
             ],
             items: vec![
                 WorkQueueItem {
-                    issue_number: 204,
+                    work_key: sample_issue(204),
                     key: None,
                     title: "Fix crash when opening push notification from cold start".to_owned(),
                     description: "Guard deep-link router initialization until the auth store finishes hydrating.".to_owned(),
@@ -827,7 +820,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 201,
+                    work_key: sample_issue(201),
                     key: None,
                     title: "Match splash screen background in dark mode".to_owned(),
                     description: "Avoid brief white flash on launch when macOS/iOS dark appearance is active.".to_owned(),
@@ -842,7 +835,7 @@ impl ProjectWorkQueue {
                     completed_at: None,
                 },
                 WorkQueueItem {
-                    issue_number: 196,
+                    work_key: sample_issue(196),
                     key: None,
                     title: "Cache timeline avatars offline".to_owned(),
                     description: "Persist decoded avatar thumbnails in the local disk cache with 7-day eviction.".to_owned(),
@@ -858,7 +851,7 @@ impl ProjectWorkQueue {
                 },
             ],
             unmatched_issues: vec![UnmatchedIssue {
-                issue_number: 209,
+                work_key: sample_issue(209),
                 key: None,
                 title: "Prototype watchOS companion complication".to_owned(),
                 labels: vec!["idea".to_owned()],
@@ -911,7 +904,7 @@ impl ProjectWorkQueue {
                 },
             ],
             items: vec![WorkQueueItem {
-                issue_number: 12,
+                work_key: sample_issue(12),
                 key: None,
                 title: format!("Add health-check telemetry for {project_name}"),
                 description: "Expose structured liveness and readiness status checks with request correlation IDs.".to_owned(),
@@ -926,7 +919,7 @@ impl ProjectWorkQueue {
                 completed_at: None,
             }],
             unmatched_issues: vec![UnmatchedIssue {
-                issue_number: 15,
+                work_key: sample_issue(15),
                 key: None,
                 title: "Review deployment checklist".to_owned(),
                 labels: vec!["ops".to_owned()],
@@ -1014,7 +1007,7 @@ impl ProjectWorkQueue {
         let total = ready.len();
         ready
             .iter()
-            .position(|item| item.issue_number == issue_number)
+            .position(|item| item.work_key.number == issue_number)
             .map(|idx| (idx + 1, total))
     }
 
@@ -1052,18 +1045,37 @@ impl ProjectWorkQueue {
             .count()
     }
 
-    /// Looks up an item by issue number.
-    pub fn item(&self, issue_number: u32) -> Option<&WorkQueueItem> {
-        self.items
+    pub fn work_item(&self, key: &WorkKey) -> Option<&WorkQueueItem> {
+        self.items.iter().find(|item| item.work_key == *key)
+    }
+
+    pub fn snapshot(&self, key: &WorkKey) -> Option<&Issue> {
+        self.issue_snapshots.get(key)
+    }
+
+    // Until selection and run inputs carry work keys (BRUK-314/315), never
+    // guess which item a number names if multiple sources or kinds match.
+    fn unique_key(&self, number: u32) -> Option<&WorkKey> {
+        let mut keys = self
+            .items
             .iter()
-            .find(|item| item.issue_number == issue_number)
+            .map(|item| &item.work_key)
+            .chain(self.unmatched_issues.iter().map(|item| &item.work_key))
+            .chain(self.issue_snapshots.keys())
+            .filter(|key| key.number == number);
+        let first = keys.next()?;
+        keys.all(|key| key == first).then_some(first)
+    }
+
+    pub fn item(&self, issue_number: u32) -> Option<&WorkQueueItem> {
+        self.work_item(self.unique_key(issue_number)?)
     }
 
     /// Default issue selected when opening the queue.
     pub fn default_selected_issue(&self) -> Option<u32> {
         for stage in WorkQueueStage::ALL {
             if let Some(item) = self.items.iter().find(|item| item.stage == *stage) {
-                return Some(item.issue_number);
+                return Some(item.work_key.number);
             }
         }
         None
@@ -1213,12 +1225,19 @@ impl ProjectWorkQueue {
     /// name (`"GitHub Issues"`): its open issues, and those it returned completed, which show
     /// in Done. An incomplete list removes nothing from Ready for agents or Done, since an issue
     /// it lacks may only be past where the source stopped reading.
-    pub fn apply_issue_list(&mut self, tracker_name: &str, list: &IssueList) -> IntakeDiff {
+    pub fn apply_issue_list(
+        &mut self,
+        source_id: &ProjectSourceId,
+        kind: WorkKind,
+        tracker_name: &str,
+        list: &IssueList,
+    ) -> IntakeDiff {
         let tracker = tracker_name.trim();
         if !tracker.is_empty() {
             self.tracker_name = tracker.to_owned();
         }
         self.apply_issues_internal(
+            ListingScope { source_id, kind },
             &list.source_label,
             &list.issues,
             list.server_filtered,
@@ -1233,11 +1252,21 @@ impl ProjectWorkQueue {
     /// manual workflow overrides, and explicitly skipped issue numbers while reconciling
     /// `ReadyForAgents` and `unmatched_issues` against the current intake filters and rules.
     pub fn apply_issues(&mut self, source_label: &str, issues: &[Issue]) -> IntakeDiff {
-        self.apply_issues_internal(source_label, issues, false, true)
+        self.apply_issues_internal(
+            ListingScope {
+                source_id: &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
+                kind: WorkKind::Issue,
+            },
+            source_label,
+            issues,
+            false,
+            true,
+        )
     }
 
     fn apply_issues_internal(
         &mut self,
+        scope: ListingScope<'_>,
         source_label: &str,
         issues: &[Issue],
         server_filtered: bool,
@@ -1249,7 +1278,7 @@ impl ProjectWorkQueue {
         }
         let (completed, open): (Vec<&Issue>, Vec<&Issue>) =
             issues.iter().partition(|issue| issue.is_completed());
-        self.apply_completed_issues(&completed, server_filtered, complete);
+        self.apply_completed_issues(scope, &completed, server_filtered, complete);
 
         // Remove ReadyForAgents tracker items that were closed in the tracker (or no longer
         // match a server-side search filter), keeping already-active work. Only a complete list
@@ -1258,27 +1287,30 @@ impl ProjectWorkQueue {
             let open_numbers: BTreeSet<u32> = open.iter().map(|i| i.number).collect();
             self.items.retain(|item| {
                 item.stage != WorkQueueStage::ReadyForAgents
-                    || open_numbers.contains(&item.issue_number)
+                    || !scope.contains(&item.work_key)
+                    || open_numbers.contains(&item.work_key.number)
             });
         }
         let items = &self.items;
         self.manually_queued_issue_numbers
-            .retain(|num| items.iter().any(|item| item.issue_number == *num));
+            .retain(|num| items.iter().any(|item| item.work_key.number == *num));
 
-        let mut next_unmatched = Vec::new();
+        let mut next_unmatched = std::mem::take(&mut self.unmatched_issues);
+        next_unmatched.retain(|item| !scope.contains(&item.work_key));
         let mut newly_queued = Vec::new();
 
         for issue in open {
+            let work_key = scope.key(issue.number);
             // An issue the tracker completed that's open again goes through intake afresh.
             if let Some(idx) = self
                 .items
                 .iter()
-                .position(|item| item.issue_number == issue.number && item.completed_in_tracker())
+                .position(|item| item.work_key == work_key && item.completed_in_tracker())
             {
                 self.items.remove(idx);
             }
             self.issue_labels.insert(issue.number, issue.labels.clone());
-            self.issue_snapshots.insert(issue.number, issue.clone());
+            self.issue_snapshots.insert(work_key.clone(), issue.clone());
             let description = if issue.body.trim().is_empty() {
                 "No description provided.".to_owned()
             } else {
@@ -1287,10 +1319,7 @@ impl ProjectWorkQueue {
             let primary_badge = self.pick_primary_badge(issue);
 
             // Check if this issue is already tracked in `self.items`.
-            if let Some(existing_idx) = self
-                .items
-                .iter()
-                .position(|item| item.issue_number == issue.number)
+            if let Some(existing_idx) = self.items.iter().position(|item| item.work_key == work_key)
             {
                 let stage = self.items[existing_idx].stage;
                 let is_manual = self.queued_by_hand(&self.items[existing_idx]);
@@ -1307,9 +1336,9 @@ impl ProjectWorkQueue {
                     if let Some(reason) = self.first_intake_filter_failure(issue, server_filtered) {
                         self.items.remove(existing_idx);
                         self.unmatched_details
-                            .insert(issue.number, (description, issue.url.clone()));
+                            .insert(work_key.clone(), (description, issue.url.clone()));
                         next_unmatched.push(UnmatchedIssue {
-                            issue_number: issue.number,
+                            work_key: work_key.clone(),
                             key: issue.key.clone(),
                             title: issue.title.clone(),
                             labels: issue.labels.clone(),
@@ -1323,9 +1352,9 @@ impl ProjectWorkQueue {
                     } else {
                         self.items.remove(existing_idx);
                         self.unmatched_details
-                            .insert(issue.number, (description, issue.url.clone()));
+                            .insert(work_key.clone(), (description, issue.url.clone()));
                         next_unmatched.push(UnmatchedIssue {
-                            issue_number: issue.number,
+                            work_key: work_key.clone(),
                             key: issue.key.clone(),
                             title: issue.title.clone(),
                             labels: issue.labels.clone(),
@@ -1339,9 +1368,9 @@ impl ProjectWorkQueue {
             // Issue is not in `self.items` yet.
             if self.skipped_issue_numbers.contains(&issue.number) {
                 self.unmatched_details
-                    .insert(issue.number, (description, issue.url.clone()));
+                    .insert(work_key.clone(), (description, issue.url.clone()));
                 next_unmatched.push(UnmatchedIssue {
-                    issue_number: issue.number,
+                    work_key: work_key.clone(),
                     key: issue.key.clone(),
                     title: issue.title.clone(),
                     labels: issue.labels.clone(),
@@ -1352,9 +1381,9 @@ impl ProjectWorkQueue {
 
             if let Some(reason) = self.first_intake_filter_failure(issue, server_filtered) {
                 self.unmatched_details
-                    .insert(issue.number, (description, issue.url.clone()));
+                    .insert(work_key.clone(), (description, issue.url.clone()));
                 next_unmatched.push(UnmatchedIssue {
-                    issue_number: issue.number,
+                    work_key: work_key.clone(),
                     key: issue.key.clone(),
                     title: issue.title.clone(),
                     labels: issue.labels.clone(),
@@ -1365,9 +1394,9 @@ impl ProjectWorkQueue {
 
             let Some((workflow_name, matched_rule)) = self.match_workflow_for_issue(issue) else {
                 self.unmatched_details
-                    .insert(issue.number, (description, issue.url.clone()));
+                    .insert(work_key.clone(), (description, issue.url.clone()));
                 next_unmatched.push(UnmatchedIssue {
-                    issue_number: issue.number,
+                    work_key: work_key.clone(),
                     key: issue.key.clone(),
                     title: issue.title.clone(),
                     labels: issue.labels.clone(),
@@ -1376,9 +1405,9 @@ impl ProjectWorkQueue {
                 continue;
             };
 
-            self.unmatched_details.remove(&issue.number);
+            self.unmatched_details.remove(&work_key);
             self.items.push(WorkQueueItem {
-                issue_number: issue.number,
+                work_key: work_key.clone(),
                 key: issue.key.clone(),
                 title: issue.title.clone(),
                 description,
@@ -1392,12 +1421,12 @@ impl ProjectWorkQueue {
                 issue_url: issue.url.clone(),
                 completed_at: None,
             });
-            newly_queued.push(issue.number);
+            newly_queued.push(work_key);
         }
 
         self.unmatched_issues = next_unmatched;
         self.refresh_ready_labels();
-        self.forget_issues_out_of_sight(issues);
+        self.forget_issues_out_of_sight(scope, issues);
 
         IntakeDiff {
             total_open: issues.len() - completed.len(),
@@ -1415,6 +1444,7 @@ impl ProjectWorkQueue {
     /// list also takes out of Done what the tracker completed and no longer returns.
     fn apply_completed_issues(
         &mut self,
+        scope: ListingScope<'_>,
         completed: &[&Issue],
         server_filtered: bool,
         complete: bool,
@@ -1424,14 +1454,16 @@ impl ProjectWorkQueue {
             name => name.to_owned(),
         };
         for issue in completed {
+            let work_key = scope.key(issue.number);
             let Some(completed_at) = issue.completed_at.clone() else {
                 continue;
             };
             // Recorded completed, so nothing starts, re-queues or offers it to run, even while
             // a run it already had keeps going.
             self.issue_labels.insert(issue.number, issue.labels.clone());
-            self.issue_snapshots.insert(issue.number, (*issue).clone());
-            self.unmatched_details.remove(&issue.number);
+            self.issue_snapshots
+                .insert(work_key.clone(), (*issue).clone());
+            self.unmatched_details.remove(&work_key);
             let status_text = completed_status_text(&tracker, &completed_at);
             let description = if issue.body.trim().is_empty() {
                 "No description provided.".to_owned()
@@ -1439,11 +1471,7 @@ impl ProjectWorkQueue {
                 issue.body.clone()
             };
 
-            if let Some(item) = self
-                .items
-                .iter_mut()
-                .find(|item| item.issue_number == issue.number)
-            {
+            if let Some(item) = self.items.iter_mut().find(|item| item.work_key == work_key) {
                 let shows_as_completed = match item.stage {
                     WorkQueueStage::ReadyForAgents | WorkQueueStage::NeedsSetup => true,
                     WorkQueueStage::DoneThisWeek => item.completed_in_tracker(),
@@ -1473,7 +1501,7 @@ impl ProjectWorkQueue {
             }
             let label = self.pick_primary_badge(issue);
             self.items.push(WorkQueueItem {
-                issue_number: issue.number,
+                work_key: work_key.clone(),
                 key: issue.key.clone(),
                 title: issue.title.clone(),
                 description,
@@ -1492,7 +1520,9 @@ impl ProjectWorkQueue {
         if complete {
             let returned: BTreeSet<u32> = completed.iter().map(|issue| issue.number).collect();
             self.items.retain(|item| {
-                !item.completed_in_tracker() || returned.contains(&item.issue_number)
+                !item.completed_in_tracker()
+                    || !scope.contains(&item.work_key)
+                    || returned.contains(&item.work_key.number)
             });
         }
     }
@@ -1501,20 +1531,29 @@ impl ProjectWorkQueue {
     /// nor the queue shows any more (closed, or gone from what GitHub lists), so the record doesn't
     /// grow with every issue the repository ever had. A sync that lists such an issue again
     /// records it again.
-    fn forget_issues_out_of_sight(&mut self, issues: &[Issue]) {
-        let in_sight: BTreeSet<u32> = issues
+    fn forget_issues_out_of_sight(&mut self, scope: ListingScope<'_>, issues: &[Issue]) {
+        let in_sight: BTreeSet<WorkKey> = issues
             .iter()
-            .map(|issue| issue.number)
-            .chain(self.items.iter().map(|item| item.issue_number))
-            .chain(self.sync_backlog.iter().map(|item| item.issue_number))
-            .chain(self.unmatched_issues.iter().map(|issue| issue.issue_number))
+            .map(|issue| scope.key(issue.number))
+            .chain(
+                self.items
+                    .iter()
+                    .chain(&self.sync_backlog)
+                    .map(|item| item.work_key.clone()),
+            )
+            .chain(
+                self.unmatched_issues
+                    .iter()
+                    .map(|issue| issue.work_key.clone()),
+            )
             .collect();
+        let numbers: BTreeSet<u32> = in_sight.iter().map(|key| key.number).collect();
         self.issue_labels
-            .retain(|number, _| in_sight.contains(number));
+            .retain(|number, _| numbers.contains(number));
         self.issue_snapshots
-            .retain(|number, _| in_sight.contains(number));
+            .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.unmatched_details
-            .retain(|number, _| in_sight.contains(number));
+            .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
     }
 
     /// Plain-text intake rule summary sentence for accessibility and non-rich contexts.
@@ -1588,7 +1627,7 @@ impl ProjectWorkQueue {
         let Some(item) = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
         else {
             return false;
         };
@@ -1604,7 +1643,7 @@ impl ProjectWorkQueue {
         let Some(item) = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
         else {
             return false;
         };
@@ -1627,7 +1666,7 @@ impl ProjectWorkQueue {
         let Some(item) = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
         else {
             return false;
         };
@@ -1649,7 +1688,7 @@ impl ProjectWorkQueue {
             if item.stage == WorkQueueStage::NeedsSetup {
                 item.stage = WorkQueueStage::ReadyForAgents;
                 item.status_text = "Queued".to_owned();
-                resumed.push(item.issue_number);
+                resumed.push(item.work_key.number);
             }
         }
         resumed
@@ -1660,7 +1699,7 @@ impl ProjectWorkQueue {
         let idx = self
             .items
             .iter()
-            .position(|item| item.issue_number == issue_number)
+            .position(|item| item.work_key.number == issue_number)
             .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
 
         if self.items[idx].stage != WorkQueueStage::ReadyForAgents {
@@ -1668,7 +1707,7 @@ impl ProjectWorkQueue {
                 self.items[idx].reference(),
             ));
         }
-        if self.tracker_completed(issue_number) {
+        if self.tracker_completed(&self.items[idx].work_key) {
             return Err(WorkQueueError::IssueCompleted(self.items[idx].reference()));
         }
 
@@ -1699,8 +1738,8 @@ impl ProjectWorkQueue {
         let next_issue = self
             .items_in_stage(WorkQueueStage::ReadyForAgents)
             .into_iter()
-            .find(|item| !self.tracker_completed(item.issue_number) && startable(item))
-            .map(|item| item.issue_number)
+            .find(|item| !self.tracker_completed(&item.work_key) && startable(item))
+            .map(|item| item.work_key.number)
             .ok_or(WorkQueueError::NoQueuedIssues)?;
         let run_number = self.start_issue(next_issue)?;
         Ok((next_issue, run_number))
@@ -1719,7 +1758,7 @@ impl ProjectWorkQueue {
         let item = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
             .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
 
         item.workflow_name = workflow_name.to_owned();
@@ -1732,7 +1771,7 @@ impl ProjectWorkQueue {
         let idx = self
             .items
             .iter()
-            .position(|item| item.issue_number == issue_number)
+            .position(|item| item.work_key.number == issue_number)
             .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
 
         if self.items[idx].stage != WorkQueueStage::ReadyForAgents {
@@ -1743,23 +1782,26 @@ impl ProjectWorkQueue {
 
         let removed = self.items.remove(idx);
         self.manually_queued_issue_numbers
-            .retain(|num| *num != removed.issue_number);
-        if !self.skipped_issue_numbers.contains(&removed.issue_number) {
-            self.skipped_issue_numbers.push(removed.issue_number);
+            .retain(|num| *num != removed.work_key.number);
+        if !self
+            .skipped_issue_numbers
+            .contains(&removed.work_key.number)
+        {
+            self.skipped_issue_numbers.push(removed.work_key.number);
         }
         let labels = self
             .issue_labels
-            .get(&removed.issue_number)
+            .get(&removed.work_key.number)
             .cloned()
             .unwrap_or_else(|| vec![removed.label.clone()]);
         self.unmatched_details.insert(
-            removed.issue_number,
+            removed.work_key.clone(),
             (removed.description.clone(), removed.issue_url.clone()),
         );
         self.unmatched_issues.insert(
             0,
             UnmatchedIssue {
-                issue_number: removed.issue_number,
+                work_key: removed.work_key,
                 key: removed.key,
                 title: removed.title,
                 labels,
@@ -1775,7 +1817,7 @@ impl ProjectWorkQueue {
         let item = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
             .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
 
         if item.stage != WorkQueueStage::NeedsYou {
@@ -1792,7 +1834,7 @@ impl ProjectWorkQueue {
         let item = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
             .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
 
         if item.stage != WorkQueueStage::NeedsYou {
@@ -1810,7 +1852,7 @@ impl ProjectWorkQueue {
         let item = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
             .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
 
         if item.stage != WorkQueueStage::InProgress {
@@ -1833,7 +1875,7 @@ impl ProjectWorkQueue {
         let Some(item) = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
         else {
             return false;
         };
@@ -1853,7 +1895,7 @@ impl ProjectWorkQueue {
         let Some(item) = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
         else {
             return false;
         };
@@ -1886,11 +1928,13 @@ impl ProjectWorkQueue {
     /// and not because the tracker completed it. One Re-queue Issue sent back since, or another
     /// run took, stays as it is.
     pub fn retry_item_run(&mut self, issue_number: u32, run_number: u32) -> bool {
-        let completed = self.tracker_completed(issue_number);
+        let completed = self
+            .item(issue_number)
+            .is_some_and(|item| self.tracker_completed(&item.work_key));
         let Some(item) = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
         else {
             return false;
         };
@@ -1911,12 +1955,12 @@ impl ProjectWorkQueue {
     pub fn requeue_interrupted_runs(&mut self, still_running: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut requeued = Vec::new();
         for item in &mut self.items {
-            if item.stage == WorkQueueStage::InProgress && !still_running(item.issue_number) {
+            if item.stage == WorkQueueStage::InProgress && !still_running(item.work_key.number) {
                 item.stage = WorkQueueStage::ReadyForAgents;
                 item.status_text = "Queued".to_owned();
                 item.run_number = None;
                 item.agent_provider = None;
-                requeued.push(item.issue_number);
+                requeued.push(item.work_key.number);
             }
         }
         if !requeued.is_empty() {
@@ -1942,7 +1986,7 @@ impl ProjectWorkQueue {
         let item = self
             .items
             .iter_mut()
-            .find(|item| item.issue_number == issue_number)
+            .find(|item| item.work_key.number == issue_number)
             .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
         item.stage = WorkQueueStage::ReadyForAgents;
         item.run_number = None;
@@ -1954,19 +1998,17 @@ impl ProjectWorkQueue {
     /// Whether Re-queue Issue can send issue `issue_number` from Done back to Ready for agents:
     /// a Bruk run finished it, and the tracker hasn't completed it since.
     pub fn can_requeue(&self, issue_number: u32) -> bool {
-        self.item(issue_number)
-            .is_some_and(|item| item.stage == WorkQueueStage::DoneThisWeek)
-            && !self.tracker_completed(issue_number)
+        self.item(issue_number).is_some_and(|item| {
+            item.stage == WorkQueueStage::DoneThisWeek && !self.tracker_completed(&item.work_key)
+        })
     }
 
     /// Whether the last sync that listed issue `issue_number` said the tracker completed it, or
     /// the queue shows it in Done as such.
-    fn tracker_completed(&self, issue_number: u32) -> bool {
-        self.issue_snapshots
-            .get(&issue_number)
-            .is_some_and(Issue::is_completed)
+    fn tracker_completed(&self, key: &WorkKey) -> bool {
+        self.snapshot(key).is_some_and(Issue::is_completed)
             || self
-                .item(issue_number)
+                .work_item(key)
                 .is_some_and(WorkQueueItem::completed_in_tracker)
     }
 
@@ -1975,25 +2017,25 @@ impl ProjectWorkQueue {
         let idx = self
             .unmatched_issues
             .iter()
-            .position(|issue| issue.issue_number == issue_number)
+            .position(|issue| issue.work_key.number == issue_number)
             .ok_or(WorkQueueError::IssueNotFound(issue_number))?;
 
         let unmatched = self.unmatched_issues.remove(idx);
         self.skipped_issue_numbers
-            .retain(|num| *num != unmatched.issue_number);
+            .retain(|num| *num != unmatched.work_key.number);
         if !self
             .manually_queued_issue_numbers
-            .contains(&unmatched.issue_number)
+            .contains(&unmatched.work_key.number)
         {
             self.manually_queued_issue_numbers
-                .push(unmatched.issue_number);
+                .push(unmatched.work_key.number);
         }
         let synthetic_issue = self
             .issue_snapshots
-            .get(&unmatched.issue_number)
+            .get(&unmatched.work_key)
             .cloned()
             .unwrap_or_else(|| {
-                let issue = Issue::new(unmatched.issue_number, unmatched.title.clone(), "")
+                let issue = Issue::new(unmatched.work_key.number, unmatched.title.clone(), "")
                     .with_labels(unmatched.labels.iter().cloned());
                 match &unmatched.key {
                     Some(key) => issue.with_key(key.clone()),
@@ -2006,7 +2048,7 @@ impl ProjectWorkQueue {
             .unwrap_or_else(|| self.match_workflow_for_label(&primary_label));
         let (description, issue_url) = self
             .unmatched_details
-            .remove(&unmatched.issue_number)
+            .remove(&unmatched.work_key)
             .unwrap_or_else(|| {
                 (
                     format!(
@@ -2015,13 +2057,13 @@ impl ProjectWorkQueue {
                     ),
                     format!(
                         "https://github.com/{}/issues/{}",
-                        self.repo_slug, unmatched.issue_number
+                        self.repo_slug, unmatched.work_key.number
                     ),
                 )
             });
 
         self.items.push(WorkQueueItem {
-            issue_number: unmatched.issue_number,
+            work_key: unmatched.work_key,
             key: synthetic_issue.key.clone().or(unmatched.key),
             title: unmatched.title,
             description,
@@ -2057,29 +2099,32 @@ impl ProjectWorkQueue {
     /// those the queue holds that aren't done, newest first. Each has what the queue knows of it.
     /// None the tracker completed is among them, even one a run is still working on.
     pub fn known_issues(&self) -> Vec<Issue> {
-        let mut issues: BTreeMap<u32, Issue> = self
+        self.known_work().into_values().rev().collect()
+    }
+
+    pub fn known_work(&self) -> BTreeMap<WorkKey, Issue> {
+        let mut issues: BTreeMap<WorkKey, Issue> = self
             .issue_snapshots
             .iter()
-            .filter(|(number, _)| !self.tracker_completed(**number))
-            .map(|(number, issue)| (*number, issue.clone()))
+            .filter(|(key, _)| !self.tracker_completed(key))
+            .map(|(key, issue)| (key.clone(), issue.clone()))
             .collect();
         for item in &self.items {
-            if item.stage != WorkQueueStage::DoneThisWeek
-                && !self.tracker_completed(item.issue_number)
+            if item.stage != WorkQueueStage::DoneThisWeek && !self.tracker_completed(&item.work_key)
             {
                 issues
-                    .entry(item.issue_number)
+                    .entry(item.work_key.clone())
                     .or_insert_with(|| self.issue_from_item(item));
             }
         }
         for unmatched in &self.unmatched_issues {
-            issues.entry(unmatched.issue_number).or_insert_with(|| {
+            issues.entry(unmatched.work_key.clone()).or_insert_with(|| {
                 let (body, url) = self
                     .unmatched_details
-                    .get(&unmatched.issue_number)
+                    .get(&unmatched.work_key)
                     .cloned()
                     .unwrap_or_default();
-                let issue = Issue::new(unmatched.issue_number, unmatched.title.clone(), url)
+                let issue = Issue::new(unmatched.work_key.number, unmatched.title.clone(), url)
                     .with_body(body)
                     .with_labels(unmatched.labels.iter().cloned());
                 match &unmatched.key {
@@ -2088,34 +2133,35 @@ impl ProjectWorkQueue {
                 }
             });
         }
-        issues.into_values().rev().collect()
+        issues
     }
 
     /// The issue numbered `issue_number` among [`Self::known_issues`].
     pub fn known_issue(&self, issue_number: u32) -> Option<Issue> {
-        self.known_issues()
-            .into_iter()
-            .find(|issue| issue.number == issue_number)
+        self.known_work().remove(self.unique_key(issue_number)?)
     }
 
     /// How Bruk names issue `issue_number`: by the key its source gave it, as its item, its row
     /// in Unmatched or the last sync that listed it has (`MKT-12`), or else `#<number>`.
     pub fn issue_reference(&self, issue_number: u32) -> String {
-        let key = self
-            .item(issue_number)
+        self.unique_key(issue_number).map_or_else(
+            || format!("#{issue_number}"),
+            |key| self.work_reference(key),
+        )
+    }
+
+    pub fn work_reference(&self, key: &WorkKey) -> String {
+        let display_key = self
+            .work_item(key)
             .and_then(|item| item.key.as_deref())
             .or_else(|| {
                 self.unmatched_issues
                     .iter()
-                    .find(|issue| issue.issue_number == issue_number)
+                    .find(|issue| issue.work_key == *key)
                     .and_then(|issue| issue.key.as_deref())
             })
-            .or_else(|| {
-                self.issue_snapshots
-                    .get(&issue_number)
-                    .and_then(|issue| issue.key.as_deref())
-            });
-        issue_reference(issue_number, key)
+            .or_else(|| self.snapshot(key).and_then(|issue| issue.key.as_deref()));
+        issue_reference(key.number, display_key)
     }
 
     /// Updates intake filters, routing rules, and fallback workflow, then re-matches queued items.
@@ -2172,7 +2218,7 @@ impl ProjectWorkQueue {
                 continue;
             }
             let by_hand = self.queued_by_hand(&item);
-            let synced = self.issue_snapshots.get(&item.issue_number);
+            let synced = self.snapshot(&item.work_key);
             let filter_failure = synced
                 .filter(|_| !by_hand)
                 .and_then(|issue| self.first_intake_filter_failure(issue, true));
@@ -2202,11 +2248,11 @@ impl ProjectWorkQueue {
         self.items = kept;
         for (item, labels, reason) in demoted.into_iter().rev() {
             self.unmatched_details
-                .insert(item.issue_number, (item.description, item.issue_url));
+                .insert(item.work_key.clone(), (item.description, item.issue_url));
             self.unmatched_issues.insert(
                 0,
                 UnmatchedIssue {
-                    issue_number: item.issue_number,
+                    work_key: item.work_key,
                     key: item.key,
                     title: item.title,
                     labels,
@@ -2224,21 +2270,21 @@ impl ProjectWorkQueue {
             || item.description.starts_with("Manually queued")
             || self
                 .manually_queued_issue_numbers
-                .contains(&item.issue_number)
+                .contains(&item.work_key.number)
     }
 
     /// The issue `item` stands for, from what the queue knows of it, for an item no sync has
     /// recorded the details of.
     fn issue_from_item(&self, item: &WorkQueueItem) -> Issue {
         let issue = Issue::new(
-            item.issue_number,
+            item.work_key.number,
             item.title.clone(),
             item.issue_url.clone(),
         )
         .with_body(item.description.clone())
         .with_labels(
             self.issue_labels
-                .get(&item.issue_number)
+                .get(&item.work_key.number)
                 .cloned()
                 .unwrap_or_else(|| vec![item.label.clone()]),
         );
@@ -2348,7 +2394,7 @@ mod tests {
         assert_eq!(queue.busy_slots(), 0);
 
         fn item(queue: &ProjectWorkQueue, n: u32) -> &WorkQueueItem {
-            queue.items.iter().find(|i| i.issue_number == n).unwrap()
+            queue.items.iter().find(|i| i.work_key.number == n).unwrap()
         }
         assert_eq!(item(&queue, done).stage, WorkQueueStage::DoneThisWeek);
         assert_eq!(item(&queue, done).status_text, "Run #7 succeeded");
@@ -2500,7 +2546,7 @@ mod tests {
         queue.skip_issue(334).unwrap();
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 1);
         assert_eq!(queue.unmatched_issues.len(), 10);
-        assert_eq!(queue.unmatched_issues[0].issue_number, 334);
+        assert_eq!(queue.unmatched_issues[0].work_key.number, 334);
 
         // Approve review gate on #318 -> moves to DoneThisWeek.
         queue.approve_review(318).unwrap();
@@ -2517,7 +2563,7 @@ mod tests {
         let mut queue = ProjectWorkQueue::for_project("api-gateway");
 
         let synced = queue.sync_issues().unwrap();
-        assert_eq!(synced.issue_number, 340);
+        assert_eq!(synced.work_key.number, 340);
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 4);
 
         queue.queue_unmatched_issue(338).unwrap();
@@ -2581,13 +2627,13 @@ mod tests {
 
         let diff = queue.apply_issues("acme/my-app", &issues);
         assert_eq!(diff.total_open, 3);
-        assert_eq!(diff.newly_queued, vec![10, 11]);
+        assert_eq!(diff.newly_queued, [10, 11].map(sample_issue));
         assert_eq!(diff.ready_count, 2);
         assert_eq!(diff.unmatched_count, 1);
         assert_eq!(queue.item(10).unwrap().workflow_name, "Fix issue");
         assert_eq!(queue.item(10).unwrap().label, "bug");
         assert_eq!(queue.item(11).unwrap().workflow_name, "Triage new issues");
-        assert_eq!(queue.unmatched_issues[0].issue_number, 12);
+        assert_eq!(queue.unmatched_issues[0].work_key.number, 12);
         assert_eq!(
             queue.unmatched_issues[0].reason,
             "Missing label agent-ready"
@@ -2678,7 +2724,7 @@ mod tests {
         assert_eq!(queue.item(202).unwrap().workflow_name, "Agent Triage");
         assert_eq!(queue.item(202).unwrap().label, "@factory-bot");
         assert_eq!(queue.item(203).unwrap().workflow_name, "Release Prep");
-        assert_eq!(queue.unmatched_issues[0].issue_number, 204);
+        assert_eq!(queue.unmatched_issues[0].work_key.number, 204);
         assert_eq!(
             queue.unmatched_issues[0].reason,
             "Has excluded label blocked"
@@ -2717,11 +2763,18 @@ mod tests {
             ready_issue(1, "alice", Some("MEMBER")),
             ready_issue(2, "alice", Some("MEMBER")),
         ];
-        queue.apply_issue_list("GitHub Issues", &snapshot(first, true));
+        queue.apply_issue_list(
+            &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
+            WorkKind::Issue,
+            "GitHub Issues",
+            &snapshot(first, true),
+        );
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 2);
 
         // #2 is missing from a sync that stopped early, so it may still be open: it stays.
         let diff = queue.apply_issue_list(
+            &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
+            WorkKind::Issue,
             "GitHub Issues",
             &snapshot(vec![ready_issue(1, "alice", Some("MEMBER"))], false),
         );
@@ -2730,6 +2783,8 @@ mod tests {
 
         // A complete sync without #2 means it was closed or stopped matching.
         let diff = queue.apply_issue_list(
+            &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
+            WorkKind::Issue,
             "GitHub Issues",
             &snapshot(vec![ready_issue(1, "alice", Some("MEMBER"))], true),
         );
@@ -2751,6 +2806,8 @@ mod tests {
             issue
         };
         queue.apply_issue_list(
+            &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
+            WorkKind::Issue,
             "GitHub Issues",
             &snapshot(
                 vec![
@@ -2764,20 +2821,34 @@ mod tests {
         );
         queue.start_issue(1).unwrap();
         let recorded = |queue: &ProjectWorkQueue| {
-            let snapshots: Vec<u32> = queue.issue_snapshots.keys().copied().collect();
+            let snapshots: Vec<u32> = queue.issue_snapshots.keys().map(|key| key.number).collect();
             let labels: Vec<u32> = queue.issue_labels.keys().copied().collect();
             assert_eq!(snapshots, labels);
-            let details: Vec<u32> = queue.unmatched_details.keys().copied().collect();
+            let details: Vec<u32> = queue
+                .unmatched_details
+                .keys()
+                .map(|key| key.number)
+                .collect();
             (snapshots, details)
         };
         assert_eq!(recorded(&queue), (vec![1, 2, 3, 4], vec![3, 4]));
 
         // A sync that stopped early keeps what's still queued or unmatched.
-        queue.apply_issue_list("GitHub Issues", &snapshot(vec![unlabeled(3)], false));
+        queue.apply_issue_list(
+            &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
+            WorkKind::Issue,
+            "GitHub Issues",
+            &snapshot(vec![unlabeled(3)], false),
+        );
         assert_eq!(recorded(&queue), (vec![1, 2, 3], vec![3]));
 
         // #2 and #4 were closed: only #1, still being worked on, and #3, still open, stay.
-        queue.apply_issue_list("GitHub Issues", &snapshot(vec![unlabeled(3)], true));
+        queue.apply_issue_list(
+            &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
+            WorkKind::Issue,
+            "GitHub Issues",
+            &snapshot(vec![unlabeled(3)], true),
+        );
         assert!(queue.item(2).is_none());
         assert_eq!(recorded(&queue), (vec![1, 3], vec![3]));
     }
@@ -2796,7 +2867,7 @@ mod tests {
     fn ad_hoc_runs_a_queue_saved_are_dropped_as_it_loads() {
         let mut queue = ProjectWorkQueue::empty("my-app");
         let numbered = WorkQueueItem {
-            issue_number: FIRST_AD_HOC_NUMBER,
+            work_key: sample_issue(FIRST_AD_HOC_NUMBER),
             key: None,
             title: "Cut v2.4".to_owned(),
             description: "Ad-hoc run launched with workflow 'Release prep'.".to_owned(),
@@ -2811,14 +2882,14 @@ mod tests {
             completed_at: None,
         };
         let among_the_issues = WorkQueueItem {
-            issue_number: 3,
+            work_key: sample_issue(3),
             stage: WorkQueueStage::DoneThisWeek,
             run_number: Some(9),
             issue_url: "https://github.com/acme/my-app/issues/3".to_owned(),
             ..numbered.clone()
         };
         let issue = WorkQueueItem {
-            issue_number: 5,
+            work_key: sample_issue(5),
             title: "Issue 5".to_owned(),
             description: "Something to fix.".to_owned(),
             matched_rule: "fallback → Fix issue".to_owned(),
@@ -2829,7 +2900,7 @@ mod tests {
 
         queue.forget_ad_hoc_runs();
         assert_eq!(queue.items.len(), 1);
-        assert_eq!(queue.items[0].issue_number, issue.issue_number);
+        assert_eq!(queue.items[0].work_key.number, issue.work_key.number);
         assert_eq!(queue.items[0].status_text, "Next in queue");
         assert_eq!(queue.items[0].reference(), "#5");
 
@@ -2868,7 +2939,7 @@ mod tests {
         let skipped = queue
             .unmatched_issues
             .iter()
-            .find(|issue| issue.issue_number == 12)
+            .find(|issue| issue.work_key.number == 12)
             .unwrap();
         assert_eq!(skipped.reference(), "MKT-12");
         queue.queue_unmatched_issue(14).unwrap();
@@ -2885,38 +2956,6 @@ mod tests {
             err.to_string(),
             "issue MKT-14 cannot be started from its current stage"
         );
-    }
-
-    /// Items and Unmatched rows saved before issues had keys read, named `#<number>`.
-    #[test]
-    fn items_and_unmatched_issues_saved_before_keys_still_read() {
-        let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(
-            vec![IssueFilterClause::label("agent-ready")],
-            Vec::new(),
-            "Fix issue".to_owned(),
-        );
-        queue.apply_issues(
-            "acme/my-app",
-            &[labeled_issue(1, &["agent-ready"]), labeled_issue(2, &[])],
-        );
-        let mut json = serde_json::to_value(&queue).unwrap();
-        json["items"][0].as_object_mut().unwrap().remove("key");
-        json["unmatched_issues"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("key");
-        json["issue_snapshots"]["1"]
-            .as_object_mut()
-            .unwrap()
-            .remove("key");
-        let loaded: ProjectWorkQueue = serde_json::from_value(json).unwrap();
-        assert_eq!(loaded.items[0].key, None);
-        assert_eq!(loaded.items[0].reference(), "#1");
-        assert_eq!(loaded.unmatched_issues[0].key, None);
-        assert_eq!(loaded.unmatched_issues[0].reference(), "#2");
-        assert_eq!(loaded.issue_snapshots[&1].key, None);
-        assert_eq!(loaded.issue_reference(1), "#1");
     }
 
     #[test]
@@ -2981,7 +3020,7 @@ mod tests {
             String::new(),
         );
         assert!(queue.item(1).is_none());
-        assert_eq!(queue.unmatched_issues[0].issue_number, 1);
+        assert_eq!(queue.unmatched_issues[0].work_key.number, 1);
         assert_eq!(queue.unmatched_issues[0].reason, "No matching intake rule");
         assert_eq!(queue.item(2).unwrap().workflow_name, "Docs refresh");
         // A workflow someone chose and an issue someone queued stay as they are, the queued issue
@@ -2998,7 +3037,7 @@ mod tests {
         assert!(queue.item(2).is_none());
         let unmatched = &queue.unmatched_issues[0];
         assert_eq!(
-            (unmatched.issue_number, unmatched.reason.as_str()),
+            (unmatched.work_key.number, unmatched.reason.as_str()),
             (2, "Missing label ready-for-bot")
         );
         assert_eq!(unmatched.labels, ["agent-ready", "bug", "docs"]);
@@ -3127,11 +3166,11 @@ mod tests {
         ];
 
         let diff = queue.apply_issues("acme/my-app", &issues);
-        assert_eq!(diff.newly_queued, vec![1, 2]);
+        assert_eq!(diff.newly_queued, [1, 2].map(sample_issue));
         let unmatched: Vec<(u32, &str)> = queue
             .unmatched_issues
             .iter()
-            .map(|issue| (issue.issue_number, issue.reason.as_str()))
+            .map(|issue| (issue.work_key.number, issue.reason.as_str()))
             .collect();
         assert_eq!(
             unmatched,
@@ -3168,12 +3207,17 @@ mod tests {
         demoted[1].author_trusted = false;
         queue.apply_issues("acme/my-app", &demoted);
         assert!(queue.item(2).is_none());
-        assert!(queue.unmatched_issues.iter().any(|i| i.issue_number == 2));
+        assert!(
+            queue
+                .unmatched_issues
+                .iter()
+                .any(|i| i.work_key.number == 2)
+        );
 
         // With the check off, everyone's issues are queued.
         queue.trusted_authors_only = false;
         let diff = queue.apply_issues("acme/my-app", &demoted);
-        assert_eq!(diff.newly_queued, vec![2, 3, 5, 6]);
+        assert_eq!(diff.newly_queued, [2, 3, 5, 6].map(sample_issue));
         assert!(queue.unmatched_issues.is_empty());
     }
 
@@ -3220,25 +3264,6 @@ mod tests {
         assert_eq!(loaded.trusted_authors_phrase(), "trusted authors");
     }
 
-    #[test]
-    fn queues_saved_while_bruk_read_github_itself_keep_whose_issues_are_trusted() {
-        let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.apply_issues("acme/my-app", &[ready_issue(1, "alice", Some("MEMBER"))]);
-        let mut json = serde_json::to_value(&queue).unwrap();
-        // Saved then: GitHub's `author_association` rather than whether the author is trusted.
-        let saved = json["issue_snapshots"]["1"].as_object_mut().unwrap();
-        saved.remove("author_trusted");
-        saved.insert("author_association".to_owned(), serde_json::json!("MEMBER"));
-        json["issue_snapshots"]["2"] = serde_json::json!({
-            "number": 2, "title": "Drive-by", "url": "https://github.com/acme/my-app/issues/2",
-            "author_association": "NONE"
-        });
-        let loaded: ProjectWorkQueue = serde_json::from_value(json).unwrap();
-        assert!(loaded.issue_snapshots[&1].author_trusted);
-        assert!(!loaded.issue_snapshots[&2].author_trusted);
-        assert!(loaded.qualifiers.is_empty(), "qualifiers aren't saved");
-    }
-
     /// `issue`, completed in the tracker on 5 December.
     fn completed(issue: Issue) -> Issue {
         issue.with_completed_at("2026-12-05T14:49:59Z")
@@ -3256,12 +3281,63 @@ mod tests {
         queue
     }
 
+    #[test]
+    fn snapshots_and_items_survive_same_number_syncs_and_reload() {
+        let mut queue = completing_queue();
+        let repo = ProjectSourceId::new("team:repo");
+        let plan = ProjectSourceId::new("marketing");
+        let keys = [
+            WorkKey::new(repo.clone(), WorkKind::Issue, 12),
+            WorkKey::new(repo.clone(), WorkKind::PullRequest, 12),
+            WorkKey::new(plan, WorkKind::Issue, 12),
+        ];
+        let sync = |queue: &mut ProjectWorkQueue, key: &WorkKey, title: &str| {
+            let mut issue = bug(key.number);
+            issue.title = title.to_owned();
+            if key.source_id != repo {
+                issue = issue.with_key("MKT-12");
+            }
+            queue.apply_issue_list(
+                &key.source_id,
+                key.kind,
+                "Tracker",
+                &snapshot(vec![issue], true),
+            )
+        };
+        for (key, title) in keys.iter().zip(["Bug", "Patch", "Request"]) {
+            assert_eq!(
+                sync(&mut queue, key, title).newly_queued,
+                std::slice::from_ref(key)
+            );
+        }
+        let saved = serde_json::to_string(&queue).unwrap();
+        let mut queue: ProjectWorkQueue = serde_json::from_str(&saved).unwrap();
+        assert!(
+            sync(&mut queue, &keys[1], "Revised patch")
+                .newly_queued
+                .is_empty()
+        );
+        assert_eq!(queue.items.len(), 3);
+        assert_eq!(queue.known_work().len(), 3);
+        for (key, title) in keys.iter().zip(["Bug", "Revised patch", "Request"]) {
+            assert_eq!(queue.work_item(key).unwrap().title, title);
+            assert_eq!(queue.snapshot(key).unwrap().title, title);
+        }
+        assert_eq!(queue.work_reference(&keys[0]), "#12");
+        assert_eq!(queue.work_reference(&keys[2]), "MKT-12");
+    }
+
     fn sync_from_plan(
         queue: &mut ProjectWorkQueue,
         issues: Vec<Issue>,
         complete: bool,
     ) -> IntakeDiff {
-        queue.apply_issue_list("It's a Plan", &snapshot(issues, complete))
+        queue.apply_issue_list(
+            &ProjectSourceId::new("itsaplan"),
+            WorkKind::Issue,
+            "It's a Plan",
+            &snapshot(issues, complete),
+        )
     }
 
     fn bug(number: u32) -> Issue {
@@ -3272,7 +3348,7 @@ mod tests {
         queue
             .items_in_stage(WorkQueueStage::DoneThisWeek)
             .iter()
-            .map(|item| item.issue_number)
+            .map(|item| item.work_key.number)
             .collect()
     }
 
@@ -3292,7 +3368,14 @@ mod tests {
             true,
         );
         assert_eq!(diff.total_open, 1);
-        assert_eq!(diff.newly_queued, [1]);
+        assert_eq!(
+            diff.newly_queued,
+            [WorkKey::new(
+                ProjectSourceId::new("itsaplan"),
+                WorkKind::Issue,
+                1
+            )]
+        );
         assert_eq!(diff.ready_count, 1);
         assert_eq!(diff.unmatched_count, 0);
         assert!(queue.unmatched_issues.is_empty());
@@ -3379,7 +3462,7 @@ mod tests {
         queue
             .items
             .iter_mut()
-            .find(|item| item.issue_number == 2)
+            .find(|item| item.work_key.number == 2)
             .unwrap()
             .stage = WorkQueueStage::NeedsYou;
         let finished_run = queue.start_issue(3).unwrap();
@@ -3529,30 +3612,19 @@ mod tests {
         assert!(queue.item(1).unwrap().completed_in_tracker());
 
         let diff = sync_from_plan(&mut queue, vec![bug(1)], false);
-        assert_eq!(diff.newly_queued, [1]);
+        assert_eq!(
+            diff.newly_queued,
+            [WorkKey::new(
+                ProjectSourceId::new("itsaplan"),
+                WorkKind::Issue,
+                1
+            )]
+        );
         let item = queue.item(1).unwrap();
         assert_eq!(item.stage, WorkQueueStage::ReadyForAgents);
         assert_eq!(item.completed_at, None);
         assert_eq!(item.workflow_name, "Fix issue");
         assert_eq!(queue.known_issue(1).unwrap().number, 1);
-    }
-
-    /// Queues saved before sources could return completed issues have items and issues with no
-    /// `completed_at`: open issues, and Done items a Bruk run finished.
-    #[test]
-    fn queues_saved_before_completed_issues_read_their_items_and_issues_as_open() {
-        let mut json = serde_json::to_value(ProjectWorkQueue::for_project("api-gateway")).unwrap();
-        for item in json["items"].as_array_mut().unwrap() {
-            item.as_object_mut().unwrap().remove("completed_at");
-        }
-        json["issue_snapshots"] = serde_json::json!({
-            "7": { "number": 7, "title": "Retry webhooks", "url": "u", "state": "OPEN" }
-        });
-        let mut saved: ProjectWorkQueue = serde_json::from_value(json).unwrap();
-        assert!(saved.items.iter().all(|item| item.completed_at.is_none()));
-        assert_eq!(saved.known_issue(7).unwrap().completed_at, None);
-        let done = saved.items_in_stage(WorkQueueStage::DoneThisWeek)[0].issue_number;
-        assert!(saved.requeue_issue(done).is_ok());
     }
 
     #[test]

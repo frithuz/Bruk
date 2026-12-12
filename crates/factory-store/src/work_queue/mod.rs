@@ -297,7 +297,7 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
                                 if let Some(item) = queue
                                     .items
                                     .iter_mut()
-                                    .find(|item| item.issue_number == issue_number)
+                                    .find(|item| item.work_key.number == issue_number)
                                 {
                                     item.run_number = Some(*run_number);
                                 }
@@ -353,7 +353,7 @@ pub(crate) fn take_matching_work(
     }
     while queue.busy_slots() < settings.max_concurrent_runs as usize {
         match queue.start_next_queued_where(|item| {
-            Some(item.issue_number) != passing_over && !waiting.contains_key(&item.workflow_name)
+            Some(item.work_key.number) != passing_over && !waiting.contains_key(&item.workflow_name)
         }) {
             Ok((issue, _)) => started.push(issue),
             Err(_) => break,
@@ -775,7 +775,7 @@ pub fn resume_work_queue_issue(issue_number: u32) {
                     if let Some(item) = queue
                         .items
                         .iter_mut()
-                        .find(|i| i.issue_number == issue_number)
+                        .find(|i| i.work_key.number == issue_number)
                         && item.stage == WorkQueueStage::NeedsSetup
                     {
                         item.stage = WorkQueueStage::ReadyForAgents;

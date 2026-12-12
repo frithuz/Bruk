@@ -3561,7 +3561,11 @@ fn save_queue_with_long_values(db_path: &std::path::Path, name: &str, repo_dir: 
     use factory_core::{ProjectWorkQueue, UnmatchedIssue, WorkQueueItem, WorkQueueStage};
 
     let item = |number: u32, stage, label: &str, workflow: &str, status: &str| WorkQueueItem {
-        issue_number: number,
+        work_key: factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("github"),
+            factory_types::WorkKind::Issue,
+            number,
+        ),
         key: None,
         title: format!("Issue {number}"),
         description: "Do it.".to_owned(),
@@ -3612,7 +3616,11 @@ fn save_queue_with_long_values(db_path: &std::path::Path, name: &str, repo_dir: 
         },
     ];
     queue.unmatched_issues = vec![UnmatchedIssue {
-        issue_number: 4,
+        work_key: factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("github"),
+            factory_types::WorkKind::Issue,
+            4,
+        ),
         key: None,
         title: "Evaluate Envoy vs custom Rust ingress proxy".to_owned(),
         labels: FOUR_LABELS
