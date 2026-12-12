@@ -1,7 +1,7 @@
 //! The filter qualifiers GitHub's issue search has, and the search query they make.
 
 use factory_module_api::issues::{
-    IssueFilterClause, IssueFilterQualifier, QualifierValue, standard,
+    IssueFilterClause, IssueFilterQualifier, QualifierValue, WorkKind, standard,
 };
 
 /// GitHub's own qualifiers, which only its search can check.
@@ -11,12 +11,18 @@ const ISSUE_TYPE: &str = "issue_type";
 const LINKED: &str = "linked";
 const PROJECT: &str = "project";
 
-/// The qualifiers the intake editors offer for GitHub Issues, in order.
-pub fn filter_qualifiers() -> Vec<IssueFilterQualifier> {
+const BASE: &str = "base";
+const HEAD: &str = "head";
+const DRAFT: &str = "draft";
+const REVIEW: &str = "review";
+const REVIEW_REQUESTED: &str = "review-requested";
+
+/// The qualifiers the intake editors offer for this kind of work, in order.
+pub fn filter_qualifiers(kind: WorkKind) -> Vec<IssueFilterQualifier> {
     let q = |id: &str, label: &str, field: &str, placeholder: &str| {
         IssueFilterQualifier::new(id, label, field).with_placeholder(placeholder)
     };
-    vec![
+    let mut qualifiers = vec![
         q(standard::LABEL, "Has label", "Issue label", "e.g. security"),
         q(
             standard::ASSIGNEE,
@@ -55,9 +61,43 @@ pub fn filter_qualifiers() -> Vec<IssueFilterQualifier> {
         .with_value(QualifierValue::Person)
         .with_summary("commented by {value}")
         .with_negated_summary("not commented by {value}"),
-        q(ISSUE_TYPE, "Issue type", "Issue type", "e.g. Bug")
-            .with_summary("type {value}")
-            .with_negated_summary("not type {value}"),
+    ];
+    match kind {
+        WorkKind::Issue => qualifiers.push(
+            q(ISSUE_TYPE, "Issue type", "Issue type", "e.g. Bug")
+                .with_summary("type {value}")
+                .with_negated_summary("not type {value}"),
+        ),
+        WorkKind::PullRequest => qualifiers.extend([
+            q(BASE, "Base branch", "Target branch", "e.g. main")
+                .with_summary("base {value}")
+                .with_negated_summary("base is not {value}"),
+            q(HEAD, "Head branch", "Source branch", "e.g. docs/readme")
+                .with_summary("head {value}")
+                .with_negated_summary("head is not {value}"),
+            q(DRAFT, "Draft", "Draft status", "true or false")
+                .with_summary("draft {value}")
+                .with_negated_summary("draft is not {value}"),
+            q(
+                REVIEW,
+                "Review",
+                "Review status",
+                "none, required, approved, changes_requested",
+            )
+            .with_summary("review {value}")
+            .with_negated_summary("review is not {value}"),
+            q(
+                REVIEW_REQUESTED,
+                "Review requested",
+                "Reviewer username",
+                "e.g. @octocat or @me",
+            )
+            .with_value(QualifierValue::Person)
+            .with_summary("review requested from {value}")
+            .with_negated_summary("no review requested from {value}"),
+        ]),
+    }
+    qualifiers.extend([
         q(
             standard::MISSING,
             "Missing (no:)",
@@ -101,9 +141,17 @@ pub fn filter_qualifiers() -> Vec<IssueFilterQualifier> {
             "Updated filter",
             "e.g. >2026-11-01",
         ),
-        q(LINKED, "Linked", "Linked resource", "e.g. pr")
-            .with_summary("linked {value}")
-            .with_negated_summary("not linked {value}"),
+        q(
+            LINKED,
+            "Linked",
+            "Linked resource",
+            match kind {
+                WorkKind::Issue => "e.g. pr",
+                WorkKind::PullRequest => "e.g. issue",
+            },
+        )
+        .with_summary("linked {value}")
+        .with_negated_summary("not linked {value}"),
         q(PROJECT, "Project", "Project slug", "e.g. acme/1")
             .with_summary("in project {value}")
             .with_negated_summary("not in project {value}"),
@@ -114,11 +162,12 @@ pub fn filter_qualifiers() -> Vec<IssueFilterQualifier> {
             "e.g. -label:wontfix reactions:>3",
         )
         .with_supports_negation(false),
-    ]
+    ]);
+    qualifiers
 }
 
 /// The GitHub issue search query `clauses` make (`label:agent-ready -label:wontfix`), without the
-/// repository and `is:issue is:open`. Empty when there are none.
+/// repository, kind and open state. Empty when there are none.
 pub fn search_query(clauses: &[IssueFilterClause]) -> String {
     clauses
         .iter()
@@ -149,6 +198,11 @@ fn query_token(clause: &IssueFilterClause) -> String {
         | INVOLVES
         | COMMENTER
         | LINKED
+        | BASE
+        | HEAD
+        | DRAFT
+        | REVIEW
+        | REVIEW_REQUESTED
         | PROJECT => format!("{neg}{}:{}", clause.qualifier, quote(val)),
         ISSUE_TYPE => format!("{neg}type:{}", quote(val)),
         standard::MISSING => format!("no:{}", quote(val)),

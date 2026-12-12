@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use factory_module_api::ModuleError;
 use factory_module_api::issues::{
     ISSUE_NUMBER_LIMIT, Issue, PullRequest, TrackerState, normalize_handle,
 };
@@ -72,14 +73,15 @@ impl RawComments {
 
 #[derive(Debug, Deserialize)]
 struct Head {
-    #[serde(rename = "ref")]
+    #[serde(default, rename = "ref")]
     branch: String,
+    #[serde(default)]
     sha: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct Base {
-    #[serde(rename = "ref")]
+    #[serde(default, rename = "ref")]
     branch: String,
 }
 
@@ -129,13 +131,17 @@ pub(crate) struct RawIssue {
 }
 
 impl RawIssue {
-    /// Whether this is an issue of `repo` rather than a pull request or another repository's
-    /// issue (which a raw search query naming another `repo:` could bring in).
     fn is_issue_of(&self, repo: &str) -> bool {
-        self.pull_request.is_none()
-            && self.head.is_none()
-            && self.base.is_none()
-            && self.number < ISSUE_NUMBER_LIMIT
+        !self.is_pull_request() && self.belongs_to(repo)
+    }
+
+    fn is_pull_request(&self) -> bool {
+        self.pull_request.is_some() || self.head.is_some() || self.base.is_some()
+    }
+
+    /// A raw search query naming another repository can return unrelated items.
+    fn belongs_to(&self, repo: &str) -> bool {
+        self.number < ISSUE_NUMBER_LIMIT
             && self.repository_url.as_deref().is_none_or(|url| {
                 url.trim_end_matches('/')
                     .to_ascii_lowercase()
@@ -144,7 +150,14 @@ impl RawIssue {
     }
 
     fn into_pull_request(mut self, repo: &str) -> Result<Issue, String> {
-        let (Some(head), Some(base)) = (self.head.take(), self.base.take()) else {
+        let Some((head, base)) = self
+            .head
+            .take()
+            .zip(self.base.take())
+            .filter(|(head, base)| {
+                !head.branch.is_empty() && !head.sha.is_empty() && !base.branch.is_empty()
+            })
+        else {
             return Err(format!(
                 "Missing Git details for GitHub pull request #{}",
                 self.number
@@ -253,6 +266,39 @@ pub(crate) struct IssuePages {
 impl IssuePages {
     pub(crate) fn add(&mut self, repo: &str, items: Vec<RawIssue>) {
         self.extend(issues_of(repo, items));
+    }
+
+    /// Search normally supplies only a pull_request marker. Resolve each match
+    /// once, using the configured repository rather than URLs from search.
+    pub(crate) fn add_pull_requests(
+        &mut self,
+        repo: &str,
+        items: Vec<RawIssue>,
+        mut fetch: impl FnMut(u32) -> Result<String, ModuleError>,
+    ) -> Result<(), ModuleError> {
+        for item in items {
+            let number = item.number;
+            if !item.is_pull_request() || !item.belongs_to(repo) || !self.seen.insert(number) {
+                continue;
+            }
+            let pull = if let Ok(pull) = item.into_pull_request(repo) {
+                pull
+            } else {
+                let item: RawIssue = serde_json::from_str(&fetch(number)?).map_err(|err| {
+                    ModuleError::other(format!(
+                        "Failed to parse GitHub pull request #{number}: {err}"
+                    ))
+                })?;
+                if item.number != number || !item.belongs_to(repo) {
+                    return Err(ModuleError::other(format!(
+                        "Expected GitHub pull request {repo}#{number}"
+                    )));
+                }
+                item.into_pull_request(repo).map_err(ModuleError::other)?
+            };
+            self.issues.push(pull);
+        }
+        Ok(())
     }
 
     pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Issue>) {

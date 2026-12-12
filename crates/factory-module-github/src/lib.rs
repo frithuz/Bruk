@@ -14,7 +14,8 @@
 //! Syncing lists the repository's open issues, oldest first, or searches them when the project
 //! has intake filters (GitHub's issue search applies every filter, its own qualifiers included),
 //! reading up to [`MAX_SYNCED_ISSUES`]; pull requests and other repositories' issues are left
-//! out. Open pull requests are listed separately with the same ordering and limit. In either
+//! out. Open pull requests are listed or searched separately with the same ordering and limit.
+//! Search hits missing branch details are resolved through the pulls API. In either
 //! list the author is trusted when GitHub says they're the repository's owner, a member
 //! of the organization that owns it, or a collaborator ([`TRUSTED_AUTHOR_ASSOCIATIONS`]).
 //!

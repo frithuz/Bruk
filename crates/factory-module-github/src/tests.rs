@@ -900,3 +900,96 @@ fn the_module_can_only_reach_what_its_manifest_asks_for() {
     assert!(ctx.storage().data_dir().is_err());
     assert!(Path::new(&f.gh).exists());
 }
+
+#[test]
+fn searches_open_pulls_and_resolves_only_unique_incomplete_hits() {
+    use factory_module_api::issues::{WorkKind, find_qualifier};
+
+    let f = Fixture::new();
+    let source = f.source();
+    let pulls = source.filter_qualifiers(WorkKind::PullRequest);
+    let issues = source.filter_qualifiers(WorkKind::Issue);
+    for id in standard::ALL
+        .into_iter()
+        .chain(["involves", "commenter", "linked", "project"])
+    {
+        assert!(find_qualifier(&pulls, id).is_some(), "{id}");
+    }
+    assert!(find_qualifier(&pulls, "issue_type").is_none());
+    let filters = [
+        ("base", "main", false),
+        ("head", "docs/", false),
+        ("draft", "true", false),
+        ("review", "approved", true),
+        ("review-requested", "@sam", false),
+    ]
+    .map(|(id, value, negated)| {
+        assert!(find_qualifier(&issues, id).is_none());
+        IssueFilterClause::new(find_qualifier(&pulls, id).unwrap(), value, negated)
+    });
+    f.page("search/issues", 1, json!({"total_count": 6, "items": [
+        rest_issue(1),
+        {"number": 7, "pull_request": {}, "repository_url": "https://api.github.com/repos/other/api"},
+        {"number": 7, "pull_request": {}},
+        {"number": 7, "pull_request": {}},
+        rest_pull(8),
+        {"number": 9, "pull_request": {}, "head": {"ref": "docs/readme"}}
+    ]}));
+    f.page("repos/acme/api/pulls/7", 1, rest_pull(7));
+    f.page("repos/acme/api/pulls/9", 1, rest_pull(9));
+    let list = source
+        .list_pull_requests(&f.ctx(), &cli_project(), &filters, &CancelToken::new())
+        .unwrap();
+    assert!(list.server_filtered && list.complete);
+    assert_eq!(list.issues.len(), 3);
+    for (item, number) in list.issues.iter().zip(7..=9) {
+        assert_eq!(item.number, number);
+        assert_eq!(
+            item.pull_request,
+            Some(PullRequest::new(
+                "docs/readme",
+                "main",
+                "0123456789abcdef0123456789abcdef01234567",
+                true,
+                format!("refs/pull/{number}/head")
+            ))
+        );
+    }
+    assert_eq!(
+        f.gh_args(),
+        [
+            "api --method GET search/issues -f q=repo:acme/api is:pr is:open base:main head:docs/ draft:true -review:approved review-requested:sam -f sort=created -f order=asc -f per_page=100 -f page=1",
+            "api --method GET repos/acme/api/pulls/7",
+            "api --method GET repos/acme/api/pulls/9",
+        ]
+    );
+}
+
+#[test]
+fn filtered_pulls_report_partial_search_and_reject_missing_git_details() {
+    let f = Fixture::new();
+    let list = || {
+        f.source().list_pull_requests(
+            &f.ctx(),
+            &cli_project(),
+            &[IssueFilterClause::label("docs")],
+            &CancelToken::new(),
+        )
+    };
+    f.page(
+        "search/issues",
+        1,
+        json!({"total_count": 1, "incomplete_results": true, "items": [
+            {"number": 7, "pull_request": {}}
+        ]}),
+    );
+    f.page("repos/acme/api/pulls/7", 1, rest_pull(7));
+    assert!(!list().unwrap().complete);
+    f.page("repos/acme/api/pulls/7", 1, json!({"number": 7}));
+    assert!(
+        list()
+            .unwrap_err()
+            .to_string()
+            .contains("Missing Git details")
+    );
+}

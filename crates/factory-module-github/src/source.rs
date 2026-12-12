@@ -60,10 +60,7 @@ impl IssueSourceProvider for GitHubIssues {
     }
 
     fn filter_qualifiers(&self, kind: WorkKind) -> Vec<IssueFilterQualifier> {
-        if kind != WorkKind::Issue {
-            return Vec::new();
-        }
-        filter_qualifiers()
+        filter_qualifiers(kind)
     }
 
     fn settings_schema(
@@ -139,47 +136,17 @@ impl IssueSourceProvider for GitHubIssues {
         filters: &[IssueFilterClause],
         cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
-        let repo = repo_of(project)?;
-        let connection = Connection::open(ctx, project)?;
-        let query = search_query(filters);
-        let server_filtered = !query.is_empty();
-        let fetched = if server_filtered {
-            search_open_issues(ctx, &connection, &repo, &query, cancel)
-        } else {
-            list_open_work(ctx, &connection, &repo, WorkKind::Issue, cancel)
-        };
-        let (issues, complete) = fetched.inspect_err(|err| {
-            ctx.log().log(
-                LogLevel::Warn,
-                "issues",
-                &format!("github.issues.fetch_failed repo={repo} err={err}"),
-            );
-        })?;
-        ctx.log().log(
-            LogLevel::Info,
-            "issues",
-            &format!(
-                "github.issues.fetched repo={repo} count={} complete={complete} server_filtered={server_filtered}",
-                issues.len()
-            ),
-        );
-        Ok(IssueList::new(repo, issues)
-            .with_server_filtered(server_filtered)
-            .with_complete(complete))
+        list_work(ctx, project, WorkKind::Issue, filters, cancel)
     }
 
     fn list_pull_requests(
         &self,
         ctx: &ModuleContext,
         project: &IssueProject,
-        _filters: &[IssueFilterClause],
+        filters: &[IssueFilterClause],
         cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
-        let repo = repo_of(project)?;
-        let connection = Connection::open(ctx, project)?;
-        let (pulls, complete) =
-            list_open_work(ctx, &connection, &repo, WorkKind::PullRequest, cancel)?;
-        Ok(IssueList::new(repo, pulls).with_complete(complete))
+        list_work(ctx, project, WorkKind::PullRequest, filters, cancel)
     }
 
     fn comment_on_issue(
@@ -269,6 +236,42 @@ impl IssueSourceProvider for GitHubIssues {
     }
 }
 
+fn list_work(
+    ctx: &ModuleContext,
+    project: &IssueProject,
+    kind: WorkKind,
+    filters: &[IssueFilterClause],
+    cancel: &CancelToken,
+) -> Result<IssueList, ModuleError> {
+    let repo = repo_of(project)?;
+    let connection = Connection::open(ctx, project)?;
+    let query = search_query(filters);
+    let server_filtered = !query.is_empty();
+    let fetched = if server_filtered {
+        search_open_work(ctx, &connection, &repo, kind, &query, cancel)
+    } else {
+        list_open_work(ctx, &connection, &repo, kind, cancel)
+    };
+    let (issues, complete) = fetched.inspect_err(|err| {
+        ctx.log().log(
+            LogLevel::Warn,
+            "issues",
+            &format!("github.issues.fetch_failed repo={repo} kind={kind:?} err={err}"),
+        );
+    })?;
+    ctx.log().log(
+        LogLevel::Info,
+        "issues",
+        &format!(
+            "github.issues.fetched repo={repo} kind={kind:?} count={} complete={complete} server_filtered={server_filtered}",
+            issues.len()
+        ),
+    );
+    Ok(IssueList::new(repo, issues)
+        .with_server_filtered(server_filtered)
+        .with_complete(complete))
+}
+
 /// Lists open work oldest first, so items opened while the pages are read land
 /// after them. The list is complete when a page comes back short.
 fn list_open_work(
@@ -311,16 +314,21 @@ fn list_open_work(
     Ok((pages.issues, false))
 }
 
-/// Searches `repo`'s open issues for `query`. The result is complete when every match GitHub
+/// Searches `repo`'s open work for `query`. The result is complete when every match GitHub
 /// counted was read and no page says the search gave up early.
-fn search_open_issues(
+fn search_open_work(
     ctx: &ModuleContext,
     connection: &Connection,
     repo: &str,
+    kind: WorkKind,
     query: &str,
     cancel: &CancelToken,
 ) -> Result<(Vec<factory_module_api::issues::Issue>, bool), ModuleError> {
-    let q = format!("repo:{repo} is:issue is:open {query}");
+    let resource = match kind {
+        WorkKind::Issue => "issue",
+        WorkKind::PullRequest => "pr",
+    };
+    let q = format!("repo:{repo} is:{resource} is:open {query}");
     let mut pages = IssuePages::default();
     let mut read = 0u64;
     let mut gave_up = false;
@@ -342,7 +350,12 @@ fn search_open_issues(
         read += results.items.len() as u64;
         let last_page = results.items.len() < ISSUES_PER_PAGE || read >= results.total_count;
         let total = results.total_count;
-        pages.add(repo, results.items);
+        match kind {
+            WorkKind::Issue => pages.add(repo, results.items),
+            WorkKind::PullRequest => pages.add_pull_requests(repo, results.items, |number| {
+                connection.get(ctx, &format!("repos/{repo}/pulls/{number}"), &[], cancel)
+            })?,
+        }
         if last_page {
             return Ok((pages.issues, !gave_up && read >= total));
         }
