@@ -517,7 +517,22 @@ impl AppState {
                         })
                         .unwrap_or_default();
                     running.extend(held.queue_issues(&project.name, &queue));
-                    queue.requeue_interrupted_runs(|issue| running.contains(issue));
+                    for interrupted in held
+                        .interrupted
+                        .values()
+                        .filter(|r| r.saved.project_id == project.id)
+                    {
+                        let saved = &interrupted.saved;
+                        if let Some(key) = &saved.work_key
+                            && queue.mark_item_run_held(key, saved.run_number, "Interrupted")
+                        {
+                            running.insert(key.clone());
+                        }
+                    }
+                    // Do not release ownership on an unreadable recovery index.
+                    if !held.recovery_read_failed {
+                        queue.requeue_interrupted_runs(|issue| running.contains(issue));
+                    }
                     apply_project_settings_to_queue(&settings, &mut queue);
                     let queue_ms = t_queue.elapsed().as_secs_f64() * 1000.0;
 

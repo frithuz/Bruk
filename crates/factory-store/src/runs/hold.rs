@@ -85,7 +85,7 @@ use crate::runs::spawn::{
 };
 use crate::runs::view::{RunViews, run_views};
 use crate::runs::work::run_name;
-use crate::shell::{ActiveView, shell};
+use crate::shell::{ActiveView, set_status_message, shell};
 use crate::state::{AppStateMut, Core, core, update_app_state};
 use crate::work_queue::source::spawn_working_label_update;
 use crate::workflows_overview::Workflows;
@@ -631,6 +631,9 @@ pub struct HeldRunBanner {
 /// again (BRUK-250), which aren't held: their records go on the same way.
 #[derive(Clone, Default)]
 pub(crate) struct HeldRuns {
+    /// Runs without a live worker or a committed terminal outcome.
+    pub(crate) interrupted: BTreeMap<String, super::recovery::Interrupted>,
+    pub(crate) recovery_read_failed: bool,
     pub(crate) runs: BTreeMap<String, HeldRun>,
     /// The runs that failed at a shell command or Comment on issue step, by run
     /// id, with where that step started.
@@ -655,7 +658,7 @@ impl HeldRuns {
                 })
                 .collect()
         };
-        Self {
+        let mut held = Self {
             runs: by_id(
                 db.as_ref()
                     .and_then(|db| db.list_held_workflow_runs().ok())
@@ -666,7 +669,14 @@ impl HeldRuns {
                     .and_then(|db| db.list_retryable_workflow_runs().ok())
                     .unwrap_or_default(),
             ),
+            ..Self::default()
+        };
+        if let Some(db) = db.as_ref() {
+            super::recovery::discover(db, &mut held);
+        } else {
+            held.recovery_read_failed = true;
         }
+        held
     }
 
     /// The issues of `project_name`'s work queue held runs are for: their items stay in progress.
@@ -1354,8 +1364,7 @@ pub fn stop_held_run(run_id: &str) -> bool {
         run.saved.workflow_name,
         run.saved.status.label().to_lowercase()
     );
-    end_held_run(&run, summary, "Stopped run", true, true);
-    true
+    end_held_run(&run, summary, "Stopped run", true, true)
 }
 
 /// Saves held run `run` as stopped with `summary` and lets it go: its Inbox item settles as
@@ -1368,7 +1377,7 @@ fn end_held_run(
     outcome: &str,
     finishes_queue_item: bool,
     may_clean_up: bool,
-) {
+) -> bool {
     let mut saved = run.saved.clone();
     let run_id = saved.id.clone();
     let usage = saved.view.usage.clone();
@@ -1384,6 +1393,24 @@ fn end_held_run(
         summary: summary.clone(),
         error: None,
     };
+    if let Some(db) = core().with_untracked(|c| c.db.clone()) {
+        let result = (|| -> Result<(), String> {
+            let journal = db
+                .lock()
+                .map_err(|_| "Run storage is unavailable")?
+                .workflow_journal(saved.project_id, &run_id)
+                .map_err(|e| e.to_string())?;
+            if let Some(mut journal) = journal {
+                let store = factory_storage::JournalStore::new(db, saved.project_id);
+                journal.stop_held(&store, &[end.to_history_json().map_err(|e| e.to_string())?])?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            set_status_message(format!("Could not stop the held run. {err}"));
+            return false;
+        }
+    }
     apply_runner_event_to_view_data(&mut saved.view, &end);
     // Stopped, as that end left its view.
     saved.status = saved.view.execution_state;
@@ -1541,6 +1568,7 @@ fn end_held_run(
             });
         }
     }
+    true
 }
 
 /// The copies of its files a held run's parallel blocks' writing lanes worked in that it keeps
@@ -1549,17 +1577,7 @@ fn held_lane_copies(record: &HeldRunRecord) -> Vec<std::path::PathBuf> {
     let Some(resume) = record.resume.as_ref() else {
         return Vec::new();
     };
-    let mut copies = resume.lane_copies.clone();
-    for copy in resume
-        .positions
-        .iter()
-        .flat_map(|position| &position.copies)
-    {
-        if !copies.contains(&copy.dir) {
-            copies.push(copy.dir.clone());
-        }
-    }
-    copies
+    resume.lane_copies.clone()
 }
 
 /// Keeps every run still going told which agents and models can't run a step now, as Bruk's

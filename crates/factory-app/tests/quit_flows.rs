@@ -19,7 +19,7 @@ fn running(pid: &str) -> bool {
 }
 
 #[test]
-fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
+fn quitting_leaves_the_run_interrupted_and_stops_what_its_step_started() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("runner-repo");
@@ -90,41 +90,51 @@ states:
     app.wait_for("id:wf-step-card-1 >> text:Running").unwrap();
     app.wait_until_idle().unwrap();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
-    assert!(db.list_all_workflow_runs().unwrap().is_empty());
-
-    // Quitting runs the app's quit listeners, as quitting Bruk or its updater's restart does.
-    drop(app);
-
     let runs = db.list_all_workflow_runs().unwrap();
-    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs.len(), 1);
     let run = &runs[0];
     assert_eq!(run.workflow_id, "long-check");
-    assert_eq!(run.run_number, 1);
-    assert_eq!(run.status, factory_core::RunExecutionState::Stopped);
-    assert_eq!(
-        run.summary,
-        "Stopped 'Long Check': Bruk quit before the run finished"
-    );
-    assert!(run.finished_at.is_some());
-    assert_eq!(
-        run.view.execution_state,
-        factory_core::RunExecutionState::Stopped
-    );
-    assert_eq!(
-        run.view.steps[0].status,
-        factory_core::RunStepStatus::Stopped
-    );
-    // Its history ends with the end the quit gave it, and rebuilds its view (BRUK-165).
-    assert!(matches!(
-        saved_run_history(&db_path, &run.id).last(),
-        Some((_, _, factory_core::RunnerEvent::RunFinished { summary, .. }))
-            if *summary == run.summary
-    ));
-    assert_saved_view_rebuilds_from_history(&db_path, run);
+    let journal = db
+        .workflow_journal(run.project_id, &run.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(journal.issued().len(), 1);
+    let request = journal.issued()[0].operation_id();
+
+    // Quit interrupts the worker without fabricating a stopped outcome.
+    drop(app);
 
     // What the step started went with Bruk, the background process included.
     gone.recv_timeout(Duration::from_secs(5))
         .expect("quitting left the step's background process running");
+
+    // A second restart must discover the same request without relaunching it.
+    for _ in 0..2 {
+        let mut reopened = start_with_db(db_path.clone());
+        reopened.wait_until_idle().unwrap();
+        let saved = db.list_all_workflow_runs().unwrap();
+        assert_eq!(saved.len(), 1);
+        let current = &saved[0];
+        assert_eq!(current.id, run.id);
+        assert_eq!(current.run_number, 1);
+        assert_eq!(current.status, factory_core::RunExecutionState::Interrupted);
+        assert!(current.finished_at.is_none());
+        assert_eq!(current.view.execution_state, current.status);
+        let journal = db
+            .workflow_journal(run.project_id, &run.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal.issued()[0].operation_id(), request);
+        assert!(
+            !saved_run_history(&db_path, &run.id)
+                .iter()
+                .any(|(_, _, event)| matches!(
+                    event,
+                    factory_core::RunnerEvent::RunFinished { .. }
+                ))
+        );
+        drop(reopened);
+    }
 }
 
 /// Bruk quits with its main window, whatever other window is open: it doesn't stay in the Dock or

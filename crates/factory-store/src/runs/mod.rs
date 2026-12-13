@@ -7,6 +7,7 @@ pub(crate) mod history;
 pub(crate) mod hold;
 pub(crate) mod overview;
 pub(crate) mod project_runs;
+pub(crate) mod recovery;
 pub(crate) mod registry;
 pub(crate) mod retry;
 pub(crate) mod spawn;
@@ -91,16 +92,22 @@ pub(crate) fn sweep_old_run_folders_async() {
     run_in_background(
         "sweeping run folders older than Log retention",
         move || {
-            let summaries = db
-                .as_ref()
-                .and_then(|db| db.lock().ok())
-                .and_then(|db| db.list_workflow_run_summaries().ok())
-                .unwrap_or_default();
-            // A run held before a step goes on in its run folder (BRUK-105).
+            // A failed read cannot safely classify a worktree as abandoned.
+            let Some((summaries, pending)) = db.as_ref().and_then(|db| {
+                let db = db.lock().ok()?;
+                Some((
+                    db.list_workflow_run_summaries().ok()?,
+                    db.unfinished_workflow_runs().ok()?,
+                ))
+            }) else {
+                log::warn!(target: "bruk::workflow", "workflow.run_dirs.retained recovery_state_unavailable");
+                return cleanup::RunFolderSweepReport::default();
+            };
             let held: std::collections::BTreeSet<String> = summaries
                 .iter()
                 .filter(|run| run.status.is_held())
                 .map(|run| run.id.clone())
+                .chain(pending.into_iter().map(|(_, id)| id))
                 .collect();
             let run_branches = summaries
                 .into_iter()

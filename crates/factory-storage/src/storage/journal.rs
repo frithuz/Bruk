@@ -184,6 +184,26 @@ impl ProjectDatabase {
         Ok(Some(journal))
     }
 
+    /// Include terminal runs if the UI did not get to save the final
+    /// projection. Never decode the journal merely to enumerate its owner.
+    pub fn workflow_journal_candidates(&self) -> Result<Vec<(ProjectId, String)>, StorageError> {
+        use factory_workflows::RunExecutionState as State;
+        let mut statement = self.conn.prepare(
+            "SELECT j.project_id,j.run_id FROM workflow_journals j
+             LEFT JOIN workflow_runs r ON r.id=j.run_id
+             WHERE j.terminal=0 OR r.status NOT IN (?1,?2,?3) ORDER BY j.run_id",
+        )?;
+        let rows = statement.query_map(
+            params![
+                serde_json::to_string(&State::Succeeded)?,
+                serde_json::to_string(&State::Failed)?,
+                serde_json::to_string(&State::Stopped)?,
+            ],
+            |row| Ok((row.get::<_, i64>(0)? as ProjectId, row.get(1)?)),
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Enumerate without decoding checkpoints. Damaged or incompatible
     /// checkpoints still own their folders and must remain visible.
     pub fn unfinished_workflow_runs(&self) -> Result<Vec<(ProjectId, String)>, StorageError> {

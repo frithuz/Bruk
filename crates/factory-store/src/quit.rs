@@ -1,4 +1,4 @@
-//! Quitting: what Bruk waits for as it goes, and the runs it stops and records on the way out.
+//! Quitting preserves committed checkpoints and stops active workers.
 
 use factory_runner::RunnerEvent;
 use factory_storage::PersistedWorkflowRun;
@@ -41,7 +41,7 @@ impl Drop for OpenBruk {
 }
 
 /// Ends the work still going when Bruk quits, or restarts to install an update, in the time the
-/// quit has. Runs still going stop and are saved as stopped by the quit ([`stop_runs`]).
+/// quit has. Interrupted runs retain their last durable checkpoint ([`stop_runs`]).
 /// Every open agent session, a run's or a chat's, is asked to stop its turn (`session/cancel`),
 /// then every process Bruk started, agents included, gets `SIGTERM` with its whole process
 /// group, and `SIGKILL` once [`QUIT_GRACE`] has passed. A step's process that its run's own
@@ -82,14 +82,8 @@ pub(crate) fn terminate_children() -> factory_types::TerminatedChildren {
     }
 }
 
-/// Stops the runs of this Bruk that are still going as it quits or resets (`why`), and saves each
-/// one's record, stopped, with what its view shows so far: a run's record is otherwise only
-/// written when it ends, so it would be lost. Each one's history ends with that end (BRUK-165).
-/// Returns how many it saved.
-///
-/// It takes the runs out of the runs still going first. A run's record is saved by whichever
-/// takes the run out, so the end each run reports once it has stopped (which says it was
-/// stopped by the operator) saves nothing over this one ([`spawn_real_workflow_run`](crate::runs::spawn::spawn_real_workflow_run)).
+/// On quit, signal every worker before waiting on any service. No final
+/// write or lookup is needed. A reset explicitly stops the active runs.
 pub(crate) fn stop_runs(why: Interruption) -> usize {
     let Some(db) = core().with_untracked(|s| s.db.clone()) else {
         return 0;
@@ -108,6 +102,13 @@ pub(crate) fn stop_runs(why: Interruption) -> usize {
     }
     if runs.is_empty() {
         return 0;
+    }
+    if why == Interruption::Quit {
+        for (_, run) in &runs {
+            run.work.stopping();
+            run.control.interrupt();
+        }
+        return runs.len();
     }
     for (_, run) in &runs {
         run.stop();

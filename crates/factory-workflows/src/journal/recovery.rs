@@ -177,6 +177,17 @@ impl Journal {
         if !matches!(self.phase, Phase::Running | Phase::Interrupted) {
             return Err("This run is no longer interrupted".into());
         }
+        self.stop_saved(store, events)
+    }
+
+    pub fn stop_held(&mut self, store: &dyn Store, events: &[String]) -> Result<(), String> {
+        if self.phase != Phase::Held {
+            return Err("This run is no longer held".into());
+        }
+        self.stop_saved(store, events)
+    }
+
+    fn stop_saved(&mut self, store: &dyn Store, events: &[String]) -> Result<(), String> {
         let mut next = self.clone();
         next.phase = Phase::Stopped;
         *self = next.save(store, events)?;

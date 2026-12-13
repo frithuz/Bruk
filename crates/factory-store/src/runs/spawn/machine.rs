@@ -90,10 +90,17 @@ pub(crate) fn resume_recovered(
     let view =
         factory_runner::run_view_from_history(project_name, &saved.workflow_name, number, &events);
     let host = journal.checkpoint().host();
+    let from_queue = queues().with_untracked(|queues| {
+        saved
+            .work_key
+            .as_ref()
+            .and_then(|key| queues.work_queues.get(project_name)?.work_item(key))
+            .is_some_and(|item| item.run_number == Some(number))
+    });
     let launch = RunLaunch {
         input_keys: host.input_keys.clone(),
         request,
-        from_queue: false,
+        from_queue,
         task: host.task.clone(),
         started_at: saved.started_at,
         db: Some(db),
