@@ -6245,7 +6245,7 @@ mod tests {
     /// A login shell's `PATH` as the run read it when it started: `bin`, then the system's
     /// folders. A fake CLI in `bin` is the one the run's steps find, whatever Bruk's own `PATH`
     /// (the tests') holds.
-    fn login_shell_path_with(bin: PathBuf) -> factory_types::CommandPath {
+    pub(crate) fn login_shell_path_with(bin: PathBuf) -> factory_types::CommandPath {
         factory_types::CommandPath::Given(Ok(vec![
             bin,
             PathBuf::from("/usr/bin"),

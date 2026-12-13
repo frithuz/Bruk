@@ -5407,3 +5407,165 @@ fn retry_step_after_a_step_that_changed_the_agents_settings_holds_for_the_change
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
     assert_eq!(rec.prompt_texts(), ["Ship", "Ship"]);
 }
+
+#[test]
+fn fix_issue_opens_one_pr_only_after_approval_in_an_isolated_worktree() {
+    exercise_builtin_pr("fix-issue", true);
+    exercise_builtin_pr("fix-issue", false);
+}
+
+#[test]
+fn review_and_open_pr_returns_one_url_only_after_approval_in_an_isolated_worktree() {
+    exercise_builtin_pr("review-and-open-pr", true);
+    exercise_builtin_pr("review-and-open-pr", false);
+}
+
+fn exercise_builtin_pr(builtin: &str, isolated: bool) {
+    use crate::tests::{git_ok, login_shell_path_with, repo_with_origin, write_fake_cli};
+
+    const TITLE: &str = "Fix 'status' $(echo unexpected)";
+    const URL: &str = "https://example.test/repo/pull/9";
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, repo) = repo_with_origin(temp.path());
+    let base = git_ok(&repo, &["rev-parse", "HEAD"]);
+    // Include attempts that leave no trace in the refs, such as pushing an unchanged branch.
+    let hooks = repo.join(".git/hooks");
+    git_ok(
+        &repo,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    for hook in ["pre-commit", "pre-push"] {
+        write_fake_cli(
+            &hooks,
+            hook,
+            &format!("#!/bin/sh\necho {hook} >> \"$FIXTURE/calls\"\n"),
+        );
+    }
+    let bin = temp.path().join("bin");
+    write_fake_cli(
+        &bin,
+        "gh",
+        r#"#!/bin/sh
+set -eu
+echo "diagnostic from gh" >&2
+[ "$1" = pr ] && [ "$3" = --head ] && [ "$4" = "$BRUK_RUN_BRANCH" ] || exit 1
+git show "origin/$4:status.txt" | grep -qx fixed
+echo "$2" >> "$FIXTURE/calls"
+case "$2" in
+  list) if [ -f "$FIXTURE/url" ]; then cat "$FIXTURE/url"; fi ;;
+  create)
+    [ "$5" = --title ] && [ "$6" = "$EXPECTED_TITLE" ] || exit 1
+    echo "Creating pull request..."
+    echo "$EXPECTED_URL" | tee "$FIXTURE/url" ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let (host, _) = fake_host(temp.path(), caps(), ends_well());
+    let mut req = module_request(&repo, vec![], temp.path().join("rt"), modules(&host));
+    req.use_isolated_worktrees = isolated;
+    req.command_path = login_shell_path_with(bin);
+    req.project_env = BTreeMap::from([
+        ("FIXTURE".into(), temp.path().display().to_string()),
+        ("EXPECTED_TITLE".into(), TITLE.into()),
+        ("EXPECTED_URL".into(), URL.into()),
+        // A project variable must never authorize a push from the project checkout.
+        ("BRUK_RUN_BRANCH".into(), "main".into()),
+    ]);
+    let edit = "echo fixed > status.txt";
+    let review = |id: &str| {
+        WorkflowNodeDef::Composite(CompositeStepDef {
+            id: id.into(),
+            name: "Review".into(),
+            uses: "review-and-open-pr".into(),
+            with: BTreeMap::from([("summary".into(), TITLE.into())]),
+            on_failure: None,
+        })
+    };
+    let first_url = if builtin == "fix-issue" {
+        req.workflow = req.catalog.resolve_workflow(builtin).unwrap().clone();
+        req.inputs = BTreeMap::from([
+            ("issue".into(), "#7".into()),
+            ("run.title".into(), TITLE.into()),
+            ("test_command".into(), edit.into()),
+        ]);
+        "{{ steps.open_pr.stdout }}"
+    } else {
+        req.workflow.nodes = vec![shell("edit", edit), review("first")];
+        "{{ steps.first.pr_url }}"
+    };
+    // Repeat the same approved command on the same branch, then read both results as a caller.
+    let WorkflowNodeDef::ShellCommand(mut urls) =
+        shell("urls", r#"printf '%s\n' "$FIRST" "$AGAIN""#)
+    else {
+        unreachable!()
+    };
+    urls.env = BTreeMap::from([
+        ("FIRST".into(), first_url.into()),
+        ("AGAIN".into(), "{{ steps.again.pr_url }}".into()),
+    ]);
+    req.workflow
+        .nodes
+        .extend([review("again"), WorkflowNodeDef::ShellCommand(urls)]);
+    let branch = format!("agent/{}-run-1", req.workflow.id);
+    let calls = temp.path().join("calls");
+    let mut gates = 0;
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+            if gates == 0 {
+                assert!(!calls.exists());
+                assert_eq!(
+                    git_ok(&origin, &["branch", "--format=%(refname:short)"]),
+                    "main"
+                );
+                assert_eq!(git_ok(&repo, &["rev-list", "--count", "--all"]), "1");
+            }
+            gates += 1;
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+    assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git_ok(&origin, &["rev-parse", "main"]), base);
+    let (status, error, ..) = run_finished(&events);
+    if isolated {
+        assert_eq!(
+            status,
+            RunExecutionState::Succeeded,
+            "{error:?} {events:#?}"
+        );
+        assert_eq!(gates, 2);
+        assert_eq!(
+            fs::read_to_string(calls).unwrap(),
+            "pre-commit\npre-push\nlist\ncreate\npre-push\nlist\n"
+        );
+        assert_eq!(
+            git_ok(&origin, &["show", &format!("{branch}:status.txt")]),
+            "fixed"
+        );
+        assert_eq!(
+            git_ok(&origin, &["log", "-1", "--format=%s", &branch]),
+            TITLE
+        );
+        assert_eq!(git_ok(&origin, &["rev-list", "--count", &branch]), "2");
+        let urls = events.iter().find_map(|event| match event {
+            RunnerEvent::StepFinished {
+                node_path,
+                output_preview,
+                ..
+            } if node_path == &path("urls") => Some(output_preview),
+            _ => None,
+        });
+        assert_eq!(urls.unwrap(), &format!("{URL}\n{URL}"));
+    } else {
+        assert_eq!(status, RunExecutionState::Failed, "{error:?}");
+        assert_eq!(gates, 1);
+        assert!(format!("{events:?}").contains("requires this run's isolated worktree"));
+        assert!(!calls.exists());
+        assert!(git_ok(&repo, &["diff", "--cached", "--name-only"]).is_empty());
+        assert_eq!(git_ok(&repo, &["diff", "--name-only"]), "status.txt");
+        assert_eq!(
+            git_ok(&origin, &["branch", "--format=%(refname:short)"]),
+            "main"
+        );
+    }
+}
