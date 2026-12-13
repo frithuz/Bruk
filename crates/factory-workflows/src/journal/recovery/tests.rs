@@ -100,6 +100,7 @@ struct Access {
     revoked: Cell<bool>,
     calls: Cell<usize>,
     lookup_error: Cell<bool>,
+    unknown: Cell<bool>,
     never: Cell<bool>,
 }
 
@@ -116,6 +117,9 @@ impl RecoveryAccess for Access {
     }
     fn lookup(&self, work: &Work, id: OperationId) -> Result<Option<Evidence>, String> {
         self.calls.set(self.calls.get() + 1);
+        if self.unknown.get() {
+            return Ok(None);
+        }
         if self.never.get() {
             return Ok(Some(Evidence::new(id, Verification::NeverExecuted)));
         }
@@ -392,4 +396,67 @@ fn held_gate_answers_freeze_the_occurrence_without_dispatch_or_transition() {
             .pending(),
         session.execution.pending()
     );
+}
+
+#[test]
+fn each_unknown_lane_needs_a_separate_durable_decision() {
+    let (_, storage, mut journal) = start(TWO);
+    let live = Registry::default();
+    let access = Access::default();
+    access.unknown.set(true);
+    let one = journal.issued[0].clone();
+    let two = journal.issued[1].clone();
+    let op = one.operation_id();
+    assert!(journal.confirm_retry(op, &live, &access, &storage).is_err());
+    journal.recover(&live, &access, &storage).unwrap();
+    let mut stale = storage.reload();
+    access.revoked.set(true);
+    assert!(journal.confirm_retry(op, &live, &access, &storage).is_err());
+    access.revoked.set(false);
+    *storage.fail.lock().unwrap() = Some(journal.revision() + 1);
+    assert!(journal.confirm_retry(op, &live, &access, &storage).is_err());
+    let mut journal = storage.reload();
+    assert_eq!(journal.issued().len(), 2);
+    *storage.fail.lock().unwrap() = None;
+    let fresh = journal.confirm_retry(op, &live, &access, &storage).unwrap();
+    assert_ne!(one.work.attempt, fresh.attempt);
+    assert_eq!(one.work.path, fresh.path);
+    assert!(stale.confirm_retry(op, &live, &access, &storage).is_err());
+    let mut journal = storage.reload();
+    assert!(journal.confirm_retry(op, &live, &access, &storage).is_err());
+    assert!(journal.continue_run(&live, &access, &storage).is_err());
+    assert_eq!(journal.issued.len(), 1);
+    assert_eq!(journal.issued[0].work, two.work);
+    let other = journal
+        .confirm_retry(two.operation_id(), &live, &access, &storage)
+        .unwrap();
+    let mut journal = storage.reload();
+    let mut resumed = journal.continue_run(&live, &access, &storage).unwrap();
+    assert!(journal.issued.is_empty());
+    assert!(
+        resumed
+            .apply(Event::Completed(one.work, json!({})))
+            .is_err()
+    );
+    assert!(
+        resumed
+            .apply(Event::Failed(two.work.clone(), json!({})))
+            .is_err()
+    );
+    let host = journal.checkpoint.host().clone();
+    for (id, old) in [(fresh, op), (other, two.operation_id())] {
+        let work = pending(&resumed, &id).unwrap();
+        let new = journal
+            .dispatch(
+                &resumed,
+                &host,
+                &id,
+                Destination::local(work).unwrap(),
+                &storage,
+                &[],
+            )
+            .unwrap();
+        assert_ne!(new, old);
+    }
+    assert_eq!(access.calls.get(), 2);
 }

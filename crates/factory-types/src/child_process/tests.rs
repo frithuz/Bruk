@@ -641,3 +641,32 @@ fn the_group_is_still_killed_when_its_leader_died_on_sigterm_and_was_dropped() {
         "the leader wasn't reaped once the SIGKILL was sent"
     );
 }
+
+#[test]
+fn the_shell_retains_its_attempt_lock_after_the_launcher_drops_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("worker.lock");
+    let lease = fs::File::create(&path).unwrap();
+    lease.try_lock().unwrap();
+    let mut child = sh("printf ready; read answer")
+        .new_session()
+        .inherit_lease(lease)
+        .spawn_piped()
+        .unwrap();
+    let mut ready = [0; 5];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b"ready");
+    let other = fs::File::open(&path).unwrap();
+    assert!(matches!(
+        other.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    writeln!(child.stdin.as_mut().unwrap(), "exit").unwrap();
+    assert!(child.wait_timeout(PROMPTLY).unwrap().unwrap().success());
+    other.try_lock().unwrap();
+}

@@ -105,6 +105,8 @@ pub struct ChildCommand {
     grace: Duration,
     drain_timeout: Duration,
     new_session: bool,
+    #[cfg(unix)]
+    lease: Option<Arc<std::fs::File>>,
     /// Counts [`ChildCommand::timeout`] from when this is cancelled rather than from the start:
     /// [`ChildCommand::arm_timeout_on`].
     #[cfg(any(test, feature = "testing"))]
@@ -126,6 +128,8 @@ impl ChildCommand {
             grace: DEFAULT_GRACE,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             new_session: false,
+            #[cfg(unix)]
+            lease: None,
             #[cfg(any(test, feature = "testing"))]
             timeout_armed_by: None,
         }
@@ -222,6 +226,14 @@ impl ChildCommand {
     /// waiting on it. Unix only; ignored elsewhere.
     pub fn new_session(mut self) -> Self {
         self.new_session = true;
+        self
+    }
+
+    /// Keep the lock on this file until this child and its inheriting
+    /// descendants exit, even if the process that launched them crashes.
+    #[cfg(unix)]
+    pub fn inherit_lease(mut self, lease: std::fs::File) -> Self {
+        self.lease = Some(Arc::new(lease));
         self
     }
 
@@ -419,6 +431,10 @@ impl ChildCommand {
         }
         command.envs(&self.env);
         sys::isolate(&mut command, self.new_session);
+        #[cfg(unix)]
+        if let Some(lease) = &self.lease {
+            sys::inherit_lease(&mut command, lease.clone());
+        }
         command
     }
 

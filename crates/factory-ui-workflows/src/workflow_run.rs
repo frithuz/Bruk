@@ -383,11 +383,21 @@ fn recovery_banner(banner: store::RecoveryBanner) -> impl IntoElement {
         );
     for operation in banner.operations {
         panel = panel.child(
-            text(operation)
+            text(operation.summary)
                 .selectable(true)
                 .text_size(px(12.0))
                 .text_color(palette::text_primary()),
         );
+        if let Some(id) = operation.retry {
+            let run = banner.run_id.clone();
+            panel=panel.child(view().gap(px(5.0))
+                .child(text("This action may already have taken effect. Retrying it can duplicate the result.")
+                    .test_id("wf-recovery-warning").text_size(px(12.5)).text_color(palette::destructive_text()))
+                .child(view().flex_row().child(held_banner_button(
+                    &format!("wf-recovery-retry-{id}"), "Confirm Retry".into(),
+                    move|| store::confirm_uncertain_retry(&run,id),
+                ))));
+        }
     }
     if let Some(error) = banner.error {
         panel = panel.child(
@@ -400,7 +410,7 @@ fn recovery_banner(banner: store::RecoveryBanner) -> impl IntoElement {
     }
     let mut actions = view().flex_row().items_center().gap(px(8.0));
     if banner.busy {
-        return panel.child(
+        panel = panel.child(
             text("Checking access and saved results…")
                 .test_id("wf-recovery-progress")
                 .text_size(px(12.5))

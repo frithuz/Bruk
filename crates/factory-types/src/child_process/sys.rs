@@ -27,6 +27,24 @@ mod unix {
 
     use super::{Command, Signal};
 
+    pub(in super::super) fn inherit_lease(
+        command: &mut Command,
+        lease: std::sync::Arc<std::fs::File>,
+    ) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: fcntl is async-signal-safe. The command owns a reference
+        // to the open file for its entire lifetime. Changing FD_CLOEXEC in
+        // the child leaves every other concurrent process launch alone.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(lease.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
     /// Starts the child in a process group of its own, whose id is the child's pid. With
     /// `new_session` it gets a new session instead, which also gives it a group of its own and
     /// leaves it without a controlling terminal.

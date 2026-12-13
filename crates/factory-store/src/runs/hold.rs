@@ -1399,10 +1399,13 @@ fn restart_confirmed(run_id: &str) {
 /// Ends held run `run_id`: Stop Run on a run that is held. Returns whether it was held.
 pub fn stop_held_run(run_id: &str) -> bool {
     if let Some(run) = held_runs().with_untracked(|held| held.interrupted.get(run_id).cloned()) {
-        if run.busy
-            || !runner_registry()
-                .lock()
-                .is_ok_and(|r| !r.active_runs.contains_key(run_id))
+        if let Some(checking) = &run.checking {
+            checking.cancel();
+            return true;
+        }
+        if !runner_registry()
+            .lock()
+            .is_ok_and(|r| !r.active_runs.contains_key(run_id))
         {
             set_status_message("Wait until recovery finishes checking the operation.");
             return false;

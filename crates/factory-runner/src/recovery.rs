@@ -3,6 +3,42 @@
 use crate::WorkflowRunRequest;
 use factory_workflows::{journal::Destination, machine::Work};
 
+/// The journal owns the right to dispatch. These OS locks also cover the
+/// period after a crash where a local worker could still produce an effect.
+fn lease(path: &std::path::Path) -> Result<std::fs::File, String> {
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|_| "Cannot access the saved worker lock")?;
+    file.try_lock().map_err(
+        |_| "The previous worker is still active. Wait for it to exit before recovering this run.",
+    )?;
+    Ok(file)
+}
+
+pub(crate) fn worker_lease(request: &WorkflowRunRequest) -> Result<std::fs::File, String> {
+    let root = request.runtime_root();
+    std::fs::create_dir_all(&root).map_err(|_| "Cannot access the workflow directory")?;
+    lease(&root.join(".worker.lock"))
+}
+
+#[cfg(unix)]
+pub(crate) fn shell_lease(
+    request: &WorkflowRunRequest,
+    work: &Work,
+) -> Result<std::fs::File, String> {
+    let attempt = &work.id.attempt;
+    if !attempt.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err("Invalid shell attempt identity".into());
+    }
+    let root = request.runtime_root();
+    std::fs::create_dir_all(&root).map_err(|_| "Cannot access the workflow directory")?;
+    lease(&root.join(format!(".shell-{attempt}.lock")))
+}
+
 pub fn destination(request: &WorkflowRunRequest, work: &Work) -> Result<Destination, String> {
     let project = request.project_id.to_string();
     let repository = request.project_root.to_string_lossy();
@@ -12,10 +48,12 @@ pub fn destination(request: &WorkflowRunRequest, work: &Work) -> Result<Destinat
             let provider = request
                 .issue_source
                 .as_ref()
-                .ok_or("Issue source unavailable")?;
+                .ok_or("The original issue source is no longer configured for this project")?;
             let key = request.work_key.as_ref().ok_or("Missing issue target")?;
             if provider.source_id != key.source_id || provider.project.id != request.project_id {
-                return Err("The project or issue source has changed".into());
+                return Err(
+                    "The original issue source is no longer configured for this project".into(),
+                );
             }
             let account = format!("{project}/{}", provider.source_id.as_str());
             let target = format!("{}/{}", key.kind.as_str(), key.number);
@@ -92,6 +130,18 @@ impl RecoveryAccess for Providers<'_> {
             return Err("Restore the original project folder before recovery".into());
         }
         let root = request.runtime_root();
+        // The running host holds this from launch through worker shutdown.
+        // A shell can outlive the host and inherits its own attempt lock.
+        let _worker = worker_lease(request)?;
+        #[cfg(unix)]
+        for work in session
+            .execution
+            .pending()
+            .iter()
+            .filter(|w| w.src == "bruk.shell")
+        {
+            drop(shell_lease(request, work)?);
+        }
         let expected = if host.is_isolated_worktree {
             root.join(RUN_WORKTREE_DIR)
         } else {
@@ -148,6 +198,31 @@ impl RecoveryAccess for Providers<'_> {
             return Ok(host.verify_comment(&source.id, id, self.cancel));
         }
         Ok(None)
+    }
+
+    fn retry_history(
+        &self,
+        host: &HostState,
+        work: &Work,
+        replacement: &factory_workflows::machine::WorkId,
+    ) -> Result<Vec<String>, String> {
+        let row = host
+            .rows
+            .iter()
+            .find_map(|(&row, id)| (id == replacement).then_some(row))
+            .ok_or("Missing retry row")?;
+        let event = RunnerEvent::StepStatusChanged {
+            step_index: row,
+            node_path: work.id.path.clone(),
+            status: RunStepStatus::Queued,
+            planned: None,
+            output_preview: format!("Retry confirmed for uncertain attempt {}", work.id.attempt),
+        };
+        Ok(vec![
+            event
+                .to_history_json()
+                .map_err(|_| "Cannot record the retry decision")?,
+        ])
     }
 
     fn history(

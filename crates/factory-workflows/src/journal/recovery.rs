@@ -18,6 +18,16 @@ pub trait RecoveryAccess {
     fn destination(&self, work: &Work) -> Result<Destination, String>;
     fn lookup(&self, work: &Work, operation: OperationId) -> Result<Option<Evidence>, String>;
 
+    /// The original uncertain attempt and its replacement share a timeline.
+    fn retry_history(
+        &self,
+        _host: &HostState,
+        _work: &Work,
+        _replacement: &WorkId,
+    ) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+
     /// Return host history events for the recovered outcome, to be
     /// persisted together with the resulting actor and usage.
     fn history(
@@ -111,6 +121,44 @@ impl Journal {
             *self = next.save(store, &[])?;
         }
         Ok(())
+    }
+
+    /// Assign a fresh identity to one specific operation after an explicit
+    /// warning. A read-only verification must have been inconclusive. The
+    /// replacement stays undispatched until Continue checks access again.
+    pub fn confirm_retry(
+        &mut self,
+        operation: OperationId,
+        live: &Registry,
+        access: &dyn RecoveryAccess,
+        store: &dyn Store,
+    ) -> Result<WorkId, String> {
+        if self.phase != Phase::Interrupted {
+            return Err("Recover the interrupted run first".into());
+        }
+        let request = self
+            .issued
+            .iter()
+            .find(|request| {
+                request.operation_id() == operation
+                    && request.uncertain()
+                    && request.evidence().is_some()
+            })
+            .ok_or("This operation no longer needs a retry decision")?;
+        let mut session = self.authorized(live, access)?;
+        let original = pending(&session, &request.work)?.clone();
+        let replacement = session.execution.reissue(&request.work)?;
+        let mut host = self.checkpoint.host().clone();
+        let row = host
+            .rows
+            .values_mut()
+            .find(|id| **id == request.work)
+            .ok_or("Missing row for uncertain action")?;
+        *row = replacement.clone();
+        let events = access.retry_history(&host, &original, &replacement)?;
+        let next = self.update(&session, &host, Phase::Interrupted)?;
+        *self = next.save(store, &events)?;
+        Ok(replacement)
     }
 
     /// Delivers confirmed outcomes once, without running an executor.

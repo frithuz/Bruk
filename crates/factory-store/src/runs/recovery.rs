@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct Interrupted {
-    pub(crate) busy: bool,
+    pub(crate) checking: Option<factory_module_api::CancelToken>,
     pub(crate) revision: Option<u64>,
     pub(crate) saved: PersistedWorkflowRun,
     pub(crate) journal: Option<Arc<Journal>>,
@@ -73,7 +73,7 @@ pub(super) fn discover(db: &ProjectDatabase, held: &mut HeldRuns) {
         held.interrupted.insert(
             id,
             Interrupted {
-                busy: false,
+                checking: None,
                 revision: db
                     .workflow_journal_revision(saved.project_id, &saved.id)
                     .ok(),

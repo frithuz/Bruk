@@ -130,6 +130,12 @@ fn run_shell_step(
         .arg(&rendered_cmd)
         .current_dir(&env.working_dir)
         .new_session();
+    #[cfg(unix)]
+    if let Some((work, _)) = input.machine {
+        command = command.inherit_lease(
+            crate::recovery::shell_lease(env.request, work).map_err(RunnerError::Process)?,
+        );
+    }
     for key in &shell_env_remove {
         command = command.env_remove(key);
     }

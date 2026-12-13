@@ -103,6 +103,7 @@ fn execute(
     control: RunControlHandle,
     live: &mpsc::Sender<RunnerEvent>,
 ) -> Result<(), String> {
+    let _lease = crate::recovery::worker_lease(&request)?;
     let Launch {
         frozen,
         registry,
