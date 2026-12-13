@@ -1545,8 +1545,6 @@ pub fn execute_workflow_blocking(
             .next()
     {
         Err(RunnerError::UnsafeShellStep(problem))
-    } else if let Some(resume) = resume.as_ref() {
-        resumed_checkout(resume).map_err(RunnerError::Worktree)
     } else {
         prepare_checkout(&request, &runtime_root, &control).map_err(RunnerError::Worktree)
     };
@@ -4007,30 +4005,31 @@ fn prepare_checkout(
     runtime_root: &Path,
     control: &RunControlHandle,
 ) -> Result<(PathBuf, String, bool), String> {
-    let prefix = if request.branch_prefix.trim().is_empty() {
-        "agent/"
-    } else {
-        request.branch_prefix.trim()
-    };
-    let wanted_branch = match request.work_key.as_ref().map(|key| key.number) {
-        Some(issue_no) => format!("{prefix}issue-{issue_no}-run-{}", request.run_number),
-        None => format!("{prefix}{}-run-{}", request.workflow.id, request.run_number),
-    };
-
     let is_pr = request
         .work_key
         .as_ref()
         .is_some_and(|key| key.kind == factory_types::WorkKind::PullRequest);
-    let start = match (is_pr, &request.pull_request) {
-        (true, Some(pr)) => git::fetch_pull_request_head(
-            &request.project_root,
-            &pr.fetch_ref,
-            request.ssh_auth_sock.as_deref(),
-            control.agent_cancel(),
-        )?,
-        (false, None) => "HEAD".to_owned(),
-        _ => return Err("Missing or inconsistent pull request checkout details.".into()),
-    };
+    if is_pr != request.pull_request.is_some() {
+        return Err("Missing or inconsistent pull request checkout details.".into());
+    }
+    let worktree_dir = runtime_root.join(RUN_WORKTREE_DIR);
+    if let Some(resume) = &request.resume {
+        // Keep the run's own changes across a hold, even if the author pushed
+        // again. A replacement folder or a different branch isn't safe to use.
+        if is_pr
+            && (!resume.is_isolated_worktree
+                || resume.working_dir != worktree_dir
+                || worktree_dir.is_symlink()
+                || !worktree_dir.join(".git").is_file()
+                || worktrees::git_common_dir(&worktree_dir)?
+                    != worktrees::git_common_dir(&request.project_root)?
+                || run_git(&worktree_dir, &["symbolic-ref", "HEAD"])?
+                    != format!("refs/heads/{}", resume.branch_name))
+        {
+            return Err("The pull request run's isolated worktree or branch has changed.".into());
+        }
+        return resumed_checkout(resume);
+    }
     if !is_pr && (!request.use_isolated_worktrees || !is_git_repo_with_head(&request.project_root))
     {
         return Ok((
@@ -4040,7 +4039,25 @@ fn prepare_checkout(
         ));
     }
 
-    let worktree_dir = runtime_root.join(RUN_WORKTREE_DIR);
+    let prefix = if request.branch_prefix.trim().is_empty() {
+        "agent/"
+    } else {
+        request.branch_prefix.trim()
+    };
+    let wanted_branch = match request.work_key.as_ref().map(|key| key.number) {
+        Some(number) if is_pr => format!("{prefix}pr-{number}-run-{}", request.run_number),
+        Some(number) => format!("{prefix}issue-{number}-run-{}", request.run_number),
+        None => format!("{prefix}{}-run-{}", request.workflow.id, request.run_number),
+    };
+    let start = match &request.pull_request {
+        Some(pr) => git::fetch_pull_request_head(
+            &request.project_root,
+            &pr.fetch_ref,
+            request.ssh_auth_sock.as_deref(),
+            control.agent_cancel(),
+        )?,
+        None => "HEAD".to_owned(),
+    };
     // The branch's name is picked and the worktree registered holding the repository's worktree
     // lock; it's checked out and the repository's `post-checkout` hook run without it (BRUK-190).
     match worktrees::add_branch_worktree(
@@ -7381,7 +7398,11 @@ mod tests {
         })]
     }
 
-    fn pull_request_run(repo: &Path, runtime: PathBuf, fetch_ref: &str) -> WorkflowRunRequest {
+    pub(crate) fn pull_request_run(
+        repo: &Path,
+        runtime: PathBuf,
+        fetch_ref: &str,
+    ) -> WorkflowRunRequest {
         let mut req = tool_only_request(repo, touch_marker_step(), runtime);
         req.use_isolated_worktrees = false;
         req.work_key = Some(factory_types::WorkKey::new(
@@ -7431,6 +7452,9 @@ mod tests {
             ],
         );
         git_ok(&fork, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        // The project already has a local branch of that name, with unsaved work.
+        git_ok(&repo, &["checkout", "-qb", "fork-topic"]);
+        fs::write(repo.join("status.txt"), "local edits").unwrap();
         let fetched = repo.join(".git/FETCH_HEAD");
         fs::write(&fetched, "unrelated fetch").unwrap();
 
@@ -7445,6 +7469,15 @@ mod tests {
         assert_eq!(
             run_git(&tree, &["rev-parse", "HEAD"]),
             run_git(&fork, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            git_ok(&tree, &["branch", "--show-current"]),
+            "agent/pr-7-run-1"
+        );
+        assert_eq!(git_ok(&repo, &["branch", "--show-current"]), "fork-topic");
+        assert_eq!(
+            fs::read_to_string(repo.join("status.txt")).unwrap(),
+            "local edits"
         );
         assert!(tree.join("marker.txt").exists());
         assert!(!repo.join("marker.txt").exists());
@@ -7481,6 +7514,24 @@ mod tests {
             assert!(!runtime.join(RUN_WORKTREE_DIR).exists());
             assert!(!repo.join("marker.txt").exists());
         }
+    }
+
+    #[test]
+    fn pull_request_run_fails_before_steps_when_its_worktree_is_occupied() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        let runtime = temp.path().join("rt");
+        let reference = "refs/pull/7/head";
+        git_ok(&origin, &["update-ref", reference, "main"]);
+        let tree = runtime.join(RUN_WORKTREE_DIR);
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join("occupied"), "x").unwrap();
+
+        let events = run_to_end(pull_request_run(&repo, runtime, reference));
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        assert!(run_error(&events).unwrap().contains("isolated worktree"));
+        assert!(!repo.join("marker.txt").exists());
+        assert!(!tree.join("marker.txt").exists());
     }
 
     #[test]

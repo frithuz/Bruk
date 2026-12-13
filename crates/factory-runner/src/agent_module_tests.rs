@@ -3161,6 +3161,52 @@ fn a_step_whose_module_the_host_has_off_holds_the_run_before_it_saying_so() {
     );
 }
 
+#[test]
+fn pull_request_run_resumes_only_in_its_own_worktree_after_a_hold() {
+    use crate::tests::{git_ok, pull_request_run, repo_with_origin};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, repo) = repo_with_origin(temp.path());
+    let reference = "refs/pull/7/head";
+    git_ok(&origin, &["update-ref", reference, "main"]);
+    let runtime = temp.path().join("rt");
+    let tree = runtime.join(crate::RUN_WORKTREE_DIR);
+    let (host, _) = fake_host(temp.path(), caps(), ends_well());
+    host.set_module_enabled("bruk.fake-claude", false).unwrap();
+    let mut req = pull_request_run(&repo, runtime, reference);
+    req.agent_modules = modules(&host);
+    req.workflow.nodes.extend([
+        agent_step("work", None, "Go", &[]),
+        shell("after", "cat marker.txt > after.txt"),
+    ]);
+
+    let events = run_with(req.clone(), |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    let resume = held(&events).resume.unwrap();
+    assert_eq!(resume.working_dir, tree);
+    assert!(resume.is_isolated_worktree);
+    let branch = resume.branch_name.clone();
+    req.resume = Some(resume);
+    host.set_module_enabled("bruk.fake-claude", true).unwrap();
+    git_ok(&origin, &["update-ref", "-d", reference]);
+    fs::write(tree.join("marker.txt"), "held changes").unwrap();
+
+    git_ok(&tree, &["checkout", "-qb", "unrelated"]);
+    let refused = run_with(req.clone(), |_, _| {});
+    assert_eq!(run_finished(&refused).0, RunExecutionState::Failed);
+    assert!(started_steps(&refused).is_empty());
+
+    git_ok(&tree, &["checkout", "-q", &branch]);
+    let resumed = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&resumed);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(
+        fs::read_to_string(tree.join("after.txt")).unwrap(),
+        "held changes"
+    );
+    assert!(!repo.join("after.txt").exists());
+}
+
 /// A step whose agent's module is turned off after the run looked before it, as its session is
 /// about to open, doesn't fail: the run is held before it, frozen, as it would have been had it
 /// seen that then. The step, which never reached its agent, is queued again, and once the module
