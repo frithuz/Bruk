@@ -3,6 +3,7 @@
 //! launches work, reads time, or chooses a transition outside the runtime.
 
 mod bindings;
+mod paths;
 #[cfg(test)]
 mod tests;
 
@@ -11,10 +12,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 use xmachines_runtime::{Actor, InitOptions, Machine as Runtime, work};
 
 use crate::NodePath;
 pub use bindings::Bindings;
+pub use paths::invocation_paths;
 
 /// Check MachineJSON structure and targets without running or binding code.
 pub fn validate(json: &Value) -> Result<(), String> {
@@ -47,11 +50,19 @@ impl Machine {
                 *limit = json!(MAX_ITERATIONS);
             }
         }
+        let mut paths =
+            invocation_paths(&chart).map_err(|(at, message)| format!("{at}: {message}"))?;
+        for (id, path) in &bindings.paths {
+            if path.id() != Some(id.as_str()) || !paths.contains_key(id) {
+                return Err(format!("Invalid path binding for invocation {id}"));
+            }
+            paths.insert(id.clone(), path.clone());
+        }
         let runtime =
             Runtime::from_json(&chart, &bindings.registry()?).map_err(|e| e.to_string())?;
         Ok(Self {
             definition: Arc::new(runtime),
-            paths: Arc::new(bindings.paths.clone()),
+            paths: Arc::new(paths),
         })
     }
 
@@ -76,14 +87,24 @@ impl Machine {
         if let Some(error) = actor.error() {
             return Err(format!("Cannot start workflow: {error}"));
         }
-        Run::new(self, run_id, actor)
+        Run::new(self, run_id, actor, None)
     }
 
     /// Reconstitute a pending run. This never replays entry actions or starts work.
     pub fn restore(&self, checkpoint: &Checkpoint) -> Result<Run, String> {
+        if checkpoint.run_id.trim().is_empty()
+            || checkpoint.snapshot["executionId"] != checkpoint.run_id
+        {
+            return Err("Machine checkpoint belongs to a different run".into());
+        }
         let actor = Actor::restore(self.definition.clone(), &checkpoint.snapshot)
             .map_err(|e| format!("Invalid machine checkpoint: {e}"))?;
-        Run::new(self, checkpoint.run_id.clone(), actor)
+        Run::new(
+            self,
+            checkpoint.run_id.clone(),
+            actor,
+            Some(&checkpoint.outstanding),
+        )
     }
 }
 
@@ -92,6 +113,7 @@ impl Machine {
 pub struct Checkpoint {
     run_id: String,
     snapshot: Value,
+    outstanding: Vec<WorkId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,12 +124,14 @@ pub enum Status {
     Stopped,
 }
 
-/// Identifies one outstanding request. Multiple invocations may share a path.
+/// A runtime ID alone can be reused after a rewind. Each new dispatch
+/// gets a fresh attempt token generated independently of the snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct WorkId {
     pub run_id: String,
     pub path: NodePath,
     pub runtime_id: String,
+    pub attempt: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,19 +160,33 @@ pub struct Run {
 }
 
 impl Run {
-    fn new(machine: &Machine, run_id: String, actor: Actor<Value, Value>) -> Result<Self, String> {
+    fn new(
+        machine: &Machine,
+        run_id: String,
+        actor: Actor<Value, Value>,
+        restored: Option<&[WorkId]>,
+    ) -> Result<Self, String> {
         let mut run = Run {
             run_id,
             actor,
             paths: machine.paths.clone(),
             pending: Vec::new(),
         };
-        run.refresh(run.actor.work())?;
+        run.refresh(run.actor.work(), restored)?;
+        if let Some(ids) = restored
+            && !run.pending.iter().map(|job| &job.id).eq(ids)
+        {
+            return Err("Outstanding work does not match machine checkpoint".into());
+        }
         Ok(run)
     }
 
-    fn refresh(&mut self, jobs: Vec<work::Work>) -> Result<(), String> {
-        self.pending.clear();
+    fn refresh(
+        &mut self,
+        jobs: Vec<work::Work>,
+        restored: Option<&[WorkId]>,
+    ) -> Result<(), String> {
+        let previous = std::mem::take(&mut self.pending);
         if self.status() != Status::Active {
             return Ok(());
         }
@@ -173,12 +211,25 @@ impl Run {
                 .paths
                 .get(*invoke_id)
                 .cloned()
-                .unwrap_or_else(|| NodePath::new().child(invoke_id));
+                .ok_or_else(|| format!("Unknown invocation {invoke_id}"))?;
+            let attempt = match restored {
+                Some(ids) => ids
+                    .get(self.pending.len())
+                    .filter(|saved| Uuid::parse_str(&saved.attempt).is_ok())
+                    .ok_or("Missing or invalid execution attempt in machine checkpoint")?
+                    .attempt
+                    .clone(),
+                None => previous
+                    .iter()
+                    .find(|job| job.id.runtime_id == id && job.id.path == path)
+                    .map_or_else(|| Uuid::new_v4().to_string(), |job| job.id.attempt.clone()),
+            };
             self.pending.push(Work {
                 id: WorkId {
                     run_id: self.run_id.clone(),
                     path,
                     runtime_id: id,
+                    attempt,
                 },
                 invoke_id: (*invoke_id).to_owned(),
                 src,
@@ -190,6 +241,25 @@ impl Run {
 
     pub fn pending(&self) -> &[Work] {
         &self.pending
+    }
+
+    /// Validate a provider callback, gate answer or cancellation against
+    /// the exact outstanding attempt before recording any output or usage.
+    pub fn is_pending(&self, id: &WorkId) -> bool {
+        self.pending.iter().any(|job| &job.id == id)
+    }
+
+    /// Issue an intentional retry without touching other requests, even
+    /// following a rewind to a point where the actor still awaited this work.
+    /// Save the new checkpoint before dispatching the replacement.
+    pub fn reissue(&mut self, id: &WorkId) -> Result<WorkId, String> {
+        let job = self
+            .pending
+            .iter_mut()
+            .find(|job| &job.id == id)
+            .ok_or_else(|| format!("No outstanding work for {} in this attempt", id.path))?;
+        job.id.attempt = Uuid::new_v4().to_string();
+        Ok(job.id.clone())
     }
 
     /// Return events emitted by this turn. Refused events leave the run intact.
@@ -214,12 +284,12 @@ impl Run {
             .actor
             .apply(&[input])
             .map_err(|e| e.message().to_owned())?;
-        self.refresh(step.work)?;
+        self.refresh(step.work, None)?;
         Ok(step.emitted)
     }
 
     fn result(&self, id: WorkId, outcome: work::Outcome, data: Value) -> Result<Value, String> {
-        if !self.pending.iter().any(|job| job.id == id) {
+        if !self.is_pending(&id) {
             return Err(format!(
                 "No outstanding work for {} in this attempt",
                 id.path
@@ -243,6 +313,7 @@ impl Run {
         Checkpoint {
             run_id: self.run_id.clone(),
             snapshot: self.actor.persist(),
+            outstanding: self.pending.iter().map(|job| job.id.clone()).collect(),
         }
     }
 
