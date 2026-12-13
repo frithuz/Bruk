@@ -6,6 +6,7 @@
 pub mod chart;
 pub mod definitions;
 pub mod engine;
+pub mod expressions;
 pub mod graph;
 pub mod machine;
 pub mod node_path;
