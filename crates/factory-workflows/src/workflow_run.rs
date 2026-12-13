@@ -544,6 +544,10 @@ pub struct WorkflowRunViewData {
     /// view draws its path over ([`Self::path_over_diagram`]). Empty for a run an older Bruk
     /// saved, whose view shows its steps in a row.
     pub diagram: WorkflowDiagram,
+    /// Authored states and edges frozen at launch. Reloading a catalog
+    /// never changes the diagram saved with this run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chart: Option<crate::chart::diagram::Diagram>,
     pub diffs: Vec<DiffFileChange>,
     /// What each writing lane of the run's parallel blocks changed in its copy of the run's files
     /// (BRUK-176), from where its block started, in the order they first changed something. Kept
@@ -581,6 +585,7 @@ impl WorkflowRunViewData {
             active_modules_count: 0,
             steps: Vec::new(),
             diagram: WorkflowDiagram::default(),
+            chart: None,
             diffs: Vec::new(),
             lane_diffs: Vec::new(),
             usage: RunUsage::default(),
@@ -1129,6 +1134,7 @@ impl WorkflowRunViewData {
             steps,
             // Drawn as its steps in a row, as a run an older Bruk saved is.
             diagram: WorkflowDiagram::default(),
+            chart: None,
             diffs,
             lane_diffs: Vec::new(),
             usage: RunUsage {
