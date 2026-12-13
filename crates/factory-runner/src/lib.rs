@@ -283,6 +283,9 @@ impl RunHeldAt {
 /// ([`RunnerEvent::RunHeld`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunHoldReport {
+    /// Exhausted pull request checkout, before the workflow could start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_attempts: Option<u16>,
     /// The step it stopped before, or the agent step that timed out or found its agent signed
     /// out, which going on runs again.
     pub before: HeldStep,
@@ -1539,7 +1542,7 @@ pub fn execute_workflow_blocking(
     if resume.is_none()
         && let Some(held) = hold_before_start(&request, &graph, &planned)
     {
-        return finish_held_before_start(&request, &tx, planned, diagram, *held);
+        return finish_held_before_start(&request, &tx, planned, diagram, *held, None);
     }
 
     // A workflow its graph refuses (its composites use themselves, or a step's id isn't an
@@ -1556,7 +1559,36 @@ pub fn execute_workflow_blocking(
     {
         Err(RunnerError::UnsafeShellStep(problem))
     } else {
-        prepare_checkout(&request, &runtime_root, &control)
+        match prepare_checkout(&request, &runtime_root, &control) {
+            Err(err @ RunnerError::PullRequestCheckout { attempts, .. }) => {
+                // No step has run. Retrying must fetch again, even if a hook left a worktree.
+                let held = preflight_hold(
+                    &planned,
+                    AgentStepRef {
+                        step_id: String::new(),
+                        title: "Pull request checkout".into(),
+                        agent: StepAgent {
+                            provider: request.default_provider.clone(),
+                            model: None,
+                        },
+                    },
+                    AgentHold {
+                        needs_sign_in: false,
+                        cause: err.to_string(),
+                    },
+                    Vec::new(),
+                );
+                return finish_held_before_start(
+                    &request,
+                    &tx,
+                    planned,
+                    diagram,
+                    held,
+                    Some(attempts),
+                );
+            }
+            result => result,
+        }
     };
     let PreparedCheckout {
         working_dir,
@@ -1877,6 +1909,7 @@ pub fn execute_workflow_blocking(
         };
         let _ = tx.send(RunnerEvent::RunHeld {
             report: Box::new(RunHoldReport {
+                checkout_attempts: None,
                 before,
                 blocked,
                 hold,
@@ -1984,11 +2017,20 @@ fn hold_before_start(
             .hold_for(&step.agent)
             .map(|hold| (step.clone(), hold))
     })?;
+    Some(Box::new(preflight_hold(planned, blocked, hold, ahead)))
+}
+
+fn preflight_hold(
+    planned: &[PlannedStepSummary],
+    blocked: AgentStepRef,
+    hold: AgentHold,
+    ahead: Vec<AgentStepRef>,
+) -> RunHeldAt {
     let (title, path) = planned.first().map_or_else(
         || (blocked.title.clone(), NodePath::new()),
         |step| (step.title.clone(), step.node_path.clone()),
     );
-    Some(Box::new(RunHeldAt {
+    RunHeldAt {
         before: HeldStep {
             index: 0,
             title,
@@ -2003,7 +2045,7 @@ fn hold_before_start(
         moved: None,
         settings_changed: false,
         merge_conflict: None,
-    }))
+    }
 }
 
 /// The `PATH` `request`'s shell steps and agents get, as its project says, logged.
@@ -2036,9 +2078,14 @@ fn finish_held_before_start(
     planned: Vec<PlannedStepSummary>,
     diagram: WorkflowDiagram,
     held: RunHeldAt,
+    checkout_attempts: Option<u16>,
 ) -> RunOutcomeSummary {
     let status = end_status(request, RunStatusEvent::Held(held.held_as()));
-    let summary = held_summary(&held);
+    let summary = if checkout_attempts.is_some() {
+        held.hold.cause.clone()
+    } else {
+        held_summary(&held)
+    };
     log::info!(
         "workflow.run.held_before_start run_id={} run_number={} workflow={:?} state={status:?} blocked_step={:?} provider={} model={:?}",
         request.run_id,
@@ -2059,6 +2106,7 @@ fn finish_held_before_start(
     });
     let _ = tx.send(RunnerEvent::RunHeld {
         report: Box::new(RunHoldReport {
+            checkout_attempts,
             before: held.before,
             blocked: held.blocked,
             hold: held.hold,
@@ -5176,6 +5224,7 @@ mod tests {
             },
             RunnerEvent::RunHeld {
                 report: Box::new(RunHoldReport {
+                    checkout_attempts: None,
                     before: HeldStep {
                         index: 0,
                         title: "Review".to_owned(),
@@ -5378,6 +5427,7 @@ mod tests {
             git_info: Box::default(),
         };
         let mut held_report = RunHoldReport {
+            checkout_attempts: None,
             before: HeldStep {
                 index: 0,
                 title: "plan".to_owned(),
@@ -7750,6 +7800,11 @@ mod tests {
             }));
             let events = run_to_end(req);
             if rejected {
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, RunnerEvent::RunHeld { .. }))
+                );
                 assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
                 assert_eq!(
                     events
@@ -7793,6 +7848,27 @@ mod tests {
         }
     }
 
+    fn assert_checkout_held(events: &[RunnerEvent], reason: &str) {
+        assert!(
+            matches!(events, [
+                RunnerEvent::RunStarted { branch_name, is_isolated_worktree: false, .. },
+                RunnerEvent::RunHeld { report },
+                RunnerEvent::RunFinished {
+                    status: RunExecutionState::Frozen,
+                    workflow_started: false,
+                    error: None,
+                    summary, ..
+                }
+            ] if branch_name.is_empty()
+                && report.resume.is_none()
+                && report.checkout_attempts == Some(4)
+                && summary.contains(reason)
+                && summary.contains("attempt 4")
+            ),
+            "{events:?}"
+        );
+    }
+
     #[test]
     fn pull_request_run_stops_before_steps_for_invalid_missing_or_non_commit_refs() {
         let temp = TempDir::new().unwrap();
@@ -7812,9 +7888,7 @@ mod tests {
         {
             let runtime = temp.path().join(format!("rt-{i}"));
             let events = run_to_end(pull_request_run(&repo, runtime.clone(), reference));
-            assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-            let message = run_error(&events).unwrap();
-            assert!(message.contains(reason), "{message}");
+            assert_checkout_held(&events, reason);
             assert!(!runtime.join(RUN_WORKTREE_DIR).exists());
             assert!(!repo.join("marker.txt").exists());
         }
@@ -7831,14 +7905,13 @@ mod tests {
             let mut req = pull_request_run(&repo, runtime.clone(), reference);
             req.pull_request.as_mut().unwrap().base = base.to_owned();
             let events = run_to_end(req);
-            assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-            assert!(run_error(&events).unwrap().contains(reason));
+            assert_checkout_held(&events, reason);
             assert!(!runtime.join(RUN_WORKTREE_DIR).exists());
         }
     }
 
     #[test]
-    fn pull_request_run_fails_before_steps_when_its_worktree_is_occupied() {
+    fn pull_request_run_holds_before_steps_when_its_worktree_is_occupied() {
         let temp = TempDir::new().unwrap();
         let (origin, repo) = repo_with_origin(temp.path());
         let runtime = temp.path().join("rt");
@@ -7849,10 +7922,37 @@ mod tests {
         fs::write(tree.join("occupied"), "x").unwrap();
 
         let events = run_to_end(pull_request_run(&repo, runtime, reference));
-        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-        assert!(run_error(&events).unwrap().contains("isolated worktree"));
+        assert_checkout_held(&events, "isolated worktree");
+        assert_eq!(fs::read_to_string(tree.join("occupied")).unwrap(), "x");
         assert!(!repo.join("marker.txt").exists());
         assert!(!tree.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn pull_request_checkout_keeps_work_left_by_a_failed_hook() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        let reference = "refs/pull/7/head";
+        git_ok(&origin, &["update-ref", reference, "main"]);
+        let hooks = repo.join(".git/hooks");
+        write_fake_cli(
+            &hooks,
+            "post-checkout",
+            "#!/bin/sh\necho keep > local.txt\nexit 1\n",
+        );
+        let runtime = temp.path().join("rt");
+        let req = pull_request_run(&repo, runtime.clone(), reference);
+        assert_checkout_held(&run_to_end(req.clone()), "isolated worktree");
+        fs::remove_file(hooks.join("post-checkout")).unwrap();
+        // Even after fixing the hook, retry must not overwrite or adopt that worktree.
+        assert_checkout_held(&run_to_end(req), "isolated worktree");
+        let tree = runtime.join(RUN_WORKTREE_DIR);
+        assert_eq!(
+            fs::read_to_string(tree.join("local.txt")).unwrap(),
+            "keep\n"
+        );
+        assert!(!tree.join("marker.txt").exists());
+        assert!(!repo.join("marker.txt").exists());
     }
 
     #[test]

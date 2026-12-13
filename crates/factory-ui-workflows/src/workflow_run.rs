@@ -415,7 +415,9 @@ fn held_run_banner(
     }
     if banner.can_resume {
         let run_id = banner.run_id.clone();
-        let (test_id, label) = if banner.retries_step {
+        let (test_id, label) = if banner.retries_checkout {
+            ("wf-held-retry-checkout", "Retry Checkout")
+        } else if banner.retries_step {
             ("wf-held-retry-step", "Retry Step")
         } else {
             ("wf-held-resume", "Resume")

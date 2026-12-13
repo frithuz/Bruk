@@ -1353,7 +1353,9 @@ impl InspectorActions {
         let held = inspected.held.as_ref();
         Self {
             resume: held.filter(|held| held.can_resume).map(|held| {
-                if held.retries_step {
+                if held.retries_checkout {
+                    ("workspace-inspector-retry-checkout", "Retry Checkout")
+                } else if held.retries_step {
                     ("workspace-inspector-retry-step", "Retry Step")
                 } else {
                     ("workspace-inspector-resume", "Resume")

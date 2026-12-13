@@ -52,6 +52,24 @@ checks the agent again. A run held by an earlier version of Bruk, which saved wh
 a way this one can't read, can't go on from there: Resume or Retry Step fails it, saying so, and
 Restart Fresh starts the workflow again.
 
+## Pull request checkout
+
+If Bruk can't fetch or check out a pull request after the [configured attempts](../projects/issues.md#intake),
+the run stays **Frozen**. The run and its Inbox item show the attempt number and the last error.
+No workflow steps run in your project checkout. The queue item stays in progress and the intake's
+failure count stays unchanged.
+
+Check access to `origin`, the pull request ref and the target branch. Once the problem is fixed,
+choose **Retry Checkout** to fetch both tips again and start the same run with its original retry
+settings. This works after reopening Bruk too. **Stop Run** ends the run.
+
+If a failed `post-checkout` hook left the worktree path occupied, inspect the folder and save
+any work there. Fix the hook and choose **Restart Fresh** to use a new run and path. Bruk
+doesn't overwrite the occupied folder on retry.
+
+A shell step that pushes to a fork can still fail if you lack write access. Bruk shows the
+shell error and handles it like any other [failed step](README.md#retry-step-on-a-failed-run).
+
 ## Timed out runs
 
 A run whose agent step sent nothing for the project's **Step timeout** (Project Settings › Agents &

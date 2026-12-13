@@ -43,6 +43,7 @@ Bruk fetches the latest pull request head and target branch from the project's `
 creates an isolated worktree, even if the project normally runs in your checkout. The read-only
 reviewer gets the diff from the branches' common ancestor and can inspect the files. For a diff
 over 64,000 bytes, Bruk sends the first part and asks the reviewer to flag incomplete coverage.
+If checkout fails, see [Retry Checkout](held-runs.md#pull-request-checkout).
 Forks work without push access to the author's branch. The built-in workflow never pushes.
 
 At **Review findings**, read the proposed comment in the Inbox. **Approve** posts those findings

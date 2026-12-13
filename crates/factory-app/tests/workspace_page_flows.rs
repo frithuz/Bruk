@@ -480,6 +480,7 @@ fn save_held_run(db_path: &Path, root: &Path) {
         input_keys: Vec::new(),
         pull_request: None,
         checkout_retry: Default::default(),
+        checkout_attempts: None,
         work_key: None,
         inputs: Default::default(),
         workflow,

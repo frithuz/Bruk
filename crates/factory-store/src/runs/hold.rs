@@ -144,7 +144,9 @@ impl HeldRun {
 
     /// Where it is held: before its step, or at it, which going on runs again (Retry Step).
     fn held_at(&self) -> HeldAt {
-        if self.record.merge_conflict.is_some() {
+        if self.record.checkout_attempts.is_some() {
+            HeldAt::Checkout
+        } else if self.record.merge_conflict.is_some() {
             HeldAt::MergeConflict
         } else if self.timed_out() {
             HeldAt::TimedOut
@@ -203,6 +205,24 @@ impl HeldRun {
         let started = self.record.resume.is_some();
         let held_at = self.held_at();
         let retries_step = held_at.retries_step();
+        if held_at == HeldAt::Checkout {
+            return HeldRunBanner {
+                run_id: self.saved.id.clone(),
+                state: self.saved.status,
+                message: format!(
+                    "{} After fixing the problem, choose Retry Checkout to fetch both branches again. If the worktree path is occupied, save its files and choose Restart Fresh for a new path.",
+                    self.saved.summary
+                ),
+                action: None,
+                can_resume: true,
+                offers_restart_fresh: true,
+                retries_checkout: true,
+                retries_step: false,
+                settings_diffs: Vec::new(),
+                offers_keep_or_undo: false,
+                keep_lane_versions: Vec::new(),
+            };
+        }
         // A merge conflict waits for people whatever else does: once it's resolved, the run holds
         // again before a step that can't run.
         if let Some(conflict) = &self.record.merge_conflict {
@@ -213,6 +233,7 @@ impl HeldRun {
                 action: None,
                 can_resume: true,
                 offers_restart_fresh: false,
+                retries_checkout: false,
                 retries_step: false,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
@@ -238,6 +259,7 @@ impl HeldRun {
                 action: None,
                 can_resume: true,
                 offers_restart_fresh: false,
+                retries_checkout: false,
                 retries_step: true,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
@@ -253,6 +275,7 @@ impl HeldRun {
                 action: None,
                 can_resume: true,
                 offers_restart_fresh: false,
+                retries_checkout: false,
                 retries_step: true,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
@@ -267,6 +290,7 @@ impl HeldRun {
                 action: None,
                 can_resume: true,
                 offers_restart_fresh: false,
+                retries_checkout: false,
                 retries_step: true,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
@@ -280,6 +304,7 @@ impl HeldRun {
                 can_resume: false,
                 // A fresh run in the same checkout would load the change too.
                 offers_restart_fresh: false,
+                retries_checkout: false,
                 retries_step: false,
                 settings_diffs: self
                     .record
@@ -303,6 +328,7 @@ impl HeldRun {
                 action: None,
                 can_resume: true,
                 offers_restart_fresh: true,
+                retries_checkout: false,
                 retries_step: false,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
@@ -318,6 +344,7 @@ impl HeldRun {
                     action: None,
                     can_resume: true,
                     offers_restart_fresh: !retries_step,
+                    retries_checkout: false,
                     retries_step,
                     settings_diffs: Vec::new(),
                     offers_keep_or_undo: false,
@@ -335,6 +362,7 @@ impl HeldRun {
                 offers_restart_fresh: !retries_step
                     && held_at != HeldAt::SettingsChanged
                     && lock.offers_start_fresh(),
+                retries_checkout: false,
                 retries_step,
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
@@ -355,6 +383,7 @@ impl HeldRun {
         let run = &self.saved;
         let state = run.status.label();
         let title = match self.held_at() {
+            HeldAt::Checkout => format!("Run #{} needs a pull request checkout", run.run_number),
             HeldAt::TimedOut => format!("Run #{} timed out", run.run_number),
             HeldAt::SignedOut => format!("Run #{} needs sign-in", run.run_number),
             HeldAt::Moved => format!("Run #{}'s checkout moved", run.run_number),
@@ -388,6 +417,7 @@ impl HeldRun {
             why_text: why.clone(),
             deadline_badge: None,
             timeout_footer: match self.held_at() {
+                HeldAt::Checkout => "Retry checkout, restart fresh or stop the run.".to_owned(),
                 HeldAt::SettingsChanged => {
                     "Clears once you keep or undo the change, or stop the run.".to_owned()
                 }
@@ -413,6 +443,7 @@ impl HeldRun {
 /// Where a run is held: before its step, or at it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeldAt {
+    Checkout,
     /// Before its step, which a step it will definitely reach can't run (BRUK-105).
     Before,
     /// At its step, whose agent went quiet for the project's step timeout (BRUK-116).
@@ -433,7 +464,7 @@ impl HeldAt {
     fn retries_step(self) -> bool {
         !matches!(
             self,
-            Self::Before | Self::SettingsChanged | Self::MergeConflict
+            Self::Checkout | Self::Before | Self::SettingsChanged | Self::MergeConflict
         )
     }
 }
@@ -583,6 +614,8 @@ pub struct HeldRunBanner {
     /// The run is held at its step, which timed out (BRUK-116) or found its agent signed out
     /// (BRUK-117), so Resume runs that step again: Retry Step.
     pub retries_step: bool,
+    /// Retry Checkout starts this run again from a fresh fetch.
+    pub retries_checkout: bool,
     /// For a run held for a change to the agents' settings (BRUK-154): how each file changed, as
     /// the Diff tab shows a file.
     pub settings_diffs: Vec<DiffFileChange>,
@@ -1059,7 +1092,12 @@ pub fn resume_held_run(run_id: &str) {
     }
     let run_number = run.saved.run_number;
     // A run held at its step goes on by running it again (Retry Step).
-    let (outcome, status) = if held_at.retries_step() {
+    let (outcome, status) = if held_at == HeldAt::Checkout {
+        (
+            "Retried checkout",
+            format!("Retrying checkout for run #{run_number}"),
+        )
+    } else if held_at.retries_step() {
         (
             "Retried step",
             format!(

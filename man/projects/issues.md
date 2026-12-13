@@ -89,6 +89,10 @@ access to comment or change labels and status, including on pull requests from f
   **Can't take issues** or **Can't take pull requests**. A workflow that's switched off shows
   **Off**. For these and [held-back workflows](../workflows/held-runs.md#held-back-workflows),
   **Start Now** is unavailable and the item's inspector says why.
+- For pull request intakes, **Checkout retries** (0–5, default 3) counts extra attempts to
+  fetch and check out the pull request. Set it to 0 for just the first attempt. **Retry delay**
+  (10–60 seconds, default 10) applies only between attempts. **Run…** always uses 3 retries
+  10 seconds apart. If all attempts fail, the run [waits for you to retry checkout](../workflows/held-runs.md#pull-request-checkout).
 - **Start matching work automatically** starts queued work at each sync, and each time one of the
   project's runs ends (finished, failed or stopped), until as many as **Runs at once for this
   project** says (1 to 16, 2 unless changed; also under Agents & limits) are in progress.

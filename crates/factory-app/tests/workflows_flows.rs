@@ -434,25 +434,10 @@ fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
     );
 }
 
-#[test]
-fn run_picker_and_inbox_distinguish_equal_numbers_across_sources_and_kinds() {
-    use factory_module_api::issues::{Issue, IssueList, PullRequest};
-    use factory_types::{ProjectSourceId, WorkKey, WorkKind};
-
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-    let repo = temp.path().join("app");
-    let workflows = repo.join(".agents/bruk/workflows");
-    std::fs::create_dir_all(&workflows).unwrap();
-    for (id, kind) in [("triage", "issue"), ("review", "pull_request")] {
-        std::fs::write(workflows.join(format!("{id}.yaml")), format!(
-            "id: {id}\nname: {id}\ninputs:\n  item: {{type: {kind}, required: true}}\nsteps:\n  - kind: approval_gate\n    id: gate\n    name: Check work\n    prompt: Confirm selection\n"
-        )).unwrap();
-    }
-    // A local origin with a real pull ref lets the selected PR reach its gate.
-    let git = |args: &[&str]| {
+fn local_origin(repo: &std::path::Path) -> impl Fn(&[&str]) -> String + '_ {
+    let git = move |args: &[&str]| {
         let out = std::process::Command::new("git")
-            .current_dir(&repo)
+            .current_dir(repo)
             .args(args)
             .output()
             .unwrap();
@@ -472,8 +457,152 @@ fn run_picker_and_inbox_distinguish_equal_numbers_across_sources_and_kinds() {
         "-m",
         "init",
     ]);
-    git(&["update-ref", "refs/pull/12/head", "HEAD"]);
     git(&["remote", "add", "origin", "."]);
+    git
+}
+
+#[test]
+fn exhausted_pull_request_checkout_stays_held_until_manual_retry_after_reopening() {
+    use factory_core::RunExecutionState;
+    use factory_github::{ProjectWorkQueue, WorkQueueStage};
+    use factory_module_api::issues::{Issue, IssueList, PullRequest};
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("app");
+    let workflows = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("review.yaml"),
+        r#"id: review
+name: Review
+inputs:
+  item: {type: pull_request, required: true}
+steps:
+  - kind: shell_command
+    id: check
+    name: Check
+    command: touch marker && test -f proposal
+"#,
+    )
+    .unwrap();
+    let git = local_origin(&repo);
+    let head = git(&["rev-parse", "HEAD"]);
+    // Only the proposed commit contains this file. Keep the project dirty on main.
+    git(&["checkout", "-qb", "topic"]);
+    std::fs::write(repo.join("proposal"), "new").unwrap();
+    git(&["add", "proposal"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "proposal",
+    ]);
+    git(&["checkout", "-q", "main"]);
+    std::fs::write(repo.join("local"), "edits").unwrap();
+
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("app", &repo, "main", "").unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty("app", &repo.to_string_lossy(), "main");
+    let source = ProjectSourceId::new("github");
+    settings
+        .sources
+        .settings_mut(&source)
+        .unwrap()
+        .add_working_label = false;
+    let mut row = ProjectIntake::new("Review", source.clone(), WorkKind::PullRequest);
+    row.workflow_name = Some("Review".into());
+    row.checkout_retries = 0;
+    row.failure_streak = 1;
+    let id = row.id;
+    let mut queue = ProjectWorkQueue::empty("app");
+    queue.intakes.add(row).unwrap();
+    settings.intakes = queue.intakes.clone();
+    let key = WorkKey::new(source.clone(), WorkKind::PullRequest, 12);
+    let reference = "refs/pull/12/head";
+    let issue = Issue::new(12, "Proposal", "")
+        .with_author_trusted(true)
+        .with_pull_request(PullRequest::new("topic", "main", &head, false, reference));
+    queue.apply_issue_list(
+        &source,
+        key.kind,
+        "GitHub",
+        &IssueList::new("acme/app", vec![issue]),
+    );
+    db.save_project_settings(project.id, &settings).unwrap();
+    db.save_project_work_queue(project.id, &queue).unwrap();
+    let streak = || {
+        db.load_project_settings(project.id)
+            .unwrap()
+            .unwrap()
+            .intakes
+            .get(id)
+            .unwrap()
+            .failure_streak
+    };
+    {
+        let mut app = start_with_db(db_path.clone());
+        app.press("id:sidebar-work-queue-1").unwrap();
+        app.press("id:wq-card-start-github-pull_request-12")
+            .unwrap();
+        wait_until(&mut app, "checkout to freeze", || {
+            !db.list_held_workflow_runs().unwrap().is_empty()
+        });
+        let (run, record) = db.list_held_workflow_runs().unwrap().pop().unwrap();
+        assert!(run.summary.contains("Couldn't fetch"), "{}", run.summary);
+        assert_eq!(record.checkout_attempts, Some(1));
+        assert!(record.resume.is_none());
+        assert_eq!(streak(), 1);
+        let saved = db.load_project_work_queue(project.id).unwrap().unwrap();
+        assert_eq!(
+            saved.work_item(&key).unwrap().stage,
+            WorkQueueStage::InProgress
+        );
+        assert!(!repo.join("marker").exists());
+    }
+    git(&["update-ref", reference, "topic"]);
+    let mut app = start_with_db(db_path.clone());
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-row-1").unwrap();
+    app.press("id:runs-row-1").unwrap();
+    app.wait_for("id:wf-held-retry-checkout").unwrap();
+    app.press("id:wf-held-retry-checkout").unwrap();
+    runs_once_saved(&mut app, &db_path, |n, status| {
+        n == 1 && status == RunExecutionState::Succeeded
+    });
+    assert!(db.list_held_workflow_runs().unwrap().is_empty());
+    assert_eq!(streak(), 0);
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("local")).unwrap(),
+        "edits"
+    );
+    assert!(!repo.join("marker").exists());
+}
+
+#[test]
+fn run_picker_and_inbox_distinguish_equal_numbers_across_sources_and_kinds() {
+    use factory_module_api::issues::{Issue, IssueList, PullRequest};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("app");
+    let workflows = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    for (id, kind) in [("triage", "issue"), ("review", "pull_request")] {
+        std::fs::write(workflows.join(format!("{id}.yaml")), format!(
+            "id: {id}\nname: {id}\ninputs:\n  item: {{type: {kind}, required: true}}\nsteps:\n  - kind: approval_gate\n    id: gate\n    name: Check work\n    prompt: Confirm selection\n"
+        )).unwrap();
+    }
+    // A local origin with a real pull ref lets the selected PR reach its gate.
+    let git = local_origin(&repo);
+    git(&["update-ref", "refs/pull/12/head", "HEAD"]);
     let head = git(&["rev-parse", "HEAD"]);
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     let project = db.register_project("app", &repo, "main", "").unwrap();
@@ -1316,6 +1445,7 @@ fn held_and_failed_runs_keep_the_original_work_key_after_changing_trackers() {
             input_keys: Vec::new(),
             pull_request: None,
             checkout_retry: Default::default(),
+            checkout_attempts: None,
             work_key: Some(key.clone()),
             inputs: [("item.key".to_owned(), "#12".to_owned())].into(),
             workflow: factory_core::WorkflowDef::parse_yaml(
@@ -1415,6 +1545,7 @@ fn a_held_runs_banner_shows_every_lanes_button() {
         input_keys: Vec::new(),
         pull_request: None,
         checkout_retry: Default::default(),
+        checkout_attempts: None,
         work_key: None,
         inputs: Default::default(),
         workflow,
@@ -1511,6 +1642,7 @@ fn save_run_held_for_changed_settings(
         input_keys: Vec::new(),
         pull_request: None,
         checkout_retry: Default::default(),
+        checkout_attempts: None,
         work_key: None,
         inputs: Default::default(),
         workflow: factory_core::WorkflowDef::parse_yaml(

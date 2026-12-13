@@ -252,6 +252,9 @@ pub struct HeldRunRecord {
     pub pull_request: Option<factory_module_api::issues::PullRequest>,
     #[serde(default)]
     pub checkout_retry: factory_types::CheckoutRetrySettings,
+    /// A pull request checkout exhausted its attempts. Retry starts before step one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_attempts: Option<u16>,
     /// The inputs the run was started with, as its steps read them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
@@ -1002,6 +1005,7 @@ steps:
             input_keys: Vec::new(),
             pull_request: None,
             checkout_retry: Default::default(),
+            checkout_attempts: None,
             work_key: Some(WorkKey::new(
                 factory_types::ProjectSourceId::new("plan"),
                 factory_types::WorkKind::Issue,

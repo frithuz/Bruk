@@ -5310,6 +5310,7 @@ mod tests {
             input_keys: Vec::new(),
             pull_request: None,
             checkout_retry: Default::default(),
+            checkout_attempts: None,
             work_key: Some(github_issue(7)),
             workflow: WorkflowDef {
                 id: "fix".to_owned(),
