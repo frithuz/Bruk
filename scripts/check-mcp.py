@@ -623,6 +623,18 @@ class Protocol(unittest.TestCase):
                 self.assertIn("error", client.request("tools/call", name=name, arguments={}))
         self.assertEqual(snapshot(), before)
 
+    def test_simulate_module_call(self):
+        yaml = self.client.call("get_example", id="manual/modules/step-types/review-summary")["yaml"]
+        pending = self.client.call("simulate_workflow", yaml=yaml)
+        self.assertEqual(pending["status"], "waiting")
+        job, = pending["trace"][-1]["pending"]
+        self.assertEqual(job["src"], "module/bruk.openrouter/model_call")
+        answer = dict(type="completed", invoke_id=job["invoke_id"], attempt=job["attempt"],
+                      output=dict(exit_code=0, output="synthetic"))
+        result = self.client.call("simulate_workflow", yaml=yaml, outcomes=[answer])
+        self.assertEqual(result["status"], "completed")
+        self.assertFalse(any(self.client.cwd.iterdir()))
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())
