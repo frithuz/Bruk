@@ -108,6 +108,9 @@ pub enum RunnerError {
     Secret(String),
     #[error("{0}")]
     Worktree(String),
+    /// A fresh pull request run exhausted its checkout attempts before any step ran.
+    #[error("Pull request checkout failed on attempt {attempts}. {reason}")]
+    PullRequestCheckout { attempts: u16, reason: String },
     /// Its workflow's graph found something that keeps it from running (BRUK-167): its composites
     /// use themselves, or a step's id isn't an identifier, which can't be trusted in anything
     /// named after it, or is another step's.
@@ -443,6 +446,8 @@ pub struct WorkflowRunRequest {
 #[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct TestHooks {
+    /// Advances the test clock between pull request checkout attempts.
+    pub(crate) checkout_wait: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
     /// Called with a loop's wait between its attempts in place of waiting it (BRUK-144): the test
     /// sees the wait, and does there what it would do while the run waits.
     pub(crate) loop_wait: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
@@ -459,6 +464,7 @@ pub(crate) struct TestHooks {
 impl std::fmt::Debug for TestHooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TestHooks")
+            .field("checkout_wait", &self.checkout_wait.is_some())
             .field("loop_wait", &self.loop_wait.is_some())
             .field("stop_times", &self.stop_times)
             .field("shell_drain_timeout", &self.shell_drain_timeout)
@@ -1550,7 +1556,7 @@ pub fn execute_workflow_blocking(
     {
         Err(RunnerError::UnsafeShellStep(problem))
     } else {
-        prepare_checkout(&request, &runtime_root, &control).map_err(RunnerError::Worktree)
+        prepare_checkout(&request, &runtime_root, &control)
     };
     let PreparedCheckout {
         working_dir,
@@ -4031,15 +4037,57 @@ fn prepare_checkout(
     request: &WorkflowRunRequest,
     runtime_root: &Path,
     control: &RunControlHandle,
-) -> Result<PreparedCheckout, String> {
-    let scratch_index = runtime_root.join(RUN_DIFF_INDEX_FILE);
+) -> Result<PreparedCheckout, RunnerError> {
     let is_pr = request
         .work_key
         .as_ref()
         .is_some_and(|key| key.kind == factory_types::WorkKind::PullRequest);
     if is_pr != request.pull_request.is_some() {
-        return Err("Missing or inconsistent pull request checkout details.".into());
+        return Err(RunnerError::Worktree(
+            "Missing or inconsistent pull request checkout details.".into(),
+        ));
     }
+    let checkout = || prepare_checkout_once(request, runtime_root, control);
+    // A resume must keep its original worktree. Only a fresh PR can fetch a new tip.
+    if !is_pr || request.resume.is_some() {
+        return checkout().map_err(RunnerError::Worktree);
+    }
+
+    let policy = request.checkout_retry;
+    let delay = Duration::from_secs(policy.delay_seconds.into());
+    let mut attempts = 0u16;
+    loop {
+        if control.is_stopped() {
+            return Err(RunnerError::Stopped);
+        }
+        attempts += 1;
+        let result = checkout();
+        if control.is_stopped() {
+            return Err(RunnerError::Stopped);
+        }
+        let reason = match result {
+            Ok(prepared) => return Ok(prepared),
+            Err(reason) => reason,
+        };
+        if attempts > u16::from(policy.retries) {
+            return Err(RunnerError::PullRequestCheckout { attempts, reason });
+        }
+        #[cfg(test)]
+        if let Some(wait) = &request.test_hooks.checkout_wait {
+            wait(delay);
+            continue;
+        }
+        control.wait_unless_stopped(delay);
+    }
+}
+
+fn prepare_checkout_once(
+    request: &WorkflowRunRequest,
+    runtime_root: &Path,
+    control: &RunControlHandle,
+) -> Result<PreparedCheckout, String> {
+    let scratch_index = runtime_root.join(RUN_DIFF_INDEX_FILE);
+    let is_pr = request.pull_request.is_some();
     let worktree_dir = runtime_root.join(RUN_WORKTREE_DIR);
     if let Some(resume) = &request.resume {
         // Keep the run's own changes across a hold, even if the author pushed
@@ -7464,6 +7512,7 @@ mod tests {
     ) -> WorkflowRunRequest {
         let mut req = tool_only_request(repo, touch_marker_step(), runtime);
         req.use_isolated_worktrees = false;
+        req.test_hooks.checkout_wait = Some(Arc::new(|_| {}));
         req.work_key = Some(factory_types::WorkKey::new(
             factory_types::ProjectSourceId::new("github"),
             WorkKind::PullRequest,
@@ -7477,6 +7526,89 @@ mod tests {
             fetch_ref,
         ));
         req
+    }
+
+    #[test]
+    fn pull_request_checkout_waits_only_between_attempts() {
+        let temp = TempDir::new().unwrap();
+        let (_, repo) = repo_with_origin(temp.path());
+        let runtime = temp.path().join("rt");
+        for retries in [0, 3] {
+            let mut req = pull_request_run(&repo, runtime.clone(), "refs/pull/7/head");
+            req.checkout_retry = factory_types::CheckoutRetrySettings {
+                retries,
+                delay_seconds: 37,
+            };
+            let waits = Arc::new(Mutex::new(Vec::new()));
+            let clock = Arc::clone(&waits);
+            req.test_hooks.checkout_wait =
+                Some(Arc::new(move |delay| clock.lock().unwrap().push(delay)));
+            let result = prepare_checkout(&req, &runtime, &RunControlHandle::new());
+            assert!(
+                matches!(result, Err(RunnerError::PullRequestCheckout { attempts, reason })
+                if attempts == 1 + u16::from(retries) && reason.contains("Couldn't fetch"))
+            );
+            assert_eq!(
+                *waits.lock().unwrap(),
+                vec![Duration::from_secs(37); usize::from(retries)]
+            );
+        }
+    }
+
+    #[test]
+    fn pull_request_checkout_recovers_from_missing_ref_then_occupied_worktree() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        let runtime = temp.path().join("rt");
+        let tree = runtime.join(RUN_WORKTREE_DIR);
+        fs::create_dir_all(&tree).unwrap();
+        let occupied = tree.join("occupied");
+        fs::write(&occupied, "x").unwrap();
+        let reference = "refs/pull/7/head";
+        let mut req = pull_request_run(&repo, runtime, reference);
+        let waits = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&waits);
+        req.test_hooks.checkout_wait = Some(Arc::new(move |delay| {
+            assert_eq!(delay, Duration::from_secs(10));
+            let mut count = clock.lock().unwrap();
+            *count += 1;
+            match *count {
+                1 => {
+                    git_ok(&origin, &["update-ref", reference, "main"]);
+                }
+                2 => fs::remove_file(&occupied).unwrap(),
+                _ => panic!("unexpected extra wait"),
+            }
+        }));
+        let events = run_to_end(req);
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{events:?}"
+        );
+        assert_eq!(*waits.lock().unwrap(), 2);
+        assert!(tree.join("marker.txt").exists());
+        assert!(!repo.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn stopping_during_checkout_delay_prevents_the_next_attempt() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        let runtime = temp.path().join("rt");
+        let reference = "refs/pull/7/head";
+        let mut req = pull_request_run(&repo, runtime.clone(), reference);
+        let control = RunControlHandle::new();
+        let stop = control.clone();
+        req.test_hooks.checkout_wait = Some(Arc::new(move |_| {
+            git_ok(&origin, &["update-ref", reference, "main"]);
+            stop.stop();
+        }));
+        assert!(matches!(
+            prepare_checkout(&req, &runtime, &control),
+            Err(RunnerError::Stopped)
+        ));
+        assert!(!runtime.join(RUN_WORKTREE_DIR).exists());
     }
 
     #[test]
@@ -7619,6 +7751,17 @@ mod tests {
             let events = run_to_end(req);
             if rejected {
                 assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(
+                            event,
+                            RunnerEvent::StepFinished { step_index: 1, .. }
+                        ))
+                        .count(),
+                    1,
+                    "a failed push must not retry"
+                );
                 let rejection = events.iter().find_map(|event| match event {
                     RunnerEvent::StepFinished {
                         step_index: 1,
