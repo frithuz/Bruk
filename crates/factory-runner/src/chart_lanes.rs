@@ -31,6 +31,7 @@ struct Active {
     lanes: Vec<Lane>,
     dir: PathBuf,
     canceled: bool,
+    checked: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +50,9 @@ pub(crate) struct ChartLanes {
     checkout: PathBuf,
     blocks: BTreeMap<NodePath, Block>,
     retired: Vec<LaneCopy>,
+    // Uncertain work is tracked by the journal. Only cancellation
+    // barriers must still wait when a checkpoint is reopened.
+    #[serde(default, serialize_with = "stopping_workers")]
     active: Vec<Active>,
     #[serde(skip)]
     checks: BTreeMap<PathBuf, factory_modules::WorkspaceSnapshot>,
@@ -58,7 +62,32 @@ pub(crate) struct ChartLanes {
     redactor: SecretRedactor,
 }
 
+fn stopping_workers<S: serde::Serializer>(
+    active: &[Active],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    active
+        .iter()
+        .filter(|job| job.canceled)
+        .collect::<Vec<_>>()
+        .serialize(serializer)
+}
+
 impl ChartLanes {
+    /// The run coordinator has reconciled outstanding effects and confirmed
+    /// that no workers from the preceding process can still be running.
+    pub(crate) fn acknowledged_after_recovery(&mut self) {
+        let canceled: Vec<_> = self
+            .active
+            .iter()
+            .filter(|job| job.canceled)
+            .map(|job| job.id.clone())
+            .collect();
+        for id in canceled {
+            self.stopped(&id);
+        }
+    }
+
     pub(crate) fn new(run_dir: PathBuf, checkout: PathBuf) -> Self {
         Self {
             root: run_dir,
@@ -175,6 +204,7 @@ impl ChartLanes {
                 dir: dir.clone(),
                 lanes,
                 canceled: false,
+                checked,
             });
         }
         Ok((dir, copy, shared))
@@ -187,7 +217,11 @@ impl ChartLanes {
             .position(|a| &a.id == id)
             .ok_or("Lane work is not running")?;
         let job = self.active.remove(index);
-        if !self.active.iter().any(|active| active.dir == job.dir)
+        if job.checked
+            && !self
+                .active
+                .iter()
+                .any(|active| active.checked && active.dir == job.dir)
             && let Some(snapshot) = self.checks.remove(&job.dir)
         {
             let check = factory_modules::check_read_only(&snapshot)?;
@@ -222,7 +256,10 @@ impl ChartLanes {
         } else {
             json!({"summary":lanes::NO_CHANGES,"diff":""})
         };
-        result["changes"] = changes;
+        if let Some(map) = result.as_object_mut() {
+            // A provider can publish its own field called changes.
+            map.entry("changes").or_insert(changes);
+        }
         Ok(())
     }
 
@@ -250,7 +287,7 @@ impl ChartLanes {
         if !job.canceled {
             return;
         }
-        for lane in job.lanes.iter().rev() {
+        if let Some(lane) = job.lanes.last() {
             if let Some(block) = self.blocks.get_mut(&lane.block)
                 && block.visit == lane.visit
             {

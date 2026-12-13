@@ -225,6 +225,8 @@ fn cancellation_acknowledgment_suppresses_partial_diff_and_precedes_merge() {
     assert!(host.service(&run, wait).unwrap().is_none());
     let mut restored = restored(&host);
     assert!(restored.service(&run, wait).unwrap().is_none());
+    restored.acknowledged_after_recovery();
+    assert!(restored.service(&run, wait).unwrap().is_some());
     host.stopped(&loser.id);
     assert!(events.try_iter().any(|event|matches!(event,RunnerEvent::LaneDiffUpdated{lane,diffs,..} if lane=="right" && diffs.is_empty())));
     let result = host.service(&run, wait).unwrap().unwrap();
