@@ -36,6 +36,14 @@ or all values blank, the intake matches all work from that source of the selecte
 or **Take** removes unsupported filters and resets an incompatible workflow to
 **Unassigned**. Review the remaining filters before saving.
 
+Choose **Preview** to check your unsaved intake against the source without saving, changing
+the Work Queue or starting runs. **Matching** counts work that passes the filters. **Eligible**
+counts matches this intake would take after Bruk checks trusted authors, completion settings
+and earlier intakes. Bruk shows up to three eligible examples by identifier and title.
+**Partial results** cover only the items Bruk could check. More matches may exist even if
+the preview shows zero. After changing the intake or fixing a source error, choose **Preview**
+again to refresh the results.
+
 Use the switch beside an intake to turn matching on or off. Turning off or removing the
 last enabled intake for a source and kind stops discovery and clears its waiting and
 unmatched work. For example, turning off the last GitHub issues intake leaves GitHub

@@ -6046,10 +6046,12 @@ fn a_held_runs_view_rebuilds_from_its_history_while_held_and_once_stopped() {
 /// The fake issue source's id.
 const ISSUES: &str = "test-issues";
 
+type ListHook = Arc<dyn Fn(IssueList) -> Result<IssueList, ModuleError> + Send + Sync>;
+
 /// A module whose issue source lists one open issue, #7, from someone the project trusts, and,
 /// with `completed`, #8, which the tracker completed on 5 December.
 struct FakeIssuesModule {
-    on_list: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_list: Option<ListHook>,
     completed: bool,
     /// Also lists #9, which mallory opened, and #10, which the tracker says nobody opened, from
     /// authors the project doesn't trust.
@@ -6092,7 +6094,7 @@ impl Module for FakeIssuesModule {
 }
 
 struct FakeIssueSource {
-    on_list: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_list: Option<ListHook>,
     offline: bool,
     completed: bool,
     untrusted: bool,
@@ -6145,9 +6147,6 @@ impl IssueSourceProvider for FakeIssueSource {
         _filters: &[IssueFilterClause],
         _cancel: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
-        if let Some(on_list) = &self.on_list {
-            on_list();
-        }
         if self.offline {
             return Err(ModuleError::other("Board unavailable"));
         }
@@ -6177,7 +6176,11 @@ impl IssueSourceProvider for FakeIssueSource {
                 "https://example.com/acme/held/10",
             ));
         }
-        Ok(IssueList::new("acme/held", issues))
+        let list = IssueList::new("acme/held", issues);
+        match &self.on_list {
+            Some(on_list) => on_list(list),
+            None => Ok(list),
+        }
     }
 
     fn comment_on_issue(
@@ -6254,10 +6257,11 @@ fn intake_preview_only_reads_on_request_and_discards_late_results() {
     let _modules = with_modules(vec![
         Arc::new(FakeModule(Fake::ready())),
         Arc::new(FakeIssuesModule {
-            on_list: Some(Arc::new(move || {
+            on_list: Some(Arc::new(move |list| {
                 requests.send(()).unwrap();
                 factory_store::wait_outside(|| lock(&gate).recv_timeout(WAIT)).unwrap();
                 answered.send(()).unwrap();
+                Ok(list)
             })),
             ..FakeIssuesModule::new(true)
         }),
@@ -6305,6 +6309,83 @@ fn intake_preview_only_reads_on_request_and_discards_late_results() {
     assert_eq!(db.load_project_work_queue(project).unwrap(), queue);
     assert!(db.list_all_workflow_runs().unwrap().is_empty());
     assert!(db.list_held_workflow_runs().unwrap().is_empty());
+}
+
+#[test]
+fn intake_preview_shows_only_eligible_examples_and_marks_partial_results() {
+    let (send, responses) = std::sync::mpsc::channel();
+    let responses = Mutex::new(responses);
+    let _modules = with_modules(vec![
+        Arc::new(FakeModule(Fake::ready())),
+        Arc::new(FakeIssuesModule {
+            on_list: Some(Arc::new(move |_| lock(&responses).try_recv().unwrap())),
+            ..FakeIssuesModule::new(false)
+        }),
+    ]);
+    let (temp, db, project) = completion_project();
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press_key("mod+shift+,").unwrap();
+    let settings = db.load_project_settings(project).unwrap().unwrap();
+    let id = settings.intakes.iter().next().unwrap().id;
+    app.press(&format!("id:ps-intake-edit-{id}")).unwrap();
+    let preview = "id:ps-intake-preview";
+    let empty = IssueList::new("acme/held", vec![]);
+    send.send(Ok(empty.clone())).unwrap();
+    app.press(preview).unwrap();
+    app.wait_for("No matching work.").unwrap();
+
+    send.send(Ok(empty.with_complete(false))).unwrap();
+    app.press(preview).unwrap();
+    app.wait_for("Partial results · 0 matching · 0 eligible among items checked")
+        .unwrap();
+    assert!(!app.screen().shows("No matching work."));
+
+    let mut issues = vec![Issue::new(1, "Untrusted request", "u").with_author("mallory")];
+    let examples = [
+        ("Fix login", "#2 Fix login"),
+        ("Refresh docs", "DOC-3 Refresh docs"),
+        ("Update dependencies", "#4 Update dependencies"),
+        ("Fourth example", "#5 Fourth example"),
+    ];
+    for eligible in 0..=4 {
+        if eligible > 0 {
+            let mut issue = Issue::new(eligible as u32 + 1, examples[eligible - 1].0, "u")
+                .with_author("alice")
+                .with_author_trusted(true);
+            if eligible == 2 {
+                issue = issue.with_key("DOC-3");
+            }
+            issues.push(issue);
+        }
+        let list = IssueList::new("acme/held", issues.clone()).with_complete(eligible != 4);
+        send.send(Ok(list)).unwrap();
+        app.press(preview).unwrap();
+        let counts = format!("{} matching · {eligible} eligible", eligible + 1);
+        if eligible == 4 {
+            app.wait_for(&format!("Partial results · {counts} among items checked"))
+                .unwrap();
+        } else {
+            app.wait_for(&counts).unwrap();
+        }
+        assert!(!app.screen().shows("#1 Untrusted request"));
+        for (index, (_, label)) in examples.iter().enumerate() {
+            assert_eq!(
+                app.screen().shows(label),
+                index < eligible.min(3),
+                "{label}"
+            );
+        }
+    }
+    send.send(Err(ModuleError::other("Board unavailable")))
+        .unwrap();
+    app.press(preview).unwrap();
+    app.wait_for("Preview failed. Board unavailable").unwrap();
+    assert!(
+        !app.screen()
+            .shows("Partial results · 5 matching · 4 eligible among items checked")
+    );
+    assert!(!app.screen().shows("#2 Fix login"));
 }
 
 const SAVE_COMPLETION: &str = "id:ps-done-test-issues-issue-save";

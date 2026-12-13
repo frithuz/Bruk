@@ -364,23 +364,44 @@ enum Preview {
 }
 
 fn preview_status(state: Preview) -> impl IntoElement {
-    let (message, color) = match state {
+    let (message, color, examples) = match state {
         Preview::Idle => return view().into_element(),
-        Preview::Loading => ("Previewing…".to_owned(), palette::text_muted()),
-        Preview::Finished(Err(message)) => (message, palette::destructive_text()),
-        Preview::Finished(Ok(result)) => (
-            format!(
+        Preview::Loading => ("Previewing…".to_owned(), palette::text_muted(), vec![]),
+        Preview::Finished(Err(message)) => (
+            format!("Preview failed. {message}"),
+            palette::destructive_text(),
+            vec![],
+        ),
+        Preview::Finished(Ok(result)) => {
+            let counts = format!(
                 "{} matching · {} eligible",
                 result.matching, result.eligible
-            ),
-            palette::text_secondary(),
-        ),
+            );
+            let message = if !result.complete {
+                format!("Partial results · {counts} among items checked")
+            } else if result.matching == 0 {
+                "No matching work.".to_owned()
+            } else {
+                counts
+            };
+            (message, palette::text_secondary(), result.examples)
+        }
     };
-    text(message)
-        .test_id("ps-intake-preview-status")
-        .text_size(px(12.0))
-        .text_color(color)
-        .into_element()
+    let mut status = view().gap(px(4.0)).child(
+        text(message)
+            .test_id("ps-intake-preview-status")
+            .text_size(px(12.0))
+            .text_color(color),
+    );
+    for example in examples {
+        status = status.child(
+            text(format!("{} {}", example.identifier, example.title))
+                .truncate()
+                .text_size(px(13.0))
+                .text_color(palette::text_primary()),
+        );
+    }
+    status.into_element()
 }
 
 fn deletion_impact(
