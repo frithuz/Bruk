@@ -326,6 +326,68 @@ fn unreadable_login_shell() -> CommandPath {
     }))
 }
 
+#[test]
+fn shell_steps_use_the_configured_socket_unless_the_project_or_step_sets_one() {
+    let dir = TempDir::new().unwrap();
+    let mut request = request(&dir);
+    let (_, resolver) = api_key_resolver("fake-api-key-123456789");
+    request.secret_resolver = Some(resolver.clone());
+    request.ssh_auth_sock = Some("/configured.sock".to_owned());
+    let mut step = shell_step("socket", "Socket", r#"echo "$SSH_AUTH_SOCK""#);
+    let socket = |step: &ShellCommandStepDef| {
+        let (result, _, _) = run_alone(&request, step, 0, None, &inputs(&[]), |_, _| {});
+        result.outcome.unwrap().capture.stdout
+    };
+    assert_eq!(socket(&step), "/configured.sock");
+
+    let mut snapshot = (*resolver.snapshot()).clone();
+    snapshot.project_plain_env.insert(
+        request.project_id,
+        BTreeMap::from([("SSH_AUTH_SOCK".to_owned(), "/project.sock".to_owned())]),
+    );
+    resolver.update_snapshot(snapshot);
+    assert_eq!(socket(&step), "/project.sock");
+
+    step.env
+        .insert("SSH_AUTH_SOCK".to_owned(), "/step.sock".to_owned());
+    assert_eq!(socket(&step), "/step.sock");
+}
+
+#[test]
+fn shell_steps_only_receive_the_projects_gh_token() {
+    const AMBIENT: &str = "fake-ambient-token-123456789";
+    const PROJECT: &str = "fake-project-token-987654321";
+    // Give the runner a known inherited token without changing other tests' environment.
+    if std::env::var("GH_TOKEN").as_deref() != Ok(AMBIENT) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("shell_steps_only_receive_the_projects_gh_token")
+            .env("GH_TOKEN", AMBIENT)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let mut request = request(&dir);
+    let absent = shell_step("absent", "Absent", r#"test -z "${GH_TOKEN+x}""#);
+    for resolver in [None, Some(api_key_resolver("fake-api-key-123456789").1)] {
+        request.secret_resolver = resolver;
+        let (result, _, _) = run_alone(&request, &absent, 0, None, &inputs(&[]), |_, _| {});
+        result.outcome.expect("no inherited token");
+    }
+
+    request.secret_resolver = Some(crate::tests::project_secret_resolver("GH_TOKEN", PROJECT).1);
+    let show = shell_step("show", "Show", r#"echo "$GH_TOKEN"; echo "$GH_TOKEN" >&2"#);
+    let (result, _, events) = run_alone(&request, &show, 0, None, &inputs(&[]), |_, _| {});
+    let capture = result.outcome.unwrap().capture;
+    assert_eq!(capture.stdout, "[secret:GH_TOKEN]");
+    assert_eq!(capture.stderr, "[secret:GH_TOKEN]");
+    let shown = format!("{events:?}");
+    assert!(!shown.contains(PROJECT));
+    assert!(!shown.contains(AMBIENT));
+}
+
 /// With the project inheriting the host's `PATH`, a shell step runs with the login shell's, so it
 /// finds the tools Bruk's own `PATH` lacks when Bruk was opened from Finder. A `PATH` among the
 /// project's variables wins over it, and one in the step's `env:` wins over both (BRUK-225). The

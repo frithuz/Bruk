@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-use factory_types::{ChildCommand, ChildError};
+use factory_types::{ChildCommand, ChildError, SSH_AUTH_SOCK_ENV};
 use factory_workflows::{
     definitions::ShellCommandStepDef,
     workflow_run::{RunStepStatus, StepAgentInfo, StepTranscriptEntry},
@@ -78,8 +78,8 @@ fn run_shell_step(
         report_command_path_problem(env, step_index, node_path);
     }
 
-    // Shell steps receive plain project vars + `AgentAndSteps` secrets ONLY, and explicitly strip
-    // excluded, unshared, undelivered, `Internal`, `GH_TOKEN`, and `OP_*` vars (§7).
+    // Strip inherited credentials before applying project variables and AgentAndSteps secrets.
+    // In particular, a project can supply its own GH_TOKEN, even though Bruk's is private.
     let (shell_env, shell_env_remove) = if let Some(resolver) = env.request.secret_resolver.as_ref()
     {
         let resolved = resolver.resolve_for_execution(
@@ -117,7 +117,10 @@ fn run_shell_step(
             resolved.strip_from_child_env.clone(),
         )
     } else {
-        (env.request.project_env.clone(), BTreeSet::new())
+        (
+            env.request.project_env.clone(),
+            BTreeSet::from(["GH_TOKEN".to_owned()]),
+        )
     };
 
     // Its own session and process group, so Stop and quitting end what the command started too,
@@ -130,7 +133,12 @@ fn run_shell_step(
     for key in &shell_env_remove {
         command = command.env_remove(key);
     }
-    // The login shell's PATH, under the project's variables and the step's `env:`, which win.
+    // Project variables and the step's `env:` take precedence over both defaults.
+    if let Some(sock) = &env.request.ssh_auth_sock
+        && !shell_env_remove.contains(SSH_AUTH_SOCK_ENV)
+    {
+        command = command.env(SSH_AUTH_SOCK_ENV, sock);
+    }
     if let Some(path) = &env.command_path.login_shell
         && !shell_env_remove.contains("PATH")
     {

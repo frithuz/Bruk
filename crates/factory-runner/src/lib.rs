@@ -411,7 +411,7 @@ pub struct WorkflowRunRequest {
     /// project inherits the host's (`inherit_host_path`), else Bruk's own. It is read once, when
     /// the run starts. A `PATH` among `project_env`, or in a shell step's `env:`, wins over it.
     pub command_path: CommandPath,
-    /// `SSH_AUTH_SOCK` for pushing the run's branch (Settings › Advanced), when configured.
+    /// `SSH_AUTH_SOCK` from Settings › Advanced for shell steps, agents and Git commands.
     pub ssh_auth_sock: Option<String>,
     pub runtime_root: Option<PathBuf>,
     /// The module host that runs every agent step.
@@ -6347,19 +6347,22 @@ mod tests {
     /// A resolver with one "Agent and steps" secret for project 1, `API_KEY`, and the store
     /// that holds its value.
     pub(crate) fn api_key_resolver(value: &str) -> (Arc<MemoryStore>, Arc<SecretResolver>) {
+        project_secret_resolver("API_KEY", value)
+    }
+
+    pub(crate) fn project_secret_resolver(
+        name: &str,
+        value: &str,
+    ) -> (Arc<MemoryStore>, Arc<SecretResolver>) {
         let store = Arc::new(MemoryStore::new());
         store
-            .set(
-                "db1:api-key",
-                "API_KEY",
-                &SecretString::from(value.to_owned()),
-            )
+            .set("db1:api-key", name, &SecretString::from(value.to_owned()))
             .unwrap();
         let snapshot = SecretsMetadataSnapshot {
             db_instance_id: "db1".to_owned(),
             records: vec![SecretRecord {
                 id: "api-key".to_owned(),
-                name: "API_KEY".to_owned(),
+                name: name.to_owned(),
                 kind: SecretKind::Env {
                     scope: EnvScope::Project(1),
                     exposure: Exposure::AgentAndSteps,
