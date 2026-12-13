@@ -42,7 +42,7 @@ Bruk is a Rust workspace of crates under `crates/`, built into one macOS app wit
   themes of two-face, whose licenses it keeps in `generated/acknowledgements_full.bin`.
 
 Bruk › Licenses… shows them, and the binary prints them as text when started as
-`<binary> license`, which every entry point checks for first, before the relay's flag (see below).
+`<binary> license`, which both entry points check before the relay's flag (see below).
 
 Its build script (`build/`) lists the crates with cargo-about, from the crate the app is built
 from: `factory-desktop` under Cargo, and nsh's macOS runner (`rust-macos` in the workspace nsh
@@ -102,6 +102,19 @@ which keeps a lock per repository (keyed by its common git dir) for the whole pr
 it only for the change itself, whose git calls are time-limited. A worktree is registered under the
 lock with `--no-checkout`, then checked out and its `post-checkout` hook run without it, so a slow
 checkout, Git LFS download or hook never holds up a subagent's copy (BRUK-190).
+
+## Offline MCP help
+
+Both entry points handle `Bruk mcp` before app startup. The `bruk-help` process runs a
+stdio server in `factory-mcp` independently of Bruk's private session relay. It uses the
+workflow compiler and machine with offline descriptors and synthetic outcomes. It has
+no worker or module host. The launcher registers additional tools only for explicitly
+granted saved data or a pinned checkout. Each saved query uses a fresh read-only
+transaction independent of setup, migrations and recovery.
+
+`factory-manual` embeds the public `man/` pages at build time and owns their directory,
+links, sections, source ranges and search ranking. A citation identifies a page and
+heading in that catalog. Pagination and transport belong to its callers.
 
 ## Bruk's own MCP server
 

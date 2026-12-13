@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import subprocess
@@ -117,7 +118,10 @@ class Protocol(unittest.TestCase):
     def test_search(self):
         def find(q):
             return self.client.call("search_docs", query=q, limit=5)["matches"]
-        self.assertIn("intake", [m["section_id"] for m in find("Intake settings")])
+        targets = {(m["page_id"], m["section_id"]) for m in find("Intake settings")}
+        self.assertIn(("projects/issues", "intake"), targets)
+        answer = self.client.call("read_docs", page_id="projects/issues", section_id="intake")
+        self.assertIn("## Intake", answer["markdown"])
         self.assertEqual(find("zzzzznotfound"), [])
         self.assertEqual(find("retry-check")[0]["section_id"], "failure-and-bounded-retries")
         self.assertEqual(find("onDone"), find("ONDONE"))
@@ -572,6 +576,52 @@ class Protocol(unittest.TestCase):
         db.rollback()
         self.assertEqual(before, {p: p.read_bytes() for p in c.home.iterdir()})
         self.assertEqual(c.call("list_projects")["projects"], [])
+
+    def test_manual_calls_and_access(self):
+        root, db = self.installation()
+        db.execute("INSERT INTO projects VALUES(1,'Demo',?)", [str(root)])
+        db.executescript("""
+            CREATE TABLE workflow_runs(id TEXT PRIMARY KEY,project_id INTEGER,status TEXT,hold_json TEXT);
+            INSERT INTO workflow_runs VALUES('run-42',1,'"succeeded"',NULL);
+            CREATE TABLE workflow_journals(run_id TEXT,project_id INTEGER,terminal INTEGER,state_json TEXT);
+            CREATE TABLE run_events(run_id TEXT,project_id INTEGER,seq INTEGER,event_json TEXT);
+        """)
+        db.close()
+        folder = root / ".agents/bruk/workflows"
+        folder.mkdir(parents=True)
+        (folder / "sample.yaml").write_text("id: flow\ninitial: done\nstates: {done: {type: final}}")
+        def snapshot():
+            return {p: p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+        before = snapshot()
+        app = {"list_projects", "describe_project", "describe_intakes", "explain_run"}
+        checkout = {"list_workflows"}
+        both = {"diagnose_project"}
+        defaults = {t["name"] for t in self.tools}
+        self.assertEqual(len(defaults), 18)
+        manual = (Path(__file__).resolve().parents[1] / "man/agents/bruk-help.md").read_text()
+        allowed = self.connect(root, "--app-data", "--checkout", str(root))
+        tools = allowed.request("tools/list")["result"]["tools"]
+        self.assertEqual({t["name"] for t in tools}, defaults | app | checkout | both)
+        for tool in tools:
+            name = tool["name"]
+            with self.subTest(name=name):
+                self.assertTrue(tool["annotations"]["readOnlyHint"])
+                self.assertFalse(tool["annotations"]["destructiveHint"])
+                self.assertFalse(tool["annotations"]["openWorldHint"])
+                self.assertFalse(tool["inputSchema"]["additionalProperties"])
+                example = re.search(r"`" + name + r"`[^`]*`(\{.*?\})`", manual)
+                self.assertIsNotNone(example)
+                arguments = json.loads(example[1])
+                result = allowed.call(name, **arguments)
+                self.assertTrue(result.get("valid", True), result)
+                allowed.rejects(name, **arguments, database="PRIVATE")
+        for flags, included in [(["--app-data"], app), (["--checkout", str(root)], checkout)]:
+            client = self.connect(root, *flags)
+            visible = client.request("tools/list")["result"]["tools"]
+            self.assertEqual({t["name"] for t in visible}, defaults | included)
+            for name in (app | checkout | both) - included:
+                self.assertIn("error", client.request("tools/call", name=name, arguments={}))
+        self.assertEqual(snapshot(), before)
 
 
 if __name__ == "__main__":
