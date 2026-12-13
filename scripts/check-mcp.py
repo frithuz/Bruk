@@ -183,6 +183,16 @@ class Protocol(unittest.TestCase):
         self.assertTrue(describe("module/bruk.openrouter/model_call")["inputs"])
         self.client.rejects("describe_operation", src="missing")
 
+    def test_list_examples(self):
+        examples = self.client.call("list_examples")["examples"]
+        self.assertEqual(len(examples), 14)
+        for key in ["revision", "reviews", "retry-check", "fix-issue", "fix-until-tests-pass"]:
+            self.assertTrue(any(e["id"].endswith("/" + key) for e in examples))
+        self.assertTrue(all("yaml" not in e for e in examples))
+        self.assertEqual(self.client.call("list_examples", topic="retry-check")["examples"][0]["source"]["section_id"],
+                         "failure-and-bounded-retries")
+        self.assertFalse(self.client.call("list_examples", topic="absentxyz")["examples"])
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

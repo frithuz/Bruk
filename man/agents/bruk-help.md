@@ -48,3 +48,8 @@ Call `list_operations` with `{}` or `{"kind":"module"}`. Use the returned `src` 
 Use `describe_operation` with `{"src":"bruk.shell"}` for required input ports,
 bindings, outputs and error fields. The writes flag describes expected workspace changes.
 A shell command can still have side effects.
+
+## Adapting examples
+
+Try `list_examples` with `{"topic":"parallel"}` or `{"kind":"composite"}`.
+The directory includes complete examples from this manual and shipped definitions.

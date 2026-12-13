@@ -1,5 +1,6 @@
 //! Headless, read-only help. No desktop loggers or settings on this path.
 mod docs;
+mod examples;
 mod operations;
 mod server;
 
