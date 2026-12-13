@@ -7,6 +7,14 @@ mod search;
 
 use navigation::{Visit, navigate};
 
+use nsh_core::{
+    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
+    element::desktop::{WindowRef, current_window, window},
+    prelude::*,
+};
+
+use super::palette;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Location {
     page: &'static str,
@@ -21,14 +29,6 @@ impl Default for Location {
         }
     }
 }
-
-use nsh_core::{
-    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
-    element::desktop::{WindowRef, current_window, window},
-    prelude::*,
-};
-
-use super::palette;
 
 #[derive(Clone, Default)]
 struct Documentation {
@@ -51,6 +51,23 @@ pub(crate) fn open() {
     } else {
         state().update(|s| s.open = true);
     }
+}
+
+pub(crate) fn workflow_reference() {
+    open_guide("bruk://manual/workflows/statecharts");
+}
+
+pub(crate) fn module_api() {
+    open_guide("bruk://manual/modules#writing-a-module");
+}
+
+fn open_guide(uri: &str) {
+    if let Some(target) = reference::resolve(uri) {
+        navigate(target);
+    } else {
+        state().update(|s| s.notice = Some("This guide is unavailable in the installed manual."));
+    }
+    open();
 }
 
 fn close() {

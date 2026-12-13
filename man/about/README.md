@@ -1,5 +1,7 @@
 # About Bruk
 
+[Reading and searching the manual](documentation.md) explains how to find a topic offline and share a passage with an agent.
+
 ## Licenses
 
 Bruk includes fonts, Rust code and other works that other people made, each used under its

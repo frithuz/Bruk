@@ -483,3 +483,32 @@ fn invalid_references_preserve_both_the_article_and_forward_history() {
     app.press("id:docs-forward").unwrap();
     check_reference(&mut app, "bruk://manual/agents");
 }
+
+#[test]
+fn help_shortcuts_reuse_the_reader_and_preserve_search_and_history() {
+    for (title, reference) in [
+        ("Workflow Reference", "bruk://manual/workflows/statecharts"),
+        ("Module API", "bruk://manual/modules#writing-a-module"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let mut app = start_with_home_environment(isolated_home_environment(tmp.path()));
+        let help = Help::watch(&mut app);
+        app.wait_for("Welcome to Bruk").unwrap();
+        help.choose(&mut app, title);
+        app.wait_for("id:docs-article").unwrap();
+        check_reference(&mut app, reference);
+        app.press("id:docs-back").unwrap();
+        app.press("id:docs-article >> text:Reading and searching the manual")
+            .unwrap();
+        app.wait_for("id:docs-heading-sharing-a-reference").unwrap();
+        check_reference(&mut app, "bruk://manual/about/documentation");
+        query(&mut app, "intake settings");
+        help.choose(&mut app, title);
+        assert!(app.window_state("documentation").unwrap().unwrap().focused);
+        check_results(&app, "intake settings", 8);
+        app.press("id:docs-clear").unwrap();
+        check_reference(&mut app, reference);
+        app.press("id:docs-back").unwrap();
+        check_reference(&mut app, "bruk://manual/about/documentation");
+    }
+}

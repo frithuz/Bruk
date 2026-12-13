@@ -474,8 +474,9 @@ fn help_menu() -> MenuItem {
         "Help",
         [
             MenuItem::new("Documentation").on_select(crate::ui::documentation::open),
-            MenuItem::new("Workflow Reference").disabled(true),
-            MenuItem::new("Module API").disabled(true),
+            MenuItem::new("Workflow Reference")
+                .on_select(crate::ui::documentation::workflow_reference),
+            MenuItem::new("Module API").on_select(crate::ui::documentation::module_api),
             MenuItem::separator(),
             MenuItem::new("Report an Issue…").disabled(true),
         ],

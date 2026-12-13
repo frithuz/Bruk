@@ -26,7 +26,8 @@ Open `bruk://manual/index` for the directory. An area's address uses its folder 
 as `bruk://manual/workflows`. A page adds its name without the file extension.
 Read the page URI as Markdown. To cite a passage, append its heading ID, as in
 `bruk://manual/workflows/statecharts#failure-and-bounded-retries`. The server reports
-the installed Bruk version during initialization.
+the installed Bruk version during initialization. To read a citation yourself, paste it into
+the search field in [Documentation](../about/documentation.md#sharing-a-reference) and press Return.
 
 ## Finding instructions
 
