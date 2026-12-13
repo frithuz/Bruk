@@ -701,6 +701,9 @@ fn held_banner_button(
 struct DiagramRun {
     cards: Memo<Vec<StepCard>>,
     selected: Memo<usize>,
+    /// A state without work can be selected on the diagram while the
+    /// transcript continues to show the most recently selected visit.
+    cursor: Signal<Option<(usize, NodePath)>>,
 }
 
 /// What a step's card in the diagram shows.
@@ -734,8 +737,13 @@ fn run_diagram(run: Memo<WorkflowRunViewData>, selected: Memo<usize>) -> impl In
     let cards =
         computed(move || run.with(|run| run.steps.iter().map(StepCard::of).collect::<Vec<_>>()));
     let chart = computed(move || run.with(|run| run.chart.clone()));
+    let cursor = signal(None);
     dynamic(move || {
-        let run = DiagramRun { cards, selected };
+        let run = DiagramRun {
+            cards,
+            selected,
+            cursor,
+        };
         if let Some(chart) = chart.get() {
             return chart_visits(run, &chart);
         }
@@ -757,13 +765,29 @@ fn chart_visits(run: DiagramRun, chart: &factory_workflows::chart::diagram::Diag
     let rows = run.cards.get();
     let selected = run.selected.get();
     let owners = chart.owners(rows.iter().map(|s| &s.node_path));
-    let current = owners.get(selected).cloned().unwrap_or_default();
-    let mut visits = std::collections::BTreeMap::<NodePath, Vec<usize>>::new();
+    let current = run
+        .cursor
+        .get()
+        .filter(|(row, path)| *row == selected && chart.cards.iter().any(|card| card.path == *path))
+        .map(|(_, path)| path)
+        .or_else(|| owners.get(selected).cloned())
+        .unwrap_or_default();
+    // Keep the skipped rows visible with their branch decision. They never
+    // invoked work, so they do not consume a visit or replace the last result.
+    let mut visits = std::collections::BTreeMap::<NodePath, (usize, usize)>::new();
+    let mut calls = std::collections::BTreeMap::<&NodePath, usize>::new();
     let mut list = view().gap(px(6.));
     for (i, row) in rows.iter().enumerate() {
-        let indices = visits.entry(owners[i].clone()).or_default();
-        indices.push(i);
-        let caption = format!("{} · Visit {}", row.node_path, indices.len());
+        let (last, count) = visits.entry(owners[i].clone()).or_insert((i, 0));
+        let caption = if row.status == RunStepStatus::Skipped {
+            format!("{} · Skipped", row.node_path)
+        } else {
+            *last = i;
+            *count += 1;
+            let visit = calls.entry(&row.node_path).or_default();
+            *visit += 1;
+            format!("{} · Visit {visit}", row.node_path)
+        };
         list = list
             .child(
                 text(caption)
@@ -775,27 +799,31 @@ fn chart_visits(run: DiagramRun, chart: &factory_workflows::chart::diagram::Diag
     }
     let badges = visits
         .iter()
-        .map(|(path, steps)| {
-            let latest = steps
-                .iter()
-                .find(|i| **i == selected)
-                .unwrap_or_else(|| steps.last().unwrap());
-            let status = rows[*latest].status.label();
+        .map(|(path, &(last, count))| {
+            let index = if owners.get(selected) == Some(path) {
+                selected
+            } else {
+                last
+            };
+            let status = rows[index].status.label();
             (
                 path.clone(),
-                if steps.len() == 1 {
+                if count <= 1 {
                     status.to_owned()
                 } else {
-                    format!("{status} · {} visits", steps.len())
+                    format!("{status} · {count} visits")
                 },
             )
         })
         .collect();
     let select = move |path: NodePath| {
-        if let Some(indices) = visits.get(&path)
-            && let Some(&step) = indices.last()
-        {
-            store::select_workflow_run_step(step);
+        if let Some(&(step, _)) = visits.get(&path) {
+            batch(|| {
+                run.cursor.set(None);
+                store::select_workflow_run_step(step);
+            });
+        } else {
+            run.cursor.set(Some((selected, path)));
         }
     };
     let chart = crate::chart_diagram::canvas("wf-run", chart, &current, select, &badges, None);
@@ -956,7 +984,12 @@ fn step_card(run: DiagramRun, index: usize) -> impl IntoElement {
                 card.with(|card| format!("{}. {}", card.number, card.title)),
             ))
         })
-        .on_press(move || store::select_workflow_run_step(index))
+        .on_press(move || {
+            batch(|| {
+                run.cursor.set(None);
+                store::select_workflow_run_step(index)
+            })
+        })
         .w(px(DIAGRAM_STEP_WIDTH))
         .flex_shrink_0()
         .min_h(px(96.0))

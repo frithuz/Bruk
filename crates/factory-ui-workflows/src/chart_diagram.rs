@@ -136,15 +136,18 @@ pub fn canvas(
             .child(heading);
         if chosen {
             let anchor = element_ref();
-            panel = panel.element_ref(&anchor);
+            panel = panel
+                .element_ref(&anchor)
+                .test_id(&format!("{prefix}-selected"));
             reveal(viewport, content, anchor);
         }
         if let Some(message) = badges.get(&path) {
             panel = panel.child(
-                text(message.clone())
-                    .test_id(&format!("{id}-badge"))
-                    .text_size(px(12.))
-                    .text_color(palette::warning_text()),
+                view().test_id(&format!("{id}-badge")).child(
+                    text(message.clone())
+                        .text_size(px(12.))
+                        .text_color(palette::warning_text()),
+                ),
             );
         }
         for call in &card.invocations {
