@@ -118,7 +118,7 @@ fn editor(pair: Pair, id: String, editing: Signal<bool>) -> impl IntoElement {
     // Replacing the project, connection settings or editor invalidates its in-flight read.
     let module = pair.module.clone();
     let connection = computed(move || {
-        let page = store::issue_source_page();
+        let page = store::issue_source_page(&module);
         (page.source == module).then_some(page.values)
     });
     let request = pair.clone();

@@ -1,6 +1,6 @@
 //! Issue sources modules contribute (`issues.backend`, BRUK-78), as Project Settings › Issues &
-//! intake and the Work Queue use them: which sources there are, the settings page of the one the
-//! active project takes its work from, and the project as a source is told about it.
+//! intake and the Work Queue use them: which sources there are, the settings pages of the active
+//! project’s connections, and the project as a source is told about it.
 //!
 //! The list comes from the module host once it has started; until then it is read from the
 //! modules Bruk will load, without loading them, so a project's filters read the same from the
@@ -8,7 +8,7 @@
 //! the same settings form as a module's pane, and saved through the host, which checks it against
 //! the schema and the source. Every call that reaches a module runs on a worker thread.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use factory_config::ProjectSettings;
 use factory_module_api::{
@@ -64,7 +64,7 @@ impl IssueSourcePage {
 struct IssueSourcesState {
     /// From the host that is up; `None` until it has started.
     sources: Option<Vec<IssueSourceInfo>>,
-    page: IssueSourcePage,
+    pages: BTreeMap<String, IssueSourcePage>,
 }
 
 fn state() -> Signal<IssueSourcesState> {
@@ -167,7 +167,7 @@ pub(crate) fn refresh_issue_sources() {
     if issue_sources_untracked() != sources {
         state().update(|s| {
             s.sources = Some(sources);
-            s.page = IssueSourcePage::default();
+            s.pages.clear();
         });
         crate::project_settings::reapply_project_settings_to_queues();
     }
@@ -318,64 +318,58 @@ fn read_tracker<T: Send + 'static>(
     );
 }
 
-/// The settings page of the active project's issue source.
-pub fn issue_source_page() -> IssueSourcePage {
-    state().with(|s| s.page.clone())
+/// One page per module source, which occurs at most once per project.
+pub fn issue_source_page(source: &str) -> IssueSourcePage {
+    state().with(|s| s.pages.get(source).cloned().unwrap_or_default())
 }
 
-fn page_untracked() -> IssueSourcePage {
-    state().with_untracked(|s| s.page.clone())
+fn page_untracked(source: &str) -> IssueSourcePage {
+    state().with_untracked(|s| s.pages.get(source).cloned().unwrap_or_default())
 }
 
-fn update_page(f: impl FnOnce(&mut IssueSourcePage)) {
-    let mut page = page_untracked();
+fn update_page(source: &str, f: impl FnOnce(&mut IssueSourcePage)) {
+    let mut page = page_untracked(source);
     let before = page.clone();
     f(&mut page);
     if page != before {
-        state().update(|s| s.page = page);
+        state().update(|s| {
+            s.pages.insert(source.to_owned(), page);
+        });
     }
 }
 
-/// The active project, its module source, and the project as the source sees it (`None` for a
-/// project Bruk doesn't keep).
-fn active() -> (String, String, Option<IssueProject>) {
+fn active(source: &str) -> Option<(String, Option<IssueProject>)> {
     core().with_untracked(|core| {
         project_settings().with_untracked(|state| {
             let settings = state.active_project_settings_clone(core);
-            (
+            settings.sources.by_module(source)?;
+            Some((
                 settings.project_name.clone(),
-                settings
-                    .sources
-                    .first()
-                    .map(|s| s.module_source_id.clone())
-                    .unwrap_or_default(),
-                settings
-                    .sources
-                    .first()
-                    .and_then(|_| issue_project(core, &settings)),
-            )
+                issue_project(core, &settings),
+            ))
         })
     })
 }
 
-/// Reads the settings page of the active project's issue source, unless it shows already, is
-/// being read, or couldn't be read: the page says why rather than reading it again each time it
-/// draws, which the failed read itself has it do. Called each time Issues & intake shows a module
-/// source.
-pub fn ensure_issue_source_page() {
-    let (project, source, _) = active();
-    let page = page_untracked();
-    if page.is_for(&project, &source)
+/// Read each configured source once, including saved values for disabled modules.
+pub fn ensure_issue_source_page(source: &str) {
+    let Some((project, _)) = active(source) else {
+        return;
+    };
+    let page = page_untracked(source);
+    if page.is_for(&project, source)
         && (page.loading || page.schema.is_some() || page.error.is_some())
     {
         return;
     }
-    load_issue_source_page();
+    load_issue_source_page(source);
 }
 
-/// Reads the settings page of the active project's issue source from its module again.
-pub fn load_issue_source_page() {
-    let (project, source, issue_project) = active();
+pub fn load_issue_source_page(source: &str) {
+    let Some((project, issue_project)) = active(source) else {
+        return;
+    };
+    let source = source.to_owned();
     let fresh = |page: &mut IssueSourcePage| {
         if !page.is_for(&project, &source) {
             *page = IssueSourcePage {
@@ -389,7 +383,7 @@ pub fn load_issue_source_page() {
     };
     // Demo Mode's sample projects aren't kept, so their sources have no settings to show.
     let Some(issue_project) = issue_project else {
-        update_page(|page| {
+        update_page(&source, |page| {
             fresh(page);
             page.loading = false;
             page.schema = None;
@@ -400,8 +394,8 @@ pub fn load_issue_source_page() {
         HostState::Ready(host) => host,
         HostState::Starting => {
             // Whichever project's page started the wait, the one shown reads itself once it ends.
-            let waiting = page_untracked().waiting_for_host;
-            update_page(|page| {
+            let waiting = page_untracked(&source).waiting_for_host;
+            update_page(&source, |page| {
                 fresh(page);
                 page.loading = true;
                 page.waiting_for_host = true;
@@ -409,8 +403,8 @@ pub fn load_issue_source_page() {
             // One wait at a time, for up to [`HOST_START_LIMIT`]: the page reads itself as soon
             // as the host is up.
             if !waiting {
-                when_module_host_ready(|started| match started {
-                    Err(HostWaitError::TimedOut(limit)) => update_page(|page| {
+                when_module_host_ready(move |started| match started {
+                    Err(HostWaitError::TimedOut(limit)) => update_page(&source, |page| {
                         page.waiting_for_host = false;
                         page.loading = false;
                         page.error = Some(format!(
@@ -419,15 +413,15 @@ pub fn load_issue_source_page() {
                         ));
                     }),
                     _ => {
-                        update_page(|page| page.waiting_for_host = false);
-                        load_issue_source_page();
+                        update_page(&source, |page| page.waiting_for_host = false);
+                        load_issue_source_page(&source);
                     }
                 });
             }
             return;
         }
         HostState::NotRunning | HostState::Failed(_) => {
-            update_page(|page| {
+            update_page(&source, |page| {
                 fresh(page);
                 page.loading = false;
                 page.error = Some(
@@ -438,7 +432,7 @@ pub fn load_issue_source_page() {
         }
     };
     let mut read = 0;
-    update_page(|page| {
+    update_page(&source, |page| {
         fresh(page);
         page.loading = true;
         page.error = None;
@@ -463,14 +457,12 @@ pub fn load_issue_source_page() {
                 ),
                 Err(panicked) => (Err(panicked.to_string()), Err(panicked.to_string())),
             };
-            update_page(|page| {
-                if !page.is_for(&project, &source) {
+            update_page(&source, |page| {
+                if !page.is_for(&project, &source) || page.schema_reads != read {
                     return;
                 }
                 page.loading = false;
-                // A read started since, after a change was saved, has the newer schema.
                 match schema {
-                    _ if page.schema_reads != read => {}
                     Ok(schema) => page.schema = Some(schema),
                     Err(err) => {
                         page.schema = None;
@@ -493,12 +485,10 @@ pub fn load_issue_source_page() {
 /// gets from the pane (It's a Plan's *Blank uses …*), or offer what the pane's key reaches, so a
 /// change there shows on the page at once.
 pub(crate) fn reload_issue_source_schema_of(module: &str) {
-    let page = page_untracked();
-    let from_module = issue_sources_untracked().iter().any(|info| {
-        info.module_id.as_str() == module && info.descriptor.id.as_str() == page.source
-    });
-    if from_module {
-        reload_issue_source_schema();
+    for info in issue_sources_untracked() {
+        if info.module_id.as_str() == module {
+            reload_issue_source_schema(info.descriptor.id.as_str());
+        }
     }
 }
 
@@ -506,23 +496,24 @@ pub(crate) fn reload_issue_source_schema_of(module: &str) {
 /// after a change on the page or on its module's pane, since a field can follow the others (It's a
 /// Plan's projects, listed with the server and key above them). Only the schema is read, so values
 /// on their way to being saved stay as they are, and only the newest read shows.
-fn reload_issue_source_schema() {
-    let page = page_untracked();
+fn reload_issue_source_schema(source: &str) {
+    let page = page_untracked(source);
     // A page not read yet reads its schema as it's shown.
     if page.schema.is_none() {
         return;
     }
-    let (project, source, Some(issue_project)) = active() else {
+    let Some((project, Some(issue_project))) = active(source) else {
         return;
     };
-    if !page.is_for(&project, &source) {
+    if !page.is_for(&project, source) {
         return;
     }
     let HostState::Ready(host) = module_host_slot().state() else {
         return;
     };
+    let source = source.to_owned();
     let mut read = 0;
-    update_page(|page| {
+    update_page(&source, |page| {
         page.schema_reads += 1;
         read = page.schema_reads;
     });
@@ -535,10 +526,11 @@ fn reload_issue_source_schema() {
                 Ok(schema) => schema.map_err(|err| err.to_string()),
                 Err(panicked) => Err(panicked.to_string()),
             };
-            update_page(|page| {
+            update_page(&source, |page| {
                 if !page.is_for(&project, &source) || page.schema_reads != read {
                     return;
                 }
+                page.loading = false;
                 match schema {
                     Ok(schema) => page.schema = Some(schema),
                     Err(err) => page.error = Some(sentence(err)),
@@ -570,15 +562,15 @@ pub(crate) fn source_saves() -> Arc<SettingsSaves<(String, String)>> {
 /// to its default (`None`), and saves the page through the host, then reads the page's schema
 /// again for what the change shows. Changing them leaves the source to be verified again with
 /// *Test & Sync*.
-pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
-    let (project, source, Some(issue_project)) = active() else {
+pub fn set_issue_source_setting(source: &str, field_id: &str, value: Option<Value>) {
+    let Some((project, Some(issue_project))) = active(source) else {
         return;
     };
     let HostState::Ready(host) = module_host_slot().state() else {
         return;
     };
-    let page = page_untracked();
-    if !page.is_for(&project, &source) {
+    let page = page_untracked(source);
+    if !page.is_for(&project, source) {
         return;
     }
     let Some(schema) = page.schema.as_ref() else {
@@ -587,6 +579,7 @@ pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
     if schema.field(field_id).is_none() {
         return;
     }
+    let source = source.to_owned();
     let mut values = page.values.clone();
     match value {
         Some(value) => values.insert(field_id.to_owned(), value),
@@ -598,14 +591,14 @@ pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
         .filter(|problem| problem.field == field_id)
         .collect();
     if !problems.is_empty() {
-        update_page(|page| {
+        update_page(&source, |page| {
             page.problems.retain(|problem| problem.field != field_id);
             page.problems.extend(problems);
         });
         return;
     }
     let previous = page.values.clone();
-    update_page(|page| {
+    update_page(&source, |page| {
         page.problems.retain(|problem| problem.field != field_id);
         page.values = values.clone();
         page.error = None;
@@ -629,7 +622,7 @@ pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
                 Err(panicked) => Err(Err(panicked.to_string())),
             };
             let ok = saved.is_ok();
-            update_page(|page| {
+            update_page(&source, |page| {
                 if !page.is_for(&project, &source) {
                     return;
                 }
@@ -648,7 +641,7 @@ pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
             });
             if ok {
                 crate::project_settings::mark_issue_source_unverified(&project, &source);
-                reload_issue_source_schema();
+                reload_issue_source_schema(&source);
             }
         },
     );

@@ -1025,7 +1025,11 @@ fn empty_intake_settings_save_project_controls_without_a_source() {
                 .shows("Enable an intake to choose completion states.")
         );
         assert!(!app.screen().matches("id:ps-intake-rules-table").unwrap());
-        assert!(!app.screen().matches("id:ps-source-sync-btn").unwrap());
+        assert!(
+            !app.screen()
+                .matches("id:ps-source-sync-btn-github")
+                .unwrap()
+        );
         app.press("id:ps-auto-start-checkbox").unwrap();
         app.press("role:button[Increase project concurrent runs]")
             .unwrap();
@@ -2187,7 +2191,7 @@ exit 0
         assert!(app.screen().shows("Ready to verify · press Test & Sync"));
 
         // Sync through the GitHub module with `Test & Sync`.
-        app.press("id:ps-source-sync-btn").unwrap();
+        app.press("id:ps-source-sync-btn-github").unwrap();
         app.wait_for("Connected · 3 open issues · synced just now")
             .unwrap();
 
@@ -2309,7 +2313,7 @@ exit 0
         reopened
             .wait_for("id:ps-source-setting-repository")
             .unwrap();
-        reopened.press("id:ps-source-sync-btn").unwrap();
+        reopened.press("id:ps-source-sync-btn-github").unwrap();
         reopened
             .wait_for("Sync error · GitHub authentication failed: HTTP 401: Bad credentials")
             .unwrap();
@@ -2959,7 +2963,7 @@ mod its_a_plan {
         assert!(app.screen().shows(
             "Set the server and pick an API key first, here or under Settings \u{203a} Modules \u{203a} It's a Plan: the projects the key can read and edit work items in are listed here."
         ));
-        app.press("id:ps-source-sync-btn").unwrap();
+        app.press("id:ps-source-sync-btn-itsaplan").unwrap();
         app.wait_for_within(
             "Sync error \u{b7} Set the It's a Plan server and pick an API key, for this project under Project Settings \u{203a} Issues & intake, or for every project under Settings \u{203a} Modules \u{203a} It's a Plan.",
             WAIT,
@@ -3052,7 +3056,7 @@ mod its_a_plan {
         // reads ask lands first, so it isn't counted as what the sync sent.
         app.wait_until_idle().unwrap();
         let before = plan.sent();
-        app.press("id:ps-source-sync-btn").unwrap();
+        app.press("id:ps-source-sync-btn-itsaplan").unwrap();
         app.wait_for_within(
             "Connected \u{b7} 2 open issues \u{b7} synced just now",
             WAIT,
@@ -3131,7 +3135,7 @@ mod its_a_plan {
         app.wait_until_idle().unwrap();
         assert!(app.screen().shows("Marketing \u{b7} acme.MKT"));
         let before = plan.sent();
-        app.press("id:ps-source-sync-btn").unwrap();
+        app.press("id:ps-source-sync-btn-itsaplan").unwrap();
         app.wait_for_within(
             "Connected \u{b7} 2 open issues \u{b7} synced just now",
             WAIT,
@@ -3150,7 +3154,12 @@ mod its_a_plan {
         app.type_text("id:ps-source-setting-repository", "acme/web")
             .unwrap();
         app.press("id:ps-source-setting-repository-save").unwrap();
-        app.press("id:ps-source-sync-btn").unwrap();
+        // Without a GitHub intake Test & Sync only verifies the connection.
+        app.press("id:ps-add-rule-btn").unwrap();
+        app.wait_for("id:ps-new-rule-workflow").unwrap();
+        app.clear("id:ps-new-rule-workflow").unwrap();
+        app.press("id:ps-rule-save").unwrap();
+        app.press("id:ps-source-sync-btn-github").unwrap();
         app.wait_for_within(
             "Connected \u{b7} 0 open issues \u{b7} synced just now",
             WAIT,
@@ -3160,6 +3169,25 @@ mod its_a_plan {
         assert!(
             gh.contains("api --method GET repos/acme/web/issues"),
             "{gh}"
+        );
+        // Sync the other row directly, leaving GitHub's settings, status and requests alone.
+        assert!(app.screen().shows("GitHub · acme/web"));
+        assert!(app.screen().shows("It's a Plan · acme.MKT"));
+        let before = plan.sent();
+        app.press("id:ps-source-sync-btn-itsaplan").unwrap();
+        wait_until(&mut app, "the second connection to sync", || {
+            plan.sent() > before
+        });
+        app.wait_until_idle().unwrap();
+        assert_eq!(std::fs::read_to_string(&gh_log).unwrap(), gh);
+        assert!(
+            app.screen()
+                .matches("id:ps-source-setting-repository")
+                .unwrap()
+        );
+        assert!(
+            app.screen()
+                .shows("Connected · 0 open issues · synced just now")
         );
         app.press("id:ps-update-link-pr").unwrap();
         wait_until(
@@ -3352,7 +3380,7 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
         .unwrap();
     app.press("id:ps-rule-save").unwrap();
     app.wait_for("has label agent-ready").unwrap();
-    app.press("id:ps-source-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn-github").unwrap();
     app.wait_for("Connected · 2 open issues · synced just now")
         .unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
@@ -3491,7 +3519,7 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
         "An issue can't run 'Release notes': its input 'version' is required and has no default. Issues this rule sends there wait in the Work Queue.",
     )
     .unwrap();
-    app.press("id:ps-source-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn-github").unwrap();
     app.wait_for("Connected · 3 open issues · synced just now")
         .unwrap();
 
@@ -5165,7 +5193,7 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
 
     // Sync via GitHub CLI: intake applies the assignee filter, and #501 + #502 are
     // queued while #503, opened by an outside contributor, waits in Unmatched.
-    app.press("id:ps-source-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn-github").unwrap();
     app.wait_for("Synced acme/filters-demo — 3 open (2 ready, 2 newly queued, 1 unmatched)")
         .unwrap();
     assert!(
@@ -5195,7 +5223,7 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("filters-demo · Issues & intake").unwrap();
     app.press("id:ps-trusted-authors-checkbox").unwrap();
-    app.press("id:ps-source-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn-github").unwrap();
     app.wait_for("Synced acme/filters-demo — 3 open (3 ready, 1 newly queued, 0 unmatched)")
         .unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
@@ -5262,7 +5290,7 @@ fi
     app.press("id:ps-rule-save").unwrap();
     app.wait_for("has label agent-ready").unwrap();
     std::fs::write(&list, issue_list_json("billing-api", &[101, 102])).unwrap();
-    app.press("id:ps-source-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn-github").unwrap();
     app.wait_for("Synced acme/billing-api — 2 open (2 ready, 2 newly queued, 0 unmatched)")
         .unwrap();
 
@@ -5275,7 +5303,7 @@ fi
     let both: Vec<serde_json::Value> =
         serde_json::from_str(&issue_list_json("billing-api", &[101, 102])).unwrap();
     std::fs::write(&detail, both[1].to_string()).unwrap();
-    app.press("id:ps-source-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn-github").unwrap();
     app.wait_for(
         "Synced acme/billing-api — 2 open (2 ready, 0 unmatched) · only part of the list was read",
     )
@@ -5283,7 +5311,7 @@ fi
 
     std::fs::remove_file(&detail).unwrap();
     std::fs::write(&list, issue_list_json("billing-api", &[101])).unwrap();
-    app.press("id:ps-source-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn-github").unwrap();
     app.wait_for("Sync error · Could not verify issue #102 — GitHub CLI command `gh api repos/acme/billing-api/issues/102` failed: HTTP 503").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("billing-api · GitHub · acme/billing-api")
@@ -6819,7 +6847,7 @@ fn retry_step_takes_a_failed_runs_work_queue_item_back_to_in_progress_until_the_
         .unwrap();
     app.press("id:ps-rule-save").unwrap();
     app.wait_for("has label agent-ready").unwrap();
-    app.press("id:ps-source-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn-github").unwrap();
     app.wait_for("Connected · 1 open issues · synced just now")
         .unwrap();
 

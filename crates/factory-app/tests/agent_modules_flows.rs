@@ -2593,7 +2593,7 @@ fn an_issue_source_that_cant_be_read_isnt_read_again_and_again() {
     let mut app = start_with_claude(temp.path().join("factory.db"));
     link_project(&mut app, "no-source", &repo_dir);
     app.press_key("mod+shift+,").unwrap();
-    app.wait_for_within("id:ps-source-unavailable", WAIT)
+    app.wait_for_within("id:ps-source-unavailable-github", WAIT)
         .unwrap();
 
     // The app comes to be idle: nothing keeps reading the page. A page read again and again
@@ -2602,7 +2602,11 @@ fn an_issue_source_that_cant_be_read_isnt_read_again_and_again() {
         panic!("the source's page is read again and again: {still}");
     }
     app.catch_up();
-    assert!(app.screen().matches("id:ps-source-unavailable").unwrap());
+    assert!(
+        app.screen()
+            .matches("id:ps-source-unavailable-github")
+            .unwrap()
+    );
 }
 
 #[test]
@@ -6516,6 +6520,18 @@ fn sync_with_unavailable_board(disabled: bool) {
     );
     assert!(!queue.automatic_start_allowed(waiting));
     assert_eq!(db.list_all_workflow_runs().unwrap().len(), 1);
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for_within("id:ps-source-status-local-board", WAIT)
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:ps-source-status-test-issues")
+            .unwrap()
+    );
+    if disabled {
+        app.wait_for_within("id:ps-source-unavailable-local-board", WAIT)
+            .unwrap();
+    }
 }
 
 #[test]

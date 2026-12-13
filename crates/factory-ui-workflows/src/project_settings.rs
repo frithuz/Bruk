@@ -447,73 +447,132 @@ fn radio_circle(selected: bool, disabled: bool) -> View {
     }
 }
 
-/// A module source's settings, drawn from its schema, and its status with *Test & Sync*.
+/// Keep all connections visible while the picker selects which settings to edit.
 fn module_source_details(form: SettingsFormState) -> impl IntoElement {
-    store::ensure_issue_source_page();
-    let page = store::issue_source_page();
     let settings = store::active_project_settings();
-    let unavailable = settings
-        .issue_source()
-        .as_ref()
-        .and_then(store::issue_source_unavailable);
     let mut details = view().gap(px(12.0));
-    if let Some(why) = unavailable.clone() {
-        details = details.child(
-            text(why)
-                .test_id("ps-source-unavailable")
-                .text_size(px(12.5))
-                .text_color(palette::warning_text()),
-        );
-    } else {
-        if let Some(schema) = page.schema.clone() {
-            details = details.child(
-                SettingsForm::new("ps-source-setting", schema, page.values.clone(), form)
-                    .problems(page.problems.clone())
-                    .secret_choices(store::pickable_secrets())
-                    .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
-                    .on_change(store::set_issue_source_setting)
-                    .render(),
-            );
-        } else if page.loading {
-            details = details.child(
-                text("Loading the source\u{2019}s settings\u{2026}")
-                    .text_size(px(12.5))
-                    .text_color(palette::text_muted()),
-            );
-        }
-        // Test & Sync waits for the settings the source needs; Demo Mode's samples have none.
-        let complete = !page.loading
+    for (index, source) in settings.sources.iter().enumerate() {
+        let module = &source.module_source_id;
+        store::ensure_issue_source_page(module);
+        let page = store::issue_source_page(module);
+        let unavailable = store::issue_source_unavailable(&IssueSourceKind::Module(module.clone()));
+        let complete = unavailable.is_none()
+            && !page.loading
+            && page.error.is_none()
             && page
                 .schema
                 .as_ref()
                 .is_none_or(|schema| schema.check_values(&page.values).is_empty());
-        details = details.child(source_status_card(complete));
-    }
-    if let Some(error) = page.error.clone()
-        && unavailable.is_none()
-    {
-        details = details.child(
-            text(error)
-                .test_id("ps-source-error")
-                .text_size(px(12.5))
-                .text_color(palette::destructive_text()),
+        if index == 0 && unavailable.is_none() {
+            if let Some(schema) = page.schema.clone() {
+                let module = module.clone();
+                details = details.child(
+                    SettingsForm::new("ps-source-setting", schema, page.values.clone(), form)
+                        .problems(page.problems.clone())
+                        .secret_choices(store::pickable_secrets())
+                        .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
+                        .on_change(move |field, value| {
+                            store::set_issue_source_setting(&module, field, value)
+                        })
+                        .render(),
+                );
+            } else if page.loading {
+                details = details.child(
+                    text("Loading the source’s settings…")
+                        .text_size(px(12.5))
+                        .text_color(palette::text_muted()),
+                );
+            }
+        }
+        let name = store::issue_source(module).map_or_else(
+            || match module.as_str() {
+                factory_types::GITHUB_ISSUE_SOURCE => "GitHub".to_owned(),
+                factory_types::ITS_A_PLAN_ISSUE_SOURCE => "It's a Plan".to_owned(),
+                _ => module.clone(),
+            },
+            |info| info.descriptor.name,
         );
+        // Only show known public identifiers. Other fields may refer to credentials.
+        let connection = match module.as_str() {
+            factory_types::GITHUB_ISSUE_SOURCE => page
+                .values
+                .get("repository")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    page.schema
+                        .is_none()
+                        .then_some(settings.github_repo.as_str())
+                }),
+            factory_types::ITS_A_PLAN_ISSUE_SOURCE => {
+                page.values.get("project").and_then(|v| v.as_str())
+            }
+            _ => None,
+        };
+        let title = match connection.filter(|value| !value.is_empty()) {
+            Some(value) => format!("{name} · {value}"),
+            None => name,
+        };
+        details = details.child(source_status_card(source, title, complete));
+        if let Some(why) = unavailable {
+            details = details.child(
+                text(why)
+                    .test_id(&format!("ps-source-unavailable-{}", source.id.as_str()))
+                    .text_size(px(12.5))
+                    .text_color(palette::warning_text()),
+            );
+        } else if let Some(error) = page.error {
+            details = details.child(
+                text(error)
+                    .test_id(&format!("ps-source-error-{}", source.id.as_str()))
+                    .text_size(px(12.5))
+                    .text_color(palette::destructive_text()),
+            );
+        }
     }
     details
 }
 
-/// The source's status, and *Test & Sync* once its settings are complete.
-fn source_status_card(complete: bool) -> impl IntoElement {
-    let settings = store::active_project_settings();
-    let status_text = settings.source_status_text();
-    let status_ok = status_text.starts_with("Connected");
-    let status_err = status_text.starts_with("Sync error");
-    let source_id = settings.sources.first().map(|source| source.id.clone());
-    let syncing = source_id
-        .as_ref()
-        .is_some_and(store::project_issue_source_syncing);
-
+fn source_status_card(
+    source: &factory_config::ProjectSource,
+    title: String,
+    complete: bool,
+) -> impl IntoElement {
+    let now = factory_github::github::current_unix_seconds();
+    let status_text = source.settings.status_text_at(now);
+    let status_ok = source.settings.connected;
+    let status_err = source.settings.last_error.is_some();
+    let source_id = source.id.clone();
+    let syncing = store::project_issue_source_syncing(&source_id);
+    let action = if syncing { "Syncing…" } else { "Test & Sync" };
+    let mut summary = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(4.0))
+        .child(
+            text(title.clone())
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(13.0)),
+        )
+        .child(
+            text(status_text)
+                .text_size(px(12.5))
+                .text_color(if status_ok {
+                    palette::success_text()
+                } else if status_err {
+                    palette::destructive_text()
+                } else {
+                    palette::warning_text()
+                }),
+        );
+    if !status_ok {
+        summary = summary.child(
+            text(source.settings.sync_summary_at(now))
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        );
+    }
     view()
+        .test_id(&format!("ps-source-status-{}", source_id.as_str()))
         .rounded(px(10.0))
         .border_1()
         .border_color(palette::border_color())
@@ -524,50 +583,13 @@ fn source_status_card(complete: bool) -> impl IntoElement {
         .gap(px(12.0))
         .px(px(16.0))
         .py(px(11.0))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(form_row_label("Status"))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(when(
-                            move || status_ok,
-                            || icons::check(palette::success_text()),
-                        ))
-                        .child(
-                            text(status_text)
-                                .flex_1()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if status_ok {
-                                    palette::success_text()
-                                } else if status_err {
-                                    palette::destructive_text()
-                                } else {
-                                    palette::warning_text()
-                                }),
-                        ),
-                ),
-        )
+        .child(summary)
         .child(
             button()
-                .test_id("ps-source-sync-btn")
-                .accessibility_label(if syncing { "Syncing…" } else { "Test & Sync" })
-                .disabled(syncing || !complete || source_id.is_none())
-                .on_press(move || {
-                    if let Some(id) = &source_id {
-                        store::test_and_sync_project_issue_source(id);
-                    }
-                })
+                .test_id(&format!("ps-source-sync-btn-{}", source_id.as_str()))
+                .accessibility_label(format!("{action} {title}"))
+                .disabled(syncing || !complete)
+                .on_press(move || store::test_and_sync_project_issue_source(&source_id))
                 .px(px(12.0))
                 .py(px(5.5))
                 .rounded(px(7.0))
@@ -578,7 +600,7 @@ fn source_status_card(complete: bool) -> impl IntoElement {
                 .active(|s| s.opacity(0.8))
                 .disabled_style(|s| s.opacity(0.45))
                 .child(
-                    text(if syncing { "Syncing…" } else { "Test & Sync" })
+                    text(action)
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::text_primary()),

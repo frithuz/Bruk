@@ -117,17 +117,25 @@ impl SourceSettings {
         } else if !self.connected {
             "Ready to verify · press Test & Sync".to_owned()
         } else {
-            let synced = match self.last_synced_at {
-                Some(ts) => format_synced_relative(ts, now),
-                None => self.last_synced_label.clone(),
-            };
-            let count = self
-                .open_counts
-                .get(&WorkKind::Issue)
-                .copied()
-                .unwrap_or_default();
-            format!("Connected · {count} open issues · {synced}")
+            format!("Connected · {}", self.sync_summary_at(now))
         }
+    }
+
+    /// Last successful counts remain useful when a later attempt fails.
+    pub fn sync_summary_at(&self, now: i64) -> String {
+        let mut parts = Vec::new();
+        for (kind, count) in &self.open_counts {
+            let label = match kind {
+                WorkKind::Issue => "issues",
+                WorkKind::PullRequest => "pull requests",
+            };
+            parts.push(format!("{count} open {label}"));
+        }
+        parts.push(match self.last_synced_at {
+            Some(ts) => format_synced_relative(ts, now),
+            None => self.last_synced_label.clone(),
+        });
+        parts.join(" · ")
     }
 }
 
@@ -245,6 +253,21 @@ impl ProjectSources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_summary_keeps_each_last_known_count_after_an_error() {
+        let mut settings = SourceSettings::default();
+        settings.apply_verification_success(100);
+        assert_eq!(settings.status_text_at(110), "Connected · synced just now");
+        settings.apply_sync_success(WorkKind::Issue, 3, 110);
+        settings.apply_sync_success(WorkKind::PullRequest, 2, 120);
+        settings.apply_sync_error("Offline");
+        assert_eq!(settings.status_text_at(130), "Sync error · Offline");
+        assert_eq!(
+            settings.sync_summary_at(130),
+            "3 open issues · 2 open pull requests · synced just now"
+        );
+    }
 
     #[test]
     fn completion_choices_survive_reload_per_source_and_kind() {
