@@ -97,7 +97,10 @@ pub(crate) fn sweep_old_run_folders_async() {
                 let db = db.lock().ok()?;
                 Some((
                     db.list_workflow_run_summaries().ok()?,
-                    db.unfinished_workflow_runs().ok()?,
+                    // Include a sealed checkpoint until the run view has
+                    // also been reconciled, even if discovery could not
+                    // decode it on this launch.
+                    db.workflow_journal_candidates().ok()?,
                 ))
             }) else {
                 log::warn!(target: "bruk::workflow", "workflow.run_dirs.retained recovery_state_unavailable");

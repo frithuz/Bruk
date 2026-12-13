@@ -263,14 +263,8 @@ fn retries_are_new_attempts_and_corruption_cannot_turn_uncertainty_into_permissi
     );
 }
 
-#[test]
-fn initial_view_and_first_event_are_in_the_same_transaction_as_the_definition() {
-    let db = ProjectDatabase::open_in_memory().unwrap();
-    let project = db
-        .register_project("api", "/work/api", "main", "")
-        .unwrap()
-        .id;
-    let run = PersistedWorkflowRun {
+fn initial_run(project: ProjectId) -> PersistedWorkflowRun {
+    PersistedWorkflowRun {
         id: "run".into(),
         project_id: project,
         project_name: "api".into(),
@@ -288,7 +282,17 @@ fn initial_view_and_first_event_are_in_the_same_transaction_as_the_definition() 
         view: factory_workflows::WorkflowRunViewData::empty("api", "Review"),
         started_at: 300,
         finished_at: None,
-    };
+    }
+}
+
+#[test]
+fn initial_view_and_first_event_are_in_the_same_transaction_as_the_definition() {
+    let db = ProjectDatabase::open_in_memory().unwrap();
+    let project = db
+        .register_project("api", "/work/api", "main", "")
+        .unwrap()
+        .id;
+    let run = initial_run(project);
     let store = JournalStore::new(Arc::new(Mutex::new(db)), project).with_initial(run);
     let session = launch();
     let start = || Journal::start(&session, &HostState::default(), &store, &events("started"));
@@ -323,4 +327,56 @@ fn initial_view_and_first_event_are_in_the_same_transaction_as_the_definition() 
     assert!(db.workflow_journal(project, "run").unwrap().is_some());
     db.delete_project(project).unwrap();
     assert!(db.unfinished_workflow_runs().unwrap().is_empty());
+}
+
+#[test]
+fn sealed_checkpoints_retain_the_workspace_until_the_view_is_reconciled() {
+    use factory_workflows::RunExecutionState as State;
+    let db = ProjectDatabase::open_in_memory().unwrap();
+    let project = db
+        .register_project("api", "/work/api", "main", "")
+        .unwrap()
+        .id;
+    let store =
+        JournalStore::new(Arc::new(Mutex::new(db)), project).with_initial(initial_run(project));
+    let mut journal =
+        Journal::start(&launch(), &HostState::default(), &store, &events("started")).unwrap();
+    journal
+        .stop_interrupted(&store, &events("stopped"))
+        .unwrap();
+    let db = store.db.lock().unwrap();
+    let candidate = [(project, "run".to_string())];
+    assert_eq!(db.workflow_journal_candidates().unwrap(), candidate);
+    assert!(db.unfinished_workflow_runs().unwrap().is_empty());
+
+    let mut view = initial_run(project);
+    view.status = State::Interrupted;
+    db.save_workflow_run(&view).unwrap();
+    let mut stop = view.clone();
+    stop.status = State::Stopped;
+    let attempt = |revision| db.stop_unreadable_run(&stop, revision, &events("manual stop")[0]);
+    let revision = journal.revision();
+    assert!(
+        attempt(revision).is_err(),
+        "a readable terminal result must win"
+    );
+    db.conn
+        .execute_batch("UPDATE workflow_journals SET state_json='broken'")
+        .unwrap();
+    assert_eq!(db.workflow_journal_candidates().unwrap(), candidate);
+    assert!(attempt(revision - 1).is_err());
+
+    // A concurrent reconciliation can change the view alone.
+    for state in [State::Succeeded, State::Failed, State::Stopped] {
+        view.status = state;
+        db.save_workflow_run(&view).unwrap();
+        assert!(attempt(revision).is_err());
+        assert!(db.workflow_journal_candidates().unwrap().is_empty());
+    }
+    view.status = State::Interrupted;
+    db.save_workflow_run(&view).unwrap();
+    attempt(revision).unwrap();
+    assert!(attempt(revision).is_err());
+    assert!(db.workflow_journal_candidates().unwrap().is_empty());
+    assert_eq!(db.list_run_events("run").unwrap().len(), 3);
 }

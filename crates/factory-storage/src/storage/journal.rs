@@ -175,12 +175,30 @@ impl ProjectDatabase {
         revision: u64,
         event: &str,
     ) -> Result<(), StorageError> {
+        use factory_workflows::RunExecutionState as State;
         self.in_transaction(|| {
-            if saved.status != factory_workflows::RunExecutionState::Stopped
+            // A crash can leave the index sealed while the run view still
+            // says running. Discovery marks an unreadable run interrupted.
+            // Refuse to overwrite a readable terminal result, or a view
+            // that another instance has since reconciled.
+            let unreadable = match self.workflow_journal(saved.project_id, &saved.id) {
+                Err(StorageError::Journal(_)) => true,
+                Err(err) => return Err(err),
+                Ok(_) => false,
+            };
+            if saved.status != State::Stopped
                 || self.conn.execute(
                     "UPDATE workflow_journals SET revision=revision+1,terminal=1
-                 WHERE run_id=?1 AND project_id=?2 AND revision=?3 AND terminal=0",
-                    params![saved.id, saved.project_id as i64, revision as i64],
+                     WHERE run_id=?1 AND project_id=?2 AND revision=?3 AND (terminal=0 OR ?4)
+                       AND EXISTS (SELECT 1 FROM workflow_runs
+                                   WHERE id=?1 AND project_id=?2 AND status=?5)",
+                    params![
+                        saved.id,
+                        saved.project_id as i64,
+                        revision as i64,
+                        unreadable,
+                        serde_json::to_string(&State::Interrupted)?
+                    ],
                 )? != 1
             {
                 return Err(StorageError::Journal(
