@@ -21,9 +21,65 @@ pub use paths::invocation_paths;
 
 /// Check MachineJSON structure and targets without running or binding code.
 pub fn validate(json: &Value) -> Result<(), String> {
+    check_durations(json, "$")?;
     Runtime::<Value, Value>::references(json)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+// 8.0.1 probes "ms" and "s" by slicing at byte offsets. Check just
+// the strings the loader may parse as durations, never user payloads.
+fn check_durations(state: &Value, path: &str) -> Result<(), String> {
+    fn check(text: &str, path: &str) -> Result<(), String> {
+        let text = text.trim();
+        for width in [2, 1] {
+            if !text.is_char_boundary(text.len().saturating_sub(width)) {
+                return Err(format!(
+                    "Expected a duration or delay name with an ASCII suffix at {path}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    if path == "$"
+        && let Some(delays) = state["delays"].as_object()
+    {
+        for (key, item) in delays {
+            if let Some(text) = item.get("duration").unwrap_or(item).as_str() {
+                check(text, &format!("$.delays.{key}"))?;
+            }
+        }
+    }
+    if let Some(after) = state["after"].as_object() {
+        for key in after.keys() {
+            check(key, &format!("{path}.after.{key}"))?;
+        }
+    }
+    if let Some(text) = state["timeout"].as_str() {
+        check(text, &format!("{path}.timeout"))?;
+    }
+    if let Some(invoke) = state.get("invoke") {
+        let items = invoke
+            .as_array()
+            .map_or(std::slice::from_ref(invoke), Vec::as_slice);
+        for (i, item) in items.iter().enumerate() {
+            if let Some(text) = item["timeout"].as_str() {
+                let at = if invoke.is_array() {
+                    format!("{path}.invoke[{i}]")
+                } else {
+                    format!("{path}.invoke")
+                };
+                check(text, &format!("{at}.timeout"))?;
+            }
+        }
+    }
+    if let Some(states) = state["states"].as_object() {
+        for (name, child) in states {
+            check_durations(child, &format!("{path}.states.{name}"))?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -34,6 +90,7 @@ pub struct Machine {
 
 impl Machine {
     pub fn compile(chart: &Value, bindings: &Bindings) -> Result<Self, String> {
+        check_durations(chart, "$")?;
         // A macrostep is otherwise unbounded. Preserve smaller authored limits.
         const MAX_ITERATIONS: u64 = 1_000;
         let mut chart = chart.clone();

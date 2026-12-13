@@ -214,3 +214,33 @@ fn every_invocation_has_one_id_independent_of_state_ids_or_array_positions() {
     );
     assert!(invocation_paths(&json!({"id":"state","invoke":{"src":"work"}})).is_err());
 }
+
+#[test]
+fn malformed_multibyte_delays_are_diagnostics_and_literal_text_survives() {
+    for (field, chart) in [
+        ("$.after.⏱", json!({"after":{"⏱":{"target":"a"}}})),
+        (
+            "$.delays.wait",
+            json!({"delays":{"wait":{"duration":"éx"}}}),
+        ),
+        (
+            "$.states.a.timeout",
+            json!({"states":{"a":{"timeout":"1秒"}}}),
+        ),
+        (
+            "$.invoke[0].timeout",
+            json!({"invoke":[{"id":"a","timeout":"1秒"}]}),
+        ),
+    ] {
+        assert!(validate(&chart).unwrap_err().contains(field));
+        assert!(
+            Machine::compile(&chart, &Bindings::default())
+                .err()
+                .unwrap()
+                .contains(field)
+        );
+    }
+    let chart = json!({"context":{"timeout":"1秒","after":{"⏱":"待つ"}}});
+    validate(&chart).unwrap();
+    Machine::compile(&chart, &Bindings::default()).unwrap();
+}
