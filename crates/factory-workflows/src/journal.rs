@@ -273,10 +273,27 @@ impl Journal {
         Ok(format!("{:x}", Sha256::digest(data)))
     }
 
-    fn save(mut self, store: &dyn Store, events: &[String]) -> Result<Self, String> {
+    /// Produce the next revision for storage alongside the held run record.
+    /// Taking an answer does not release the hold or re-enter the machine.
+    pub fn answering(&self, key: &str, answer: &crate::GateAnswer) -> Result<Self, String> {
+        self.verify()?;
+        if self.phase != Phase::Held {
+            return Err("This run is no longer held".into());
+        }
+        let mut next = self.clone();
+        next.checkpoint.keep_gate_answer(key, answer)?;
+        next.seal()
+    }
+
+    fn seal(mut self) -> Result<Self, String> {
         self.revision = self.revision.checked_add(1).ok_or("Invalid run revision")?;
         self.checksum = self.digest()?;
-        store.commit(&self, events)?;
         Ok(self)
+    }
+
+    fn save(self, store: &dyn Store, events: &[String]) -> Result<Self, String> {
+        let next = self.seal()?;
+        store.commit(&next, events)?;
+        Ok(next)
     }
 }

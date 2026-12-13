@@ -162,6 +162,35 @@ impl Checkpoint {
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
+    pub(crate) fn keep_gate_answer(
+        &mut self,
+        key: &str,
+        answer: &GateAnswer,
+    ) -> Result<(), String> {
+        let visit = self
+            .state
+            .snapshot
+            .history()
+            .iter()
+            .find(|v| v.ended_ms.is_none() && v.work.gate_id().as_deref() == Some(key))
+            .ok_or("This gate is no longer pending")?;
+        if self.host.gate_answers.contains_key(key)
+            || self
+                .host
+                .buffered
+                .iter()
+                .any(|(id, _)| id == &visit.work.id)
+        {
+            return Err("This gate has already been answered".into());
+        }
+        visit.work.answer_gate(key, answer, &[])?;
+        self.host
+            .gate_answers
+            .insert(key.to_owned(), answer.clone());
+        self.checksum = self.digest()?;
+        Ok(())
+    }
+
     pub fn verify(&self) -> Result<(), String> {
         if self.format != FORMAT || self.runtime != RUNTIME {
             return Err("Unsupported workflow checkpoint or runtime format".into());

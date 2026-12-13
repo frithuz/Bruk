@@ -15,6 +15,7 @@ use factory_module_api::{
         Field, FieldKind, FieldProblem, Notice, NoticeTone, SettingsMap, SettingsSchema,
         SettingsSection,
     },
+    verification::{Evidence, OperationId, OperationVerifier, Verification},
 };
 use serde_json::json;
 
@@ -28,6 +29,7 @@ struct Seen {
     projects: Vec<IssueProject>,
     filters: Vec<Vec<IssueFilterClause>>,
     calls: Vec<String>,
+    receipts: Vec<Evidence>,
     /// The project each time the settings page was drawn.
     pages: Vec<IssueProject>,
 }
@@ -59,6 +61,23 @@ fn pull_request(number: u32) -> Issue {
             format!("refs/pull/{number}/head"),
         ),
     )
+}
+
+impl OperationVerifier for Tracker {
+    fn lookup(
+        &self,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Result<Option<Evidence>, ModuleError> {
+        if cancel.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        Ok(lock(&self.seen)
+            .receipts
+            .iter()
+            .find(|r| r.operation_id == id)
+            .cloned())
+    }
 }
 
 impl IssueSourceProvider for Tracker {
@@ -227,6 +246,27 @@ impl IssueSourceProvider for Tracker {
                 "https://tracker.example/1",
             ))),
         }
+    }
+
+    fn comment_verifier(&self) -> Option<&dyn OperationVerifier> {
+        Some(self)
+    }
+
+    fn comment_for_operation(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        target: WorkTarget,
+        body: &str,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        self.comment_on_issue(ctx, project, target, body, cancel)?;
+        let result = json!({"output":"posted","exit_code":0,"status":"completed"});
+        lock(&self.seen)
+            .receipts
+            .push(Evidence::new(id, Verification::Completed(result)));
+        Err(ModuleError::denied("lost acknowledgement"))
     }
 
     fn comment_on_issue(
@@ -913,4 +953,32 @@ fn reads_and_writes_reject_out_of_range_numbers_before_calling_the_provider() {
         }
     }
     assert!(lock(&module.tracker().seen).calls.is_empty());
+}
+
+#[test]
+fn comment_receipts_survive_lost_acknowledgements_without_reposting_or_text_search() {
+    let module = Arc::new(TrackerModule::new("acme.tracker", "tracker"));
+    let tracker = module.tracker();
+    let (_home, host) = host(Arc::new(MemorySettings::new()), vec![module]);
+    let cancel = CancelToken::new();
+    let target = WorkTarget::issue(1);
+    let project = project(7);
+    host.save_issue_source_settings("tracker", &project, &map(json!({"board":"acme/board"})))
+        .unwrap();
+    let id = OperationId::from_digest([8; 32]);
+    assert!(
+        host.comment_for_operation("tracker", &project, target, "Done", id, &cancel)
+            .is_err()
+    );
+    assert!(
+        host.verify_comment("tracker", OperationId::from_digest([9; 32]), &cancel)
+            .is_none()
+    );
+    let receipt = host.verify_comment("tracker", id, &cancel).unwrap();
+    assert_eq!(receipt.operation_id, id);
+    assert!(matches!(receipt.outcome,Verification::Completed(ref v) if v["output"]=="posted"));
+    assert_eq!(host.verify_comment("tracker", id, &cancel), Some(receipt));
+    cancel.cancel();
+    assert!(host.verify_comment("tracker", id, &cancel).is_none());
+    assert_eq!(lock(&tracker.seen).calls, ["comment issue#1: Done"]);
 }

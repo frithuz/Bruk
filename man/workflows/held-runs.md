@@ -307,3 +307,20 @@ agents: the Workflows page marks it **Off**, Run… and Start Now are unavailabl
 switched off, and its issues wait in Ready for agents as **Off**, starting by themselves once it's
 switched back on if both the project and intake allow automatic starts.
 Runs already in progress continue.
+
+## Checking interrupted work
+
+A run interrupted during an action may have lost the reply even though the action took effect.
+**Recover Run** checks what happened without repeating the action. **Continue** delivers confirmed
+results to the workflow. A pending approval still waits for your answer. A saved answer belongs
+to that particular visit to the gate. A finished composite keeps its declared outputs.
+
+A module can confirm an operation if its provider keeps a receipt for the exact request and
+returns the complete original result or error. It can also confirm that the request never ran.
+The current GitHub and It's a Plan comment connections cannot look up an original request this
+way. A similar comment, a missing search result or a matching issue status leaves the outcome
+uncertain. The same applies to labels, shell commands, agents and Git operations such as merges.
+Checking the current files cannot establish which changes an interrupted action made.
+
+For an uncertain action, you can stop the run or explicitly retry that action. Retrying can repeat
+an external effect, such as posting a second comment.

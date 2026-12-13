@@ -940,33 +940,38 @@ pub(crate) fn keep_held_gate_answer(gate_id: &str, decision: &GateDecision) -> b
     let Some(answer) = decision.answer() else {
         return false;
     };
-    let mut kept = None;
-    held_runs().update(|held| {
-        let Some(run) = held
+    let candidate = held_runs().with_untracked(|held| {
+        let run = held
             .runs
-            .values_mut()
-            .find(|run| is_gate_of(gate_id, &run.saved.id))
-        else {
-            return;
-        };
-        let Some(resume) = run.record.resume.as_mut() else {
-            return;
-        };
-        resume.gate_answers.insert(gate_id.to_owned(), answer);
-        kept = Some((run.saved.id.clone(), run.record.clone()));
+            .values()
+            .find(|run| is_gate_of(gate_id, &run.saved.id))?;
+        let mut record = run.record.clone();
+        let resume = record.resume.as_mut()?;
+        if resume
+            .gate_answers
+            .insert(gate_id.to_owned(), answer)
+            .is_some()
+        {
+            return None;
+        }
+        Some((run.saved.project_id, run.saved.id.clone(), record))
     });
-    let Some((run_id, record)) = kept else {
+    let Some((project, run_id, record)) = candidate else {
         return false;
     };
-    core().with_untracked(|core| {
-        if let Some(db) = core.db.as_ref()
-            && let Ok(db) = db.lock()
-            && let Err(err) = db.save_workflow_run_hold(&run_id, Some(&record))
-        {
-            log::error!(
-                target: "bruk::storage",
-                "db.save_workflow_run_hold_failed run_id={run_id} err={err}"
-            );
+    let db = core().with_untracked(|core| core.db.clone());
+    if let Some(db) = db {
+        let Ok(db) = db.lock() else { return false };
+        if let Err(err) = db.save_held_gate_answer(project, &run_id, gate_id, &record) {
+            log::error!(target:"bruk::storage","db.save_held_gate_answer_failed run_id={run_id} err={err}");
+            return false;
+        }
+    } else if gate_id.contains(":gate:") {
+        return false;
+    }
+    held_runs().update(|held| {
+        if let Some(run) = held.runs.get_mut(&run_id) {
+            run.record = record;
         }
     });
     log::info!(

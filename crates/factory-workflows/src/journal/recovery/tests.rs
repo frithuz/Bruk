@@ -249,3 +249,147 @@ fn proven_unexecuted_requests_may_be_dispatched_once_after_a_separate_continue()
     assert_eq!(send().unwrap(), id);
     assert!(send().is_err());
 }
+
+#[test]
+fn an_answered_gate_finishes_the_child_once_and_an_open_gate_stays_open() {
+    let defs = DefinitionBundle::new()
+        .with_workflow(
+            "recover",
+            r#"
+id: recover
+initial: begin
+states:
+  begin:
+    invoke:
+      id: child
+      src: composite/decision
+      onDone: {target: report}
+  report:
+    invoke:
+      id: ask
+      src: bruk.gate
+      input: {prompt: "{{ steps.child.choice }}"}
+"#,
+        )
+        .with_composite(
+            "decision",
+            r#"
+id: decision
+meta: {bruk: {outputs: {choice: {type: string}}}}
+initial: choose
+states:
+  choose:
+    invoke: {id: review, src: bruk.gate, onDone: {target: done}}
+  done: {type: final}
+output: {choice: "{{ steps.review.choice }}", private: hidden}
+"#,
+        );
+    let live = Registry::default();
+    let catalog = Catalog::load(None, &defs, &[], live.clone());
+    let session = Session::start(
+        catalog.freeze("recover").unwrap(),
+        &catalog.registry,
+        "r",
+        json!({}),
+        0,
+    )
+    .unwrap();
+    let store = Storage::default();
+    let mut host = HostState::default();
+    let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    let job = &session.execution.pending()[0];
+    journal
+        .dispatch(
+            &session,
+            &host,
+            &job.id,
+            Destination::local(job).unwrap(),
+            &store,
+            &[],
+        )
+        .unwrap();
+    host.gate_answers.insert(
+        job.gate_id().unwrap(),
+        crate::GateAnswer::RequestChanges { note: None },
+    );
+    journal
+        .commit(&session, &host, Phase::Running, &store, &[])
+        .unwrap();
+    let access = Access::default();
+    let mut journal = store.reload();
+    journal.recover(&live, &access, &store).unwrap();
+    let session = journal.continue_run(&live, &access, &store).unwrap();
+    assert_eq!(
+        session.execution.context()["steps"]["child"],
+        json!({"choice":"request_changes"})
+    );
+    let job = &session.execution.pending()[0];
+    assert_eq!(job.input["prompt"], "request_changes");
+    journal
+        .dispatch(
+            &session,
+            &host,
+            &job.id,
+            Destination::local(job).unwrap(),
+            &store,
+            &[],
+        )
+        .unwrap();
+    let mut journal = store.reload();
+    journal.recover(&live, &access, &store).unwrap();
+    let next = journal.continue_run(&live, &access, &store).unwrap();
+    assert_eq!(next.execution.pending(), session.execution.pending());
+    assert_eq!(next.execution.history(), session.execution.history());
+    assert_eq!(access.calls.get(), 0);
+}
+
+#[test]
+fn local_observations_cannot_prove_what_a_shell_merge_or_partial_status_update_did() {
+    for action in [
+        "src: bruk.shell, input: {command: 'true'}",
+        "src: bruk.merge, input: {lanes: [one]}",
+        "src: bruk.status, input: {status: done, add_labels: [approved]}",
+        "src: bruk.agent, input: {prompt: review}",
+    ] {
+        let (_, store, mut journal) = start(&format!(
+            "id: recover\ninitial: work\nstates:\n  work:\n    invoke: {{id: post, {action}}}"
+        ));
+        let access = Access::default();
+        let live = Registry::default();
+        journal.recover(&live, &access, &store).unwrap();
+        assert!(journal.issued[0].uncertain());
+        assert_eq!(access.calls.get(), 0);
+        assert!(journal.continue_run(&live, &access, &store).is_err());
+    }
+}
+
+#[test]
+fn held_gate_answers_freeze_the_occurrence_without_dispatch_or_transition() {
+    let (session, store, mut journal) = start(
+        "id: recover\ninitial: review\nstates: {review: {invoke: {id: ask, src: bruk.gate}}}",
+    );
+    let gate = &session.execution.pending()[0];
+    let key = gate.gate_id().unwrap();
+    let answer = crate::GateAnswer::Approve { note: None };
+    assert!(journal.answering(&key, &answer).is_err());
+    journal.undispatched(&gate.id);
+    journal
+        .commit(&session, &HostState::default(), Phase::Held, &store, &[])
+        .unwrap();
+    assert!(journal.answering("other", &answer).is_err());
+    let next = journal.answering(&key, &answer).unwrap();
+    store.commit(&next, &[]).unwrap();
+    let saved = store.reload();
+    assert_eq!(saved.phase(), Phase::Held);
+    assert_eq!(saved.checkpoint.host().gate_answers[&key], answer);
+    assert!(saved.answering(&key, &answer).is_err());
+    assert_eq!(
+        saved
+            .checkpoint
+            .restore(&Registry::default())
+            .unwrap()
+            .execution
+            .pending(),
+        session.execution.pending()
+    );
+}

@@ -23,7 +23,8 @@ pub trait RecoveryAccess {
     fn history(
         &self,
         _host: &mut HostState,
-        _event: &Event,
+        _work: &Work,
+        _evidence: &Evidence,
         _emitted: &[Value],
     ) -> Result<Vec<String>, String> {
         Ok(vec![])
@@ -85,6 +86,24 @@ impl Journal {
                     let current = access.destination(work)?.bind(work)?;
                     request.correlation.accept(descriptor, &current, receipt)
                 }
+                // A gate has no external effect. An unanswered occurrence
+                // remains pending. A completed child is already in the saved
+                // visit history and never appears in the dispatch list.
+                VerificationMethod::Checkpoint if work.gate_id().is_some() => {
+                    let key = work.gate_id().ok_or("Invalid gate identity")?;
+                    let outcome = match self.checkpoint.host().gate_answers.get(&key) {
+                        Some(answer) => {
+                            let Event::Completed(_, output) =
+                                work.answer_gate(&key, answer, &[])?
+                            else {
+                                return Err("Invalid committed gate answer".into());
+                            };
+                            Verification::Completed(output)
+                        }
+                        None => Verification::NeverExecuted,
+                    };
+                    Evidence::new(id, outcome)
+                }
                 _ => Evidence::new(id, Verification::Unknown),
             };
             let mut next = self.clone();
@@ -141,9 +160,9 @@ impl Journal {
                     usage.cost_unreported |= report.total_tokens() > 0;
                 }
             }
-            if pending(&session, &id).is_ok() {
-                let emitted = session.apply(event.clone())?;
-                events.extend(access.history(&mut host, &event, &emitted)?);
+            if let Ok(work) = pending(&session, &id).cloned() {
+                let emitted = session.apply(event)?;
+                events.extend(access.history(&mut host, &work, evidence, &emitted)?);
             }
         }
         access.authorize(&session, &host)?;

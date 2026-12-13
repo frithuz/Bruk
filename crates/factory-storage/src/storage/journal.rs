@@ -4,7 +4,10 @@
 
 use super::{PersistedWorkflowRun, ProjectDatabase, ProjectId, StorageError};
 use factory_types::current_unix_millis;
-use factory_workflows::journal::{Journal, Store};
+use factory_workflows::{
+    journal::{Journal, Store},
+    run_hold::HeldRunRecord,
+};
 use rusqlite::{OptionalExtension, params};
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +45,7 @@ impl Store for JournalStore {
             .write_journal(
                 self.project_id,
                 self.initial.as_deref(),
+                None,
                 journal,
                 &data,
                 events,
@@ -70,6 +74,7 @@ impl ProjectDatabase {
         &self,
         project: ProjectId,
         initial: Option<&PersistedWorkflowRun>,
+        hold: Option<&HeldRunRecord>,
         journal: &Journal,
         data: &str,
         events: &[String],
@@ -101,8 +106,44 @@ impl ProjectDatabase {
                 }
                 self.save_workflow_run(run)?;
             }
+            if let Some(hold) = hold {
+                self.save_workflow_run_hold(id,Some(hold))?;
+            }
             self.insert_run_events(id, project, current_unix_millis(), events)
         })
+    }
+
+    /// Commit the accepted occurrence and the held run together. Do not
+    /// replace a previous answer, release the hold or advance any state.
+    pub fn save_held_gate_answer(
+        &self,
+        project: ProjectId,
+        id: &str,
+        gate: &str,
+        record: &HeldRunRecord,
+    ) -> Result<(), StorageError> {
+        let Some(journal) = self.workflow_journal(project, id)? else {
+            if gate.contains(":gate:") {
+                return Err(StorageError::Journal("Missing run checkpoint".into()));
+            }
+            return self.save_workflow_run_hold(id, Some(record));
+        };
+        let answer = record
+            .resume
+            .as_ref()
+            .and_then(|resume| resume.gate_answers.get(gate))
+            .ok_or_else(|| StorageError::Journal("Missing gate answer".into()))?;
+        let next = journal
+            .answering(gate, answer)
+            .map_err(StorageError::Journal)?;
+        self.write_journal(
+            project,
+            None,
+            Some(record),
+            &next,
+            &serde_json::to_string(&next)?,
+            &[],
+        )
     }
 
     pub fn has_workflow_journal(&self, id: &str) -> Result<bool, StorageError> {
