@@ -104,3 +104,10 @@ in an agent's `skills` list.
 Call `validate_agent` with `{"fallback_id":"review","markdown":"---\nsandbox: read_only\n---\nReview this change."}`.
 The fallback supplies a missing ID and defaults to `draft`. Check warnings for ignored keys
 and references that need project context.
+
+## Checking server configuration
+
+Call `validate_mcp_config` with
+`{"json":"{\"mcpServers\":{\"docs\":{\"command\":\"docs-server\"}}}","requested_servers":["docs"]}`.
+Pass names in `available_variables` to check references. Omit the list when you don't know
+which variables are set. Bruk reports fallback availability without showing values.

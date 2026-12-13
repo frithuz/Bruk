@@ -1587,7 +1587,9 @@ dependencies = [
 name = "factory-mcp"
 version = "0.0.0"
 dependencies = [
+ "factory-config",
  "factory-manual",
+ "factory-module-api",
  "factory-modules",
  "factory-types",
  "factory-workflow-runtime",

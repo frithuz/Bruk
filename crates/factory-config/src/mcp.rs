@@ -115,6 +115,11 @@ pub struct McpServerDef {
 }
 
 impl McpServerDef {
+    /// Whether the session preflight can use a fallback for this variable.
+    pub fn has_fallback(&self, var: &str) -> bool {
+        server_texts(self).iter().any(|text| reference_has_default(text, var))
+    }
+
     /// The `${VAR}` names this server needs from the agent's environment, in order.
     pub fn env_references(&self) -> Vec<String> {
         let mut out = Vec::new();

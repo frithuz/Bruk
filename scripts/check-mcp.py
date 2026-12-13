@@ -326,6 +326,26 @@ class Protocol(unittest.TestCase):
         self.assertTrue(check("---\nextends: project/base\n---")["warnings"])
         self.assertFalse(check("PRIVATE", fallback_id="../a")["valid"])
 
+    def test_validate_mcp_config(self):
+        def check(text, **args):
+            r = self.client.call("validate_mcp_config", json=text, **args)
+            self.assertNotIn("SENTINEL", json.dumps(r))
+            return r
+        data = {"local": {"command": "SENTINEL", "args": ["SENTINEL"], "env": {"KEY": "${TOKEN:-SENTINEL}"}},
+                "remote": {"url": "https://SENTINEL", "headers": {"Authorization": "SENTINEL"}}}
+        valid = check(json.dumps({"mcpServers": data}))
+        self.assertTrue(valid["valid"])
+        self.assertEqual(valid["variable_scope"], "unknown")
+        self.assertTrue(valid["servers"][0]["variables"][0]["fallback"])
+        data.update({"bruk__x": {"command": "SENTINEL"}, "off": {"url": "SENTINEL", "disabled": True},
+                     "broken": {"command": "SENTINEL", "url": "SENTINEL"}})
+        mixed = check(json.dumps({"mcpServers": data}), requested_servers=["off", "gone"], available_variables=[])
+        self.assertEqual(mixed["missing"], ["gone"])
+        self.assertTrue(any(s["reserved"] for s in mixed["servers"]))
+        self.assertFalse(mixed["valid"])
+        self.assertTrue(mixed["invalid"])
+        self.assertEqual(check("{SENTINEL")["line"], 1)
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())
