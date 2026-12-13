@@ -8,8 +8,10 @@ use factory_core::{
     secrets::{EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, Sharing},
     storage::TwoStoreSecrets,
 };
+use factory_github::WorkQueueStage;
 use factory_module_api::{
     ModuleId,
+    issues::IssueFilterClause,
     services::{HttpMethod, SettingsScope},
 };
 use factory_modules::{
@@ -25,6 +27,11 @@ use crate::{common::*, local_origin};
 
 const FINDINGS: &str = "The change to fix.txt looks good. No issues found.";
 
+enum Review {
+    Builtin,
+    Handoff,
+}
+
 struct Fixture {
     temp: TempDir,
     db_path: PathBuf,
@@ -33,12 +40,46 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(name: &str) -> Self {
+    fn new(name: &str, review: Review) -> Self {
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("bruk.db");
         let repo = temp.path().join(name);
         fs::create_dir(&repo).unwrap();
         fs::write(repo.join("README.md"), "Initial version\n").unwrap();
+        if let Review::Handoff = review {
+            let workflows = repo.join(".agents/bruk/workflows");
+            fs::create_dir_all(&workflows).unwrap();
+            fs::write(
+                workflows.join("review.yaml"),
+                r#"id: review
+name: Review and label
+inputs:
+  pr: {type: pull_request, required: true}
+steps:
+  - kind: shell_command
+    id: review
+    name: Check fix and hand off
+    env:
+      PR: "{{ inputs.pr.number }}"
+    command: grep -qx Fixed fix.txt && gh pr edit "$PR" --remove-label review --add-label reviewed
+"#,
+            )
+            .unwrap();
+            fs::write(
+                workflows.join("verify.yaml"),
+                r#"id: verify
+name: Verify reviewed PR
+inputs:
+  pr: {type: pull_request, required: true}
+steps:
+  - kind: shell_command
+    id: verify
+    name: Check the proposed commit
+    command: git show HEAD:fix.txt | grep -qx Fixed
+"#,
+            )
+            .unwrap();
+        }
         let git = local_origin(&repo);
         git(&["config", "user.name", "Test"]);
         git(&["config", "user.email", "test@example.com"]);
@@ -113,17 +154,40 @@ impl Fixture {
                 "itsaplan",
             ))
             .unwrap();
-        for (module, kind, workflow) in [
-            ("itsaplan", WorkKind::Issue, "Fix issue"),
-            ("github", WorkKind::PullRequest, "Review a pull request"),
-        ] {
+        let mut route = |module: &str, kind, label: Option<&str>, workflow: &str| {
             let id = ProjectSourceId::new(module);
             let source = settings.sources.settings_mut(&id).unwrap();
             source.add_working_label = false;
             source.apply_sync_success(kind, 0, factory_github::current_unix_seconds());
-            let mut intake = ProjectIntake::new(module, id, kind);
+            let mut intake = ProjectIntake::new(workflow, id, kind);
             intake.workflow_name = Some(workflow.into());
+            if let Some(label) = label {
+                intake.filters.push(IssueFilterClause::label(label));
+            }
             settings.intakes.add(intake).unwrap();
+        };
+        route("itsaplan", WorkKind::Issue, None, "Fix issue");
+        match review {
+            Review::Builtin => route(
+                "github",
+                WorkKind::PullRequest,
+                None,
+                "Review a pull request",
+            ),
+            Review::Handoff => {
+                route(
+                    "github",
+                    WorkKind::PullRequest,
+                    Some("review"),
+                    "Review and label",
+                );
+                route(
+                    "github",
+                    WorkKind::PullRequest,
+                    Some("reviewed"),
+                    "Verify reviewed PR",
+                );
+            }
         }
         db.save_project_settings(project.id, &settings).unwrap();
         let plan = Arc::new(FakePlan::default());
@@ -134,6 +198,17 @@ impl Fixture {
             secrets,
             plan,
         }
+    }
+
+    fn approve_fix(&self) -> String {
+        let mut app = self.start();
+        app.press("id:sidebar-inbox-btn").unwrap();
+        app.wait_for("Review gate").unwrap();
+        assert!(!self.temp.path().join("pull.json").exists());
+        app.press("id:inbox-approve-review").unwrap();
+        let fix_id = wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
+        app.wait_until_idle().unwrap();
+        fix_id
     }
 
     fn start(&self) -> App {
@@ -185,15 +260,20 @@ const GH: &str = r#"#!/bin/sh
 set -eu
 root=$(dirname "$0")/..
 echo "$*" >> "$root/gh.log"
+if test -f "$root/offline"; then echo "GitHub unavailable" >&2; exit 1; fi
 case "$*" in
   "pr list "*) if test -f "$root/pull.json"; then echo https://github.com/REPOSITORY/pull/48; fi ;;
   "pr create --head "*)
     sha=$(git --git-dir="$root/remote.git" rev-parse --verify "refs/heads/$4")
     git --git-dir="$root/remote.git" update-ref refs/pull/48/head "$sha"
-    printf '[{"number":48,"title":"Fix issue","state":"open","author_association":"MEMBER","user":{"login":"ada"},"base":{"ref":"main"},"head":{"ref":"%s","sha":"%s"}}]\n' "$4" "$sha" > "$root/pull.tmp"
+    printf '[{"number":48,"title":"Fix issue","state":"open","labels":[{"name":"review"}],"author_association":"MEMBER","user":{"login":"ada"},"base":{"ref":"main"},"head":{"ref":"%s","sha":"%s"}}]\n' "$4" "$sha" > "$root/pull.tmp"
     mv "$root/pull.tmp" "$root/pull.json"
     echo https://github.com/REPOSITORY/pull/48 ;;
-  api*state=closed*) echo '[]' ;;
+  "pr edit 48 --remove-label review --add-label reviewed")
+    sed 's/"name":"review"/"name":"reviewed"/' "$root/pull.json" > "$root/pull.tmp"
+    mv "$root/pull.tmp" "$root/pull.json" ;;
+  api*state=closed*)
+    if test -f "$root/merged.json"; then cat "$root/merged.json"; else echo '[]'; fi ;;
   api*repos/REPOSITORY/pulls*)
     if test -f "$root/pull.json"; then cat "$root/pull.json"; else echo '[]'; fi ;;
   "issue comment "*) printf '%s\n' "$*" >> "$root/comments" ;;
@@ -203,18 +283,11 @@ esac
 
 #[test]
 fn fix_plan_issue_then_review_the_pushed_pull_request_after_restart() {
-    let fixture = Fixture::new("auto-flow");
+    let fixture = Fixture::new("auto-flow", Review::Builtin);
     let root = fixture.temp.path();
     let pull = root.join("pull.json");
     let comments = root.join("comments");
-    let mut app = fixture.start();
-    app.press("id:sidebar-inbox-btn").unwrap();
-    app.wait_for("Review gate").unwrap();
-    assert!(!pull.exists());
-    app.press("id:inbox-approve-review").unwrap();
-    let fix_id = wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
-    app.wait_until_idle().unwrap();
-    drop(app);
+    let fix_id = fixture.approve_fix();
 
     let db = ProjectDatabase::open(&fixture.db_path).unwrap();
     let fix = db.get_workflow_run_by_id(&fix_id).unwrap().unwrap();
@@ -268,4 +341,76 @@ fn fix_plan_issue_then_review_the_pushed_pull_request_after_restart() {
     for request in &lock(&fixture.plan.requests)[before_review..] {
         assert_eq!(request.method, HttpMethod::Get, "{}", request.url);
     }
+}
+
+#[test]
+fn review_hands_off_by_label_and_only_the_trackers_finish_the_work() {
+    use WorkQueueStage::{Done, WorkedOn};
+    let fixture = Fixture::new("handoff", Review::Handoff);
+    let root = fixture.temp.path();
+    let db = ProjectDatabase::open(&fixture.db_path).unwrap();
+    let fix_id = fixture.approve_fix();
+
+    let fix = db.get_workflow_run_by_id(&fix_id).unwrap().unwrap();
+    let issue = WorkKey::new(ProjectSourceId::new("itsaplan"), WorkKind::Issue, 12);
+    let pr = WorkKey::new(ProjectSourceId::new("github"), WorkKind::PullRequest, 48);
+    assert_eq!(fix.work_key.as_ref(), Some(&issue));
+    let queue = || db.load_project_work_queue(fix.project_id).unwrap().unwrap();
+    assert_eq!(queue().work_item(&issue).unwrap().stage, WorkedOn);
+    let check = |plan_stage, pr_stage, number| {
+        let q = queue();
+        let plan = q.work_item(&issue).unwrap();
+        let pull = q.work_item(&pr).unwrap();
+        assert_eq!((plan.stage, plan.run_number), (plan_stage, Some(1)));
+        assert_eq!((pull.stage, pull.run_number), (pr_stage, Some(number)));
+        assert_eq!(db.list_all_workflow_runs().unwrap().len(), number as usize);
+    };
+
+    // Each launch syncs the trackers. The first review edits GitHub, so only
+    // the following sync can see the label that admits the verification run.
+    for (number, workflow) in [(2, "Review and label"), (3, "Verify reviewed PR")] {
+        let mut app = fixture.start();
+        let id = wait_for_run_saved(&mut app, number, RunExecutionState::Succeeded);
+        app.wait_until_idle().unwrap();
+        let run = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+        assert_eq!(run.workflow_name, workflow);
+        assert_eq!(run.work_key.as_ref(), Some(&pr));
+        check(WorkedOn, WorkedOn, number);
+    }
+    let pull = root.join("pull.json");
+    let mut pulls: serde_json::Value = serde_json::from_slice(&fs::read(&pull).unwrap()).unwrap();
+    assert_eq!(pulls[0]["labels"][0]["name"], "reviewed");
+    lock(&fixture.plan.issues)[0] = listed(12, 4, Some(&yesterday()));
+    fixture.start().wait_until_idle().unwrap();
+    check(Done, WorkedOn, 3);
+
+    pulls[0]["state"] = json!("closed");
+    pulls[0]["merged_at"] = json!(yesterday());
+    fs::write(root.join("merged.json"), pulls.to_string()).unwrap();
+    fs::remove_file(pull).unwrap();
+    fixture.start().wait_until_idle().unwrap();
+    check(Done, Done, 3);
+
+    fs::write(root.join("offline"), "").unwrap();
+    lock(&fixture.plan.issues).push(listed(14, 2, None));
+    let mut app = fixture.start();
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for("Review gate").unwrap();
+    app.wait_until_idle().unwrap();
+    let settings = db.load_project_settings(fix.project_id).unwrap().unwrap();
+    let source = |name| &settings.sources.by_module(name).unwrap().settings;
+    assert!(
+        source("github")
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("GitHub unavailable")
+    );
+    assert!(source("itsaplan").last_error.is_none());
+    let next = WorkKey::new(ProjectSourceId::new("itsaplan"), WorkKind::Issue, 14);
+    let q = queue();
+    let admitted = q.work_item(&next).unwrap();
+    assert_eq!(admitted.run_number, Some(4));
+    assert_eq!(admitted.workflow_name, "Fix issue");
+    assert_eq!(q.work_item(&pr).unwrap().stage, Done);
 }
