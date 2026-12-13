@@ -209,6 +209,15 @@ fn alternative(editor: &Editor, edge: &factory_workflows::projection::Transition
                         Type::Integer,
                     ));
             }
+            Some("bruk.valid_pick") => {
+                form = form.child(field(
+                    editor,
+                    &format!("{guard}/params/field"),
+                    "Result field",
+                    Type::Text,
+                ));
+            }
+            Some("bruk.lane_succeeded" | "bruk.lane_failed" | "bruk.has_conflicts") => {}
             _ => {
                 form = form.child(field(editor, &guard, "Named guard", Type::Json));
             }
@@ -237,7 +246,8 @@ fn alternative(editor: &Editor, edge: &factory_workflows::projection::Transition
                 )),
         );
     }
-    form.child(actions(editor, &child(at, "actions"), "Transition actions"))
+    form.child(regions::policies(editor, edge))
+        .child(actions(editor, &child(at, "actions"), "Transition actions"))
         .child(remove(at, "Delete transition"))
         .into_element()
 }
@@ -257,13 +267,31 @@ fn actions(editor: &Editor, at: &str, heading: &str) -> AnyElement {
         }
         let ptr = &site.pointer;
         let kind = site.value["type"].as_str().unwrap_or("Action");
-        form = form.child(label(kind)).child(field(
-            editor,
-            &format!("{ptr}/params/field"),
-            "Context field",
-            Type::Text,
-        ));
-        if kind == "bruk.assign" {
+        form = form.child(label(kind));
+        if kind == "bruk.lane" {
+            form = form.child(field(
+                editor,
+                &format!("{ptr}/params/status"),
+                "Lane status · ok or failed",
+                Type::Text,
+            ));
+        } else {
+            form = form.child(field(
+                editor,
+                &format!("{ptr}/params/field"),
+                "Context field",
+                Type::Text,
+            ));
+        }
+        if kind == "bruk.join" {
+            form = form.child(field(
+                editor,
+                &format!("{ptr}/params/policy"),
+                "Join policy · all, first, cancel or pick",
+                Type::Text,
+            ));
+        }
+        if matches!(kind, "bruk.assign" | "bruk.lane") {
             form = form.child(field(
                 editor,
                 &format!("{ptr}/params/value"),
@@ -292,6 +320,7 @@ fn actions(editor: &Editor, at: &str, heading: &str) -> AnyElement {
         key,
     ))
     .child(choices)
+    .child(regions::lane_actions(editor, at))
     .into_element()
 }
 

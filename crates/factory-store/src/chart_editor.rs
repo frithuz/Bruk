@@ -32,6 +32,7 @@ struct Sessions {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     Details,
+    Scope,
     Transitions,
     Actions,
 }

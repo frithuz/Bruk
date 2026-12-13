@@ -17,6 +17,7 @@ use crate::{
 
 use super::{Diagnostic, Document, History};
 
+mod regions;
 mod states;
 #[cfg(test)]
 mod tests;

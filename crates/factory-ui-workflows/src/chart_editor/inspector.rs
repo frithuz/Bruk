@@ -14,6 +14,7 @@ pub(super) fn inspector(editor: &Editor, panel: model::Panel) -> AnyElement {
         ("details", "Details", model::Panel::Details),
         ("transitions", "Transitions", model::Panel::Transitions),
         ("actions", "Actions", model::Panel::Actions),
+        ("scope", "Scope", model::Panel::Scope),
     ] {
         let mut tab = action(&format!("wfe-tab-{id}"), caption, move || model::panel(to));
         if panel == to {
@@ -33,6 +34,7 @@ pub(super) fn inspector(editor: &Editor, panel: model::Panel) -> AnyElement {
                 .child(transitions::state_actions(editor, &at))
                 .into_element();
         }
+        model::Panel::Scope => return body.child(regions::scope(editor)).into_element(),
         model::Panel::Details => {}
     }
     if path.is_empty() {
@@ -182,6 +184,9 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
     let input = child(pointer, "input");
     match descriptor {
         Ok(d) => {
+            if let Operation::Composite(name) = &d.operation {
+                body = body.child(regions::inspect_composite(pointer, name));
+            }
             body = body.child(title("Arguments"));
             for (name, arg) in &d.inputs {
                 let at = child(&input, name);
@@ -194,6 +199,9 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
                     caption.push_str(&format!(" · default {default}"));
                 }
                 body = body.child(field(editor, &at, &caption, arg.port.value_type));
+                if arg.binding == factory_workflows::registry::Binding::Expression {
+                    body = body.child(regions::output_picker(editor, site, &at));
+                }
                 if !arg.port.description.is_empty() {
                     body = body.child(label(&arg.port.description));
                 }

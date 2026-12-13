@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod inspector;
+mod regions;
 mod transitions;
 
 pub fn workflow_editor_header() -> impl IntoElement {

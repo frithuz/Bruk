@@ -186,3 +186,65 @@ states:
     app.press("id:wfe-undo").unwrap();
     assert!(outcome(&mut app).contains("ok"));
 }
+
+#[test]
+fn author_nested_parallel_gates_with_repeated_local_state_names() {
+    let fixture =
+        Fixture::new("id: ship\ninitial: review\nstates:\n  review: {}\n  done: {type: final}\n");
+    let mut app = fixture.start();
+    app.press("id:wfe-state-review").unwrap();
+    app.press("id:wfe-tab-scope").unwrap();
+    app.press("id:wfe-parallel").unwrap();
+    for lane in ["design", "code"] {
+        app.press("id:wfe-state-review").unwrap();
+        app.press("id:wfe-tab-scope").unwrap();
+        app.type_text("id:wfe-child-name", lane).unwrap();
+        app.press("id:wfe-child").unwrap();
+        app.type_text("id:wfe-child-name", "ask").unwrap();
+        app.press("id:wfe-child-initial").unwrap();
+        app.type_text("id:wfe-new-invoke-id", lane).unwrap();
+        app.press("id:wfe-add-bruk.gate").unwrap();
+        app.press("id:wfe-tab-transitions").unwrap();
+        let invoke = format!("/states/review/states/{lane}/states/ask/invoke");
+        app.type_text(&format!("id:wfe-target{invoke}"), "ok")
+            .unwrap();
+        app.press(&format!("id:wfe-add{invoke}/onDone")).unwrap();
+        app.type_text("id:wfe-new-key", "ok").unwrap();
+        app.press("id:wfe-add-state").unwrap();
+        app.press("id:wfe-tab-details").unwrap();
+        app.press("id:wfe-state-final").unwrap();
+        app.press("id:wfe-tab-actions").unwrap();
+        app.press("id:wfe-lane-ok").unwrap();
+    }
+    app.press("id:wfe-state-review").unwrap();
+    app.press("id:wfe-tab-transitions").unwrap();
+    app.type_text("id:wfe-target/states/review", "done")
+        .unwrap();
+    app.press("id:wfe-add/states/review/onDone").unwrap();
+    app.press("id:wfe-join-all/states/review/onDone").unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    let doc = fixture.read();
+    assert_eq!(doc.machine()["states"]["review"]["type"], "parallel");
+    let machine = factory_workflows::registry::Registry::default()
+        .compile(&doc)
+        .unwrap();
+    let mut run = machine.start("test", serde_json::json!({}), 0).unwrap();
+    assert_eq!(run.pending().len(), 2);
+    for task in run.pending().to_vec() {
+        run.apply(factory_workflows::machine::Event::Completed(
+            task.id,
+            serde_json::json!({"choice":"ok","output":"ok"}),
+        ))
+        .unwrap();
+    }
+    assert_eq!(run.status(), factory_workflows::machine::Status::Done);
+    drop(app);
+    let mut app = fixture.start();
+    app.press("id:wfe-state-review/design/ask").unwrap();
+    app.wait_for("id:wfe-field/states/review/states/design/states/ask/invoke/id")
+        .unwrap();
+    app.press("id:wfe-state-review/code/ask").unwrap();
+    app.wait_for("id:wfe-field/states/review/states/code/states/ask/invoke/id")
+        .unwrap();
+}
