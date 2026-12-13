@@ -3,6 +3,7 @@
 //! launches work, reads time, or chooses a transition outside the runtime.
 
 mod bindings;
+mod budget;
 mod paths;
 #[cfg(test)]
 mod tests;
@@ -84,6 +85,7 @@ fn check_durations(state: &Value, path: &str) -> Result<(), String> {
 
 #[derive(Clone)]
 pub struct Machine {
+    budget: budget::Budget,
     definition: Arc<Runtime<Value, Value>>,
     project: Option<fn(&Value) -> Value>,
     paths: Arc<BTreeMap<String, NodePath>>,
@@ -120,6 +122,7 @@ impl Machine {
             Runtime::from_json(&chart, &bindings.registry()?).map_err(|e| e.to_string())?;
         Ok(Self {
             definition: Arc::new(runtime),
+            budget: budget::Budget::new(&chart),
             project: bindings.project,
             paths: Arc::new(paths),
         })
@@ -160,10 +163,12 @@ impl Machine {
             input: Some(input),
             ..Default::default()
         };
-        let actor =
-            Actor::start_with(self.definition.clone(), options).map_err(|e| e.to_string())?;
+        let actor = Actor::start_with(self.definition.clone(), options)
+            .map_err(|e| self.budget.explain(&e.to_string()))?;
         if let Some(error) = actor.error() {
-            return Err(format!("Cannot start workflow: {error}"));
+            return Err(self
+                .budget
+                .explain(&format!("Cannot start workflow: {error}")));
         }
         Run::new(self, run_id, actor, None)
     }
@@ -231,6 +236,8 @@ pub enum Event {
 }
 
 pub struct Run {
+    budget: budget::Budget,
+    diagnostic: Option<Value>,
     run_id: String,
     actor: Actor<Value, Value>,
     project: Option<fn(&Value) -> Value>,
@@ -247,6 +254,8 @@ impl Run {
         restored: Option<&[WorkId]>,
     ) -> Result<Self, String> {
         let mut run = Run {
+            budget: machine.budget.clone(),
+            diagnostic: None,
             run_id,
             actor,
             paths: machine.paths.clone(),
@@ -268,6 +277,7 @@ impl Run {
         jobs: Vec<work::Work>,
         restored: Option<&[WorkId]>,
     ) -> Result<(), String> {
+        self.diagnostic = self.actor.error().and_then(|e| self.budget.diagnostic(e));
         self.visible = self
             .project
             .zip(self.actor.context())
@@ -373,7 +383,7 @@ impl Run {
         let step = self
             .actor
             .apply(&[input])
-            .map_err(|e| e.message().to_owned())?;
+            .map_err(|e| self.budget.explain(e.message()))?;
         self.refresh(step.work, None)?;
         Ok(step.emitted)
     }
@@ -432,7 +442,7 @@ impl Run {
     }
 
     pub fn error(&self) -> Option<&Value> {
-        self.actor.error()
+        self.diagnostic.as_ref().or_else(|| self.actor.error())
     }
 
     pub fn next_deadline(&self) -> Option<u64> {

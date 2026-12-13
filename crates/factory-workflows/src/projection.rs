@@ -3,6 +3,7 @@
 //! It never evaluates guards, starts actors or supplies a destination to a run.
 
 mod checks;
+mod cycles;
 #[cfg(test)]
 mod tests;
 
@@ -166,6 +167,7 @@ impl Projection {
             }
         }
         view.check(doc, registry, &declarations);
+        view.check_cycles(doc);
         view
     }
 
