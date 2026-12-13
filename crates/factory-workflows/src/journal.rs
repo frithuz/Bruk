@@ -219,6 +219,11 @@ impl Journal {
             evidence: None,
         });
         *self = next.save(store, events)?;
+        log::debug!(
+            target: "bruk::workflow",
+            "workflow.machine.dispatch {} operation={operation} revision={}",
+            work.id.log_fields(), self.revision
+        );
         Ok(operation)
     }
 
@@ -293,7 +298,18 @@ impl Journal {
 
     fn save(self, store: &dyn Store, events: &[String]) -> Result<Self, String> {
         let next = self.seal()?;
-        store.commit(&next, events)?;
+        store.commit(&next, events).inspect_err(|_| {
+            log::warn!(
+                target: "bruk::workflow",
+                "workflow.machine.checkpoint_failed run_id={} revision={} reason=commit_failed",
+                next.run_id().escape_debug(), next.revision
+            );
+        })?;
+        log::trace!(
+            target: "bruk::workflow",
+            "workflow.machine.checkpoint_saved run_id={} revision={} phase={:?} issued={} events={}",
+            next.run_id().escape_debug(), next.revision, next.phase, next.issued.len(), events.len()
+        );
         Ok(next)
     }
 }

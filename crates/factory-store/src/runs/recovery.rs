@@ -31,7 +31,7 @@ pub(crate) struct Interrupted {
 pub(super) fn discover(db: &ProjectDatabase, held: &mut HeldRuns) {
     let Ok(candidates) = db.workflow_journal_candidates() else {
         held.recovery_read_failed = true;
-        log::error!(target:"bruk::storage","workflow.recovery_index_unavailable");
+        log::error!(target: "bruk::workflow", "workflow.machine.recovery_failed reason=index_unavailable");
         return;
     };
     for (project, id) in candidates {
@@ -43,10 +43,12 @@ pub(super) fn discover(db: &ProjectDatabase, held: &mut HeldRuns) {
         }
         let Ok(Some(mut saved)) = db.get_workflow_run_by_id(&id) else {
             held.recovery_read_failed = true;
+            log::warn!(target: "bruk::workflow", "workflow.machine.recovery_failed run_id={} reason=run_unavailable", id.escape_debug());
             continue;
         };
         if saved.project_id != project {
             held.recovery_read_failed = true;
+            log::warn!(target: "bruk::workflow", "workflow.machine.recovery_failed run_id={} reason=project_mismatch", id.escape_debug());
             continue;
         }
         let mut journal = None;
@@ -67,6 +69,21 @@ pub(super) fn discover(db: &ProjectDatabase, held: &mut HeldRuns) {
         if db.save_workflow_run(&saved).is_err() {
             error =
                 Some("Could not save the interrupted run. Check storage and reopen Bruk.".into());
+        }
+        if let Some(point) = &journal {
+            log::info!(
+                target: "bruk::workflow",
+                "workflow.machine.recovery_discovered run_id={} revision={} phase={:?} issued={}",
+                id.escape_debug(), point.revision(), point.phase(), point.issued().len()
+            );
+        }
+        if error.is_some() {
+            let reason = if journal.is_some() {
+                "interruption_save_failed"
+            } else {
+                "checkpoint_unavailable"
+            };
+            log::warn!(target: "bruk::workflow", "workflow.machine.recovery_failed run_id={} reason={reason}", id.escape_debug());
         }
         held.runs.remove(&id);
         held.failed.remove(&id);

@@ -65,16 +65,36 @@ impl Request {
 }
 
 impl Journal {
+    fn refused(&self, reason: &'static str) {
+        log::warn!(
+            target: "bruk::workflow",
+            "workflow.machine.recovery_failed run_id={} revision={} reason={reason}",
+            self.run_id().escape_debug(), self.revision
+        );
+    }
+
     fn authorized(&self, live: &Registry, access: &dyn RecoveryAccess) -> Result<Session, String> {
         if !matches!(self.phase, Phase::Running | Phase::Interrupted) {
             return Err("This run is not interrupted".into());
         }
-        self.verify()?;
-        let session = self.checkpoint.restore(live)?;
-        access.authorize(&session, self.checkpoint.host())?;
+        self.verify()
+            .inspect_err(|_| self.refused("invalid_checkpoint"))?;
+        let session = self
+            .checkpoint
+            .restore(live)
+            .inspect_err(|_| self.refused("restore_failed"))?;
+        access
+            .authorize(&session, self.checkpoint.host())
+            .inspect_err(|_| self.refused("access_denied"))?;
         for request in &self.issued {
             let work = pending(&session, &request.work)?;
-            if access.destination(work)?.bind(work)? != request.correlation {
+            if access
+                .destination(work)
+                .inspect_err(|_| self.refused("destination_unavailable"))?
+                .bind(work)?
+                != request.correlation
+            {
+                self.refused("destination_changed");
                 return Err("The original provider, account or target has changed".into());
             }
         }
@@ -94,6 +114,11 @@ impl Journal {
         let mut next = self.clone();
         next.phase = Phase::Interrupted;
         *self = next.save(store, &[])?;
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.machine.recovery_review run_id={} revision={} issued={}",
+            self.run_id().escape_debug(), self.revision, self.issued.len()
+        );
         for index in 0..self.issued.len() {
             let request = &self.issued[index];
             if !request.uncertain() {
@@ -102,9 +127,17 @@ impl Journal {
             let work = pending(&session, &request.work)?;
             let descriptor = session.execution.descriptor(&work.id)?;
             let id = request.operation_id();
-            let evidence = match descriptor.verification_method() {
+            let method = descriptor.verification_method();
+            let evidence = match method {
                 VerificationMethod::Provider => {
-                    let receipt = access.lookup(work, id).unwrap_or_default();
+                    let receipt = access.lookup(work, id).unwrap_or_else(|_| {
+                        log::warn!(
+                            target: "bruk::workflow",
+                            "workflow.machine.verification_failed {} operation={id} reason=lookup_failed",
+                            work.id.log_fields()
+                        );
+                        None
+                    });
                     let current = access.destination(work)?.bind(work)?;
                     request.correlation.accept(descriptor, &current, receipt)
                 }
@@ -128,9 +161,20 @@ impl Journal {
                 }
                 _ => Evidence::new(id, Verification::Unknown),
             };
+            let kind = match &evidence.outcome {
+                Verification::Completed(_) => "completed",
+                Verification::Failed(_) => "failed",
+                Verification::NeverExecuted => "never_executed",
+                _ => "unknown",
+            };
             let mut next = self.clone();
             next.issued[index].evidence = Some(evidence);
             *self = next.save(store, &[])?;
+            log::debug!(
+                target: "bruk::workflow",
+                "workflow.machine.verification {} operation={id} revision={} method={method:?} evidence={kind}",
+                work.id.log_fields(), self.revision
+            );
         }
         Ok(())
     }
@@ -170,6 +214,11 @@ impl Journal {
         let events = access.retry_history(&host, &original, &replacement)?;
         let next = self.update(&session, &host, Phase::Interrupted)?;
         *self = next.save(store, &events)?;
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.machine.retry_confirmed {} operation={operation} revision={} next_attempt={}",
+            original.id.log_fields(), self.revision, replacement.attempt.escape_debug()
+        );
         Ok(replacement)
     }
 
@@ -182,6 +231,7 @@ impl Journal {
         store: &dyn Store,
     ) -> Result<Session, String> {
         if self.phase != Phase::Interrupted || self.issued.iter().any(Request::uncertain) {
+            self.refused("verification_incomplete");
             return Err("Complete verification or decide each uncertain operation first".into());
         }
         let mut session = self.authorized(live, access)?;
@@ -225,10 +275,17 @@ impl Journal {
                 events.extend(replay(&mut session, &mut host, access, event)?);
             }
         }
-        access.authorize(&session, &host)?;
+        access
+            .authorize(&session, &host)
+            .inspect_err(|_| self.refused("access_denied"))?;
         let mut next = self.update(&session, &host, Phase::Running)?;
         next.issued.clear();
         *self = next.save(store, &events)?;
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.machine.recovery_continued run_id={} revision={} pending={}",
+            self.run_id().escape_debug(), self.revision, session.execution.pending().len()
+        );
         Ok(session)
     }
 
@@ -248,9 +305,15 @@ impl Journal {
     }
 
     fn stop_saved(&mut self, store: &dyn Store, events: &[String]) -> Result<(), String> {
+        let previous = self.phase;
         let mut next = self.clone();
         next.phase = Phase::Stopped;
         *self = next.save(store, events)?;
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.machine.recovery_stopped run_id={} revision={} previous={previous:?}",
+            self.run_id().escape_debug(), self.revision
+        );
         Ok(())
     }
 }

@@ -94,6 +94,11 @@ impl ProjectDatabase {
             };
             let arguments = params![id, project as i64, revision, journal.phase().is_terminal(), data];
             if self.conn.execute(sql, arguments)? != 1 {
+                log::warn!(
+                    target: "bruk::workflow",
+                    "workflow.machine.checkpoint_rejected run_id={} revision={revision} reason=stale_revision",
+                    id.escape_debug()
+                );
                 return Err(StorageError::Journal("The run has changed since it was opened".into()));
             }
             if revision == 1 && let Some(run) = initial {
@@ -143,7 +148,13 @@ impl ProjectDatabase {
             &next,
             &serde_json::to_string(&next)?,
             &[],
-        )
+        )?;
+        log::trace!(
+            target: "bruk::workflow",
+            "workflow.machine.checkpoint_saved run_id={} revision={} phase=Held issued={} events=0",
+            id.escape_debug(), next.revision(), next.issued().len()
+        );
+        Ok(())
     }
 
     pub fn has_workflow_journal(&self, id: &str) -> Result<bool, StorageError> {
@@ -201,6 +212,11 @@ impl ProjectDatabase {
                     ],
                 )? != 1
             {
+                log::warn!(
+                    target: "bruk::workflow",
+                    "workflow.machine.checkpoint_rejected run_id={} revision={revision} reason=stale_revision",
+                    saved.id.escape_debug()
+                );
                 return Err(StorageError::Journal(
                     "The interrupted run has changed".into(),
                 ));
@@ -212,7 +228,13 @@ impl ProjectDatabase {
                 current_unix_millis(),
                 &[event.to_owned()],
             )
-        })
+        })?;
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.machine.recovery_stopped run_id={} revision={} previous=Unreadable",
+            saved.id.escape_debug(), revision.saturating_add(1)
+        );
+        Ok(())
     }
 
     pub fn workflow_journal(

@@ -543,3 +543,180 @@ states:
         assert!(saved.checkpoint.host().buffered.is_empty());
     }
 }
+
+#[test]
+fn recovery_log_correlates_receipts_without_dispatching_or_logging_private_values() {
+    use crate::test_log::capture;
+    use log::Level;
+    let mut issued = Vec::new();
+    let records = capture(|| {
+        let (session, storage, mut journal) = start(&TWO.replace("Review", "private body"));
+        issued = journal.issued.clone();
+        let live = Registry::default();
+        let access = Access::default();
+        access.lookup_error.set(true);
+        let review = capture(|| journal.recover(&live, &access, &storage).unwrap());
+        assert_eq!(access.calls.get(), 2);
+        assert_eq!(
+            journal.checkpoint.state().snapshot.history(),
+            session.execution.history()
+        );
+        assert!(
+            review
+                .iter()
+                .all(|(_, line)| !line.starts_with("workflow.machine.dispatch "))
+        );
+        assert!(review.iter().any(|(level, line)| *level == Level::Info
+            && line.starts_with("workflow.machine.recovery_review run_id=r ")));
+        for request in &issued {
+            let kind = if request.work.path.id() == Some("post") {
+                "completed"
+            } else {
+                "unknown"
+            };
+            assert!(review.iter().any(|(level, line)| *level == Level::Debug
+                && line.starts_with("workflow.machine.verification ")
+                && line.contains(&format!(
+                    "attempt={} operation={}",
+                    request.work.attempt,
+                    request.operation_id()
+                ))
+                && line.contains(&format!("evidence={kind}"))));
+        }
+        assert!(review.iter().any(|(level, line)| {
+            *level == Level::Warn && line.contains("reason=lookup_failed")
+        }));
+        for (_, line) in &review {
+            for private in [
+                "private provider error",
+                "private body",
+                "Notify",
+                "exit_code",
+                "output=",
+                "original failure",
+            ] {
+                assert!(!line.contains(private), "{line}");
+            }
+        }
+        assert!(journal.continue_run(&live, &access, &storage).is_err());
+        let operation = journal
+            .issued
+            .iter()
+            .find(|r| r.uncertain())
+            .unwrap()
+            .operation_id();
+        journal
+            .confirm_retry(operation, &live, &access, &storage)
+            .unwrap();
+        journal.continue_run(&live, &access, &storage).unwrap();
+        journal.stop_interrupted(&storage, &[]).unwrap();
+    });
+    let dispatches = records
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, line))| line.starts_with("workflow.machine.dispatch "))
+        .collect::<Vec<_>>();
+    assert_eq!(dispatches.len(), 2);
+    for ((i, (level, line)), request) in dispatches.into_iter().zip(&issued) {
+        assert_eq!(*level, Level::Debug);
+        assert!(line.contains(&format!(
+            "run_id=r path={} invoke={} attempt={} operation={}",
+            request.work.path,
+            request.work.path.id().unwrap(),
+            request.work.attempt,
+            request.operation_id()
+        )));
+        let (saved_level, saved) = &records[i - 1];
+        assert_eq!(*saved_level, Level::Trace);
+        assert!(saved.starts_with("workflow.machine.checkpoint_saved run_id=r "));
+        assert!(saved.contains(line.split_whitespace().last().unwrap()));
+    }
+    for event in ["retry_confirmed", "recovery_continued", "recovery_stopped"] {
+        assert!(records.iter().any(|(level, line)| *level == Level::Info
+            && line.starts_with(&format!("workflow.machine.{event} "))));
+    }
+    assert!(
+        records
+            .iter()
+            .all(|(_, line)| !line.contains("private body") && !line.contains("Notify"))
+    );
+}
+
+#[test]
+fn failed_checkpoint_logs_a_reason_without_claiming_dispatch() {
+    let (session, _, _) = start(TWO);
+    let storage = Storage::default();
+    let mut host = HostState::default();
+    let mut journal = Journal::start(&session, &host, &storage, &[]).unwrap();
+    let job = &session.execution.pending()[0];
+    host.row(&job.id);
+    *storage.fail.lock().unwrap() = Some(2);
+    let records = crate::test_log::capture(|| {
+        let result = journal.dispatch(
+            &session,
+            &host,
+            &job.id,
+            Destination::new("tracker", "private account", "private address").unwrap(),
+            &storage,
+            &["private event".into()],
+        );
+        assert!(result.is_err());
+    });
+    assert_eq!(
+        records,
+        [(
+            log::Level::Warn,
+            "workflow.machine.checkpoint_failed run_id=r revision=2 reason=commit_failed".into()
+        )]
+    );
+    assert!(storage.reload().issued().is_empty());
+}
+
+#[test]
+fn gate_receipts_and_unsupported_work_never_log_their_contents() {
+    let records = crate::test_log::capture(|| {
+        let (session, storage, mut journal) = start(
+            r#"
+id: recover
+initial: wait
+states:
+  wait:
+    invoke:
+      - {id: ask, src: bruk.gate, input: {prompt: private-prompt}}
+      - {id: build, src: bruk.shell, input: {command: private-command, env: {TOKEN: private-credential}}}
+"#,
+        );
+        let gate = session
+            .execution
+            .pending()
+            .iter()
+            .find_map(Work::gate_id)
+            .unwrap();
+        let mut host = journal.checkpoint.host().clone();
+        host.gate_answers.insert(
+            gate,
+            crate::GateAnswer::Approve {
+                note: Some("private-note".into()),
+            },
+        );
+        journal
+            .commit(
+                &session,
+                &host,
+                Phase::Running,
+                &storage,
+                &["private-event".into()],
+            )
+            .unwrap();
+        journal
+            .recover(&Registry::default(), &Access::default(), &storage)
+            .unwrap();
+    });
+    assert!(records.iter().all(|(_, line)| !line.contains("private-")));
+    for evidence in [
+        "method=Checkpoint evidence=completed",
+        "method=Unsupported evidence=unknown",
+    ] {
+        assert!(records.iter().any(|(_, line)| line.contains(evidence)));
+    }
+}
