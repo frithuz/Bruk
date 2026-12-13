@@ -110,6 +110,21 @@ impl Descriptor {
                 values.insert(name.clone(), default.clone());
             }
         }
+        // A single expression preserves its type. The process environment
+        // has only text values, including for numbers such as an issue ID.
+        if self.operation == Operation::Shell
+            && let Some(env) = values.get_mut("env").and_then(Value::as_object_mut)
+        {
+            for value in env.values_mut() {
+                if !value.is_string() {
+                    *value = Value::String(if value.is_null() {
+                        String::new()
+                    } else {
+                        value.to_string()
+                    });
+                }
+            }
+        }
         self.check(&input, None)?;
         parallel::picker::filter(&self.operation, &mut input)?;
         Ok(input)

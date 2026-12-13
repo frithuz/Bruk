@@ -195,3 +195,14 @@ output: {count: "{{ context.attempt }}"}
         assert!(diagnostic.line > 1);
     }
 }
+
+#[test]
+fn process_environment_binds_typed_results_once() {
+    let registry = Registry::default();
+    let shell = registry.resolve("bruk.shell").unwrap();
+    let input=shell.bind(json!({"command":"echo $N","env":{"N":7,"EMPTY":null,"TEXT":"{{ inputs.password }}","META":{"x":1}}})).unwrap();
+    assert_eq!(
+        input["env"],
+        json!({"N":"7","EMPTY":"","TEXT":"{{ inputs.password }}","META":r#"{"x":1}"#})
+    );
+}
