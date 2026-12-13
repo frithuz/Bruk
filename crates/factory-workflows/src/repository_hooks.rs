@@ -150,7 +150,7 @@ pub fn claude_hook_warning(
         .clone()
         .unwrap_or_else(default_provider);
     let mut steps: Vec<String> = Vec::new();
-    visit_agent_steps(&workflow.nodes, catalog, &mut |step| {
+    visit_agent_steps(workflow, catalog, &mut |step| {
         let agent = match step
             .agent
             .as_deref()
@@ -280,42 +280,39 @@ mod tests {
             root,
             &format!("{BRUK_CONFIG_DIR}/{BRUK_WORKFLOWS_SUBDIR}/wf.yaml"),
             "id: wf
-name: Wf
-steps:
-  - kind: agent_task
-    id: implement
-    name: Implement
-  - kind: agent_task
-    id: look
-    name: Look around
-    agent: looker
-  - kind: agent_task
-    id: alone
-    name: Alone
-    agent: isolated
-  - kind: agent_task
-    id: write
-    name: Write
-    agent: writer
-  - kind: agent_task
-    id: other
-    name: On Codex
-    provider: codex
-  - kind: composite
-    id: review
-    name: Review
-    uses: review-pair
+initial: implement
+states:
+  implement:
+    meta: {bruk: {name: Implement}}
+    invoke: {id: implement, src: bruk.agent, input: {prompt: Implement}, onDone: {target: look}}
+  look:
+    meta: {bruk: {name: Look around}}
+    invoke: {id: look, src: bruk.agent, input: {agent: looker, prompt: Look}, onDone: {target: alone}}
+  alone:
+    meta: {bruk: {name: Alone}}
+    invoke: {id: alone, src: bruk.agent, input: {agent: isolated, prompt: Work}, onDone: {target: write}}
+  write:
+    meta: {bruk: {name: Write}}
+    invoke: {id: write, src: bruk.agent, input: {agent: writer, prompt: Write}, onDone: {target: other}}
+  other:
+    meta: {bruk: {name: On Codex}}
+    invoke: {id: other, src: bruk.agent, input: {provider: codex, prompt: Other}, onDone: {target: review}}
+  review:
+    meta: {bruk: {name: Review}}
+    invoke: {id: review, src: composite/review-pair, input: {}, onDone: {target: done}}
+  done: {type: final}
 ",
         );
         write(
             root,
             &format!("{BRUK_CONFIG_DIR}/{BRUK_COMPOSITES_SUBDIR}/review-pair.yaml"),
             "id: review-pair
-name: Review pair
-steps:
-  - kind: agent_task
-    id: check
-    name: Check
+initial: check
+states:
+  check:
+    meta: {bruk: {name: Check}}
+    invoke: {id: check, src: bruk.agent, input: {prompt: Check}, onDone: {target: done}}
+  done: {type: final}
 ",
         );
         write(
