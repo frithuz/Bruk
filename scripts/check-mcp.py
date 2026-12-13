@@ -461,6 +461,7 @@ class Protocol(unittest.TestCase):
         for path in [folder / "a.yaml", folder / "b.yml", team / "a.yaml"]:
             path.write_text(yaml)
         (folder / "bad.yaml").write_text("PRIVATE: [")
+        (folder / "unsafe.yaml").write_text("id: test\nmeta: {bruk: {draft: true, name: /PRIVATE/data}}")
         (folder / "draft.yaml").write_text("id: demo\nmeta: {bruk: {draft: true}}")
         client = self.connect(root, "--checkout", str(root))
         result = client.call("list_workflows")

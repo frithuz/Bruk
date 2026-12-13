@@ -68,3 +68,18 @@ pub fn run_if_asked(version: impl FnOnce() -> String) -> Option<i32> {
     runtime.shutdown_background();
     Some(status)
 }
+
+// Only display short labels from saved settings and checkout metadata.
+fn label(text: &str) -> &str {
+    if text.len() > 128
+        || text.starts_with(['/', '~'])
+        || text.contains("://")
+        || text.contains("../")
+        || text.contains('\\')
+        || text.chars().any(char::is_control)
+    {
+        "[withheld]"
+    } else {
+        text
+    }
+}

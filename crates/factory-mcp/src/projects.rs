@@ -1,3 +1,4 @@
+use crate::label;
 use crate::server::Help;
 use factory_storage::storage::inspection::Saved;
 use schemars::JsonSchema;
@@ -43,9 +44,9 @@ fn list(saved: &Saved, a: List) -> Result<Value, &'static str> {
     let projects = rows
         .iter()
         .take(50)
-        .map(|p| json!({"id":p.id,"name":p.name}))
+        .map(|p| json!({"id": p.id, "name": p.name}))
         .collect::<Vec<_>>();
-    Ok(json!({"projects":projects,"next_after":next}))
+    Ok(json!({"projects": projects, "next_after": next}))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -66,50 +67,57 @@ fn describe(saved: &Saved, a: ProjectId) -> Result<Value, &'static str> {
         .iter()
         .map(|id| {
             json!({
-            "id":id,"enabled":s.disabled.as_ref().map(|d|!d.iter().any(|name|name==id))
+                "id": id,
+                "enabled": s.disabled.as_ref().map(|d| !d.iter().any(|name| name == id))
             })
         })
         .collect::<Vec<_>>();
     Ok(json!({
-    "project_id":s.project.id,"name":s.project.name,
-    "source":if p.is_some(){"saved project"}else{"initial defaults"},
-    "provider":matches!(provider,"claude"|"codex"|"antigravity").then_some(provider),
-    "sandbox":p.map_or(defaults.sandbox_mode,|p|p.sandbox_mode),
-    "isolated_worktrees":p.map_or(defaults.use_isolated_worktrees,|p|p.use_isolated_worktrees),
-    "auto_cleanup":p.map_or(defaults.auto_cleanup_worktrees,|p|p.auto_cleanup_worktrees),
-    "max_concurrent_runs":p.map_or(defaults.max_concurrent_runs,|p|p.max_concurrent_runs),
-    "step_timeout_minutes":p.map_or(defaults.step_timeout_minutes,|p|p.step_timeout_minutes),
-    "parallel_steps":{"override":parallel,"effective":parallel.or(s.app_parallel).map(|n|parallel_steps_at_once(None,None,n))},
-    "subagents":{"override":subagents,"effective":subagents.or(s.app_subagents).map(|n|subagents_at_once(None,None,n))},
-    "modules":modules,"locations":["Project Settings › General","Project Settings › Providers","Project Settings › Agents & limits","Settings › Modules"],
-    "scope":"Unset overrides inherit Settings › General. Null effective values and module states are unavailable. Workflow limits can override project limits."
+        "project_id": s.project.id,
+        "name": s.project.name,
+        "source": if p.is_some() { "saved project" } else { "initial defaults" },
+        "provider": matches!(provider, "claude" | "codex" | "antigravity").then_some(provider),
+        "sandbox": p.map_or(defaults.sandbox_mode, |p| p.sandbox_mode),
+        "isolated_worktrees": p.map_or(defaults.use_isolated_worktrees, |p| p.use_isolated_worktrees),
+        "auto_cleanup": p.map_or(defaults.auto_cleanup_worktrees, |p| p.auto_cleanup_worktrees),
+        "max_concurrent_runs": p.map_or(defaults.max_concurrent_runs, |p| p.max_concurrent_runs),
+        "step_timeout_minutes": p.map_or(defaults.step_timeout_minutes, |p| p.step_timeout_minutes),
+        "parallel_steps": {
+            "override": parallel,
+            "effective": parallel.or(s.app_parallel).map(|n| parallel_steps_at_once(None, None, n))
+        },
+        "subagents": {
+            "override": subagents,
+            "effective": subagents.or(s.app_subagents).map(|n| subagents_at_once(None, None, n))
+        },
+        "modules": modules,
+        "locations": ["Project Settings › General","Project Settings › Providers","Project Settings › Agents & limits","Settings › Modules"],
+        "scope": "Unset overrides inherit Settings › General. Null effective values and module states are unavailable. Workflow limits can override project limits."
     }))
-}
-
-fn label(text: &str) -> &str {
-    if text.len() > 128
-        || text.starts_with('/')
-        || text.contains("://")
-        || text.contains("../")
-        || text.chars().any(char::is_control)
-    {
-        "[withheld]"
-    } else {
-        text
-    }
 }
 
 fn intakes(saved: &Saved, a: ProjectId) -> Result<Value, &'static str> {
     let routing = saved.routing(a.project_id).map_err(|_| UNAVAILABLE)?;
     let automatic = routing.auto_start_matching_work && !routing.archived;
-    let rules=routing.intakes.iter().enumerate().map(|(i,r)|json!({
- "order":i+1,"name":label(&r.name),"source":routing.source(r),"kind":r.kind,"enabled":r.enabled,
- "filters":r.filter_count(),"workflow":r.assignment().map(label),"suspended":r.suspended,
- "automatic_start_enabled":automatic&&r.enabled&&!r.suspended&&r.assignment().is_some()
- })).collect::<Vec<_>>();
-    Ok(
-        json!({"intakes":rules,"automatic_start":automatic,"archived":routing.archived,
- "location":"Project Settings › Issues & intake",
- "routing":"First eligible enabled match wins for each source and kind. All filters must match. An unassigned match stops routing without a workflow. Suspension and the project switch affect automatic starts. No tracker was queried."}),
-    )
+    let rules = routing.intakes.iter().enumerate().map(|(i, r)| {
+        let assigned = r.assignment();
+        json!({
+            "order": i + 1,
+            "name": label(&r.name),
+            "source": routing.source(r),
+            "kind": r.kind,
+            "enabled": r.enabled,
+            "filters": r.filter_count(),
+            "workflow": assigned.map(label),
+            "suspended": r.suspended,
+            "automatic_start_enabled": automatic && r.enabled && !r.suspended && assigned.is_some()
+        })
+    }).collect::<Vec<_>>();
+    Ok(json!({
+        "intakes": rules,
+        "automatic_start": automatic,
+        "archived": routing.archived,
+        "location": "Project Settings › Issues & intake",
+        "routing": "First eligible enabled match wins for each source and kind. All filters must match. An unassigned match stops routing without a workflow. Suspension and the project switch affect automatic starts. No tracker was queried."
+    }))
 }

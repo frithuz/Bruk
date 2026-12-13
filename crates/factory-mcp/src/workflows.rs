@@ -1,3 +1,4 @@
+use crate::label;
 use crate::{checkout::Checkout, operations::registry, server::Help};
 use factory_module_api::definitions::DefinitionKind;
 use factory_workflows::{DefinitionOrigin, UnloadedKind, catalog::Catalog, validate_identifier};
@@ -71,10 +72,24 @@ fn list(root: &Checkout, a: List) -> Result<Value, &'static str> {
             .metadata()
             .inputs
             .iter()
-            .map(|(name, p)| json!({"name":name,"type":p.r#type,"required":p.required}))
+            .map(|(name, p)| {
+                json!({
+                    "name": label(name),
+                    "type": label(&p.r#type),
+                    "required": p.required
+                })
+            })
             .collect::<Vec<_>>();
-        rows.push(json!({"id":doc.id(),"canonical_id":e.canonical_id(),"origin":e.origin.namespace(),"effective":effective,
- "name":doc.metadata().name,"inputs":inputs,"status":status}));
+        rows.push(json!({
+            "id": doc.id(),
+            "canonical_id": e.canonical_id(),
+            "origin": e.origin.namespace(),
+            "effective": effective,
+            "name": label(&doc.metadata().name),
+            "inputs": inputs,
+            "status": status,
+            "diagnostic": (status == "invalid").then_some("Check workflow references, inputs and bindings.")
+        }));
     }
     for bad in c
         .unloaded()
@@ -94,7 +109,14 @@ fn list(root: &Checkout, a: List) -> Result<Value, &'static str> {
         } else {
             "Invalid workflow. Check syntax and bindings."
         };
-        rows.push(json!({"id":id,"canonical_id":key,"origin":bad.namespace,"status":"invalid","effective":false,"diagnostic":diagnostic}));
+        rows.push(json!({
+            "id": id,
+            "canonical_id": key,
+            "origin": bad.namespace,
+            "status": "invalid",
+            "effective": false,
+            "diagnostic": diagnostic
+        }));
     }
     let start = a.offset.unwrap_or_default();
     if start > rows.len() {
@@ -102,10 +124,12 @@ fn list(root: &Checkout, a: List) -> Result<Value, &'static str> {
     }
     let end = (start + 32).min(rows.len());
     let next = (end < rows.len()).then_some(end);
-    Ok(
-        json!({"workflows":&rows[start..end],"next_offset":next,"skipped":defs.skipped,
- "scope":"Project, local packs and built-ins. Installed module definitions and live enablement are unavailable in checkout scope."}),
-    )
+    Ok(json!({
+        "workflows": &rows[start..end],
+        "next_offset": next,
+        "skipped": defs.skipped,
+        "scope": "Project, local packs and built-ins. Installed module definitions and live enablement are unavailable in checkout scope."
+    }))
 }
 
 #[test]
