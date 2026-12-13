@@ -62,7 +62,10 @@ let post = host.step_handlers(&module).unwrap().remove(0);
 let token = host.environment().add_session(&[], &[("CHAT_TOKEN", "xoxb-0123456789")]);
 host.process().stub("chat", ["post", "--channel", "#builds"], ProcessOutput::ok("m-42\n"));
 let request = StepExecRequest::new("notify", token)
-    .with_inputs([("channel".to_owned(), json!("#builds"))].into_iter().collect());
+    .with_inputs([
+        ("channel".to_owned(), json!("#builds")),
+        ("message".to_owned(), json!("Plan ready")),
+    ].into_iter().collect());
 let log = RecordingStepLog::new();
 
 let outcome = post.execute(&host.context(), request, &log, &CancelToken::new()).unwrap();
@@ -72,7 +75,13 @@ assert_eq!(log.messages(), ["Posting to #builds"]);
 ```
 
 To check a step's inputs as Bruk would before running it, use
-`descriptor.prepare_inputs(&schema, &with)`.
+`descriptor.prepare_inputs(&schema, &inputs)`.
+
+For a [verifier](verification.md), supply a fixed `OperationId` through
+`StepExecRequest::with_operation_id`. Simulate a lost acknowledgement by saving the provider
+receipt and dropping the response. Look up that ID twice and assert that both lookups yield
+the same complete result and that the post count remains one. Test a different ID, missing
+evidence, a canceled lookup and a stale account. None can authorize automatic repetition.
 
 For commands, `host.command_handler(&module)` gives the handler, checked as `load` checks it. Build
 the request with the context the window would show, and check a `when` with `When::matches`:

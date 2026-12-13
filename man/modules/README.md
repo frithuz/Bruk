@@ -25,9 +25,9 @@ This guide covers version 0.5 of the module API. It has thirteen contribution po
   Bruk adds to every project's catalog below the repository's own;
 - **issue sources** (`issues.backend`): an issue tracker a project can take its work from, set up
   per project under Project Settings › Issues & intake and synced into the Work Queue;
-- **step types** (`step.type`): a kind of workflow step, offered in the Workflow Editor's palette,
-  set up on a form Bruk draws from a schema the module describes, and run by Bruk's workflow
-  runner through the module;
+- **step types** (`step.type`) register operations under `module/<module id>/<step type id>`.
+  A workflow calls them through `invoke.src` and supplies typed arguments through `invoke.input`.
+  Handlers can optionally verify provider receipts after an interruption.
 - **commands** (`command`): things the module does when people choose them in Bruk's command
   palette (⌘K) or press their keyboard shortcut;
 - **menu items**, **toolbar items** and **status bar items** (`menu.item`, `toolbar.item`,
@@ -69,6 +69,7 @@ Run `cargo doc -p factory-module-api --open` for the reference documentation of 
 - [Definitions](definitions.md)
 - [Issue sources](issue-sources.md)
 - [Step types](step-types.md)
+- [Verifying an interrupted operation](verification.md)
 - [Commands and window chrome](commands.md)
 - [Views](views.md)
 - [Testing](testing.md)

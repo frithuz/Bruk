@@ -1,31 +1,72 @@
 # Step types
 
-A module can contribute workflow step types (`step.type`): kinds of step a workflow runs through
-the module, such as posting to a chat channel or making one model call. Each type shows in the
-Workflow Editor's palette under *From modules*, with its title, subtitle, badge and the module's
-name. A step added from there, or written in a workflow's YAML, is a `module_step` that names its
-type as `<module id>/<step type id>` and sets the type's inputs under `with:`:
+Use a workflow step type (`step.type`) when a state needs to do work through your module.
+An enabled module registers one source per type, named `module/<module id>/<step type id>`.
+The registry gives the editor and runner the same typed inputs, outputs, workspace access
+and module capabilities. This workflow calls OpenRouter with a text prompt and an integer
+token budget. Enable OpenRouter and configure an API key before running it.
 
 ```yaml
-steps:
-  - kind: module_step
-    id: notify
-    name: Tell the channel
-    uses: acme.chat/post
-    with:
-      channel: "#builds"
-      message: "Plan ready: {{ steps.plan.output }}"
+id: review-summary
+meta:
+  bruk:
+    inputs:
+      budget: {type: integer, default: 250}
+initial: review
+states:
+  review:
+    invoke:
+      id: frontend_review
+      src: module/bruk.openrouter/model_call
+      input:
+        prompt: "Give two keyboard checks for a web form."
+        max_tokens: "{{ inputs.budget }}"
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - target: declined
+      onError: {target: unavailable}
+  declined:
+    invoke:
+      id: report_decline
+      src: bruk.fail
+      input: {message: "The model declined. {{ steps.frontend_review.output }}"}
+  unavailable:
+    invoke:
+      id: report_error
+      src: bruk.fail
+      input: {message: Could not run the model call.}
+  done: {type: final}
 ```
 
-Implement `steps::WorkflowStepHandler`, list its id in the manifest, and return it from
-`Module::step_handlers`:
+`review` is a state key. The result belongs to `frontend_review`, the invocation ID.
+Keep that ID when renaming or moving the state so `steps.frontend_review.output` keeps
+working. It must be unique across the machine, including nested states and parallel regions.
+A composite has its own scope. An execution of the same invocation on a later visit gets a
+fresh runtime identity. See [Authoring a workflow](../workflows/statecharts.md).
+
+If validation reports `Unknown or unavailable invocation source`, check the full source,
+the module's manifest and **Settings › Modules**. An unavailable module contributes no
+operations. Restore the original module before recovering an interrupted run that needs it.
+
+## Register a handler
+
+Here is a second operation, `module/acme.chat/post`. Implement `WorkflowStepHandler`,
+declare `post` on the manifest and return the handler from `Module::step_handlers`.
 
 ```rust
-use factory_module_api::steps::{
-    StepExecOutcome, StepExecRequest, StepLogSink, StepPort, StepTypeDescriptor, StepValueType,
-    WorkflowStepHandler,
+use std::sync::Arc;
+use factory_module_api::{
+    CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
+    StepTypeId,
+    services::{ProcessEnvMode, ProcessSpec},
+    steps::{
+        StepExecOutcome, StepExecRequest, StepLogSink, StepPort, StepTypeDescriptor,
+        WorkflowStepHandler,
+    },
 };
 
+struct ChatModule;
 struct PostUpdate;
 
 impl WorkflowStepHandler for PostUpdate {
@@ -34,7 +75,6 @@ impl WorkflowStepHandler for PostUpdate {
             .with_subtitle("Posts a message to a chat channel")
             .with_input(StepPort::text("channel", "Channel").with_required(true))
             .with_input(StepPort::text("message", "Message").with_required(true))
-            .with_input(StepPort::new("urgent", "Urgent", StepValueType::Bool))
             .with_output(StepPort::text("message_id", "Message id"))
     }
 
@@ -74,92 +114,88 @@ impl Module for ChatModule {
 }
 ```
 
-A step type's id only has to be unique within its module, since workflows name it with the module's
-id. Bruk asks for each type's descriptor and form once, when the module is turned on, and refuses
-the module when they don't hold up: the manifest and `step_handlers` disagree, a descriptor has no
-title, a badge that isn't one or two letters, an input or output id that isn't one (up to 64
-lowercase letters, digits, `_` and `-`, starting with a letter) or that it lists twice, or an output
-Bruk records itself (see below), or the form has a field that isn't one of the type's inputs or
-doesn't give values of its type. A module that is off contributes no step types; a workflow step
-whose type isn't on fails when the run reaches it, saying which module it needs, and the step
-inspector says so too.
+Bruk checks the manifest, descriptor and form when it enables the module. Declare each
+handler exactly once. Give it a title, a one- or two-letter badge and unique port IDs per
+direction. Each port ID starts with a lowercase letter and may contain lowercase letters,
+digits, `_` and `-`, up to 64 characters. The form may edit declared inputs of matching types.
 
-| Method | Called for |
+| Method | When Bruk uses it |
 |---|---|
-| `descriptor` | The palette card, the step inspector, and what a step's `with:` may set |
-| `settings_schema` | The step inspector's form; by default a field per input (`StepTypeDescriptor::default_schema`) |
-| `execute` | Each step of the type a run reaches, on the run's thread |
+| `descriptor` | Register the source and its ports, display name, badge and workspace access |
+| `settings_schema` | Build the input form. The default is `StepTypeDescriptor::default_schema` |
+| `execute` | Dispatch a bound invocation on a worker thread |
+| `operation_verifier` | Optionally read an exact receipt during [manual recovery](verification.md) |
 
 ## Inputs and outputs
 
-A step's inputs are the descriptor's `inputs`, each a `StepPort` with a `StepValueType` (text, a
-whole number, a number, on or off, a list of text, or any JSON value). The step inspector edits
-them with a form Bruk draws from `settings_schema`, with the same controls as a settings pane: give
-a field a default, a placeholder, a choice of values, or make it a secret picker, whose value is a
-reference the module reads with `ctx.secrets().get_picked(...)` (and the `secrets` capability).
-Each field's id has to be one of the inputs, of a kind that gives values of the input's type.
+Each `StepPort` declares a `StepValueType` of text, integer, number, boolean, string list or
+JSON. A whole expression such as `"{{ inputs.budget }}"` preserves the integer. Text around it,
+such as `"Limit {{ inputs.budget }}"`, produces a string and fails the `max_tokens` type check.
+Validate checks known values and references. Bruk checks the rendered input against the
+descriptor and the settings form before calling the handler. Use `StepTypeDescriptor::prepare_inputs`
+to test form defaults and constraints.
 
-Before `execute`, Bruk renders the `{{ }}` expressions in the step's `with:` (`inputs.*`,
-`steps.*`, `loop.*`), reads text written for a number or a switch as one, fills in the form's
-defaults, and checks every value against its field and its input
-(`StepTypeDescriptor::prepare_inputs`). A step whose inputs don't fit fails without reaching the
-module, and the editor's Validate finds the same problems beforehand, leaving values with a `{{ }}`
-to the run. The module gets the values as data in `StepExecRequest::inputs` (`text_input`,
-`bool_input`, `integer_input`), never through a shell, so they may hold text no workflow author
-wrote, such as the issue's title.
+Read the resulting data from `StepExecRequest::inputs` or its `text_input`, `bool_input`
+and `integer_input` helpers. A secret picker yields a reference. Use `ctx.secrets().get_picked(...)`
+with the `secrets` capability. Treat issue text, model replies and other external values as data.
+Pass them as separate arguments or via standard input to a process.
 
-What the step returns becomes its outputs for the steps after it:
+The chart evaluates `invoke.onDone` guards in order. During those transitions the result is
+`event.output`. In subsequent states use `steps.<invocation id>`. For the chat handler, an
+invocation with `id: notify` publishes these fields.
 
-| Output | Holds |
+| Field | Value |
 |---|---|
-| `steps.<step id>.output` | the outcome's `summary`, which is also the step's preview |
-| `steps.<step id>.<output>` | each output the descriptor declares, from the outcome's `outputs` |
-| `steps.<step id>.exit_code` | `0` when the step succeeded, `1` when it failed |
+| `steps.notify.output` | The outcome's summary, also used for the preview |
+| `steps.notify.message_id` | The declared text output, when returned by the handler |
+| `steps.notify.exit_code` | `0` for `StepExecOutcome::succeeded` or `1` for `StepExecOutcome::failed` |
+| `steps.notify.status` | `completed` in either case |
 
-Return `StepExecOutcome::failed(...)` when the step ran and its work failed (a check found problems,
-a service said no): the run fails, unless the step is in a loop, whose exit conditions decide
-whether to try again. Return `Err` when the step couldn't run at all: the run fails, in a loop too.
-Outputs the descriptor doesn't declare are left out, with a warning in the step's log, and an output
-can't be named `output`, `exit_code`, `stdout` or `stderr`, which Bruk records itself.
+A service that answers "channel archived" can return `Ok(StepExecOutcome::failed(...))`.
+The chart can branch on exit code 1, try a different channel or route to `bruk.fail`.
+Return `Err(ModuleError)` when the operation could not execute, for example if the service
+could not be reached. Bruk then evaluates `invoke.onError`. Stop cancels the worker separately.
+
+`with_output` accepts text. For a non-text port, supply the JSON encoding of its value.
+Returning `"12"` for an integer port yields the number 12. Include required outputs even on a
+negative result. Bruk drops undeclared outputs and logs a warning. The host reserves `output`,
+`exit_code`, `status`, `stdout` and `stderr`.
 
 ## Running a step
 
-`StepExecRequest` carries the step's id and name, the run's id, its working directory (its
-worktree or the project's checkout), the project, the run's issue when it has one, the loop attempt,
-and `env_token`: the step's environment, the project's variables and "Agent and steps" secrets, as a
-shell step gets them. Pass the token to `ProcessEnvMode::Session` so a process gets them without the
-module holding them, or read them with `EnvironmentService` (`agent_env` needs
-`Capability::AgentEnvironment`). The token is good only during the call.
+`StepExecRequest` includes the invocation ID as `step_id`, display name, run ID, working directory,
+project information and any issue number. Use [`operation_id`](verification.md) to correlate a
+request with a provider receipt. To expose a chart's retry count, declare an integer input and
+map it from the chart's context.
 
-Lines given to the `StepLogSink` show in the step's transcript, an error or a warning with its badge
-(`ERR`, `WARN`), in one *Run* entry named after the step's `uses:`, which opens by itself when the
-step fails; Bruk keeps the first 120 lines. Bruk removes the run's secrets, and any the module read,
-from every line, from the summary and outputs, and from the error, before anyone sees them or a
-later step reads them; it redacts each line on its own, so don't split a value across lines. The
-module counts as busy while a step runs, so it can't be turned off mid-step, and Stop fires the
-`CancelToken`: stop and return `ModuleError::Cancelled`.
+The call-scoped `env_token` grants access to the project's variables and "Agent and steps"
+secrets. Pass it to `ProcessEnvMode::Session` to supply the environment to a process. To read
+it through `EnvironmentService::agent_env`, request `Capability::AgentEnvironment`.
 
-## Steps that only read
+`StepLogSink` lines appear in the run transcript. Bruk retains the first 120 lines and redacts
+known secrets in each line, summary, output and error. Avoid splitting a value across lines.
+The module stays busy during execution. On cancellation, stop work and return `ModuleError::Cancelled`.
 
-A parallel block's lanes run at once in the run's files, and for now they can only read them (see
-[Parallel blocks](../projects/definitions.md#parallel-blocks)). A step type writes unless its
-descriptor says otherwise, so a step of it in a lane keeps its workflow from running, and Validate
-says so. A type that leaves the run's files as they are says it with `with_writes(false)`:
+## Workspace access
+
+A step type can write to the workspace by default. In a parallel state, a writing lane works in
+its own Git copy. The chart selects and merges edits explicitly. For a handler that leaves files
+untouched, such as the chat post above, declare the narrower access.
 
 ```rust
 StepTypeDescriptor::new(StepTypeId::from_static("post"), "Post update", "PU")
     .with_writes(false)
 ```
 
-Bruk holds it to that: once a step of such a type has run, Bruk checks the run's files, puts back
-what changed and fails the step ("`notify` changed `notes.md` though its type says it doesn't
-write"). With other steps running beside it, Bruk checks once they've all ended, and the last of
-them to end fails, naming them all. One that checked out another branch holds the run as Frozen.
+Read-only lanes can share a checkout. Bruk checks for changes when a read-only operation ends,
+or after the last concurrent reader leaves a shared checkout. A violation can fail the step and
+a branch change can freeze the run. A read-only workspace still permits external effects such as
+posting a message. Consider whether a provider can [verify those effects](verification.md).
 
 ## Usage and cost
 
-A step that pays for what it does, such as a model call, says what it used with
-`StepExecOutcome::with_usage`, giving the same `agent::UsageReport` an agent's turn reports:
+For billable requests use `StepExecOutcome::with_usage` with the same `agent::UsageReport` an
+agent turn would return.
 
 ```rust
 let usage = UsageReport::default()
@@ -171,12 +207,8 @@ let usage = UsageReport::default()
 Ok(StepExecOutcome::succeeded(reply.text).with_usage(usage))
 ```
 
-Bruk adds the tokens and the cost to the run's and shows them on the step; it sets no spending
-limit. Count each token once (cached tokens apart from the input, reasoning apart from the output),
-and leave `cost_micros` unset when the service doesn't say what the call cost: Bruk keeps no price
-list, so the step counts its tokens and no cost, and the run's cost says it covers only the steps
-that reported one. Set `cost_is_estimate` when the cost the service reports is its own figure at
-list prices rather than what it billed. A failed outcome can carry usage too, since the tokens were
-spent; an `Err` can't. A report's
-`scope` and context window mean nothing for a step. The OpenRouter module reports each model call's
-tokens and the cost OpenRouter billed this way.
+Count each token once. Exclude cached tokens from input tokens and reasoning tokens from
+output tokens. Leave `cost_micros` unset when the service omits the price. Bruk counts the
+tokens and marks the run cost as incomplete. Set `cost_is_estimate` for a provider estimate.
+A failed outcome can carry usage. An execution error cannot. Bruk ignores `scope` and context
+window for module steps. See [OpenRouter's implementation](../../crates/factory-module-openrouter/src/step.rs).

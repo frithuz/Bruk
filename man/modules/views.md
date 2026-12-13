@@ -226,15 +226,14 @@ that fails shows its error and *Try Again* there, leaving the sidebar, the run v
 inspector as they are. A view can show in several places at once (a status bar popover and a
 sidebar section, say), but in each place at most once.
 
-A step's kind is a `steps::StepKind`: one of Bruk's own, as a workflow's `kind:` names it
-(`AgentTask`, `ShellCommand`, `ApprovalGate`, `Composite`, `Loop`, `CommentOnIssue`,
-`SetIssueStatus`, `Fail`, `Branch`, `Parallel`, written `"agent_task"`,
-`"shell_command"` and so on), or a module's step type, written as its `uses:`
-(`StepKind::module(module, step_type)`, `"acme.chat/post"`). Steps of a run an older Bruk saved
-have no known kind, and only a panel for every step shows for them.
+Filter panels by the host's `steps::StepKind`. For instance, `bruk.shell` corresponds to
+`StepKind::ShellCommand` (`"shell_command"`), `bruk.gate` to `ApprovalGate` and `bruk.agent` to
+`AgentTask`. For `src: module/acme.chat/post` use `StepKind::module(module, step_type)`, whose
+host key is `"acme.chat/post"`. Older history can have an unknown kind. Only unfiltered panels
+appear for those entries.
 
 On the Workflow Run and Workflow Editor pages, every request carries the selected step in its
-context (`CommandContext::step`, a `commands::SelectedStep`): its id in the workflow (empty for a
+context (`CommandContext::step`, a `commands::SelectedStep`): its invocation ID (empty for a
 run an older Bruk saved), its name, its kind when Bruk knows it, and in the run view its number,
 for `WorkspaceReadService::step_output`. A control's `ViewAction` and a command's request carry
 it too, so a panel's button knows which step it was pressed for:

@@ -78,7 +78,7 @@ impl Module for BoardsModule {
 Source ids are unique across modules, as agent ids are: Bruk refuses a module whose source another
 module already provides, or whose manifest and `issue_sources` disagree. Bruk asks for each source's
 `descriptor` and each declared kind’s `filter_qualifiers` at startup and when the module is turned on. Keep them constant.
-Every call gets the project in `IssueProject`: Bruk's id for it, its name and folder, its `origin`
+Project-scoped calls receive an `IssueProject` with Bruk's id for it, its name and folder, its `origin`
 remote's URL (for settings to start from, as GitHub's repository does), and the values on the
 source's settings page for it, defaults filled in. A secret picker field lets people pick a token
 from Bruk's secrets; read it with `get_picked` when it's needed. A module with two sources shares
@@ -93,9 +93,17 @@ one settings map per project between them, so their field ids must differ.
 | `list_pull_requests` | Pull request discovery and filtered searches |
 | `tracker_states` | All states for a project and work kind, including final states |
 | `lookup_work` | Reading one item by kind and number, even when it falls outside a list |
-| `comment_on_issue` | *Comment on issue* steps |
-| `update_labels` | *Set issue status* steps' labels, and the `agent-working` label while a run works on an issue, when the project adds it |
-| `set_status` | *Set issue status* steps' `status:`, in the tracker's own words (GitHub: `open`, `closed`, `not_planned`) |
+| `comment_on_issue` | Post a comment to an issue or pull request |
+| `comment_for_operation` | Post through `bruk.comment` with a durable operation ID. Defaults to `comment_on_issue` |
+| `comment_verifier` | Optionally provide a read-only receipt lookup during recovery |
+| `update_labels` | `bruk.status` label updates, and the `agent-working` label while a run works on an issue, when the project adds it |
+| `set_status` | `bruk.status` with `input.status` in the tracker's own words (GitHub accepts `open`, `closed` and `not_planned`) |
+
+When a tracker supports durable request IDs, attach the `OperationId` from `comment_for_operation`
+to the original post. An [operation verifier](verification.md) may read the exact receipt on
+**Recover Run**. It receives only an ID and cancellation token. If the tracker cannot prove
+who posted a comment or recover the result for that ID, leave `comment_verifier` at its default.
+Searching by body or checking a current label cannot establish the outcome.
 
 ## Work kinds and targets
 

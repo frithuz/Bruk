@@ -47,8 +47,9 @@ everything the module says from then on.
   Kit") on the Workflows page, in the Workflow Editor's palette and wherever agents are picked.
 - **Issue sources** appear under Project Settings › Issues & intake › Sources. A project can
   [connect several sources](../projects/issues.md) and use each in multiple intakes.
-- **Workflow step types** join the Workflow Editor's palette under *From modules* (see
-  [Module steps](../workflows/module-steps.md)).
+- **Workflow step types** appear as operations in the Workflow Editor. A state calls one with
+  `invoke.src` set to `module/<module id>/<step type id>`. See
+  [Module steps](../workflows/module-steps.md).
 - **Commands** are in the command palette (⌘K), which opens from every page and lists Bruk's own
   commands (each where its menu item is available, with its shortcut) and then, under
   *From modules* with each module's name, the commands of the modules that are on and apply where
