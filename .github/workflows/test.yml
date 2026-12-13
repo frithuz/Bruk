@@ -148,6 +148,12 @@ jobs:
           read -r -a cargo_args <<< "$CARGO_ARGS"
           cargo nextest run "${cargo_args[@]}" --locked --no-fail-fast --no-tests=pass
 
+      - name: Check the desktop help server
+        if: contains(needs.plan.outputs.macos_test_args, 'factory-app') || contains(needs.plan.outputs.macos_test_args, '--workspace')
+        run: |
+          cargo build --locked -p factory-desktop
+          python3 scripts/check-mcp.py target/debug/factory-desktop
+
       - name: Stress the UI tests the change reaches
         # The UI test binaries a pull request touches, or all of them when it touches what they're
         # all built from, run again and again beside copies of themselves, with timing jitter, so a

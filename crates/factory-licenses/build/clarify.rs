@@ -31,6 +31,15 @@ pub struct Files {
 /// license's standard text: their files instead, when it does. When it reads them itself (in a
 /// later version, say), these go unused.
 pub const CLARIFIED: &[Files] = &[
+    // The SDK includes its licensing transition notice alongside the license.
+    Files {
+        krate: "rmcp",
+        files: &[("LICENSE", "Apache-2.0")],
+    },
+    Files {
+        krate: "rmcp-macros",
+        files: &[("LICENSE", "Apache-2.0")],
+    },
     // chrono's license file holds both of its licenses, after a notice with its copyright.
     Files {
         krate: "chrono",

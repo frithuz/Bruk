@@ -28,14 +28,13 @@ pub fn init_logging(entrypoint: &'static str) {
 
 /// Registers this crate's Native Shell UI set (`nsh.json` `"rust"`).
 ///
-/// The `main` that `nsh` generates for `nsh run` and `nsh package` calls it before it starts the
-/// app, and does nothing else of Bruk's, so it first checks whether this binary was started as
-/// `<binary> license`, and prints the licenses of what Bruk ships instead of starting the app when
-/// it was, then whether an agent started it as the relay to Bruk's own MCP server, and relays
-/// instead when one did. `factory-desktop`'s `main` (`cargo run`) checks the same way before it
-/// starts the app.
+/// Native Shell calls this before startup. Handle offline help, license
+/// notices and the private relay here, as in the development executable.
 #[native_module("software-factory/native")]
 fn native(registry: &mut Registry) {
+    if let Some(code) = factory_mcp::run_if_asked(updater::current_version) {
+        std::process::exit(code);
+    }
     if let Some(code) = factory_licenses::run_if_asked() {
         std::process::exit(code);
     }

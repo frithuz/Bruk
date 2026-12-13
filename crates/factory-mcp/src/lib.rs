@@ -1,0 +1,37 @@
+//! Headless, read-only help. No desktop loggers or settings on this path.
+mod server;
+
+use rmcp::{
+    ServiceExt,
+    transport::{async_rw::AsyncRwTransport, stdio},
+};
+
+pub fn run_if_asked(version: impl FnOnce() -> String) -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()?.as_os_str() != "mcp" {
+        return None;
+    }
+    if args.next().is_some() {
+        eprintln!("Usage: Bruk mcp");
+        return Some(2);
+    }
+    // Even a panic in a parser must not log an argument or an excerpt.
+    std::panic::set_hook(Box::new(|_| eprintln!("Bruk mcp: internal error")));
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return Some(1);
+    };
+    let status = runtime.block_on(async {
+        let (input, output) = stdio();
+        let transport =
+            AsyncRwTransport::new_server(input, output).with_max_line_length(256 * 1024);
+        let Ok(service) = server::Help::new(version()).serve(transport).await else {
+            return 1;
+        };
+        i32::from(service.waiting().await.is_err())
+    });
+    runtime.shutdown_background();
+    Some(status)
+}

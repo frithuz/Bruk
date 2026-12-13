@@ -29,6 +29,7 @@ factory-machines
 factory-github
 factory-secrets
 factory-config
+factory-mcp
 factory-workflows
 factory-workflow-runtime
 factory-chat

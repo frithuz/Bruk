@@ -4,7 +4,10 @@
 fn main() -> impl std::process::Termination {
     use nsh_platform_macos as platform;
 
-    // Started as `<binary> license`: print the licenses of what Bruk ships, and never start the app.
+    // Handle headless commands before opening the desktop or initializing logs.
+    if let Some(code) = factory_mcp::run_if_asked(|| env!("CARGO_PKG_VERSION").to_owned()) {
+        std::process::exit(code);
+    }
     if let Some(code) = factory_licenses::run_if_asked() {
         std::process::exit(code);
     }

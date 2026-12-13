@@ -356,6 +356,11 @@ jobs:
         # that starts the app instead would open a second Bruk for every session with subagents.
         run: bash scripts/check-mcp-relay.sh ".nsh/out/Bruk.app/Contents/MacOS/Bruk"
 
+      - name: Check the packaged help server
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: python3 scripts/check-mcp.py ".nsh/out/Bruk.app/Contents/MacOS/Bruk" "$RELEASE_VERSION"
+
       - name: Check the app prints its licenses
         # `Bruk license` prints the licenses of what the app ships, as Bruk › Licenses… shows
         # them: the fonts', the Rust standard library's, those of the crates nsh built it through

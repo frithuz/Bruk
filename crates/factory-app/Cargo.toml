@@ -16,6 +16,7 @@ workflow-overview-actions = ["factory-flags/workflow-overview-actions"]
 unreleased = ["factory-flags/unreleased"]
 
 [dependencies]
+factory-mcp.workspace = true
 factory-config.workspace = true
 factory-flags.workspace = true
 factory-fonts.workspace = true

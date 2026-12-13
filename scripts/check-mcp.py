@@ -1,0 +1,98 @@
+"""Exercise the development or packaged executable over pipes, outside the checkout."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class Client:
+    def __init__(self, cwd, *flags):
+        self.cwd = Path(cwd)
+        self.home = self.cwd / "home"
+        self.proc = subprocess.Popen(
+            [binary, "mcp", *flags], cwd=cwd, env=dict(os.environ, BRUK_HOME=str(self.home)),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.serial = 0
+
+    def send(self, method, params, **fields):
+        message = dict(jsonrpc="2.0", method=method, params=params, **fields)
+        self.proc.stdin.write(json.dumps(message).encode() + b"\n")
+        self.proc.stdin.flush()
+
+    def request(self, method, **params):
+        self.serial += 1
+        self.send(method, params, id=self.serial)
+        message = json.loads(self.proc.stdout.readline())
+        assert message["jsonrpc"] == "2.0" and message["id"] == self.serial, message
+        return message
+
+    def initialize(self):
+        info = self.request("initialize", protocolVersion="2025-11-25", capabilities={},
+                            clientInfo=dict(name="test", version="1"))["result"]
+        self.send("notifications/initialized", {})
+        return info
+
+    def call(self, name, **arguments):
+        result = self.request("tools/call", name=name, arguments=arguments)["result"]
+        assert not result.get("isError"), result
+        return result["structuredContent"]
+
+    def rejects(self, name, **arguments):
+        result = self.request("tools/call", name=name, arguments=arguments)
+        assert "error" in result or result["result"]["isError"], result
+
+    def close(self):
+        self.proc.stdin.close()
+        try:
+            status = self.proc.wait(10)
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+        err = self.proc.stderr.read()
+        assert status == 0 and not err, (status, err)
+        assert not self.proc.stdout.read()
+        self.proc.stdout.close()
+        self.proc.stderr.close()
+
+
+class Protocol(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.client = Client(tmp.name)
+        self.addCleanup(self.check_exit)
+        self.info = self.client.initialize()
+        self.tools = self.client.request("tools/list")["result"]["tools"]
+
+    def check_exit(self):
+        self.client.close()
+        self.assertFalse(self.client.home.exists())
+
+    def test_protocol(self):
+        self.assertEqual(self.info["serverInfo"], {"name": "bruk-help", "version": version})
+        self.assertIn("tools", self.info["capabilities"])
+        self.assertEqual(self.tools, [])
+        self.client.rejects("unknown")
+        self.client.send("notifications/cancelled", {"requestId": 99})
+        self.assertIn("result", self.client.request("ping"))
+        bad = subprocess.run([binary, "mcp", "--http", "SENTINEL"], cwd=self.client.cwd,
+                             timeout=10, capture_output=True)
+        self.assertEqual(bad.returncode, 2)
+        self.assertFalse(bad.stdout)
+        self.assertNotIn(b"SENTINEL", bad.stderr)
+        self.client.proc.stdin.write(b'SENTINEL\n')
+        self.client.proc.stdin.flush()
+        self.assertIn("result", self.client.request("ping"))
+
+
+if __name__ == "__main__":
+    binary = str(Path(sys.argv.pop(1)).resolve())
+    version = sys.argv.pop(1) if len(sys.argv) > 1 else "0.0.0"
+    signal.alarm(90)
+    unittest.main()

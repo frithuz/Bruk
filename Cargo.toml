@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/factory-types",
+    "crates/factory-mcp",
     "crates/factory-flags",
     "crates/factory-module-api",
     "crates/factory-acp",
@@ -47,6 +48,10 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "transport-io"] }
+schemars = "1"
+tokio = { version = "1", features = ["rt", "time"] }
+factory-mcp = { path = "crates/factory-mcp" }
 factory-app = { path = "crates/factory-app" }
 factory-chat = { path = "crates/factory-chat" }
 factory-config = { path = "crates/factory-config" }

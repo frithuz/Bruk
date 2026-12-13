@@ -18,6 +18,7 @@ workflow-overview-actions = ["factory-app/workflow-overview-actions"]
 unreleased = ["factory-app/unreleased"]
 
 [dependencies]
+factory-mcp.workspace = true
 factory-app.workspace = true
 # Its `main` prints the licenses of what Bruk ships when started as `<binary> license`.
 factory-licenses.workspace = true
