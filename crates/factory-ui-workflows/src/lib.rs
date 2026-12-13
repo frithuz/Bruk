@@ -4,6 +4,7 @@
 
 mod canvas_drag;
 pub mod chart_diagram;
+pub mod chart_editor;
 pub mod held_back;
 pub mod project_settings;
 pub mod run_form;

@@ -6,6 +6,7 @@
 //! only what reads that domain.
 
 mod agent_pages;
+pub mod chart_editor;
 mod chats;
 mod commands;
 mod dashboard;

@@ -21,3 +21,4 @@ factory-ui-kit.workspace = true
 factory-workflows.workspace = true
 nsh-base.workspace = true
 nsh-core.workspace = true
+serde_json.workspace = true
