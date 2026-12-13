@@ -1436,7 +1436,7 @@ pub fn primary_button(label: String, on_press: impl Fn() + 'static) -> nsh_base:
 }
 
 /// A button for a settings action; destructive ones are drawn in red.
-fn action_button(
+pub fn action_button(
     label: String,
     destructive: bool,
     on_press: impl Fn() + 'static,

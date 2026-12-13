@@ -16,6 +16,12 @@ in the order Bruk checks for a match. Set up connections under **Sources**. Each
 one source and one kind of work. Intakes for the same source and kind share the states you
 choose under **What counts as done**.
 
+To disconnect a source, choose **Edit** under **Sources**, then **Remove source**.
+You can do this even when the module is off. If Bruk lists active or held runs, finish or
+stop them first. Review the intakes Bruk will delete before you confirm. Removal stops
+discovery for this source and clears its waiting and unmatched work. Bruk keeps run
+history and leaves issues and pull requests on the tracker alone.
+
 **For the whole project** controls automatic starts, the shared limit on concurrent runs and
 how often Bruk checks for new work. You can set these before connecting a source.
 

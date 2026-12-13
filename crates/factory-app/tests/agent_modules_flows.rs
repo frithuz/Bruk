@@ -6531,7 +6531,95 @@ fn sync_with_unavailable_board(disabled: bool) {
     if disabled {
         app.wait_for_within("id:ps-source-unavailable-local-board", WAIT)
             .unwrap();
+        app.press("id:ps-source-edit-local-board").unwrap();
+        app.press("id:ps-source-remove-local-board").unwrap();
+        app.wait_for("Bruk will delete the “Board” intake.")
+            .unwrap();
+        assert!(app.screen().shows("Bruk will stop checking this source and clear its waiting and unmatched work. Run history and work on the tracker will stay intact."));
+        app.press("id:ps-source-remove-cancel-local-board").unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:ps-source-remove-confirm-local-board")
+                .unwrap()
+        );
+        assert_eq!(db.load_project_settings(project).unwrap().unwrap(), saved);
+        assert!(
+            db.load_project_work_queue(project)
+                .unwrap()
+                .unwrap()
+                .work_item(&stale)
+                .is_some()
+        );
+
+        app.press("id:ps-source-remove-local-board").unwrap();
+        app.press("id:ps-source-remove-confirm-local-board")
+            .unwrap();
+        app.wait_for_gone("id:ps-source-status-local-board", WAIT)
+            .unwrap();
+        assert!(
+            app.screen()
+                .matches("id:ps-source-status-test-issues")
+                .unwrap()
+        );
+        let saved = db.load_project_settings(project).unwrap().unwrap();
+        assert!(saved.sources.get(&stale.source_id).is_none());
+        assert_eq!(
+            saved
+                .intakes
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Issues"]
+        );
+        let queue = db.load_project_work_queue(project).unwrap().unwrap();
+        assert!(queue.work_item(&stale).is_none());
+        assert!(queue.known_issue(&stale).is_none());
+        assert_eq!(db.list_all_workflow_runs().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn source_removal_identifies_active_and_held_runs() {
+    let _modules = with_fake_and_issues(&Fake::ready());
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let repo = temp.path().join("blocked");
+    write_held_workflow(&repo, "review-it", true, None);
+    let project = add_intake_project(&path, "blocked", &repo, "review-it");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let mut app = start_with_claude(path);
+    sync_intake(&mut app);
+    let check_blocked = |app: &mut App, state: &str| {
+        app.press_key("mod+shift+,").unwrap();
+        app.wait_for_within("id:ps-source-edit-test-issues", WAIT)
+            .unwrap();
+        app.press("id:ps-source-edit-test-issues").unwrap();
+        app.press("id:ps-source-remove-test-issues").unwrap();
+        app.wait_for_within(&format!("#1 review-it ({state})"), WAIT)
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:ps-source-remove-confirm-test-issues")
+                .unwrap()
+        );
+        app.press("id:ps-source-remove-cancel-test-issues").unwrap();
+        assert!(
+            db.load_project_settings(project)
+                .unwrap()
+                .unwrap()
+                .sources
+                .by_module(ISSUES)
+                .is_some()
+        );
+    };
+    check_blocked(&mut app, "active");
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    approve_check_in_inbox(&mut app);
+    wait_until(&mut app, "held run", || {
+        db.list_held_workflow_runs().unwrap().len() == 1
+    });
+    app.press("id:sidebar-work-queue-1").unwrap();
+    check_blocked(&mut app, "held");
 }
 
 #[test]
@@ -6540,7 +6628,7 @@ fn sync_starts_healthy_work_when_another_source_fails() {
 }
 
 #[test]
-fn sync_starts_healthy_work_when_another_module_is_off() {
+fn sync_starts_healthy_work_and_source_removal_clears_only_the_disabled_board() {
     sync_with_unavailable_board(true);
 }
 
