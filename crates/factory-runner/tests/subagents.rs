@@ -45,16 +45,27 @@ use factory_runner::{
 };
 use factory_types::{ProjectSandboxMode, SubagentStatus, SubagentWait};
 use factory_workflows::{
-    definitions::{
-        AgentTaskStepDef, BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin, WorkflowDef,
-        WorkflowNodeDef,
-    },
+    definitions::{BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin, WorkflowDef},
     workflow_run::{
         RunExecutionState, RunStepDetail, RunStepStatus, StepSubagentRun, StepTranscriptEntry,
         WorkflowRunViewData,
     },
 };
 use serde_json::{Map, Value, json};
+
+fn lead_workflow(provider: &AgentProviderId, agent: &str, mcp: &[&str]) -> WorkflowDef {
+    let machine = serde_json::json!({"id":"lead","meta":{"bruk":{"name":"Lead"}},"initial":"lead","states":{
+        "lead":{"meta":{"bruk":{"name":"Lead the work"}},"invoke":{"id":"lead","src":"bruk.agent","input":{"agent":agent,"provider":provider,"mcp":mcp,"prompt":STEP_PROMPT},"onDone":{"target":"done"}}},
+        "done":{"type":"final"}
+    }});
+    WorkflowDef::parse_yaml(
+        "lead",
+        &machine.to_string(),
+        DefinitionOrigin::BuiltIn,
+        "lead.yaml",
+    )
+    .unwrap()
+}
 
 const RELAY: &str = env!("CARGO_BIN_EXE_runner-mcp-relay");
 
@@ -386,30 +397,7 @@ impl Fixture {
             project_name: "repo".to_owned(),
             project_root: self.repo.clone(),
             default_branch: "main".to_owned(),
-            workflow: WorkflowDef {
-                id: "lead".to_owned(),
-                name: "Lead".to_owned(),
-                description: String::new(),
-                draft: false,
-                inputs: BTreeMap::new(),
-                nodes: vec![WorkflowNodeDef::AgentTask(AgentTaskStepDef {
-                    id: "lead".to_owned(),
-                    name: "Lead the work".to_owned(),
-                    agent: Some("lead".to_owned()),
-                    provider: Some(provider.clone()),
-                    model: None,
-                    skills: Vec::new(),
-                    prompt: STEP_PROMPT.to_owned(),
-                    inputs: BTreeMap::new(),
-                    outputs: Vec::new(),
-                    mcp: Vec::new(),
-                    on_failure: None,
-                })],
-                max_concurrent_subagents: None,
-                origin: DefinitionOrigin::BuiltIn,
-                has_triggers: false,
-                max_parallel_steps: None,
-            },
+            workflow: lead_workflow(&provider, "lead", &[]),
             catalog: BrukCatalog::load_for_project(&self.repo),
             inputs: BTreeMap::new(),
             pull_request: None,
@@ -1460,9 +1448,7 @@ fn a_steps_subagents_start_without_the_servers_the_step_started_without() {
             .unwrap();
         }
         let mut req = f.request(Duration::from_secs(10));
-        if let WorkflowNodeDef::AgentTask(step) = &mut req.workflow.nodes[0] {
-            step.agent = Some("gatherer".to_owned());
-        }
+        req.workflow = lead_workflow(&req.default_provider, "gatherer", &[]);
         let events = run_with(req, |control, event| {
             if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
                 assert!(control.resolve_gate(
@@ -2299,15 +2285,11 @@ fn a_codex_step_calls_the_tools_of_the_mcp_server_it_or_its_agent_names() {
     // Lead works in workspace-write, in a step that names `linear`.
     let mut lead = f.request(Duration::from_secs(10));
     lead.run_id = "run-lead".to_owned();
-    if let WorkflowNodeDef::AgentTask(step) = &mut lead.workflow.nodes[0] {
-        step.mcp = vec!["linear".to_owned()];
-    }
+    lead.workflow = lead_workflow(&lead.default_provider, "lead", &["linear"]);
     // Reader names `linear` itself, and its step is read-only.
     let mut reader = f.request(Duration::from_secs(10));
     reader.run_id = "run-reader".to_owned();
-    if let WorkflowNodeDef::AgentTask(step) = &mut reader.workflow.nodes[0] {
-        step.agent = Some("reader".to_owned());
-    }
+    reader.workflow = lead_workflow(&reader.default_provider, "reader", &[]);
     for (req, mode, github) in [
         (
             lead,

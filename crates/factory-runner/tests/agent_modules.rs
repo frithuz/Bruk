@@ -37,10 +37,7 @@ use factory_runner::{
 };
 use factory_types::ProjectSandboxMode;
 use factory_workflows::{
-    definitions::{
-        AgentTaskStepDef, BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin, WorkflowDef,
-        WorkflowNodeDef,
-    },
+    definitions::{BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin, WorkflowDef},
     workflow_run::{RunExecutionState, RunStepStatus, StepTranscriptEntry},
 };
 use serde_json::{Value, json};
@@ -174,30 +171,7 @@ impl Fixture {
             project_name: "repo".to_owned(),
             project_root: self.repo.clone(),
             default_branch: "main".to_owned(),
-            workflow: WorkflowDef {
-                id: "work".to_owned(),
-                name: "Work".to_owned(),
-                description: String::new(),
-                draft: false,
-                inputs: BTreeMap::new(),
-                nodes: vec![WorkflowNodeDef::AgentTask(AgentTaskStepDef {
-                    id: "work".to_owned(),
-                    name: "Do the work".to_owned(),
-                    agent: Some("worker".to_owned()),
-                    provider: Some(provider.clone()),
-                    model: None,
-                    skills: Vec::new(),
-                    prompt: "Do the work.".to_owned(),
-                    inputs: BTreeMap::new(),
-                    outputs: Vec::new(),
-                    mcp: Vec::new(),
-                    on_failure: None,
-                })],
-                max_concurrent_subagents: None,
-                origin: DefinitionOrigin::BuiltIn,
-                has_triggers: false,
-                max_parallel_steps: None,
-            },
+            workflow: agent_workflow(&provider, "worker", false),
             catalog: BrukCatalog::load_for_project(&self.repo),
             inputs: BTreeMap::new(),
             pull_request: None,
@@ -232,11 +206,30 @@ impl Fixture {
     /// [`Fixture::request`] with `agent` as the step's agent.
     fn request_with(&self, sandbox: ProjectSandboxMode, agent: &str) -> WorkflowRunRequest {
         let mut req = self.request(sandbox);
-        if let WorkflowNodeDef::AgentTask(step) = &mut req.workflow.nodes[0] {
-            step.agent = Some(agent.to_owned());
-        }
+        req.workflow = agent_workflow(&req.default_provider, agent, false);
         req
     }
+}
+
+fn agent_workflow(
+    provider: &factory_module_api::AgentProviderId,
+    agent: &str,
+    two: bool,
+) -> WorkflowDef {
+    let mut chart = json!({"id":"work","meta":{"bruk":{"name":"Work"}},"initial":"work","states":{
+        "work":{"meta":{"bruk":{"name":"Do the work"}},"invoke":{"id":"work","src":"bruk.agent","input":{"agent":agent,"provider":provider,"prompt":"Do the work."},"onDone":{"target":if two {"next"} else {"done"}}}},
+        "done":{"type":"final"}
+    }});
+    if two {
+        chart["states"]["next"] = json!({"meta":{"bruk":{"name":"Go on"}},"invoke":{"id":"next","src":"bruk.agent","input":{"agent":agent,"provider":provider,"prompt":"Go on."},"onDone":{"target":"done"}}});
+    }
+    WorkflowDef::parse_yaml(
+        "work",
+        &chart.to_string(),
+        DefinitionOrigin::BuiltIn,
+        "work.yaml",
+    )
+    .unwrap()
 }
 
 /// Collects a run's events until it finishes, calling `on_event` with each as it arrives.
@@ -577,19 +570,27 @@ fn parallel_read_only_antigravity_sessions_each_have_a_copy_until_they_close() {
     req.use_isolated_worktrees = true;
     let worktree = req.runtime_root.as_ref().unwrap().join("worktree");
     let lane = |id: &str| {
-        let step =
-            json!({ "kind": "agent_task", "id": id, "name": id, "agent": "worker", "prompt": id });
-        json!({ "id": id, "steps": [step] })
+        json!({"initial":"task","states":{
+            "task":{"invoke":{"id":id,"src":"bruk.agent","input":{"agent":"worker","prompt":id},"onDone":{"target":"done"}}},
+            "done":{"type":"final","entry":[{"type":"bruk.lane","params":{"status":"ok","value":"{{ event.output }}"}}]}
+        }})
     };
-    req.workflow.nodes = serde_json::from_value(json!([{
-        "kind": "parallel", "id": "reviews", "name": "Reviews",
-        "lanes": [lane("write"), lane("read")]
-    }]))
+    let machine = json!({"id":"work","initial":"reviews","states":{
+        "reviews":{"type":"parallel","states":{"write":lane("write"),"read":lane("read")},"onDone":{"target":"apply","actions":[{"type":"bruk.join","params":{"field":"reviews"}}]}},
+        "apply":{"invoke":{"id":"apply","src":"bruk.merge","input":{"block":"reviews","lanes":"{{ context.reviews.kept }}"},"onDone":{"target":"done"}}},
+        "done":{"type":"final"}
+    }});
+    req.workflow = WorkflowDef::parse_yaml(
+        "work",
+        &machine.to_string(),
+        DefinitionOrigin::BuiltIn,
+        "work.yaml",
+    )
     .unwrap();
 
     let events = run_with(req, |_, event| {
         if let RunnerEvent::StepFinished { node_path, .. } = event
-            && node_path.to_string() == "reviews/read/read"
+            && node_path.to_string() == "reviews/read/task/read"
         {
             // The reader has closed, while the writer still has its file.
             assert!(worktree.join("README.md").is_file());
@@ -1068,13 +1069,7 @@ fn a_step_that_changes_its_agents_settings_holds_the_run_for_each_agent() {
             });
             let f = fixture(agent, fake);
             let mut req = f.request(mode);
-            let mut next = req.workflow.nodes[0].clone();
-            if let WorkflowNodeDef::AgentTask(step) = &mut next {
-                step.id = "next".to_owned();
-                step.name = "Go on".to_owned();
-                step.prompt = "Go on.".to_owned();
-            }
-            req.workflow.nodes.push(next);
+            req.workflow = agent_workflow(&req.default_provider, "worker", true);
             let events = run(req);
             let (status, error) = run_status(&events);
             assert_eq!(
@@ -1218,14 +1213,7 @@ fn a_failed_turn_fails_its_step_however_each_agent_reports_it() {
                 .on_prompt(move |turn| failing_turn(agent, turn, failed));
             let f = fixture(agent, fake);
             let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
-            let WorkflowNodeDef::AgentTask(first) = &req.workflow.nodes[0] else {
-                unreachable!("the run's step is an agent's")
-            };
-            let mut next = first.clone();
-            next.id = "next".to_owned();
-            next.name = "Go on".to_owned();
-            next.prompt = "Go on.".to_owned();
-            req.workflow.nodes.push(WorkflowNodeDef::AgentTask(next));
+            req.workflow = agent_workflow(&req.default_provider, "worker", true);
             let events = run(req);
             let (status, error) = run_status(&events);
             let finished = step_finished(&events);
