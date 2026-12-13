@@ -2007,7 +2007,22 @@ fn a_reset_during_a_run_and_a_chat_reply_stops_both_before_anything_goes() {
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/long-check.yaml"),
         format!(
-            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: '/bin/sh -c ''echo $$ > {}; read _ < {}'' > {} & wait'\n",
+            r##"id: long-check
+meta:
+  bruk:
+    name: Long Check
+description: Runs a shell step that outlasts the test
+initial: Wait
+states:
+  Wait:
+    invoke:
+      id: wait
+      src: bruk.shell
+      input:
+        command: '/bin/sh -c ''echo $$ > {}; read _ < {}'' > {} & wait'
+      onDone: {{target: done}}
+  done: {{type: final}}
+"##,
             started.display(),
             gate.path().display(),
             gone.display()
@@ -2345,7 +2360,7 @@ fn answer_parallel_start_gates(join: &str, broken_mcp: bool) {
     let repo = temp.path().join("repo");
     let dir = repo.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut step = "kind: agent_task, provider: claude, agent: builtin/reviewer".to_owned();
+    let mut step = "provider: claude, agent: builtin/reviewer".to_owned();
     let action = if broken_mcp {
         std::fs::write(
             repo.join(".agents/mcp_config.json"),
@@ -2358,26 +2373,50 @@ fn answer_parallel_start_gates(join: &str, broken_mcp: bool) {
         fake.state().open_timeouts = 2;
         "id:wf-open-try-again"
     };
+    let early = if join == "first" {
+        r#"    always:
+      guard: {type: bruk.lane_succeeded}
+      target: stopping
+      actions: [{type: bruk.join, params: {field: result, policy: first}}]
+  stopping:
+    invoke: {id: stopped, src: bruk.await_stops, input: {block: reviews}, onDone: {target: Finish}}
+"#
+    } else {
+        ""
+    };
     std::fs::write(
         dir.join("reviews.yaml"),
         format!(
-            "id: reviews
-name: Reviews
-max_parallel_steps: 2
-steps:
-  - kind: parallel
-    id: reviews
-    name: Reviews
-    join: {join}
-    lanes:
-      - id: first
-        steps:
-          - {{ {step}, id: a, name: First, prompt: Review A }}
-      - id: second
-        steps:
-          - {{ {step}, id: b, name: Second, prompt: Review B }}
-  - {{ kind: approval_gate, id: finish, name: Finish, prompt: Finish reviews? }}
-"
+            r#"id: reviews
+meta: {{bruk: {{name: Reviews, max_parallel_steps: 2}}}}
+initial: reviews
+states:
+  reviews:
+    type: parallel
+    states:
+      first:
+        initial: First
+        states:
+          First:
+            invoke: {{id: a, src: bruk.agent, input: {{ {step}, prompt: Review A }}, onDone: {{target: done}}}}
+          done:
+            type: final
+            entry: [{{type: bruk.lane, params: {{status: ok, value: "{{{{ event.output }}}}"}}}}]
+      second:
+        initial: Second
+        states:
+          Second:
+            invoke: {{id: b, src: bruk.agent, input: {{ {step}, prompt: Review B }}, onDone: {{target: done}}}}
+          done:
+            type: final
+            entry: [{{type: bruk.lane, params: {{status: ok, value: "{{{{ event.output }}}}"}}}}]
+    onDone:
+      actions: [{{type: bruk.join, params: {{field: result, policy: {join}}}}}]
+      target: Finish
+{early}  Finish:
+    invoke: {{id: finish, src: bruk.gate, input: {{prompt: 'Finish reviews?'}}, onDone: {{target: done}}}}
+  done: {{type: final}}
+"#
         ),
     )
     .unwrap();
@@ -2395,10 +2434,11 @@ steps:
     app.wait_for_within("id:wf-step-card-2 >> text:Done", WAIT)
         .unwrap();
 
+    let finish = if join == "first" { 4 } else { 3 };
     if join == "first" {
         app.wait_for_within("id:wf-step-card-1 >> text:Stopped", WAIT)
             .unwrap();
-        app.wait_for_within("id:wf-step-card-3 >> text:Needs approval", WAIT)
+        app.wait_for_within("id:wf-step-card-3 >> text:Done", WAIT)
             .unwrap();
         app.press("id:wf-step-card-1").unwrap();
         assert!(!app.screen().matches("id:wf-mcp-gate").unwrap());
@@ -2411,11 +2451,14 @@ steps:
             .unwrap();
         assert_eq!(fake.prompt_texts(), ["Review B", "Review A"]);
     }
-    app.wait_for_within("id:wf-step-card-3 >> text:Needs approval", WAIT)
-        .unwrap();
-    app.press("id:wf-step-card-3").unwrap();
+    app.wait_for_within(
+        &format!("id:wf-step-card-{finish} >> text:Needs approval"),
+        WAIT,
+    )
+    .unwrap();
+    app.press(&format!("id:wf-step-card-{finish}")).unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
-    app.wait_for_within("Completed 'Reviews' (3 steps)", WAIT)
+    app.wait_for_within(&format!("Completed 'Reviews' ({finish} steps)"), WAIT)
         .unwrap();
 }
 
@@ -2426,24 +2469,46 @@ fn held_parallel_gates_keep_each_steps_answer_until_resume() {
     let repo = temp.path().join("repo");
     let dir = repo.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("reviews.yaml"), "id: reviews
-name: Reviews
-steps:
-  - kind: parallel
-    id: reviews
-    name: Reviews
-    lanes:
-      - id: first
-        steps:
-          - { kind: approval_gate, id: a, name: First, prompt: Approve A? }
-      - id: second
-        steps:
-          - { kind: approval_gate, id: b, name: Second, choices: [{id: ship, label: Ship it}] }
-      - id: hold
-        steps:
-          - { kind: approval_gate, id: go, name: Begin, prompt: Begin? }
-          - { kind: shell_command, id: move, name: Move, writes: false, command: 'git show-ref --verify --quiet refs/heads/moved || git checkout -q -b moved' }
-").unwrap();
+    std::fs::write(dir.join("reviews.yaml"), r#"id: reviews
+meta: {bruk: {name: Reviews}}
+initial: reviews
+states:
+  reviews:
+    type: parallel
+    states:
+      first:
+        initial: First
+        states:
+          First:
+            invoke: {id: a, src: bruk.gate, input: {prompt: 'Approve A?'}, onDone: {target: done}}
+          done: {type: final}
+      second:
+        initial: Second
+        states:
+          Second:
+            invoke:
+              id: b
+              src: bruk.gate
+              input: {prompt: 'Choose B', choices: [{id: ship, label: Ship it}]}
+              onDone: {target: done}
+          done: {type: final}
+      hold:
+        initial: Begin
+        states:
+          Begin:
+            invoke: {id: go, src: bruk.gate, input: {prompt: 'Begin?'}, onDone: {target: Move}}
+          Move:
+            invoke:
+              id: move
+              src: bruk.shell
+              input:
+                writes: false
+                command: 'git show-ref --verify --quiet refs/heads/moved || git checkout -q -b moved'
+              onDone: {target: done}
+          done: {type: final}
+    onDone: {target: done}
+  done: {type: final}
+"#).unwrap();
     init_repo(&repo);
     let mut app = start_with_db(db_path.clone());
     link_project(&mut app, "reviews", &repo);
@@ -2470,10 +2535,30 @@ steps:
     let db = ProjectDatabase::open(&db_path).unwrap();
     let held = db.list_held_workflow_runs().unwrap();
     let (run, record) = &held[0];
+    let journal = db
+        .workflow_journal(run.project_id, &run.id)
+        .unwrap()
+        .unwrap();
+    let session = journal
+        .checkpoint()
+        .restore(&factory_workflows::registry::Registry::default())
+        .unwrap();
+    let gate = |id: &str| {
+        session
+            .execution
+            .pending()
+            .iter()
+            .find(|job| job.invoke_id == id)
+            .unwrap()
+            .gate_id()
+            .unwrap()
+    };
+    assert_ne!(gate("a"), gate("b"));
     let answers = &record.resume.as_ref().unwrap().gate_answers;
     assert_eq!(answers.len(), 1);
+    assert_eq!(answers, &journal.checkpoint().host().gate_answers);
     assert_eq!(
-        answers[&factory_core::runner::approval_gate_id(&run.id, 1)],
+        answers[&gate("b")],
         factory_workflows::GateAnswer::Choice {
             id: "ship".to_owned(),
             note: None
@@ -2490,7 +2575,7 @@ steps:
     let answers = &held[0].1.resume.as_ref().unwrap().gate_answers;
     assert_eq!(answers.len(), 2);
     assert_eq!(
-        answers[&factory_core::runner::approval_gate_id(&run.id, 0)],
+        answers[&gate("a")],
         factory_workflows::GateAnswer::Approve { note: None }
     );
     app.press("id:wf-held-retry-step").unwrap();
@@ -5133,18 +5218,36 @@ fn a_chat_turn_that_finds_its_agent_signed_out_freezes_it_and_holds_back_its_wor
 fn write_held_workflow(repo_dir: &Path, id: &str, gate: bool, model: Option<&str>) {
     let dir = repo_dir.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&dir).unwrap();
+    let next = if gate { "Check" } else { "Review" };
     let gate = if gate {
-        "  - kind: approval_gate\n    id: check\n    name: Check\n    prompt: Go on to the review?\n"
+        "  Check:\n    invoke: {id: check, src: bruk.gate, input: {prompt: 'Go on to the review?'}, onDone: {target: Review}}\n"
     } else {
         ""
     };
     let model = model
-        .map(|model| format!("    model: {model}\n"))
+        .map(|model| format!("        model: {model}\n"))
         .unwrap_or_default();
     std::fs::write(
         dir.join(format!("{id}.yaml")),
         format!(
-            "id: {id}\nname: {id}\ninputs:\n  issue:\n    type: issue\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n{gate}  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n{model}    prompt: \"Review {{{{ steps.build.output }}}}\"\n  - kind: shell_command\n    id: after\n    name: After\n    command: echo after\n"
+            r##"id: {id}
+meta: {{bruk: {{name: {id}, inputs: {{issue: {{type: issue}}}}}}}}
+initial: Build
+states:
+  Build:
+    invoke: {{id: build, src: bruk.shell, input: {{command: echo built}}, onDone: {{target: {next}}}}}
+{gate}  Review:
+    invoke:
+      id: review
+      src: bruk.agent
+      input:
+        provider: claude
+{model}        prompt: "Review {{{{ steps.build.output }}}}"
+      onDone: {{target: After}}
+  After:
+    invoke: {{id: after, src: bruk.shell, input: {{command: echo after}}, onDone: {{target: done}}}}
+  done: {{type: final}}
+"##
         ),
     )
     .unwrap();
@@ -5163,7 +5266,18 @@ fn write_mcp_workflow(repo_dir: &Path, id: &str) {
     std::fs::write(
         dir.join(format!("{id}.yaml")),
         format!(
-            "id: {id}\nname: {id}\nsteps:\n  - kind: agent_task\n    id: look\n    name: Look\n    provider: claude\n    prompt: Look it up\n    mcp: [slow, stuck, ok]\n"
+            r##"id: {id}
+meta: {{bruk: {{name: {id}}}}}
+initial: Look
+states:
+  Look:
+    invoke:
+      id: look
+      src: bruk.agent
+      input: {{provider: claude, prompt: Look it up, mcp: [slow, stuck, ok]}}
+      onDone: {{target: done}}
+  done: {{type: final}}
+"##
         ),
     )
     .unwrap();
@@ -5203,7 +5317,15 @@ fn wait_held(app: &mut App, state: &str, message: &str, pill: &str) {
             .matches(&format!("id:wf-held-banner >> text:{state}"))
             .unwrap()
     );
-    assert!(screen.shows(pill), "the pill says {pill}");
+    assert!(
+        screen.shows(pill),
+        "expected {pill}, found {:?}",
+        screen
+            .texts()
+            .iter()
+            .filter(|s| s.contains("step"))
+            .collect::<Vec<_>>()
+    );
     assert!(!screen.matches("id:wf-run-steer-input").unwrap());
 }
 
@@ -5324,7 +5446,7 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
         &mut app,
         "Frozen",
         "Stopped before step 'Review': Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules. Turn the module on to resume, or restart fresh.",
-        "Frozen \u{b7} before step 3 of 4",
+        "Frozen \u{b7} before step 3 of 3",
     );
     assert!(
         app.screen()
@@ -5462,7 +5584,7 @@ fn a_run_stops_before_a_step_whose_model_its_agent_stops_listing() {
         &mut app,
         "Frozen",
         "Stopped before step 'Review': Claude no longer offers the model fake-model-9. Resume once it offers the model again, or restart fresh with a model it offers.",
-        "Frozen \u{b7} before step 3 of 4",
+        "Frozen \u{b7} before step 3 of 3",
     );
     // Nothing gives back a model the agent no longer lists.
     assert!(!app.screen().matches("id:wf-held-open-modules").unwrap());
@@ -5504,7 +5626,7 @@ fn a_run_needs_sign_in_before_a_step_whose_agent_is_signed_out_and_goes_on_once_
         &mut app,
         "Needs sign-in",
         "Stopped before step 'Review': Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to resume.",
-        "Needs sign-in \u{b7} before step 3 of 4",
+        "Needs sign-in \u{b7} before step 3 of 3",
     );
     let screen = app.screen();
     assert!(!screen.matches("id:wf-held-resume").unwrap());
@@ -5567,7 +5689,7 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
         &mut app,
         "Needs sign-in",
         "Step 'Review' stopped: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to retry the step.",
-        "Needs sign-in \u{b7} step 2 of 3",
+        "Needs sign-in \u{b7} step 2 of 2",
     );
     let screen = app.screen();
     assert!(!screen.matches("id:wf-held-retry-step").unwrap());
@@ -5634,7 +5756,7 @@ fn a_check_that_finds_the_agent_as_the_held_banner_says_leaves_its_buttons_in_pl
         &mut app,
         "Needs sign-in",
         "Step 'Review' stopped: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to retry the step.",
-        "Needs sign-in \u{b7} step 2 of 3",
+        "Needs sign-in \u{b7} step 2 of 2",
     );
     wait_until(&mut app, "checking Claude again", || fake.state().holding);
 
@@ -5681,7 +5803,7 @@ fn start_run_that_finds_claude_signed_out(app: &mut App) {
         app,
         "Needs sign-in",
         "Step 'Review' stopped: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to retry the step.",
-        "Needs sign-in \u{b7} step 2 of 3",
+        "Needs sign-in \u{b7} step 2 of 2",
     );
 }
 
@@ -5792,7 +5914,7 @@ fn a_sign_out_the_check_confirms_holds_other_runs_before_their_next_step_until_s
         &mut app,
         "Needs sign-in",
         "Stopped before step 'Review': Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to resume.",
-        "Needs sign-in \u{b7} before step 3 of 4",
+        "Needs sign-in \u{b7} before step 3 of 3",
     );
     assert_eq!(fake.prompt_texts(), ["Review built"]);
     assert_eq!(
@@ -5860,7 +5982,7 @@ fn a_cloud_sign_out_the_check_cant_verify_holds_the_run_until_retry_step() {
         &mut app,
         "Needs sign-in",
         &refused,
-        "Needs sign-in \u{b7} step 2 of 3",
+        "Needs sign-in \u{b7} step 2 of 2",
     );
     assert!(app.screen().matches("id:wf-held-retry-step").unwrap());
     assert!(!app.screen().matches("id:wf-held-open-agent").unwrap());
@@ -7182,11 +7304,31 @@ fn review_kit() -> DefinitionBundle {
         )
         .with_composite(
             "two-model-review",
-            "id: two-model-review\nname: Two-model review\ndescription: Two agents review the diff\nsteps:\n  - kind: agent_task\n    id: security\n    name: Security review\n    agent: security-reviewer\n    prompt: Review the diff.\n",
+            r##"id: two-model-review
+meta: {bruk: {name: Two-model review}}
+description: Two agents review the diff
+initial: Security
+states:
+  Security:
+    meta: {bruk: {name: Security review}}
+    invoke:
+      id: security
+      src: bruk.agent
+      input: {agent: security-reviewer, prompt: Review the diff.}
+      onDone: {target: done}
+  done: {type: final}
+"##,
         )
         .with_workflow(
             "security-sweep",
-            "id: security-sweep\nname: Security sweep\nsteps:\n  - kind: composite\n    id: review\n    name: Review\n    uses: two-model-review\n",
+            r##"id: security-sweep
+meta: {bruk: {name: Security sweep}}
+initial: Review
+states:
+  Review:
+    invoke: {id: review, src: composite/two-model-review, onDone: {target: done}}
+  done: {type: final}
+"##,
         )
 }
 
@@ -7240,29 +7382,25 @@ fn a_modules_definitions_join_the_project_with_its_badge_until_it_is_turned_off(
     assert!(app.screen().shows("Module · Review Kit"));
     assert!(app.screen().shows("Built-in"));
 
-    // Its agent and composite are in the editor's palette, with the badge too.
+    // The editor resolves the qualified module operation and can inspect its source.
     app.press("id:wfo-row-security-sweep").unwrap();
     app.press("id:wfo-inspector-edit").unwrap();
     app.wait_for("id:wfe-origin-badge").unwrap();
-    app.wait_for("id:wfe-palette-catalog-agent-security-reviewer")
+    app.wait_for("id:wfe-add-composite/acme.review-kit/two-model-review")
         .unwrap();
-    assert!(
-        app.screen()
-            .matches("id:wfe-palette-catalog-comp-two-model-review")
-            .unwrap()
-    );
-    assert!(
-        app.screen()
-            .shows("Module · Review Kit · Looks for injection")
-    );
-    assert!(
-        app.screen()
-            .shows("Module · Review Kit · Two agents review the diff")
-    );
+    app.press("id:wfe-state-Review").unwrap();
+    app.press("id:wfe-composite/states/Review/invoke").unwrap();
+    app.wait_for("id:wfe-composite-preview").unwrap();
+    assert!(app.screen().texts().iter().any(
+        |s| s.contains("agent: security-reviewer") && s.contains("Two agents review the diff")
+    ));
     app.press("id:wfe-header-validate").unwrap();
-    app.wait_for("Valid workflow — 1 steps, ready to run.")
-        .unwrap();
-    app.press("id:wfe-validation-dismiss").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.starts_with("0 errors"))
+    );
     app.press("id:wfe-header-back").unwrap();
     app.wait_for("id:wfo-row-security-sweep").unwrap();
 
@@ -7357,7 +7495,20 @@ fn a_modules_step_types_join_the_palette_and_their_steps_are_set_up_on_their_for
     std::fs::create_dir_all(&workflows).unwrap();
     std::fs::write(
         workflows.join("notify.yaml"),
-        "id: notify\nname: Notify the team\nsteps:\n  - kind: module_step\n    id: post\n    name: Tell the channel\n    uses: acme.chat/post\n    with:\n      channel: \"#builds\"\n",
+        r##"id: notify
+meta: {bruk: {name: Notify the team}}
+initial: Post
+states:
+  Post:
+    meta: {bruk: {name: Tell the channel}}
+    invoke:
+      id: post
+      src: module/acme.chat/post
+      input:
+        channel: "#builds"
+      onDone: {target: done}
+  done: {type: final}
+"##,
     )
     .unwrap();
     let mut app = start_with_claude(db_path);
@@ -7372,56 +7523,67 @@ fn a_modules_step_types_join_the_palette_and_their_steps_are_set_up_on_their_for
 
     // The palette offers the module's step type, with the module's badge.
     app.press("id:wfo-inspector-edit").unwrap();
-    app.wait_for_within("id:wfe-palette-module-step-acme-chat-post", WAIT)
-        .unwrap();
-    assert!(app.screen().shows("From modules"));
+    let palette = "id:wfe-add-module/acme.chat/post";
+    app.wait_for_within(palette, WAIT).unwrap();
+    app.press("id:wfe-state-Post").unwrap();
+    app.wait_for("Module · Chat").unwrap();
     assert!(
         app.screen()
-            .shows("Module · Chat · Posts a message to a channel")
+            .matches("id:wfe-module-step-post-channel")
+            .unwrap()
     );
-
-    // The workflow's own module step opens on the form its step type describes.
-    app.wait_for("Step 1 · Post update").unwrap();
-    assert!(app.screen().matches("id:wfe-module-step-channel").unwrap());
-    assert!(app.screen().shows("steps.post.output,"));
-    assert!(app.screen().shows("steps.post.message_id,"));
-    // An output too long for the inspector, which has nowhere to break, is cut in its middle
-    // inside it; the others keep to one line (BRUK-236).
-    let outputs = "id:wfe-module-step-outputs";
-    let long = format!("{outputs} >> text:steps.post.message_permalink_for_the_release_thread");
+    assert!(app.screen().shows("steps.post.output · text"));
+    assert!(app.screen().shows("steps.post.message_id · text"));
+    let outputs = "id:wfe-outputs-post";
+    let long =
+        format!("{outputs} >> text:steps.post.message_permalink_for_the_release_thread · text");
     let layout = Layout::of(app.screen());
-    layout.assert_inside(outputs, "id:wfe-inspector");
+    layout.assert_within_sides(outputs, "id:wfe-inspector");
     layout.assert_inside(&long, outputs);
     layout.assert_truncated(&long, nsh_core::EllipsizeMode::Middle);
-    layout.assert_one_line(&format!("{outputs} >> text:steps.post.output,"));
-    assert!(!app.screen().matches("id:wfe-step-detail").unwrap());
+    layout.assert_one_line(&format!("{outputs} >> text:steps.post.output · text"));
 
-    // One added from the palette starts with nothing set, and says what it needs.
-    app.press("id:wfe-palette-module-step-acme-chat-post")
-        .unwrap();
-    app.wait_for("Step 2 · Post update").unwrap();
+    app.type_text("id:wfe-new-key", "Release").unwrap();
+    app.press("id:wfe-add-state").unwrap();
+    app.type_text("id:wfe-new-invoke-id", "announce").unwrap();
+    app.press(palette).unwrap();
     app.press("id:wfe-header-validate").unwrap();
-    app.wait_for("• Step 'Post update': channel is required.")
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.contains("channel") && s.contains("required"))
+    );
+    app.type_text("id:wfe-module-step-announce-channel", "#releases")
         .unwrap();
-    app.press("id:wfe-validation-dismiss").unwrap();
-    app.type_text("id:wfe-module-step-channel", "#releases")
+    app.press("id:wfe-module-step-announce-channel-save")
         .unwrap();
-    app.press("id:wfe-module-step-channel-save").unwrap();
+    app.press("id:wfe-tab-transitions").unwrap();
+    app.type_text("id:wfe-target/states/Release/invoke", "done")
+        .unwrap();
+    app.press("id:wfe-add/states/Release/invoke/onDone")
+        .unwrap();
+    app.press("id:wfe-state-Post").unwrap();
+    let target = "id:wfe-field/states/Post/invoke/onDone/target";
+    app.clear(target).unwrap();
+    app.type_text(target, "Release").unwrap();
     app.press("id:wfe-header-validate").unwrap();
-    app.wait_for("Valid workflow — 2 steps, ready to run.")
-        .unwrap();
-    app.press("id:wfe-validation-dismiss").unwrap();
-
-    // Saved, both steps keep their type and inputs.
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.starts_with("0 errors"))
+    );
     app.press("id:wfe-header-save").unwrap();
     app.wait_for_gone("Unsaved changes", WAIT).unwrap();
     let saved = std::fs::read_to_string(workflows.join("notify.yaml")).unwrap();
-    assert_eq!(saved.matches("uses: acme.chat/post").count(), 2, "{saved}");
-    assert!(saved.contains("kind: module_step"), "{saved}");
-    assert!(
-        saved.contains("#builds") && saved.contains("#releases"),
-        "{saved}"
-    );
+    let chart = factory_workflows::chart::Document::parse(&saved).unwrap();
+    for (key, channel) in [("Post", "#builds"), ("Release", "#releases")] {
+        let invoke = &chart.machine()["states"][key]["invoke"];
+        assert_eq!(invoke["src"], "module/acme.chat/post");
+        assert_eq!(invoke["input"]["channel"], channel);
+    }
+    app.press("id:wfe-tab-details").unwrap();
 
     // Settings › Modules says what it adds. Turned off, its step type leaves the palette, and
     // its steps say why they can't be set up.
@@ -7439,10 +7601,9 @@ fn a_modules_step_types_join_the_palette_and_their_steps_are_set_up_on_their_for
     app.wait_for_within("id:prefs-module-acme-chat-off", WAIT)
         .unwrap();
     app.press_key("mod+w").unwrap();
-    app.wait_for_gone("id:wfe-palette-module-step-acme-chat-post", WAIT)
-        .unwrap();
-    app.wait_for("id:wfe-module-step-missing").unwrap();
-    assert!(!app.screen().shows("From modules"));
+    app.wait_for_gone(palette, WAIT).unwrap();
+    app.wait_for("id:wfe-missing-post").unwrap();
+    assert!(!app.screen().enabled("id:wfe-header-run").unwrap());
 }
 
 // ---- Subagents (BRUK-113) --------------------------------------------------------------------
@@ -7469,7 +7630,19 @@ fn write_delegate_workflow(repo_dir: &Path) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("delegate.yaml"),
-        "id: delegate\nname: Delegate\nmax_concurrent_subagents: 1\nsteps:\n  - kind: agent_task\n    id: lead\n    name: Lead the work\n    agent: lead\n    provider: claude\n    prompt: Lead the work.\n",
+        r##"id: delegate
+meta: {bruk: {name: Delegate, max_concurrent_subagents: 1}}
+initial: Lead
+states:
+  Lead:
+    meta: {bruk: {name: Lead the work}}
+    invoke:
+      id: lead
+      src: bruk.agent
+      input: {agent: lead, provider: claude, prompt: Lead the work.}
+      onDone: {target: done}
+  done: {type: final}
+"##,
     )
     .unwrap();
 }
@@ -7793,7 +7966,19 @@ fn a_live_permission_requests_long_messages_and_path_stay_inside_the_inbox_detai
     std::fs::write(
         dir.join("fetch.yaml"),
         format!(
-            "id: fetch\nname: Fetch\nsteps:\n  - kind: agent_task\n    id: fetch\n    name: {LONG_FETCH_STEP}\n    provider: claude\n    prompt: Please fetch the data.\n"
+            r##"id: fetch
+meta: {{bruk: {{name: Fetch}}}}
+initial: Fetch
+states:
+  Fetch:
+    meta: {{bruk: {{name: {LONG_FETCH_STEP}}}}}
+    invoke:
+      id: fetch
+      src: bruk.agent
+      input: {{provider: claude, prompt: Please fetch the data.}}
+      onDone: {{target: done}}
+  done: {{type: final}}
+"##
         ),
     )
     .unwrap();
@@ -8023,11 +8208,7 @@ fn validating_a_workflow_warns_about_subagents_that_run_otherwise_than_written()
     app.press("id:wfo-inspector-edit").unwrap();
 
     // Claude's models fill in once its check at launch is through.
-    press_for(
-        &mut app,
-        "id:wfe-header-validate",
-        "Valid workflow — 1 steps, ready to run, with 2 warnings.",
-    );
+    press_for(&mut app, "id:wfe-header-validate", "0 errors · 2 warnings");
     let screen = app.screen();
     assert!(screen.shows(
         "• Warning: Step 'Lead the work': subagent 'helper' declares subagents of its own (lead), which are ignored: a subagent can't hand work to subagents."
@@ -8102,11 +8283,7 @@ fn a_running_step_agrees_with_validate_about_its_subagents_models() {
     app.wait_for_within("id:wfo-row-delegate", WAIT).unwrap();
     app.press("id:wfo-row-delegate").unwrap();
     app.press("id:wfo-inspector-edit").unwrap();
-    press_for(
-        &mut app,
-        "id:wfe-header-validate",
-        "Valid workflow — 1 steps, ready to run, with 1 warning.",
-    );
+    press_for(&mut app, "id:wfe-header-validate", "0 errors · 1 warning");
     assert!(app.screen().shows(
         "• Warning: Step 'Lead the work': Claude doesn't offer the model 'fake-model-1' that subagent 'helper' asks for, so it runs on its parent's model."
     ));
@@ -8315,7 +8492,14 @@ fn openrouters_item_about_a_missing_key_shows_in_the_inbox_until_a_key_is_picked
     std::fs::create_dir_all(&workflows).unwrap();
     std::fs::write(
         workflows.join("ask.yaml"),
-        "id: ask\nname: Ask a model\nsteps:\n  - kind: module_step\n    id: ask\n    name: Ask\n    uses: bruk.openrouter/model_call\n    with:\n      prompt: Hi\n",
+        r##"id: ask
+meta: {bruk: {name: Ask a model}}
+initial: Ask
+states:
+  Ask:
+    invoke: {id: ask, src: module/bruk.openrouter/model_call, input: {prompt: Hi}, onDone: {target: done}}
+  done: {type: final}
+"##,
     )
     .unwrap();
     let mut app = start_with_claude(db_path);
@@ -8388,7 +8572,21 @@ fn a_steps_long_config_and_working_dir_wrap_inside_the_step_inspector() {
     .unwrap();
     std::fs::write(
         bruk.join("workflows/review.yaml"),
-        "id: review\nname: Review\nsteps:\n  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n    prompt: Review it\n    skills: [builtin/minimal-diffs, project/keep-each-change-small-and-easy-to-review]\n",
+        r##"id: review
+meta: {bruk: {name: Review}}
+initial: Review
+states:
+  Review:
+    invoke:
+      id: review
+      src: bruk.agent
+      input:
+        provider: claude
+        prompt: Review it
+        skills: [builtin/minimal-diffs, project/keep-each-change-small-and-easy-to-review]
+      onDone: {target: done}
+  done: {type: final}
+"##,
     )
     .unwrap();
     init_repo(&repo_dir);
@@ -9082,11 +9280,14 @@ fn settings_shows_the_name_and_badge_a_module_gives_its_agent_once_it_names_it()
 /// runs out names that work. Once the modules have started, the app comes to be idle (BRUK-254).
 #[test]
 fn a_wait_for_the_app_to_be_idle_that_runs_out_names_what_is_still_busy() {
-    let fake = Fake::starting_as("acme-sentinel", "Sentinel");
+    let fake = Fake::starting_as("acme-startup-probe", "Startup Probe");
     let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
-    add_agents(&db_path, &[AgentProviderId::from_static("acme-sentinel")]);
+    add_agents(
+        &db_path,
+        &[AgentProviderId::from_static("acme-startup-probe")],
+    );
     let app = start_with_db(db_path);
     let still = app
         .work_in_flight()
