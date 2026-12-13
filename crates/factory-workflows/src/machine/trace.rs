@@ -2,7 +2,7 @@
 //! carries only an index into this definition's immutable projection. Strip
 //! it at the adapter boundary, even when the system log is disabled.
 use super::*;
-use crate::projection::Projection;
+use crate::projection::{Projection, Transition};
 
 const TARGET: &str = "bruk::workflow";
 const EDGE: &str = "bruk.transition";
@@ -48,7 +48,36 @@ impl Trace {
     }
 }
 
+fn attempt_limit(edge: &Transition) -> Option<u64> {
+    let guard = edge.guard.as_ref()?;
+    if guard["type"] == "bruk.attempts_left" {
+        guard["params"]["limit"].as_u64()
+    } else {
+        None
+    }
+}
+
 impl Run {
+    pub(super) fn trace_stopped_loops(&self) {
+        if let Some(trace) = &self.trace
+            && log::log_enabled!(target: TARGET, log::Level::Info)
+        {
+            for job in &self.pending {
+                if let Some((edge, max)) = trace
+                    .view
+                    .transitions
+                    .iter()
+                    .filter(|edge| edge.invoke_id.as_deref() == Some(job.invoke_id.as_str()))
+                    .find_map(|edge| Some((edge, attempt_limit(edge)?)))
+                {
+                    log::info!(target: TARGET,
+                        "workflow.loop.judged run_id={} loop={} attempt={} max={max} result=stopped",
+                        self.run_id.escape_debug(), trace.qualify(&edge.from), job.id.attempt.escape_debug());
+                }
+            }
+        }
+    }
+
     pub(super) fn trace_state(&self, reason: &str) {
         if let Some(trace) = &self.trace
             && log::log_enabled!(target: TARGET, log::Level::Trace)
@@ -74,7 +103,7 @@ impl Run {
             if event["type"] != EDGE {
                 return true;
             }
-            if log::log_enabled!(target: TARGET, log::Level::Trace)
+            if log::log_enabled!(target: TARGET, log::Level::Info)
                 && let Some(index) = event["edge"].as_u64()
                 && let Some(edge) = trace.view.transitions.get(index as usize)
             {
@@ -83,6 +112,35 @@ impl Run {
                     .and_then(|id| self.pending.iter().find(|w| w.invoke_id == *id))
                     .map_or("-", |w| w.id.attempt.as_str());
                 let targets = edge.to.iter().map(|p| trace.qualify(p)).collect::<Vec<_>>().join(",");
+                let run_id = self.run_id.escape_debug();
+                let source = trace.qualify(&edge.from);
+                if matches!(edge.trigger.as_str(), "onError" | "onTimeout" | "onRejection") {
+                    log::info!(target: TARGET,
+                        "workflow.step.handled run_id={run_id} step={source} handler={} target=[{targets}] attempt={attempt}",
+                        edge.trigger);
+                }
+                // A statechart has ordered alternatives, not a separate loop node.
+                // Read only the selected edge and the declared attempt limit. Never
+                // copy the guard expression, a gate note, or the current context.
+                let alternatives = trace.view.transitions.iter().enumerate().filter(|(_, other)| {
+                    other.from == edge.from && other.trigger == edge.trigger && other.invoke_id == edge.invoke_id
+                });
+                if alternatives.clone().any(|(_, other)| other.guard.is_some()) {
+                    log::info!(target: TARGET,
+                        "workflow.branch.taken run_id={run_id} branch={source} case=[{targets}] edge={index} attempt={attempt}");
+                }
+                if let Some((at, max)) = alternatives
+                    .filter_map(|(at, edge)| Some((at, attempt_limit(edge)?)))
+                    .min_by_key(|(at, _)| at.abs_diff(index as usize))
+                {
+                    let result = match (index as usize).cmp(&at) {
+                        std::cmp::Ordering::Less => "passed",
+                        std::cmp::Ordering::Equal => "again",
+                        std::cmp::Ordering::Greater => "out_of_attempts",
+                    };
+                    log::info!(target: TARGET,
+                        "workflow.loop.judged run_id={run_id} loop={source} attempt={attempt} max={max} result={result} target=[{targets}]");
+                }
                 log::trace!(target: TARGET,
                     "workflow.machine.transition run_id={} path={} invoke={} attempt={} trigger={} to=[{targets}] edge={} guarded={}",
                     self.run_id.escape_debug(), trace.qualify(&edge.from), invocation.escape_debug(), attempt.escape_debug(),

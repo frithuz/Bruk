@@ -475,7 +475,11 @@ fn skills_warning(working_dir: &Path) -> Option<String> {
 /// opening, so a named pipe can't block the session from opening.
 fn read_settings_file(path: &Path) -> Option<Value> {
     let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_PROJECT_SETTINGS_BYTES {
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_PROJECT_SETTINGS_BYTES {
+        log::warn!(target: "bruk::modules", "claude.settings.skipped path={} reason=too_large bytes={}", path.display(), meta.len());
         return None;
     }
     let mut bytes = Vec::new();
@@ -484,7 +488,17 @@ fn read_settings_file(path: &Path) -> Option<Value> {
         .take(MAX_PROJECT_SETTINGS_BYTES)
         .read_to_end(&mut bytes)
         .ok()?;
-    serde_json::from_slice(&bytes).ok()
+    match serde_json::from_slice(&bytes) {
+        Ok(value @ Value::Object(_)) => Some(value),
+        Ok(_) => {
+            log::warn!(target: "bruk::modules", "claude.settings.skipped path={} reason=not_object", path.display());
+            None
+        }
+        Err(err) => {
+            log::warn!(target: "bruk::modules", "claude.settings.skipped path={} reason=invalid_json line={}", path.display(), err.line());
+            None
+        }
+    }
 }
 
 /// What Bruk writes to `<CLAUDE_CONFIG_DIR>/settings.json`: `auto` and `bypassPermissions`

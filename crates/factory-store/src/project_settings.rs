@@ -34,6 +34,8 @@ use crate::workflows_overview::{Workflows, workflows};
 #[derive(Clone, Default)]
 pub(crate) struct ProjectSettingsState {
     pub(crate) project_settings: BTreeMap<String, ProjectSettings>,
+    /// Never save in-memory defaults over a row this launch couldn't read.
+    pub(crate) unreadable_settings: BTreeSet<factory_types::ProjectId>,
     pub(crate) project_settings_tab: ProjectSettingsTab,
     pub(crate) project_settings_feedback: Option<String>,
     pub(crate) project_settings_error: Option<String>,
@@ -99,10 +101,21 @@ impl Queues {
 }
 
 impl ProjectSettingsState {
+    fn check_writable(&self, id: factory_types::ProjectId) -> Result<(), String> {
+        if self.unreadable_settings.contains(&id) {
+            return Err("Could not save project settings because the saved settings could not be read. Reopen Bruk to try again.".to_owned());
+        }
+        Ok(())
+    }
+
     pub(crate) fn persist_project_settings_by_name(&mut self, core: &Core, project_name: &str) {
         let Some(project_id) = core.project_id_by_name(project_name) else {
             return;
         };
+        if let Err(err) = self.check_writable(project_id) {
+            self.project_settings_error = Some(err);
+            return;
+        }
         let Some(settings) = self.project_settings.get(project_name).cloned() else {
             return;
         };
@@ -112,7 +125,7 @@ impl ProjectSettingsState {
         {
             log::error!(
                 target: "bruk::storage",
-                "db.save_project_settings_failed project_id={project_id} project={project_name:?} err={err}"
+                "db.save_project_settings_failed project_id={project_id} project={project_name:?} err={}", err.diagnostic()
             );
             self.project_settings_error = Some(format!("Could not save project settings: {err}"));
         }
@@ -345,7 +358,7 @@ pub fn toggle_project_intake(id: factory_types::IntakeId) {
 /// Clear only this suspension. The next normal scheduling pass still checks the
 /// project switch and available slots.
 pub fn resume_project_intake(id: factory_types::IntakeId) {
-    edit_project_routing("resume automatic starting", |_, settings, queue| {
+    if edit_project_routing("resume automatic starting", |_, settings, queue| {
         settings
             .intakes
             .edit(id, |row| {
@@ -357,7 +370,11 @@ pub fn resume_project_intake(id: factory_types::IntakeId) {
             .map_err(|err| err.to_string())?;
         queue.intakes = settings.intakes.clone();
         Ok(())
-    });
+    }) {
+        log::info!(target: "bruk::work_queue",
+            "work_queue.auto_start.set project={:?} intake={id} on=true via=settings",
+            core().with_untracked(|core| core.selected_project_name()));
+    }
 }
 
 /// Reordering changes priority only, so existing workflow assignments need no validation.
@@ -488,6 +505,7 @@ fn edit_project_routing(
             let mut queue = queues().with_untracked(|queues| queues.queue_for_name(core, &project));
             let result = edit(core, &mut settings, &mut queue).and_then(|()| {
                 if let (Some(db), Some(id)) = (&core.db, core.project_id_by_name(&project)) {
+                    project_settings().with_untracked(|state| state.check_writable(id))?;
                     db.lock()
                         .map_err(|err| format!("Could not {action}: {err}"))?
                         .save_project_settings_and_queue(id, &settings, &queue)
@@ -521,6 +539,7 @@ pub fn set_project_github_token(raw_token: &str, expiry: &str, on_saved: impl Fn
     let expires_on = match parse_expiry_date(expiry) {
         Ok(expires_on) => expires_on,
         Err(err) => {
+            log::warn!(target: "bruk::secrets", "github.token_save_failed project={:?} reason=invalid_expiry", core().with_untracked(Core::selected_project_name));
             project_settings().update(|s| {
                 s.project_settings_feedback = None;
                 s.project_settings_error = Some(err);
@@ -538,10 +557,12 @@ pub fn set_project_github_token(raw_token: &str, expiry: &str, on_saved: impl Fn
                     // The project's settings change only once the token is saved.
                     let mut checked = settings.ensure_project_settings_mut(core).clone();
                     if let Err(err) = checked.set_github_token(raw_token) {
+                        log::warn!(target: "bruk::secrets", "github.token_save_failed project={project_name:?} reason=invalid_token");
                         settings.project_settings_error = Some(err.to_string());
                         return;
                     }
                     if core.demo_mode {
+                        log::info!(target: "bruk::secrets", "github.token_saved project={project_name:?} demo=true");
                         *settings.ensure_project_settings_mut(core) = checked;
                         settings.project_settings_error = None;
                         settings.project_settings_feedback = Some(
@@ -553,6 +574,7 @@ pub fn set_project_github_token(raw_token: &str, expiry: &str, on_saved: impl Fn
                         return;
                     }
                     let Some(db) = core.db.clone() else {
+                        log::warn!(target: "bruk::secrets", "github.token_save_failed project={project_name:?} reason=db_unavailable");
                         settings.project_settings_error = Some(
                             "Could not save GitHub token in Keychain: database unavailable."
                                 .to_owned(),
@@ -615,15 +637,23 @@ pub fn set_project_github_token(raw_token: &str, expiry: &str, on_saved: impl Fn
         move || target.save(&db, store.as_ref(), &secret, None),
         move |s, res| match res {
             Ok(rec) => {
+                log::info!(target: "bruk::secrets", "github.token_saved project={project_name:?} secret_id={}", rec.id);
                 s.secrets.refresh_secrets_state(s.core);
                 refresh_github_token_previews(s, &rec);
                 // A project removed meanwhile keeps nothing; the token stays saved for others.
                 let Some(settings) = s.settings.project_settings.get_mut(&project_name) else {
                     return false;
                 };
+                let from = settings.github_auth_mode;
                 if settings.set_github_token(token.expose_secret()).is_err() {
                     return false;
                 }
+                log_access_change(
+                    &project_name,
+                    "github_auth_mode",
+                    from,
+                    settings.github_auth_mode,
+                );
                 settings.github_pat_id = Some(rec.id);
                 settings
                     .sources
@@ -636,6 +666,7 @@ pub fn set_project_github_token(raw_token: &str, expiry: &str, on_saved: impl Fn
                 true
             }
             Err(err) => {
+                log::warn!(target: "bruk::secrets", "github.token_save_failed project={project_name:?} reason=keychain_save");
                 s.settings.project_settings_error =
                     Some(format!("Could not save GitHub token in Keychain: {err}"));
                 false
@@ -658,6 +689,8 @@ pub fn select_project_github_pat(secret_id: &str) {
                         .and_then(|r| r.preview.as_deref())
                         .map(|p| p.trim_start_matches('…').to_owned());
                     let settings = settings_state.ensure_project_settings_mut(core);
+                    log_access_change(&settings.project_name, "github_auth_mode", settings.github_auth_mode, IssueSourceAuthMode::PersonalToken);
+                    log::info!(target: "bruk::secrets", "github.token_selected project={:?} secret_id={secret_id}", settings.project_name);
                     settings.github_auth_mode = IssueSourceAuthMode::PersonalToken;
                     settings.github_pat_id = Some(secret_id.to_owned());
                     settings.github_token_last4 = last4;
@@ -680,6 +713,12 @@ pub fn use_project_github_cli() {
         project_settings().update(|settings_state| {
             let demo = core.demo_mode;
             let settings = settings_state.ensure_project_settings_mut(core);
+            log_access_change(
+                &settings.project_name,
+                "github_auth_mode",
+                settings.github_auth_mode,
+                IssueSourceAuthMode::GitHubCli,
+            );
             settings.use_github_cli();
             if !demo {
                 settings
@@ -756,6 +795,9 @@ pub fn toggle_project_auto_start() {
         project_settings().update(|state| {
             let settings = state.ensure_project_settings_mut(core);
             settings.auto_start_matching_work = !settings.auto_start_matching_work;
+            log::info!(target: "bruk::work_queue",
+                "work_queue.auto_start.set project={:?} on={} via=settings",
+                settings.project_name, settings.auto_start_matching_work);
             state.persist_active_project_settings(core);
         })
     });
@@ -770,6 +812,9 @@ pub fn toggle_project_trusted_authors_only(source_id: &ProjectSourceId) {
                     let settings = settings_state.ensure_project_settings_mut(core);
                     if let Some(source) = settings.sources.settings_mut(source_id) {
                         source.trusted_authors_only = !source.trusted_authors_only;
+                        log::info!(target: "bruk::work_queue",
+                            "work_queue.trust.changed project={:?} source={} trusted_authors_only={} via=settings",
+                            settings.project_name, source_id.as_str().escape_debug(), source.trusted_authors_only);
                     }
                     settings_state.project_settings_error = None;
                     queues.sync_queue_from_project_settings(core, settings_state);
@@ -1035,11 +1080,24 @@ pub fn step_project_step_timeout(delta: i32) {
     });
 }
 
+fn log_access_change<T: std::fmt::Debug + PartialEq>(project: &str, field: &str, from: T, to: T) {
+    if from != to {
+        log::info!(target: "bruk::projects", "project_settings.changed project={project:?} field={field} from={from:?} to={to:?}");
+    }
+}
+
 pub fn toggle_project_require_approval_for_ci() {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {
             let settings = settings_state.ensure_project_settings_mut(core);
-            settings.require_approval_for_ci = !settings.require_approval_for_ci;
+            let from = settings.require_approval_for_ci;
+            settings.require_approval_for_ci = !from;
+            log_access_change(
+                &settings.project_name,
+                "require_approval_for_ci",
+                from,
+                !from,
+            );
             settings_state.persist_active_project_settings(core);
         })
     });
@@ -1048,7 +1106,9 @@ pub fn toggle_project_require_approval_for_ci() {
 pub fn set_project_sandbox_mode(mode: ProjectSandboxMode) {
     core().with_untracked(|core| {
         project_settings().update(|settings| {
-            settings.ensure_project_settings_mut(core).sandbox_mode = mode;
+            let ps = settings.ensure_project_settings_mut(core);
+            log_access_change(&ps.project_name, "sandbox_mode", ps.sandbox_mode, mode);
+            ps.sandbox_mode = mode;
             settings.persist_active_project_settings(core);
         })
     });
@@ -1058,10 +1118,14 @@ pub fn set_project_sandbox_mode(mode: ProjectSandboxMode) {
 pub fn set_project_network_requests(answer: SandboxRequestAnswer) {
     core().with_untracked(|core| {
         project_settings().update(|settings| {
-            settings
-                .ensure_project_settings_mut(core)
-                .sandbox_network
-                .network_requests = answer;
+            let ps = settings.ensure_project_settings_mut(core);
+            log_access_change(
+                &ps.project_name,
+                "network_requests",
+                ps.sandbox_network.network_requests,
+                answer,
+            );
+            ps.sandbox_network.network_requests = answer;
             settings.persist_active_project_settings(core);
         })
     });
@@ -1072,10 +1136,14 @@ pub fn set_project_network_requests(answer: SandboxRequestAnswer) {
 pub fn set_project_sandbox_escapes(answer: SandboxRequestAnswer) {
     core().with_untracked(|core| {
         project_settings().update(|settings| {
-            settings
-                .ensure_project_settings_mut(core)
-                .sandbox_network
-                .sandbox_escapes = answer;
+            let ps = settings.ensure_project_settings_mut(core);
+            log_access_change(
+                &ps.project_name,
+                "sandbox_escapes",
+                ps.sandbox_network.sandbox_escapes,
+                answer,
+            );
+            ps.sandbox_network.sandbox_escapes = answer;
             settings.persist_active_project_settings(core);
         })
     });
@@ -1107,6 +1175,7 @@ pub fn add_project_trusted_host(entry: &str) -> bool {
             {
                 Ok(host) => {
                     settings.project_settings_error = None;
+                    log::info!(target: "bruk::projects", "project_settings.trusted_host_added project={:?} host={host}", core.selected_project_name());
                     settings.project_settings_feedback = Some(format!("Trusted {host}."));
                     settings.persist_active_project_settings(core);
                     added = true;
@@ -1128,6 +1197,7 @@ pub fn remove_project_trusted_host(entry: &str) {
                 .remove_trusted_host(&entry)
             {
                 settings.project_settings_error = None;
+                log::info!(target: "bruk::projects", "project_settings.trusted_host_removed project={:?} host={entry}", core.selected_project_name());
                 settings.project_settings_feedback = Some(format!("Stopped trusting {entry}."));
                 settings.persist_active_project_settings(core);
             }

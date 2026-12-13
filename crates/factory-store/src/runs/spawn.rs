@@ -727,7 +727,13 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
             })
         })
     });
+    let refuse = |reason: &str| {
+        let action = if retried { "retry" } else { "resume" };
+        log::warn!(target: "bruk::workflow",
+            "workflow.run.{action}_refused run_id={} reason={reason}", saved.id.escape_debug());
+    };
     let Some(launch) = launch else {
+        refuse("project_unregistered");
         return Err(format!(
             "Run #{} can't resume: its project is no longer registered",
             saved.run_number
@@ -736,13 +742,18 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
     let journal = launch
         .db
         .as_ref()
-        .ok_or("Run storage unavailable")?
+        .ok_or("Run storage unavailable")
+        .inspect_err(|_| refuse("no_storage"))?
         .lock()
+        .inspect_err(|_| refuse("db_lock_poisoned"))
         .map_err(|e| e.to_string())?
         .workflow_journal(saved.project_id, &saved.id)
+        .inspect_err(|_| refuse("journal_read_failed"))
         .map_err(|e| e.to_string())?
-        .ok_or("No machine checkpoint for this run")?;
-    let config = machine::prepare(&launch, Some(journal))?;
+        .ok_or("No machine checkpoint for this run")
+        .inspect_err(|_| refuse("missing_checkpoint"))?;
+    let config =
+        machine::prepare(&launch, Some(journal)).inspect_err(|_| refuse("machine_setup_failed"))?;
 
     if let Some(key) = queues()
         .with_untracked(|queues| held.queue_key(queues.work_queues.get(&saved.project_name)?))
@@ -1496,8 +1507,16 @@ fn start_machine(
                         clean_up_finished_run_worktree(&run_id, checkout, ssh_auth_sock.clone())
                             .await;
                     }
-                    break;
+                    return;
                 }
+            }
+            // Quitting deliberately interrupts the runner after removing its registration.
+            if runner_registry().lock().is_ok_and(|reg| !reg.active_runs.contains_key(&run_id)) {
+                log::info!(target: "bruk::workflow",
+                    "workflow.run.events_closed_without_finish run_id={run_id} run_number={run_number} reason=unregistered");
+            } else {
+                log::error!(target: "bruk::workflow",
+                    "workflow.run.events_closed_without_finish run_id={run_id} run_number={run_number}");
             }
         });
     });

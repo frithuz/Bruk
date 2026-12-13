@@ -32,20 +32,29 @@ impl Step for SetIssueStatusStepDef {
 /// redirect a saved run to another tracker with the same issue number.
 fn issue_target(
     request: &crate::WorkflowRunRequest,
+    step_index: usize,
 ) -> Result<Option<(&RunIssueSource, WorkTarget)>, RunnerError> {
     let Some(key) = &request.work_key else {
+        log::info!(target: "bruk::workflow",
+            "workflow.step.issue_skipped run_id={} step_index={step_index} reason=no_linked_item",
+            request.run_id.escape_debug());
         return Ok(None);
     };
     let source = request
         .issue_source
         .as_ref()
-        .filter(|source| source.source_id == key.source_id)
-        .ok_or_else(|| {
-            RunnerError::Process(format!(
-                "The original issue source '{}' is no longer configured for this project",
-                key.source_id.as_str()
-            ))
-        })?;
+        .filter(|source| source.source_id == key.source_id);
+    log::info!(target: "bruk::workflow",
+        "workflow.step.issue_target run_id={} step_index={step_index} project_id={} source={} kind={} number={} provider={}",
+        request.run_id.escape_debug(), request.project_id, key.source_id.as_str().escape_debug(),
+        key.kind.as_str(), key.number,
+        source.map_or("-", |s| s.id.as_str()).escape_debug());
+    let source = source.ok_or_else(|| {
+        RunnerError::Process(format!(
+            "The original issue source '{}' is no longer configured for this project",
+            key.source_id.as_str()
+        ))
+    })?;
     Ok(Some((source, key.target())))
 }
 
@@ -58,7 +67,7 @@ fn comment_on_issue(
     let node_path = &input.path;
     let started = Instant::now();
     let body = env.redactor.redact(&step.body);
-    let target = issue_target(env.request);
+    let target = issue_target(env.request, step_index);
 
     let _ = env.tx.send(RunnerEvent::StepStarted {
         step_index,
@@ -121,7 +130,7 @@ fn set_issue_status(
     let step_index = input.index;
     let node_path = &input.path;
     let started = Instant::now();
-    let target = issue_target(env.request);
+    let target = issue_target(env.request, step_index);
     let status = step
         .status
         .as_deref()

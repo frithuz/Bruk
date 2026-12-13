@@ -29,8 +29,14 @@ pub fn upsert_command_manager(config: CommandManagerConfig) -> bool {
                     }
                     let list = &mut core.preferences.secrets.command_managers;
                     match list.iter_mut().find(|m| m.id == config.id) {
-                        Some(existing) => *existing = config.clone(),
-                        None => list.push(config.clone()),
+                        Some(existing) => {
+                            *existing = config.clone();
+                            log::info!(target: "bruk::secrets", "secrets.manager.changed manager={}", config.id);
+                        }
+                        None => {
+                            list.push(config.clone());
+                            log::info!(target: "bruk::secrets", "secrets.manager.added manager={}", config.id);
+                        }
                     }
                     secrets.secrets_error = None;
                     secrets.secrets_feedback =
@@ -60,10 +66,12 @@ pub fn remove_command_manager(id: &str) {
                         .filter(|m| m.id == id)
                         .flat_map(|m| m.auth_env.values().cloned())
                         .collect();
-                    core.preferences
-                        .secrets
-                        .command_managers
-                        .retain(|m| m.id != id);
+                    let list = &mut core.preferences.secrets.command_managers;
+                    let before = list.len();
+                    list.retain(|m| m.id != id);
+                    if list.len() != before {
+                        log::info!(target: "bruk::secrets", "secrets.manager.removed manager={id}");
+                    }
                     secrets.secrets_error = None;
                     secrets.secrets_feedback = Some(format!("Removed command manager '{id}'."));
                     core.persist_preferences(prefs_window, secrets);

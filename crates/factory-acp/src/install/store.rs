@@ -415,8 +415,23 @@ impl VersionStore {
     ) -> Result<InstallState, ModuleError> {
         let _guard = lock(&self.lock);
         let mut state = self.load(ctx)?;
+        let previous = state.current.clone();
         apply(&mut state)?;
         self.save(ctx, &state)?;
+        if previous != state.current {
+            ctx.log().info(
+                LOG_TARGET,
+                &format!(
+                    "install.version_changed from={} to={}",
+                    factory_module_api::services::diagnostic_id(
+                        previous.as_deref().unwrap_or("none")
+                    ),
+                    factory_module_api::services::diagnostic_id(
+                        state.current.as_deref().unwrap_or("none")
+                    )
+                ),
+            );
+        }
         self.prune_locked(ctx, &mut state)?;
         Ok(state)
     }

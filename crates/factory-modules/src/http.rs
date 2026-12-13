@@ -247,16 +247,12 @@ impl HostHttpService {
         }
     }
 
-    fn check_host(&self, url: &str) -> Result<String, HttpError> {
-        let host = https_host(url)?;
+    fn check_host(&self, url: &str, record: &mut RequestLog) -> Result<String, HttpError> {
+        let host = https_host(url).inspect_err(|_| record.host = "-".into())?;
+        record.host = host.clone();
         if Capability::granted(&self.grants, CapabilityRequest::Network { host: &host }) {
             Ok(host)
         } else {
-            log::warn!(
-                target: "bruk::modules",
-                "module={} denied=network host={host}",
-                self.module_id
-            );
             Err(HttpError::Denied {
                 reason: format!(
                     "module `{}` can't reach {host}: its manifest doesn't ask for it",
@@ -270,7 +266,7 @@ impl HostHttpService {
     /// repeats it, any other redirect turns it into a GET without the body.
     fn open(
         &self,
-        method: HttpMethod,
+        record: &mut RequestLog,
         url: &str,
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
@@ -278,17 +274,18 @@ impl HostHttpService {
         cancel: &CancelToken,
     ) -> Result<(String, TransportResponse), HttpError> {
         let mut current = url.to_owned();
-        let mut host = self.check_host(&current)?;
+        let mut host = self.check_host(&current, record)?;
         let mut headers = headers.clone();
-        let mut method = method;
+        let mut method = record.method;
         let mut body = body;
-        for _ in 0..=MAX_REDIRECTS {
+        for redirects in 0..=MAX_REDIRECTS {
             if cancel.is_cancelled() {
                 return Err(HttpError::Cancelled);
             }
             let response = self
                 .transport
                 .send(method, &current, &headers, body, timeout)?;
+            record.status = Some(response.status);
             let is_redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
             if !is_redirect {
                 return Ok((current, response));
@@ -309,7 +306,9 @@ impl HostHttpService {
                     message: format!("HTTP {} redirect without a Location", response.status),
                 })?;
             current = resolve_redirect(&current, location);
-            let next_host = self.check_host(&current)?;
+            record.redirects = redirects + 1;
+            record.status = None;
+            let next_host = self.check_host(&current, record)?;
             if next_host != host {
                 // Credentials meant for one host don't follow a redirect to another.
                 headers.retain(|name, _| {
@@ -375,42 +374,120 @@ fn read_limited(
     }
 }
 
+/// The only request data sent to the log. Never format HttpError itself: it can contain
+/// the original URL, a server message or the contents of a header.
+struct RequestLog {
+    method: HttpMethod,
+    host: String,
+    status: Option<u16>,
+    redirects: usize,
+    started: Instant,
+}
+
+impl RequestLog {
+    fn new(method: HttpMethod, url: &str) -> Self {
+        Self {
+            method,
+            host: https_host(url).unwrap_or_else(|_| "-".to_owned()),
+            status: None,
+            redirects: 0,
+            started: Instant::now(),
+        }
+    }
+
+    fn finish<T>(self, module: &ModuleId, result: Result<T, HttpError>) -> Result<T, HttpError> {
+        let kind = match &result {
+            Ok(_) if self.status.is_some_and(|code| !(200..300).contains(&code)) => "status",
+            Ok(_) => "",
+            Err(HttpError::Denied { .. }) => "denied",
+            Err(HttpError::InvalidUrl { .. }) => "invalid_url",
+            Err(HttpError::Status { .. }) => "status",
+            Err(HttpError::TooLarge { .. }) => "too_large",
+            Err(HttpError::ChecksumMismatch { .. }) => "checksum",
+            Err(HttpError::SizeMismatch { .. }) => "size_mismatch",
+            Err(HttpError::TimedOut { .. }) => "timeout",
+            Err(HttpError::Cancelled) => "cancelled",
+            Err(HttpError::Network { .. }) => "network",
+            Err(HttpError::Decode { .. }) => "decode",
+            Err(HttpError::Io { .. }) => "io",
+            Err(_) => "other",
+        };
+        let ms = self.started.elapsed().as_millis();
+        let status = self
+            .status
+            .map_or_else(|| "-".into(), |code| code.to_string());
+        let method = self.method;
+        let host = crate::permission_host(Some(&self.host));
+        let redirects = self.redirects;
+        if kind.is_empty() {
+            log::info!(target: "bruk::modules",
+                "http.request module={module} method={method} host={host} status={status} redirects={redirects} ms={ms}");
+        } else {
+            log::warn!(target: "bruk::modules",
+                "http.request_failed module={module} method={method} host={host} error_kind={kind} status={status} redirects={redirects} ms={ms}");
+        }
+        result
+    }
+}
+
 impl HttpService for HostHttpService {
     fn get(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
         if request.method != HttpMethod::Get {
-            return Err(HttpError::Denied {
-                reason: format!(
-                    "a {} request has to go through HttpService::send",
-                    request.method
-                ),
-            });
+            return RequestLog::new(request.method, &request.url).finish(
+                &self.module_id,
+                Err(HttpError::Denied {
+                    reason: format!(
+                        "a {} request has to go through HttpService::send",
+                        request.method
+                    ),
+                }),
+            );
         }
         self.send(request, cancel)
     }
 
     fn send(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
+        let mut record = RequestLog::new(request.method, &request.url);
         let timeout = request
             .timeout_secs
             .map_or(DEFAULT_GET_TIMEOUT, Duration::from_secs);
-        let (final_url, response) = self.open(
-            request.method,
-            &request.url,
-            &request.headers,
-            request.body.as_deref(),
-            Some(timeout),
-            cancel,
-        )?;
-        let limit = request.max_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
-        let body = read_limited(response.body, limit, &final_url, cancel)?;
-        let mut out = HttpResponse::new(response.status, final_url, body);
-        for (name, value) in response.headers {
-            out = out.with_header(name, value);
-        }
-        Ok(out)
+        let result = self
+            .open(
+                &mut record,
+                &request.url,
+                &request.headers,
+                request.body.as_deref(),
+                Some(timeout),
+                cancel,
+            )
+            .and_then(|(final_url, response)| {
+                let limit = request.max_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
+                let body = read_limited(response.body, limit, &final_url, cancel)?;
+                let mut out = HttpResponse::new(response.status, final_url, body);
+                for (name, value) in response.headers {
+                    out = out.with_header(name, value);
+                }
+                Ok(out)
+            });
+        record.finish(&self.module_id, result)
     }
 
     fn download_file(
         &self,
+        request: DownloadRequest,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<DownloadOutcome, HttpError> {
+        let mut record = RequestLog::new(HttpMethod::Get, &request.url);
+        let result = self.download(&mut record, request, progress, cancel);
+        record.finish(&self.module_id, result)
+    }
+}
+
+impl HostHttpService {
+    fn download(
+        &self,
+        record: &mut RequestLog,
         request: DownloadRequest,
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
@@ -429,7 +506,7 @@ impl HttpService for HostHttpService {
             fs::create_dir_all(parent).map_err(io_error)?;
         }
         let (final_url, response) = self.open(
-            HttpMethod::Get,
+            record,
             &request.url,
             &request.headers,
             None,
@@ -849,6 +926,47 @@ mod tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    #[test]
+    fn requests_log_exactly_one_safe_outcome_after_reading_the_body() {
+        let f = fixture(&["cdn.example", "objects.example"]);
+        let url = "https://who:credential@cdn.example/private-path?query-secret";
+        let next = "https://objects.example/download?redirect-secret";
+        f.transport.redirect(url, next);
+        f.transport.reply(next, 200, b"response-secret");
+        let request = HttpRequest::post(url)
+            .with_header("Authorization", "header-secret")
+            .with_body("body-secret");
+        let cancel = CancelToken::new();
+        let logged = crate::log::capture("bruk::modules", || {
+            f.service.send(request.clone(), &cancel).unwrap();
+            assert!(f.service.send(request.with_max_bytes(2), &cancel).is_err());
+            f.transport.reply(next, 401, b"auth-secret");
+            assert_eq!(
+                f.service
+                    .get(HttpRequest::get(next), &cancel)
+                    .unwrap()
+                    .status,
+                401
+            );
+            f.transport.redirect(url, "https://denied.example/secret");
+            assert!(f.service.get(HttpRequest::get(url), &cancel).is_err());
+        });
+        assert_eq!(logged.lines().count(), 4, "{logged}");
+        assert!(logged.contains("method=POST host=objects.example status=200 redirects=1 ms="));
+        assert!(logged.contains("error_kind=too_large status=200 redirects=1"));
+        assert!(logged.contains("error_kind=status status=401"));
+        assert!(logged.contains("host=denied.example error_kind=denied status=- redirects=1"));
+        for hidden in [
+            "credential",
+            "Authorization",
+            "private-path",
+            "secret",
+            "https://",
+        ] {
+            assert!(!logged.contains(hidden), "{logged}");
+        }
     }
 
     #[test]

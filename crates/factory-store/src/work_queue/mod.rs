@@ -275,7 +275,14 @@ fn request_start(key: WorkKey, next: bool) {
     });
 }
 
+fn log_action(action: &'static str, project: &str, key: &WorkKey, reason: &'static str) {
+    log::info!(target: "bruk::work_queue",
+        "work_queue.{action} project={project:?} source={} kind={} issue={} reason={reason:?}",
+        key.source_id.as_str().escape_debug(), key.kind.as_str(), key.number);
+}
+
 fn start_selected_issue(key: &WorkKey, next: bool) {
+    let action = if next { "start_next" } else { "start_now" };
     let mut real_run = None;
     batch(|| {
         core().with_untracked(|core| {
@@ -295,6 +302,7 @@ fn start_selected_issue(key: &WorkKey, next: bool) {
                                 queue_wait_untracked(&name, &item.workflow_name, item.work_key.kind)
                             })
                     {
+                        log_action(action, &name, key, wait.label());
                         let issue = queues.work_queues.get(&name).map_or_else(
                             || format!("#{}", key.number),
                             |queue| queue.work_reference(key),
@@ -304,7 +312,18 @@ fn start_selected_issue(key: &WorkKey, next: bool) {
                         return;
                     }
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.start_issue(key) {
+                    let result = queue.start_issue(key);
+                    log_action(
+                        action,
+                        &name,
+                        key,
+                        if result.is_ok() {
+                            "requested"
+                        } else {
+                            "not_ready"
+                        },
+                    );
+                    match result {
                         Ok(run_number) => {
                             let issue = queue.work_reference(key);
                             queues.work_queue_selected_issue = Some(key.clone());
@@ -374,7 +393,10 @@ pub(crate) fn start_queue_item_run(project_name: &str, key: &WorkKey, announce: 
                         let queue = queues.ensure_queue_mut(core, project_name);
                         let issue = queue.work_reference(key);
                         match &result {
-                            Ok((_, run_number)) => {
+                            Ok((run_id, run_number)) => {
+                                log::info!(target: "bruk::work_queue",
+                                    "work_queue.started project={project_name:?} source={} kind={} issue={} run_id={} run_number={run_number}",
+                                    key.source_id.as_str().escape_debug(), key.kind.as_str(), key.number, run_id.escape_debug());
                                 if let Some(item) = queue.work_item_mut(key) {
                                     item.run_number = Some(*run_number);
                                 }
@@ -384,6 +406,8 @@ pub(crate) fn start_queue_item_run(project_name: &str, key: &WorkKey, announce: 
                                 }
                             }
                             Err(not_started) => {
+                                log_action("start_refused", project_name, key,
+                                    if not_started.item_waits() { "held_back" } else { "needs_setup" });
                                 // Nothing runs, so no run number goes with the item.
                                 if not_started.item_waits() {
                                     queue.return_unstarted_item(key);
@@ -425,6 +449,12 @@ pub(crate) fn take_matching_work(
         return Vec::new();
     }
     let slots = (settings.max_concurrent_runs as usize).saturating_sub(queue.busy_slots());
+    if slots == 0 {
+        log::info!(target: "bruk::work_queue",
+            "work_queue.auto_start.skipped project={:?} reason=slots_busy slots_busy={} max={}",
+            queue.project_name, queue.busy_slots(), settings.max_concurrent_runs);
+        return Vec::new();
+    }
     // A module may have been turned off since its items were verified.
     // Finishing a run can trigger this pass without a fresh sync.
     let host = crate::host::module_host();
@@ -432,15 +462,27 @@ pub(crate) fn take_matching_work(
         .items
         .iter()
         .filter(|item| {
-            Some(&item.work_key) != passing_over
-                && !waiting.contains_key(&(item.workflow_name.clone(), item.work_key.kind))
-                && queue.automatic_start_allowed(item)
-                && host.as_ref().is_none_or(|host| {
+            let key = &item.work_key;
+            if item.stage != WorkQueueStage::ReadyForAgents || Some(key) == passing_over {
+                return false;
+            }
+            let reason = waiting
+                .get(&(item.workflow_name.clone(), key.kind))
+                .map(QueueWait::label)
+                .or_else(|| queue.automatic_start_blocker(item))
+                .or_else(|| {
+                    let host = host.as_ref()?;
                     settings
                         .sources
-                        .get(&item.work_key.source_id)
-                        .is_some_and(|source| host.issue_source(&source.module_source_id).is_some())
-                })
+                        .get(&key.source_id)
+                        .and_then(|source| host.issue_source(&source.module_source_id))
+                        .is_none()
+                        .then_some("source_unavailable")
+                });
+            if let Some(reason) = reason {
+                log_action("auto_start.skipped", &queue.project_name, key, reason);
+            }
+            reason.is_none()
         })
         .take(slots)
         .map(|item| item.work_key.clone())
@@ -468,11 +510,8 @@ pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<&Work
     if started.is_empty() {
         return;
     }
-    log::info!(
-        target: "bruk::work_queue",
-        "work_queue.started project={project_name:?} passed_over={passing_over:?} started={started:?}"
-    );
     for issue in started {
+        log_action("auto_start", project_name, &issue, "slot_available");
         start_queue_item_run(project_name, &issue, false);
     }
 }
@@ -495,14 +534,16 @@ pub fn start_next_queued_issue() {
                 !held.contains_key(&(item.workflow_name.clone(), item.work_key.kind))
             })
             .ok_or_else(|| {
-                queue
-                    .items_in_stage(WorkQueueStage::ReadyForAgents)
-                    .first()
-                    .and_then(|item| held.get(&(item.workflow_name.clone(), item.work_key.kind)))
-                    .map_or_else(
-                        || WorkQueueError::NoQueuedIssues.to_string(),
-                        |wait| format!("No queued issue can start: {}", wait.message()),
-                    )
+                if let Some(item) = queue.items_in_stage(WorkQueueStage::ReadyForAgents).first()
+                    && let Some(wait) = held.get(&(item.workflow_name.clone(), item.work_key.kind))
+                {
+                    log_action("start_next", &name, &item.work_key, wait.label());
+                    format!("No queued issue can start: {}", wait.message())
+                } else {
+                    log::info!(target: "bruk::work_queue",
+                        "work_queue.start_next project={name:?} reason=no_queued_issues");
+                    WorkQueueError::NoQueuedIssues.to_string()
+                }
             })
     });
     match next {
@@ -519,7 +560,14 @@ pub fn reassign_work_queue_workflow(key: &WorkKey, workflow_name: &str) {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.reassign_workflow(key, &wf) {
+                    let result = queue.reassign_workflow(key, &wf);
+                    log_action(
+                        "reassign",
+                        &name,
+                        key,
+                        if result.is_ok() { "manual" } else { "refused" },
+                    );
+                    match result {
                         Ok(()) => {
                             let issue = queue.work_reference(key);
                             shell.status_message =
@@ -543,7 +591,14 @@ pub fn skip_work_queue_issue(key: &WorkKey) {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.skip_issue(key) {
+                    let result = queue.skip_issue(key);
+                    log_action(
+                        "skip",
+                        &name,
+                        key,
+                        if result.is_ok() { "manual" } else { "refused" },
+                    );
+                    match result {
                         Ok(()) => {
                             let issue = queue.work_reference(key);
                             let next_selected = queue.default_selected_issue();
@@ -670,7 +725,14 @@ pub fn requeue_work_queue_issue(key: &WorkKey) {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.requeue_issue(key) {
+                    let result = queue.requeue_issue(key);
+                    log_action(
+                        "requeue",
+                        &name,
+                        key,
+                        if result.is_ok() { "manual" } else { "refused" },
+                    );
+                    match result {
                         Ok(()) => {
                             let issue = queue.work_reference(key);
                             queues.work_queue_selected_issue = Some(key.clone());
@@ -722,11 +784,7 @@ pub fn open_work_queue_issue_url(url: &str) {
     set_status_message(format!("Issue URL: {url_owned}"));
     if should_open {
         #[cfg(target_os = "macos")]
-        {
-            let _ = std::process::Command::new("/usr/bin/open")
-                .arg(&url_owned)
-                .spawn();
-        }
+        crate::shell::open_external_url(url_owned, "work_queue");
     }
 }
 
@@ -793,6 +851,9 @@ pub fn resume_queued_work_for_project(project_id: ProjectId) {
                         };
                         let queue = queues.ensure_queue_mut(core, &pname);
                         resumed_issues = queue.resume_setup_held_items();
+                        for key in &resumed_issues {
+                            log_action("resume", &pname, key, "project");
+                        }
                         queues.persist_work_queue_by_name(core, &pname);
                         let cleared = inbox.inbox.clear_secret_problems(|p| {
             matches!(p.fix, SecretFix::ResumeQueuedWork { project_id: pid } if pid == project_id)
@@ -826,6 +887,7 @@ pub fn resume_work_queue_issue(key: &WorkKey) {
                     if let Some(item) = queue.work_item_mut(key)
                         && item.stage == WorkQueueStage::NeedsSetup
                     {
+                        log_action("resume", &pname, key, "manual");
                         item.stage = WorkQueueStage::ReadyForAgents;
                         item.status_text = "Queued".to_owned();
                     }

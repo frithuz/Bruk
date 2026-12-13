@@ -215,7 +215,7 @@ fn remote_url(display: &str) -> Option<String> {
         .split_once(" \u{b7} ")
         .map_or(display, |(_, url)| url)
         .trim();
-    (!url.is_empty()).then(|| url.to_owned())
+    (!url.is_empty()).then(|| factory_github::github::remote_without_credentials(url))
 }
 
 /// Project `settings` as its issue source is told about it; `None` for a project Bruk doesn't
@@ -613,12 +613,15 @@ pub fn set_issue_source_setting(source: &str, field_id: &str, value: Option<Valu
         .filter(|problem| problem.field == field_id)
         .collect();
     if !problems.is_empty() {
+        log::warn!(target: "bruk::work_queue",
+            "work_queue.source.setting project={project:?} source={source} field={field_id} ok=false reason=invalid");
         update_page(&source, |page| {
             page.problems.retain(|problem| problem.field != field_id);
             page.problems.extend(problems);
         });
         return;
     }
+    let field = field_id.to_owned();
     let previous = page.values.clone();
     update_page(&source, |page| {
         page.problems.retain(|problem| problem.field != field_id);
@@ -644,6 +647,8 @@ pub fn set_issue_source_setting(source: &str, field_id: &str, value: Option<Valu
                 Err(panicked) => Err(Err(panicked.to_string())),
             };
             let ok = saved.is_ok();
+            log::log!(target: "bruk::work_queue", if ok { log::Level::Info } else { log::Level::Warn },
+                "work_queue.source.setting project={project:?} source={source} field={field} ok={ok}");
             update_page(&source, |page| {
                 if !page.is_for(&project, &source) {
                     return;

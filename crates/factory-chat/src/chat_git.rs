@@ -75,6 +75,34 @@ pub enum ChatGitError {
     CommandFailed(String),
 }
 
+/// Git can quote a remote URL, hook output, or patch contents even in a one-line error.
+/// Classify the failure for diagnostics and leave the original text in the UI.
+pub fn git_failure_kind(error: &str) -> &'static str {
+    let text = error.to_ascii_lowercase();
+    for (needle, category) in [
+        ("permission denied", "permission_denied"),
+        ("authentication", "authentication"),
+        ("could not read username", "authentication"),
+        ("timed out", "timeout"),
+        ("could not resolve", "unreachable"),
+        ("not a git repository", "not_repository"),
+        ("not inside a git repository", "not_repository"),
+        ("does not exist", "missing"),
+        ("no changes", "nothing_to_apply"),
+        ("uncommitted", "dirty"),
+        ("different contents", "conflict"),
+        ("does not apply", "conflict"),
+        ("conflict", "conflict"),
+        ("locked", "locked"),
+        ("submodules", "submodules"),
+    ] {
+        if text.contains(needle) {
+            return category;
+        }
+    }
+    "command_failed"
+}
+
 /// One commit on the chat's branch ahead of its base branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatCommitSummary {
@@ -293,32 +321,59 @@ pub fn apply_chat_worktree_to_checkout(
     base_branch: Option<&str>,
     ssh_auth_sock: Option<&str>,
 ) -> Result<ChatApplyResult, ChatGitError> {
-    if !worktree_dir.is_dir() {
-        return Err(ChatGitError::DirectoryMissing(worktree_dir.to_path_buf()));
-    }
-    if !project_root.is_dir() {
-        return Err(ChatGitError::DirectoryMissing(project_root.to_path_buf()));
-    }
-    if canonical_or_raw(project_root) == canonical_or_raw(worktree_dir) {
-        return Err(ChatGitError::NotAWorktree);
-    }
+    apply_for_chat("-", project_root, worktree_dir, base_branch, ssh_auth_sock)
+}
 
-    let status = inspect_chat_git_status(worktree_dir, base_branch, true)?;
-    if !status.has_any_changes() {
-        return Err(ChatGitError::NothingToApply);
-    }
+/// Apply on behalf of a chat, identifying the last operation if the checkout only partly changed.
+pub fn apply_for_chat(
+    chat_id: &str,
+    project_root: &Path,
+    worktree_dir: &Path,
+    base_branch: Option<&str>,
+    ssh_auth_sock: Option<&str>,
+) -> Result<ChatApplyResult, ChatGitError> {
+    let mut stage = "preflight";
+    let result = (|| {
+        if !worktree_dir.is_dir() {
+            return Err(ChatGitError::DirectoryMissing(worktree_dir.to_path_buf()));
+        }
+        if !project_root.is_dir() {
+            return Err(ChatGitError::DirectoryMissing(project_root.to_path_buf()));
+        }
+        if canonical_or_raw(project_root) == canonical_or_raw(worktree_dir) {
+            return Err(ChatGitError::NotAWorktree);
+        }
 
-    if status.has_uncommitted_changes() && status.commits_ahead > 0 {
-        return Err(ChatGitError::CommandFailed(
+        let status = inspect_chat_git_status(worktree_dir, base_branch, true)?;
+        if !status.has_any_changes() {
+            return Err(ChatGitError::NothingToApply);
+        }
+
+        if status.has_uncommitted_changes() && status.commits_ahead > 0 {
+            return Err(ChatGitError::CommandFailed(
             "This worktree has both commits and uncommitted edits. Commit the remaining changes first so all commits can be applied cleanly together.".to_owned(),
         ));
-    }
+        }
 
-    if status.has_uncommitted_changes() {
-        apply_uncommitted_worktree_changes(project_root, worktree_dir, &status)
-    } else {
-        apply_committed_worktree_branch(project_root, worktree_dir, &status, ssh_auth_sock)
+        if status.has_uncommitted_changes() {
+            stage = "patch";
+            apply_uncommitted_worktree_changes(project_root, worktree_dir, &status, &mut stage)
+        } else {
+            stage = "ff";
+            apply_committed_worktree_branch(
+                project_root,
+                worktree_dir,
+                &status,
+                ssh_auth_sock,
+                chat_id,
+                &mut stage,
+            )
+        }
+    })();
+    if let Err(err) = &result {
+        log::warn!(target: "bruk::chat", "chat.git.apply_failed chat_id={chat_id} stage={stage} err={}", git_failure_kind(&err.to_string()));
     }
+    result
 }
 
 /// Opens `dir` in Terminal.app on macOS.
@@ -425,6 +480,16 @@ pub fn chat_branch_merge_evidence(
     base_branch: &str,
     github: Option<&GitHubPullRequestLookup>,
 ) -> Result<Option<BranchMergeEvidence>, String> {
+    merge_evidence_for_chat("-", project_root, branch, base_branch, github)
+}
+
+pub fn merge_evidence_for_chat(
+    chat_id: &str,
+    project_root: &Path,
+    branch: &str,
+    base_branch: &str,
+    github: Option<&GitHubPullRequestLookup>,
+) -> Result<Option<BranchMergeEvidence>, String> {
     let branch_ref = format!("refs/heads/{branch}");
     let tip = git_output(
         project_root,
@@ -472,7 +537,8 @@ pub fn chat_branch_merge_evidence(
     if let Some(github) = github
         && !base_branch.is_empty()
         && branch_was_pushed(project_root, branch)
-        && let Some(url) = merged_pull_request_url(project_root, branch, &base_branch, &tip, github)
+        && let Some(url) =
+            merged_pull_request_url(chat_id, project_root, branch, &base_branch, &tip, github)
     {
         return Ok(Some(BranchMergeEvidence::PullRequest { url }));
     }
@@ -933,6 +999,7 @@ struct MergedPullRequest {
 /// `tip`, if GitHub has one. A pull request merged into another branch doesn't count. Any
 /// failure (no `gh`, not a GitHub repository, offline) counts as "none".
 fn merged_pull_request_url(
+    chat_id: &str,
     project_root: &Path,
     branch: &str,
     base_branch: &str,
@@ -970,23 +1037,19 @@ fn merged_pull_request_url(
     let output = match cmd.run() {
         Ok(output) => output,
         Err(err) => {
-            log::debug!(
-                target: "bruk::chat",
-                "chat.git.pr_lookup_failed branch={branch} err={err}"
-            );
+            log::warn!(target: "bruk::chat", "chat.git.pr_lookup_failed chat_id={chat_id} branch={branch} err={}", git_failure_kind(&err.to_string()));
             return None;
         }
     };
     if !output.success() {
-        let stderr = github.github_auth.redactor().redact(&output.stderr_text());
-        log::debug!(
-            target: "bruk::chat",
-            "chat.git.pr_lookup_failed branch={branch} err={}",
-            last_lines(&stderr, 2).unwrap_or_default()
-        );
+        log::warn!(target: "bruk::chat", "chat.git.pr_lookup_failed chat_id={chat_id} branch={branch} err={} exit={:?}",
+            git_failure_kind(&output.stderr_text()), output.status.code());
         return None;
     }
-    let prs: Vec<MergedPullRequest> = serde_json::from_slice(&output.stdout).ok()?;
+    let Ok(prs) = serde_json::from_slice::<Vec<MergedPullRequest>>(&output.stdout) else {
+        log::warn!(target: "bruk::chat", "chat.git.pr_lookup_failed chat_id={chat_id} branch={branch} err=invalid_response");
+        return None;
+    };
     prs.into_iter()
         .find(|pr| {
             pr.base_ref_name == base_branch
@@ -1327,6 +1390,7 @@ fn apply_uncommitted_worktree_changes(
     project_root: &Path,
     worktree_dir: &Path,
     status: &ChatGitStatus,
+    stage: &mut &'static str,
 ) -> Result<ChatApplyResult, ChatGitError> {
     // Capture tracked diff (staged + unstaged against HEAD) as raw binary-safe patch.
     let patch_out = Command::new("git")
@@ -1379,6 +1443,7 @@ fn apply_uncommitted_worktree_changes(
     }
 
     // Copy untracked files into the project checkout.
+    *stage = "untracked_copy";
     for rel in &untracked {
         let src = worktree_dir.join(rel);
         let dst = project_root.join(rel);
@@ -1422,6 +1487,8 @@ fn apply_committed_worktree_branch(
     worktree_dir: &Path,
     status: &ChatGitStatus,
     ssh_auth_sock: Option<&str>,
+    chat_id: &str,
+    stage: &mut &'static str,
 ) -> Result<ChatApplyResult, ChatGitError> {
     let checkout_dirty = git_output(project_root, &["status", "--porcelain"])
         .map_err(ChatGitError::CommandFailed)?;
@@ -1435,7 +1502,9 @@ fn apply_committed_worktree_branch(
     let commits_applied = status.commits_ahead;
 
     // Prefer fast-forward merge when the checkout hasn't diverged.
-    if git_output(project_root, &["merge", "--ff-only", &status.branch]).is_ok() {
+    if let Err(err) = git_output(project_root, &["merge", "--ff-only", &status.branch]) {
+        log::info!(target: "bruk::chat", "chat.git.apply_failed chat_id={chat_id} stage=ff err={} fallback=cherry_pick", git_failure_kind(&err));
+    } else {
         let noun = if commits_applied == 1 {
             "commit"
         } else {
@@ -1457,6 +1526,7 @@ fn apply_committed_worktree_branch(
         });
     }
 
+    *stage = "cherry_pick";
     // Otherwise cherry-pick the worktree's commits onto the checkout's current HEAD.
     let merge_base =
         resolve_merge_base(worktree_dir, &status.base_branch, "HEAD").ok_or_else(|| {
@@ -1467,7 +1537,12 @@ fn apply_committed_worktree_branch(
         })?;
     let range = format!("{merge_base}..{}", status.branch);
     if let Err(err) = git_output_with_ssh(project_root, &["cherry-pick", &range], ssh_auth_sock) {
-        let _ = git_output(project_root, &["cherry-pick", "--abort"]);
+        if let Err(abort) = git_output(project_root, &["cherry-pick", "--abort"]) {
+            log::error!(target: "bruk::chat", "chat.git.cherry_pick_abort_failed chat_id={chat_id} checkout={} err={}", project_root.display(), git_failure_kind(&abort));
+            return Err(ChatGitError::CommandFailed(format!(
+                "Cherry-pick failed and Git could not abort it. Check the project checkout: {abort}"
+            )));
+        }
         return Err(ChatGitError::CommandFailed(format!(
             "Cherry-pick conflicted and was aborted cleanly: {err}"
         )));
@@ -1566,6 +1641,18 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn git_diagnostics_omit_remote_credentials_and_hook_output() {
+        assert_eq!(
+            git_failure_kind("Authentication failed for https://me:token@host/secret"),
+            "authentication"
+        );
+        assert_eq!(
+            git_failure_kind("remote: hook rejected SECRET"),
+            "command_failed"
+        );
+    }
 
     #[test]
     fn a_new_files_preview_reads_no_more_than_it_can_show() {

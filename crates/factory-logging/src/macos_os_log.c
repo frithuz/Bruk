@@ -130,3 +130,44 @@ double bruk_process_age_ms(void) {
                  + (double)(now.tv_usec - info.kp_proc.p_starttime.tv_usec) / 1000.0;
     return delta >= 0.0 ? delta : 0.0;
 }
+
+// The same literal name and generated ID must be used at both ends of an interval.
+static void bruk_interval(os_log_t log, uint8_t kind, os_signpost_id_t id, const char *detail) {
+    if (__builtin_available(macOS 10.14, *)) {
+#define INTERVAL(name) do { \
+    if (detail != NULL) { \
+        os_signpost_interval_begin(log, id, name, "%{public}s", detail); \
+    } else { \
+        os_signpost_interval_end(log, id, name); \
+    } \
+} while (0)
+        switch (kind) {
+            case 1: INTERVAL("workflow.run"); break;
+            case 2: INTERVAL("workflow.step"); break;
+            case 3: INTERVAL("chat.turn"); break;
+            case 4: INTERVAL("agent.start"); break;
+        }
+#undef INTERVAL
+    }
+}
+
+uint64_t bruk_interval_begin(os_log_t log, uint8_t kind, const char *detail) {
+    if (__builtin_available(macOS 10.14, *)) {
+        if (log != NULL && os_signpost_enabled(log)) {
+            os_signpost_id_t id = os_signpost_id_generate(log);
+            bruk_interval(log, kind, id, detail);
+            return id;
+        }
+    }
+    return 0;
+}
+
+void bruk_interval_end(os_log_t log, uint8_t kind, uint64_t id) {
+    if (id != 0) {
+        bruk_interval(log, kind, id, NULL);
+    }
+}
+
+bool bruk_macos_version(char *buffer, size_t len) {
+    return sysctlbyname("kern.osproductversion", buffer, &len, NULL, 0) == 0;
+}

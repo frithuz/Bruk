@@ -80,6 +80,20 @@ pub(crate) fn handled_secrets() -> Arc<HandledSecrets> {
     })
 }
 
+/// Keep the previous records or resolver snapshot independently if a read fails.
+pub(crate) fn read_metadata(
+    db: &ProjectDatabase,
+    preferences: &factory_config::AppPreferences,
+) -> (Option<Vec<SecretRecord>>, Option<SecretsMetadataSnapshot>) {
+    let records = db.list_secrets().inspect_err(|err| {
+        log::warn!(target: "bruk::secrets", "secrets.snapshot_refresh_failed op=list_secrets err={}", err.diagnostic());
+    }).ok();
+    let snapshot = db.build_secrets_metadata_snapshot(preferences).inspect_err(|err| {
+        log::warn!(target: "bruk::secrets", "secrets.snapshot_refresh_failed op=build_snapshot err={}", err.diagnostic());
+    }).ok();
+    (records, snapshot)
+}
+
 impl Secrets {
     pub(crate) fn flush_secret_resolver_updates(&mut self, core: &Core) {
         let last_used = self.secret_resolver.drain_last_used_updates();
@@ -89,13 +103,16 @@ impl Secrets {
         }
         if !core.demo_mode
             && let Some(db_arc) = core.db.as_ref()
-            && let Ok(db) = db_arc.lock()
+            && let Ok(db) = db_arc.lock().inspect_err(|err| {
+                log::warn!(target: "bruk::secrets", "secrets.snapshot_refresh_failed err={err}");
+            })
         {
             save_secret_resolver_updates(&db, &last_used, &needs_value);
-            if let Ok(records) = db.list_secrets() {
+            let (records, snapshot) = read_metadata(&db, &core.preferences);
+            if let Some(records) = records {
                 self.secrets = records;
             }
-            if let Ok(snapshot) = db.build_secrets_metadata_snapshot(&core.preferences) {
+            if let Some(snapshot) = snapshot {
                 self.secret_resolver.update_snapshot(snapshot);
             }
         }
@@ -109,13 +126,16 @@ impl Secrets {
         let last_used = self.secret_resolver.drain_last_used_updates();
         let needs_value = self.secret_resolver.drain_needs_value_downgrades();
         if let Some(db_arc) = core.db.as_ref()
-            && let Ok(db) = db_arc.lock()
+            && let Ok(db) = db_arc.lock().inspect_err(|err| {
+                log::warn!(target: "bruk::secrets", "secrets.snapshot_refresh_failed err={err}");
+            })
         {
             save_secret_resolver_updates(&db, &last_used, &needs_value);
-            if let Ok(records) = db.list_secrets() {
+            let (records, snapshot) = read_metadata(&db, &core.preferences);
+            if let Some(records) = records {
                 self.secrets = records;
             }
-            if let Ok(snapshot) = db.build_secrets_metadata_snapshot(&core.preferences) {
+            if let Some(snapshot) = snapshot {
                 self.secret_resolver.update_snapshot(snapshot);
             }
         }

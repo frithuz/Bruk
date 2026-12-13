@@ -145,6 +145,22 @@ fn the_server_is_the_relay_with_the_socket_in_its_arguments_and_the_token_in_its
 }
 
 #[test]
+fn a_missing_relay_is_logged_only_if_none_connected() {
+    let (host, tools, _) = host();
+    let absent = host.open(tools.clone(), "absent").unwrap();
+    let logged = crate::log::capture("bruk::mcp", || absent.close());
+    assert!(logged.contains("absent bruk_mcp.never_connected"));
+    assert!(!logged.contains(absent.token()));
+
+    let endpoint = host.open(tools, "connected").unwrap();
+    let mut client = Client::connect(endpoint.socket(), endpoint.token());
+    client.request(1, "ping", json!({}));
+    let logged = crate::log::capture("bruk::mcp", || endpoint.close());
+    assert!(!logged.contains("never_connected"));
+    assert!(logged.contains("connected bruk_mcp.closed"));
+}
+
+#[test]
 fn only_the_user_can_open_the_socket_and_its_folder() {
     let (host, tools, _) = host();
     let endpoint = host.open(tools, "test").unwrap();

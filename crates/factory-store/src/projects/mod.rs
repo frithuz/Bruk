@@ -461,8 +461,15 @@ pub fn remove_project(id: ProjectId) {
         crate::chats::saves::flush();
         if !s.core.using_sample_projects
             && let Some(db_arc) = s.core.db.as_ref()
-            && let Ok(db) = db_arc.lock()
         {
+            let Ok(db) = db_arc.lock() else {
+                log::error!(target: "bruk::storage", "db.delete_project_skipped project_id={id} err=lock_poisoned");
+                let message =
+                    "Failed to remove project because the database lock is poisoned.".to_owned();
+                s.forms.registration_error = Some(message.clone());
+                s.shell.status_message = Some(message);
+                return;
+            };
             if let Err(err) = db.delete_project(id) {
                 log::error!(
                     target: "bruk::projects",
@@ -478,6 +485,7 @@ pub fn remove_project(id: ProjectId) {
         s.secrets.refresh_secrets_state(s.core);
 
         s.core.factory.remove_project(id);
+        s.settings.unreadable_settings.remove(&id);
         // Per-project state is kept by name; a project added later under this name starts fresh.
         if let Some(name) = project_name.as_deref() {
             s.forget_project_state(name);
@@ -495,9 +503,12 @@ pub fn remove_project(id: ProjectId) {
                     if let Some(work) = reg.work.get(chat_id) {
                         work.stopping();
                     }
+                    log::info!(target: "bruk::chat", "chat.stopped chat_id={chat_id} project_id={id} reason=project_removed");
                     control.stop();
                 }
             }
+        } else {
+            log::error!(target: "bruk::chat", "chat.stop_skipped project_id={id} err=lock_poisoned");
         }
         s.chats
             .chat_sessions

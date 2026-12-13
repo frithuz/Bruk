@@ -180,7 +180,7 @@ fn run_shell_step(
         }
     };
     if output.output_incomplete {
-        log::warn!(
+        log::warn!(target: "bruk::workflow",
             "workflow.step.shell_output_incomplete run_id={} step_index={} invoke_id={} reason=pipes_held_open_after_exit",
             env.request.run_id,
             step_index,
@@ -260,8 +260,12 @@ fn run_shell_step(
         cost_is_estimate: false,
         cost_unreported: false,
     });
-    log::debug!(
-        "workflow.step.shell_finished run_id={} step_index={} invoke_id={} status={step_status:?} exit_code={exit_code} duration_ms={duration_ms}",
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    log::info!(target: "bruk::workflow",
+        "workflow.step.shell_finished run_id={} step_index={} invoke_id={} status={step_status:?} exit_code={exit_code} signal={signal:?} duration_ms={duration_ms}",
         env.request.run_id,
         step_index,
         step.id,

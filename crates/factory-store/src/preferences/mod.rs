@@ -37,6 +37,18 @@ pub(crate) fn preferences_window() -> Signal<PreferencesWindow> {
     global::<PreferencesWindow>()
 }
 
+/// Log the name alone, even for fields such as directories and SSH_AUTH_SOCK.
+fn set_preference<T: PartialEq>(field: &'static str, current: &mut T, next: T) {
+    if *current != next {
+        *current = next;
+        log::info!(target: "bruk::preferences", "preferences.changed field={field}");
+    }
+}
+
+fn toggle_preference(field: &'static str, current: &mut bool) {
+    set_preference(field, current, !*current);
+}
+
 impl Core {
     /// Saves Preferences in the database, and says so to this Bruk's subscribers
     /// ([`AppEvent::SettingsSaved`]), or shows why it couldn't.
@@ -69,7 +81,7 @@ impl Core {
             match db.save_preferences(&to_save) {
                 Ok(()) => saved = true,
                 Err(err) => {
-                    log::error!(target: "bruk::storage", "db.save_preferences_failed err={err}");
+                    log::error!(target: "bruk::storage", "db.save_preferences_failed err={}", err.diagnostic());
                     prefs_window.preferences_error =
                         Some(format!("Could not save preferences: {err}"));
                 }
@@ -268,6 +280,7 @@ pub fn add_agent_account(provider: &AgentProviderId) {
                         core.preferences.add_agent_account(provider);
                     prefs_window.preferences_error = None;
                     if new {
+                        log::info!(target: "bruk::preferences", "preferences.changed field=agents op=add agent={}", provider.as_str());
                         prefs_window.preferences_feedback =
                             Some(format!("Added {}.", provider.label()));
                         core.persist_preferences(prefs_window, secrets);
@@ -294,6 +307,7 @@ pub fn remove_agent_account(provider: &AgentProviderId) {
                 secrets().update(
                     |secrets| match core.preferences.remove_agent_account(provider) {
                         Ok(next_selected) => {
+                            log::info!(target: "bruk::preferences", "preferences.changed field=agents op=remove agent={}", provider.as_str());
                             prefs_window.selected_provider_id = next_selected.unwrap_or_default();
                             prefs_window.preferences_error = None;
                             prefs_window.preferences_feedback =
@@ -317,7 +331,11 @@ pub fn set_default_landing_view(view: DefaultLandingView) {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    core.preferences.general.default_landing_view = view;
+                    set_preference(
+                        "default_landing_view",
+                        &mut core.preferences.general.default_landing_view,
+                        view,
+                    );
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
@@ -338,11 +356,16 @@ pub fn set_default_projects_dir(dir: &str) {
                             .home
                             .as_ref()
                             .is_some_and(|home| expand_tilde(trimmed) == home.projects_dir());
-                    core.preferences.general.default_projects_dir = if follows_home {
+                    let next = if follows_home {
                         String::new()
                     } else {
                         trimmed.to_owned()
                     };
+                    set_preference(
+                        "default_projects_dir",
+                        &mut core.preferences.general.default_projects_dir,
+                        next,
+                    );
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
@@ -373,20 +396,28 @@ pub fn toggle_general_flag(flag: GeneralFlag) {
                 secrets().update(|secrets| {
                     match flag {
                         GeneralFlag::ConfirmBeforeCancel => {
-                            core.preferences.general.confirm_before_cancel =
-                                !core.preferences.general.confirm_before_cancel;
+                            toggle_preference(
+                                "confirm_before_cancel",
+                                &mut core.preferences.general.confirm_before_cancel,
+                            );
                         }
                         GeneralFlag::NotifyHumanGate => {
-                            core.preferences.general.notify_on_human_gate =
-                                !core.preferences.general.notify_on_human_gate;
+                            toggle_preference(
+                                "notify_on_human_gate",
+                                &mut core.preferences.general.notify_on_human_gate,
+                            );
                         }
                         GeneralFlag::NotifyRunFailure => {
-                            core.preferences.general.notify_on_run_failure =
-                                !core.preferences.general.notify_on_run_failure;
+                            toggle_preference(
+                                "notify_on_run_failure",
+                                &mut core.preferences.general.notify_on_run_failure,
+                            );
                         }
                         GeneralFlag::AutoCheckUpdates => {
-                            core.preferences.general.auto_check_updates =
-                                !core.preferences.general.auto_check_updates;
+                            toggle_preference(
+                                "auto_check_updates",
+                                &mut core.preferences.general.auto_check_updates,
+                            );
                         }
                     }
                     core.persist_preferences(prefs_window, secrets);
@@ -409,8 +440,10 @@ pub fn toggle_verbose_step_logs() {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    core.preferences.advanced.verbose_step_logs =
-                        !core.preferences.advanced.verbose_step_logs;
+                    toggle_preference(
+                        "verbose_step_logs",
+                        &mut core.preferences.advanced.verbose_step_logs,
+                    );
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
@@ -423,8 +456,10 @@ pub fn toggle_keep_worktrees_on_failure() {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    core.preferences.advanced.keep_worktrees_on_failure =
-                        !core.preferences.advanced.keep_worktrees_on_failure;
+                    toggle_preference(
+                        "keep_worktrees_on_failure",
+                        &mut core.preferences.advanced.keep_worktrees_on_failure,
+                    );
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
@@ -438,7 +473,11 @@ pub fn set_ssh_auth_sock(path: &str) {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    core.preferences.advanced.ssh_auth_sock = path.trim().to_owned();
+                    set_preference(
+                        "ssh_auth_sock",
+                        &mut core.preferences.advanced.ssh_auth_sock,
+                        path.trim().to_owned(),
+                    );
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
@@ -458,7 +497,11 @@ pub fn step_log_retention_days(delta: i32) {
                 secrets().update(|secrets| {
                     let next = (core.preferences.advanced.log_retention_days as i32 + delta)
                         .clamp(7, 365) as u32;
-                    core.preferences.advanced.log_retention_days = next;
+                    set_preference(
+                        "log_retention_days",
+                        &mut core.preferences.advanced.log_retention_days,
+                        next,
+                    );
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
@@ -474,10 +517,14 @@ pub fn step_max_concurrent_subagents(delta: i32) {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
                     let general = &mut core.preferences.general;
-                    general.max_concurrent_subagents = (i64::from(general.max_concurrent_subagents)
-                        + i64::from(delta))
-                    .clamp(1, i64::from(factory_config::MAX_SUBAGENTS_AT_ONCE))
+                    let next = (i64::from(general.max_concurrent_subagents) + i64::from(delta))
+                        .clamp(1, i64::from(factory_config::MAX_SUBAGENTS_AT_ONCE))
                         as u32;
+                    set_preference(
+                        "max_concurrent_subagents",
+                        &mut general.max_concurrent_subagents,
+                        next,
+                    );
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
@@ -493,10 +540,10 @@ pub fn step_max_parallel_steps(delta: i32) {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
                     let general = &mut core.preferences.general;
-                    general.max_parallel_steps = (i64::from(general.max_parallel_steps)
-                        + i64::from(delta))
-                    .clamp(1, i64::from(factory_config::MAX_PARALLEL_STEPS))
+                    let next = (i64::from(general.max_parallel_steps) + i64::from(delta))
+                        .clamp(1, i64::from(factory_config::MAX_PARALLEL_STEPS))
                         as u32;
+                    set_preference("max_parallel_steps", &mut general.max_parallel_steps, next);
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
@@ -530,6 +577,7 @@ pub fn reset_preferences_to_defaults() {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
+                    let agent_count = core.preferences.agent_accounts().len();
                     if core.demo_mode {
                         let mut sample = AppPreferences::sample();
                         sample.demo_mode = true;
@@ -548,6 +596,7 @@ pub fn reset_preferences_to_defaults() {
                     prefs_window.selected_provider_id =
                         default_selected_provider_id(&core.preferences);
                     prefs_window.preferences_error = None;
+                    log::info!(target: "bruk::preferences", "preferences.reset_to_defaults secrets_deleted={} agents={agent_count} demo={}", unreferenced.len(), core.demo_mode);
                     prefs_window.preferences_feedback = Some(feedback.clone());
                     core.persist_preferences(prefs_window, secrets);
                 })

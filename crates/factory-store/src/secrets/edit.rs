@@ -146,6 +146,7 @@ pub fn create_app_manager_secret(
                         .map(|db| db.create_manager_secret(record));
                     match res {
                         Some(Ok(saved)) => {
+                            log::info!(target: "bruk::secrets", "secrets.created id={} name={:?} scope=app source=manager manager={manager_id}", saved.id, saved.name);
                             let cleared = inbox.inbox.clear_secret_problems(|p| {
                                 p.secret_name
                                     .as_deref()
@@ -311,6 +312,7 @@ pub fn create_project_manager_secret(
                             .map(|db| db.create_manager_secret(record));
                         match res {
                             Some(Ok(saved)) => {
+                                log::info!(target: "bruk::secrets", "secrets.created id={} name={:?} scope=project project_id={pid} source=manager manager={manager_id}", saved.id, saved.name);
                                 let cleared = inbox.inbox.clear_secret_problems(|p| {
                                     p.secret_name
                                         .as_deref()
@@ -405,6 +407,7 @@ pub fn create_credential(
                 true
             }
             Err(err) => {
+                log::warn!(target: "bruk::secrets", "secrets.create_failed name={trimmed:?} credential={} source=keychain", kind.id());
                 s.secrets.secrets_feedback = None;
                 s.secrets.secrets_error = Some(err);
                 false
@@ -427,7 +430,7 @@ pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnO
     let expires_on = match parse_expiry_date(expiry) {
         Ok(expires_on) => expires_on,
         Err(err) => {
-            update_failed(err);
+            update_failed(id, err);
             return;
         }
     };
@@ -462,7 +465,7 @@ pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnO
     let (db, store, record, proj_name) = match job {
         Some(Ok(job)) => job,
         Some(Err(err)) => {
-            update_failed(err);
+            update_failed(&id, err);
             return;
         }
         None => return,
@@ -471,10 +474,13 @@ pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnO
     let new_value = new_value.to_owned();
     if new_value.trim().is_empty() {
         if expires_on == record.expires_on {
-            update_failed(match record.source {
-                SecretSource::Keychain => "Enter the new value.".to_owned(),
-                SecretSource::Manager { .. } => "Enter the new reference.".to_owned(),
-            });
+            update_failed(
+                &id,
+                match record.source {
+                    SecretSource::Keychain => "Enter the new value.".to_owned(),
+                    SecretSource::Manager { .. } => "Enter the new reference.".to_owned(),
+                },
+            );
             return;
         }
         let res = db
@@ -484,7 +490,7 @@ pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnO
                 db.set_secret_expiry(&record.id, expires_on)
                     .map_err(|err| err.to_string())
             });
-        if finish_update(res, false) {
+        if finish_update(&id, res, false) {
             on_saved();
         }
         return;
@@ -504,7 +510,7 @@ pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnO
                         proj_name.as_deref(),
                     )
                 },
-                |s, res| apply_update(s, res, true),
+                move |s, res| apply_update(s, &record.id, res, true),
                 on_saved,
             );
         }
@@ -516,7 +522,7 @@ pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnO
                     db.update_manager_reference(&record.id, &new_value, expires_on)
                         .map_err(|err| err.to_string())
                 });
-            if finish_update(res, true) {
+            if finish_update(&id, res, true) {
                 on_saved();
             }
         }
@@ -524,9 +530,9 @@ pub fn update_secret(id: &str, new_value: &str, expiry: &str, on_saved: impl FnO
 }
 
 /// Applies a secret's update on the UI thread, as [`apply_update`] does.
-fn finish_update(res: Result<SecretRecord, String>, new_value: bool) -> bool {
+fn finish_update(id: &str, res: Result<SecretRecord, String>, new_value: bool) -> bool {
     let mut ok = false;
-    update_app_state(|s| ok = apply_update(s, res, new_value));
+    update_app_state(|s| ok = apply_update(s, id, res, new_value));
     ok
 }
 
@@ -535,6 +541,7 @@ fn finish_update(res: Result<SecretRecord, String>, new_value: bool) -> bool {
 /// refreshes the preview of the projects signed in with it.
 fn apply_update(
     s: &mut AppStateMut<'_>,
+    id: &str,
     res: Result<SecretRecord, String>,
     new_value: bool,
 ) -> bool {
@@ -569,7 +576,7 @@ fn apply_update(
             true
         }
         Err(err) => {
-            log::warn!(target: "bruk::secrets", "secrets.update_failed err={err}");
+            log::warn!(target: "bruk::secrets", "secrets.update_failed secret_id={id} value_changed={new_value}");
             s.secrets.secrets_feedback = None;
             s.secrets.secrets_error = Some(err.clone());
             s.settings.project_settings_feedback = None;
@@ -580,8 +587,8 @@ fn apply_update(
 }
 
 /// Says why a secret couldn't be updated, on both the Secrets page and Project Settings.
-fn update_failed(err: String) {
-    finish_update(Err(err), false);
+fn update_failed(id: &str, err: String) {
+    finish_update(id, Err(err), false);
 }
 
 /// Keeps the last four characters each project signed in with `saved` copies in step with its
@@ -746,6 +753,9 @@ pub fn update_app_secret_sharing(id: &str, sharing: Sharing) {
             core().with_untracked(|core| {
                 secrets().update(|secrets| match flatten_worker_result(res) {
                     Ok(saved) => {
+                        if let SecretKind::Env { scope: EnvScope::App { shared_with }, .. } = &saved.kind {
+                            log::info!(target: "bruk::secrets", "secrets.sharing_changed secret_id={} sharing={shared_with:?}", saved.id);
+                        }
                         secrets.secrets_error = None;
                         secrets.secrets_feedback =
                             Some(format!("Updated sharing for '{}'.", saved.name));
@@ -850,6 +860,7 @@ pub fn toggle_project_exclude_app_secret(secret_id: &str) {
                         true
                     };
                     settings_state.project_settings_error = None;
+                    log::info!(target: "bruk::secrets", "secrets.exclusion_changed project={:?} secret_id={secret_id} excluded={excluded}", core.selected_project_name());
                     settings_state.project_settings_feedback = Some(if excluded {
                         "Excluded app secret from this project.".to_owned()
                     } else {

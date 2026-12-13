@@ -741,6 +741,12 @@ fn every_label_change_is_tried_and_the_failures_named() {
         "couldn't add 'missing': GitHub CLI command `gh issue edit` failed: 'missing' not found"
     );
     assert_eq!(f.gh_args().len(), 2, "the second label was still added");
+    assert!(
+        f.host
+            .log()
+            .contains(r#"github.gh.failed command="gh issue edit" exit=Some(1)"#)
+    );
+    assert!(!f.host.log().contains("missing"));
 }
 
 fn api(path: &str) -> String {
@@ -877,12 +883,24 @@ fn the_token_sign_in_says_when_github_refuses_the_token() {
     f.host.secrets().insert_picked("secret-7", "ghp_invalid");
     f.host.http().respond(
         api("repos/acme/api/issues?state=open&sort=created&direction=asc&per_page=100&page=1"),
-        HttpFixture::status(401).with_body(r#"{"message":"Bad credentials","status":"401"}"#),
+        HttpFixture::status(401)
+            .with_header("X-RateLimit-Remaining", "0")
+            .with_header("X-RateLimit-Reset", "1888888888")
+            .with_body(r#"{"message":"Bad credentials","status":"401"}"#),
     );
     assert_eq!(
         f.list(&token_project(), &[]).unwrap_err().to_string(),
         "GitHub authentication failed: HTTP 401: Bad credentials"
     );
+    assert!(f.host.log().contains("github.request.failed method=GET endpoint=issues status=401 ratelimit_remaining=0 reset=1888888888"));
+    for secret in [
+        "ghp_invalid",
+        "Bad credentials",
+        "state=open",
+        "Authorization",
+    ] {
+        assert!(!f.host.log().contains(secret));
+    }
     f.host.http().respond(
         api("repos/acme/api/issues?state=open&sort=created&direction=asc&per_page=100&page=1"),
         HttpFixture::status(404).with_body(r#"{"message":"Not Found"}"#),

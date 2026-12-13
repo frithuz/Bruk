@@ -42,9 +42,25 @@ pub(crate) fn remember(ctx: &ModuleContext, method_id: &str) -> Result<(), Modul
     write_atomically(&path, text.as_bytes())
 }
 
-pub(crate) fn forget(ctx: &ModuleContext) {
-    if let Some(path) = path(ctx) {
-        let _ = fs::remove_file(path);
+pub(crate) fn forget(ctx: &ModuleContext, reason: &str) {
+    let Some(path) = path(ctx) else {
+        ctx.log()
+            .warn("sign-in", "claude.sign_in_method.forget_failed err=storage");
+        return;
+    };
+    match fs::remove_file(path) {
+        Ok(()) => ctx.log().info(
+            "sign-in",
+            &format!("claude.sign_in_method.forgotten reason={reason}"),
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => ctx.log().warn(
+            "sign-in",
+            &format!(
+                "claude.sign_in_method.forget_failed reason={reason} err={:?}",
+                err.kind()
+            ),
+        ),
     }
 }
 

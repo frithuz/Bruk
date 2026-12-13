@@ -9,6 +9,7 @@ use factory_chat::{
     chat_worktree_branch, plan_chat_attachments, spawn_chat_turn,
 };
 use factory_config::ProjectSettings;
+use factory_module_api::services::diagnostic_id;
 use factory_modules::SubagentSettings;
 use factory_secrets::ChatSecretsCache;
 use factory_types::current_unix_seconds;
@@ -170,6 +171,11 @@ impl Chats {
         session.workspace = self.resolved_chat_new_workspace(core);
         session.model = self.resolved_chat_new_model(core, settings);
         session.reasoning_effort = self.resolved_chat_new_effort(core, settings);
+        log::info!(target: "bruk::chat",
+            "chat.created chat_id={id} project={} provider={} agent={} sandbox={:?} workspace={:?} model={}",
+            project.id, session.provider.as_str(), session.agent.as_deref().map_or("default", diagnostic_id),
+            session.sandbox, session.workspace, session.model.as_deref().map_or("default", diagnostic_id)
+        );
         self.chat_sessions.insert(id.clone(), session);
         self.chat_selected.insert(project.id, id.clone());
         self.reset_chat_composer();

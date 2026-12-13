@@ -531,10 +531,14 @@ impl SecretResolver {
     }
 
     fn record_needs_value_downgrade(&self, id: &str) {
-        self.pending_needs_value
+        if self
+            .pending_needs_value
             .lock()
             .expect("needs_value lock poisoned")
-            .insert(id.to_owned());
+            .insert(id.to_owned())
+        {
+            log::info!(target: "bruk::secrets", "secrets.needs_value secret_id={id} reason=keychain_item_missing");
+        }
     }
 
     fn build_manager_registry(&self, snap: &SecretsMetadataSnapshot) -> ManagerRegistry {
@@ -716,6 +720,12 @@ impl SecretResolver {
             cancel,
             &mut out,
         );
+
+        for (name, rec, _) in &records_to_resolve {
+            if let Some(err) = out.failures.get(name) {
+                log_lookup_failure(rec, err);
+            }
+        }
 
         // Any name that resolved successfully should not also be in strip_from_child_env.
         for resolved_name in out.values.keys() {
@@ -997,6 +1007,7 @@ impl SecretResolver {
         }
         let snap = self.snapshot();
         let Some(rec) = snap.find_by_id(id) else {
+            log::warn!(target: "bruk::secrets", "secrets.resolve_failed secret_id={id} name=- source=unknown manager=- kind=missing");
             return Err(SecretFailure::NeedsValue {
                 secret_id: id.clone(),
                 name: id.clone(),
@@ -1008,6 +1019,7 @@ impl SecretResolver {
             });
         }
         self.resolve_record(&snap, rec, cancel)
+            .inspect_err(|err| log_lookup_failure(rec, err))
     }
 
     /// Resolves a secret someone picked for a module's settings (a secret picker field in
@@ -1031,7 +1043,9 @@ impl SecretResolver {
                 detail: format!("secret '{}' can't be picked for a module", rec.name),
             });
         }
-        self.resolve_record(&snap, rec, cancel).map(Some)
+        self.resolve_record(&snap, rec, cancel)
+            .inspect_err(|err| log_lookup_failure(rec, err))
+            .map(Some)
     }
 
     /// Reads one record's value from the Keychain or its secret manager.
@@ -1101,6 +1115,26 @@ impl SecretResolver {
             }
         }
     }
+}
+
+/// A manager's error may quote its entire output or the secret reference.
+fn log_lookup_failure(rec: &SecretRecord, err: &SecretFailure) {
+    let (source, manager) = match &rec.source {
+        SecretSource::Keychain => ("keychain", "-"),
+        SecretSource::Manager { manager, .. } => ("manager", manager.as_str()),
+    };
+    let kind = match err {
+        SecretFailure::NeedsValue { .. } => "needs_value",
+        SecretFailure::ManagerNotInstalled { .. } => "not_installed",
+        SecretFailure::ManagerLocked { .. } => "locked",
+        SecretFailure::ManagerAuthFailed { .. } => "auth_failed",
+        SecretFailure::ReferenceNotFound { .. } => "reference_not_found",
+        SecretFailure::StoreUnavailable { detail } if detail == "OS Keychain is locked" => "locked",
+        SecretFailure::StoreUnavailable { .. } => "unavailable",
+        SecretFailure::TimedOut { .. } => "timed_out",
+        SecretFailure::Cancelled => "cancelled",
+    };
+    log::warn!(target: "bruk::secrets", "secrets.resolve_failed secret_id={} name={:?} source={source} manager={manager} kind={kind}", rec.id, rec.name);
 }
 
 fn enrich_failure_with_record(err: SecretFailure, rec: &SecretRecord) -> SecretFailure {

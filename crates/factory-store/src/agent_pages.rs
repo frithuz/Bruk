@@ -1381,8 +1381,7 @@ fn open_pages_for(changed: &ThreadChannelTx<()>) {
 
 fn open_pages_waiting() {
     for url in sign_in_pages().take_waiting() {
-        // Whether it opened doesn't matter: the page shows the URL to open or copy.
-        drop(nsh_core::element::open_url(url));
+        crate::shell::open_external_url(url, "agent_sign_in");
     }
 }
 
@@ -1415,7 +1414,7 @@ pub fn is_openable_sign_in_url(url: &str) -> bool {
 /// Opens a sign-in page again (the page's Open button).
 pub fn open_agent_module_sign_in_url(url: &str) {
     if is_openable_sign_in_url(url) {
-        drop(nsh_core::element::open_url(url.to_owned()));
+        crate::shell::open_external_url(url.to_owned(), "agent_sign_in");
     }
 }
 

@@ -471,6 +471,37 @@ impl ModuleHost {
         Ok(item)
     }
 
+    /// Record a single outcome including failures before the call reached the tracker.
+    /// Provider messages can quote the submitted comment, labels or credentials.
+    fn issue_write(
+        &self,
+        source: &str,
+        project: &IssueProject,
+        target: WorkTarget,
+        op: &str,
+        what: &str,
+        write: impl FnOnce(&Prepared) -> Result<(), ModuleError>,
+    ) -> Result<(), HostError> {
+        let result = self
+            .prepare_target(source, project, target)
+            .and_then(|prepared| self.call(what, || write(&prepared)));
+        let error = match &result {
+            Ok(()) => "",
+            Err(e) if e.is_cancelled() => " err=cancelled",
+            Err(HostError::ModuleOff { .. }) => " err=module_off",
+            Err(HostError::UnknownIssueSource(_)) => " err=unknown_source",
+            Err(HostError::Module(ModuleError::Unsupported { .. })) => " err=unsupported",
+            Err(HostError::Module(ModuleError::Denied { .. })) => " err=denied",
+            Err(HostError::Module(ModuleError::InvalidInput { .. })) => " err=invalid_input",
+            Err(HostError::Storage(_)) => " err=storage",
+            Err(_) => " err=provider",
+        };
+        log::info!(target: "bruk::modules",
+            "issue.write source={} kind={} number={} op={op} ok={}{error} project_id={}",
+            source.escape_debug(), target.kind.as_str(), target.number, result.is_ok(), project.id);
+        result
+    }
+
     /// Comments `body` on `target` of `project` in `source`. Blocks.
     pub fn comment_on_issue(
         &self,
@@ -480,16 +511,22 @@ impl ModuleHost {
         body: &str,
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
-        let prepared = self.prepare_target(source, project, target)?;
-        self.call("commenting on an issue", || {
-            prepared.source.provider.comment_on_issue(
-                &prepared.source.ctx,
-                &prepared.project,
-                target,
-                body,
-                cancel,
-            )
-        })
+        self.issue_write(
+            source,
+            project,
+            target,
+            "comment",
+            "commenting on an issue",
+            |prepared| {
+                prepared.source.provider.comment_on_issue(
+                    &prepared.source.ctx,
+                    &prepared.project,
+                    target,
+                    body,
+                    cancel,
+                )
+            },
+        )
     }
 
     /// As for an ordinary comment, with an ID durably recorded before the write.
@@ -502,17 +539,23 @@ impl ModuleHost {
         id: OperationId,
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
-        let prepared = self.prepare_target(source, project, target)?;
-        self.call("commenting on an issue", || {
-            prepared.source.provider.comment_for_operation(
-                &prepared.source.ctx,
-                &prepared.project,
-                target,
-                body,
-                id,
-                cancel,
-            )
-        })
+        self.issue_write(
+            source,
+            project,
+            target,
+            "comment",
+            "commenting on an issue",
+            |prepared| {
+                prepared.source.provider.comment_for_operation(
+                    &prepared.source.ctx,
+                    &prepared.project,
+                    target,
+                    body,
+                    id,
+                    cancel,
+                )
+            },
+        )
     }
 
     /// Read the receipt for an already authorized recovery. Never search by comment text.
@@ -536,17 +579,23 @@ impl ModuleHost {
         remove: &[String],
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
-        let prepared = self.prepare_target(source, project, target)?;
-        self.call("changing an issue's labels", || {
-            prepared.source.provider.update_labels(
-                &prepared.source.ctx,
-                &prepared.project,
-                target,
-                add,
-                remove,
-                cancel,
-            )
-        })
+        self.issue_write(
+            source,
+            project,
+            target,
+            "labels",
+            "changing an issue's labels",
+            |prepared| {
+                prepared.source.provider.update_labels(
+                    &prepared.source.ctx,
+                    &prepared.project,
+                    target,
+                    add,
+                    remove,
+                    cancel,
+                )
+            },
+        )
     }
 
     /// Moves `target` to `status`. Blocks.
@@ -558,16 +607,22 @@ impl ModuleHost {
         status: &str,
         cancel: &CancelToken,
     ) -> Result<(), HostError> {
-        let prepared = self.prepare_target(source, project, target)?;
-        self.call("setting an issue's status", || {
-            prepared.source.provider.set_status(
-                &prepared.source.ctx,
-                &prepared.project,
-                target,
-                status,
-                cancel,
-            )
-        })
+        self.issue_write(
+            source,
+            project,
+            target,
+            "status",
+            "setting an issue's status",
+            |prepared| {
+                prepared.source.provider.set_status(
+                    &prepared.source.ctx,
+                    &prepared.project,
+                    target,
+                    status,
+                    cancel,
+                )
+            },
+        )
     }
 }
 

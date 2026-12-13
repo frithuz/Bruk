@@ -93,67 +93,27 @@ pub(crate) fn sweep_old_run_folders_async() {
     run_in_background(
         "sweeping run folders older than Log retention",
         move || {
-            // A failed read cannot safely classify a worktree as abandoned.
-            let Some((summaries, pending)) = db.as_ref().and_then(|db| {
-                let db = db.lock().ok()?;
-                Some((
-                    db.list_workflow_run_summaries().ok()?,
-                    // Include a sealed checkpoint until the run view has
-                    // also been reconciled, even if discovery could not
-                    // decode it on this launch.
-                    db.workflow_journal_candidates().ok()?,
-                ))
-            }) else {
+            let Some(db) = db else {
                 log::warn!(target: "bruk::workflow", "workflow.run_dirs.retained recovery_state_unavailable");
-                return cleanup::RunFolderSweepReport::default();
+                return None;
             };
-            let held: std::collections::BTreeSet<String> = summaries
-                .iter()
-                .filter(|run| run.status.is_held())
-                .map(|run| run.id.clone())
-                .chain(pending.into_iter().map(|(_, id)| id))
-                .collect();
-            let run_branches = summaries
-                .into_iter()
-                .map(|run| (run.id, run.branch_name))
-                .collect();
             let sweep = RunFolderSweep {
                 runs_dir,
                 retention: std::time::Duration::from_secs(u64::from(days) * 24 * 60 * 60),
                 now: factory_types::system_time_now(),
                 projects,
-                run_branches,
+                run_branches: Default::default(),
                 ssh_auth_sock,
             };
-            // A run waiting at an approval gate is still going, and so is a held one.
-            let report = sweep_run_folders(&sweep, runner.as_ref(), |run_id| {
-                held.contains(run_id)
-                    || runner_registry().lock().is_ok_and(|reg| {
-                        reg.active_runs.contains_key(run_id)
-                            || reg.gates_by_id.values().any(|gate| gate.run_id == run_id)
-                    })
-            });
-            // A run that never ended, as when Bruk stopped during it without quitting, has no
-            // record: its history goes with its folder. A run with a record keeps its history
-            // beside it (BRUK-165).
-            if let Some(db) = db.as_ref().and_then(|db| db.lock().ok()) {
-                match db.delete_unrecorded_run_events(&report.removed) {
-                    Ok(0) => {}
-                    Ok(deleted) => log::info!(
-                        target: "bruk::workflow",
-                        "workflow.run_histories.removed events={deleted}"
-                    ),
-                    Err(_) => log::warn!(
-                        target: "bruk::storage",
-                        "db.delete_unrecorded_run_events_failed"
-                    ),
-                }
-            }
-            report
+            sweep_recorded_run_folders(&db, sweep, runner.as_ref())
         },
         move |report| {
             let report = match report {
-                Ok(report) => report,
+                Ok(Some(report)) => report,
+                Ok(None) => {
+                    boot_span.finish_error("sweep=skipped");
+                    return;
+                }
                 Err(_) => {
                     log::warn!(
                         target: "bruk::workflow",
@@ -182,4 +142,64 @@ pub(crate) fn sweep_old_run_folders_async() {
             ));
         },
     );
+}
+
+/// A failed read cannot safely classify a worktree as abandoned. Do not
+/// report a successful sweep with zero removals in that case.
+pub(crate) fn sweep_recorded_run_folders(
+    db: &std::sync::Mutex<ProjectDatabase>,
+    mut sweep: RunFolderSweep,
+    runner: &dyn factory_runner_api::Runner,
+) -> Option<cleanup::RunFolderSweepReport> {
+    let (summaries, pending) = {
+        let db = db.lock().inspect_err(|err| {
+            log::error!(target: "bruk::storage", "db.list_workflow_run_summaries_failed err={err} sweep=skipped");
+        }).ok()?;
+        let summaries = db.list_workflow_run_summaries().inspect_err(|err| {
+            log::error!(target: "bruk::storage", "db.list_workflow_run_summaries_failed err={} sweep=skipped", err.diagnostic());
+        }).ok()?;
+        // Keep sealed checkpoints until the run view has been reconciled,
+        // even if discovery could not decode it on this launch.
+        let pending = db.workflow_journal_candidates().inspect_err(|err| {
+            log::error!(target: "bruk::storage", "db.workflow_journal_candidates_failed err={} sweep=skipped", err.diagnostic());
+        }).ok()?;
+        (summaries, pending)
+    };
+    let held: std::collections::BTreeSet<String> = summaries
+        .iter()
+        .filter(|run| run.status.is_held())
+        .map(|run| run.id.clone())
+        .chain(pending.into_iter().map(|(_, id)| id))
+        .collect();
+    sweep.run_branches = summaries
+        .into_iter()
+        .map(|run| (run.id, run.branch_name))
+        .collect();
+    // A run waiting at an approval gate is still going, and so is a held one.
+    let report = sweep_run_folders(&sweep, runner, |run_id| {
+        held.contains(run_id)
+            || runner_registry().lock().is_ok_and(|reg| {
+                reg.active_runs.contains_key(run_id)
+                    || reg.gates_by_id.values().any(|gate| gate.run_id == run_id)
+            })
+    });
+    // A run that never ended, as when Bruk stopped during it without quitting, has no
+    // record: its history goes with its folder. A run with a record keeps its history
+    // beside it (BRUK-165).
+    if let Ok(db) = db.lock() {
+        match db.delete_unrecorded_run_events(&report.removed) {
+            Ok(0) => {}
+            Ok(deleted) => log::info!(
+                target: "bruk::workflow",
+                "workflow.run_histories.removed events={deleted}"
+            ),
+            Err(err) => log::warn!(
+                target: "bruk::storage",
+                "db.delete_unrecorded_run_events_failed err={}", err.diagnostic()
+            ),
+        }
+    } else {
+        log::error!(target: "bruk::storage", "db.delete_unrecorded_run_events_failed err=lock_poisoned");
+    }
+    Some(report)
 }

@@ -363,6 +363,12 @@ fn reopening_prefers_resume_and_sets_everything_again() {
     let session = open(&connection, &request, &callbacks);
 
     assert_eq!(session.session_id(), "old-1");
+    assert!(
+        agent
+            .log()
+            .contains("session_id=old-1 acp.session.opened method=session/resume")
+    );
+    assert!(agent.log().contains("acp.agent.started"));
     assert!(agent.received("session/load").is_empty());
     let resume = &agent.received("session/resume")[0];
     assert_eq!(resume["sessionId"], "old-1");
@@ -1260,6 +1266,14 @@ fn an_agent_that_dies_mid_turn_reports_how_and_what_it_printed() {
         other => panic!("{other:?}"),
     }
     assert!(connection.wait_for_end(WAIT), "the connection to end");
+    let expected = format!(
+        "acp.agent.exited agent=Fake pid={} code=3 signal=- expected=false",
+        connection.pid()
+    );
+    assert!(agent.log().wait_for(&expected, WAIT));
+    assert!(!agent.log().records().iter().any(|line| line.level
+        <= factory_module_api::services::LogLevel::Info
+        && line.message.contains("fatal: out of memory")));
 }
 
 #[test]
@@ -1463,6 +1477,11 @@ fn settings_the_agent_refuses_become_warnings() {
         &connection,
         &request(SandboxMode::ReadOnly).with_model("enormous"),
         &callbacks,
+    );
+    assert!(
+        agent
+            .log()
+            .contains("acp.session.setting_rejected option=model value=enormous err=")
     );
     assert!(matches!(
         &callbacks.events()[..],

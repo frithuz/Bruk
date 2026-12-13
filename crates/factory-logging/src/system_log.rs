@@ -1,7 +1,6 @@
 //! Unified macOS system logging (`os_log`) bridge for Bruk under subsystem `dev.frithuz.bruk`.
 //!
-//! Routes all Rust `log::{error, warn, info, debug, trace}!` records from `factory-core`,
-//! `factory-app`, and external crates into categorized Apple Unified Logging streams so live
+//! Routes Rust log records from Bruk and external crates into categorized Apple Unified Logging streams so live
 //! sessions and `.app` launches can be inspected in Console.app or Terminal:
 //!
 //! ```sh
@@ -11,7 +10,7 @@
 //! # Include verbose debug/trace diagnostics
 //! log stream --info --debug --predicate 'subsystem == "dev.frithuz.bruk"'
 //!
-//! # Filter by category (boot, app, storage, projects, providers, chat, workflow, mcp, secrets, github, work_queue, inbox, machines, preferences, modules, runtime)
+//! # Filter by category (boot, app, storage, projects, chat, workflow, mcp, secrets, work_queue, inbox, preferences, modules, runtime)
 //! log stream --predicate 'subsystem == "dev.frithuz.bruk" && category IN {"workflow", "chat", "secrets"}'
 //!
 //! # Inspect recent logs after a crash or bug
@@ -51,15 +50,12 @@ pub enum Category {
     App,
     Storage,
     Projects,
-    Providers,
     Chat,
     Workflow,
     Mcp,
     Secrets,
-    GitHub,
     WorkQueue,
     Inbox,
-    Machines,
     Preferences,
     /// The module host and what modules log (targets `bruk::module::<module id>`).
     Modules,
@@ -74,15 +70,12 @@ impl Category {
             Self::App => "app",
             Self::Storage => "storage",
             Self::Projects => "projects",
-            Self::Providers => "providers",
             Self::Chat => "chat",
             Self::Workflow => "workflow",
             Self::Mcp => "mcp",
             Self::Secrets => "secrets",
-            Self::GitHub => "github",
             Self::WorkQueue => "work_queue",
             Self::Inbox => "inbox",
-            Self::Machines => "machines",
             Self::Preferences => "preferences",
             Self::Modules => "modules",
             Self::Runtime => "runtime",
@@ -100,8 +93,6 @@ struct CategoryHandles {
     #[cfg(target_os = "macos")]
     projects: macos::OsLogHandle,
     #[cfg(target_os = "macos")]
-    providers: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     chat: macos::OsLogHandle,
     #[cfg(target_os = "macos")]
     workflow: macos::OsLogHandle,
@@ -110,13 +101,9 @@ struct CategoryHandles {
     #[cfg(target_os = "macos")]
     secrets: macos::OsLogHandle,
     #[cfg(target_os = "macos")]
-    github: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
     work_queue: macos::OsLogHandle,
     #[cfg(target_os = "macos")]
     inbox: macos::OsLogHandle,
-    #[cfg(target_os = "macos")]
-    machines: macos::OsLogHandle,
     #[cfg(target_os = "macos")]
     preferences: macos::OsLogHandle,
     #[cfg(target_os = "macos")]
@@ -134,15 +121,12 @@ impl CategoryHandles {
                 app: macos::OsLogHandle::create(SUBSYSTEM, Category::App.as_str()),
                 storage: macos::OsLogHandle::create(SUBSYSTEM, Category::Storage.as_str()),
                 projects: macos::OsLogHandle::create(SUBSYSTEM, Category::Projects.as_str()),
-                providers: macos::OsLogHandle::create(SUBSYSTEM, Category::Providers.as_str()),
                 chat: macos::OsLogHandle::create(SUBSYSTEM, Category::Chat.as_str()),
                 workflow: macos::OsLogHandle::create(SUBSYSTEM, Category::Workflow.as_str()),
                 mcp: macos::OsLogHandle::create(SUBSYSTEM, Category::Mcp.as_str()),
                 secrets: macos::OsLogHandle::create(SUBSYSTEM, Category::Secrets.as_str()),
-                github: macos::OsLogHandle::create(SUBSYSTEM, Category::GitHub.as_str()),
                 work_queue: macos::OsLogHandle::create(SUBSYSTEM, Category::WorkQueue.as_str()),
                 inbox: macos::OsLogHandle::create(SUBSYSTEM, Category::Inbox.as_str()),
-                machines: macos::OsLogHandle::create(SUBSYSTEM, Category::Machines.as_str()),
                 preferences: macos::OsLogHandle::create(SUBSYSTEM, Category::Preferences.as_str()),
                 modules: macos::OsLogHandle::create(SUBSYSTEM, Category::Modules.as_str()),
                 runtime: macos::OsLogHandle::create(SUBSYSTEM, Category::Runtime.as_str()),
@@ -161,15 +145,12 @@ impl CategoryHandles {
             Category::App => &self.app,
             Category::Storage => &self.storage,
             Category::Projects => &self.projects,
-            Category::Providers => &self.providers,
             Category::Chat => &self.chat,
             Category::Workflow => &self.workflow,
             Category::Mcp => &self.mcp,
             Category::Secrets => &self.secrets,
-            Category::GitHub => &self.github,
             Category::WorkQueue => &self.work_queue,
             Category::Inbox => &self.inbox,
-            Category::Machines => &self.machines,
             Category::Preferences => &self.preferences,
             Category::Modules => &self.modules,
             Category::Runtime => &self.runtime,
@@ -181,6 +162,10 @@ struct SystemLogger {
     handles: CategoryHandles,
     stderr: env_logger::Logger,
     stderr_enabled: bool,
+    entrypoint: &'static str,
+    app_version: String,
+    data_schema: u32,
+    startup: std::sync::Once,
 }
 
 static LOGGER: OnceLock<SystemLogger> = OnceLock::new();
@@ -206,6 +191,10 @@ pub fn init_with_metadata(entrypoint: &'static str, app_version: &str, data_sche
             handles: CategoryHandles::create(),
             stderr,
             stderr_enabled,
+            entrypoint,
+            app_version: app_version.to_owned(),
+            data_schema,
+            startup: std::sync::Once::new(),
         }
     });
 
@@ -214,15 +203,28 @@ pub fn init_with_metadata(entrypoint: &'static str, app_version: &str, data_sche
             log::set_max_level(LevelFilter::Trace);
         }
         install_panic_hook();
+    }
+}
+
+/// Record the launch once the store knows where its home came from. Resolving it here would
+/// read the locator twice and could disagree with the folder the store actually opens.
+pub fn startup(home_source: &'static str) {
+    let Some(logger) = LOGGER.get() else { return };
+    logger.startup.call_once(|| {
+        #[cfg(target_os = "macos")]
+        let os = macos::product_version();
+        #[cfg(not(target_os = "macos"))]
+        let os = "unknown";
+        let build = if cfg!(debug_assertions) { "debug" } else { "release" };
+        let flags = factory_flags::Flag::ALL.iter()
+            .filter(|flag| flag.compiled_in()).map(|flag| flag.name()).collect::<Vec<_>>().join(",");
         log::info!(
             target: "bruk::app",
-            "system_log.init entrypoint={entrypoint} pid={} version={} schema={} stderr_mirror={}",
-            std::process::id(),
-            app_version,
-            data_schema,
-            logger.stderr_enabled,
+            "system_log.init entrypoint={} pid={} version={} schema={} stderr_mirror={} macos={os} arch={} build={build} flags=[{flags}] home_source={home_source}",
+            logger.entrypoint, std::process::id(), logger.app_version, logger.data_schema,
+            logger.stderr_enabled, std::env::consts::ARCH,
         );
-    }
+    });
 }
 
 /// Returns the shared `os_log_t` handle for `category`, if [`init`] has been called.
@@ -281,13 +283,13 @@ fn install_panic_hook() {
                 .location()
                 .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
                 .unwrap_or_else(|| "unknown".to_owned());
-            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-                (*s).to_owned()
-            } else if let Some(s) = info.payload().downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "non-string panic payload".to_owned()
-            };
+            // Formatted panics can include requests or child output. Keep literal
+            // messages and leave the full report to the previous hook.
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .unwrap_or("<redacted>");
             let message = sanitize_and_truncate(&format!(
                 "PANIC thread={thread_name} location={location} message={payload}"
             ));
@@ -389,15 +391,12 @@ pub(crate) fn classify_target(target: &str) -> (Category, bool) {
             "app" => Category::App,
             "storage" => Category::Storage,
             "projects" => Category::Projects,
-            "providers" => Category::Providers,
             "chat" => Category::Chat,
             "workflow" => Category::Workflow,
             "mcp" => Category::Mcp,
             "secrets" => Category::Secrets,
-            "github" => Category::GitHub,
             "work_queue" => Category::WorkQueue,
             "inbox" => Category::Inbox,
-            "machines" => Category::Machines,
             "preferences" => Category::Preferences,
             "module" | "modules" => Category::Modules,
             _ => Category::App,
@@ -407,50 +406,38 @@ pub(crate) fn classify_target(target: &str) -> (Category, bool) {
 
     if let Some((crate_name, module)) = split_factory_target(target) {
         let cat = match crate_name {
-            "factory_core" => match module {
-                "storage" | "bruk_home" => Category::Storage,
-                "definitions" | "project_settings" => Category::Projects,
-                "chat" | "chat_attachment" | "chat_git" => Category::Chat,
-                "runner" | "engine" | "step_context" | "workflow_editor" | "workflow_run"
-                | "workflows_overview" => Category::Workflow,
-                "mcp" => Category::Mcp,
-                "secrets" => Category::Secrets,
-                "github_intake" => Category::GitHub,
-                "work_queue" => Category::WorkQueue,
-                "inbox" => Category::Inbox,
-                "machines" => Category::Machines,
-                "preferences" => Category::Preferences,
-                _ => Category::App,
-            },
             "factory_storage" => Category::Storage,
-            "factory_chat" => Category::Chat,
-            "factory_workflows" => match module {
-                "definitions" => Category::Projects,
-                _ => Category::Workflow,
-            },
-            "factory_workflow_runtime" | "factory_runner" => Category::Workflow,
+            "factory_chat" | "factory_ui_chat" => Category::Chat,
+            "factory_ui_projects" => Category::Projects,
+            "factory_ui_preferences" => Category::Preferences,
+            "factory_workflows" if module == "definitions" => Category::Projects,
+            "factory_workflows"
+            | "factory_workflow_runtime"
+            | "factory_runner"
+            | "factory_runner_api"
+            | "factory_ui_workflows" => Category::Workflow,
             "factory_secrets" => Category::Secrets,
-            "factory_github" => match module {
-                "work_queue" => Category::WorkQueue,
-                _ => Category::GitHub,
-            },
-            "factory_machines" => Category::Machines,
-            "factory_modules" => Category::Modules,
-            "factory_config" => match module {
+            "factory_github" => Category::WorkQueue,
+            "factory_modules" if module == "bruk_mcp" => Category::Mcp,
+            "factory_modules" | "factory_acp" => Category::Modules,
+            name if name.starts_with("factory_module_") => Category::Modules,
+            "factory_store" | "factory_config" => match module {
+                "load" | "database_move" | "bruk_home" | "home" => Category::Storage,
+                "chats" => Category::Chat,
+                "runs" | "workflow_editor" | "workflows_overview" | "run_form" | "manual_start"
+                | "chart_editor" | "step_types" => Category::Workflow,
+                "secrets" | "github_auth" => Category::Secrets,
+                "work_queue" | "issue_sources" => Category::WorkQueue,
                 "mcp" => Category::Mcp,
                 "inbox" => Category::Inbox,
                 "preferences" => Category::Preferences,
-                "project_settings" => Category::Projects,
+                "project_settings" | "project_sources" | "projects" | "sandbox_policy" => {
+                    Category::Projects
+                }
+                "host" | "module_pages" | "module_views" | "agent_pages" => Category::Modules,
                 _ => Category::App,
             },
-            "factory_logging" => match module {
-                "boot_log" => Category::Boot,
-                _ => Category::App,
-            },
-            "factory_app" => match module {
-                "boot_log" => Category::Boot,
-                _ => Category::App,
-            },
+            "factory_logging" if module == "boot_log" => Category::Boot,
             _ => Category::App,
         };
         return (cat, true);
@@ -462,37 +449,8 @@ pub(crate) fn classify_target(target: &str) -> (Category, bool) {
 fn split_factory_target(target: &str) -> Option<(&str, &str)> {
     let mut parts = target.split("::");
     let crate_name = parts.next()?;
-    let is_first_party = matches!(
-        crate_name,
-        "factory_core"
-            | "factory_types"
-            | "factory_machines"
-            | "factory_github"
-            | "factory_secrets"
-            | "factory_workflows"
-            | "factory_workflow_runtime"
-            | "factory_config"
-            | "factory_storage"
-            | "factory_chat"
-            | "factory_runner"
-            | "factory_modules"
-            | "factory_logging"
-            | "factory_updater"
-            | "factory_fonts"
-            | "factory_ui_kit"
-            | "factory_store"
-            | "factory_ui_common"
-            | "factory_ui_preferences"
-            | "factory_ui_projects"
-            | "factory_ui_workflows"
-            | "factory_ui_chat"
-            | "factory_ui_ops"
-            | "factory_app"
-            | "factory_desktop"
-    );
-    if !is_first_party {
-        return None;
-    }
+    // Every workspace crate uses the factory- prefix, including all built-in modules.
+    crate_name.strip_prefix("factory_")?;
     let module = parts.next().unwrap_or("");
     Some((crate_name, module))
 }
@@ -509,6 +467,10 @@ fn format_record(record: &Record<'_>, category: Category, first_party: bool) -> 
         prefix.push('[');
         prefix.push_str(record.target());
         prefix.push_str("] ");
+    } else if let Some(module) = record.target().strip_prefix("bruk::module::") {
+        prefix.push_str("module=");
+        prefix.push_str(module);
+        prefix.push(' ');
     } else if let Some(sub) = concise_submodule(record.target(), category) {
         prefix.push('[');
         prefix.push_str(sub);
@@ -588,6 +550,9 @@ pub(crate) mod macos {
             detail: *const c_char,
         );
         fn bruk_os_signpost_event(log: *mut c_void, name: *const c_char, detail: *const c_char);
+        fn bruk_macos_version(buffer: *mut u8, len: usize) -> bool;
+        fn bruk_interval_begin(log: *mut c_void, kind: u8, detail: *const c_char) -> u64;
+        fn bruk_interval_end(log: *mut c_void, kind: u8, id: u64);
         fn bruk_process_age_ms() -> f64;
     }
 
@@ -625,6 +590,17 @@ pub(crate) mod macos {
             unsafe { bruk_os_log_emit(self.0, level as u8, c_msg.as_ptr()) };
         }
 
+        pub(crate) fn interval_begin(&self, kind: u8, detail: &str) -> u64 {
+            let detail = sanitize_c_string(detail);
+            // SAFETY: The bridge accepts a null handle and detail lives through the call.
+            unsafe { bruk_interval_begin(self.0, kind, detail.as_ptr()) }
+        }
+
+        pub(crate) fn interval_end(&self, kind: u8, id: u64) {
+            // SAFETY: The interval retains the same process-lifetime log, kind and ID.
+            unsafe { bruk_interval_end(self.0, kind, id) }
+        }
+
         pub(crate) fn signpost_begin(&self, phase: &str) -> u64 {
             if self.0.is_null() {
                 return 0;
@@ -655,6 +631,17 @@ pub(crate) mod macos {
         }
     }
 
+    pub(crate) fn product_version() -> String {
+        let mut buf = [0u8; 64];
+        // SAFETY: sysctl receives the exact capacity of this writable buffer.
+        if unsafe { bruk_macos_version(buf.as_mut_ptr(), buf.len()) }
+            && let Ok(version) = std::ffi::CStr::from_bytes_until_nul(&buf)
+        {
+            return version.to_string_lossy().into_owned();
+        }
+        "unknown".to_owned()
+    }
+
     pub(crate) fn process_age_ms() -> Option<f64> {
         // SAFETY: `bruk_process_age_ms` only queries the current process's `kinfo_proc` via sysctl.
         let ms = unsafe { bruk_process_age_ms() };
@@ -681,55 +668,63 @@ mod tests {
 
     #[test]
     fn classifies_first_party_and_external_targets() {
-        assert_eq!(classify_target("bruk::boot"), (Category::Boot, true));
-        assert_eq!(
-            classify_target("bruk::workflow"),
-            (Category::Workflow, true)
-        );
-        assert_eq!(
-            classify_target("factory_core::secrets::resolver"),
-            (Category::Secrets, true)
-        );
-        assert_eq!(
-            classify_target("bruk::providers"),
-            (Category::Providers, true)
-        );
-        assert_eq!(
-            classify_target("factory_core::github_intake"),
-            (Category::GitHub, true)
-        );
-        assert_eq!(
-            classify_target("factory_core::storage"),
-            (Category::Storage, true)
-        );
-        assert_eq!(
-            classify_target("factory_core::bruk_home"),
-            (Category::Storage, true)
-        );
-        assert_eq!(
-            classify_target("factory_core::chat"),
-            (Category::Chat, true)
-        );
-        assert_eq!(
-            classify_target("factory_core::runner"),
-            (Category::Workflow, true)
-        );
-        assert_eq!(
-            classify_target("factory_workflow_runtime::journal"),
-            (Category::Workflow, true)
-        );
-        assert_eq!(classify_target("factory_app::store"), (Category::App, true));
-        assert_eq!(
-            classify_target("bruk::module::bruk.codex"),
-            (Category::Modules, true)
-        );
-        assert_eq!(
-            classify_target("factory_modules::host"),
-            (Category::Modules, true)
-        );
+        use Category::*;
+        for (target, expected) in [
+            ("bruk::boot", Boot),
+            ("bruk::workflow", Workflow),
+            ("bruk::module::bruk.codex", Modules),
+            ("factory_modules::host", Modules),
+            ("factory_modules::bruk_mcp::server", Mcp),
+            ("factory_acp::client", Modules),
+            ("factory_config::bruk_home", Storage),
+            ("factory_config::mcp", Mcp),
+            ("factory_secrets::resolver", Secrets),
+            ("factory_storage::storage", Storage),
+            ("factory_store::chats::turns", Chat),
+            ("factory_store::inbox", Inbox),
+            ("factory_store::project_settings", Projects),
+            ("factory_store::runs::hold", Workflow),
+            ("factory_store::preferences", Preferences),
+            ("factory_store::work_queue", WorkQueue),
+            ("factory_store::load", Storage),
+            ("factory_store::secrets", Secrets),
+            ("factory_workflow_runtime::journal", Workflow),
+            ("factory_runner_api", Workflow),
+            ("factory_runner::steps", Workflow),
+            ("factory_workflows", Workflow),
+            ("factory_github::work_queue", WorkQueue),
+            ("factory_chat", Chat),
+            ("factory_ui_preferences", Preferences),
+            ("factory_ui_projects", Projects),
+            ("factory_ui_workflows", Workflow),
+            ("factory_ui_chat", Chat),
+            ("factory_module_api", Modules),
+            ("factory_module_claude", Modules),
+            ("factory_module_codex", Modules),
+            ("factory_module_antigravity", Modules),
+            ("factory_module_openrouter", Modules),
+            ("factory_module_github", Modules),
+            ("factory_module_itsaplan", Modules),
+            ("factory_app", App),
+            ("factory_core", App),
+            ("factory_types", App),
+            ("factory_desktop", App),
+            ("factory_machines", App),
+            ("factory_ui_kit", App),
+            ("factory_ui_ops", App),
+            ("factory_ui_common", App),
+            ("factory_fonts", App),
+            ("factory_flags", App),
+            ("factory_licenses", App),
+            ("factory_nsh_runners", App),
+            ("factory_updater", App),
+            ("factory_logging::boot_log", Boot),
+        ] {
+            assert_eq!(classify_target(target), (expected, true), "{target}");
+        }
         assert_eq!(
             classify_target("nsh_platform_macos::window"),
-            (Category::Runtime, false)
+            (Runtime, false)
         );
     }
 
@@ -776,11 +771,21 @@ mod tests {
         let sub_rec = Record::builder()
             .args(format_args!("keychain locked"))
             .level(Level::Error)
-            .target("factory_core::secrets::store")
+            .target("factory_secrets::store")
             .build();
         assert_eq!(
             format_record(&sub_rec, Category::Secrets, true),
             "[store] keychain locked"
+        );
+
+        let module = Record::builder()
+            .args(format_args!("[acp] session.opened"))
+            .level(Level::Info)
+            .target("bruk::module::bruk.codex")
+            .build();
+        assert_eq!(
+            format_record(&module, Category::Modules, true),
+            "module=bruk.codex [acp] session.opened"
         );
 
         let ext_rec = Record::builder()

@@ -141,7 +141,7 @@ impl ClaudeAgent {
             Ok(Some(credentials)) => (credentials, None),
             // The key went from the Keychain: what's left is Claude's own login, if any.
             Ok(None) => {
-                login::forget(ctx);
+                login::forget(ctx, "missing_key");
                 method = None;
                 (Credentials::ClaudeLogin, None)
             }
@@ -155,6 +155,10 @@ impl ClaudeAgent {
             }) => return Ok(AuthStatus::needs_sign_in(message, methods)),
             // The Keychain couldn't be read, say: that says nothing of the login.
             Some(err) => {
+                ctx.log().warn(
+                    "sign-in",
+                    "agent.status_failed agent=claude err=credential_lookup",
+                );
                 return Ok(AuthStatus::Unknown {
                     reason: err.to_string(),
                     methods,
@@ -175,7 +179,7 @@ impl ClaudeAgent {
                 let status = sign_in::auth_status(&reported, methods);
                 // Claude's own login is gone, so Bruk forgets how it was made.
                 if status.is_signed_out() {
-                    login::forget(ctx);
+                    login::forget(ctx, "signed_out");
                     method = None;
                 }
                 status
@@ -429,6 +433,12 @@ impl AgentProvider for ClaudeAgent {
         let install = self.installer.status(ctx);
         let auth = if install.usable_version().is_some() {
             self.auth_status(ctx)
+                .inspect_err(|err| {
+                    ctx.log().warn(
+                        "sign-in",
+                        &format!("agent.status_failed agent=claude err={}", err.kind()),
+                    )
+                })
                 .unwrap_or_else(|err| AuthStatus::Unknown {
                     reason: format!("Bruk couldn't ask Claude whether it is signed in: {err}"),
                     methods: Vec::new(),
@@ -527,10 +537,14 @@ impl AgentProvider for ClaudeAgent {
     /// Code login, and their AWS and Google logins, aren't touched.
     fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
         credentials::forget_api_key(ctx)?;
-        login::forget(ctx);
+        ctx.log()
+            .info("sign-in", "agent.sign_out agent=claude outcome=key_deleted");
+        login::forget(ctx, "sign_out");
         let cancel = CancelToken::new();
         let running = self.connect(ctx, &Credentials::ClaudeLogin, &cancel)?;
         running.connection.logout(&cancel)?;
+        ctx.log()
+            .info("sign-in", "agent.sign_out agent=claude outcome=logged_out");
         Ok(AuthStatus::signed_out(sign_in::methods(
             running.connection.agent_info(),
         )))

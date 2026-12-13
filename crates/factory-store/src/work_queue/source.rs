@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use factory_github::AGENT_WORKING_LABEL;
+use factory_github::{AGENT_WORKING_LABEL, work_queue::IntakeDiff};
 use factory_module_api::{
     CancelToken,
     issues::{Issue, IssueFilterClause, IssueList, WorkTarget},
@@ -142,6 +142,9 @@ pub(crate) fn working_label_updated(
             added: add,
         }),
         Err(err) => {
+            log::warn!(target: "bruk::work_queue",
+                "work_queue.label.failed project={project_name:?} source={} kind={} number={} add={add} err=working_label_update",
+                work_key.source_id.as_str().escape_debug(), work_key.kind.as_str(), work_key.number);
             let verb = if add { "add" } else { "remove" };
             shell().update(|shell| {
                 shell.status_message = Some(format!(
@@ -362,12 +365,11 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                     project_settings().update(|settings_state| {
                         let fail = |shell: &mut crate::shell::Shell,
                                     settings_state: &mut crate::project_settings::ProjectSettingsState,
-                                    msg: String| {
+                                    reason: &str, msg: String| {
+                            log::info!(target: "bruk::work_queue",
+                                "work_queue.sync.skipped project={project_name:?} source={} mode={kind:?} reason={reason}",
+                                key.source.as_str().escape_debug());
                             if quiet {
-                                log::info!(
-                                    target: "bruk::work_queue",
-                                    "work_queue.check.skipped project={project_name:?} why={msg:?}"
-                                );
                                 // It's tried again at the next check, not at once.
                                 note_sync_ended(&key);
                                 return;
@@ -418,13 +420,14 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                             fail(
                                 shell,
                                 settings_state,
+                                "no_project",
                                 "Select or register a project before syncing issues.".to_owned(),
                             );
                             return;
                         }
 
                         let Some(connection) = settings.sources.get(&key.source) else {
-                            fail(shell, settings_state, "Configure a source before syncing.".to_owned());
+                            fail(shell, settings_state, "no_source", "Configure a source before syncing.".to_owned());
                             return;
                         };
                         let listings = Listing::for_source(&settings.intakes, &connection.id);
@@ -444,7 +447,7 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                                 queue.begin_source_sync(&key.source);
                                 queues.persist_work_queue_by_name(core, project_name);
                             }
-                            fail(shell, settings_state, why);
+                            fail(shell, settings_state, "source_unavailable", why);
                             return;
                         }
                         let info = crate::issue_sources::issue_sources_untracked()
@@ -459,6 +462,7 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
                             fail(
                                 shell,
                                 settings_state,
+                                "project_unregistered",
                                 "Register the project before syncing its issues.".to_owned(),
                             );
                             return;
@@ -538,6 +542,7 @@ impl Listing {
 }
 
 struct SyncOutcome {
+    diffs: Vec<(WorkKind, IntakeDiff)>,
     updated: bool,
     result: Result<String, String>,
 }
@@ -555,6 +560,7 @@ fn apply_listings<'a>(
     let current = Listing::for_source(&settings.intakes, source_id);
     let mut errors = Vec::new();
     let mut summaries = Vec::new();
+    let mut diffs = Vec::new();
 
     let now = current_unix_seconds();
     match results {
@@ -565,6 +571,7 @@ fn apply_listings<'a>(
                 .settings_mut(source_id)?
                 .apply_verification_success(now);
             return Some(SyncOutcome {
+                diffs,
                 updated: false,
                 result: Ok(format!("Verified {source_name}")),
             });
@@ -598,6 +605,7 @@ fn apply_listings<'a>(
                         .settings_mut(source_id)?
                         .apply_sync_success(kind, diff.total_open as u32, now);
                     summaries.push(sync_summary(kind, &list.list, &diff));
+                    diffs.push((kind, diff));
                 }
             }
         }
@@ -609,14 +617,56 @@ fn apply_listings<'a>(
             .settings_mut(source_id)?
             .apply_sync_error(&message);
         return Some(SyncOutcome {
+            diffs,
             updated: !summaries.is_empty(),
             result: Err(message),
         });
     }
     (!summaries.is_empty()).then(|| SyncOutcome {
+        diffs,
         updated: true,
         result: Ok(summaries.join(" · ")),
     })
+}
+
+/// The system log truncates long lines. Page the lists so a busy project's last
+/// item is as traceable as its first. Auto-start can reserve work from other
+/// sources too, so only include matching keys in each listing's line.
+fn log_intake(
+    key: &SyncKey,
+    kind: WorkKind,
+    diff: &IntakeDiff,
+    started: &[WorkKey],
+    settings: &factory_config::ProjectSettings,
+    slots_busy: usize,
+) {
+    let auto_started: Vec<_> = started
+        .iter()
+        .filter(|item| item.source_id == key.source && item.kind == kind)
+        .map(|item| item.number)
+        .collect();
+    const LIMIT: usize = 5;
+    let length = [
+        diff.queued.len(),
+        auto_started.len(),
+        diff.unmatched.len(),
+        diff.dropped.len(),
+        diff.retained.len(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or_default()
+    .max(1);
+    fn page<T>(list: &[T], offset: usize) -> &[T] {
+        &list[offset.min(list.len())..(offset + LIMIT).min(list.len())]
+    }
+    for offset in (0..length).step_by(LIMIT) {
+        log::info!(target: "bruk::work_queue",
+            "work_queue.sync.intake project={:?} source={} kind={} queued={:?} auto_started={:?} unmatched={:?} dropped={:?} retained={:?} slots_busy={slots_busy} max={} auto_start={} offset={offset}",
+            key.project, key.source.as_str().escape_debug(), kind.as_str(), page(&diff.queued, offset),
+            page(&auto_started, offset), page(&diff.unmatched, offset), page(&diff.dropped, offset),
+            page(&diff.retained, offset), settings.max_concurrent_runs, settings.starts_matching_work_automatically());
+    }
 }
 
 fn sync_summary(
@@ -721,7 +771,7 @@ fn launch_sync(job: SyncJob) {
     let quiet = kind == SyncKind::Check;
     log::info!(
         target: "bruk::work_queue",
-        "work_queue.sync.start project={project_name:?} source={source} kind={kind:?}"
+        "work_queue.sync.start project={project_name:?} source={} mode={kind:?}", source_id.as_str().escape_debug()
     );
     let saves_key = (project_name.clone(), source.clone());
     let saves = crate::issue_sources::source_saves();
@@ -764,8 +814,15 @@ fn launch_sync(job: SyncJob) {
                             &known,
                             |filters| fetch(listing.kind, filters).map_err(|err| host_error(&err)),
                             |target| {
-                                host.lookup_work(&source, &project, target, &cancel)
-                                    .map_err(|err| host_error(&err))
+                                let result = host.lookup_work(&source, &project, target, &cancel);
+                                if !matches!(result, Ok(Some(_))) {
+                                    let reason = if result.is_err() { "lookup_failed" } else { "not_found" };
+                                    log::info!(target: "bruk::work_queue",
+                                        "work_queue.sync.lookup project={:?} source={} kind={} number={} reason={reason}",
+                                        saves_key.0, listing.rows[0].source_id.as_str().escape_debug(),
+                                        target.kind.as_str(), target.number);
+                                }
+                                result.map_err(|err| host_error(&err))
                             },
                         );
                         (listing, result)
@@ -806,12 +863,14 @@ fn launch_sync(job: SyncJob) {
                                     match runs {
                                         Ok(runs) => busy.extend(runs.into_iter().filter_map(|run| run.work_key)),
                                         Err(message) => {
+                                            status = "failed";
+                                            log::warn!(target: "bruk::work_queue", "work_queue.sync.failed project={project_name:?} source={} err=live_runs_unavailable", source_id.as_str().escape_debug());
                                             shell.status_message = Some(message);
                                             return;
                                         }
                                     }
                                 }
-                                let Some(SyncOutcome { updated, result }) = apply_listings(
+                                let Some(SyncOutcome { updated, result, diffs }) = apply_listings(
                                     result,
                                     settings,
                                     &source_id,
@@ -822,7 +881,11 @@ fn launch_sync(job: SyncJob) {
                                     return;
                                 };
                                 if updated {
+                                    let slots_busy = queues.work_queues[&project_name].busy_slots();
                                     auto_started_issues = queues.reserve_matching_work(core, settings_state, &project_name, None);
+                                    for (work_kind, diff) in &diffs {
+                                        log_intake(&key, *work_kind, diff, &auto_started_issues, &settings_state.project_settings[&project_name], slots_busy);
+                                    }
                                     if core.selected_project_name() == project_name {
                                         queues.sync_selected_issue_for_active_project(core);
                                     }
@@ -834,7 +897,7 @@ fn launch_sync(job: SyncJob) {
                                 match result {
                                     Ok(summary) => {
                                         status = "synced";
-                                        log::info!(target: "bruk::work_queue", "work_queue.sync.done project={project_name:?} source={source} kind={kind:?} summary={summary:?} auto_started={}", auto_started_issues.len());
+                                        log::info!(target: "bruk::work_queue", "work_queue.sync.done project={project_name:?} source={} mode={kind:?} auto_started={}", source_id.as_str().escape_debug(), auto_started_issues.len());
                                         if !quiet {
                                             shell.status_message = Some(summary.clone());
                                             settings_state.project_settings_error = None;
@@ -845,7 +908,7 @@ fn launch_sync(job: SyncJob) {
                                         status = "failed";
                                         log::warn!(
                                             target: "bruk::work_queue",
-                                            "work_queue.sync.failed project={project_name:?} source={source} kind={kind:?} err={message}"
+                                            "work_queue.sync.failed project={project_name:?} source={} mode={kind:?} partial={updated} err=listing_failed", source_id.as_str().escape_debug()
                                         );
                                         if !quiet {
                                             shell.status_message =
@@ -861,6 +924,11 @@ fn launch_sync(job: SyncJob) {
                     })
                 })
             });
+            if status == "skipped" {
+                log::info!(target: "bruk::work_queue",
+                    "work_queue.sync.skipped project={project_name:?} source={} reason=listing_no_longer_applicable",
+                    source_id.as_str().escape_debug());
+            }
             if let Some(report) = report {
                 report.finish(&source_id, format!("{source_name} {status}"));
             }
@@ -1182,6 +1250,7 @@ mod tests {
         };
         let offline = sync(&mut queue, Err("offline".into()));
         assert!(offline.result.unwrap_err().contains("offline"));
+        assert!(offline.diffs[0].1.dropped.is_empty());
         assert!(!queue.automatic_start_allowed(queue.work_item(&key).unwrap()));
         assert_eq!(queue.items, before.items);
         assert_eq!(queue.snapshot(&key), before.snapshot(&key));
@@ -1197,6 +1266,8 @@ mod tests {
             .with_tracker_state(TrackerState::new("closed", "Closed", true));
         let recovered = sync(&mut queue, Ok(Some(closed.clone())));
         assert!(recovered.result.is_ok());
+        assert_eq!(recovered.diffs[0].1.dropped, [1]);
+        assert_eq!(recovered.diffs[0].1.queued, [2]);
         assert!(queue.work_item(&key).unwrap().completed_in_tracker());
         assert_eq!(queue.snapshot(&key), Some(&closed));
         assert!(queue.known_issue(&key).is_none());

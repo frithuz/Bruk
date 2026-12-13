@@ -767,6 +767,7 @@ impl FakeAcpAgent {
         &self,
         spec: &ProcessSpec,
         cancel: &CancelToken,
+        report: Box<dyn FnOnce(u32, Option<ProcessExit>) + Send>,
     ) -> Result<Box<dyn PipedProcess>, ProcessError> {
         let io = |err: std::io::Error| ProcessError::Io {
             message: err.to_string(),
@@ -774,11 +775,15 @@ impl FakeAcpAgent {
         let (stdin_reader, stdin_writer) = std::io::pipe().map_err(io)?;
         let (stdout_reader, stdout_writer) = std::io::pipe().map_err(io)?;
         let (stderr_reader, stderr_writer) = std::io::pipe().map_err(io)?;
+        let pid = self.inner.next_pid.fetch_add(1, Ordering::SeqCst);
         let process = Arc::new(Proc {
             agent: self.clone(),
             out: Arc::new(Pipe::new(stdout_writer)),
             err: Arc::new(Pipe::new(stderr_writer)),
-            exit: Arc::new(Exit::default()),
+            exit: Arc::new(Exit {
+                report: Mutex::new(Some(Box::new(move |exit| report(pid, Some(exit))))),
+                ..Exit::default()
+            }),
             pending: Mutex::default(),
             next_id: AtomicU64::new(1),
             turns: Mutex::default(),
@@ -795,7 +800,7 @@ impl FakeAcpAgent {
             .spawn(move || reader.run(stdin_reader))
             .map_err(io)?;
         Ok(Box::new(FakeProcess::new(
-            self.inner.next_pid.fetch_add(1, Ordering::SeqCst),
+            pid,
             stdin_writer,
             stdout_reader,
             stderr_reader,
@@ -872,6 +877,15 @@ impl ProcessService for FakeAcpAgent {
         spec: ProcessSpec,
         cancel: &CancelToken,
     ) -> Result<Box<dyn PipedProcess>, ProcessError> {
+        self.spawn_piped_with_exit(spec, cancel, Box::new(|_, _| {}))
+    }
+
+    fn spawn_piped_with_exit(
+        &self,
+        spec: ProcessSpec,
+        cancel: &CancelToken,
+        report: Box<dyn FnOnce(u32, Option<ProcessExit>) + Send>,
+    ) -> Result<Box<dyn PipedProcess>, ProcessError> {
         lock(&self.inner.spawned).push(spec.clone());
         if cancel.is_cancelled() {
             return Err(ProcessError::Cancelled);
@@ -879,7 +893,7 @@ impl ProcessService for FakeAcpAgent {
         let login = lock(&self.inner.config).terminal_login.clone();
         match login {
             Some(login) if login.args == spec.args => self.spawn_login(login, cancel),
-            _ => self.spawn_agent(&spec, cancel),
+            _ => self.spawn_agent(&spec, cancel, report),
         }
     }
 
@@ -918,19 +932,27 @@ impl Pipe {
     }
 }
 
+type ExitReport = Box<dyn FnOnce(ProcessExit) + Send>;
+
 #[derive(Default)]
 struct Exit {
     status: Mutex<Option<ProcessExit>>,
+    report: Mutex<Option<ExitReport>>,
     cond: Condvar,
 }
 
 impl Exit {
     fn set(&self, exit: ProcessExit) {
         let mut status = lock(&self.status);
-        if status.is_none() {
-            *status = Some(exit);
+        if status.is_some() {
+            return;
         }
+        *status = Some(exit);
+        drop(status);
         self.cond.notify_all();
+        if let Some(report) = lock(&self.report).take() {
+            report(exit);
+        }
     }
 
     fn get(&self) -> Option<ProcessExit> {

@@ -454,5 +454,17 @@ fn traces_nested_attempts_without_publishing_diagnostics_or_payloads() {
     ] {
         assert!(messages.contains(part), "Missing {part} in {messages}");
     }
-    assert!(records.iter().all(|(level, _)| *level >= log::Level::Debug));
+    // Each outer and inner invocation starts once. The machine trace itself
+    // stays at debug or trace even when step starts are kept on disk.
+    let mut starts = 0;
+    for (level, line) in records {
+        if line.starts_with("workflow.step.start run_id=trace-child ") {
+            assert_eq!(level, log::Level::Info);
+            assert!(line.contains(" kind=composite/"), "{line}");
+            starts += 1;
+        } else {
+            assert!(level >= log::Level::Debug, "{line}");
+        }
+    }
+    assert_eq!(starts, 4);
 }

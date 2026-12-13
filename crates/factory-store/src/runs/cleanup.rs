@@ -453,7 +453,7 @@ fn remove_run_worktree(
     if fetched.insert((*project_root).clone())
         && fetch_base_branch(project_root, base_branch, sweep.ssh_auth_sock.as_deref()).is_err()
     {
-        log::debug!(
+        log::info!(
             target: "bruk::workflow",
             "workflow.run_dirs.fetch_failed run_id={run_id}"
         );

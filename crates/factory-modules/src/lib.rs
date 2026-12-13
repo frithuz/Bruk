@@ -126,6 +126,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use approval::{
     PermissionAnswer, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent,
+    permission_host, permission_program,
 };
 pub use bruk_mcp::{
     BrukTool, BrukToolCall, BrukToolHandler, BrukTools, MAX_BRUK_TOOL_CALL_SECS, McpRelay,

@@ -18,7 +18,7 @@ use factory_module_api::{
         AgentError, AgentEvent, AgentSession, AgentSessionCallbacks, McpServerState, PromptOutcome,
         PromptRequest, SessionConfigOption, SessionStartRequest, StopReason, UsageReport,
     },
-    services::LogLevel,
+    services::{LogLevel, diagnostic_id},
     settings::SelectChoice,
 };
 use serde_json::{Map, Value, json};
@@ -264,6 +264,20 @@ pub(crate) struct SessionCore {
 }
 
 impl SessionCore {
+    fn log(&self, level: LogLevel, message: &str) {
+        let key = self
+            .callbacks
+            .session_key()
+            .map_or_else(|| "-".to_owned(), |key| key.to_string());
+        self.shared.log(
+            level,
+            &format!(
+                "session_key={key} session_id={} {message}",
+                diagnostic_id(self.id())
+            ),
+        );
+    }
+
     fn emit(&self, events: Vec<AgentEvent>) {
         for event in events {
             self.callbacks.on_event(event);
@@ -291,9 +305,9 @@ impl SessionCore {
         let update = match serde_json::from_value::<acp::SessionUpdate>(raw.clone()) {
             Ok(update) => update,
             Err(err) => {
-                self.shared.log(
+                self.log(
                     LogLevel::Debug,
-                    &format!("an update couldn't be read and was left out: {err}"),
+                    &format!("acp.session.update_dropped err={:?}", err.classify()),
                 );
                 return;
             }
@@ -305,6 +319,9 @@ impl SessionCore {
                     .cost
                     .as_ref()
                     .map(|cost| (cost.amount, cost.currency.as_str()));
+                if let Some(warning) = state.usage.cost_warning(cost) {
+                    self.log(LogLevel::Warn, warning);
+                }
                 let (total, after_turn) = state.usage.on_update(usage.used, usage.size, cost);
                 let mut events = vec![AgentEvent::Usage(total)];
                 events.extend(after_turn.map(AgentEvent::Usage));
@@ -357,9 +374,13 @@ impl SessionCore {
         }
         state.mode_drift_reported = true;
         let label = &self.shared.label;
-        self.shared.log(
+        self.log(
             LogLevel::Warn,
-            &format!("switched itself from `{mode}` to `{current}` mode"),
+            &format!(
+                "acp.session.mode_changed from={} to={}",
+                diagnostic_id(mode),
+                diagnostic_id(&current)
+            ),
         );
         Some(AgentEvent::warning(format!(
             "{label} switched itself to `{current}` mode. Bruk still answers its requests from the step's mode, and puts it back in `{mode}` mode before the next turn."
@@ -410,9 +431,9 @@ impl SessionCore {
         };
         let Ok(parsed) = serde_json::from_value::<acp::RequestPermissionRequest>(params.clone())
         else {
-            self.shared.log(
+            self.log(
                 LogLevel::Warn,
-                "a permission request couldn't be read, so it was refused",
+                "acp.session.permission_refused reason=unreadable",
             );
             return refuse(responder);
         };
@@ -646,9 +667,13 @@ impl AcpSession {
         let current = lock(&core.state).current_mode();
         match current {
             Some(current) if current != mode => {
-                core.shared.log(
+                core.log(
                     LogLevel::Info,
-                    &format!("putting the session back in `{mode}` mode from `{current}`"),
+                    &format!(
+                        "acp.session.restore_mode from={} to={}",
+                        diagnostic_id(&current),
+                        diagnostic_id(mode)
+                    ),
                 );
                 put_in_mode(&self.connection, core, mode).map_err(|err| {
                     AgentError::other(format!(
@@ -1021,6 +1046,12 @@ impl AcpConnection {
         }
 
         let method = kind.method();
+        if kind == OpenKind::Resume && request.replay_history {
+            core.log(
+                LogLevel::Info,
+                "acp.session.resume_fallback reason=load_unsupported replay=false",
+            );
+        }
         let answer = self
             .send(method, Value::Object(params))
             .and_then(|pending| {
@@ -1088,6 +1119,10 @@ impl AcpConnection {
             return Err(err);
         }
         lock(&core.state).phase = Phase::Open;
+        core.log(
+            LogLevel::Info,
+            &format!("acp.session.opened method={method} pid={}", self.pid()),
+        );
         Ok(session)
     }
 
@@ -1113,7 +1148,7 @@ impl AcpConnection {
             }
         }
         drop(state);
-        self.shared.log(
+        core.log(
             LogLevel::Warn,
             &format!("didn't open the session within {} s", after.as_secs()),
         );
@@ -1156,6 +1191,22 @@ impl AcpConnection {
             }
             if let Err(err) = apply_setting(self, core, &setting) {
                 let value = setting.value.as_text();
+                // Configuration overrides can be arbitrary. Only model and effort are identifiers.
+                let shown = if request.model.as_ref() == Some(&value)
+                    || request.reasoning_effort.as_ref() == Some(&value)
+                {
+                    diagnostic_id(&value)
+                } else {
+                    "<redacted>"
+                };
+                core.log(
+                    LogLevel::Warn,
+                    &format!(
+                        "acp.session.setting_rejected option={} value={shown} err={}",
+                        diagnostic_id(&setting.option_id),
+                        err.kind()
+                    ),
+                );
                 if setting.required {
                     return Err(AgentError::other(format!(
                         "{label} wouldn't set `{}` to `{value}`, so the session wasn't started: {err}",
@@ -1280,12 +1331,9 @@ impl AgentSession for AcpSession {
         };
 
         let stop = stop_reason(&answer).unwrap_or_else(|| {
-            core.shared.log(
+            core.log(
                 LogLevel::Warn,
-                &format!(
-                    "unknown stop reason {:?}; taken as the end of the turn",
-                    answer.get("stopReason")
-                ),
+                "acp.session.unknown_stop_reason fallback=end_turn",
             );
             StopReason::EndTurn
         });

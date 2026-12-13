@@ -34,10 +34,18 @@ pub fn confirm_manual_start() {
     }
 }
 
-fn warning(project: &str, keys: &[WorkKey], restart: bool) -> String {
+#[derive(PartialEq)]
+struct Warning {
+    message: String,
+    untrusted: Vec<WorkKey>,
+}
+
+fn warning(project: &str, keys: &[WorkKey], restart: bool) -> Warning {
     queues().with_untracked(|queues| {
         let queue = queues.work_queues.get(project);
-        keys.iter()
+        let mut untrusted = Vec::new();
+        let message = keys
+            .iter()
             .filter_map(|key| {
                 let reason = match queue.filter(|queue| queue.snapshot(key).is_some()) {
                     Some(queue) => queue.manual_start_warning(key)?,
@@ -72,12 +80,14 @@ fn warning(project: &str, keys: &[WorkKey], restart: bool) -> String {
                     || format!("#{}", key.number),
                     |queue| queue.work_reference(key),
                 );
+                untrusted.push(key.clone());
                 Some(format!(
                     "{project} · {name} · {kind} {reference}\n{reason}."
                 ))
             })
             .collect::<Vec<_>>()
-            .join("\n\n")
+            .join("\n\n");
+        Warning { message, untrusted }
     })
 }
 
@@ -94,18 +104,23 @@ pub(crate) fn request<T: Default>(
     }
     keys.sort();
     keys.dedup();
-    let message = warning(&project, &keys, restart);
-    if message.is_empty() {
+    let review = warning(&project, &keys, restart);
+    if review.message.is_empty() {
         return start(&project);
     }
     let id = core().with_untracked(|core| core.project_id_by_name(&project));
     pending().set(Some(Pending {
-        warning: message.clone(),
+        warning: review.message.clone(),
         start: Cell::new(Some(Box::new(move || {
             if core().with_untracked(|core| {
                 core.selected_project_name() == project && core.project_id_by_name(&project) == id
-            }) && warning(&project, &keys, restart) == message
+            }) && warning(&project, &keys, restart) == review
             {
+                for key in review.untrusted {
+                    log::info!(target: "bruk::work_queue",
+                        "work_queue.trust.override project={project:?} source={} kind={} issue={} via=manual_start restart={restart}",
+                        key.source_id.as_str().escape_debug(), key.kind.as_str(), key.number);
+                }
                 start(&project);
             } else {
                 crate::set_status_message("Work changed. Check the selection and start again.");

@@ -17,7 +17,7 @@ use crate::state::core;
 /// confirmed. What it can't do now it retries at the next launch.
 fn migrate_secrets_after_path_change(db: &ProjectDatabase, store: &dyn SecretStore) {
     if let Err(err) = migrate_plaintext_secrets(db, store, false, false) {
-        log::error!(target: "bruk::secrets", "secrets.migration_failed err={err}");
+        log::error!(target: "bruk::secrets", "secrets.migration_failed err={}", err.diagnostic());
     }
 }
 
@@ -66,7 +66,9 @@ pub fn confirm_database_moved() {
             inbox().update(|inbox| {
                 secrets().update(|secrets| {
                     let outcome = core.db.as_ref().and_then(|db_arc| {
-                        db_arc.lock().ok().map(|db| db.confirm_database_moved())
+                        db_arc.lock().inspect_err(|err| {
+                            log::error!(target: "bruk::storage", "db.confirm_database_moved_skipped err={err}");
+                        }).ok().map(|db| db.confirm_database_moved())
                     });
                     if let Some(res) = outcome {
                         match res {
@@ -88,7 +90,7 @@ pub fn confirm_database_moved() {
                             Err(err) => {
                                 log::error!(
                                     target: "bruk::secrets",
-                                    "secrets.db_moved_failed err={err}"
+                                    "secrets.db_moved_failed err={}", err.diagnostic()
                                 );
                                 secrets.secrets_error =
                                     Some(format!("Could not update database path: {err}"));
@@ -115,7 +117,9 @@ pub fn confirm_database_cloned() {
                     let outcome = core
                         .db
                         .as_ref()
-                        .and_then(|db_arc| db_arc.lock().ok().map(|db| db.confirm_database_cloned()));
+                        .and_then(|db_arc| db_arc.lock().inspect_err(|err| {
+                            log::error!(target: "bruk::storage", "db.confirm_database_cloned_skipped err={err}");
+                        }).ok().map(|db| db.confirm_database_cloned()));
                     if let Some(res) = outcome {
                         match res {
                             Ok(_) => {
@@ -137,7 +141,7 @@ pub fn confirm_database_cloned() {
                             Err(err) => {
                                 log::error!(
                                     target: "bruk::secrets",
-                                    "secrets.db_cloned_failed err={err}"
+                                    "secrets.db_cloned_failed err={}", err.diagnostic()
                                 );
                                 secrets.secrets_error = Some(format!("Could not reset cloned database: {err}"));
                             }

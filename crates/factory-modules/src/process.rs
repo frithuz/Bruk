@@ -11,14 +11,14 @@ use std::{
     path::PathBuf,
     process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use factory_module_api::{
     CancelRegistration, CancelToken, ModuleId,
     services::{
         MINIMAL_ENV_VARS, PipedProcess, ProcessEnvMode, ProcessError, ProcessExit, ProcessOutput,
-        ProcessService, ProcessSpec, SessionEnvToken,
+        ProcessService, ProcessSpec, SessionEnvToken, diagnostic_id,
     },
 };
 use factory_secrets::SecretRedactor;
@@ -267,7 +267,7 @@ impl HostProcessService {
                 target: "bruk::modules",
                 "module={} program={} ignored=HOME reason=home_is_always_the_users",
                 self.module_id,
-                spec.program_name()
+                diagnostic_id(&spec.program_name())
             );
         }
         let env = child_environment(spec, session.as_deref(), &host_var);
@@ -298,16 +298,58 @@ impl HostProcessService {
     }
 }
 
+/// Only the executable's basename and typed outcomes cross the logging boundary.
+#[derive(Clone)]
+struct ProcessLog {
+    module: ModuleId,
+    program: String,
+    started: Instant,
+}
+
+impl ProcessLog {
+    fn start(module: &ModuleId, spec: &ProcessSpec, piped: bool) -> Self {
+        let program = diagnostic_id(&spec.program_name()).to_owned();
+        log::info!(target: "bruk::modules", "process.start module={module} program={program} piped={piped}");
+        Self {
+            module: module.clone(),
+            program,
+            started: Instant::now(),
+        }
+    }
+
+    fn exited(&self, pid: Option<u32>, status: ExitStatus) {
+        let exit = exit_of(status);
+        log::info!(target: "bruk::modules",
+            "process.exited module={} program={} pid={} exit={} signal={} ms={}",
+            self.module, self.program, pid.map_or_else(|| "-".into(), |id| id.to_string()),
+            exit.code.map_or_else(|| "-".into(), |code| code.to_string()),
+            exit.signal.map_or_else(|| "-".into(), |signal| signal.to_string()),
+            self.started.elapsed().as_millis());
+    }
+
+    fn failed(&self, err: &ProcessError) {
+        let (event, kind) = match err {
+            ProcessError::NotFound { .. } => ("spawn_failed", "not_found"),
+            ProcessError::InvalidSpec { .. } => ("spawn_failed", "invalid_spec"),
+            ProcessError::TimedOut { .. } => ("timed_out", "timeout"),
+            ProcessError::Cancelled => ("cancelled", "cancelled"),
+            ProcessError::Io { .. } => ("failed", "io"),
+            ProcessError::Denied { .. } => ("spawn_failed", "denied"),
+            _ => ("spawn_failed", "spawn"),
+        };
+        log::warn!(target: "bruk::modules", "process.{event} module={} program={} error_kind={kind} ms={}",
+            self.module, self.program, self.started.elapsed().as_millis());
+    }
+}
+
 impl ProcessService for HostProcessService {
     fn run(&self, spec: ProcessSpec, cancel: &CancelToken) -> Result<ProcessOutput, ProcessError> {
-        let (command, _) = self.command(&spec)?;
-        log::debug!(
-            target: "bruk::modules",
-            "module={} run program={}",
-            self.module_id,
-            spec.program_name()
-        );
-        let output = command.run_with_cancel(cancel).map_err(process_error)?;
+        let record = ProcessLog::start(&self.module_id, &spec, false);
+        let output = self
+            .command(&spec)
+            .and_then(|(command, _)| command.run_with_cancel(cancel).map_err(process_error))
+            .inspect_err(|err| record.failed(err))?;
+        record.exited(None, output.status);
         Ok(ProcessOutput::new(
             exit_of(output.status),
             output.stdout_text(),
@@ -320,18 +362,36 @@ impl ProcessService for HostProcessService {
         spec: ProcessSpec,
         cancel: &CancelToken,
     ) -> Result<Box<dyn PipedProcess>, ProcessError> {
+        self.spawn_piped_with_exit(spec, cancel, Box::new(|_, _| {}))
+    }
+
+    fn spawn_piped_with_exit(
+        &self,
+        spec: ProcessSpec,
+        cancel: &CancelToken,
+        report: Box<dyn FnOnce(u32, Option<ProcessExit>) + Send>,
+    ) -> Result<Box<dyn PipedProcess>, ProcessError> {
+        let record = ProcessLog::start(&self.module_id, &spec, true);
         if cancel.is_cancelled() {
+            record.failed(&ProcessError::Cancelled);
             return Err(ProcessError::Cancelled);
         }
-        let (command, token) = self.command(&spec)?;
-        let mut child = command.spawn_piped().map_err(process_error)?;
-        log::debug!(
-            target: "bruk::modules",
-            "module={} spawn program={} pid={}",
-            self.module_id,
-            spec.program_name(),
-            child.pid()
-        );
+        let (command, token) = self.command(&spec).inspect_err(|err| record.failed(err))?;
+        let exit_log = record.clone();
+        let mut child = command.spawn_piped_with_exit(move |pid, status, timed_out| {
+            report(pid, status.as_ref().ok().copied().map(exit_of));
+            if timed_out {
+                log::warn!(target: "bruk::modules", "process.timed_out module={} program={} pid={pid} ms={}",
+                    exit_log.module, exit_log.program, exit_log.started.elapsed().as_millis());
+            } else {
+                match status {
+                    Ok(status) => exit_log.exited(Some(pid), status),
+                    Err(err) => exit_log.failed(&io_error(err)),
+                }
+            }
+        }).map_err(process_error).inspect_err(|err| record.failed(err))?;
+        log::info!(target: "bruk::modules", "process.spawned module={} program={} pid={}",
+            self.module_id, record.program, child.pid());
         let terminator = child.terminator();
         if let Some(token) = &token {
             self.tracker.track(token, terminator.clone());
@@ -341,7 +401,7 @@ impl ProcessService for HostProcessService {
             stdin: Mutex::new(child.stdin.take()),
             stdout: Mutex::new(child.stdout.take()),
             stderr: Mutex::new(child.stderr.take()),
-            program: spec.program_name().to_owned(),
+            program: spec.program_name(),
             timeout_secs: spec.timeout_secs,
             cancel: cancel.clone(),
             _hook: hook,
@@ -600,6 +660,50 @@ mod tests {
                 Arc::new(ProcessTracker::default()),
             );
             (service, sessions)
+        }
+
+        #[test]
+        fn command_outcomes_omit_inputs_and_output() {
+            let (service, _) = service("bruk.test");
+            let spec = ProcessSpec::new("/bin/sh")
+                .with_args(["-c", "echo output-secret; exit 7"])
+                .with_env("PASSWORD", "env-secret")
+                .with_stdin_bytes(b"stdin-secret".to_vec());
+            let logged = crate::log::capture("bruk::modules", || {
+                service.run(spec, &CancelToken::new()).unwrap();
+                let missing = ProcessSpec::new("/missing/private-path/missing-tool");
+                assert!(service.run(missing, &CancelToken::new()).is_err());
+                let malformed = ProcessSpec::new("/bin/tool --token=malformed-secret");
+                assert!(service.run(malformed, &CancelToken::new()).is_err());
+            });
+            assert!(
+                logged.contains(
+                    "process.exited module=bruk.test program=sh pid=- exit=7 signal=- ms="
+                )
+            );
+            assert!(logged.contains("process.spawn_failed module=bruk.test program=missing-tool error_kind=not_found ms="));
+            assert!(
+                !logged.contains("secret") && !logged.contains("private-path"),
+                "{logged}"
+            );
+        }
+
+        #[test]
+        fn a_piped_child_reports_its_exit_even_when_nobody_waits() {
+            let (service, _) = service("bruk.test");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let child = service
+                .spawn_piped_with_exit(
+                    ProcessSpec::new("/bin/sh").with_args(["-c", "exit 42"]),
+                    &CancelToken::new(),
+                    Box::new(move |pid, status| tx.send((pid, status)).unwrap()),
+                )
+                .unwrap();
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                (child.pid(), Some(ProcessExit::exited(42)))
+            );
+            assert_eq!(child.wait().unwrap(), ProcessExit::exited(42));
         }
 
         #[test]

@@ -17,6 +17,15 @@ pub use fonts::{
 use nsh_base::theme;
 use nsh_core::{element::Root, prelude::*};
 
+/// Starts boot instrumentation with the same version and schema for both binaries.
+pub fn init_logging(entrypoint: &'static str) {
+    boot_log::init_with_metadata(
+        entrypoint,
+        factory_types::BRUK_APP_VERSION,
+        factory_types::BRUK_DATA_SCHEMA,
+    );
+}
+
 /// Registers this crate's Native Shell UI set (`nsh.json` `"rust"`).
 ///
 /// The `main` that `nsh` generates for `nsh run` and `nsh package` calls it before it starts the
@@ -33,11 +42,7 @@ fn native(registry: &mut Registry) {
     if let Some(code) = factory_modules::McpRelay::run_if_asked() {
         std::process::exit(code);
     }
-    boot_log::init_with_metadata(
-        "nsh_native_module",
-        factory_types::BRUK_APP_VERSION,
-        factory_types::BRUK_DATA_SCHEMA,
-    );
+    init_logging("nsh_native_module");
     let _span = boot_log::span("boot.native_module.register");
     registry.register::<App>().assets(fonts::FONT_ASSETS);
 }
@@ -48,11 +53,7 @@ fn native(registry: &mut Registry) {
 /// first-launch setup when no folder has been chosen yet.
 #[component]
 pub fn App() -> impl IntoElement {
-    boot_log::init_with_metadata(
-        "app_component",
-        factory_types::BRUK_APP_VERSION,
-        factory_types::BRUK_DATA_SCHEMA,
-    );
+    init_logging("app_component");
     let mount_span = boot_log::span("boot.app.mount");
     if let Some(age_ms) = boot_log::process_age_ms() {
         boot_log::event("boot.app.mount.enter", &format!("proc_age_ms={age_ms:.1}"));

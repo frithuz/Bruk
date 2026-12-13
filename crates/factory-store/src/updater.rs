@@ -128,21 +128,36 @@ fn run_update_check(silent: bool) {
         },
         move |u, outcome| match flatten_worker_result(outcome) {
             Ok(factory_updater::CheckOutcome::Available(update)) => {
+                // Both reasons are local explanations, never the release notes or URL.
+                let blocked =
+                    update
+                        .install_blocked_reason
+                        .as_deref()
+                        .unwrap_or(if update.can_install {
+                            "none"
+                        } else if update.sha256.is_none() {
+                            "no_checksum"
+                        } else {
+                            "no_installation"
+                        });
+                log::info!(target: "bruk::app", "updater.check.done silent={silent} outcome=available current={} latest={} can_install={} blocked={blocked:?}", current_app_version(), update.version, update.can_install);
                 u.state = factory_updater::UpdaterState::Available(update);
                 u.banner_dismissed = false;
             }
             Ok(factory_updater::CheckOutcome::UpToDate { current_version }) => {
+                log::info!(target: "bruk::app", "updater.check.done silent={silent} outcome=up_to_date current={current_version} latest=- can_install=false blocked=none");
                 if !silent {
                     u.state = factory_updater::UpdaterState::UpToDate { current_version };
                 }
             }
             Ok(factory_updater::CheckOutcome::Unavailable(reason)) => {
+                log::info!(target: "bruk::app", "updater.check.done silent={silent} outcome=unavailable current={} latest=- can_install=false blocked={reason:?}", current_app_version());
                 if !silent {
                     u.state = factory_updater::UpdaterState::Unavailable(reason);
                 }
             }
             Err(err) => {
-                log::warn!("updater: check failed: {err}");
+                log::warn!(target: "bruk::app", "updater.check.failed silent={silent} current={} err={}", current_app_version(), failure_kind(&err));
                 if !silent {
                     u.state = factory_updater::UpdaterState::Error(err);
                 }
@@ -187,9 +202,23 @@ pub fn download_available_update() {
     std::thread::spawn(move || {
         let _downloading = downloading;
         let progress_tx = tx.clone();
-        let result = factory_updater::download_update(&worker_update, move |received, total| {
+        let version = &worker_update.version;
+        let started = std::time::Instant::now();
+        let mut bytes = 0;
+        log::info!(target: "bruk::app", "updater.download.start version={version}");
+        let result = factory_updater::download_update(&worker_update, |received, total| {
+            bytes = received;
             progress_tx.send(DownloadEvent::Progress { received, total });
         });
+        let ms = started.elapsed().as_millis();
+        match &result {
+            Ok(_) => {
+                log::info!(target: "bruk::app", "updater.download.done version={version} bytes={bytes} ms={ms} sha256_verified=true")
+            }
+            Err(err) => {
+                log::error!(target: "bruk::app", "updater.download.failed version={version} bytes={bytes} ms={ms} err={}", failure_kind(err))
+            }
+        }
         tx.send(DownloadEvent::Finished(result));
         tx.close();
     });
@@ -212,7 +241,6 @@ pub fn download_available_update() {
                         });
                     }
                     DownloadEvent::Finished(Err(err)) => {
-                        log::error!("updater: download failed: {err}");
                         updater().update(|u| {
                             u.state = factory_updater::UpdaterState::Error(err);
                         });
@@ -258,14 +286,14 @@ pub fn install_and_restart_update() {
         },
         move |result| match flatten_worker_result(result) {
             Ok(renamed) => {
-                log::info!("updater: installed Bruk {version}; restarting");
+                log::info!(target: "bruk::app", "updater.installed version={version} restart=true");
                 if let Some(bundle) = renamed {
                     start_renamed_app(&bundle);
                 }
                 nsh_core::element::desktop::restart();
             }
             Err(err) => {
-                log::error!("updater: install failed: {err}");
+                log::error!(target: "bruk::app", "updater.install_failed version={version} err={}", failure_kind(&err));
                 updater().update(|u| {
                     u.state = factory_updater::UpdaterState::Error(err);
                 });
@@ -306,10 +334,11 @@ pub fn stage_update_for_quit() {
         move |result| {
             updater().update(|u| match flatten_worker_result(result) {
                 Ok(()) => {
+                    log::info!(target: "bruk::app", "updater.staged version={version}");
                     u.state = factory_updater::UpdaterState::StagedOnQuit { version };
                 }
                 Err(err) => {
-                    log::error!("updater: stage for quit failed: {err}");
+                    log::error!(target: "bruk::app", "updater.stage_failed version={version} err={}", failure_kind(&err));
                     u.state = factory_updater::UpdaterState::Error(err);
                 }
             });
@@ -320,9 +349,8 @@ pub fn stage_update_for_quit() {
 /// Restarts the app immediately when an update has already been staged for quit; the `on_app_quit`
 /// hook swaps the bundle in place before the restarted process launches.
 pub fn restart_for_staged_update() {
-    let is_staged = updater()
-        .with_untracked(|u| matches!(u.state, factory_updater::UpdaterState::StagedOnQuit { .. }));
-    if is_staged {
+    if let factory_updater::UpdaterState::StagedOnQuit { version } = updater_state() {
+        log::info!(target: "bruk::app", "updater.restart_staged version={version}");
         updater().update(|u| u.restarting = true);
         nsh_core::element::desktop::restart();
     }
@@ -343,7 +371,7 @@ pub fn finish_staged_update() {
 /// which is gone.
 fn start_renamed_app(bundle: &std::path::Path) {
     if let Err(err) = factory_updater::open_once_this_process_exits(bundle) {
-        log::error!("updater: {err}");
+        log::error!(target: "bruk::app", "updater.restart_failed err={}", failure_kind(&err));
     }
 }
 
@@ -355,11 +383,25 @@ pub fn open_update_download_url() {
         _ => None,
     });
     if let Some(url) = url {
-        let answer = nsh_core::element::open_url(url);
-        Owner::detached().run(|| {
-            spawn(async move {
-                let _ = answer.await;
-            });
-        });
+        crate::shell::open_external_url(url, "update");
+    }
+}
+
+/// The detailed UI error can include a redirect URL. Keep only the
+/// operation that failed in the system log.
+fn failure_kind(error: &str) -> &'static str {
+    match error {
+        e if e.starts_with("Could not check for updates:") => "manifest",
+        e if e.starts_with("Could not download update signature:") => "signature",
+        e if e.starts_with("Update check failed:") => "manifest_verification",
+        e if e.starts_with("Update checksum verification failed:") => "checksum",
+        e if e.starts_with("Update verification failed:") => "verification",
+        e if e.starts_with("Server returned HTTP") => "http_status",
+        e if e.starts_with("Network request failed:") || e.starts_with("Download interrupted:") => {
+            "network"
+        }
+        e if e.starts_with("Refusing insecure update URL:") => "insecure_url",
+        e if e.starts_with("Could not stage update") => "staging",
+        _ => "other",
     }
 }

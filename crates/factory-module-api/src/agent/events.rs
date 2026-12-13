@@ -407,6 +407,11 @@ impl AgentEvent {
 /// [`AgentProvider::open_session`](super::AgentProvider::open_session); every call can come from
 /// any thread.
 pub trait AgentSessionCallbacks: Send + Sync {
+    /// Local correlation key for diagnostics, available before the agent assigns a session id.
+    fn session_key(&self) -> Option<u64> {
+        None
+    }
+
     fn on_event(&self, event: AgentEvent);
 
     /// Asks whether the agent may go ahead with a tool call, and blocks until the host decides

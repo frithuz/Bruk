@@ -135,7 +135,7 @@ pub(crate) struct RunDiffBase {
 impl RunDiffBase {
     /// Where `working_dir` stands now: its `HEAD`, and a snapshot of its changes when it has
     /// any (or has no commit yet).
-    pub(crate) fn capture(working_dir: &Path, scratch_index: PathBuf) -> Self {
+    pub(crate) fn capture(working_dir: &Path, scratch_index: PathBuf, run_id: &str) -> Self {
         let commit = run_diff_git(working_dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
             .ok()
             .filter(|sha| !sha.is_empty());
@@ -148,7 +148,7 @@ impl RunDiffBase {
             Ok(changes) if changes.is_empty() && commit.is_some() => None,
             Ok(_) => snapshot_working_tree(working_dir, &scratch_index)
                 .inspect_err(|_| {
-                    log::warn!("workflow.diff.snapshot_failed code=baseline_unavailable")
+                    log::warn!(target: "bruk::workflow", "workflow.diff.snapshot_failed run_id={} code=baseline_unavailable", run_id.escape_debug())
                 })
                 .ok(),
         };
@@ -160,9 +160,9 @@ impl RunDiffBase {
     }
 
     /// The PR and run changes in `working_dir`, or nothing outside Git.
-    pub(crate) fn collect(&self, working_dir: &Path) -> Vec<DiffFileChange> {
+    pub(crate) fn collect(&self, working_dir: &Path, run_id: &str) -> Vec<DiffFileChange> {
         match self.snapshot.as_deref().or(self.commit.as_deref()) {
-            Some(base) => collect_git_diffs(working_dir, base, &self.scratch_index),
+            Some(base) => run_diffs(working_dir, base, &self.scratch_index, run_id),
             None => Vec::new(),
         }
     }
@@ -180,10 +180,19 @@ pub fn collect_git_diffs(
     base: &str,
     scratch_index: &Path,
 ) -> Vec<DiffFileChange> {
+    run_diffs(working_dir, base, scratch_index, "-")
+}
+
+pub(crate) fn run_diffs(
+    working_dir: &Path,
+    base: &str,
+    scratch_index: &Path,
+    run_id: &str,
+) -> Vec<DiffFileChange> {
     let index = match mark_untracked_files(working_dir, scratch_index) {
         Ok(()) => Some(scratch_index),
         Err(_) => {
-            log::warn!("workflow.diff.untracked_failed code=scratch_index_unavailable");
+            log::warn!(target: "bruk::workflow", "workflow.diff.untracked_failed run_id={} code=scratch_index_unavailable", run_id.escape_debug());
             None
         }
     };
@@ -203,7 +212,20 @@ pub fn collect_git_diffs(
     let _ = fs::remove_file(scratch_index);
     match output {
         Ok(out) if out.success() => parse_unified_diff(&out.stdout_text()),
-        _ => Vec::new(),
+        failed => {
+            // Git stderr can include contents or command arguments from an external tool.
+            let (exit, cause) = match failed {
+                Ok(out) => (out.status.code(), "git_diff"),
+                Err(ChildError::NotFound { .. }) => (None, "git_not_found"),
+                Err(ChildError::TimedOut { .. }) => (None, "timeout"),
+                Err(ChildError::Wait { .. }) => (None, "wait"),
+                Err(_) => (None, "execution"),
+            };
+            log::warn!(target: "bruk::workflow",
+                "workflow.diff.failed run_id={} dir={} exit={exit:?} err={cause}",
+                run_id.escape_debug(), working_dir.display());
+            Vec::new()
+        }
     }
 }
 

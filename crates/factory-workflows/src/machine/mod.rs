@@ -456,6 +456,7 @@ impl Run {
         bindings::evaluate(|| self.actor.stop())
             .0
             .map_err(|e| e.to_string())?;
+        self.trace_stopped_loops();
         self.pending.clear();
         Ok(())
     }

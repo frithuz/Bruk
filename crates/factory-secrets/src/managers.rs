@@ -526,28 +526,49 @@ fn run_subprocess(
     // Its own process group, so a timeout or cancellation also stops whatever the manager
     // started, and reading its output stops shortly after it exits even if one of those still
     // holds the pipes open. Cancelling the token wakes the run to stop it.
-    let output = command
-        .timeout(timeout)
-        .run_with_cancel(&cancel.inner)
-        .map_err(|err| match err {
-            ChildError::NotFound { .. } => SecretFailure::ManagerNotInstalled {
-                manager: manager_id.to_owned(),
-                binary: binary_name.to_owned(),
-            },
-            ChildError::TimedOut { .. } => SecretFailure::TimedOut {
-                manager: manager_id.to_owned(),
-                timeout_secs: whole_secs(timeout),
-            },
-            ChildError::Cancelled => SecretFailure::Cancelled,
-            ChildError::Spawn { source, .. } => SecretFailure::ManagerAuthFailed {
-                manager: manager_id.to_owned(),
-                detail: format!("failed to launch '{binary_name}': {source}"),
-            },
-            other => SecretFailure::ManagerAuthFailed {
-                manager: manager_id.to_owned(),
-                detail: format!("failed waiting on '{binary_name}': {other}"),
-            },
-        })?;
+    let started = std::time::Instant::now();
+    let output = command.timeout(timeout).run_with_cancel(&cancel.inner);
+    let program = std::path::Path::new(binary_name)
+        .file_name()
+        .and_then(|p| p.to_str())
+        .filter(|_| {
+            binary_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b))
+        })
+        .unwrap_or("-");
+    let exit = match &output {
+        Ok(out) => out
+            .status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
+        Err(ChildError::NotFound { .. }) => "not_found".to_owned(),
+        Err(ChildError::Cancelled) => "cancelled".to_owned(),
+        Err(ChildError::TimedOut { .. }) => "timeout".to_owned(),
+        Err(ChildError::Spawn { .. }) => "spawn_failed".to_owned(),
+        Err(_) => "wait_failed".to_owned(),
+    };
+    log::info!(target: "bruk::secrets", "secrets.manager.run manager={manager_id} program={program} exit={exit} ms={} timed_out={}",
+        started.elapsed().as_millis(), matches!(output, Err(ChildError::TimedOut { .. })));
+    let output = output.map_err(|err| match err {
+        ChildError::NotFound { .. } => SecretFailure::ManagerNotInstalled {
+            manager: manager_id.to_owned(),
+            binary: binary_name.to_owned(),
+        },
+        ChildError::TimedOut { .. } => SecretFailure::TimedOut {
+            manager: manager_id.to_owned(),
+            timeout_secs: whole_secs(timeout),
+        },
+        ChildError::Cancelled => SecretFailure::Cancelled,
+        ChildError::Spawn { source, .. } => SecretFailure::ManagerAuthFailed {
+            manager: manager_id.to_owned(),
+            detail: format!("failed to launch '{binary_name}': {source}"),
+        },
+        other => SecretFailure::ManagerAuthFailed {
+            manager: manager_id.to_owned(),
+            detail: format!("failed waiting on '{binary_name}': {other}"),
+        },
+    })?;
     let ChildOutput {
         status,
         stdout: mut stdout_bytes,
@@ -556,6 +577,7 @@ fn run_subprocess(
     } = output;
     if output_incomplete {
         log::warn!(
+            target: "bruk::secrets",
             "secrets.manager.output_incomplete manager={manager_id} reason=pipes_held_open_after_exit"
         );
     }

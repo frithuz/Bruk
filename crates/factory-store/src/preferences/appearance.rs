@@ -5,7 +5,7 @@ use factory_types::{AppearanceMode, AppearanceSettings};
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
 
-use crate::preferences::preferences_window;
+use crate::preferences::{preferences_window, set_preference, toggle_preference};
 use crate::secrets::secrets;
 use crate::state::core;
 
@@ -25,7 +25,11 @@ pub fn set_appearance_mode(mode: AppearanceMode) {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    core.preferences.appearance.mode = mode;
+                    set_preference(
+                        "appearance_mode",
+                        &mut core.preferences.appearance.mode,
+                        mode,
+                    );
                     updated = Some(core.preferences.appearance.clone());
                     core.persist_preferences(prefs_window, secrets);
                 })
@@ -43,7 +47,7 @@ pub fn set_ui_font(font: FontPreference) {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    core.preferences.appearance.ui_font = font;
+                    set_preference("ui_font", &mut core.preferences.appearance.ui_font, font);
                     updated = Some(core.preferences.appearance.clone());
                     core.persist_preferences(prefs_window, secrets);
                 })
@@ -61,7 +65,11 @@ pub fn set_mono_font(font: FontPreference) {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    core.preferences.appearance.mono_font = font;
+                    set_preference(
+                        "mono_font",
+                        &mut core.preferences.appearance.mono_font,
+                        font,
+                    );
                     updated = Some(core.preferences.appearance.clone());
                     core.persist_preferences(prefs_window, secrets);
                 })
@@ -132,8 +140,10 @@ pub fn toggle_compact_sidebar() {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    core.preferences.appearance.compact_sidebar =
-                        !core.preferences.appearance.compact_sidebar;
+                    toggle_preference(
+                        "compact_sidebar",
+                        &mut core.preferences.appearance.compact_sidebar,
+                    );
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
@@ -146,7 +156,11 @@ pub fn set_monospace_font_size(size: u8) {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    core.preferences.appearance.monospace_font_size = size.clamp(11, 16);
+                    set_preference(
+                        "monospace_font_size",
+                        &mut core.preferences.appearance.monospace_font_size,
+                        size.clamp(11, 16),
+                    );
                     core.persist_preferences(prefs_window, secrets);
                 })
             })

@@ -126,12 +126,14 @@ impl Inbox {
         self.sync_inbox_selection_and_drafts();
         log::info!(
             target: "bruk::inbox",
-            "inbox.permission_filed id={} project={:?} run_number={} network={} escapes_sandbox={}",
+            "inbox.permission_filed id={} project={:?} run_number={} network={} escapes_sandbox={} host={} program={}",
             prompt.id,
             ctx.project_name,
             ctx.run_number,
             prompt.network_host.is_some(),
-            prompt.escapes_sandbox
+            prompt.escapes_sandbox,
+            factory_modules::permission_host(prompt.network_host.as_deref()),
+            factory_modules::permission_program(prompt.command.as_deref())
         );
         if self.inbox.notifications_snoozed_minutes.is_some() {
             return None;

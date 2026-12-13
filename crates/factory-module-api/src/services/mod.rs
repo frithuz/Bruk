@@ -23,7 +23,7 @@ pub use http::{
     Checksum, DEFAULT_MAX_RESPONSE_BYTES, DownloadOutcome, DownloadRequest, HttpError, HttpMethod,
     HttpRequest, HttpResponse, HttpService,
 };
-pub use log::{LogLevel, LogService};
+pub use log::{LogLevel, LogService, diagnostic_id};
 pub use notification::{ActionTarget, Notification, NotificationAction, NotificationService};
 pub use process::{
     MINIMAL_ENV_VARS, PipedProcess, ProcessEnvMode, ProcessError, ProcessExit, ProcessOutput,

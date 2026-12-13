@@ -44,7 +44,7 @@ impl fmt::Display for HttpMethod {
 }
 
 /// An HTTP request: a GET unless [`HttpRequest::method`] says otherwise.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct HttpRequest {
     /// An `https://` URL. Its host has to be in the module's
@@ -64,6 +64,17 @@ pub struct HttpRequest {
     pub max_bytes: Option<u64>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("body_len", &self.body.as_ref().map(Vec::len))
+            .field("max_bytes", &self.max_bytes)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpRequest {
@@ -194,8 +205,6 @@ impl fmt::Debug for HttpResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpResponse")
             .field("status", &self.status)
-            .field("final_url", &self.final_url)
-            .field("headers", &self.headers)
             .field("body_len", &self.body.len())
             .finish()
     }
@@ -235,7 +244,7 @@ impl fmt::Display for Checksum {
 /// The host streams it to a `.part` file beside [`DownloadRequest::destination`], checks the
 /// size and checksum, and only then renames it into place, so a failed download leaves nothing
 /// behind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DownloadRequest {
     pub url: String,
@@ -255,6 +264,16 @@ pub struct DownloadRequest {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for DownloadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadRequest")
+            .field("expected_size", &self.expected_size)
+            .field("max_bytes", &self.max_bytes)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DownloadRequest {
@@ -374,6 +393,25 @@ pub trait HttpService: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_omits_credentials_and_payloads() {
+        let request = HttpRequest::post("https://user:pass@host/path?secret")
+            .with_header("Authorization", "Bearer credential")
+            .with_body([201, 202, 203]);
+        let shown = format!("{request:?}");
+        assert!(shown.contains("Post"));
+        for hidden in [
+            "user",
+            "pass",
+            "secret",
+            "Authorization",
+            "credential",
+            "201",
+        ] {
+            assert!(!shown.contains(hidden), "{shown}");
+        }
+    }
 
     #[test]
     fn responses_decode_and_check_their_status() {

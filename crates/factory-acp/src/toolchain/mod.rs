@@ -313,6 +313,10 @@ impl Toolchain {
         let bytes = serde_json::to_vec_pretty(&choices)
             .map_err(|err| ModuleError::other(format!("couldn't record the choice: {err}")))?;
         write_atomically(&path, &bytes).map_err(io_error)?;
+        ctx.log().info(
+            LOG_TARGET,
+            &format!("toolchain.choice tool={} choice={choice:?}", tool.name()),
+        );
         Ok(choices)
     }
 

@@ -275,6 +275,12 @@ impl AgentProvider for CodexAgent {
         let install = self.installer.status(ctx);
         let auth = if install.usable_version().is_some() {
             self.auth_status(ctx)
+                .inspect_err(|err| {
+                    ctx.log().warn(
+                        "sign-in",
+                        &format!("agent.status_failed agent=codex err={}", err.kind()),
+                    )
+                })
                 .unwrap_or_else(|err| AuthStatus::Unknown {
                     reason: err.to_string(),
                     methods: vec![],
@@ -388,12 +394,21 @@ impl AgentProvider for CodexAgent {
         // The user's own login, linked or in a file that replaced the link, is only removed, which
         // works even if the adapter cannot currently start. Codex's logout would revoke it.
         let mut logged_out = None;
-        login::sign_out(&home.path, user_file.as_deref(), || {
+        let outcome = login::sign_out(&home.path, user_file.as_deref(), || {
             let conn = self.connect(ctx, &home, None, &cancel)?;
             conn.logout(&cancel)?;
             logged_out = Some(conn);
             Ok(())
         })?;
+        let outcome = match outcome {
+            login::SignedOut::Unlinked => "unlinked",
+            login::SignedOut::LoggedOut => "logged_out",
+            _ => "other",
+        };
+        ctx.log().info(
+            "sign-in",
+            &format!("agent.sign_out agent=codex outcome={outcome}"),
+        );
         let user_file = self.offered_user_file(&home, user_file.as_deref())?;
         let methods = match logged_out {
             Some(conn) => self.methods(&conn, user_file),

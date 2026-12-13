@@ -44,7 +44,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use factory_module_api::CancelToken;
+use factory_module_api::{CancelToken, services::diagnostic_id};
 
 pub use command_path::{CommandPath, ResolvedCommandPath, bruk_path};
 pub use lines::{LossyLines, lossy_lines};
@@ -288,7 +288,16 @@ impl ChildCommand {
     /// own: a child blocks once a pipe it writes to is full. [`ChildCommand::timeout`] applies,
     /// and dropping the handle stops the child if it is still running.
     pub fn spawn_piped(&self) -> Result<PipedChild, ChildError> {
-        self.start(Stdio::piped())
+        self.start(Stdio::piped(), None)
+    }
+
+    /// Like [`Self::spawn_piped`], reporting the pid, exit and timeout flag once on the
+    /// waiter thread. This also covers a handle dropped without waiting for its child.
+    pub fn spawn_piped_with_exit(
+        &self,
+        report: impl FnOnce(u32, io::Result<ExitStatus>, bool) + Send + 'static,
+    ) -> Result<PipedChild, ChildError> {
+        self.start(Stdio::piped(), Some(Box::new(report)))
     }
 
     fn run_inner(&self, cancel: Cancel<'_>) -> Result<ChildOutput, ChildError> {
@@ -300,7 +309,7 @@ impl ChildCommand {
         } else {
             Stdio::null()
         };
-        let mut child = self.start(stdin)?;
+        let mut child = self.start(stdin, None)?;
         if let (Some(bytes), Some(mut stdin)) = (self.stdin_bytes.clone(), child.stdin.take()) {
             thread::spawn(move || {
                 let _ = stdin.write_all(&bytes);
@@ -365,7 +374,11 @@ impl ChildCommand {
         })
     }
 
-    fn start(&self, stdin: Stdio) -> Result<PipedChild, ChildError> {
+    fn start(
+        &self,
+        stdin: Stdio,
+        report: Option<supervisor::ExitReport>,
+    ) -> Result<PipedChild, ChildError> {
         if let Some(dir) = &self.current_dir
             && !dir.is_dir()
         {
@@ -387,8 +400,19 @@ impl ChildCommand {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let supervised = Supervised::start(child, self.grace, self.timeout_at_start())
-            .map_err(|err| self.spawn_error(err))?;
+        let program = self
+            .program
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let supervised = Supervised::start(
+            child,
+            self.grace,
+            self.timeout_at_start(),
+            diagnostic_id(&program).to_owned(),
+            report,
+        )
+        .map_err(|err| self.spawn_error(err))?;
         #[cfg(any(test, feature = "testing"))]
         if let (Some(armed), Some(timeout)) = (&self.timeout_armed_by, self.timeout) {
             let supervised = Arc::downgrade(&supervised);

@@ -254,9 +254,16 @@ pub(crate) fn post_mcp_notifications(notifications: Vec<nsh_core::notifications:
     }
     Owner::detached().run(|| {
         spawn(async move {
-            let _ = nsh_core::element::request_notification_permission().await;
+            let permission = nsh_core::element::request_notification_permission().await;
+            static FIRST_PERMISSION: std::sync::Once = std::sync::Once::new();
+            FIRST_PERMISSION.call_once(|| {
+                let granted = permission == nsh_core::notifications::NotificationPermission::Granted;
+                log::info!(target: "bruk::inbox", "inbox.notification.permission granted={granted} status={}", permission.as_str());
+            });
             for notification in notifications {
-                let _ = nsh_core::element::show_notification(notification).await;
+                if !nsh_core::element::show_notification(notification).await {
+                    log::warn!(target: "bruk::inbox", "inbox.notification.failed err=not_delivered permission={}", permission.as_str());
+                }
             }
         });
     });
@@ -306,7 +313,7 @@ pub fn inbox_fix_setup_item() {
         {
             Some(ActionTarget::OpenAgentSettings { provider }) => open_agent_page(provider),
             Some(ActionTarget::OpenUrl { url }) if url.starts_with("https://") => {
-                drop(nsh_core::element::open_url(url.clone()));
+                crate::shell::open_external_url(url.clone(), "inbox");
             }
             _ => inbox_dismiss_setup_item(),
         },

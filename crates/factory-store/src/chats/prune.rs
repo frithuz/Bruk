@@ -4,9 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use factory_chat::{
-    ChatWorktree, GitHubPullRequestLookup, MergedBranchCleanup, RemoteBranchCleanup,
-    chat_branch_merge_evidence, delete_merged_branch, fetch_base_branch, remove_chat_worktree,
-    verify_chat_worktree, worktree_has_uncommitted_changes,
+    BranchMergeEvidence, ChatWorktree, GitHubPullRequestLookup, MergedBranchCleanup,
+    RemoteBranchCleanup,
+    chat::remove_worktree_for_chat,
+    chat_git::{git_failure_kind, merge_evidence_for_chat},
+    delete_merged_branch, fetch_base_branch, verify_chat_worktree,
+    worktree_has_uncommitted_changes,
 };
 use factory_github::resolve_gh_binary;
 use factory_types::{IssueSourceAuthMode, current_unix_seconds};
@@ -64,7 +67,7 @@ pub(crate) struct WorktreePruneCandidate {
 pub(crate) enum WorktreePruneOutcome {
     /// The branch merged; the worktree is gone and the branch was cleaned up.
     Pruned {
-        evidence: String,
+        evidence: &'static str,
         branch: MergedBranchCleanup,
     },
     /// The branch merged but the worktree has uncommitted changes, so it stays.
@@ -145,6 +148,8 @@ pub fn prune_merged_worktrees() {
                                 })
                                 .collect();
                             if candidates.is_empty() {
+                                log::info!(target: "bruk::chat",
+                                    "chat.worktree.prune_finished project={pid} pruned=0 dirty=0 not_merged=0 reason=no_candidates");
                                 shell.status_message = Some(format!(
                                     "No chats in {} have a worktree to prune.",
                                     project.name
@@ -175,8 +180,7 @@ pub fn prune_merged_worktrees() {
                             ));
                             log::info!(
                                 target: "bruk::chat",
-                                "chat.worktree.prune_started project={:?} candidates={} base={default_branch}",
-                                project.name,
+                                "chat.worktree.prune_started project={pid} candidates={} base={default_branch}",
                                 candidates.len()
                             );
                             job = Some((
@@ -221,14 +225,16 @@ pub fn prune_merged_worktrees() {
             {
                 log::warn!(
                     target: "bruk::chat",
-                    "chat.worktree.prune_fetch_failed base={default_branch} err={err}"
+                    "chat.worktree.prune_fetch_failed project={pid} base={default_branch} err={}", git_failure_kind(&err)
                 );
             }
             // Without `gh` (or its auth), only merges git can see locally count.
             let github = resolve_github_auth_off_thread(auth_mode, pat_id.as_ref(), &resolver)
+                .inspect_err(|_| log::warn!(target: "bruk::chat", "chat.worktree.pr_lookup_disabled project={pid} reason=auth"))
                 .ok()
                 .and_then(|github_auth| {
                     resolve_gh_binary(path_env.as_deref())
+                        .inspect_err(|_| log::warn!(target: "bruk::chat", "chat.worktree.pr_lookup_disabled project={pid} reason=gh_unavailable"))
                         .ok()
                         .map(|gh_binary| GitHubPullRequestLookup {
                             gh_binary,
@@ -265,7 +271,7 @@ pub fn prune_merged_worktrees() {
                                     }
                                     log::warn!(
                                         target: "bruk::chat",
-                                        "chat.worktree.prune_failed project={project_name:?} err={panicked}"
+                                        "chat.worktree.prune_finished project={pid} pruned=unknown dirty=unknown not_merged=unknown err=worker_panicked"
                                     );
                                     shell.status_message = Some(format!(
                                         "Couldn't prune merged chat worktrees in {project_name}: {panicked}."
@@ -275,15 +281,30 @@ pub fn prune_merged_worktrees() {
                             };
                             let now = current_unix_seconds();
                             let mut report = WorktreePruneReport::default();
+                            let mut pruned = 0;
+                            let mut absent = 0;
                             for (candidate, outcome) in results {
                                 chats.chats_pruning.remove(&candidate.chat_id);
                                 match outcome {
                                     WorktreePruneOutcome::Pruned { evidence, branch } => {
+                                        pruned += 1;
+                                        // Both local and remote cleanup errors can include arbitrary git output.
+                                        let local = match &branch.local {
+                                            Ok(true) => "deleted",
+                                            Ok(false) => "absent",
+                                            Err(err) => git_failure_kind(err),
+                                        };
+                                        let remote = match &branch.remote {
+                                            RemoteBranchCleanup::NotOnRemote => "absent",
+                                            RemoteBranchCleanup::Skipped(_) => "skipped",
+                                            RemoteBranchCleanup::Deleted { .. } => "deleted",
+                                            RemoteBranchCleanup::Diverged { .. } => "diverged",
+                                            RemoteBranchCleanup::Failed(err) => git_failure_kind(err),
+                                        };
                                         log::info!(
                                             target: "bruk::chat",
-                                            "chat.worktree.pruned chat_id={} branch={} evidence={evidence:?} cleanup={branch:?}",
-                                            candidate.chat_id,
-                                            candidate.worktree.branch
+                                            "chat.worktree.pruned chat_id={} branch={} evidence={evidence} local={local} remote={remote}",
+                                            candidate.chat_id, candidate.worktree.branch
                                         );
                                         report.tally_branch(&candidate.worktree.branch, branch);
                                         let Some(chat) = chats.chat_sessions.get_mut(&candidate.chat_id) else {
@@ -301,29 +322,33 @@ pub fn prune_merged_worktrees() {
                                         report.archived.push(candidate.title);
                                     }
                                     WorktreePruneOutcome::MergedButDirty => {
+                                        log::info!(target: "bruk::chat", "chat.worktree.prune_skipped chat_id={} reason=dirty", candidate.chat_id);
                                         report.dirty.push(candidate.title);
                                     }
                                     WorktreePruneOutcome::NotOwned(reason) => {
                                         log::info!(
                                             target: "bruk::chat",
-                                            "chat.worktree.prune_skipped chat_id={} branch={} reason={reason:?}",
+                                            "chat.worktree.prune_skipped chat_id={} branch={} reason=not_owned",
                                             candidate.chat_id,
                                             candidate.worktree.branch
                                         );
                                         report.not_owned.push((candidate.title, reason));
                                     }
                                     WorktreePruneOutcome::NotMerged => report.not_merged += 1,
-                                    WorktreePruneOutcome::NothingToPrune => {}
+                                    WorktreePruneOutcome::NothingToPrune => absent += 1,
                                     WorktreePruneOutcome::Failed(err) => {
                                         log::warn!(
                                             target: "bruk::chat",
-                                            "chat.worktree.prune_failed chat_id={} err={err}",
-                                            candidate.chat_id
+                                            "chat.worktree.prune_failed chat_id={} err={}",
+                                            candidate.chat_id, git_failure_kind(&err)
                                         );
                                         report.failed.push((candidate.title, err));
                                     }
                                 }
                             }
+                            log::info!(target: "bruk::chat",
+                                "chat.worktree.prune_finished project={pid} pruned={pruned} dirty={} not_merged={} not_owned={} absent={absent} failed={} branch_failures={}",
+                                report.dirty.len(), report.not_merged, report.not_owned.len(), report.failed.len(), report.branch_failures.len());
                             shell.status_message = Some(report.summary(&project_name));
                         })
                     })
@@ -342,7 +367,13 @@ pub(crate) fn prune_chat_worktree_if_merged(
 ) -> WorktreePruneOutcome {
     let path = &candidate.worktree.path;
     let branch = &candidate.worktree.branch;
-    let evidence = match chat_branch_merge_evidence(project_root, branch, default_branch, github) {
+    let evidence = match merge_evidence_for_chat(
+        &candidate.chat_id,
+        project_root,
+        branch,
+        default_branch,
+        github,
+    ) {
         Ok(Some(evidence)) => evidence,
         Ok(None) => return WorktreePruneOutcome::NotMerged,
         // A worktree planned for a first turn that never ran has no branch yet, and a pruned
@@ -361,11 +392,16 @@ pub(crate) fn prune_chat_worktree_if_merged(
         Ok(true) => return WorktreePruneOutcome::MergedButDirty,
         Err(err) => return WorktreePruneOutcome::Failed(err),
     }
-    if let Err(err) = remove_chat_worktree(project_root, path) {
+    if let Err(err) = remove_worktree_for_chat(&candidate.chat_id, project_root, path) {
         return WorktreePruneOutcome::Failed(err);
     }
     WorktreePruneOutcome::Pruned {
-        evidence: evidence.describe(),
+        evidence: match evidence {
+            BranchMergeEvidence::InHistory { .. } => "history",
+            BranchMergeEvidence::Rebased { .. } => "rebased",
+            BranchMergeEvidence::Squashed { .. } => "squashed",
+            BranchMergeEvidence::PullRequest { .. } => "pull_request",
+        },
         branch: delete_merged_branch(project_root, branch, default_branch, ssh_auth_sock),
     }
 }

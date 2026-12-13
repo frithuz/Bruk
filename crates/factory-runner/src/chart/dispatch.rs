@@ -51,6 +51,8 @@ pub(super) fn dispatch(
                 }
                 run_git(&env.working_dir, &["checkout", "--", "."])
                     .map_err(RunnerError::Worktree)?;
+                log::info!(target: "bruk::workflow",
+                    "workflow.loop.discarded {} step_index={index}", work.id.log_fields());
                 Ok(StepOutput::default()).into()
             }
             _ => {

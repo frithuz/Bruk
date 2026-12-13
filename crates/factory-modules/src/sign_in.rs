@@ -413,11 +413,16 @@ pub(crate) fn run(
                 while let Ok(Message::Event(event)) = rx.try_recv() {
                     show(event);
                 }
-                log::info!(
-                    target: "bruk::modules",
-                    "sign_in.ended agent={provider} ok={} timed_out={timed_out}",
-                    result.is_ok()
-                );
+                // A provider's message can include a live sign-in URL or device code.
+                match &result {
+                    Ok(_) => {
+                        log::info!(target: "bruk::modules", "sign_in.ended agent={provider} ok=true timed_out={timed_out}")
+                    }
+                    Err(err) => {
+                        let reason = if timed_out { "timeout" } else { err.kind() };
+                        log::warn!(target: "bruk::modules", "sign_in.ended agent={provider} ok=false timed_out={timed_out} err={reason}");
+                    }
+                }
                 return match result {
                     Ok(status) => Ok(redactors.redact_value(status)),
                     Err(err) if timed_out && err.is_cancelled() => Err(stopped(true, timeout_secs)),
@@ -428,6 +433,7 @@ pub(crate) fn run(
                 };
             }
             Err(RecvTimeoutError::Disconnected) => {
+                log::warn!(target: "bruk::modules", "sign_in.ended agent={provider} ok=false timed_out={timed_out} err=disconnected");
                 return Err(HostError::Module(ModuleError::other(
                     "the module stopped signing in without an answer",
                 )));

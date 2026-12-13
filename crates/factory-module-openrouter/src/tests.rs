@@ -646,6 +646,31 @@ fn streams_are_read_event_by_event() {
 }
 
 #[test]
+fn model_call_diagnostics_keep_the_status_but_no_credentials_prompt_or_response() {
+    let f = Fixture::new();
+    for status in [401, 402, 429] {
+        f.reply(error_body(status, "private response"));
+        let _ = f.run(json!({ "prompt": "private prompt", "model": MODEL }));
+        assert!(
+            f.host
+                .log()
+                .contains(&format!("openrouter.request model={MODEL} status={status}"))
+        );
+    }
+    let lines = f.host.log().messages();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("openrouter.request"))
+            .count(),
+        3
+    );
+    for line in lines {
+        assert!(!line.contains(KEY) && !line.contains("private"));
+    }
+}
+
+#[test]
 fn openrouter_refusing_a_call_fails_the_step_and_what_people_must_fix_reaches_the_inbox() {
     let f = Fixture::new();
 

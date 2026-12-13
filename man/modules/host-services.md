@@ -8,12 +8,12 @@ verified before they land, secrets are removed from log lines.
 
 | Service | Methods |
 |---|---|
-| `ctx.process()` | `run`, `spawn_piped`, `login_shell_path` |
+| `ctx.process()` | `run`, `spawn_piped`, `spawn_piped_with_exit`, `login_shell_path` |
 | `ctx.storage()` | `data_dir`, `cache_dir`, `create_temp_dir` |
 | `ctx.http()` | `get`, `send`, `download_file` |
 | `ctx.settings()` | `load`, `save` (per `SettingsScope::Global` or `SettingsScope::Project(id)`) |
 | `ctx.environment()` | `project_plain_vars`, `agent_env` |
-| `ctx.log()` | `log`, `error`, `warn`, `info`, `debug` |
+| `ctx.log()` | `log`, `error`, `warn`, `info`, `debug`, `agent_startup` |
 | `ctx.notifications()` | `notify`, `clear` |
 | `ctx.secrets()` | `get`, `set`, `delete`, `get_picked` |
 | `ctx.workspace()` | `selected_project`, `active_run`, `selected_step`, `step_output`, `run_diff` (see [Reading what the window shows](views.md#reading-what-the-window-shows)) |
@@ -135,6 +135,14 @@ Inbox's notifications, none shows, then or later. Pressing one opens the Inbox o
 to fix where people already look as well, such as in the error a step or settings pane action
 returns.
 
-**Logging.** What a module logs goes to Bruk's system log under `bruk::module::<module id>`, in
-the `modules` category (see [Reading Bruk's system logs](../troubleshooting/logging.md)), with
-secrets removed. The `target` it passes starts the line, in brackets.
+**Logging.** Bruk records module messages in the `modules` category with the module ID
+and the supplied `target` in brackets. For requests and commands, the host records the
+host or executable name, outcome and elapsed time. Keep credentials, full URLs, arguments,
+payloads and raw errors out of your messages. Bruk removes known secrets but cannot
+recognize every credential. Use `ModuleError::kind()` for a safe failure category.
+
+For an agent process, hold the guard returned by `ctx.log().agent_startup()` from launch
+through the initial handshake. Bruk's ACP client does this for you. To observe exits
+between turns, use `spawn_piped_with_exit`. Its callback receives the process ID and
+an optional exit status on a background thread. Hosts without exit reporting use
+`spawn_piped` and skip the callback. See [Reading Bruk's system logs](../troubleshooting/logging.md).

@@ -266,7 +266,10 @@ impl SecretStore for MemoryStore {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::path::PathBuf;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU8, Ordering},
+    };
 
     use core_foundation::{base::TCFType, data::CFData};
     use secrecy::{ExposeSecret, SecretString};
@@ -277,7 +280,7 @@ mod macos {
         },
         os::macos::keychain::SecKeychain,
     };
-    use security_framework_sys::base::{SecKeychainRef, errSecSuccess};
+    use security_framework_sys::base::{SecKeychainRef, errSecSuccess as ERR_SEC_SUCCESS};
     use zeroize::Zeroize;
 
     use super::{BRUK_KEYCHAIN_SERVICE, SecretError, SecretStore, StoreStatus};
@@ -302,6 +305,7 @@ mod macos {
         service: String,
         /// Optional explicit keychain file path (used in automated tests with isolated keychains).
         keychain_path: Option<PathBuf>,
+        last_status: AtomicU8,
     }
 
     impl MacOsKeychainStore {
@@ -309,6 +313,7 @@ mod macos {
         pub fn default_login() -> Self {
             Self {
                 service: BRUK_KEYCHAIN_SERVICE.to_owned(),
+                last_status: AtomicU8::new(0),
                 keychain_path: None,
             }
         }
@@ -317,15 +322,37 @@ mod macos {
         pub fn with_keychain_path(path: PathBuf) -> Self {
             Self {
                 service: BRUK_KEYCHAIN_SERVICE.to_owned(),
+                last_status: AtomicU8::new(0),
                 keychain_path: Some(path),
             }
         }
 
-        fn open_keychain(&self) -> Result<SecKeychain, SecretError> {
+        fn keychain(&self) -> Result<SecKeychain, security_framework::base::Error> {
             match &self.keychain_path {
-                Some(path) => SecKeychain::open(path).map_err(map_sec_error),
-                None => SecKeychain::default().map_err(map_sec_error),
+                Some(path) => SecKeychain::open(path),
+                None => SecKeychain::default(),
             }
+        }
+
+        fn open_keychain(&self) -> Result<SecKeychain, SecretError> {
+            self.keychain().map_err(|err| map_sec_error("open", err))
+        }
+
+        fn note_status(&self, status: StoreStatus, code: i32) -> StoreStatus {
+            let (state, name) = match status {
+                StoreStatus::Available => (1, "available"),
+                StoreStatus::Locked => (2, "locked"),
+                StoreStatus::Unavailable(_) => (3, "unavailable"),
+            };
+            if self.last_status.swap(state, Ordering::Relaxed) != state {
+                let level = if status.is_available() {
+                    log::Level::Info
+                } else {
+                    log::Level::Warn
+                };
+                log::log!(target: "bruk::secrets", level, "keychain.status state={name} code={code}");
+            }
+            status
         }
 
         /// Finds every item of Bruk's in `kc`.
@@ -344,7 +371,8 @@ mod macos {
         }
     }
 
-    fn map_sec_error(err: security_framework::base::Error) -> SecretError {
+    fn map_sec_error(op: &str, err: security_framework::base::Error) -> SecretError {
+        log::warn!(target: "bruk::secrets", "keychain.op_failed op={op} code={}", err.code());
         match err.code() {
             ERR_SEC_AUTH_FAILED | ERR_SEC_USER_CANCELED | ERR_SEC_INTERACTION_NOT_ALLOWED => {
                 SecretError::Locked
@@ -356,29 +384,30 @@ mod macos {
 
     impl SecretStore for MacOsKeychainStore {
         fn status(&self) -> StoreStatus {
-            let kc = match self.open_keychain() {
+            let kc = match self.keychain() {
                 Ok(kc) => kc,
-                Err(SecretError::Locked) => return StoreStatus::Locked,
-                Err(err) => return StoreStatus::Unavailable(err.to_string()),
+                Err(err) => {
+                    let status = match err.code() {
+                        ERR_SEC_AUTH_FAILED
+                        | ERR_SEC_USER_CANCELED
+                        | ERR_SEC_INTERACTION_NOT_ALLOWED => StoreStatus::Locked,
+                        _ => StoreStatus::Unavailable(err.to_string()),
+                    };
+                    return self.note_status(status, err.code());
+                }
             };
             let mut flags: u32 = 0;
-            let status = unsafe { SecKeychainGetStatus(kc.as_concrete_TypeRef(), &mut flags) };
-            if status != errSecSuccess {
-                return if status == ERR_SEC_AUTH_FAILED || status == ERR_SEC_INTERACTION_NOT_ALLOWED
-                {
-                    log::warn!("keychain.status locked code={status}");
+            let code = unsafe { SecKeychainGetStatus(kc.as_concrete_TypeRef(), &mut flags) };
+            let status = match code {
+                code if code == ERR_SEC_SUCCESS && (flags & K_SEC_UNLOCK_STATE_STATUS) != 0 => {
+                    StoreStatus::Available
+                }
+                ERR_SEC_SUCCESS | ERR_SEC_AUTH_FAILED | ERR_SEC_INTERACTION_NOT_ALLOWED => {
                     StoreStatus::Locked
-                } else {
-                    log::warn!("keychain.status unavailable code={status}");
-                    StoreStatus::Unavailable(format!("SecKeychainGetStatus failed ({status})"))
-                };
-            }
-            if (flags & K_SEC_UNLOCK_STATE_STATUS) != 0 {
-                StoreStatus::Available
-            } else {
-                log::warn!("keychain.status locked flags={flags}");
-                StoreStatus::Locked
-            }
+                }
+                _ => StoreStatus::Unavailable(format!("SecKeychainGetStatus failed ({code})")),
+            };
+            self.note_status(status, code)
         }
 
         fn get(&self, account_key: &str) -> Result<Option<SecretString>, SecretError> {
@@ -398,7 +427,7 @@ mod macos {
                     Ok(None)
                 }
                 Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-                Err(err) => Err(map_sec_error(err)),
+                Err(err) => Err(map_sec_error("read", err)),
             }
         }
 
@@ -420,7 +449,7 @@ mod macos {
             match update_item(&search, &update) {
                 Ok(()) => return Ok(()),
                 Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => {}
-                Err(err) => return Err(map_sec_error(err)),
+                Err(err) => return Err(map_sec_error("update", err)),
             }
 
             // Item doesn't exist yet: add it.
@@ -436,9 +465,9 @@ mod macos {
                 Ok(()) => Ok(()),
                 Err(err) if err.code() == ERR_SEC_DUPLICATE_ITEM => {
                     // Concurrent add: retry update once.
-                    update_item(&search, &update).map_err(map_sec_error)
+                    update_item(&search, &update).map_err(|err| map_sec_error("update", err))
                 }
-                Err(err) => Err(map_sec_error(err)),
+                Err(err) => Err(map_sec_error("add", err)),
             }
         }
 
@@ -450,7 +479,7 @@ mod macos {
             match update_item(&search, &update) {
                 Ok(()) => Ok(()),
                 Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
-                Err(err) => Err(map_sec_error(err)),
+                Err(err) => Err(map_sec_error("update_label", err)),
             }
         }
 
@@ -460,7 +489,7 @@ mod macos {
             match search.delete() {
                 Ok(()) => Ok(()),
                 Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
-                Err(err) => Err(map_sec_error(err)),
+                Err(err) => Err(map_sec_error("delete", err)),
             }
         }
 
@@ -477,7 +506,7 @@ mod macos {
                     .filter(|key| key.starts_with(prefix))
                     .collect()),
                 Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(Vec::new()),
-                Err(err) => Err(map_sec_error(err)),
+                Err(err) => Err(map_sec_error("account_keys", err)),
             }
         }
     }

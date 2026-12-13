@@ -19,7 +19,7 @@ use agent_client_protocol::{
 use factory_module_api::{
     CancelToken, ModuleContext,
     agent::{AgentError, AuthEvent},
-    services::{LogLevel, PipedProcess, ProcessSpec},
+    services::{LogLevel, PipedProcess, ProcessExit, ProcessSpec, diagnostic_id},
 };
 use futures::channel::oneshot;
 use serde_json::{Value, json};
@@ -539,7 +539,7 @@ pub struct AcpConnection {
     ended: Arc<Ended>,
     pub(crate) info: AgentInfo,
     pub(crate) options: ClientOptions,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for AcpConnection {
@@ -578,7 +578,36 @@ impl AcpConnection {
             return Err(AgentError::Cancelled);
         }
         let process_token = CancelToken::new();
-        let process = ctx.process().spawn_piped(spec.clone(), &process_token)?;
+        let _startup = ctx.log().agent_startup();
+        let closed = Arc::new(AtomicBool::new(false));
+        let report_exit = {
+            let closed = Arc::clone(&closed);
+            let ctx = ctx.clone();
+            let agent = label.clone();
+            Box::new(move |pid, exit: Option<ProcessExit>| {
+                let expected = closed.load(Ordering::SeqCst);
+                let level = if expected {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Warn
+                };
+                let code = exit
+                    .and_then(|exit| exit.code)
+                    .map_or_else(|| "-".to_owned(), |code| code.to_string());
+                let signal = exit
+                    .and_then(|exit| exit.signal)
+                    .map_or_else(|| "-".to_owned(), |signal| signal.to_string());
+                ctx.log().log(level, LOG_TARGET,
+                    &format!("acp.agent.exited agent={agent} pid={pid} code={code} signal={signal} expected={expected}"));
+            })
+        };
+        let process =
+            ctx.process()
+                .spawn_piped_with_exit(spec.clone(), &process_token, report_exit)?;
+        ctx.log().info(
+            LOG_TARGET,
+            &format!("acp.agent.spawned agent={label} pid={}", process.pid()),
+        );
 
         let hook = {
             let shared = shared.clone();
@@ -698,16 +727,37 @@ impl AcpConnection {
             ended,
             info: AgentInfo::default(),
             options,
-            closed: AtomicBool::new(false),
+            closed,
         };
         let raw = match connection.initialize(cancel) {
             Ok(raw) => raw,
             Err(err) => {
+                ctx.log().warn(
+                    LOG_TARGET,
+                    &format!(
+                        "acp.agent.start_failed agent={label} pid={} err={}",
+                        connection.process.pid(),
+                        err.kind()
+                    ),
+                );
                 connection.shutdown();
                 return Err(err);
             }
         };
         connection.info = AgentInfo::from_initialize(raw);
+        ctx.log().info(
+            LOG_TARGET,
+            &format!(
+                "acp.agent.started agent={label} pid={} version={} protocol={}",
+                connection.process.pid(),
+                connection
+                    .info
+                    .version
+                    .as_deref()
+                    .map_or("unknown", diagnostic_id),
+                connection.info.protocol_version
+            ),
+        );
         if connection.info.protocol_version != 1 {
             let version = connection.info.protocol_version;
             connection.shutdown();
@@ -943,12 +993,25 @@ impl AcpConnection {
             let _ = stop.send(());
         }
         let deadline = Instant::now() + self.options.shutdown_grace;
-        while Instant::now() < deadline {
+        let graceful = loop {
             if matches!(self.process.try_wait(), Ok(Some(_))) {
-                break;
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
             }
             thread::sleep(Duration::from_millis(10));
-        }
+        };
+        self.shared.ctx.log().info(
+            LOG_TARGET,
+            &format!(
+                "acp.agent.shutdown agent={} pid={} forced={}",
+                self.shared.label,
+                self.process.pid(),
+                !graceful
+            ),
+        );
+        // Descendants can remain even when the agent itself exited.
         let _ = self.process.terminate();
         self.process_token.cancel();
         if let Some(worker) = lock(&self.worker).take() {

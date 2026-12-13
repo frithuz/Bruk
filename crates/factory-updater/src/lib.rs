@@ -698,11 +698,11 @@ pub fn finish_staged_update_on_quit(before_swap: impl FnOnce()) -> Option<PathBu
     before_swap();
     let renamed = match staged.finish() {
         Ok(new_exe) => {
-            log::info!("updater: installed Bruk {version} on quit");
+            log::info!(target: "bruk::app", "updater.installed version={version} on_quit=true");
             renamed_bundle(&exe, &new_exe)
         }
         Err(err) => {
-            log::error!("updater: failed to install Bruk {version} on quit: {err}");
+            log::error!(target: "bruk::app", "updater.install_failed version={version} on_quit=true err={err}");
             None
         }
     };

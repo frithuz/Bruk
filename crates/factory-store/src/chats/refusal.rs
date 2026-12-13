@@ -252,7 +252,24 @@ impl Chats {
         refused: Option<ChatSendRefusal>,
     ) {
         if let Some(refusal) = &refused {
-            log::info!(target: "bruk::chat", "chat.send_refused refusal={refusal:?}");
+            // Refusal details can include attachment paths and errors returned by an agent.
+            let reason = match refusal {
+                ChatSendRefusal::NoProject => "no_project",
+                ChatSendRefusal::NoAgent(_) => "no_agent",
+                ChatSendRefusal::NewChatLocked(_) | ChatSendRefusal::Locked(_) => "locked",
+                ChatSendRefusal::Archived => "archived",
+                ChatSendRefusal::Replying => "replying",
+                ChatSendRefusal::SettingsChange(_) => "settings_change",
+                ChatSendRefusal::Pruning => "pruning",
+                ChatSendRefusal::TranscriptUnreadable => "transcript_unreadable",
+                ChatSendRefusal::Attachment(_) => "attachment",
+                ChatSendRefusal::AttachmentsWait { .. } => "attachments_wait",
+                ChatSendRefusal::NothingToSend => "nothing_to_send",
+                ChatSendRefusal::NotStarted(_) => "not_started",
+            };
+            log::info!(target: "bruk::chat", "chat.send_refused chat_id={} project={} refusal={reason}",
+                self.active_chat_id(core).map_or("new", String::as_str),
+                core.selected_project.map_or_else(|| "-".to_owned(), |id| id.to_string()));
         }
         self.chat_refused_send = refused
             .filter(|_| self.send_blocked(core, settings).is_none())

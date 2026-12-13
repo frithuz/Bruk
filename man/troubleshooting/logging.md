@@ -1,13 +1,22 @@
 # System logging
 
-Bruk writes structured diagnostics to macOS Unified Logging (`os_log`) under subsystem
-`dev.frithuz.bruk`, grouped by category (`boot`, `app`, `storage`, `projects`, `providers`,
-`chat`, `workflow`, `mcp`, `secrets`, `github`, `work_queue`, `inbox`, `machines`,
-`preferences`, `modules`, `runtime`), and the phases of each launch to Instruments
-(`os_signpost`) under `boot`. The module host and what modules log go to `modules`, and the
-warnings and errors of the libraries Bruk uses to `runtime`. Each record is one line, cut off
-after about 960 bytes. Panics are recorded at `fault` level so `.app` crashes leave a trace in
-Console.app. Secret values and raw credentials are never logged.
+In Console on your Mac, filter by the subsystem `dev.frithuz.bruk`. To narrow the search,
+choose a category.
+
+| To investigate | Categories |
+|---|---|
+| Launch, the Bruk folder, the database or updates | `boot`, `storage`, `app` |
+| Projects, settings and credentials | `projects`, `preferences`, `secrets` |
+| Chats, agent sessions, permissions and tools | `chat`, `modules`, `mcp` |
+| Workflow runs, issue intake and notifications | `workflow`, `work_queue`, `inbox` |
+| Warnings or errors from libraries Bruk uses | `runtime` |
+
+The `system_log.init` line gives the Bruk and macOS versions, CPU architecture, build,
+enabled features and how Bruk found its folder. Bruk records panics at fault level. Each
+line is limited to about 960 bytes. Project names, host names, file paths and identifiers
+can appear in the log. Review a recording before sharing it.
+
+You can also use Terminal.
 
 ```sh
 # Stream live operational logs across all categories
@@ -24,10 +33,34 @@ log show --predicate 'subsystem == "dev.frithuz.bruk"' --last 10m
 log show --predicate 'subsystem == "dev.frithuz.bruk" && messageType >= error' --last 10m
 ```
 
+## Checking a launch
+
+If a project opens with default settings, look for `db.load_project_settings_failed`.
+Bruk protects the saved settings by blocking writes to that project's settings until
+you reopen Bruk. If Bruk can't read the run list, it skips cleanup to preserve folders
+that a held run might still need. Look for `sweep=skipped` in `storage`.
+
+## Following a chat
+
+Find `chat.turn.start` and search for its `chat_id` across categories. The
+`session.opened` line connects the chat to Bruk's `session_key` and the agent's
+`session_id`. Use the key to follow permission prompts and MCP connections even if the
+same agent is answering another chat. A `chat.turn.gave_up` warning means Bruk stopped
+waiting for the agent. The reason and wait time distinguish a stop, a quiet agent and a
+lost sign-in.
+
+## Measuring durations
+
+Record Bruk with the Logging template in Instruments and open the os_signpost intervals.
+Look for `workflow.run` and `workflow.step` in `workflow`, `chat.turn` in `chat` and
+`agent.start` in `modules`. The start message identifies the run, step, chat or module.
+A turn that reuses a running agent may have no startup interval.
+
 ## Following a workflow run
 
 Start the stream before launching the run. Filter by `run_id` to follow it across restarts.
-The default stream includes launch, end, interruption and recovery decisions.
+The default stream includes step starts, failures, branch and retry decisions, interruptions
+and recovery. A step can fail even when a handler lets the run succeed.
 Add `--info` for dispatch, outcomes, stale attempts and verification, and `--debug` for
 states, selected transitions, timers and checkpoint revisions.
 

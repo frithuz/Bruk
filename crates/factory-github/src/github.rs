@@ -204,6 +204,7 @@ pub fn parse_github_repo_slug(remote_url: &str) -> Option<String> {
     let rest = trimmed
         .strip_prefix("git@github.com:")
         .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| trimmed.strip_prefix("ssh://github.com/"))
         .or_else(|| trimmed.strip_prefix("https://github.com/"))
         .or_else(|| trimmed.strip_prefix("http://github.com/"))
         .or_else(|| trimmed.strip_prefix("github.com/"))?;
@@ -228,6 +229,22 @@ fn is_valid_slug_segment(segment: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
+/// Remove URL credentials before storing a remote or sharing an older saved remote with
+/// an issue source. A Git scp-style remote (git@host:path) has no URL authority.
+pub fn remote_without_credentials(remote: &str) -> String {
+    let Some((scheme, rest)) = remote.split_once("://") else {
+        return remote.to_owned();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    // Query strings on remotes can also carry access tokens.
+    let path = rest[end..].split(['?', '#']).next().unwrap_or_default();
+    format!("{scheme}://{host}{path}")
+}
+
 /// Reads `origin`'s URL from a local git repository and extracts a GitHub `owner/repo` slug if present.
 pub fn detect_git_remote_info(root_path: &Path) -> Option<DetectedGitRemote> {
     if !root_path.exists() {
@@ -248,7 +265,7 @@ pub fn detect_git_remote_info(root_path: &Path) -> Option<DetectedGitRemote> {
         return None;
     }
 
-    let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let url = remote_without_credentials(String::from_utf8_lossy(&output.stdout).trim());
     if url.is_empty() {
         return None;
     }
@@ -434,6 +451,22 @@ mod tests {
         let redacted = token.redactor().redact("failed with ghp_token_1234567890");
         assert!(!redacted.contains("ghp_token_1234567890"), "{redacted}");
         assert_eq!(GitHubAuth::GitHubCli.redactor().redact("x"), "x");
+    }
+
+    #[test]
+    fn strips_credentials_only_from_the_remote_authority() {
+        let clean =
+            remote_without_credentials("https://me:p%40ss@github.com/acme/repo.git?token=key");
+        assert_eq!(clean, "https://github.com/acme/repo.git");
+        assert_eq!(parse_github_repo_slug(&clean).as_deref(), Some("acme/repo"));
+        assert_eq!(
+            remote_without_credentials("ssh://git@host:22/a@b"),
+            "ssh://host:22/a@b"
+        );
+        assert_eq!(
+            remote_without_credentials("git@host:a/b.git"),
+            "git@host:a/b.git"
+        );
     }
 
     #[test]

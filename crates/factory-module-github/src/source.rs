@@ -216,7 +216,8 @@ impl IssueSourceProvider for GitHubSource {
             LogLevel::Info,
             "issues",
             &format!(
-                "github.comment.posted repo={repo} issue=#{issue} chars={}",
+                "github.comment.posted repo={repo} kind={} number={issue} chars={}",
+                target.kind.as_str(),
                 body.chars().count()
             ),
         );
@@ -329,11 +330,11 @@ fn list_work(
             list_pages(ctx, &connection, &repo, kind, cutoff, cancel)
         }
     };
-    let (mut issues, mut complete) = fetch(None).inspect_err(|err| {
+    let (mut issues, mut complete) = fetch(None).inspect_err(|_| {
         ctx.log().log(
             LogLevel::Warn,
             "issues",
-            &format!("github.issues.fetch_failed repo={repo} kind={kind:?} err={err}"),
+            &format!("github.issues.fetch_failed repo={repo} kind={kind:?}"),
         );
     })?;
     // A closure can race pagination. Keep one record per number, preferring

@@ -47,6 +47,16 @@ use crate::workflow_editor::WorkflowEditors;
 use crate::workflows_overview::Workflows;
 use crate::workspace::Workspace;
 
+/// An absent database is normal before setup. A poisoned lock or failed
+/// read means we cannot distinguish missing data from unreadable data.
+fn read_db<T>(
+    db: &Mutex<ProjectDatabase>,
+    read: impl FnOnce(&ProjectDatabase) -> Result<T, StorageError>,
+) -> Result<T, String> {
+    let guard = db.lock().map_err(|err| err.to_string())?;
+    read(&guard).map_err(|err| err.diagnostic())
+}
+
 impl AppState {
     /// Opens the Bruk folder this machine is configured for, or waits for first-launch setup.
     pub(crate) fn from_environment(
@@ -57,7 +67,8 @@ impl AppState {
         match environment {
             Ok(environment) => {
                 let resolve_span = factory_logging::boot_log::span("boot.store.home_resolve");
-                let resolution = environment.resolve();
+                let (resolution, source) = environment.resolve_with_source();
+                factory_logging::system_log::startup(source);
                 resolve_span.finish(match &resolution {
                     HomeResolution::Ready(_) => "resolution=ready",
                     HomeResolution::NeedsSetup { .. } => "resolution=needs_setup",
@@ -73,6 +84,7 @@ impl AppState {
                 }
             }
             Err(err) => {
+                factory_logging::system_log::startup("unavailable");
                 factory_logging::boot_log::error("boot.store.home_env_error", &format!("{err}"));
                 Self::from_database_result_with_path(
                     Err(StorageError::Home(err)),
@@ -155,6 +167,7 @@ impl AppState {
                             }
                             Err(err) => {
                                 span.finish_error("ok=false");
+                                log::error!(target: "bruk::storage", "db.list_projects_failed err={}", err.diagnostic());
                                 (Vec::new(), Some(format!("Failed to load projects: {err}")))
                             }
                         }
@@ -173,6 +186,7 @@ impl AppState {
                             }
                             Err(err) => {
                                 span.finish_error("ok=false");
+                                log::error!(target: "bruk::storage", "db.load_preferences_failed err={}", err.diagnostic());
                                 if status_message.is_none() {
                                     status_message =
                                         Some(format!("Failed to load preferences: {err}"));
@@ -191,7 +205,7 @@ impl AppState {
                     )
                 }
                 Err(err) => {
-                    log::error!(target: "bruk::storage", "db.open_failed err={err}");
+                    log::error!(target: "bruk::storage", "db.open_failed err={}", err.diagnostic());
                     (
                         None,
                         "Unavailable".to_owned(),
@@ -249,7 +263,9 @@ impl AppState {
 
         if !demo_mode
             && let Some(db_arc) = db.as_ref()
-            && let Ok(guard) = db_arc.lock()
+            && let Ok(guard) = db_arc.lock().inspect_err(|err| {
+                log::error!(target: "bruk::storage", "db.path_check_failed err={err}");
+            })
         {
             let checks_span = factory_logging::boot_log::span("boot.store.secrets_startup_checks");
             let path_check_result = {
@@ -309,6 +325,7 @@ impl AppState {
                             }
                         }
                         Err(err) => {
+                            log::error!(target: "bruk::secrets", "secrets.migration.failed err={}", err.diagnostic());
                             let msg = format!("Plaintext secrets migration paused: {err}");
                             secrets_error = Some(msg.clone());
                             startup_secret_problems.push((
@@ -329,6 +346,7 @@ impl AppState {
                     // so Keychain I/O does not block GUI boot.
                 }
                 Err(err) => {
+                    log::error!(target: "bruk::storage", "db.path_check_failed err={}", err.diagnostic());
                     secrets_error = Some(format!("Database path check failed: {err}"));
                 }
             }
@@ -364,7 +382,7 @@ impl AppState {
                 Err(err) => {
                     log::warn!(
                         target: "bruk::secrets",
-                        "secrets.mcp_only_notice_failed err={err}"
+                        "secrets.mcp_only_notice_failed err={}", err.diagnostic()
                     );
                 }
             }
@@ -417,6 +435,7 @@ impl AppState {
         let mut catalogs = BTreeMap::new();
         let mut workflows_overviews = BTreeMap::new();
         let mut project_settings = BTreeMap::new();
+        let mut unreadable_settings = BTreeSet::new();
         {
             let projects_span = factory_logging::boot_log::span("boot.store.load_projects_data");
             for project in factory.projects() {
@@ -438,10 +457,13 @@ impl AppState {
                 } else {
                     let project_span = factory_logging::boot_log::span("boot.store.project_load");
                     let t_settings = std::time::Instant::now();
-                    let loaded_settings = db
-                        .as_ref()
-                        .and_then(|arc| arc.lock().ok())
-                        .and_then(|guard| guard.load_project_settings(project.id).ok().flatten());
+                    let loaded_settings = db.as_ref().and_then(|db| {
+                        read_db(db, |db| db.load_project_settings(project.id)).unwrap_or_else(|err| {
+                            log::error!(target: "bruk::storage", "db.load_project_settings_failed project_id={} err={err}", project.id);
+                            unreadable_settings.insert(project.id);
+                            None
+                        })
+                    });
                     let mut settings = loaded_settings.unwrap_or_else(|| {
                         ProjectSettings::empty(&project.name, &path_str, &project.default_branch)
                     });
@@ -460,17 +482,19 @@ impl AppState {
                         let before_repo = settings.github_repo.clone();
                         let before_remote = settings.git_remote.clone();
                         settings.apply_detected_git_remote(&detected);
-                        if (settings.github_repo != before_repo
-                            || settings.git_remote != before_remote)
+                        if !unreadable_settings.contains(&project.id)
+                            && (settings.github_repo != before_repo
+                                || settings.git_remote != before_remote)
                             && let Some(db_arc) = db.as_ref()
                             && let Ok(guard) = db_arc.lock()
                             && let Err(err) = guard.save_project_settings(project.id, &settings)
                         {
                             log::error!(
                                 target: "bruk::storage",
-                                "db.save_project_settings_failed project_id={} project={:?} err={err}",
+                                "db.save_project_settings_failed project_id={} project={:?} err={}",
                                 project.id,
-                                project.name
+                                project.name,
+                                err.diagnostic()
                             );
                         }
                     }
@@ -486,12 +510,19 @@ impl AppState {
                     let t_queue = std::time::Instant::now();
                     let (loaded_queue, next_in_database) = db
                         .as_ref()
-                        .and_then(|arc| arc.lock().ok())
+                        .and_then(|db| db.lock().inspect_err(|err| {
+                            log::error!(target: "bruk::storage", "db.load_project_work_queue_failed project_id={} run_number=1 err={err}", project.id);
+                        }).ok())
                         .map(|guard| {
-                            (
-                                guard.load_project_work_queue(project.id).ok().flatten(),
-                                guard.next_run_number_for_project(project.id).unwrap_or(1),
-                            )
+                            let queue = guard.load_project_work_queue(project.id).unwrap_or_else(|err| {
+                                log::error!(target: "bruk::storage", "db.load_project_work_queue_failed project_id={} err={}", project.id, err.diagnostic());
+                                None
+                            });
+                            let next = guard.next_run_number_for_project(project.id).unwrap_or_else(|err| {
+                                log::error!(target: "bruk::storage", "db.next_run_number_for_project_failed project_id={} fallback=1 err={}", project.id, err.diagnostic());
+                                1
+                            });
+                            (queue, next)
                         })
                         .unwrap_or((None, 1));
                     let mut queue =
@@ -594,8 +625,8 @@ impl AppState {
                 let span = factory_logging::boot_log::span("boot.store.load_workflow_runs");
                 let runs = db
                     .as_ref()
-                    .and_then(|arc| arc.lock().ok())
-                    .and_then(|guard| guard.list_all_workflow_runs().ok())
+                    .and_then(|db| read_db(db, ProjectDatabase::list_all_workflow_runs)
+                        .inspect_err(|err| log::error!(target: "bruk::storage", "db.list_all_workflow_runs_failed err={err}")).ok())
                     .unwrap_or_default();
                 span.finish(format!("count={}", runs.len()));
                 runs
@@ -606,8 +637,8 @@ impl AppState {
                 crate::chats::saves::flush();
                 let usage = db
                     .as_ref()
-                    .and_then(|arc| arc.lock().ok())
-                    .and_then(|guard| guard.list_chat_usage_records().ok())
+                    .and_then(|db| read_db(db, ProjectDatabase::list_chat_usage_records)
+                        .inspect_err(|err| log::error!(target: "bruk::storage", "db.list_chat_usage_records_failed err={err}")).ok())
                     .unwrap_or_default();
                 span.finish(format!("count={}", usage.len()));
                 usage
@@ -675,15 +706,15 @@ impl AppState {
         let (secrets, secrets_snapshot) = if demo_mode {
             (Vec::new(), SecretsMetadataSnapshot::default())
         } else if let Some(db_arc) = db.as_ref()
-            && let Ok(guard) = db_arc.lock()
+            && let Ok(guard) = db_arc.lock().inspect_err(|err| {
+                log::warn!(target: "bruk::secrets", "secrets.snapshot_refresh_failed err={err}");
+            })
         {
             let span = factory_logging::boot_log::span("boot.store.load_secrets_metadata");
-            let records = guard.list_secrets().unwrap_or_default();
-            let snapshot = guard
-                .build_secrets_metadata_snapshot(&preferences)
-                .unwrap_or_default();
+            let (records, snapshot) = crate::secrets::read_metadata(&guard, &preferences);
+            let records = records.unwrap_or_default();
             span.finish(format!("count={}", records.len()));
-            (records, snapshot)
+            (records, snapshot.unwrap_or_default())
         } else {
             (Vec::new(), SecretsMetadataSnapshot::default())
         };
@@ -817,6 +848,7 @@ impl AppState {
             },
             settings: ProjectSettingsState {
                 project_settings,
+                unreadable_settings,
                 project_settings_tab: ProjectSettingsTab::IssuesAndIntake,
                 project_settings_feedback: None,
                 project_settings_error: None,

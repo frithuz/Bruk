@@ -142,6 +142,12 @@ pub(crate) fn log_target(module_id: &ModuleId) -> String {
 }
 
 impl LogService for HostLogService {
+    fn agent_startup(&self) -> Box<dyn Send> {
+        Box::new(factory_logging::Interval::agent_start(
+            self.target.trim_start_matches("bruk::module::"),
+        ))
+    }
+
     fn log(&self, level: LogLevel, target: &str, message: &str) {
         let level = match level {
             LogLevel::Error => log::Level::Error,
@@ -165,6 +171,39 @@ impl LogService for HostLogService {
             log::log!(target: &self.target, level, "[{part}] {message}");
         }
     }
+}
+
+/// Capture only the calling test's synchronous log lines, even under `cargo test`.
+#[cfg(test)]
+pub(crate) fn capture(target: &'static str, run: impl FnOnce()) -> String {
+    use std::{cell::RefCell, sync::Once};
+
+    thread_local! {
+        static RECORDS: RefCell<(&'static str, String)> = const { RefCell::new(("", String::new())) };
+    }
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            RECORDS.with_borrow(|(target, _)| metadata.target() == *target)
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                RECORDS.with_borrow_mut(|(_, out)| {
+                    out.push_str(&record.args().to_string());
+                    out.push('\n');
+                });
+            }
+        }
+        fn flush(&self) {}
+    }
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&Capture).expect("another logger is set");
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+    RECORDS.set((target, String::new()));
+    run();
+    RECORDS.take().1
 }
 
 #[cfg(test)]

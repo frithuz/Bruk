@@ -102,8 +102,8 @@ impl BrukMcpHost {
             .name("bruk-mcp-accept".to_owned())
             .spawn(move || accept(&listener, &accepting))
             .map_err(|err| format!("Bruk couldn't serve its own tools: {err}"))?;
-        log::debug!(
-            target: "bruk::modules",
+        log::info!(
+            target: "bruk::mcp",
             "{label} bruk_mcp.listening socket={} tools={}",
             socket.display(),
             shared.tools.tools.len()
@@ -257,8 +257,11 @@ impl BrukMcpEndpoint {
         // Wakes the thread waiting for connections, which then sees the socket is closed.
         let _ = UnixStream::connect(&self.socket);
         let _ = fs::remove_file(&self.socket);
-        log::debug!(
-            target: "bruk::modules",
+        if !shared.tools.tools.is_empty() && shared.next_connection.load(Ordering::Relaxed) == 1 {
+            log::warn!(target: "bruk::mcp", "{} bruk_mcp.never_connected", shared.label);
+        }
+        log::info!(
+            target: "bruk::mcp",
             "{} bruk_mcp.closed connections={}",
             shared.label,
             connections.len()
@@ -401,7 +404,7 @@ fn accept(listener: &UnixListener, endpoint: &Arc<Endpoint>) {
             Ok(stream) => {
                 let Some(waiting) = Unauthenticated::admit(endpoint) else {
                     log::warn!(
-                        target: "bruk::modules",
+                        target: "bruk::mcp",
                         "{} bruk_mcp.refused reason=too_many_waiting",
                         endpoint.label
                     );
@@ -413,11 +416,11 @@ fn accept(listener: &UnixListener, endpoint: &Arc<Endpoint>) {
                     .name("bruk-mcp-connection".to_owned())
                     .spawn(move || serve(stream, &endpoint, waiting));
                 if let Err(err) = spawned {
-                    log::warn!(target: "bruk::modules", "bruk_mcp.connection_failed error={err}");
+                    log::warn!(target: "bruk::mcp", "bruk_mcp.connection_failed error={err}");
                 }
             }
             Err(err) => {
-                log::debug!(target: "bruk::modules", "bruk_mcp.accept_failed error={err}");
+                log::info!(target: "bruk::mcp", "bruk_mcp.accept_failed error={err}");
                 thread::sleep(Duration::from_millis(50));
             }
         }
@@ -443,7 +446,7 @@ fn serve(stream: UnixStream, endpoint: &Arc<Endpoint>, waiting: Unauthenticated)
     let presented = presented.strip_suffix(b"\r").unwrap_or(presented);
     if read.is_err() || !same_secret(presented, endpoint.token.as_bytes()) {
         log::warn!(
-            target: "bruk::modules",
+            target: "bruk::mcp",
             "{} bruk_mcp.refused reason=wrong_token",
             endpoint.label
         );
@@ -451,8 +454,7 @@ fn serve(stream: UnixStream, endpoint: &Arc<Endpoint>, waiting: Unauthenticated)
         return;
     }
     let _ = stream.set_read_timeout(None);
-    let id = endpoint.next_connection.fetch_add(1, Ordering::Relaxed);
-    {
+    let id = {
         let mut connections = lock(&endpoint.connections);
         // Closed while the token came: nothing to serve.
         let Ok(kept) = stream.try_clone() else {
@@ -464,16 +466,18 @@ fn serve(stream: UnixStream, endpoint: &Arc<Endpoint>, waiting: Unauthenticated)
         }
         if !connections.is_empty() {
             log::warn!(
-                target: "bruk::modules",
+                target: "bruk::mcp",
                 "{} bruk_mcp.refused reason=already_connected",
                 endpoint.label
             );
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
+        let id = endpoint.next_connection.fetch_add(1, Ordering::Relaxed);
         connections.insert(id, kept);
-    }
-    log::debug!(target: "bruk::modules", "{} bruk_mcp.connected id={id}", endpoint.label);
+        id
+    };
+    log::info!(target: "bruk::mcp", "{} bruk_mcp.connected id={id}", endpoint.label);
     let connection = Arc::new(Connection {
         writer: Mutex::new(stream),
         calls: Mutex::new(HashMap::new()),
@@ -497,7 +501,7 @@ fn serve(stream: UnixStream, endpoint: &Arc<Endpoint>, waiting: Unauthenticated)
     }
     lock(&endpoint.connections).remove(&id);
     endpoint.disconnected.notify_all();
-    log::debug!(target: "bruk::modules", "{} bruk_mcp.disconnected id={id}", endpoint.label);
+    log::info!(target: "bruk::mcp", "{} bruk_mcp.disconnected id={id}", endpoint.label);
 }
 
 /// One relay's connection.
@@ -602,6 +606,7 @@ impl Connection {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if !endpoint.tools.tools.iter().any(|known| known.name == tool) {
+            log::warn!(target: "bruk::mcp", "{} bruk_mcp.call tool=unknown ok=false ms=0 reason=unknown_tool", endpoint.label);
             return self.fail(id, -32602, &format!("Unknown tool: {tool}"));
         }
         let call = BrukToolCall {
@@ -617,6 +622,7 @@ impl Connection {
         // Counted until the call has answered, or seen that it was cancelled.
         let active = ActiveCall::new(endpoint);
         let connection = Arc::clone(self);
+        let label = &endpoint.label;
         let endpoint = Arc::clone(endpoint);
         let answer_to = id.clone();
         let id = id.clone();
@@ -626,14 +632,23 @@ impl Connection {
                 let cancel = cancel.clone();
                 move || cancel.cancel()
             });
-            log::debug!(
-                target: "bruk::modules",
-                "{} bruk_mcp.call tool={}",
-                endpoint.label,
-                call.tool
-            );
+            let started = Instant::now();
             let handler = Arc::clone(&endpoint.tools.handler);
             let answer = catch_unwind(AssertUnwindSafe(|| handler.call(&call, &cancel)));
+            let outcome = match &answer {
+                _ if cancel.is_cancelled() => "cancelled",
+                Ok(Ok(_)) => "completed",
+                Ok(Err(_)) => "handler_failed",
+                Err(_) => "panicked",
+            };
+            let ok = outcome == "completed";
+            let level = if ok {
+                log::Level::Info
+            } else {
+                log::Level::Warn
+            };
+            log::log!(target: "bruk::mcp", level, "{} bruk_mcp.call tool={} ok={ok} ms={} outcome={outcome}",
+                endpoint.label, call.tool, started.elapsed().as_millis());
             drop(closing);
             lock(&connection.calls).remove(&key);
             if cancel.is_cancelled() {
@@ -657,7 +672,7 @@ impl Connection {
             .name("bruk-mcp-call".to_owned())
             .spawn(run)
         {
-            log::warn!(target: "bruk::modules", "bruk_mcp.call_failed error={err}");
+            log::warn!(target: "bruk::mcp", "{label} bruk_mcp.call tool={tool} ok=false ms=0 reason=spawn_failed error={err}");
             lock(&self.calls).remove(&answer_to.to_string());
             self.fail(&answer_to, -32603, "Bruk couldn't run the tool");
         }

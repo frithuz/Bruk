@@ -284,6 +284,12 @@ impl AgentProvider for AntigravityAgent {
         let install = self.installer.status(ctx);
         let auth = if install.usable_version().is_some() {
             self.auth_status(ctx)
+                .inspect_err(|err| {
+                    ctx.log().warn(
+                        "sign-in",
+                        &format!("agent.status_failed agent=antigravity err={}", err.kind()),
+                    )
+                })
                 .unwrap_or_else(|err| AuthStatus::Unknown {
                     reason: format!("Bruk couldn't ask Antigravity whether it is signed in: {err}"),
                     methods: Vec::new(),
@@ -369,6 +375,10 @@ impl AgentProvider for AntigravityAgent {
         let home = GeminiHome::prepare(ctx, &cancel)?;
         let running = self.connect(ctx, &home, None, &cancel)?;
         running.connection.logout(&cancel)?;
+        ctx.log().info(
+            "sign-in",
+            "agent.sign_out agent=antigravity outcome=logged_out shared=true",
+        );
         self.proof.renew();
         home.lock(&cancel)?.forget_sign_in()?;
         Ok(AuthStatus::signed_out(sign_in::methods(

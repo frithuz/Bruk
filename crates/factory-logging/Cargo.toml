@@ -9,6 +9,7 @@ doctest = false
 
 [dependencies]
 env_logger.workspace = true
+factory-flags.workspace = true
 log.workspace = true
 
 [build-dependencies]

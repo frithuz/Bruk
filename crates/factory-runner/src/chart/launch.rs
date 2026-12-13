@@ -15,29 +15,33 @@ pub(super) fn spawn_with_control(
 ) -> (RunControlHandle, mpsc::Receiver<RunnerEvent>) {
     let worker = control.clone();
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let run_id = request.run_id.clone();
-        if let Err(message) = execute(request, launch, worker.clone(), &tx) {
-            // The error may contain provider, command or checkout text.
-            log::error!(target:"bruk::workflow",
-                "workflow.run.unavailable run_id={} reason=runner_error interrupted={}",
-                run_id.escape_debug(), worker.is_interrupted());
-            if !worker.is_interrupted() {
-                let _ = tx.send(RunnerEvent::RunFinished {
-                    workflow_started: false,
-                    status: RunExecutionState::Failed,
-                    total_duration_ms: 0,
-                    total_tokens: 0,
-                    total_cost_micros: 0,
-                    cost_is_estimate: false,
-                    estimated_cost_micros: 0,
-                    cost_unreported: false,
-                    summary: message.clone(),
-                    error: Some(message),
-                });
+    std::thread::Builder::new()
+        .name(format!("run-{}", request.run_id.escape_debug()))
+        .spawn(move || {
+            let run_id = request.run_id.clone();
+            let _run = factory_logging::Interval::run(&run_id);
+            if let Err(message) = execute(request, launch, worker.clone(), &tx) {
+                // The error may contain provider, command or checkout text.
+                log::error!(target: "bruk::workflow",
+                    "workflow.run.unavailable run_id={} reason=runner_error interrupted={}",
+                    run_id.escape_debug(), worker.is_interrupted());
+                if !worker.is_interrupted() {
+                    let _ = tx.send(RunnerEvent::RunFinished {
+                        workflow_started: false,
+                        status: RunExecutionState::Failed,
+                        total_duration_ms: 0,
+                        total_tokens: 0,
+                        total_cost_micros: 0,
+                        cost_is_estimate: false,
+                        estimated_cost_micros: 0,
+                        cost_unreported: false,
+                        summary: message.clone(),
+                        error: Some(message),
+                    });
+                }
             }
-        }
-    });
+        })
+        .expect("failed to start workflow runner");
     (control, rx)
 }
 

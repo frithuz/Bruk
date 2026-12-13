@@ -236,7 +236,7 @@ fn gate_output(
 /// What the run has changed so far, redacted: the files' diffs, and their summary for a gate's
 /// Inbox item.
 fn gate_diffs(env: &StepEnv<'_>) -> (Vec<DiffFileChange>, Vec<ReviewFileStat>) {
-    let mut diffs = env.diff_base.collect(&env.working_dir);
+    let mut diffs = env.diff_base.collect(&env.working_dir, &env.request.run_id);
     env.redactor.redact_diffs(&mut diffs);
     let summary = diffs
         .iter()

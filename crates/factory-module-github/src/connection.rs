@@ -6,7 +6,9 @@ use factory_module_api::{
     CancelToken, ModuleContext, ModuleError,
     issues::IssueProject,
     secret::SecretString,
-    services::{HttpError, HttpMethod, HttpRequest, HttpResponse, ProcessError, ProcessSpec},
+    services::{
+        HttpError, HttpMethod, HttpRequest, HttpResponse, LogLevel, ProcessError, ProcessSpec,
+    },
 };
 use serde_json::{Value, json};
 
@@ -359,7 +361,15 @@ fn run_gh(
     for var in GH_DEBUG_ENV_VARS {
         spec = spec.with_env_remove(var);
     }
-    let output = ctx.process().run(spec, cancel).map_err(|err| match err {
+    // Only fixed subcommands. The display name for "gh api" also contains a path.
+    let label = if command.starts_with("gh api ") {
+        "gh api"
+    } else {
+        command
+    };
+    let output = ctx.process().run(spec, cancel).inspect_err(|_| {
+        ctx.log().log(LogLevel::Warn, "issues", &format!("github.gh.failed command={label:?} exit=unavailable"));
+    }).map_err(|err| match err {
         ProcessError::Cancelled => ModuleError::Cancelled,
         ProcessError::NotFound { .. } => ModuleError::other(
             "GitHub CLI ('gh') was not found on PATH. Install it from https://cli.github.com and sign in with `gh auth login`.",
@@ -370,6 +380,14 @@ fn run_gh(
     if output.success() {
         Ok(output.stdout)
     } else {
+        ctx.log().log(
+            LogLevel::Warn,
+            "issues",
+            &format!(
+                "github.gh.failed command={label:?} exit={:?} signal={:?}",
+                output.status.code, output.status.signal
+            ),
+        );
         Err(classify_gh_failure(command, &output.stderr, &output.stdout))
     }
 }
@@ -486,10 +504,34 @@ fn rest(
     if let Some(body) = body {
         request = request.with_json(&body);
     }
-    let response = ctx.http().send(request, cancel)?;
+    // Dynamic path segments can include a label supplied by a workflow.
+    let route = match endpoint.split('/').collect::<Vec<_>>().as_slice() {
+        ["search", "issues"] => "search/issues",
+        ["repos", _, _, "issues", _, "comments"] => "issues/comments",
+        ["repos", _, _, "issues", _, "labels", ..] => "issues/labels",
+        ["repos", _, _, "issues", ..] => "issues",
+        ["repos", _, _, "pulls", ..] => "pulls",
+        _ => "other",
+    };
+    let response = ctx.http().send(request, cancel).inspect_err(|_| {
+        ctx.log().log(
+            LogLevel::Warn,
+            "issues",
+            &format!("github.request.failed method={method} endpoint={route} status=unavailable"),
+        );
+    })?;
     if response.is_success() {
         return Ok(response);
     }
+    let numeric_header = |key| {
+        response
+            .header(key)
+            .and_then(|s| s.parse::<u64>().ok())
+            .map_or_else(|| "-".to_owned(), |n| n.to_string())
+    };
+    ctx.log().log(LogLevel::Warn, "issues",
+        &format!("github.request.failed method={method} endpoint={route} status={} ratelimit_remaining={} reset={}",
+            response.status, numeric_header("x-ratelimit-remaining"), numeric_header("x-ratelimit-reset")));
     let message = response
         .json::<Value>()
         .ok()

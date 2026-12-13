@@ -53,6 +53,8 @@ objc2-app-kit = { workspace = true, features = [
 objc2-foundation = { workspace = true, features = ["NSData", "NSGeometry"] }
 
 [dev-dependencies]
+# Corrupt individual rows and tables to exercise failed startup reads.
+rusqlite.workspace = true
 # Exercise real gates and worktree cleanup in the store tests.
 factory-runner.workspace = true
 # Watching what waits for a repository's worktree lock, for the run cleanup's tests.

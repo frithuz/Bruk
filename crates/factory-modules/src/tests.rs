@@ -1576,6 +1576,14 @@ fn saving_settings_checks_values_and_keeps_other_keys() {
     assert_eq!(stored["installed"], "1.2");
     assert!(!stored.contains_key("unknown"));
 
+    let reset = crate::log::capture("bruk::modules", || {
+        f.host
+            .save_settings("fake", SettingsScope::Global, &Default::default())
+            .unwrap();
+    });
+    assert!(reset.contains(r#"fields=["model"]"#), "{reset}");
+    assert!(!reset.contains("installed"), "{reset}");
+
     assert!(matches!(
         f.host.save_settings(
             "fake",
@@ -1671,6 +1679,50 @@ fn saving_settings_checks_only_the_fields_that_changed() {
         )
         .unwrap();
     assert_eq!(saved()["thinking_level"], "xhigh");
+}
+
+#[test]
+fn session_diagnostics_link_permissions_and_failed_servers_without_their_payloads() {
+    let script: Arc<Script> = Arc::new(|turn| {
+        turn.callbacks.request_permission(
+            permission(ToolKind::Execute)
+                .with_tool_name("Bash")
+                .with_network_host("example.org")
+                .with_command("/usr/bin/curl -H 'Authorization: private-argument'"),
+        );
+        turn.callbacks.on_event(AgentEvent::McpServerStatus {
+            server_name: "files".to_owned(),
+            state: factory_module_api::agent::McpServerState::Failed,
+            message: Some("connection refused by https://private-url@example.org".into()),
+        });
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let f = host_with(FakeAgent::new("fake", AgentCapabilities::new(), script));
+    let run = |mode| {
+        let (session, _) = open(&f, request(&f, mode).with_chat_id("audit-chat"));
+        session
+            .prompt(PromptRequest::text("private-prompt"), &CancelToken::new())
+            .unwrap();
+        session.close();
+    };
+    for (mode, outcome) in [
+        (SandboxMode::WorkspaceWrite, "refused"),
+        (SandboxMode::FullAccess, "allowed_by_policy"),
+    ] {
+        let lines = crate::log::capture("bruk::modules", || run(mode));
+        assert!(lines.contains("session_key=") && lines.contains("session.opened session_id="));
+        assert!(lines.contains("chat_id=audit-chat"));
+        assert!(lines.contains(&format!("permission={outcome}")), "{lines}");
+        assert!(lines.contains("host=example.org program=curl"), "{lines}");
+        assert!(lines.contains("session.closed"));
+        assert!(
+            !lines.contains("private-") && !lines.contains(SECRET),
+            "{lines}"
+        );
+    }
+    let lines = crate::log::capture("bruk::mcp", || run(SandboxMode::FullAccess));
+    assert!(lines.contains("mcp.server.failed server=files message=connection_refused"));
+    assert!(!lines.contains("private-"));
 }
 
 #[test]

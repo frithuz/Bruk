@@ -1,8 +1,9 @@
 //! Git status, diffs, commit and apply actions for the chat Changes panel.
 
 use factory_chat::{
-    ChatGitStatus, ChatWorkspace, apply_chat_worktree_to_checkout, inspect_chat_git_status,
-    open_dir_in_terminal,
+    ChatGitStatus, ChatWorkspace,
+    chat_git::{apply_for_chat, git_failure_kind},
+    inspect_chat_git_status, open_dir_in_terminal,
 };
 use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
@@ -181,6 +182,9 @@ fn spawn_chat_git_read(chat_id: String, job: ChatGitReadJob) {
                                 chats.chat_git_status.insert(chat_id.clone(), status);
                             }
                             Err(err) => {
+                                if chats.chat_git_errors.get(&chat_id) != Some(&err) {
+                                    log::warn!(target: "bruk::chat", "chat.git.status_failed chat_id={chat_id} err={}", git_failure_kind(&err));
+                                }
                                 chats.chat_git_errors.insert(chat_id.clone(), err);
                             }
                         }
@@ -296,10 +300,12 @@ pub fn apply_active_chat_to_checkout() {
     let Some((chat_id, project_root, worktree_dir, default_branch, ssh_auth_sock)) = job else {
         return;
     };
+    let applying = chat_id.clone();
     run_in_background(
         "applying a chat's changes to the checkout",
         move || {
-            apply_chat_worktree_to_checkout(
+            apply_for_chat(
+                &applying,
                 &project_root,
                 &worktree_dir,
                 Some(&default_branch),
@@ -307,6 +313,9 @@ pub fn apply_active_chat_to_checkout() {
             )
         },
         move |result| {
+            if result.is_err() {
+                log::warn!(target: "bruk::chat", "chat.git.apply_failed chat_id={chat_id} stage=worker err=panic");
+            }
             let result = flatten_worker_result(result);
             batch(|| {
                 shell().update(|shell| {

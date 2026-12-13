@@ -247,6 +247,12 @@ pub struct IntakeDiff {
     /// Last known open records for this source and kind, including unverified items.
     pub total_open: usize,
     pub newly_queued: Vec<WorkKey>,
+    /// Per-listing decisions. Numbers are scoped to the requested source and kind.
+    /// Reasons here must never contain a tracker title, author, or filter value.
+    pub queued: Vec<u32>,
+    pub unmatched: Vec<(u32, &'static str)>,
+    pub dropped: Vec<u32>,
+    pub retained: Vec<(u32, &'static str)>,
     pub ready_count: usize,
     pub unmatched_count: usize,
 }
@@ -1401,22 +1407,38 @@ impl ProjectWorkQueue {
     /// Manual queueing can bypass the trust check and preserve an old
     /// assignment. Check the current snapshot and intake before an automatic start.
     pub fn automatic_start_allowed(&self, item: &WorkQueueItem) -> bool {
+        self.automatic_start_blocker(item).is_none()
+    }
+
+    /// Safe reason codes for automatic starts, including manually queued work.
+    pub fn automatic_start_blocker(&self, item: &WorkQueueItem) -> Option<&'static str> {
         let key = &item.work_key;
-        item.stage == WorkQueueStage::ReadyForAgents
-            && item.workflow_name != "Unassigned"
-            && self.verified_work.contains(key)
-            && item
-                .intake_id
-                .and_then(|id| self.intakes.get(id))
-                .is_some_and(|row| {
-                    row.enabled
-                        && !row.suspended
-                        && row.source_id == key.source_id
-                        && row.kind == key.kind
-                })
-            && self.snapshot(key).is_some_and(|issue| {
-                self.can_start_item(item) && self.author_failure(key, issue).is_none()
-            })
+        if item.stage != WorkQueueStage::ReadyForAgents {
+            return Some("not_ready");
+        }
+        if item.workflow_name == "Unassigned" {
+            return Some("unassigned");
+        }
+        if !self.verified_work.contains(key) {
+            return Some("not_verified");
+        }
+        let Some(row) = item.intake_id.and_then(|id| self.intakes.get(id)) else {
+            return Some("no_intake");
+        };
+        if !row.enabled || row.source_id != key.source_id || row.kind != key.kind {
+            return Some("inactive_intake");
+        }
+        if row.suspended {
+            return Some("suspended");
+        }
+        let Some(issue) = self.snapshot(key) else {
+            return Some("no_snapshot");
+        };
+        if !self.can_start_item(item) {
+            return Some("closed");
+        }
+        self.author_failure(key, issue)
+            .map(|_| "author_not_trusted")
     }
 
     /// Include work outside discovery windows, even completed items that may reopen.
@@ -1587,6 +1609,10 @@ impl ProjectWorkQueue {
             return IntakeDiff {
                 total_open: 0,
                 newly_queued: Vec::new(),
+                queued: Vec::new(),
+                unmatched: Vec::new(),
+                dropped: Vec::new(),
+                retained: Vec::new(),
                 ready_count: 0,
                 unmatched_count: 0,
             };
@@ -1714,7 +1740,14 @@ impl ProjectWorkQueue {
         }
         let filters = self.intakes.common_filters(scope.source_id, scope.kind);
         let mut newly_queued = Vec::new();
+        let mut queued = Vec::new();
+        let mut unmatched = Vec::new();
+        let mut dropped = Vec::new();
+        let mut retained = Vec::new();
         for key in closed_keys {
+            let was_ready = self
+                .work_item(&key)
+                .is_some_and(|item| item.stage == WorkQueueStage::ReadyForAgents);
             let issue = &self.issue_snapshots[&key];
             let winner = self.assignment(&key, issue, matches);
             let allowed = !busy.contains(&key) && self.author_failure(&key, issue).is_none();
@@ -1739,7 +1772,7 @@ impl ProjectWorkQueue {
                     WorkQueueStage::Done | WorkQueueStage::WorkedOn => {
                         assignment.apply(item);
                         item.return_to_ready();
-                        newly_queued.push(key);
+                        newly_queued.push(key.clone());
                     }
                     WorkQueueStage::ReadyForAgents
                         if !item.matched_rule.starts_with("manual override") =>
@@ -1748,6 +1781,23 @@ impl ProjectWorkQueue {
                     }
                     _ => {}
                 }
+            }
+            if self
+                .work_item(&key)
+                .is_some_and(|item| item.stage == WorkQueueStage::ReadyForAgents)
+            {
+                queued.push(key.number);
+            } else if was_ready {
+                dropped.push(key.number);
+            } else {
+                let reason = if busy.contains(&key) {
+                    "run_active"
+                } else if !allowed {
+                    "author_not_trusted"
+                } else {
+                    "closed"
+                };
+                retained.push((key.number, reason));
             }
         }
 
@@ -1789,15 +1839,22 @@ impl ProjectWorkQueue {
                 self.items[existing_idx].label = primary_badge.clone();
 
                 if stage == WorkQueueStage::WorkedOn && self.hand_off_open_work(existing_idx) {
+                    queued.push(issue.number);
                     newly_queued.push(work_key);
                     continue;
                 }
-                if stage != WorkQueueStage::ReadyForAgents || is_manual {
+                if stage != WorkQueueStage::ReadyForAgents {
+                    retained.push((issue.number, stage.label()));
+                    continue;
+                }
+                if is_manual {
+                    queued.push(issue.number);
                     continue;
                 }
                 if failure.is_none()
                     && let Some(matched) = assignment.take()
                 {
+                    queued.push(issue.number);
                     matched.apply(&mut self.items[existing_idx]);
                     continue;
                 }
@@ -1806,6 +1863,7 @@ impl ProjectWorkQueue {
 
             // Issue is not in `self.items` yet.
             if self.skipped_work.contains(&work_key) {
+                unmatched.push((issue.number, "skipped"));
                 self.unmatched_details
                     .insert(work_key.clone(), (description, issue.url.clone()));
                 next_unmatched.push(UnmatchedIssue {
@@ -1821,9 +1879,16 @@ impl ProjectWorkQueue {
             let (Some(assignment), None) = (assignment, &failure) else {
                 self.unmatched_details
                     .insert(work_key.clone(), (description, issue.url.clone()));
-                let reason = failure
-                    .or_else(|| self.filter_failure(&work_key, issue, &filters, matches))
-                    .unwrap_or_else(|| "No matching intake".into());
+                let (reason, code) = if let Some(reason) = failure {
+                    (reason, "author_not_trusted")
+                } else if let Some(reason) =
+                    self.filter_failure(&work_key, issue, &filters, matches)
+                {
+                    (reason, "filter_mismatch")
+                } else {
+                    ("No matching intake".to_owned(), "no_matching_intake")
+                };
+                unmatched.push((issue.number, code));
                 next_unmatched.push(UnmatchedIssue {
                     work_key,
                     key: issue.key.clone(),
@@ -1853,6 +1918,7 @@ impl ProjectWorkQueue {
                 issue_url: issue.url.clone(),
                 completed_at: None,
             });
+            queued.push(issue.number);
             newly_queued.push(work_key);
         }
 
@@ -1866,6 +1932,10 @@ impl ProjectWorkQueue {
                 .filter(|(key, _)| scope.contains(key) && !self.closed_work.contains_key(*key))
                 .count(),
             newly_queued,
+            queued,
+            unmatched,
+            dropped,
+            retained,
             ready_count: self
                 .items
                 .iter()
@@ -2405,7 +2475,16 @@ impl ProjectWorkQueue {
             .ok_or(WorkQueueError::IssueNotFound(key.number))?;
 
         let unmatched = self.unmatched_issues.remove(idx);
-        self.skipped_work.remove(key);
+        let reason = if self.skipped_work.remove(key) {
+            "skipped"
+        } else if self.manual_start_warning(key).is_some() {
+            "author_not_trusted"
+        } else {
+            "no_matching_intake"
+        };
+        log::info!(target: "bruk::work_queue",
+            "work_queue.unmatched.queued_by_hand project={:?} source={} kind={} issue={} reason={reason}",
+            self.project_name, key.source_id.as_str().escape_debug(), key.kind.as_str(), key.number);
         self.manually_queued_work.insert(key.clone());
         let synthetic_issue = self
             .issue_snapshots
@@ -3756,6 +3835,11 @@ mod tests {
 
         let diff = queue.apply_issues("acme/my-app", &issues);
         assert_eq!(diff.newly_queued, [1, 2].map(sample_issue));
+        assert_eq!(diff.queued, [1, 2]);
+        assert_eq!(
+            diff.unmatched,
+            [3, 4, 5, 6].map(|number| (number, "author_not_trusted"))
+        );
         let unmatched: Vec<(u32, &str)> = queue
             .unmatched_issues
             .iter()

@@ -240,7 +240,17 @@ pub fn classify_linked_error(
         Some(AgentError::AuthRequired { message }) => {
             // Without the record, the next start links the same file and fails again: say what
             // to do all the same.
-            let _ = record_dead_user_login(codex_home, user_auth_file);
+            match record_dead_user_login(codex_home, user_auth_file) {
+                Ok(true) => {
+                    log::info!(target: "bruk::modules", "codex.login.mark_dead marked=true")
+                }
+                Ok(false) => {
+                    log::warn!(target: "bruk::modules", "codex.login.mark_dead_failed err=unreadable")
+                }
+                Err(err) => {
+                    log::warn!(target: "bruk::modules", "codex.login.mark_dead_failed err={:?}", err.kind())
+                }
+            }
             Some(AgentError::AuthRequired {
                 message: format!(
                     "{} Codex said: {message}",
@@ -448,6 +458,7 @@ pub fn link_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<P
     if !user_auth_file.is_file() {
         if current.is_user_login() {
             fs::remove_file(codex_home.join(AUTH_FILE))?;
+            log::info!(target: "bruk::modules", "codex.login.unlinked reason=missing");
         }
         return Ok(PrivateLogin::None);
     }
@@ -459,6 +470,7 @@ pub fn link_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<P
         // codex-acp's logout removes the link; one it left behind goes too.
         if matches!(current, PrivateLogin::Linked { .. }) {
             fs::remove_file(codex_home.join(AUTH_FILE))?;
+            log::info!(target: "bruk::modules", "codex.login.unlinked reason=dead");
         }
         return Ok(PrivateLogin::None);
     }
@@ -513,6 +525,7 @@ fn replace_with_link(codex_home: &Path, user_auth_file: &Path) -> io::Result<Pri
         let _ = fs::remove_file(&staged);
         return Err(err);
     }
+    log::info!(target: "bruk::modules", "codex.login.linked");
     Ok(PrivateLogin::Linked {
         target: user_auth_file.to_owned(),
     })
@@ -556,6 +569,7 @@ pub fn unlink_user_login(codex_home: &Path, user_auth_file: Option<&Path>) -> io
     }
     fs::write(codex_home.join(UNLINKED_MARKER), b"")?;
     fs::remove_file(codex_home.join(AUTH_FILE))?;
+    log::info!(target: "bruk::modules", "codex.login.unlinked reason=user");
     Ok(true)
 }
 

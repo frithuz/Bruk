@@ -17,6 +17,7 @@ doc = false
 
 [dependencies]
 factory-config.workspace = true
+factory-logging.workspace = true
 factory-module-api.workspace = true
 factory-modules.workspace = true
 factory-runner-api.workspace = true

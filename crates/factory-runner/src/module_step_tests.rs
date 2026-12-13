@@ -534,7 +534,7 @@ fn system_logs_identify_a_module_failure_without_copying_the_transcript() {
             && line.contains("run_id=run-log-test invoke_id=notify code=invalid_input")
     }));
     assert!(logs.iter().any(|(level, line)| {
-        *level == log::Level::Debug
+        *level == log::Level::Info
             && line.contains("workflow.step.shell_finished run_id=run-log-test")
             && line.contains("invoke_id=prepare")
     }));

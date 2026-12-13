@@ -51,14 +51,14 @@ impl CostLedger {
     pub(crate) fn total(&self, ctx: &ModuleContext, session_id: &str) -> Option<u64> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let path = Self::path(ctx).ok()?;
-        read(&path).get(session_id).map(|entry| entry.micros)
+        read(ctx, &path).get(session_id).map(|entry| entry.micros)
     }
 
     /// Notes `session_id`'s total.
     pub(crate) fn record(&self, ctx: &ModuleContext, session_id: &str, micros: u64) {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let saved = Self::path(ctx).and_then(|path| {
-            let mut entries = read(&path);
+            let mut entries = read(ctx, &path);
             if entries.get(session_id).map(|entry| entry.micros) == Some(micros) {
                 return Ok(());
             }
@@ -91,34 +91,55 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-fn read(path: &std::path::Path) -> BTreeMap<String, Entry> {
-    let Some(value) = fs::read(path)
+fn read(ctx: &ModuleContext, path: &std::path::Path) -> BTreeMap<String, Entry> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                ctx.log().warn(
+                    "session",
+                    &format!("claude.cost_ledger.read_failed err={:?}", err.kind()),
+                );
+            }
+            return BTreeMap::new();
+        }
+    };
+    let value = serde_json::from_slice::<Value>(&bytes);
+    let Some(sessions) = value
+        .as_ref()
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|doc| doc.get("sessions"))
+        .and_then(Value::as_object)
     else {
+        ctx.log()
+            .warn("session", "claude.cost_ledger.read_failed err=invalid_data");
         return BTreeMap::new();
     };
-    value
-        .get("sessions")
-        .and_then(Value::as_object)
-        .map(|sessions| {
-            sessions
-                .iter()
-                .filter_map(|(id, entry)| {
-                    Some((
-                        id.clone(),
-                        Entry {
-                            micros: entry.get("micros")?.as_u64()?,
-                            updated_unix: entry
-                                .get("updated_unix")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                        },
-                    ))
-                })
-                .collect()
+    let entries: BTreeMap<_, _> = sessions
+        .iter()
+        .filter_map(|(id, entry)| {
+            Some((
+                id.clone(),
+                Entry {
+                    micros: entry.get("micros")?.as_u64()?,
+                    updated_unix: entry
+                        .get("updated_unix")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                },
+            ))
         })
-        .unwrap_or_default()
+        .collect();
+    if sessions.len() != entries.len() {
+        ctx.log().warn(
+            "session",
+            &format!(
+                "claude.cost_ledger.invalid_entries skipped={}",
+                sessions.len() - entries.len()
+            ),
+        );
+    }
+    entries
 }
 
 fn prune(entries: &mut BTreeMap<String, Entry>) {
@@ -185,8 +206,15 @@ mod tests {
             },
         );
         fs::write(&path, render(&entries)).unwrap();
-        assert_eq!(read(&path), entries);
-        fs::write(&path, "not json").unwrap();
-        assert!(read(&path).is_empty());
+        let host = factory_module_api::testing::TestHost::new(
+            factory_module_api::ModuleId::from_static("bruk.claude"),
+            dir.path(),
+        );
+        assert_eq!(read(&host.context(), &path), entries);
+        assert!(!host.log().contains("read_failed"));
+        fs::write(&path, "private content").unwrap();
+        assert!(read(&host.context(), &path).is_empty());
+        assert!(host.log().contains("claude.cost_ledger.read_failed"));
+        assert!(!host.log().contains("private content"));
     }
 }

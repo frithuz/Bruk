@@ -255,6 +255,11 @@ impl SubagentLauncher for ChildLauncher {
         }
         let mut mcp = spec.mcp.clone();
         for failure in unreachable_mcp_servers(&self.agent, &mcp) {
+            log::warn!(
+                target: "bruk::mcp",
+                "child={} mcp.server.left_out server={} reason=unsupported_transport",
+                child.id, failure.server
+            );
             self.notice(
                 child,
                 format!(
@@ -373,7 +378,7 @@ fn chat_children(
     )
     .with_wait_limit(settings.wait_limit);
     log::info!(
-        "chat.turn.subagents chat_id={} subagents={} at_once={limit}",
+        target: "bruk::chat", "chat.turn.subagents chat_id={} subagents={} at_once={limit}",
         request.session_id,
         bundle.subagents.len()
     );
@@ -438,11 +443,10 @@ pub(crate) fn session_environment(
 /// first turn asks the login shell, which can take a moment, and later ones take its answer.
 fn turn_command_path(request: &ChatTurnRequest) -> ResolvedCommandPath {
     let resolved = request.command_path.resolve();
-    if let Some(problem) = &resolved.problem {
+    if resolved.problem.is_some() {
         log::warn!(
-            "chat.turn.login_shell_path_unread chat_id={} error={:?}",
+            target: "bruk::chat", "chat.turn.login_shell_path_unread chat_id={} fallback=bruk",
             request.session_id,
-            problem.to_string(),
         );
     }
     resolved
@@ -732,6 +736,7 @@ impl ChildChatLog {
 
 /// Turns a session's events, already redacted by the host, into the chat's events.
 struct TurnTranscript<'a> {
+    chat_id: &'a str,
     tx: &'a mpsc::Sender<ChatEvent>,
     redactor: &'a SecretRedactor,
     /// The servers the turn's session gets.
@@ -759,12 +764,14 @@ struct TurnTranscript<'a> {
 
 impl<'a> TurnTranscript<'a> {
     fn new(
+        chat_id: &'a str,
         tx: &'a mpsc::Sender<ChatEvent>,
         redactor: &'a SecretRedactor,
         mcp: ResolvedMcpSet,
         model: Option<String>,
     ) -> Self {
         Self {
+            chat_id,
             tx,
             redactor,
             mcp,
@@ -1176,14 +1183,14 @@ fn steer_running_turn(
     while let Some(message) = messages.next() {
         match session.steer(&message) {
             Ok(()) => {
-                log::info!("chat.turn.steered chars={}", message.chars().count());
+                log::info!(target: "bruk::chat", "chat.turn.steered chat_id={} chars={}", transcript.chat_id, message.chars().count());
                 transcript.close_blocks();
                 transcript.send(ChatEvent::Steered {
                     text: transcript.redactor.redact(&message),
                 });
             }
-            Err(err) => {
-                log::info!("chat.turn.message_queued reason={err}");
+            Err(_) => {
+                log::info!(target: "bruk::chat", "chat.turn.message_queued chat_id={} reason=steering_rejected", transcript.chat_id);
                 let mut rest = vec![message];
                 rest.extend(messages);
                 control.requeue_messages(rest);
@@ -1207,8 +1214,8 @@ fn report_settings_change(
     };
     if !change.truncated.is_empty() {
         log::warn!(
-            "chat.turn.settings_scan_limited folders={:?}",
-            change.truncated
+            target: "bruk::chat", "chat.turn.settings_scan_limited chat_id={} folder_count={}",
+            transcript.chat_id, change.truncated.len()
         );
     }
     transcript.close_blocks();
@@ -1219,7 +1226,7 @@ fn report_settings_change(
         )),
     });
     if change.requires_review() {
-        log::info!("chat.turn.settings_changed files={}", change.files.len());
+        log::info!(target: "bruk::chat", "chat.turn.settings_changed chat_id={} files={}", transcript.chat_id, change.files.len());
         transcript.send(ChatEvent::AgentSettingsChanged(change));
     }
 }
@@ -1233,6 +1240,7 @@ pub(crate) fn run_module_turn(
     tx: &mpsc::Sender<ChatEvent>,
 ) -> TurnResult {
     let provider = &request.provider;
+    let chat_id = &request.session_id;
     let label = provider.label();
     // The host is taken now, waiting while Bruk's agents start, so a message sent at launch
     // runs once they're ready.
@@ -1280,12 +1288,18 @@ pub(crate) fn run_module_turn(
             text: redactor.redact(&notice),
         });
     }
-    let mut transcript =
-        TurnTranscript::new(tx, &redactor, bundle.mcp.clone(), bundle.model.clone());
+    let mut transcript = TurnTranscript::new(
+        chat_id,
+        tx,
+        &redactor,
+        bundle.mcp.clone(),
+        bundle.model.clone(),
+    );
     // Servers the agent can't reach over their transport (Codex and SSE) are the chat's
     // problems now, and stay out of its session so they don't hold up the others.
     for failure in unreachable_mcp_servers(&agent.descriptor, &transcript.mcp) {
         let server = failure.server.clone();
+        log::warn!(target: "bruk::mcp", "chat_id={chat_id} mcp.server.left_out server={server} reason=unsupported_transport");
         transcript.mcp_failure(failure.server, failure.reason, false);
         transcript.mcp.leave_out(&[server]);
     }
@@ -1295,6 +1309,7 @@ pub(crate) fn run_module_turn(
 
     let mut resume = request.resumable_session_id();
     if resume.is_some() && !capabilities.supports_session_load {
+        log::info!(target: "bruk::chat", "chat.turn.resume_skipped chat_id={chat_id} reason=unsupported");
         let _ = tx.send(ChatEvent::Notice {
             text: format!("{label} can't reopen a conversation, so this message starts a new one."),
         });
@@ -1315,6 +1330,7 @@ pub(crate) fn run_module_turn(
     ))
     .with_redactor(Arc::clone(&redactor))
     .with_project_id(request.project_id)
+    .with_chat_id(chat_id)
     .with_replay_history(false)
     .with_network_policy(request.sandbox_network.clone())
     .with_tool_policy(ToolPolicy::from(&bundle.tools))
@@ -1379,7 +1395,7 @@ pub(crate) fn run_module_turn(
         let _ = events.send(Signal::Event(event));
     });
     log::info!(
-        "chat.turn.agent_module provider={} module={} sandbox={:?} resume={} mcp={} attachments={} subagents={}",
+        target: "bruk::chat", "chat.turn.agent_module chat_id={chat_id} provider={} module={} sandbox={:?} resume={} mcp={} attachments={} subagents={}",
         provider.as_str(),
         agent.module_id,
         request.sandbox,
@@ -1423,7 +1439,7 @@ pub(crate) fn run_module_turn(
             // The agent is signed out: the chat freezes until it is signed in (BRUK-117).
             if let HostError::Agent(AgentError::AuthRequired { .. }) = &err {
                 log::info!(
-                    "chat.turn.signed_out provider={} opening=true",
+                    target: "bruk::chat", "chat.turn.signed_out chat_id={chat_id} provider={} opening=true",
                     provider.as_str()
                 );
                 let _ = tx.send(ChatEvent::AgentSignedOut);
@@ -1433,7 +1449,7 @@ pub(crate) fn run_module_turn(
             if let HostError::Agent(AgentError::Timeout { after_secs }) = &err {
                 let text = format!("{}.", open_timed_out_message(&label, *after_secs));
                 log::warn!(
-                    "chat.turn.open_timed_out provider={} after_secs={after_secs:?}",
+                    target: "bruk::chat", "chat.turn.open_timed_out chat_id={chat_id} provider={} after_secs={after_secs:?}",
                     provider.as_str()
                 );
                 let _ = tx.send(ChatEvent::OpenTimedOut { text });
@@ -1535,7 +1551,7 @@ pub(crate) fn run_module_turn(
         // chat's own turn, which can't go on either, as Stop would end them.
         if signed_out_since.is_none() && signed_out_child().is_some() {
             log::info!(
-                "chat.turn.subagent_signed_out provider={}",
+                target: "bruk::chat", "chat.turn.subagent_signed_out chat_id={chat_id} provider={}",
                 provider.as_str()
             );
             close_children();
@@ -1555,8 +1571,8 @@ pub(crate) fn run_module_turn(
             if !transcript.mcp_blocking.is_empty() && !cancelled_for_mcp {
                 // A server the chat needs didn't start: end the turn rather than work without it.
                 cancelled_for_mcp = true;
-                if let Err(err) = session.cancel() {
-                    log::warn!("chat.turn.agent_cancel_failed error={err}");
+                if session.cancel().is_err() {
+                    log::warn!(target: "bruk::chat", "chat.turn.agent_cancel_failed chat_id={chat_id} reason=mcp_cancel");
                 }
             }
             if steering_open {
@@ -1567,11 +1583,15 @@ pub(crate) fn run_module_turn(
         // Waits for whatever comes next, for as long as it takes, until the turn is being ended:
         // then a turn that doesn't come back within Stop's grace and the wait after it is given up
         // on.
-        let give_up_at = [stop_sent, quiet_since, signed_out_since]
-            .into_iter()
-            .flatten()
-            .min()
-            .map(|since| since + stop_grace + stop_give_up);
+        let ending = [
+            (stop_sent, "stop"),
+            (quiet_since, "quiet"),
+            (signed_out_since, "signed_out"),
+        ]
+        .into_iter()
+        .filter_map(|(since, reason)| since.map(|since| (since, reason)))
+        .min_by_key(|&(since, _)| since);
+        let give_up_at = ending.map(|(since, _)| since + stop_grace + stop_give_up);
         let signal = match give_up_at {
             None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             Some(at) => match at.checked_duration_since(Instant::now()) {
@@ -1589,6 +1609,9 @@ pub(crate) fn run_module_turn(
                 transcript.hear(signal);
             }
             Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some((since, reason)) = ending {
+                    log::warn!(target: "bruk::chat", "chat.turn.gave_up chat_id={chat_id} reason={reason} waited_ms={}", since.elapsed().as_millis());
+                }
                 break None;
             }
         }
@@ -1653,6 +1676,9 @@ pub(crate) fn run_module_turn(
             (outcome.usage, failure)
         }
         Some(Err(err)) => {
+            if !stopped && let HostError::Agent(error) = &err.error {
+                log::warn!(target: "bruk::chat", "chat.turn.agent_failed chat_id={chat_id} err={}", error.kind());
+            }
             if let HostError::Agent(AgentError::McpServerFailed {
                 server_name,
                 message,
@@ -1668,7 +1694,7 @@ pub(crate) fn run_module_turn(
             // The agent is signed out: the chat freezes until it is signed in (BRUK-117).
             if !stopped && let HostError::Agent(AgentError::AuthRequired { .. }) = &err.error {
                 log::info!(
-                    "chat.turn.signed_out provider={} opening=false",
+                    target: "bruk::chat", "chat.turn.signed_out chat_id={chat_id} provider={} opening=false",
                     provider.as_str()
                 );
                 own_signed_out = true;
@@ -1697,7 +1723,7 @@ pub(crate) fn run_module_turn(
     let child_signed_out = child_signed_out.filter(|_| !own_signed_out);
     if child_signed_out.is_some() {
         log::info!(
-            "chat.turn.signed_out provider={} opening=false by_subagent=true",
+            target: "bruk::chat", "chat.turn.signed_out chat_id={chat_id} provider={} opening=false by_subagent=true",
             provider.as_str()
         );
         transcript.send(ChatEvent::AgentSignedOut);
@@ -1738,7 +1764,7 @@ pub(crate) fn run_module_turn(
         sum.saturating_add(usage.cost_micros.unwrap_or(0))
     });
     log::info!(
-        "chat.turn.agent_module_finished provider={} stopped={stopped} went_quiet_ms={:?} quiet_subagents={} subagent_signed_out={} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={} after_turn_cost_micros={}",
+        target: "bruk::chat", "chat.turn.agent_module_finished chat_id={chat_id} provider={} stopped={stopped} went_quiet_ms={:?} quiet_subagents={} subagent_signed_out={} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={} after_turn_cost_micros={}",
         provider.as_str(),
         went_quiet.map(|quiet| quiet.as_millis()),
         quiet_subagents.len(),

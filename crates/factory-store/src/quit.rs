@@ -99,6 +99,8 @@ pub(crate) fn stop_runs(why: Interruption) -> usize {
             }
             !ours
         });
+    } else {
+        log::error!(target: "bruk::workflow", "workflow.stop_runs_skipped reason={why:?} err=lock_poisoned");
     }
     if runs.is_empty() {
         return 0;
@@ -142,6 +144,7 @@ pub(crate) fn stop_runs(why: Interruption) -> usize {
         );
     }
     let Ok(db) = db.lock() else {
+        log::error!(target: "bruk::storage", "db.save_interrupted_runs_skipped reason={why:?} count={} err=lock_poisoned", ended.len());
         return 0;
     };
     ended
@@ -152,8 +155,8 @@ pub(crate) fn stop_runs(why: Interruption) -> usize {
                 Err(err) => {
                     log::error!(
                         target: "bruk::storage",
-                        "db.save_workflow_run_failed run_id={} err={err}",
-                        record.id
+                        "db.save_workflow_run_failed run_id={} err={}",
+                        record.id, err.diagnostic()
                     );
                     false
                 }

@@ -1400,6 +1400,7 @@ dependencies = [
  "factory-module-api",
  "flate2",
  "futures",
+ "log",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1453,6 +1454,7 @@ dependencies = [
  "factory-acp",
  "factory-config",
  "factory-github",
+ "factory-logging",
  "factory-module-api",
  "factory-modules",
  "factory-secrets",
@@ -1559,6 +1561,7 @@ version = "0.0.0"
 dependencies = [
  "cc",
  "env_logger",
+ "factory-flags",
  "log",
 ]
 
@@ -1650,6 +1653,7 @@ dependencies = [
  "dirs",
  "factory-acp",
  "factory-config",
+ "factory-logging",
  "factory-module-antigravity",
  "factory-module-api",
  "factory-module-claude",
@@ -1700,6 +1704,7 @@ version = "0.0.0"
 dependencies = [
  "factory-acp",
  "factory-config",
+ "factory-logging",
  "factory-module-api",
  "factory-modules",
  "factory-runner-api",
@@ -1810,6 +1815,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "rusqlite",
  "secrecy",
  "serde_json",
  "tempfile",
@@ -1825,6 +1831,7 @@ dependencies = [
  "dirs",
  "factory-module-api",
  "libc",
+ "log",
  "serde",
  "serde_json",
  "tempfile",

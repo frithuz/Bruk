@@ -1114,11 +1114,16 @@ fn prepare_checkout_once(
     }
     if !is_pr && (!request.use_isolated_worktrees || !is_git_repo_with_head(&request.project_root))
     {
+        if request.use_isolated_worktrees {
+            log::warn!(target: "bruk::workflow",
+                "workflow.worktree.skipped run_id={} reason=no_usable_head",
+                request.run_id.escape_debug());
+        }
         return Ok(PreparedCheckout {
             working_dir: request.project_root.clone(),
             branch_name: request.default_branch.clone(),
             is_isolated_worktree: false,
-            diff_base: RunDiffBase::capture(&request.project_root, scratch_index),
+            diff_base: RunDiffBase::capture(&request.project_root, scratch_index, &request.run_id),
         });
     }
 
@@ -1161,7 +1166,7 @@ fn prepare_checkout_once(
                     snapshot: None,
                     scratch_index,
                 },
-                None => RunDiffBase::capture(&worktree_dir, scratch_index),
+                None => RunDiffBase::capture(&worktree_dir, scratch_index, &request.run_id),
             };
             Ok(PreparedCheckout {
                 working_dir: worktree_dir,
@@ -2702,7 +2707,26 @@ mod tests {
             Arc::clone(&issues),
             Arc::clone(&other),
         );
-        let events = run_to_end(req);
+        req.run_id = "issue-log-test".into();
+        let mut events = Vec::new();
+        let records = crate::chart::tests::capture_logs(|| events = run_to_end(req));
+        for event in [
+            "workflow.step.issue_target run_id=issue-log-test step_index=0 project_id=1 source=marketing kind=issue number=7 provider=tracker",
+            "issue.write source=tracker kind=issue number=7 op=comment ok=true",
+            "issue.write source=tracker kind=issue number=7 op=labels ok=false err=provider",
+            "issue.write source=tracker kind=issue number=7 op=status ok=true",
+            "workflow.step.failed run_id=issue-log-test step_index=2",
+        ] {
+            assert!(
+                records.iter().any(|(_, text)| text.contains(event)),
+                "missing {event}"
+            );
+        }
+        assert!(
+            records
+                .iter()
+                .all(|(_, text)| !text.contains("'triage' not found"))
+        );
         assert!(other.calls.lock().unwrap().is_empty());
         assert_eq!(
             *issues.calls.lock().unwrap(),
@@ -4042,7 +4066,7 @@ states:
         git_ok(&repo, &["commit", "--quiet", "-m", "old"]);
         let scratch = temp.path().join(RUN_DIFF_INDEX_FILE);
 
-        let base = RunDiffBase::capture(&repo, scratch.clone());
+        let base = RunDiffBase::capture(&repo, scratch.clone(), "test");
         let head = git_ok(&repo, &["rev-parse", "HEAD"]);
         assert_eq!(base.commit.as_deref(), Some(head.as_str()));
         assert_eq!(base.snapshot, None, "a clean checkout needs no snapshot");
@@ -4059,7 +4083,7 @@ states:
         fs::create_dir_all(repo.join("target")).unwrap();
         fs::write(repo.join("target/out.txt"), "built\n").unwrap();
 
-        let diffs = base.collect(&repo);
+        let diffs = base.collect(&repo, "test");
         assert_eq!(
             diff_paths(&diffs),
             ["old.txt", "src/new.rs", "staged.txt", "status.txt"]
@@ -4096,11 +4120,11 @@ states:
         let status_before = git_ok(&repo, &["status", "--porcelain"]);
         let scratch = temp.path().join(RUN_DIFF_INDEX_FILE);
 
-        let base = RunDiffBase::capture(&repo, scratch.clone());
+        let base = RunDiffBase::capture(&repo, scratch.clone(), "test");
         assert!(base.snapshot.is_some());
         assert_eq!(git_ok(&repo, &["status", "--porcelain"]), status_before);
         assert_eq!(
-            base.collect(&repo),
+            base.collect(&repo, "test"),
             Vec::new(),
             "the run hasn't changed anything"
         );
@@ -4112,7 +4136,7 @@ states:
         fs::remove_file(repo.join("scratch.txt")).unwrap();
         fs::write(repo.join("added.txt"), "added\n").unwrap();
 
-        let diffs = base.collect(&repo);
+        let diffs = base.collect(&repo, "test");
         assert_eq!(
             diff_paths(&diffs),
             ["added.txt", "notes.txt", "scratch.txt", "todo.txt"]

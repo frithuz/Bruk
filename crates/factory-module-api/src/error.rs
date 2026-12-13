@@ -55,6 +55,24 @@ pub enum ModuleError {
 }
 
 impl ModuleError {
+    /// A diagnostic category that excludes arbitrary messages, request URLs and process output.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            _ if self.is_cancelled() => "cancelled",
+            Self::Denied { .. } => "denied",
+            Self::InvalidInput { .. } => "invalid_input",
+            Self::InvalidManifest { .. } => "invalid_manifest",
+            Self::NotFound { .. } => "not_found",
+            Self::Unsupported { .. } => "unsupported",
+            Self::Cancelled => "cancelled",
+            Self::Process { .. } => "process",
+            Self::Storage { .. } => "storage",
+            Self::Http { .. } => "http",
+            Self::Agent { error } => error.kind(),
+            Self::Other { .. } => "module",
+        }
+    }
+
     pub fn denied(reason: impl Into<String>) -> Self {
         Self::Denied {
             reason: reason.into(),

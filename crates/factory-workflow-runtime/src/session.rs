@@ -80,14 +80,19 @@ impl Session {
             .filter(|_| self.execution.status() == Status::Error)
     }
 
+    /// Whether failing this pending operation could make Retry Step available.
+    /// A later handler can still recover or replace the failure.
+    pub fn can_retry_failure(&self, id: &WorkId) -> Result<bool, String> {
+        Ok(self.retry.is_none() && eligible(&self.execution, id)?)
+    }
+
     pub fn apply(&mut self, event: Event) -> Result<Vec<Value>, String> {
         let id = match &event {
             Event::Completed(id, _) | Event::Failed(id, _) => Some(id),
             _ => None,
         };
         let point = if let Some(id) = id
-            && self.retry.is_none()
-            && eligible(&self.execution, id)?
+            && self.can_retry_failure(id)?
         {
             Some(RetryPoint {
                 id: id.clone(),
@@ -130,6 +135,13 @@ impl Session {
                 }
                 return Ok(());
             };
+            // Explicit failure states settle here, without dispatching a worker or UI row.
+            log::info!(target: "bruk::workflow",
+                "workflow.step.start {} step_index=- step={} kind=bruk.fail lane=-",
+                job.id.log_fields(), job.invoke_id.escape_debug());
+            log::warn!(target: "bruk::workflow",
+                "workflow.step.failed {} step_index=- step={} retryable=false err=explicit",
+                job.id.log_fields(), job.invoke_id.escape_debug());
             let failure = Event::Failed(
                 job.id.clone(),
                 json!({"message":job.input["message"],"code":"explicit"}),

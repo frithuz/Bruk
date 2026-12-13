@@ -85,10 +85,17 @@ impl HostSecretsService {
         lock(&self.redacted).insert(name.to_owned(), lease);
     }
 
-    fn failed(&self, doing: &str, name: &str, err: impl std::fmt::Display) -> ModuleError {
+    fn failed(&self, doing: &str, name: &str, err: factory_secrets::SecretError) -> ModuleError {
+        use factory_secrets::SecretError;
+        let kind = match err {
+            SecretError::Locked => "locked",
+            SecretError::Unavailable(_) => "unavailable",
+            SecretError::Platform(_) => "platform",
+            SecretError::InvalidUtf8 => "invalid_utf8",
+        };
         log::warn!(
             target: "bruk::modules",
-            "module={} secret={name} {doing}_failed error={err}",
+            "module={} secret={name} {doing}_failed kind={kind}",
             self.module_id
         );
         ModuleError::other(format!(
@@ -125,6 +132,7 @@ impl SecretsService for HostSecretsService {
                 &label,
                 &secrecy::SecretString::from(value.expose().to_owned()),
             )
+            .inspect(|_| log::info!(target: "bruk::secrets", "module_secret.kept module={} name={name}", self.module_id))
             .map_err(|err| self.failed("keep", name, err))
     }
 
@@ -132,6 +140,7 @@ impl SecretsService for HostSecretsService {
         check_secret_name(name)?;
         self.store
             .delete(&self.account(name))
+            .inspect(|_| log::info!(target: "bruk::secrets", "module_secret.deleted module={} name={name}", self.module_id))
             .map_err(|err| self.failed("delete", name, err))
     }
 
@@ -147,11 +156,14 @@ impl SecretsService for HostSecretsService {
         let value = picked.resolve(reference).map_err(|err| {
             log::warn!(
                 target: "bruk::modules",
-                "module={} picked_secret.read_failed error={err}",
+                "picked_secret.read_failed module={}",
                 self.module_id
             );
             ModuleError::other(format!("Bruk couldn't read the picked secret: {err}"))
         })?;
+        if value.is_none() {
+            log::warn!(target: "bruk::secrets", "picked_secret.missing module={}", self.module_id);
+        }
         Ok(value.map(|value| {
             let value = value.expose_secret();
             self.redact(&format!("picked:{reference}"), value);

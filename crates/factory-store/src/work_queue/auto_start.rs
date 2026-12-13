@@ -40,6 +40,11 @@ pub(crate) fn count_run_end(
         log::error!(target: "bruk::work_queue", "work_queue.intake.count_failed intake={id} err={err}");
         return;
     }
+    if streak >= FAILURES_BEFORE_SUSPENSION {
+        log::info!(target: "bruk::work_queue",
+            "work_queue.auto_start.set project={:?} intake={id} on=false via=failure_streak failures={streak}",
+            queue.project_name);
+    }
     queue.intakes = project.intakes.clone();
     settings.persist_project_settings_by_name(core, &queue.project_name);
 }

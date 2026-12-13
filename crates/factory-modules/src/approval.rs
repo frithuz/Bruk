@@ -28,6 +28,79 @@ use serde::{Deserialize, Serialize};
 
 use crate::lock;
 
+/// Only a simple executable name can go in a permission audit line. Never
+/// try to evaluate a shell expression or log assignments, arguments or URLs.
+pub fn permission_program(command: Option<&str>) -> &str {
+    let Some(first) = command.and_then(|cmd| cmd.split_whitespace().next()) else {
+        return "-";
+    };
+    if first
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b))
+    {
+        return first
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-");
+    }
+    "redacted"
+}
+
+/// The host supplied by an agent may include a port. Omit unexpected
+/// userinfo, queries, paths and malformed hosts from the audit trail.
+pub fn permission_host(host: Option<&str>) -> &str {
+    let Some(host) = host.map(str::trim) else {
+        return "-";
+    };
+    if host.parse::<std::net::Ipv6Addr>().is_ok()
+        || host.parse::<std::net::SocketAddrV6>().is_ok()
+        || host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+    {
+        return host;
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
+        _ => host,
+    };
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        host
+    } else {
+        "redacted"
+    }
+}
+
+#[test]
+fn permission_logs_omit_arguments_assignments_and_urls() {
+    assert_eq!(permission_program(Some("/usr/bin/curl -H secret")), "curl");
+    assert_eq!(
+        permission_program(Some("KEY=secret/bin/git git")),
+        "redacted"
+    );
+    assert_eq!(
+        permission_program(Some("https://user:secret@host/token")),
+        "redacted"
+    );
+    assert_eq!(permission_host(Some("host:8080")), "host:8080");
+    assert_eq!(permission_host(Some("[::1]:80")), "[::1]:80");
+    for input in [
+        "host:secret",
+        "user@host",
+        "host?token",
+        "host/path",
+        "user:token@host",
+    ] {
+        assert_eq!(permission_host(Some(input)), "redacted");
+    }
+}
+
 /// A question for people: may the agent go ahead with this, once? A run's history saves it with
 /// the event that asked it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

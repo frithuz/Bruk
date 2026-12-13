@@ -24,7 +24,7 @@ use factory_module_api::{
     },
     commands::CommandHandler,
     definitions::DefinitionBundle,
-    services::{SettingsScope, StorageError},
+    services::{SettingsScope, StorageError, diagnostic_id},
     settings::{FieldKind, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema},
     views::ViewProvider,
 };
@@ -584,7 +584,7 @@ impl ModuleHost {
                         .module_id
                         .as_ref()
                         .map_or("?", ModuleId::as_str),
-                    failure.error
+                    failure.error.kind()
                 );
                 host.failures.push(failure);
             }
@@ -1072,19 +1072,33 @@ impl ModuleHost {
         let _toggling = lock(&self.toggling);
         let entry = self.entry(module)?;
         let id = &entry.manifest.id;
-        if entry.is_on() == enabled {
-            self.shared.settings.set_module_enabled(id, enabled)?;
+        let already_set = entry.is_on() == enabled;
+        self.shared.settings.set_module_enabled(id, enabled).inspect_err(|_| {
+            log::warn!(target: "bruk::modules", "module.switch_failed id={id} on={enabled} err=storage");
+        })?;
+        if already_set {
             return Ok(());
         }
-        self.shared.settings.set_module_enabled(id, enabled)?;
         let switched = if enabled {
             self.turn_on(entry).map_err(|err| self.scrub(err))
         } else {
             self.turn_off(entry)
         };
         if let Err(err) = switched {
-            if let Err(undo) = self.shared.settings.set_module_enabled(id, !enabled) {
-                log::warn!(target: "bruk::modules", "module_state.undo_failed id={id} error={undo}");
+            let reason = match &err {
+                HostError::Module(err) => err.kind(),
+                HostError::ModuleBusy { .. } => "busy",
+                HostError::Storage(_) => "storage",
+                _ => "host",
+            };
+            log::warn!(target: "bruk::modules", "module.switch_failed id={id} on={enabled} err={reason}");
+            if self
+                .shared
+                .settings
+                .set_module_enabled(id, !enabled)
+                .is_err()
+            {
+                log::warn!(target: "bruk::modules", "module_state.undo_failed id={id} err=storage");
             }
             return Err(err);
         }
@@ -1260,14 +1274,29 @@ impl ModuleHost {
         if !problems.is_empty() {
             return Err(HostError::InvalidSettings(problems));
         }
-        let id = &pane.ctx.module_id().clone();
-        let mut stored = self.shared.settings.load(id, SettingsScope::Global)?;
+        let id = pane.ctx.module_id();
+        let stored = self.shared.settings.load(id, SettingsScope::Global)?;
+        self.save_settings_fields(id, SettingsScope::Global, &schema, stored, own)
+    }
+
+    fn save_settings_fields(
+        &self,
+        id: &ModuleId,
+        scope: SettingsScope,
+        schema: &SettingsSchema,
+        mut stored: SettingsMap,
+        own: SettingsMap,
+    ) -> Result<(), HostError> {
+        let fields: Vec<_> = schema
+            .fields()
+            .filter(|field| stored.get(&field.id) != own.get(&field.id))
+            .map(|field| diagnostic_id(&field.id))
+            .collect();
         stored.retain(|id, _| schema.field(id).is_none());
         stored.extend(own);
-        Ok(self
-            .shared
-            .settings
-            .save(id, SettingsScope::Global, &stored)?)
+        self.shared.settings.save(id, scope, &stored)?;
+        log::info!(target: "bruk::modules", "settings.saved module={id} scope={scope:?} fields={fields:?}");
+        Ok(())
     }
 
     /// Runs one of the settings pane's action buttons with the values on the pane.
@@ -1439,7 +1468,7 @@ impl ModuleHost {
             .filter(|(id, _)| schema.field(id).is_some())
             .map(|(id, value)| (id.clone(), value.clone()))
             .collect();
-        let mut stored = self.shared.settings.load(&agent.module_id, scope)?;
+        let stored = self.shared.settings.load(&agent.module_id, scope)?;
         let problems: Vec<_> = schema
             .check_values(&own)
             .into_iter()
@@ -1448,12 +1477,7 @@ impl ModuleHost {
         if !problems.is_empty() {
             return Err(HostError::InvalidSettings(problems));
         }
-        stored.retain(|id, _| schema.field(id).is_none());
-        stored.extend(own);
-        Ok(self
-            .shared
-            .settings
-            .save(&agent.module_id, scope, &stored)?)
+        self.save_settings_fields(&agent.module_id, scope, &schema, stored, own)
     }
 
     /// Runs one of the settings page's action buttons with the values on the page.
@@ -1478,12 +1502,15 @@ impl ModuleHost {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<InstallStatus, HostError> {
-        let (agent, _busy) = self.loaded_busy(provider)?;
-        self.call("installing the agent", || {
-            agent
-                .provider
-                .install_or_update(&agent.ctx, request, progress, cancel)
-        })
+        let result = self.loaded_busy(provider).and_then(|(agent, _busy)| {
+            self.call("installing the agent", || {
+                agent
+                    .provider
+                    .install_or_update(&agent.ctx, request, progress, cancel)
+            })
+        });
+        log_install_result("agent.install.finished", provider, &result);
+        result
     }
 
     pub fn pin_version(
@@ -1491,17 +1518,29 @@ impl ModuleHost {
         provider: &str,
         version: Option<String>,
     ) -> Result<InstallStatus, HostError> {
-        let agent = self.loaded(provider)?;
-        self.call("pinning the agent's version", || {
-            agent.provider.pin_version(&agent.ctx, version)
-        })
+        let event = if version.is_some() {
+            "agent.version_pinned"
+        } else {
+            "agent.version_unpinned"
+        };
+        let result = self.loaded(provider).and_then(|agent| {
+            self.call("pinning the agent's version", || {
+                agent.provider.pin_version(&agent.ctx, version)
+            })
+        });
+        log_install_result(event, provider, &result);
+        result
     }
 
     pub fn rollback_version(&self, provider: &str) -> Result<InstallStatus, HostError> {
-        let agent = self.loaded(provider)?;
-        self.call("rolling the agent back", || {
-            agent.provider.rollback_version(&agent.ctx)
-        })
+        let event = "agent.version_rolled_back";
+        let result = self.loaded(provider).and_then(|agent| {
+            self.call("rolling the agent back", || {
+                agent.provider.rollback_version(&agent.ctx)
+            })
+        });
+        log_install_result(event, provider, &result);
+        result
     }
 
     /// Signs in, and blocks until the sign-in ends; call it from a worker thread.
@@ -1566,8 +1605,18 @@ impl ModuleHost {
     }
 
     pub fn sign_out(&self, provider: &str) -> Result<AuthStatus, HostError> {
-        let agent = self.loaded(provider)?;
-        self.call("signing out", || agent.provider.sign_out(&agent.ctx))
+        let result = self
+            .loaded(provider)
+            .and_then(|agent| self.call("signing out", || agent.provider.sign_out(&agent.ctx)));
+        match &result {
+            Ok(status) => {
+                log::info!(target: "bruk::modules", "agent.sign_out.finished agent={provider} ok=true signed_out={}", status.is_signed_out())
+            }
+            Err(_) => {
+                log::warn!(target: "bruk::modules", "agent.sign_out.finished agent={provider} ok=false")
+            }
+        }
+        result
     }
 
     /// Has the agent's module delete the secrets it keeps for it, such as an API key
@@ -1579,6 +1628,22 @@ impl ModuleHost {
             agent.provider.forget_secrets(&agent.ctx)
         })
     }
+}
+
+fn log_install_result(event: &str, provider: &str, result: &Result<InstallStatus, HostError>) {
+    let version = result
+        .as_ref()
+        .ok()
+        .and_then(InstallStatus::usable_version)
+        .map(diagnostic_id)
+        .unwrap_or("none");
+    let ok = matches!(result, Ok(InstallStatus::Installed { .. }));
+    let level = if ok {
+        log::Level::Info
+    } else {
+        log::Level::Warn
+    };
+    log::log!(target: "bruk::modules", level, "{event} agent={provider} ok={ok} version={version}");
 }
 
 fn info(agent: &LoadedAgent) -> AgentInfo {

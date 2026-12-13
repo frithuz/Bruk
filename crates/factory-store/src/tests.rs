@@ -3926,6 +3926,189 @@ pub(crate) fn state_for(db_path: &Path) -> AppState {
     )
 }
 
+/// Collect just this test's retained lines. Other tests may run concurrently.
+fn with_system_log<T>(run: impl FnOnce() -> T) -> (T, String) {
+    thread_local! {
+        static LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Info && metadata.target().starts_with("bruk::")
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                LINES.with_borrow_mut(|lines| {
+                    if let Some(lines) = lines {
+                        lines.push(format!(
+                            "{} {} {}",
+                            record.level(),
+                            record.target(),
+                            record.args()
+                        ));
+                    }
+                });
+            }
+        }
+
+        fn flush(&self) {}
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(log::LevelFilter::Info);
+    });
+    LINES.set(Some(Vec::new()));
+    let result = run();
+    (result, LINES.take().unwrap().join("\n"))
+}
+
+#[test]
+fn an_unreadable_settings_row_survives_remote_detection_and_later_saves() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-b", "main"]);
+    git(
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/repo.git",
+        ],
+    );
+    let path = temp.path().join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db.register_project("repo", &root, "main", "").unwrap();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let broken = r#"{"sandbox_mode":"unknown_value"}"#;
+    sql.execute(
+        "INSERT INTO project_settings (project_id, value_json, updated_at) VALUES (?1, ?2, 0)",
+        rusqlite::params![project.id as i64, broken],
+    )
+    .unwrap();
+    assert!(db.load_project_settings(project.id).is_err());
+    drop(db);
+
+    let (mut state, log) = with_system_log(|| state_for(&path));
+    assert_eq!(
+        log.matches("ERROR bruk::storage db.load_project_settings_failed")
+            .count(),
+        1
+    );
+    assert!(log.contains("WARN bruk::secrets secrets.snapshot_refresh_failed"));
+    assert!(
+        !log.contains("unknown_value"),
+        "invalid settings reached the log"
+    );
+    assert!(
+        !state.settings.project_settings["repo"]
+            .git_remote
+            .is_empty()
+    );
+    state
+        .settings
+        .persist_project_settings_by_name(&state.core, "repo");
+    assert!(state.settings.project_settings_error.is_some());
+    let saved: String = sql
+        .query_row(
+            "SELECT value_json FROM project_settings WHERE project_id=?1",
+            [project.id as i64],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, broken);
+}
+
+#[test]
+fn an_unreadable_run_list_keeps_expired_run_folders() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let runs_dir = temp.path().join("runs");
+    let held = runs_dir.join("held-run");
+    std::fs::create_dir_all(&held).unwrap();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("DROP TABLE workflow_runs", [])
+        .unwrap();
+    assert!(db.list_workflow_run_summaries().is_err());
+    let sweep = crate::runs::cleanup::RunFolderSweep {
+        runs_dir,
+        retention: std::time::Duration::ZERO,
+        now: factory_types::system_time_now() + std::time::Duration::from_secs(1),
+        projects: Vec::new(),
+        run_branches: BTreeMap::new(),
+        ssh_auth_sock: None,
+    };
+    let (report, log) = with_system_log(|| {
+        crate::runs::sweep_recorded_run_folders(
+            &Mutex::new(db),
+            sweep,
+            &factory_runner::LocalRunner,
+        )
+    });
+    assert!(report.is_none());
+    assert!(log.contains("ERROR bruk::storage db.list_workflow_run_summaries_failed"));
+    assert!(log.contains("sweep=skipped"));
+    assert!(held.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_manager_lookup_logs_the_outcome_without_its_reference_or_output() {
+    use factory_secrets::{
+        CancellationToken, CommandManagerConfig, EnvScope, Exposure, SecretKind, SecretRecord,
+        SecretResolver, SecretsMetadataSnapshot, Sharing,
+    };
+    let secret = SecretRecord::new_manager_ref(
+        "EXAMPLE_TOKEN",
+        SecretKind::Env {
+            scope: EnvScope::App {
+                shared_with: Sharing::AllProjects,
+            },
+            exposure: Exposure::AgentAndSteps,
+        },
+        "vault",
+        "private_reference",
+        0,
+    );
+    let mut snapshot = SecretsMetadataSnapshot::default();
+    let id = secret.id.clone();
+    snapshot.records.push(secret);
+    snapshot
+        .settings
+        .command_managers
+        .push(CommandManagerConfig {
+            id: "vault".to_owned(),
+            name: "Vault".to_owned(),
+            program: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "echo private_output >&2; exit 7".to_owned(),
+                "{ref}".to_owned(),
+            ],
+            timeout_secs: 10,
+            auth_env: BTreeMap::new(),
+            not_found_pattern: None,
+            enabled: true,
+        });
+    let resolver = SecretResolver::new(Arc::new(MemoryStore::new()), snapshot);
+    let (result, log) = with_system_log(|| resolver.resolve_picked(&id, &CancellationToken::new()));
+    assert!(
+        result
+            .unwrap_err()
+            .short_message()
+            .contains("private_output")
+    );
+    assert!(log.contains("secrets.manager.run manager=vault program=sh exit=7"));
+    assert!(log.contains("secrets.resolve_failed"));
+    assert!(log.contains("source=manager manager=vault kind=auth_failed"));
+    assert!(!log.contains("private_"));
+}
+
 fn agents_moved_notes(state: &AppState) -> Option<Vec<String>> {
     state
         .inbox
@@ -5786,12 +5969,13 @@ fn a_deleted_chats_folder_stays_while_its_worktree_has_to() {
     std::fs::create_dir_all(worktree.join("sub")).unwrap();
     // Without its project, and with submodules declared but no repository to ask.
     std::fs::write(worktree.join(".gitmodules"), "[submodule \"sub\"]\n").unwrap();
-    let err = remove_deleted_chat_files(None, Some(&worktree), Some(&chat_dir)).unwrap_err();
+    let err =
+        remove_deleted_chat_files("deleted", None, Some(&worktree), Some(&chat_dir)).unwrap_err();
     assert!(err.contains("has submodules"), "{err}");
     assert!(worktree.join(".gitmodules").is_file());
 
     std::fs::remove_file(worktree.join(".gitmodules")).unwrap();
-    remove_deleted_chat_files(None, Some(&worktree), Some(&chat_dir)).unwrap();
+    remove_deleted_chat_files("deleted", None, Some(&worktree), Some(&chat_dir)).unwrap();
     assert!(!chat_dir.exists());
 }
 
@@ -5867,7 +6051,8 @@ fn a_deleted_chats_folder_stays_while_its_projects_repository_keeps_its_worktree
     committed(&sub, "unpushed.txt");
     let unpushed = git(&sub, &["rev-parse", "HEAD"]);
 
-    let err = remove_deleted_chat_files(Some(&repo), Some(&worktree), Some(&chat_dir)).unwrap_err();
+    let err = remove_deleted_chat_files("deleted", Some(&repo), Some(&worktree), Some(&chat_dir))
+        .unwrap_err();
     assert!(err.contains("has submodules"), "{err}");
     assert!(sub.join("unpushed.txt").is_file());
     assert_eq!(git(&sub, &["rev-parse", "HEAD"]), unpushed);

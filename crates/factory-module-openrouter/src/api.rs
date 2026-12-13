@@ -4,7 +4,8 @@ use factory_module_api::{
     CancelToken, ModuleContext, ModuleError,
     agent::UsageReport,
     secret::SecretString,
-    services::{HttpError, HttpRequest, HttpResponse},
+    services::{HttpError, HttpRequest, HttpResponse, LogLevel, diagnostic_id},
+    steps::StepExecRequest,
 };
 use serde_json::{Value, json};
 
@@ -271,6 +272,7 @@ pub(crate) fn complete(
     ctx: &ModuleContext,
     key: &SecretString,
     request: &ChatRequest,
+    step: &StepExecRequest,
     cancel: &CancelToken,
 ) -> Result<Completion, ApiError> {
     let http = authorized(
@@ -280,14 +282,42 @@ pub(crate) fn complete(
     .with_json(&request.body())
     .with_timeout_secs(CALL_TIMEOUT_SECS)
     .with_max_bytes(MAX_REPLY_BYTES);
-    let response = ctx.http().send(http, cancel).map_err(ApiError::Http)?;
-    if !response.is_success() {
-        return Err(status_error(&response));
-    }
-    let text = response.text().map_err(|err| ApiError::Decode {
-        message: err.to_string(),
-    })?;
-    parse_completion(text)
+    let start = std::time::Instant::now();
+    let response = ctx.http().send(http, cancel);
+    let status = match &response {
+        Ok(response) => response.status.to_string(),
+        Err(HttpError::Status { status, .. }) => status.to_string(),
+        Err(HttpError::Cancelled) => "cancelled".to_owned(),
+        Err(HttpError::TimedOut { .. }) => "timeout".to_owned(),
+        Err(_) => "no_response".to_owned(),
+    };
+    let result = response.map_err(ApiError::Http).and_then(|response| {
+        if !response.is_success() {
+            return Err(status_error(&response));
+        }
+        let text = response.text().map_err(|err| ApiError::Decode {
+            message: err.to_string(),
+        })?;
+        parse_completion(text)
+    });
+    let usage = result
+        .as_ref()
+        .ok()
+        .and_then(|completion| completion.usage.as_ref());
+    let level = if result.is_ok() {
+        LogLevel::Info
+    } else {
+        LogLevel::Warn
+    };
+    ctx.log().log(level, "usage", &format!(
+        "openrouter.request model={} status={status} ms={} tokens_in={} tokens_out={} cost={} ok={} run_id={} step={}",
+        diagnostic_id(&request.model), start.elapsed().as_millis(),
+        usage.map_or_else(|| "-".into(), |u| u.prompt_tokens.to_string()),
+        usage.map_or_else(|| "-".into(), |u| u.completion_tokens.to_string()),
+        usage.and_then(Usage::total_cost).map_or_else(|| "-".into(), |cost| cost.to_string()),
+        result.is_ok(), diagnostic_id(&step.run_id), diagnostic_id(&step.step_id)
+    ));
+    result
 }
 
 /// What OpenRouter says about `key`: its name, what it has used and what it may still spend.

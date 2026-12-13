@@ -6,6 +6,7 @@ pub fn parse_repo_slug(remote_url: &str) -> Option<String> {
     let rest = trimmed
         .strip_prefix("git@github.com:")
         .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| trimmed.strip_prefix("ssh://github.com/"))
         .or_else(|| trimmed.strip_prefix("https://github.com/"))
         .or_else(|| trimmed.strip_prefix("http://github.com/"))
         .or_else(|| trimmed.strip_prefix("github.com/"))?;

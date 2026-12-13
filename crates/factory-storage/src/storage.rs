@@ -337,6 +337,37 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
 }
 
+impl StorageError {
+    /// Decoders can quote the offending value. Keep its location in the log,
+    /// never the contents of a saved preference, credential or transcript.
+    pub fn diagnostic(&self) -> String {
+        match self {
+            Self::Json(err) => format!(
+                "JSON {:?} error at line {} column {}",
+                err.classify(),
+                err.line(),
+                err.column()
+            ),
+            Self::Sqlite(rusqlite::Error::FromSqlConversionFailure(index, ty, _)) => {
+                format!("sqlite conversion failed for {ty:?} column {index}")
+            }
+            Self::Sqlite(rusqlite::Error::SqlInputError { msg, offset, .. }) => {
+                format!("sqlite error at offset {offset}: {msg}")
+            }
+            Self::Sqlite(rusqlite::Error::IntegralValueOutOfRange(col, _)) => {
+                format!("sqlite integer out of range in column {col}")
+            }
+            Self::Secret(_) => "invalid secret metadata".to_owned(),
+            Self::SecretStore(SecretError::Unavailable(_)) => "secret store unavailable".to_owned(),
+            Self::SecretStore(SecretError::Platform(_)) => {
+                "secret store operation failed".to_owned()
+            }
+            Self::Journal(_) => "invalid workflow recovery data".to_owned(),
+            _ => self.to_string(),
+        }
+    }
+}
+
 /// Persistent SQLite store for tracking registered projects on this machine.
 pub struct ProjectDatabase {
     conn: Connection,
@@ -533,6 +564,8 @@ impl ProjectDatabase {
                 migrate(self)?;
                 self.conn.pragma_update(None, "user_version", version)?;
                 Ok(true)
+            }).inspect_err(|err| {
+                log::error!(target: "bruk::storage", "db.schema_migration_failed version={version} err={}", err.diagnostic());
             })?;
             if applied {
                 log::info!("db.schema_migrated version={version}");
@@ -1122,8 +1155,10 @@ impl ProjectDatabase {
         match raw {
             Some(json) => {
                 let mut prefs: AppPreferences = serde_json::from_str(&json)?;
+                let from = prefs.schema_version;
                 if prefs.migrate_legacy_sample_defaults() {
                     self.save_preferences(&prefs)?;
+                    log::info!(target: "bruk::preferences", "preferences.migrated from={from} to={}", prefs.schema_version);
                 }
                 Ok(Some(prefs))
             }

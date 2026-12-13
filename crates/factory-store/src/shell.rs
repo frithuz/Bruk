@@ -21,6 +21,18 @@ use crate::state::core;
 use crate::work_queue::queues;
 use crate::workspace::{follow_selected_project, workspace};
 
+/// Failures need to be visible even though the URL may carry credentials.
+pub(crate) fn open_external_url(url: String, source: &'static str) {
+    let answer = nsh_core::element::open_url(url);
+    Owner::detached().run(|| {
+        spawn(async move {
+            if !answer.await {
+                log::warn!(target: "bruk::app", "url.open_failed source={source}");
+            }
+        });
+    });
+}
+
 /// The main window around the pages: which page shows, the sidebar, the menu bar popover, the
 /// status line, and first-launch setup.
 #[derive(Clone, Default)]

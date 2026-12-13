@@ -61,6 +61,22 @@ pub enum AgentError {
 }
 
 impl AgentError {
+    /// A diagnostic code safe for system logs even when the message quotes agent output.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NotInstalled { .. } => "not_installed",
+            Self::AuthRequired { .. } => "auth_required",
+            Self::McpServerFailed { .. } => "mcp_server_failed",
+            Self::QuotaExceeded { .. } => "quota_exceeded",
+            Self::Cancelled => "cancelled",
+            Self::Timeout { .. } => "timeout",
+            Self::Unsupported { .. } => "unsupported",
+            Self::ProcessFailed { .. } => "process_failed",
+            Self::Protocol { .. } => "protocol",
+            Self::Other { .. } => "other",
+        }
+    }
+
     pub fn protocol(message: impl Into<String>) -> Self {
         Self::Protocol {
             message: message.into(),

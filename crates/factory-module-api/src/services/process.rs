@@ -33,7 +33,7 @@ pub enum ProcessEnvMode {
 }
 
 /// A process to start.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProcessSpec {
     /// A path, or a bare name looked up on the child's `PATH`.
@@ -69,6 +69,15 @@ pub struct ProcessSpec {
     /// Written to the child's stdin by [`ProcessService::run`], which then closes it.
     #[serde(default)]
     pub stdin_bytes: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ProcessSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessSpec")
+            .field("program", &super::diagnostic_id(&self.program_name()))
+            .field("timeout_secs", &self.timeout_secs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProcessSpec {
@@ -270,6 +279,18 @@ pub trait ProcessService: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<Box<dyn PipedProcess>, ProcessError>;
 
+    /// Like [`Self::spawn_piped`], with a diagnostic callback when the child exits, even
+    /// between turns. The second argument is absent when the host lost the exit status.
+    /// Hosts without exit observation can still run the process.
+    fn spawn_piped_with_exit(
+        &self,
+        spec: ProcessSpec,
+        cancel: &CancelToken,
+        _report: Box<dyn FnOnce(u32, Option<ProcessExit>) + Send>,
+    ) -> Result<Box<dyn PipedProcess>, ProcessError> {
+        self.spawn_piped(spec, cancel)
+    }
+
     /// The `PATH` of the user's login shell, which an app started from Finder doesn't inherit.
     /// The host asks the shell once and caches the answer. Requires
     /// [`Capability::Process`](crate::Capability::Process) with `allow_login_shell_path`.
@@ -279,6 +300,28 @@ pub trait ProcessService: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_omits_credentials_and_payloads() {
+        let spec = ProcessSpec::new("/private/bin/agent")
+            .with_arg("--password=hidden")
+            .with_env("API_KEY", "sensitive")
+            .with_stdin_bytes([201, 202, 203]);
+        let shown = format!("{spec:?}");
+        assert!(shown.contains("agent"));
+        let malformed = ProcessSpec::new("/bin/tool --token=malformed-secret");
+        assert!(!format!("{malformed:?}").contains("secret"));
+        for hidden in [
+            "private",
+            "password",
+            "hidden",
+            "API_KEY",
+            "sensitive",
+            "201",
+        ] {
+            assert!(!shown.contains(hidden), "{shown}");
+        }
+    }
 
     #[test]
     fn prefixes_remove_variables_in_either_case() {

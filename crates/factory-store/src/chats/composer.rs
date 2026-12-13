@@ -579,7 +579,9 @@ pub fn set_active_chat_sandbox(mode: ProjectSandboxMode) {
             let Some(id) = chats.active_chat_id(core).cloned() else {
                 return;
             };
-            if let Some(chat) = chats.chat_sessions.get_mut(&id) {
+            if let Some(chat) = chats.chat_sessions.get_mut(&id)
+                && chat.sandbox != mode {
+                log::info!(target: "bruk::chat", "chat.sandbox_changed chat_id={id} from={:?} to={mode:?}", chat.sandbox);
                 chat.sandbox = mode;
             }
             chats.persist_chat(core, &id);

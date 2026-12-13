@@ -1,7 +1,7 @@
 //! Bruk's own credentials and the app secrets it has read, removed from everything a module says
 //! (BRUK-145): its log lines, notifications, errors, command messages, views and step output.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use factory_module_api::{
     CancelToken, Capability, CommandId, Module, ModuleContext, ModuleError, ModuleId,
@@ -49,36 +49,6 @@ fn assert_removed(what: &str, text: &str) {
         assert!(!text.contains(secret), "{what} shows a secret: {text}");
     }
     assert!(text.contains("[secret:"), "{what} says nothing: {text}");
-}
-
-/// What modules log under [`TARGET`], caught for the test.
-struct Caught;
-
-static CAUGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static LOGGER: Caught = Caught;
-
-impl log::Log for Caught {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target() == TARGET
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            lock(&CAUGHT).push(record.args().to_string());
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-/// Catches what's logged under [`TARGET`], once for the whole test binary. Nothing else in it
-/// sets a logger.
-fn catch_logs() {
-    static CATCHING: OnceLock<()> = OnceLock::new();
-    CATCHING.get_or_init(|| {
-        log::set_logger(&LOGGER).expect("another logger is set");
-        log::set_max_level(log::LevelFilter::Trace);
-    });
 }
 
 fn say() -> CommandId {
@@ -195,7 +165,6 @@ impl StepLogSink for StepLog {
 
 #[test]
 fn bruks_own_credentials_and_the_app_secrets_it_read_are_removed_from_all_a_module_says() {
-    catch_logs();
     let home = tempfile::tempdir().unwrap();
     let handled = HandledSecrets::new();
     let module = Arc::new(Leaky::default());
@@ -253,8 +222,9 @@ fn bruks_own_credentials_and_the_app_secrets_it_read_are_removed_from_all_a_modu
 
     // A log line.
     let ctx = module.ctx();
-    ctx.log().log(LogLevel::Warn, "deploys", &leaks());
-    let logged = lock(&CAUGHT).join("\n");
+    let logged = crate::log::capture(TARGET, || {
+        ctx.log().log(LogLevel::Warn, "deploys", &leaks())
+    });
     assert!(logged.starts_with("[deploys] "), "{logged}");
     assert_removed("the log line", &logged);
 

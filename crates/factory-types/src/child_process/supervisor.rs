@@ -141,7 +141,11 @@ impl State {
     }
 }
 
+pub(super) type ExitReport = Box<dyn FnOnce(u32, io::Result<ExitStatus>, bool) + Send>;
+
 pub(super) struct Supervised {
+    program: String,
+    started: Instant,
     pid: u32,
     grace: Duration,
     state: Mutex<State>,
@@ -154,11 +158,15 @@ impl Supervised {
         child: Child,
         grace: Duration,
         timeout: Option<Duration>,
+        program: String,
+        report: Option<ExitReport>,
     ) -> io::Result<Arc<Self>> {
         let pid = child.id();
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let supervised = Arc::new(Self {
             pid,
+            program,
+            started: Instant::now(),
             grace,
             state: Mutex::new(State {
                 child: Some(child),
@@ -184,7 +192,7 @@ impl Supervised {
         let waiter = Arc::clone(&supervised);
         if let Err(err) = thread::Builder::new()
             .name("child-process-wait".to_owned())
-            .spawn(move || waiter.wait_in_background())
+            .spawn(move || waiter.wait_in_background(report))
         {
             // Nothing is waiting on the child yet, so it can be killed and reaped right here.
             let mut state = supervised.lock();
@@ -333,12 +341,19 @@ impl Supervised {
         let mut state = self.lock();
         let running = state.exit.is_none();
         if !state.reaped && !state.kill_sent {
-            sys::signal_tree(self.pid, Signal::Kill);
-            state.kill_sent = true;
+            self.kill_group(&mut state);
             self.reap_if_done(&mut state);
             self.changed.notify_all();
         }
         running
+    }
+
+    fn kill_group(&self, state: &mut State) {
+        sys::signal_tree(self.pid, Signal::Kill);
+        state.kill_sent = true;
+        let grace = state.term_sent.map(|at| at.elapsed()).unwrap_or_default();
+        log::warn!(target: "bruk::app", "child.killed pid={} grace_ms={} leader_exited={}",
+            self.pid, grace.as_millis(), state.exit.is_some());
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -386,8 +401,7 @@ impl Supervised {
         state.term_sent = Some(Instant::now());
         if !self.ensure_timer(state) {
             // Without a timer nothing would follow up, so don't wait for the grace period.
-            sys::signal_tree(self.pid, Signal::Kill);
-            state.kill_sent = true;
+            self.kill_group(state);
             self.reap_if_done(state);
         }
         self.changed.notify_all();
@@ -444,6 +458,8 @@ impl Supervised {
                     && now >= deadline
                 {
                     state.timed_out = true;
+                    log::warn!(target: "bruk::app", "child.timed_out program={} pid={} after_ms={}",
+                        self.program, self.pid, self.started.elapsed().as_millis());
                     sys::signal_tree(self.pid, Signal::Terminate);
                     state.term_sent = Some(now);
                     self.changed.notify_all();
@@ -455,8 +471,7 @@ impl Supervised {
                         .checked_add(self.grace)
                         .is_some_and(|kill_at| now >= kill_at)
                 {
-                    sys::signal_tree(self.pid, Signal::Kill);
-                    state.kill_sent = true;
+                    self.kill_group(&mut state);
                     self.changed.notify_all();
                 }
                 self.reap_if_done(&mut state);
@@ -489,18 +504,25 @@ impl Supervised {
         deadline.into_iter().chain(kill_at).min()
     }
 
-    fn wait_in_background(self: Arc<Self>) {
+    fn wait_in_background(self: Arc<Self>, report: Option<ExitReport>) {
         let exit = self.block_until_exit();
         let mut state = self.lock();
-        if matches!(exit, Exit::Lost(..)) {
+        if let Exit::Lost(kind, _) = &exit {
+            log::warn!(target: "bruk::app", "child.exit_lost program={} pid={} err={kind:?}", self.program, self.pid);
             // Its pid may already belong to another process, so never signal it again.
             state.child = None;
             state.reaped = true;
             self.unregister();
         }
+        let timed_out = state.timed_out;
+        let outcome = report.map(|report| (report, exit.to_result()));
         state.exit = Some(exit);
         self.reap_if_done(&mut state);
         self.changed.notify_all();
+        drop(state);
+        if let Some((report, status)) = outcome {
+            report(self.pid, status, timed_out);
+        }
     }
 
     #[cfg(unix)]

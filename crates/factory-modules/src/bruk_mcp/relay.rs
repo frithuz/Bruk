@@ -89,13 +89,16 @@ impl McpRelay {
 /// either closes. Returns the exit code: 0 once either side has closed, 1 when Bruk can't be
 /// reached, 2 when it was started wrong. Exit the process with it: a copy may still be waiting.
 pub fn relay_main(args: impl IntoIterator<Item = OsString>) -> i32 {
+    factory_logging::system_log::init("mcp_relay");
     let Some(socket) = args.into_iter().next() else {
+        log::error!(target: "bruk::mcp", "bruk_mcp.relay_failed reason=missing_socket");
         eprintln!("bruk-mcp-relay: usage: bruk-mcp-relay <socket>");
         return 2;
     };
     let token = match std::env::var(BRUK_MCP_TOKEN_ENV) {
         Ok(token) if !token.is_empty() => token,
         _ => {
+            log::error!(target: "bruk::mcp", "bruk_mcp.relay_failed reason=missing_token");
             eprintln!("bruk-mcp-relay: {BRUK_MCP_TOKEN_ENV} isn't set");
             return 2;
         }
@@ -104,6 +107,7 @@ pub fn relay_main(args: impl IntoIterator<Item = OsString>) -> i32 {
     let stream = match UnixStream::connect(&socket) {
         Ok(stream) => stream,
         Err(err) => {
+            log::error!(target: "bruk::mcp", "bruk_mcp.relay_failed reason=connect err={err}");
             eprintln!(
                 "bruk-mcp-relay: couldn't reach Bruk at {}: {err}",
                 socket.display()
@@ -112,6 +116,7 @@ pub fn relay_main(args: impl IntoIterator<Item = OsString>) -> i32 {
         }
     };
     let (Ok(mut to_bruk), Ok(from_bruk)) = (stream.try_clone(), stream.try_clone()) else {
+        log::error!(target: "bruk::mcp", "bruk_mcp.relay_failed reason=clone");
         eprintln!("bruk-mcp-relay: couldn't use the connection to Bruk");
         return 1;
     };
@@ -120,6 +125,7 @@ pub fn relay_main(args: impl IntoIterator<Item = OsString>) -> i32 {
         .and_then(|()| to_bruk.flush())
         .is_err()
     {
+        log::error!(target: "bruk::mcp", "bruk_mcp.relay_failed reason=handshake");
         eprintln!("bruk-mcp-relay: Bruk closed the connection");
         return 1;
     }
@@ -141,6 +147,7 @@ pub fn relay_main(args: impl IntoIterator<Item = OsString>) -> i32 {
                 })
         });
     if spawned.is_err() {
+        log::error!(target: "bruk::mcp", "bruk_mcp.relay_failed reason=spawn");
         eprintln!("bruk-mcp-relay: couldn't start relaying");
         return 1;
     }

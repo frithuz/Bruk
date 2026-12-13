@@ -327,10 +327,11 @@ pub(crate) fn current_git_info(env: &StepEnv<'_>) -> StepGitInfo {
 /// writing lane, what its lane has changed in its copy since the block started (BRUK-176).
 pub(crate) fn emit_live_diffs(env: &StepEnv<'_>) {
     if let Some(lane) = &env.lane {
-        let mut diffs = crate::git::collect_git_diffs(
+        let mut diffs = crate::git::run_diffs(
             &env.working_dir,
             &lane.start,
             &env.diff_base.scratch_index,
+            &env.request.run_id,
         );
         env.redactor.redact_diffs(&mut diffs);
         if !diffs.is_empty() {
@@ -343,7 +344,7 @@ pub(crate) fn emit_live_diffs(env: &StepEnv<'_>) {
         }
         return;
     }
-    let mut diffs = env.diff_base.collect(&env.working_dir);
+    let mut diffs = env.diff_base.collect(&env.working_dir, &env.request.run_id);
     env.redactor.redact_diffs(&mut diffs);
     // A run can revert the entire PR, clearing the initial diff.
     if !diffs.is_empty() || env.request.pull_request.is_some() {

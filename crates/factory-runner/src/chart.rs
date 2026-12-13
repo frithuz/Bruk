@@ -33,6 +33,7 @@ use factory_workflow_runtime::journal::{Journal, Phase, Store};
 pub(crate) mod tests;
 
 struct RunningWork {
+    _interval: factory_logging::Interval,
     index: usize,
     gate: bool,
 }
@@ -315,6 +316,15 @@ impl<'a> Driver<'a> {
         }
     }
 
+    // Failure messages belong to the transcript. They can contain arbitrary text from the
+    // process, a provider, or an authored input, even after known secrets were removed.
+    fn failed(&self, id: &WorkId, index: usize, code: &str) {
+        log::warn!(target: "bruk::workflow",
+            "workflow.step.failed run_id={} step_index={index} step={} retryable={} err={code} attempt={}",
+            id.run_id.escape_debug(), id.path.to_string().escape_debug(),
+            self.session.can_retry_failure(id).unwrap_or(false), id.attempt.escape_debug());
+    }
+
     fn reject_before_dispatch(
         &mut self,
         index: usize,
@@ -323,8 +333,7 @@ impl<'a> Driver<'a> {
         message: &str,
     ) -> Result<(), String> {
         self.env.control.end_step(index);
-        log::debug!(target:"bruk::workflow",
-            "workflow.machine.refused {} reason={code}", id.log_fields());
+        self.failed(&id, index, code);
         let message = self.env.redactor.redact(message);
         let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
             step_index: index,
@@ -357,14 +366,38 @@ impl<'a> Driver<'a> {
             status: RunStepStatus::Queued,
             output_preview: String::new(),
         });
-        if matches!(
+        let service = matches!(
             desc.operation,
             Operation::Merge | Operation::VerifyResolution | Operation::AwaitStops
-        ) {
+        );
+        if service && self.running.keys().any(|id| !self.active(id)) {
+            return Ok(());
+        }
+        let interval = factory_logging::Interval::step(&work.id.run_id, index);
+        let lanes = if service {
+            Ok(Vec::new())
+        } else {
+            let request = self.env.request;
+            self.session.execution.lane_stack_with(&work.id, |name| {
+                let sandbox = name
+                    .and_then(|name| request.catalog.resolve_agent(name).ok())
+                    .and_then(|agent| agent.sandbox)
+                    .unwrap_or(request.default_sandbox);
+                sandbox == factory_types::ProjectSandboxMode::ReadOnly
+            })
+        };
+        log::info!(target: "bruk::workflow",
+            "workflow.step.start run_id={} step_index={index} step={} kind={} attempt={} lane={}",
+            work.id.run_id.escape_debug(), work.id.path.to_string().escape_debug(), work.src.escape_debug(),
+            work.id.attempt.escape_debug(),
+            lanes.as_ref().ok().and_then(|stack| stack.last()).map_or("-", |l| l.id.as_str()).escape_debug());
+        if service {
             return self.service(work, index);
         }
         let mut env = self.env.fork(self.env.control.for_step(index));
-        if let Err(message) = self.lanes.prepare(&self.session.execution, &work, &mut env) {
+        if let Err(message) =
+            lanes.and_then(|stack| self.lanes.prepare(stack, &work, index, &desc, &mut env))
+        {
             return self.reject_before_dispatch(index, work.id, "workspace", &message);
         }
         if let Some(hold) = self.check_access(&work, &env)? {
@@ -391,33 +424,46 @@ impl<'a> Driver<'a> {
             &self.batch,
         )?;
         self.batch.clear();
-        self.running
-            .insert(work.id.clone(), RunningWork { index, gate });
+        let id = work.id.clone();
         if gate {
             self.env.secrets_cache.clear_and_zeroize()
         }
         let done = tx.clone();
-        scope.spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if env.control.is_stopped() {
-                    return Err(RunnerError::Stopped).into();
-                }
-                dispatch(&mut env, index, &work, &desc, &title, &operation)
-            }));
-            let _ = done.send(Outcome {
-                work,
-                desc,
-                env,
-                result,
-            });
-        });
+        std::thread::Builder::new()
+            .name(format!(
+                "run-{}-step-{index}",
+                work.id.run_id.escape_debug()
+            ))
+            .spawn_scoped(scope, move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if env.control.is_stopped() {
+                        return Err(RunnerError::Stopped).into();
+                    }
+                    dispatch(&mut env, index, &work, &desc, &title, &operation)
+                }));
+                let _ = done.send(Outcome {
+                    work,
+                    desc,
+                    env,
+                    result,
+                });
+            })
+            .map_err(|e| {
+                self.failed(&id, index, "worker_spawn");
+                format!("Cannot start worker for step {index}: {e}")
+            })?;
+        self.running.insert(
+            id,
+            RunningWork {
+                index,
+                gate,
+                _interval: interval,
+            },
+        );
         Ok(())
     }
 
     fn service(&mut self, work: Work, index: usize) -> Result<(), String> {
-        if self.running.keys().any(|id| !self.active(id)) {
-            return Ok(());
-        }
         self.flush_events()?;
         self.snapshot_lanes()?;
         let dest = recovery::destination(self.env.request, &work)?;
@@ -456,10 +502,13 @@ impl<'a> Driver<'a> {
                 }
                 self.save(Phase::Running)
             }
-            Err(e) => self.apply(Event::Failed(
-                work.id,
-                json!({"message":self.env.redactor.redact(&e),"code":"workspace"}),
-            )),
+            Err(e) => {
+                self.failed(&work.id, index, "workspace");
+                self.apply(Event::Failed(
+                    work.id,
+                    json!({"message":self.env.redactor.redact(&e),"code":"workspace"}),
+                ))
+            }
         }
     }
 
@@ -496,8 +545,12 @@ impl<'a> Driver<'a> {
             });
             return Ok(());
         }
-        let result =
-            result.map_err(|_| format!("Worker for {} terminated unexpectedly", work.src))?;
+        let result = result.map_err(|_| {
+            log::error!(target: "bruk::workflow",
+                "workflow.step.failed {} step_index={} step={} retryable=false err=panic",
+                work.id.log_fields(), job.index, work.invoke_id.escape_debug());
+            format!("Worker for {} terminated unexpectedly", work.src)
+        })?;
         if let Some(mut change) = result.settings_change {
             if let Some((lane, dir)) = lane {
                 change.lane = Some(lane);
@@ -523,7 +576,27 @@ impl<'a> Driver<'a> {
                 self.journal.undispatched(&work.id);
                 return self.save(Phase::Running);
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => {
+                let code = match e {
+                    RunnerError::Secret(_) => "secret_resolution",
+                    RunnerError::Mcp(_) => "mcp",
+                    RunnerError::ModuleStep(_) => "module_step",
+                    RunnerError::AgentModule(_) => "agent",
+                    RunnerError::Worktree(_) => "workspace",
+                    RunnerError::CompositeNotFound(_) => "composite_not_found",
+                    RunnerError::Process(_) if matches!(desc.operation, Operation::Shell) => {
+                        "shell_execution"
+                    }
+                    RunnerError::Process(_)
+                        if matches!(desc.operation, Operation::Comment | Operation::Status) =>
+                    {
+                        "issue_source"
+                    }
+                    _ => "execution",
+                };
+                self.failed(&work.id, job.index, code);
+                Err(e.to_string())
+            }
             Ok(output) => match completed(&work, &desc, output) {
                 Ok(mut value) => match self.lanes.complete(&work.id, &mut value) {
                     Ok(()) => Ok(value),
@@ -535,10 +608,12 @@ impl<'a> Driver<'a> {
                             self.journal.undispatched(&work.id);
                             return self.save(Phase::Running);
                         }
+                        self.failed(&work.id, job.index, "workspace");
                         Err(issue.message)
                     }
                 },
                 Err(error) => {
+                    self.failed(&work.id, job.index, "invalid_output");
                     self.lanes.stopped(&work.id);
                     Err(error)
                 }

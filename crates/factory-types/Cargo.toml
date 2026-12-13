@@ -16,6 +16,7 @@ testing = []
 cap-primitives.workspace = true
 dirs.workspace = true
 factory-module-api.workspace = true
+log.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["serde"] }

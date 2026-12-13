@@ -305,6 +305,11 @@ impl SubagentLauncher for ChildLauncher {
         let mut mcp = spec.mcp.clone();
         if let Some(agent) = &self.agent {
             for failure in unreachable_mcp_servers(agent, &mcp) {
+                log::warn!(
+                    target: "bruk::mcp",
+                    "child={} mcp.server.left_out server={} reason=unsupported_transport",
+                    child.id, failure.server
+                );
                 self.notice(
                     child,
                     format!(
@@ -1122,6 +1127,7 @@ fn session_request(
     .with_environment(session_environment(env.request, env.command_path, resolved))
     .with_redactor(Arc::new(env.redactor.clone()))
     .with_project_id(env.request.project_id)
+    .with_run_step(&env.request.run_id, transcript.step_index)
     .with_network_policy(env.request.sandbox_network.clone())
     .with_tool_policy(ToolPolicy::from(&bundle.tools))
     .with_permission_prompter(Arc::new(prompter));
@@ -1976,6 +1982,11 @@ fn run_through_module(
     if let Some(agent) = &agent {
         for failure in unreachable_mcp_servers(&agent.descriptor, &transcript.mcp) {
             let server = failure.server.clone();
+            log::warn!(
+                target: "bruk::mcp",
+                "run_id={} step_index={} mcp.server.left_out server={server} reason=unsupported_transport",
+                env.request.run_id, transcript.step_index
+            );
             transcript.mcp_failure(env, failure.server, failure.reason, false);
             transcript.mcp.leave_out(&[server]);
         }

@@ -124,25 +124,24 @@ impl ChartLanes {
 
     pub(crate) fn prepare(
         &mut self,
-        run: &Execution,
+        lanes: Vec<Lane>,
         work: &Work,
+        index: usize,
+        descriptor: &factory_workflows::registry::Descriptor,
         env: &mut StepEnv<'_>,
     ) -> Result<(), String> {
-        let descriptor = run.descriptor(&work.id)?;
         let checked = matches!(
             descriptor.operation,
             Operation::Shell | Operation::Module(..)
         ) && !descriptor.writes_workspace(&work.input);
         self.tx = Some(env.tx.clone());
         self.set_redactor(&env.redactor);
-        let lanes = run.lane_stack_with(&work.id, |name| {
-            let sandbox = name
-                .and_then(|name| env.request.catalog.resolve_agent(name).ok())
-                .and_then(|agent| agent.sandbox)
-                .unwrap_or(env.request.default_sandbox);
-            sandbox == factory_types::ProjectSandboxMode::ReadOnly
-        })?;
         let (dir, copy, shared) = self.begin(lanes, work, checked)?;
+        if checked && !self.checks.contains_key(&dir) {
+            log::warn!(target: "bruk::workflow",
+                "workflow.step.read_only_unchecked {} step_index={index} err=snapshot_failed",
+                work.id.log_fields());
+        }
         env.working_dir = dir;
         env.shared_working_dir = shared;
         if let Some(copy) = copy {

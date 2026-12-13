@@ -22,12 +22,12 @@ use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
         AgentDescriptor, AgentError, AgentEvent, AgentSession, AgentSessionCallbacks,
-        BRUK_MCP_SERVER, BRUK_MCP_TOKEN_ENV, McpServerConfig, PermissionDecision,
+        BRUK_MCP_SERVER, BRUK_MCP_TOKEN_ENV, McpServerConfig, McpServerState, PermissionDecision,
         PermissionRequest, PromptRequest, SandboxMode, SessionConfigOption, SessionStartRequest,
         StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport, UsageScope,
         mcp_server_name_reads_as,
     },
-    services::{SessionEnvToken, SettingsScope},
+    services::{SessionEnvToken, SettingsScope, diagnostic_id},
     settings::SettingsMap,
 };
 use factory_secrets::SecretRedactor;
@@ -38,7 +38,7 @@ use crate::{
     HostError, ModuleHost, SessionEnvironment,
     approval::{
         PermissionAnswer, PermissionBroker, PermissionPrompt, PermissionPrompter, PromptSettled,
-        wait_label,
+        permission_host, permission_program, wait_label,
     },
     bruk_mcp::{BrukMcpEndpoint, BrukToolHandler, BrukTools},
     clock::{Clock, SharedClock, Waker},
@@ -126,6 +126,8 @@ pub struct SessionRequest {
     pub redactor: Option<Arc<SecretRedactor>>,
     /// The project, for its settings.
     pub project_id: Option<u64>,
+    /// Host-side log fields inherited by child sessions.
+    origin: String,
     pub resume_session_id: Option<String>,
     pub replay_history: bool,
     /// How long the agent may send nothing during a turn before the host cancels it (BRUK-116):
@@ -355,6 +357,7 @@ impl SessionRequest {
             environment: SessionEnvironment::new(),
             redactor: None,
             project_id: None,
+            origin: String::new(),
             resume_session_id: None,
             replay_history: false,
             quiet_timeout: None,
@@ -463,6 +466,18 @@ impl SessionRequest {
     #[must_use]
     pub fn with_project_id(mut self, project_id: u64) -> Self {
         self.project_id = Some(project_id);
+        self
+    }
+
+    #[must_use]
+    pub fn with_chat_id(mut self, chat_id: &str) -> Self {
+        self.origin = format!(" chat_id={chat_id}");
+        self
+    }
+
+    #[must_use]
+    pub fn with_run_step(mut self, run_id: &str, step_index: usize) -> Self {
+        self.origin = format!(" run_id={run_id} step_index={step_index}");
         self
     }
 
@@ -801,7 +816,37 @@ impl HostCallbacks {
         )
     }
 
+    fn mcp_failed(&self, server: &str, message: Option<&str>) {
+        // Agent messages can quote server commands, auth URLs or stderr.
+        let message = message.unwrap_or_default().to_ascii_lowercase();
+        let reason = if message.contains("timed out") || message.contains("timeout") {
+            "timeout"
+        } else if message.contains("not found") || message.contains("enoent") {
+            "not_found"
+        } else if message.contains("auth") || message.contains("401") {
+            "authentication"
+        } else if message.contains("refused") {
+            "connection_refused"
+        } else {
+            "start_failed"
+        };
+        let server = if factory_config::mcp::validate_server_name(server).is_ok() {
+            server
+        } else {
+            "unknown"
+        };
+        log::warn!(target: "bruk::mcp", "{} mcp.server.failed server={server} message={reason}", self.label);
+    }
+
     fn redact_error(&self, err: AgentError) -> AgentError {
+        if let AgentError::McpServerFailed {
+            server_name,
+            message,
+            ..
+        } = &err
+        {
+            self.mcp_failed(server_name, Some(message));
+        }
         let err = lock(&self.state).redactor.error(err);
         match &self.copy_paths {
             Some(paths) => paths.shown.error(err),
@@ -811,7 +856,19 @@ impl HostCallbacks {
 }
 
 impl AgentSessionCallbacks for HostCallbacks {
+    fn session_key(&self) -> Option<u64> {
+        Some(self.session_key)
+    }
+
     fn on_event(&self, event: AgentEvent) {
+        if let AgentEvent::McpServerStatus {
+            server_name,
+            message,
+            state: McpServerState::Failed,
+        } = &event
+        {
+            self.mcp_failed(server_name, message.as_deref());
+        }
         // Starting subagents and waiting for them isn't work: an agent that only waits for
         // subagents that have gone quiet goes quiet with them (BRUK-123), whatever else it sends
         // between waits (BRUK-152).
@@ -849,7 +906,19 @@ impl AgentSessionCallbacks for HostCallbacks {
         match policy::rule(&request, &self.policy) {
             Ruling::Answer(decision, reason) => {
                 if let Some(reason) = reason {
-                    self.refused(&request, reason);
+                    self.refused(&request, "policy", reason);
+                } else if request.network_host.is_some() || request.escapes_sandbox {
+                    let reason = if self.policy.sandbox_mode() == SandboxMode::FullAccess {
+                        "full_access"
+                    } else if policy::is_mcp_call(&request) {
+                        "mcp_tool"
+                    } else {
+                        "trusted_host"
+                    };
+                    log::info!(target: "bruk::modules",
+                        "{} permission=allowed_by_policy kind={:?} host={} program={} escapes_sandbox={} reason={reason}",
+                        self.label, request.kind, self.permission_host(&request),
+                        self.permission_program(&request), request.escapes_sandbox);
                 }
                 decision
             }
@@ -939,19 +1008,34 @@ impl HostCallbacks {
                 || lock(&self.bruk_calls).contains(&request.tool_call_id))
     }
 
+    fn permission_host(&self, request: &PermissionRequest) -> String {
+        lock(&self.state)
+            .redactor
+            .text(permission_host(request.network_host.as_deref()))
+    }
+
+    fn permission_program(&self, request: &PermissionRequest) -> String {
+        lock(&self.state)
+            .redactor
+            .text(permission_program(request.command.as_deref()))
+    }
+
     /// Records a refusal: logged, shown in the transcript, and kept for the turn's follow-up
     /// prompt.
-    fn refused(&self, request: &PermissionRequest, reason: String) {
+    fn refused(&self, request: &PermissionRequest, category: &str, reason: String) {
         let mut state = lock(&self.state);
         let title = self.shown(&state.redactor.text(&request.title));
         // A reason can quote the command, which can hold a secret.
         let reason = self.shown(&state.redactor.text(&reason));
         log::info!(
             target: "bruk::modules",
-            "{} permission=refused kind={:?} mode={:?}",
+            "{} permission=refused kind={:?} mode={:?} tool={} host={} program={} escapes_sandbox={} reason={category}",
             self.label,
             request.kind,
-            self.policy.sandbox_mode()
+            self.policy.sandbox_mode(),
+            state.redactor.text(request.tool_name.as_deref().map_or("-", diagnostic_id)),
+            state.redactor.text(permission_host(request.network_host.as_deref())),
+            state.redactor.text(permission_program(request.command.as_deref())), request.escapes_sandbox
         );
         self.emit_locked(
             &mut state,
@@ -972,6 +1056,7 @@ impl HostCallbacks {
         let Some(prompter) = self.prompter.as_ref() else {
             self.refused(
                 request,
+                "no_prompter",
                 format!(
                     "{subject} needs someone to allow it, and there's nobody Bruk can ask here"
                 ),
@@ -979,6 +1064,8 @@ impl HostCallbacks {
             return policy::refuse(request);
         };
         if self.stops_asking() {
+            log::info!(target: "bruk::modules", "{} permission=cancelled kind={:?} host={} program={} reason=stopping",
+                self.label, request.kind, self.permission_host(request), self.permission_program(request));
             return PermissionDecision::Cancelled;
         }
         let id = self.permissions.open(self.session_key);
@@ -1013,10 +1100,11 @@ impl HostCallbacks {
         };
         log::info!(
             target: "bruk::modules",
-            "{} permission=asking id={id} kind={:?} network={} escapes_sandbox={} timeout_ms={}",
+            "{} permission=asking id={id} kind={:?} host={} program={} escapes_sandbox={} timeout_ms={}",
             self.label,
             request.kind,
-            request.network_host.is_some(),
+            permission_host(prompt.network_host.as_deref()),
+            permission_program(prompt.command.as_deref()),
             request.escapes_sandbox,
             self.permission_timeout.as_millis()
         );
@@ -1037,7 +1125,7 @@ impl HostCallbacks {
             PromptSettled::Allowed => {
                 let (decision, reason) = policy::allow_once(request);
                 match reason {
-                    Some(reason) => self.refused(request, reason),
+                    Some(reason) => self.refused(request, "no_allow_once", reason),
                     None => self.emit(AgentEvent::warning(format!(
                         "Allowed once: {} may {}.",
                         prompt.agent,
@@ -1047,12 +1135,13 @@ impl HostCallbacks {
                 decision
             }
             PromptSettled::Denied => {
-                self.refused(request, format!("the user denied {subject}"));
+                self.refused(request, "user_denied", format!("the user denied {subject}"));
                 policy::refuse(request)
             }
             PromptSettled::TimedOut => {
                 self.refused(
                     request,
+                    "timeout",
                     format!(
                         "nobody allowed {subject} within {}, so Bruk denied it",
                         wait_label(self.permission_timeout)
@@ -1259,7 +1348,7 @@ impl SessionInner {
         }
         // Nothing of the agent's runs now to write its files again.
         drop(lock(&self.agent_files).take());
-        log::debug!(
+        log::info!(
             target: "bruk::modules",
             "{} session.closed processes={stopped}",
             self.callbacks.label
@@ -1925,7 +2014,17 @@ impl ModuleHost {
         let (agent, _opening) = self.loaded_busy(request.provider.as_str())?;
         let descriptor = &agent.descriptor;
         let capabilities = &descriptor.capabilities;
-        let label = format!("module={} agent={}", agent.module_id, descriptor.id);
+        let session_key = NEXT_SESSION_KEY.fetch_add(1, Ordering::SeqCst);
+        let label = format!(
+            "module={} agent={} session_key={session_key}{} subagent={}",
+            agent.module_id,
+            descriptor.id,
+            request.origin,
+            request.subagent_id.as_deref().unwrap_or("none")
+        );
+        if let Some(tools) = &request.bruk_tools {
+            tools.handler.set_parent(session_key);
+        }
 
         // The files the agent writes where it works: never over a file the repository tracks,
         // kept out of git, and in the user's own checkout deleted once the last session writing
@@ -1986,7 +2085,16 @@ impl ModuleHost {
         if request.sandbox_mode == SandboxMode::ReadOnly {
             mcp.keep_named_only();
         }
+        let left_out = |server: &str, reason: &str| {
+            log::info!(target: "bruk::mcp", "{label} mcp.server.left_out server={server} reason={reason}");
+        };
         let mut warnings = Vec::new();
+        for server in &mcp.unnamed_left_out {
+            left_out(server, "read_only");
+        }
+        for server in &mcp.not_allowed_left_out {
+            left_out(server, "not_allowed");
+        }
         if !mcp.unnamed_left_out.is_empty() {
             warnings.push(format!(
                 "Read-only steps and chats only start the MCP servers their agent or step names under `mcp:`, so this session starts without {}.",
@@ -2005,6 +2113,7 @@ impl ModuleHost {
         }
         // A named server has to work, so one a deny rule keeps out is noted, with the rule.
         for denied in &mcp.denied_left_out {
+            left_out(&denied.server, "denied");
             warnings.push(format!(
                 "The agent's tool list denies `{}`, so this session starts without the MCP server `{}`, though its agent or step names it under `mcp:`.",
                 denied.rule, denied.server
@@ -2023,12 +2132,14 @@ impl ModuleHost {
             // Bruk's own server's name, and names whose tools agents would take for its tools
             // (`bruk__x`'s are `mcp__bruk__x__<tool>` to Claude), which the policy would allow.
             if server.name == BRUK_MCP_SERVER {
+                left_out(&server.name, "name_clash");
                 warnings.push(format!(
                     "`{BRUK_MCP_SERVER}` is the name of Bruk's own MCP server, so this session starts without the MCP server of that name. Rename it to use it."
                 ));
                 continue;
             }
             if mcp_server_name_reads_as(&server.name, BRUK_MCP_SERVER) {
+                left_out(&server.name, "name_clash");
                 warnings.push(format!(
                     "Agents would take the tools of the MCP server `{}` for those of Bruk's own server, `{BRUK_MCP_SERVER}`, so this session starts without it. Rename it to use it.",
                     server.name
@@ -2038,6 +2149,7 @@ impl ModuleHost {
             if capabilities.supports_mcp(&server.transport) {
                 servers.push(server);
             } else {
+                left_out(&server.name, "unsupported_transport");
                 warnings.push(format!(
                     "{} can't start {} MCP servers, so this session starts without `{}`.",
                     descriptor.name,
@@ -2060,6 +2172,7 @@ impl ModuleHost {
         // have it starts without it: subagents are all it serves.
         let bruk_mcp = match &request.bruk_tools {
             Some(_) if !capabilities.supports_mcp_stdio => {
+                left_out(BRUK_MCP_SERVER, "unsupported_transport");
                 warnings.push(format!(
                     "{} can't start stdio MCP servers, so this session starts without Bruk's own tools: subagents aren't available in it.",
                     descriptor.name
@@ -2067,7 +2180,7 @@ impl ModuleHost {
                 None
             }
             Some(_) if !self.shared.bruk_mcp.has_relay() => {
-                log::warn!(target: "bruk::modules", "{label} bruk_mcp.no_relay");
+                log::warn!(target: "bruk::mcp", "{label} bruk_mcp.no_relay");
                 warnings.push(
                     "This build of Bruk can't give agents its own tools, so this session starts without them: subagents aren't available in it."
                         .to_owned(),
@@ -2109,7 +2222,7 @@ impl ModuleHost {
                 .with_protected_folders(capabilities.protected_folders.iter().cloned()),
             label: label.clone(),
             agent_name: descriptor.name.clone(),
-            session_key: NEXT_SESSION_KEY.fetch_add(1, Ordering::SeqCst),
+            session_key,
             permissions: Arc::clone(&self.shared.permissions),
             prompter: request
                 .permission_prompter
@@ -2171,6 +2284,8 @@ impl ModuleHost {
             callbacks.emit(AgentEvent::warning(warning));
         }
 
+        let model = start.model.clone();
+        let effort = start.reasoning_effort.clone();
         let opened = guard("starting a session", || {
             agent.provider.open_session(
                 &agent.ctx,
@@ -2185,6 +2300,7 @@ impl ModuleHost {
             Ok(session) => session,
             Err(err) => {
                 self.shared.processes.stop_session(&token);
+                log::warn!(target: "bruk::modules", "{label} session.open_failed err={}", err.kind());
                 return Err(HostError::Agent(callbacks.redact_error(err)));
             }
         };
@@ -2192,7 +2308,10 @@ impl ModuleHost {
         callbacks.close_streams();
         log::info!(
             target: "bruk::modules",
-            "{label} session.opened mode={:?} isolated={} copy={} mcp={} bruk_tools={}",
+            "{label} session.opened session_id={} resume={} model={} effort={} project={} mode={:?} isolated={} copy={} mcp={} bruk_tools={}",
+            diagnostic_id(session.session_id()), request.resume_session_id.is_some(),
+            model.as_deref().map_or("default", diagnostic_id), effort.as_deref().map_or("default", diagnostic_id),
+            request.project_id.map_or_else(|| "-".to_owned(), |id| id.to_string()),
             request.sandbox_mode,
             request.is_isolated_worktree,
             copy.is_some(),

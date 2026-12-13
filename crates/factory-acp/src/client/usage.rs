@@ -142,6 +142,8 @@ pub(crate) struct UsageTracker {
     /// A turn has ended in this session: what the total goes up by between turns from then on is
     /// the agent's own work after it.
     turn_ended: bool,
+    warned_currency: bool,
+    warned_decrease: bool,
 }
 
 impl UsageTracker {
@@ -164,12 +166,33 @@ impl UsageTracker {
             turn_start,
             in_turn: false,
             turn_ended: false,
+            warned_currency: false,
+            warned_decrease: false,
         }
     }
 
     /// The latest running cost, in millionths of a dollar.
     pub(crate) fn cost_total(&self) -> Option<u64> {
         self.cost_total
+    }
+
+    /// Warn at most once per session for each kind of lost or clamped cost.
+    pub(crate) fn cost_warning(&mut self, cost: Option<(f64, &str)>) -> Option<&'static str> {
+        let (amount, currency) = cost?;
+        if !currency.eq_ignore_ascii_case("USD") {
+            return (!std::mem::replace(&mut self.warned_currency, true))
+                .then_some("acp.usage.cost_ignored reason=non_usd");
+        }
+        if !self.warned_decrease
+            && self
+                .cost_total
+                .or(self.turn_start)
+                .is_some_and(|last| micros(amount) < last)
+        {
+            self.warned_decrease = true;
+            return Some("acp.usage.cost_decreased");
+        }
+        None
     }
 
     /// Takes in a `usage_update`, and returns the session's totals so far for the host, with,
@@ -332,6 +355,23 @@ mod tests {
         });
         assert_eq!(counted(even.clone(), InputTokens::Detect), (800, 300));
         assert_eq!(counted(even, InputTokens::ExcludesCached), (1000, 100));
+    }
+
+    #[test]
+    fn cost_warnings_are_independent_and_once_per_session() {
+        let mut usage =
+            UsageTracker::new(OpenKind::Resume, InputTokens::Detect, false, Some(10_000));
+        let foreign = Some((1., "EUR"));
+        let lower = Some((0.005, "USD"));
+        assert_eq!(
+            usage.cost_warning(foreign),
+            Some("acp.usage.cost_ignored reason=non_usd")
+        );
+        assert_eq!(usage.cost_warning(foreign), None);
+        assert_eq!(usage.cost_warning(lower), Some("acp.usage.cost_decreased"));
+        assert_eq!(usage.cost_warning(lower), None);
+        usage.on_update(1, 2, lower);
+        assert_eq!(usage.finish_turn(None, None).unwrap().cost_micros, Some(0));
     }
 
     #[test]

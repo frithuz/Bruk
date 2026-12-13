@@ -13,7 +13,7 @@ fn main() -> impl std::process::Termination {
         std::process::exit(code);
     }
 
-    factory_app::boot_log::init("cargo_main");
+    factory_app::init_logging("cargo_main");
     let root = factory_app::with_embedded_fonts(platform::Root::of::<factory_app::App>());
     let icon = app_icon_path();
     factory_app::boot_log::event(

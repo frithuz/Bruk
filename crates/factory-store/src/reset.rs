@@ -544,6 +544,7 @@ fn sign_out_of_agents(host: &ModuleHost, home: &BrukHome) -> Vec<String> {
         if !module.enabled
             && let Err(err) = host.set_module_enabled(id, true)
         {
+            log::warn!(target: "bruk::modules", "reset.sign_out_failed module={id} reason=enable_failed");
             left.push(format!("{}: {err}", module.manifest.name));
             continue;
         }
@@ -570,7 +571,21 @@ fn sign_out_of(host: &ModuleHost, agent: &AgentInfo) -> Result<(), String> {
         return Ok(());
     }
     let id = agent.descriptor.id.as_str();
-    let status = host.status(id).map_err(|err| err.to_string())?;
+    let failed = |stage: &str, err: factory_modules::HostError| {
+        let reason = match &err {
+            factory_modules::HostError::Agent(err) => err.kind(),
+            factory_modules::HostError::Module(factory_module_api::ModuleError::Agent {
+                error,
+            }) => error.kind(),
+            factory_modules::HostError::ModuleOff { .. } => "module_off",
+            factory_modules::HostError::ModuleBusy { .. } => "module_busy",
+            factory_modules::HostError::Storage(_) => "storage",
+            _ => "host_error",
+        };
+        log::warn!(target: "bruk::modules", "reset.sign_out_failed agent={id} stage={stage} reason={reason}");
+        err.to_string()
+    };
+    let status = host.status(id).map_err(|err| failed("status", err))?;
     let only_bruks = match (&status.install, &status.auth) {
         // Not there to sign out, or to have signed in.
         (InstallStatus::NotInstalled { .. }, _) => false,
@@ -589,7 +604,7 @@ fn sign_out_of(host: &ModuleHost, agent: &AgentInfo) -> Result<(), String> {
     if !only_bruks {
         return Ok(());
     }
-    host.sign_out(id).map_err(|err| err.to_string())?;
+    host.sign_out(id).map_err(|err| failed("sign_out", err))?;
     log::info!(target: "bruk::modules", "reset.signed_out agent={id}");
     Ok(())
 }

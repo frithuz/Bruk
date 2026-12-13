@@ -545,6 +545,78 @@ pub(crate) fn capture_logs(run: impl FnOnce()) -> Vec<(log::Level, String)> {
 }
 
 #[test]
+fn system_log_keeps_loop_and_handler_decisions_without_step_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Memory::default());
+    let (mut req, launch) = launch_for(
+        dir.path(),
+        r#"
+id: test
+initial: probe
+context: {round: 0}
+states:
+  probe:
+    entry: [{type: bruk.increment, params: {field: round}}]
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: 'echo private-shell-body'}
+      onDone:
+        - guard: {type: bruk.attempts_left, params: {field: round, limit: 2}}
+          target: probe
+          reenter: true
+        - target: discard
+  discard:
+    invoke:
+      id: rollback
+      src: bruk.reset
+      onError: {target: report}
+  report:
+    invoke:
+      id: note
+      src: bruk.comment
+      input: {body: private-comment-text}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+        &store,
+    );
+    req.run_id = "log-loop".into();
+    req.use_isolated_worktrees = true;
+    let records = capture_logs(|| {
+        let events = launch_events(req, launch);
+        assert!(matches!(
+            events.last(),
+            Some(RunnerEvent::RunFinished {
+                status: RunExecutionState::Succeeded,
+                ..
+            })
+        ));
+    });
+    let lines = records
+        .iter()
+        .filter(|(level, text)| *level <= log::Level::Info && text.contains("run_id=log-loop "))
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for event in [
+        "workflow.worktree.skipped",
+        "workflow.step.start run_id=log-loop step_index=0",
+        "workflow.loop.judged run_id=log-loop loop=probe",
+        "max=2 result=again",
+        "max=2 result=out_of_attempts",
+        "workflow.branch.taken run_id=log-loop branch=probe case=[discard]",
+        "workflow.step.failed run_id=log-loop step_index=",
+        "step=discard/rollback retryable=false err=workspace",
+        "workflow.step.handled run_id=log-loop step=discard handler=onError",
+        "workflow.step.issue_skipped",
+    ] {
+        assert!(lines.contains(event), "missing {event} in {lines}");
+    }
+    assert!(!lines.contains("private-"));
+}
+
+#[test]
 fn system_log_follows_a_retry_into_parallel_gates_without_their_contents() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Memory::default());

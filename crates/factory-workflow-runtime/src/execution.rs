@@ -340,6 +340,9 @@ impl Execution {
                 let child = self.children.remove(&path.clone()).unwrap();
                 let descriptor = self.registry.resolve(&child.invocation.src)?;
                 let event = child_result(&child.run, descriptor, child.invocation.id);
+                if let Event::Failed(id, _) = &event {
+                    log_composite_failure(id, "child");
+                }
                 self.deliver(&child.parent, event)?;
                 continue;
             }
@@ -382,12 +385,21 @@ impl Execution {
                 if self.children.contains_key(&path) {
                     continue;
                 }
+                // A composite runs here and never reaches the runner's step dispatcher.
+                log::info!(target: "bruk::workflow",
+                    "workflow.step.start {} step_index=- step={} kind={} lane=-",
+                    job.id.log_fields(), job.invoke_id.escape_debug(), job.src.escape_debug());
                 let machine = self
                     .machines
                     .get(canonical)
-                    .ok_or("Missing composite definition")?
+                    .ok_or_else(|| {
+                        log_composite_failure(&job.id, "missing_definition");
+                        "Missing composite definition"
+                    })?
                     .under(&path);
-                let input = descriptor.bind(job.input.clone())?;
+                let input = descriptor
+                    .bind(job.input.clone())
+                    .inspect_err(|_| log_composite_failure(&job.id, "binding"))?;
                 match machine.start(&job.id.run_id, input, self.root.now()) {
                     Ok(mut run) => {
                         self.collect(&path, run.take_emitted());
@@ -401,6 +413,7 @@ impl Execution {
                         );
                     }
                     Err(message) => {
+                        log_composite_failure(&job.id, "startup");
                         self.deliver(&parent, Event::Failed(job.id, json!({"message":message})))?;
                         mounted = true;
                         break;
@@ -503,6 +516,12 @@ fn root_inputs(doc: &Document, mut inputs: Value) -> Result<Value, String> {
         }
     }
     Ok(inputs)
+}
+
+fn log_composite_failure(id: &WorkId, err: &str) {
+    log::warn!(target: "bruk::workflow",
+        "workflow.step.failed {} step_index=- step={} retryable=false err={err}",
+        id.log_fields(), id.path.id().unwrap_or("-").escape_debug());
 }
 
 fn child_result(run: &Run, desc: &Descriptor, id: WorkId) -> Event {

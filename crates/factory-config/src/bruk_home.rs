@@ -237,35 +237,55 @@ impl HomeEnvironment {
 
     /// The folder remembered from a previous setup, if the locator file names one.
     pub fn remembered_root(&self) -> Option<PathBuf> {
-        let raw = fs::read_to_string(&self.locator_path).ok()?;
-        let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
-        let path = PathBuf::from(line);
-        path.is_absolute().then_some(path)
+        let raw = match fs::read_to_string(&self.locator_path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                log::warn!(target: "bruk::storage", "bruk_home.locator_read_failed err={err} fallback=default");
+                return None;
+            }
+        };
+        let path = raw
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(PathBuf::from);
+        if path.as_ref().is_some_and(|path| path.is_absolute()) {
+            return path;
+        }
+        log::warn!(target: "bruk::storage", "bruk_home.locator_read_failed err=invalid_path fallback=default");
+        None
     }
 
     /// Decides which folder to open, or that first-launch setup is needed.
     pub fn resolve(&self) -> HomeResolution {
+        self.resolve_with_source().0
+    }
+
+    /// Resolves the home and reports its origin without exposing the path in diagnostics.
+    pub fn resolve_with_source(&self) -> (HomeResolution, &'static str) {
         if let Some(root) = &self.env_override {
-            return HomeResolution::Ready(BrukHome::at(root.clone()));
+            return (
+                HomeResolution::Ready(BrukHome::at(root.clone())),
+                BRUK_HOME_ENV,
+            );
         }
-        if let Some(root) = self.remembered_root() {
-            let home = BrukHome::at(root);
-            return if home.is_initialized() {
-                HomeResolution::Ready(home)
-            } else {
-                HomeResolution::NeedsSetup {
-                    suggested_root: home.root().to_path_buf(),
-                }
-            };
-        }
-        let default_home = BrukHome::at(self.default_root.clone());
-        if default_home.is_initialized() {
-            HomeResolution::Ready(default_home)
+        let (root, source) = match self.remembered_root() {
+            Some(root) => (root, "remembered"),
+            None => (self.default_root.clone(), "default"),
+        };
+        let home = BrukHome::at(root);
+        let resolution = if home.is_initialized() {
+            HomeResolution::Ready(home)
         } else {
-            HomeResolution::NeedsSetup {
-                suggested_root: self.default_root.clone(),
+            if source == "remembered" {
+                log::warn!(target: "bruk::storage", "bruk_home.remembered_unavailable fallback=setup");
             }
-        }
+            HomeResolution::NeedsSetup {
+                suggested_root: home.root().to_path_buf(),
+            }
+        };
+        (resolution, source)
     }
 
     /// Completes first-launch setup for the folder typed or picked by the user.
@@ -677,7 +697,10 @@ pub fn init_local_repository(
         message: err.to_string(),
     })?;
 
-    let cleanup = || {
+    let failed = |stage: &str, err: &dyn std::fmt::Display| {
+        // Git hooks can print arbitrary file contents. Only retain the
+        // exit status or OS error here, leaving stderr to the UI.
+        log::error!(target: "bruk::storage", "git.init_local.failed dest={} stage={stage} err={err}", destination.display());
         if !existed {
             let _ = fs::remove_dir_all(destination);
         } else {
@@ -693,11 +716,11 @@ pub fn init_local_repository(
         .stdin(Stdio::null())
         .output()
         .map_err(|err| {
-            cleanup();
+            failed("init", &err);
             InitRepositoryError::GitUnavailable(err.to_string())
         })?;
     if !init_output.status.success() {
-        cleanup();
+        failed("init", &init_output.status);
         let stderr = String::from_utf8_lossy(&init_output.stderr)
             .trim()
             .to_owned();
@@ -718,7 +741,7 @@ pub fn init_local_repository(
         };
         let readme_path = destination.join("README.md");
         if let Err(err) = fs::write(&readme_path, format!("# {title}\n")) {
-            cleanup();
+            failed("readme", &err);
             return Err(InitRepositoryError::WriteFile {
                 path: readme_path,
                 message: err.to_string(),
@@ -735,11 +758,11 @@ pub fn init_local_repository(
                 .stdin(Stdio::null())
                 .output()
                 .map_err(|err| {
-                    cleanup();
+                    failed("add", &err);
                     InitRepositoryError::GitUnavailable(err.to_string())
                 })?;
             if !add_output.status.success() {
-                cleanup();
+                failed("add", &add_output.status);
                 let stderr = String::from_utf8_lossy(&add_output.stderr)
                     .trim()
                     .to_owned();
@@ -772,11 +795,11 @@ pub fn init_local_repository(
         commit_cmd.args(["-m", "Initial commit"]);
 
         let commit_output = commit_cmd.output().map_err(|err| {
-            cleanup();
+            failed("commit", &err);
             InitRepositoryError::GitUnavailable(err.to_string())
         })?;
         if !commit_output.status.success() {
-            cleanup();
+            failed("commit", &commit_output.status);
             let stderr = String::from_utf8_lossy(&commit_output.stderr)
                 .trim()
                 .to_owned();
@@ -857,10 +880,28 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let mut env = test_environment(temp.path());
         env.env_override = Some(temp.path().join("from-env"));
+        assert_eq!(env.resolve_with_source().1, BRUK_HOME_ENV);
         assert_eq!(
             env.resolve(),
             HomeResolution::Ready(BrukHome::at(temp.path().join("from-env")))
         );
+    }
+
+    #[test]
+    fn unreadable_locator_falls_back_to_default_without_changing_it() {
+        let temp = TempDir::new().unwrap();
+        let env = test_environment(temp.path());
+        fs::create_dir_all(&env.locator_path).unwrap();
+        assert_eq!(
+            env.resolve_with_source(),
+            (
+                HomeResolution::NeedsSetup {
+                    suggested_root: env.default_root.clone(),
+                },
+                "default"
+            )
+        );
+        assert!(env.locator_path.is_dir());
     }
 
     #[test]
@@ -892,6 +933,7 @@ mod tests {
         let setup = env.set_up(&custom.display().to_string()).unwrap();
         assert!(!setup.adopted_existing);
         assert_eq!(env.remembered_root(), Some(custom.clone()));
+        assert_eq!(env.resolve_with_source().1, "remembered");
         fs::write(setup.home.database_path(), b"db").unwrap();
         assert_eq!(
             env.resolve(),

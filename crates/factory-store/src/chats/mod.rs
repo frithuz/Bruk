@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use factory_chat::{
     ChatContextUsage, ChatEntry, ChatGitStatus, ChatNoticeTone, ChatSession, ChatSessionStatus,
     ChatSessionSummary, ChatTokenBreakdown, ChatTurnControl, ChatUsageDelta, ChatWorkspace,
-    ChatWorktree, remove_chat_worktree, worktree_has_submodules,
+    ChatWorktree, chat::remove_worktree_for_chat, worktree_has_submodules,
 };
 use factory_modules::{PermissionAnswer, PermissionPrompt};
 use factory_secrets::ChatSecretsCache;
@@ -144,31 +144,40 @@ pub(crate) fn load_chat_sessions(
 ) -> BTreeMap<String, ChatSession> {
     // Saves still being written are read back here.
     crate::chats::saves::flush();
-    let Some(guard) = db.and_then(|arc| arc.lock().ok()) else {
+    let Some(guard) = db.and_then(|arc| {
+        arc.lock()
+            .inspect_err(|err| {
+                log::error!(target: "bruk::storage", "db.list_chat_sessions_failed err={err}");
+            })
+            .ok()
+    }) else {
         return BTreeMap::new();
     };
     let now = current_unix_seconds();
     let mut sessions = BTreeMap::new();
-    for mut session in guard.list_chat_session_headers().unwrap_or_default() {
+    let headers = guard.list_chat_session_headers().inspect_err(|err| {
+        log::error!(target: "bruk::storage", "db.list_chat_sessions_failed err={}", err.diagnostic());
+    }).unwrap_or_default();
+    for mut session in headers {
         if session.is_running() {
             match guard.load_chat_transcript(&session.id) {
                 Ok(entries) => session.load_transcript(entries.unwrap_or_default()),
                 Err(err) => log::error!(
                     target: "bruk::storage",
-                    "db.load_chat_transcript_failed chat_id={} err={err}",
-                    session.id
+                    "db.load_chat_transcript_failed chat_id={} err={}",
+                    session.id, err.diagnostic()
                 ),
             }
         }
-        if !chat_turn_is_active(&session.id)
-            && session.mark_interrupted(now)
-            && let Err(err) = guard.save_chat_session(&session)
-        {
-            log::error!(
-                target: "bruk::storage",
-                "db.save_chat_session_failed chat_id={} err={err}",
-                session.id
-            );
+        if !chat_turn_is_active(&session.id) && session.mark_interrupted(now) {
+            log::info!(target: "bruk::chat", "chat.turn.interrupted chat_id={}", session.id);
+            if let Err(err) = guard.save_chat_session(&session) {
+                log::error!(
+                    target: "bruk::storage",
+                    "db.save_chat_session_failed chat_id={} err={}",
+                    session.id, err.diagnostic()
+                );
+            }
         }
         sessions.insert(session.id.clone(), session);
     }
@@ -252,7 +261,7 @@ impl Chats {
         {
             log::error!(
                 target: "bruk::storage",
-                "db.record_chat_usage_failed chat_id={chat_id} err={err}"
+                "db.record_chat_usage_failed chat_id={chat_id} err={}", err.diagnostic()
             );
         }
     }
@@ -307,7 +316,7 @@ impl Chats {
             Err(err) => {
                 log::error!(
                     target: "bruk::storage",
-                    "db.load_chat_transcript_failed chat_id={chat_id} err={err}"
+                    "db.load_chat_transcript_failed chat_id={chat_id} err={}", err.diagnostic()
                 );
                 false
             }
@@ -1038,6 +1047,7 @@ pub fn delete_chat(id: &str) {
                 );
             }
             remove_deleted_chat_files(
+                &id,
                 files.project_root.as_deref(),
                 files.worktree.as_deref(),
                 files.chat_dir.as_deref(),
@@ -1073,13 +1083,14 @@ pub(crate) struct DeletedChatFiles {
 /// chat's folder. When the worktree has to stay (it has submodules, or git and the fallback
 /// both failed), the chat's folder, which holds it, stays too, and the error says why.
 pub(crate) fn remove_deleted_chat_files(
+    chat_id: &str,
     project_root: Option<&Path>,
     worktree: Option<&Path>,
     chat_dir: Option<&Path>,
 ) -> Result<(), String> {
     if let Some(path) = worktree {
         match project_root {
-            Some(root) => remove_chat_worktree(root, path)?,
+            Some(root) => remove_worktree_for_chat(chat_id, root, path)?,
             // With its project gone there's no repository to remove it through, and it goes
             // with the chat's folder, which mustn't take submodules along.
             None if path.exists() && worktree_has_submodules(path) => {
@@ -1091,8 +1102,11 @@ pub(crate) fn remove_deleted_chat_files(
             None => {}
         }
     }
-    if let Some(dir) = chat_dir {
-        let _ = std::fs::remove_dir_all(dir);
+    if let Some(dir) = chat_dir
+        && let Err(err) = std::fs::remove_dir_all(dir)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!(target: "bruk::chat", "chat.deleted.folder_kept chat_id={chat_id} err={err}");
     }
     Ok(())
 }

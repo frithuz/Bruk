@@ -649,7 +649,9 @@ impl HeldRuns {
     /// The runs the database at `db` has held before a step, and those that failed at a step
     /// Retry Step can run again.
     pub(crate) fn load(db: Option<&Arc<Mutex<ProjectDatabase>>>) -> Self {
-        let db = db.and_then(|db| db.lock().ok());
+        let db = db.and_then(|db| db.lock().inspect_err(|err| {
+            log::error!(target: "bruk::storage", "db.list_held_workflow_runs_failed retryable=unavailable err={err}");
+        }).ok());
         let by_id = |runs: Vec<(PersistedWorkflowRun, HeldRunRecord)>| {
             runs.into_iter()
                 .map(|(mut saved, record)| {
@@ -661,16 +663,21 @@ impl HeldRuns {
         let mut held = Self {
             runs: by_id(
                 db.as_ref()
-                    .and_then(|db| db.list_held_workflow_runs().ok())
+                    .and_then(|db| db.list_held_workflow_runs().inspect_err(|err| {
+                        log::error!(target: "bruk::storage", "db.list_held_workflow_runs_failed err={}", err.diagnostic());
+                    }).ok())
                     .unwrap_or_default(),
             ),
             failed: by_id(
                 db.as_ref()
-                    .and_then(|db| db.list_retryable_workflow_runs().ok())
+                    .and_then(|db| db.list_retryable_workflow_runs().inspect_err(|err| {
+                        log::error!(target: "bruk::storage", "db.list_retryable_workflow_runs_failed err={}", err.diagnostic());
+                    }).ok())
                     .unwrap_or_default(),
             ),
             ..Self::default()
         };
+        log::info!(target: "bruk::workflow", "workflow.held_runs.loaded held={} retryable={}", held.runs.len(), held.failed.len());
         if let Some(db) = db.as_ref() {
             super::recovery::discover(db, &mut held);
         } else {
@@ -1149,11 +1156,15 @@ pub fn open_held_run(run_id: &str) {
 /// before it started), once everything it needs is reachable again.
 pub fn resume_held_run(run_id: &str) {
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
+        log::warn!(target: "bruk::workflow",
+            "workflow.run.resume_refused run_id={run_id} reason=not_held");
         return;
     };
     let held_at = run.held_at();
     // A run held for a change to the agents' settings goes on through Keep or Undo (BRUK-154).
     if held_at == HeldAt::SettingsChanged {
+        log::warn!(target: "bruk::workflow",
+            "workflow.run.resume_refused run_id={run_id} reason=settings_decision_needed");
         return;
     }
     run.try_kept_sign_outs_again();
@@ -1163,6 +1174,8 @@ pub fn resume_held_run(run_id: &str) {
     if held_at != HeldAt::MergeConflict
         && let Some((step, lock)) = locked
     {
+        log::warn!(target: "bruk::workflow",
+            "workflow.run.resume_refused run_id={run_id} reason=agent_locked state={:?}", lock_state(&lock));
         let message = held_message(&run.record.before_step.title, &step.title, &lock, held_at);
         shell().update(|shell| shell.status_message = Some(message));
         return;
@@ -1274,6 +1287,8 @@ fn settle_held_run_settings(run_id: &str, undo: bool) {
     run.try_kept_sign_outs_again();
     let locked = core().with_untracked(|core| run.locked_step(core));
     if let Some((step, lock)) = locked {
+        log::warn!(target: "bruk::workflow",
+            "workflow.run.resume_refused run_id={run_id} reason=agent_locked state={:?}", lock_state(&lock));
         let message = held_message(&run.record.before_step.title, &step.title, &lock, held_at);
         shell().update(|shell| shell.status_message = Some(message));
         return;

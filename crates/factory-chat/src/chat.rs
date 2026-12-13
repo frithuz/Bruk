@@ -38,7 +38,7 @@ use factory_config::{
     SandboxNetworkPolicy,
     mcp::{McpOrigin, McpProblem, ProjectMcpState, ResolvedMcpSet},
 };
-use factory_module_api::CancelToken;
+use factory_module_api::{CancelToken, services::diagnostic_id};
 use factory_modules::{AgentModules, PermissionPrompt, PromptSettled, SubagentSettings, worktrees};
 use factory_secrets::{
     CancellationToken, ChatSecretsCache, ResolvedSecrets, SecretProblem, SecretRedactor,
@@ -1905,9 +1905,14 @@ pub fn execute_chat_turn_blocking(
     control: &ChatTurnControl,
     tx: &mpsc::Sender<ChatEvent>,
 ) -> ChatSessionStatus {
+    let chat_id = &request.session_id;
+    let _span = factory_logging::Interval::chat_turn(chat_id);
     let started = Instant::now();
     log::info!(
-        "chat.turn.start provider={} resume={} prompt_chars={} attachments={} worktree={}",
+        target: "bruk::chat",
+        "chat.turn.start chat_id={chat_id} model={} effort={} provider={} resume={} prompt_chars={} attachments={} worktree={}",
+        request.model.as_deref().map_or("default", diagnostic_id),
+        request.reasoning_effort.as_deref().map_or("default", diagnostic_id),
         request.provider.label(),
         request.resumable_session_id().is_some(),
         request.prompt.chars().count(),
@@ -1920,20 +1925,17 @@ pub fn execute_chat_turn_blocking(
         Err(err) => (ChatSessionStatus::Failed, Some(err.to_string())),
     };
     let elapsed_ms = started.elapsed().as_millis();
-    match (&status, &error) {
-        (ChatSessionStatus::Failed, Some(err)) => log::error!(
-            "chat.turn.finished provider={} status={status:?} elapsed_ms={elapsed_ms} err={err}",
-            request.provider.label(),
-        ),
-        (ChatSessionStatus::Stopped, _) => log::info!(
-            "chat.turn.finished provider={} status=Stopped elapsed_ms={elapsed_ms}",
-            request.provider.label(),
-        ),
-        _ => log::info!(
-            "chat.turn.finished provider={} status={status:?} elapsed_ms={elapsed_ms}",
-            request.provider.label(),
-        ),
-    }
+    // Error text is for the transcript. It can contain the agent's last stderr lines.
+    let level = if status == ChatSessionStatus::Failed {
+        log::Level::Error
+    } else {
+        log::Level::Info
+    };
+    log::log!(
+        target: "bruk::chat", level,
+        "chat.turn.finished chat_id={chat_id} provider={} status={status:?} elapsed_ms={elapsed_ms}",
+        request.provider.label()
+    );
     let _ = tx.send(ChatEvent::TurnFinished { status, error });
     status
 }
@@ -2077,6 +2079,16 @@ fn ensure_chat_worktree(setup: &ChatWorktreeSetup) -> Result<Option<String>, Str
 /// `project_root` is (it was deleted or moved, say), there's no lock to hold, and the folder
 /// still goes.
 pub fn remove_chat_worktree(project_root: &Path, path: &Path) -> Result<(), String> {
+    remove_worktree_for_chat("-", project_root, path)
+}
+
+pub fn remove_worktree_for_chat(
+    chat_id: &str,
+    project_root: &Path,
+    path: &Path,
+) -> Result<(), String> {
+    use crate::chat_git::git_failure_kind;
+
     let common_dir = worktrees::git_common_dir(project_root).ok();
     let locked = |args: &[&str], timeout| {
         let git = || worktrees::locked_git(project_root, args, timeout);
@@ -2087,8 +2099,8 @@ pub fn remove_chat_worktree(project_root: &Path, path: &Path) -> Result<(), Stri
     };
     if path.exists() {
         if worktree_has_submodules(path) {
-            log::warn!(
-                "chat.worktree.remove_refused reason=submodules path={}",
+            log::warn!(target: "bruk::chat",
+                "chat.worktree.remove_refused chat_id={chat_id} reason=submodules path={}",
                 path.display()
             );
             return Err(format!(
@@ -2097,25 +2109,25 @@ pub fn remove_chat_worktree(project_root: &Path, path: &Path) -> Result<(), Stri
             ));
         }
         let path_arg = path.to_string_lossy().into_owned();
-        if locked(
+        let Err(git_err) = locked(
             &["worktree", "remove", "--force", &path_arg],
             worktrees::GIT_WORKTREE_REMOVE_TIMEOUT,
-        )
-        .is_ok()
-        {
-            log::info!("chat.worktree.removed path={}", path.display());
+        ) else {
+            log::info!(target: "bruk::chat", "chat.worktree.removed chat_id={chat_id} path={}", path.display());
             return Ok(());
-        }
+        };
         std::fs::remove_dir_all(path).map_err(|err| {
-            log::warn!(
-                "chat.worktree.remove_failed path={} err={err}",
+            log::warn!(target: "bruk::chat",
+                "chat.worktree.remove_failed chat_id={chat_id} path={} err={err}",
                 path.display()
             );
             format!("Couldn't remove {}: {err}", path.display())
         })?;
-        log::info!("chat.worktree.removed_fallback path={}", path.display());
+        log::info!(target: "bruk::chat", "chat.worktree.removed_fallback chat_id={chat_id} path={} git_err={}", path.display(), git_failure_kind(&git_err));
     }
-    let _ = locked(&["worktree", "prune"], worktrees::GIT_TIMEOUT);
+    if let Err(err) = locked(&["worktree", "prune"], worktrees::GIT_TIMEOUT) {
+        log::warn!(target: "bruk::chat", "chat.worktree.git_prune_failed chat_id={chat_id} err={}", git_failure_kind(&err));
+    }
     Ok(())
 }
 

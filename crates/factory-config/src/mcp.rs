@@ -259,14 +259,22 @@ pub fn load_project_mcp(dir: &Path) -> ProjectMcpState {
             Ok(bytes) => match parse_mcp_json(&String::from_utf8_lossy(&bytes)) {
                 Ok((servers, invalid)) => {
                     if !invalid.is_empty() {
-                        log::warn!(
-                            "mcp.project_config.partial path={} servers={} invalid={}",
-                            path.display(),
-                            servers.len(),
-                            invalid.len()
-                        );
+                        for entry in &invalid {
+                            // A malformed name or map key may contain an entire config value.
+                            let (name, reason) = if validate_server_name(&entry.name).is_err() {
+                                ("<invalid>", "invalid server name")
+                            } else if entry.reason.ends_with("must be a string") {
+                                (entry.name.as_str(), "invalid header or environment value")
+                            } else {
+                                (entry.name.as_str(), entry.reason.as_str())
+                            };
+                            log::warn!(target: "bruk::mcp",
+                                "mcp.project_config.partial path={} servers={} invalid={} server={name} reason={reason}",
+                                path.display(), servers.len(), invalid.len()
+                            );
+                        }
                     } else {
-                        log::debug!(
+                        log::info!(target: "bruk::mcp",
                             "mcp.project_config.loaded path={} servers={}",
                             path.display(),
                             servers.len()
@@ -280,7 +288,7 @@ pub fn load_project_mcp(dir: &Path) -> ProjectMcpState {
                 }
                 Err(McpFileError { message, line }) => {
                     log::warn!(
-                        "mcp.project_config.invalid path={} line={line:?} err={message}",
+                        target: "bruk::mcp", "mcp.project_config.invalid path={} line={line:?} err={message}",
                         path.display()
                     );
                     ProjectMcpState::Invalid {
@@ -292,8 +300,8 @@ pub fn load_project_mcp(dir: &Path) -> ProjectMcpState {
             },
             Err(err) => {
                 log::warn!(
-                    "mcp.project_config.read_failed path={} err={err}",
-                    path.display()
+                    target: "bruk::mcp", "mcp.project_config.read_failed path={} err={:?}",
+                    path.display(), err.kind()
                 );
                 ProjectMcpState::Invalid {
                     file,

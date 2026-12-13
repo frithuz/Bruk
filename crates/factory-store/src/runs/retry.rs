@@ -123,10 +123,14 @@ pub fn queue_failed_run_banner(
 /// the run's checkout, and the run goes on from there; or says why it can't.
 pub fn retry_failed_run(run_id: &str) {
     let Some(run) = held_runs().with_untracked(|held| held.failed.get(run_id).cloned()) else {
+        log::warn!(target: "bruk::workflow",
+            "workflow.run.retry_refused run_id={run_id} reason=no_retry_point");
         return;
     };
     let banner = run.failed_banner();
     if !banner.can_retry {
+        log::warn!(target: "bruk::workflow",
+            "workflow.run.retry_refused run_id={run_id} reason=missing_checkout");
         shell().update(|shell| shell.status_message = Some(banner.message));
         return;
     }

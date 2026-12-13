@@ -57,7 +57,7 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -65,8 +65,8 @@ use std::{
 use factory_module_api::{
     CancelToken,
     agent::{
-        AgentError, AgentEvent, PromptRequest, SandboxMode, SessionConfigOption, StopReason,
-        ToolCall, UsageReport,
+        AgentError, AgentEvent, PromptRequest, SessionConfigOption, StopReason, ToolCall,
+        UsageReport,
     },
     settings::SelectChoice,
 };
@@ -371,6 +371,8 @@ impl ChildOutcome {
 #[non_exhaustive]
 pub struct ChildReport {
     pub outcome: ChildOutcome,
+    // The report's text can contain a whole reply or command stderr, even on failure.
+    failure_kind: Option<&'static str>,
     /// What the parent's agent is told: the child's final reply, redacted, or why it has none.
     pub text: String,
     /// What its turn used, as a step's is counted; `None` when the agent reported nothing.
@@ -384,9 +386,15 @@ pub struct ChildReport {
 }
 
 impl ChildReport {
+    fn failed(mut self, reason: &'static str) -> Self {
+        self.failure_kind = Some(reason);
+        self
+    }
+
     fn new(outcome: ChildOutcome, text: String, usage: Option<UsageReport>) -> Self {
         Self {
             outcome,
+            failure_kind: None,
             text,
             usage,
             duration: None,
@@ -514,6 +522,7 @@ impl State {
 }
 
 struct Inner {
+    parent: OnceLock<u64>,
     host: Arc<ModuleHost>,
     /// Each subagent under its start tool's name.
     subagents: Vec<(String, SubagentDef)>,
@@ -561,6 +570,7 @@ impl Subagents {
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
+                parent: OnceLock::new(),
                 host,
                 subagents: start_tool_names(subagents),
                 limit: limit.max(1) as usize,
@@ -662,7 +672,7 @@ impl Subagents {
         let inner = &self.inner;
         let running = lock(&inner.state).running();
         if running > 0 {
-            log::info!(target: "bruk::modules", "subagents.closing running={running}");
+            log::info!(target: "bruk::modules", "subagents.closing parent={} running={running}", self.inner.parent());
         }
         inner.stop(grace);
         let state = inner.wait_for_children(lock(&inner.state), grace * 2);
@@ -682,7 +692,7 @@ impl Subagents {
             .collect();
         drop(state);
         for session in &stuck {
-            log::warn!(target: "bruk::modules", "subagents.force_close");
+            log::warn!(target: "bruk::modules", "subagents.force_close parent={}", self.inner.parent());
             session.close();
         }
         // Closing a session ends its turn, which usually ends the child with its own report.
@@ -713,7 +723,7 @@ impl Subagents {
         drop(state);
         inner.changed.notify_all();
         for (child, report) in &given_up {
-            log::warn!(target: "bruk::modules", "subagent.given_up id={}", child.id);
+            log::warn!(target: "bruk::modules", "subagent.given_up parent={} id={}", self.inner.parent(), child.id);
             inner
                 .launcher
                 .on_change(child, ChildChange::Finished(report));
@@ -756,6 +766,10 @@ impl Subagents {
 struct Handler(Arc<Inner>);
 
 impl BrukToolHandler for Handler {
+    fn set_parent(&self, session_key: u64) {
+        let _ = self.0.parent.set(session_key);
+    }
+
     fn call(&self, call: &BrukToolCall, cancel: &CancelToken) -> Result<String, String> {
         if call.tool == WAIT_TOOL {
             return Ok(Inner::wait(&self.0, &call.arguments, cancel));
@@ -790,6 +804,10 @@ impl BrukToolHandler for Handler {
 }
 
 impl Inner {
+    fn parent(&self) -> u64 {
+        self.parent.get().copied().unwrap_or_default()
+    }
+
     /// Starts a child of `subagent` on `task`, or queues it beyond the limit, and says which.
     fn start(this: &Arc<Self>, subagent: SubagentDef, task: String) -> Result<String, String> {
         let (child, running) = {
@@ -834,13 +852,13 @@ impl Inner {
         let name = &child.subagent.name;
         let id = &child.id;
         if running < this.limit {
-            log::info!(target: "bruk::modules", "subagent.starting id={id}");
+            log::info!(target: "bruk::modules", "subagent.starting parent={} id={id}", this.parent());
             Self::spawn(this, child.clone());
             Ok(format!(
                 "Started {name} as `{id}`. Call {WAIT_TOOL} with its id to get its report."
             ))
         } else {
-            log::info!(target: "bruk::modules", "subagent.queued id={id} running={running}");
+            log::info!(target: "bruk::modules", "subagent.queued parent={} id={id} running={running}", this.parent());
             Ok(format!(
                 "Queued {name} as `{id}`: {running} subagents are already running, the most that run at once, and it starts when one of them finishes. Call {WAIT_TOOL} with its id to get its report."
             ))
@@ -862,7 +880,8 @@ impl Inner {
                 ChildOutcome::Failed,
                 format!("{} couldn't start: {err}", child.subagent.name),
                 None,
-            );
+            )
+            .failed("thread_spawn");
             Self::finish(this, &child, report);
         }
     }
@@ -876,12 +895,6 @@ impl Inner {
         };
         let mut report = self.run(child, &cancel);
         report.duration = Some(began.elapsed());
-        log::info!(
-            target: "bruk::modules",
-            "subagent.ended id={} outcome={}",
-            child.id,
-            report.outcome.label()
-        );
         Self::finish(&self, child, report);
     }
 
@@ -900,7 +913,8 @@ impl Inner {
                     ChildOutcome::Failed,
                     format!("{name} couldn't start: {why}"),
                     None,
-                );
+                )
+                .failed("session_request");
             }
         };
         // One level only: a child never gets Bruk's tools.
@@ -914,9 +928,7 @@ impl Inner {
         }
         // Read-only on an agent that doesn't enforce it, it works in a throwaway copy named after
         // it, which its session's events, task and reply see nothing of.
-        if request.sandbox_mode == SandboxMode::ReadOnly {
-            request.subagent_id = Some(child.id.clone());
-        }
+        request.subagent_id = Some(child.id.clone());
         self.run_session(child, request, cancel)
     }
 
@@ -944,7 +956,11 @@ impl Inner {
                     ChildOutcome::Failed,
                     format!("{name} couldn't start: {err}"),
                     None,
-                );
+                )
+                .failed(match err {
+                    HostError::Agent(error) => error.kind(),
+                    _ => "open_session",
+                });
             }
         };
         // Where Stop can reach it, unless Stop came while it opened.
@@ -990,7 +1006,7 @@ impl Inner {
         let mut state = lock(&self.state);
         state.stopping = true;
         let first = state.signed_out.is_none().then(|| {
-            log::info!(target: "bruk::modules", "subagent.signed_out id={}", child.id);
+            log::info!(target: "bruk::modules", "subagent.signed_out parent={} id={}", self.parent(), child.id);
             let found = ChildSignedOut {
                 child: child.label(),
                 message: message.clone(),
@@ -1010,11 +1026,17 @@ impl Inner {
     /// ([`Subagents::close`]) has been said to have stopped already, so its end comes too late to
     /// change that.
     fn finish(this: &Arc<Self>, child: &SubagentChild, report: ChildReport) {
+        let parent = this.parent();
+        if report.outcome == ChildOutcome::Failed {
+            log::warn!(target: "bruk::modules", "subagent.ended parent={parent} id={} outcome=failed reason={}", child.id, report.failure_kind.unwrap_or("cancelled"));
+        } else {
+            log::info!(target: "bruk::modules", "subagent.ended parent={parent} id={} outcome={}", child.id, report.outcome.label());
+        }
         if lock(&this.state)
             .child(&child.id)
             .is_some_and(Child::is_done)
         {
-            log::info!(target: "bruk::modules", "subagent.ended_after_close id={}", child.id);
+            log::info!(target: "bruk::modules", "subagent.ended_after_close parent={parent} id={}", child.id);
             return;
         }
         this.launcher
@@ -1045,7 +1067,7 @@ impl Inner {
         };
         this.changed.notify_all();
         if let Some(next) = next {
-            log::info!(target: "bruk::modules", "subagent.starting id={} from=queue", next.id);
+            log::info!(target: "bruk::modules", "subagent.starting parent={parent} id={} from=queue", next.id);
             Self::spawn(this, next);
         }
     }
@@ -1104,8 +1126,8 @@ impl Inner {
         if !queued.is_empty() || !running.is_empty() {
             log::info!(
                 target: "bruk::modules",
-                "subagents.stopping running={} queued={}",
-                running.len(),
+                "subagents.stopping parent={} running={} queued={}",
+                self.parent(), running.len(),
                 queued.len()
             );
         }
@@ -1351,6 +1373,10 @@ fn report(
                     format!("{name} failed: {error}"),
                     usage,
                 )
+                .failed(match error {
+                    HostError::Agent(error) => error.kind(),
+                    _ => "prompt",
+                })
             };
         }
     };
@@ -1375,7 +1401,8 @@ fn report(
             ChildOutcome::Failed,
             with_reply(format!("{name} failed: {failure}")),
             usage,
-        );
+        )
+        .failed("turn_failed");
     }
     let (kind, text) = match outcome.stop_reason {
         StopReason::Refusal => (
