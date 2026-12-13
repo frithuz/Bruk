@@ -5309,6 +5309,7 @@ mod tests {
             task: "Fix the login page".to_owned(),
             input_keys: Vec::new(),
             pull_request: None,
+            checkout_retry: Default::default(),
             work_key: Some(github_issue(7)),
             workflow: WorkflowDef {
                 id: "fix".to_owned(),

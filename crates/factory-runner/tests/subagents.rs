@@ -413,6 +413,7 @@ impl Fixture {
             catalog: BrukCatalog::load_for_project(&self.repo),
             inputs: BTreeMap::new(),
             pull_request: None,
+            checkout_retry: Default::default(),
             work_key: None,
             issue_key: None,
             issue_source: None,

@@ -84,6 +84,8 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
     let routing = Routing::new(module, kind, &row, editing);
     let accept_done = signal(row.accept_done);
     let history = signal(row.accept_done && row.include_already_completed);
+    let retries = signal(row.checkout_retries.to_string());
+    let delay = signal(row.checkout_retry_delay_seconds.to_string());
     let confirming = signal(false);
     let error = signal(None::<String>);
     let impact = deletion_impact(&row, &settings.intakes, &initial);
@@ -123,7 +125,24 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
                 return None;
             }
         };
+        let checkout = if take == WorkKind::PullRequest {
+            let Ok(count) = retries.get_untracked().trim().parse::<u8>() else {
+                error.set(Some(IntakeError::InvalidRetries.to_string()));
+                return None;
+            };
+            let Ok(seconds) = delay.get_untracked().trim().parse::<u8>() else {
+                error.set(Some(IntakeError::InvalidRetryDelay.to_string()));
+                return None;
+            };
+            Some((count, seconds))
+        } else {
+            None
+        };
         let apply = |draft: &mut ProjectIntake| {
+            if let Some((count, seconds)) = checkout {
+                draft.checkout_retries = count;
+                draft.checkout_retry_delay_seconds = seconds;
+            }
             draft.source_id = source.id.clone();
             draft.kind = take;
             draft.name = name.get_untracked();
@@ -164,6 +183,8 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
         routing.workflow.with(|_| ());
         accept_done.get();
         history.get();
+        retries.with(|_| ());
+        delay.with(|_| ());
         generation.update(|n| *n += 1);
         preview.set(Preview::Idle);
     });
@@ -197,26 +218,7 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
 
     let fields = view()
         .gap(px(10.0))
-        .child(
-            text("Name")
-                .text_size(px(12.0))
-                .text_color(palette::text_secondary()),
-        )
-        .child(
-            input()
-                .test_id("ps-intake-name")
-                .label("Intake name")
-                .value(move || name.get())
-                .on_change(move |v: &str| name.set(v.to_owned()))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::card_inset_bg())
-                .text_size(px(13.0))
-                .text_color(palette::text_primary()),
-        )
+        .child(draft_input("ps-intake-name", "Name", "Intake name", name))
         .child(dynamic(move || {
             let message = match store::active_project_settings()
                 .intakes
@@ -234,6 +236,26 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
         }))
         .child(source_fields(module, kind, error, routing))
         .child(routing.fields())
+        .child(when(
+            move || kind.get() == WorkKind::PullRequest,
+            move || {
+                view()
+                    .flex_row()
+                    .gap(px(12.0))
+                    .child(draft_input(
+                        "ps-intake-checkout-retries",
+                        "Checkout retries (0–5)",
+                        "Checkout retries",
+                        retries,
+                    ))
+                    .child(draft_input(
+                        "ps-intake-checkout-delay",
+                        "Retry delay (10–60 seconds)",
+                        "Retry delay in seconds",
+                        delay,
+                    ))
+            },
+        ))
         .child(dynamic(move || {
             let mut switches = view().child(super::toggle_row_with_id(
                 Some("ps-intake-accept-done".into()),
@@ -361,6 +383,37 @@ enum Preview {
     Idle,
     Loading,
     Finished(Result<factory_github::IntakePreview, String>),
+}
+
+fn draft_input(
+    id: &'static str,
+    label: &'static str,
+    accessible_label: &'static str,
+    value: Signal<String>,
+) -> impl IntoElement {
+    view()
+        .flex_grow(1.0)
+        .gap(px(6.0))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .text_color(palette::text_secondary()),
+        )
+        .child(
+            input()
+                .test_id(id)
+                .label(accessible_label)
+                .value(move || value.get())
+                .on_change(move |v: &str| value.set(v.to_owned()))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::card_inset_bg())
+                .text_size(px(13.0))
+                .text_color(palette::text_primary()),
+        )
 }
 
 fn preview_status(state: Preview) -> impl IntoElement {

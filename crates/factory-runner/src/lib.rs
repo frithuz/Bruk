@@ -375,6 +375,7 @@ pub struct WorkflowRunRequest {
     pub work_key: Option<factory_types::WorkKey>,
     /// Private checkout metadata for a pull request, separate from template inputs.
     pub pull_request: Option<factory_module_api::issues::PullRequest>,
+    pub checkout_retry: factory_types::CheckoutRetrySettings,
     /// The key the run's issue's source names it by
     /// ([`Issue::key`](factory_module_api::issues::Issue::key), `MKT-12`), which the issue steps
     /// name it by. `None` names it `#<number>`.
@@ -6176,6 +6177,7 @@ mod tests {
             catalog: BrukCatalog::builtin_only(),
             inputs: BTreeMap::new(),
             pull_request: None,
+            checkout_retry: Default::default(),
             work_key: None,
             issue_key: None,
             issue_source: None,

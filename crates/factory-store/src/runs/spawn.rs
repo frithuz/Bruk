@@ -117,7 +117,7 @@ pub(crate) enum RunValue {
 #[derive(Clone, Debug)]
 pub(crate) enum RunInputs {
     /// Intake supplies one work item to the matching input.
-    Issue(WorkKey),
+    Issue(WorkKey, factory_types::CheckoutRetrySettings),
     /// Run… supplies text and selected work keys by input name.
     Given(BTreeMap<String, RunValue>),
     /// Restart Fresh's: the inputs an earlier run was started with, for the same issue.
@@ -136,6 +136,7 @@ pub(crate) struct RunStart {
     pub(crate) work_key: Option<WorkKey>,
     /// The selected pull request, kept separately from the formatted inputs for restarts.
     pull_request: Option<PullRequest>,
+    checkout_retry: factory_types::CheckoutRetrySettings,
     /// The key the run's issue's source names it by ([`Issue::key`], `MKT-12`), when it has one.
     pub(crate) issue_key: Option<String>,
     /// The run's title: its issue's title, or else its workflow's name.
@@ -157,6 +158,7 @@ impl RunStart {
             input_keys: Vec::new(),
             work_key,
             pull_request,
+            checkout_retry: Default::default(),
             issue_key,
             task: task.to_owned(),
         }
@@ -179,9 +181,11 @@ pub(crate) fn resolve_run_inputs(
     given: RunInputs,
     issue: impl Fn(&WorkKey) -> Option<Issue>,
 ) -> Result<RunStart, NotStarted> {
+    let mut checkout_retry = Default::default();
     let values = match given {
         RunInputs::Again(start) => return Ok(*start),
-        RunInputs::Issue(key) => {
+        RunInputs::Issue(key, retry) => {
+            checkout_retry = retry;
             if let Some(reason) = workflow.intake_problem(key.kind) {
                 return Err(NotStarted::Incompatible {
                     kind: key.kind,
@@ -201,6 +205,7 @@ pub(crate) fn resolve_run_inputs(
         input_keys: Vec::new(),
         work_key: None,
         pull_request: None,
+        checkout_retry,
         issue_key: None,
         task: workflow.name.clone(),
     };
@@ -385,7 +390,7 @@ pub(crate) fn spawn_real_workflow_run(
                     if workflow_switched_off(settings, &workflow) {
                         return Some(Err(NotStarted::SwitchedOff(workflow.name.clone())));
                     }
-                    let from_queue = matches!(inputs, RunInputs::Issue(_));
+                    let from_queue = matches!(inputs, RunInputs::Issue(..));
                     let start = match resolve_run_inputs(&workflow, inputs, |key| {
                         queues().with_untracked(|queues| {
                             queues.work_queues.get(project_name).and_then(|queue| {
@@ -605,6 +610,7 @@ fn run_request(
         inputs,
         work_key: start.work_key.clone(),
         pull_request: start.pull_request.clone(),
+        checkout_retry: start.checkout_retry,
         issue_key: start.issue_key.clone(),
         issue_source,
         github_repo,
@@ -682,6 +688,7 @@ pub(crate) fn held_run_start(record: &HeldRunRecord) -> RunStart {
         &record.task,
     );
     start.input_keys = record.input_keys.clone();
+    start.checkout_retry = record.checkout_retry;
     start
 }
 
@@ -851,6 +858,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     let held_workflow = request.workflow.clone();
     let held_inputs = request.inputs.clone();
     let pull_request = request.pull_request.clone();
+    let checkout_retry = request.checkout_retry;
     let resume = request.resume.clone();
     // Whether Retry Step runs again the step the run failed at (BRUK-250).
     let retried = resume.as_ref().is_some_and(RunResume::retries_failed_step);
@@ -1251,6 +1259,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     task: task.clone(),
                                     input_keys: input_keys.clone(),
                                     pull_request: pull_request.clone(),
+                                    checkout_retry,
                                     work_key: work_key.clone(),
                                     inputs: held_inputs.clone(),
                                     workflow: held_workflow.clone(),
@@ -1276,6 +1285,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     task: task.clone(),
                                     input_keys: input_keys.clone(),
                                     pull_request: pull_request.clone(),
+                                    checkout_retry,
                                     work_key: work_key.clone(),
                                     inputs: held_inputs.clone(),
                                     workflow: held_workflow.clone(),
@@ -1586,15 +1596,23 @@ mod tests {
         let item = Issue::new(48, "Fix\n\"this\"", url)
             .with_body("Stop\n\u{202e}$(id)")
             .with_pull_request(pull.clone());
-        for given in [
-            RunInputs::Issue(key.clone()),
-            RunInputs::Given(BTreeMap::from([(
-                "change".into(),
-                RunValue::Issue(key.clone()),
-            )])),
+        let custom = factory_types::CheckoutRetrySettings {
+            retries: 0,
+            delay_seconds: 60,
+        };
+        for (given, expected) in [
+            (RunInputs::Issue(key.clone(), custom), custom),
+            (
+                RunInputs::Given(BTreeMap::from([(
+                    "change".into(),
+                    RunValue::Issue(key.clone()),
+                )])),
+                Default::default(),
+            ),
         ] {
             let start = resolve_run_inputs(&workflow, given, |k| (k == &key).then(|| item.clone()))
                 .unwrap();
+            assert_eq!(start.checkout_retry, expected);
             assert_eq!(start.work_key.as_ref(), Some(&key));
             assert_eq!(start.pull_request.as_ref(), Some(&pull));
             let values = start.inputs("GitHub");
@@ -1616,6 +1634,7 @@ Body: "Stop\u000a\u202e$(id)""#
                 "task": start.task,
                 "work_key": key,
                 "pull_request": start.pull_request,
+                "checkout_retry": start.checkout_retry,
                 "inputs": values,
                 "workflow": workflow,
                 "before_step": { "index": 0, "title": "Run" },
@@ -1628,13 +1647,14 @@ Body: "Stop\u000a\u202e$(id)""#
                 |_| None,
             )
             .unwrap();
+            assert_eq!(again.checkout_retry, expected);
             assert_eq!(again.pull_request.as_ref(), Some(&pull));
             assert_eq!(again.inputs("GitHub"), values);
         }
         assert!(
-            resolve_run_inputs(&workflow, RunInputs::Issue(key), |_| Some(Issue::new(
-                48, "Issue", ""
-            )))
+            resolve_run_inputs(&workflow, RunInputs::Issue(key, Default::default()), |_| {
+                Some(Issue::new(48, "Issue", ""))
+            })
             .is_err()
         );
     }
@@ -1674,9 +1694,21 @@ steps:
         ]);
         let mut reg = RunnerRegistry::default();
         for (number, given, title) in [
-            (1, RunInputs::Issue(github.clone()), "GitHub issue"),
-            (2, RunInputs::Issue(plan.clone()), "Plan issue"),
-            (3, RunInputs::Issue(pr.clone()), "Pull request"),
+            (
+                1,
+                RunInputs::Issue(github.clone(), Default::default()),
+                "GitHub issue",
+            ),
+            (
+                2,
+                RunInputs::Issue(plan.clone(), Default::default()),
+                "Plan issue",
+            ),
+            (
+                3,
+                RunInputs::Issue(pr.clone(), Default::default()),
+                "Pull request",
+            ),
             (
                 4,
                 RunInputs::Given(BTreeMap::from([(
@@ -1687,7 +1719,7 @@ steps:
             ),
             (5, RunInputs::Given(BTreeMap::new()), "Review"),
         ] {
-            let from_queue = matches!(given, RunInputs::Issue(_));
+            let from_queue = matches!(given, RunInputs::Issue(..));
             let start = resolve_run_inputs(&workflow, given, |key| {
                 let item = Issue::new(key.number, *items.get(key)?, "");
                 Some(if key.kind == WorkKind::PullRequest {

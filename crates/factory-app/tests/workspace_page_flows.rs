@@ -479,6 +479,7 @@ fn save_held_run(db_path: &Path, root: &Path) {
         task: "Fix".to_owned(),
         input_keys: Vec::new(),
         pull_request: None,
+        checkout_retry: Default::default(),
         work_key: None,
         inputs: Default::default(),
         workflow,

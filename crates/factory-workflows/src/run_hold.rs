@@ -250,6 +250,8 @@ pub struct HeldRunRecord {
     /// Private checkout metadata retained for a fresh start, even after the queue changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<factory_module_api::issues::PullRequest>,
+    #[serde(default)]
+    pub checkout_retry: factory_types::CheckoutRetrySettings,
     /// The inputs the run was started with, as its steps read them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
@@ -999,6 +1001,7 @@ steps:
             task: "Fix it".to_owned(),
             input_keys: Vec::new(),
             pull_request: None,
+            checkout_retry: Default::default(),
             work_key: Some(WorkKey::new(
                 factory_types::ProjectSourceId::new("plan"),
                 factory_types::WorkKind::Issue,

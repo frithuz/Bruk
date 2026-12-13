@@ -9,6 +9,22 @@ use uuid::Uuid;
 
 use crate::{ProjectSourceId, WorkKind};
 
+/// Copied at launch so a fresh restart uses the same checkout policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutRetrySettings {
+    pub retries: u8,
+    pub delay_seconds: u8,
+}
+
+impl Default for CheckoutRetrySettings {
+    fn default() -> Self {
+        Self {
+            retries: 3,
+            delay_seconds: 10,
+        }
+    }
+}
+
 /// Independent of the intake's name, position and routing conditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -52,8 +68,8 @@ impl ProjectIntake {
             accept_done: false,
             include_already_completed: false,
             accept_done_since_ms: None,
-            checkout_retries: 3,
-            checkout_retry_delay_seconds: 10,
+            checkout_retries: CheckoutRetrySettings::default().retries,
+            checkout_retry_delay_seconds: CheckoutRetrySettings::default().delay_seconds,
             failure_streak: 0,
             suspended: false,
         }

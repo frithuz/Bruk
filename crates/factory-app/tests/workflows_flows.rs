@@ -1315,6 +1315,7 @@ fn held_and_failed_runs_keep_the_original_work_key_after_changing_trackers() {
             task: "Release".to_owned(),
             input_keys: Vec::new(),
             pull_request: None,
+            checkout_retry: Default::default(),
             work_key: Some(key.clone()),
             inputs: [("item.key".to_owned(), "#12".to_owned())].into(),
             workflow: factory_core::WorkflowDef::parse_yaml(
@@ -1413,6 +1414,7 @@ fn a_held_runs_banner_shows_every_lanes_button() {
         task: "Release".to_owned(),
         input_keys: Vec::new(),
         pull_request: None,
+        checkout_retry: Default::default(),
         work_key: None,
         inputs: Default::default(),
         workflow,
@@ -1508,6 +1510,7 @@ fn save_run_held_for_changed_settings(
         task: workflow.to_owned(),
         input_keys: Vec::new(),
         pull_request: None,
+        checkout_retry: Default::default(),
         work_key: None,
         inputs: Default::default(),
         workflow: factory_core::WorkflowDef::parse_yaml(
@@ -1827,6 +1830,85 @@ fn intake_dialog_can_connect_a_first_source_without_saving_the_intake() {
     app.press("id:ps-rule-cancel").unwrap();
     app.wait_for("id:ps-source-status-github").unwrap();
     assert!(!app.screen().matches("id:ps-intake-rules-table").unwrap());
+}
+
+#[test]
+fn intake_checkout_retries_are_pr_only_and_validate_before_saving() {
+    let temp = TempDir::new().unwrap();
+    let mut app = project_settings_at_1100(&temp, "checkout", "ps-tab-issues-intake", |_, _, _| {});
+    let saved = || {
+        let db = factory_core::ProjectDatabase::open(temp.path().join("factory.db")).unwrap();
+        let project = db.list_projects().unwrap()[0].id;
+        db.load_project_settings(project).unwrap().unwrap().intakes
+    };
+    let count = "id:ps-intake-checkout-retries";
+    let delay = "id:ps-intake-checkout-delay";
+    app.press("id:ps-add-rule-btn").unwrap();
+    for field in [count, delay] {
+        assert!(!app.screen().matches(field).unwrap());
+    }
+    app.press("id:ps-intake-kind").unwrap();
+    app.press("role:option[Pull requests]").unwrap();
+    app.wait_for(count).unwrap();
+    assert_eq!(app.screen().input_text(count).unwrap(), Some("3"));
+    assert_eq!(app.screen().input_text(delay).unwrap(), Some("10"));
+    for (field, invalid, valid, message) in [
+        (count, "6", "0", "checkout retries must be between 0 and 5"),
+        (
+            count,
+            "bad",
+            "0",
+            "checkout retries must be between 0 and 5",
+        ),
+        (
+            delay,
+            "9",
+            "60",
+            "checkout retry delay must be between 10 and 60 seconds",
+        ),
+        (
+            delay,
+            "61",
+            "60",
+            "checkout retry delay must be between 10 and 60 seconds",
+        ),
+    ] {
+        app.clear(field).unwrap();
+        app.type_text(field, invalid).unwrap();
+        app.press("id:ps-rule-save").unwrap();
+        app.wait_for(message).unwrap();
+        assert!(saved().iter().next().is_none());
+        app.clear(field).unwrap();
+        app.type_text(field, valid).unwrap();
+    }
+    app.press("id:ps-rule-save").unwrap();
+    let intakes = saved();
+    let row = intakes.iter().next().unwrap();
+    assert_eq!(
+        (row.checkout_retries, row.checkout_retry_delay_seconds),
+        (0, 60)
+    );
+    drop(app);
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    app.press_key("mod+shift+,").unwrap();
+    app.press("id:ps-tab-issues-intake").unwrap();
+    app.press(&format!("id:ps-intake-edit-{}", row.id)).unwrap();
+    app.wait_for(count).unwrap();
+    for (field, old, new) in [(count, "0", "5"), (delay, "60", "10")] {
+        assert_eq!(app.screen().input_text(field).unwrap(), Some(old));
+        app.press("id:ps-intake-preview").unwrap();
+        app.wait_for("id:ps-intake-preview-status").unwrap();
+        app.clear(field).unwrap();
+        assert!(!app.screen().matches("id:ps-intake-preview-status").unwrap());
+        app.type_text(field, new).unwrap();
+    }
+    app.press("id:ps-rule-save").unwrap();
+    let intakes = saved();
+    let row = intakes.get(row.id).unwrap();
+    assert_eq!(
+        (row.checkout_retries, row.checkout_retry_delay_seconds),
+        (5, 10)
+    );
 }
 
 #[test]

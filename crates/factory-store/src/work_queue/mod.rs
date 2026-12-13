@@ -341,19 +341,29 @@ fn start_selected_issue(key: &WorkKey, next: bool) {
 /// holding a slot with nothing running; when its workflow is switched off, can't take issues or
 /// is held back (BRUK-106), it goes back to wait in Ready for agents.
 pub(crate) fn start_queue_item_run(project_name: &str, key: &WorkKey, announce: bool) {
-    let workflow_name = queues().with_untracked(|s| {
+    let assignment = queues().with_untracked(|s| {
         s.work_queues
             .get(project_name)?
             .work_item(key)
-            .map(|item| item.workflow_name.clone())
+            .map(|item| (item.workflow_name.clone(), item.intake_id))
     });
-    let Some(workflow_name) = workflow_name else {
+    let Some((workflow_name, intake_id)) = assignment else {
         return;
     };
+    let checkout_retry = project_settings().with_untracked(|state| {
+        let settings = state.project_settings.get(project_name)?;
+        let row = settings.intakes.get(intake_id?)?;
+        (key.kind == WorkKind::PullRequest && row.kind == key.kind).then_some(
+            factory_types::CheckoutRetrySettings {
+                retries: row.checkout_retries,
+                delay_seconds: row.checkout_retry_delay_seconds,
+            },
+        )
+    });
     let result = spawn_real_workflow_run(
         project_name,
         &workflow_name,
-        RunInputs::Issue(key.clone()),
+        RunInputs::Issue(key.clone(), checkout_retry.unwrap_or_default()),
         false,
     );
     batch(|| {

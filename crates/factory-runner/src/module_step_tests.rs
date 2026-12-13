@@ -245,6 +245,7 @@ fn request(
         catalog: BrukCatalog::builtin_only(),
         inputs: BTreeMap::new(),
         pull_request: None,
+        checkout_retry: Default::default(),
         work_key: Some(factory_types::WorkKey::new(
             factory_types::ProjectSourceId::new("github"),
             factory_types::WorkKind::Issue,
