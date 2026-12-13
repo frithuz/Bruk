@@ -810,7 +810,15 @@ fn project_with_a_tag_workflow(root: &std::path::Path) {
     std::fs::create_dir_all(&workflows).unwrap();
     std::fs::write(
         workflows.join("tag.yaml"),
-        "id: tag\nname: Tag\ndescription: Tags a release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: echo tagged\n",
+        r##"id: tag
+meta: {bruk: {name: Tag}}
+description: Tags a release
+initial: Tag
+states:
+  Tag:
+    invoke: {id: tag, src: bruk.shell, input: {command: echo tagged}, onDone: {target: done}}
+  done: {type: final}
+"##,
     )
     .unwrap();
 }
@@ -1201,7 +1209,7 @@ fn registered_project_without_demo_mode_shows_clean_empty_project_views() {
     assert!(!app.screen().shows("acme/my-service"));
 
     app.press("id:ps-tab-workflows").unwrap();
-    app.wait_for("builtin/workflows/fix-issue.yaml · 5 steps · Built-in")
+    app.wait_for("builtin/workflows/fix-issue.yaml · 9 steps · Built-in")
         .unwrap();
     assert!(!app.screen().shows(".agents/bruk/workflows/fix-issue.yaml"));
 
