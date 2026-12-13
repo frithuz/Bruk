@@ -22,8 +22,8 @@ use factory_storage::{
 use factory_types::{Project, ProjectId, default_provider};
 use factory_workflows::{
     BrukCatalog, FactoryState, ProjectWorkflowsOverview, RecentRunStatus, RunDetailTab,
-    RunOutcomeDot, WorkflowEditorDocument, WorkflowRecentRun, WorkflowRunViewData, WorkflowsFilter,
-    WorkflowsSort, sync_project_workflows_from_catalog,
+    RunOutcomeDot, WorkflowRecentRun, WorkflowRunViewData, WorkflowsFilter, WorkflowsSort,
+    sync_project_workflows_from_catalog,
 };
 
 use crate::chats::{Chats, load_chat_sessions};
@@ -556,7 +556,6 @@ impl AppState {
             workflow_runs_detail,
             active_workflow_run_key,
             workflow_run_selected_step,
-            workflow_editors,
             active_workflow_editor_key,
         ) = if demo_mode {
             let mut runs_detail = BTreeMap::new();
@@ -573,10 +572,6 @@ impl AppState {
                 runs_detail,
                 ("api-gateway".to_owned(), "Release prep".to_owned()),
                 default_step,
-                BTreeMap::from([(
-                    ("api-gateway".to_owned(), "fix-issue".to_owned()),
-                    WorkflowEditorDocument::sample_fix_issue("api-gateway"),
-                )]),
                 ("api-gateway".to_owned(), "fix-issue".to_owned()),
             )
         } else {
@@ -649,7 +644,6 @@ impl AppState {
                 runs_detail,
                 active_key,
                 0,
-                BTreeMap::new(),
                 (String::new(), String::new()),
             )
         };
@@ -828,14 +822,12 @@ impl AppState {
                 workflows_more_menu_open: false,
             },
             editors: WorkflowEditors {
-                workflow_editors,
                 active_workflow_editor_key,
                 workflow_editor_return_view: ActiveView::Workflows,
-                workflow_editor_palette_search: String::new(),
+
                 workflow_editor_inspector_visible: true,
-                workflow_editor_history_open: false,
+
                 workflow_editor_run_open: false,
-                workflow_editor_validation: None,
             },
             secrets: Secrets {
                 secret_store,

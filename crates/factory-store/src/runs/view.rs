@@ -10,8 +10,7 @@ use factory_runner::{
 use factory_storage::PersistedWorkflowRun;
 use factory_types::{AgentProviderId, ProjectId};
 use factory_workflows::{
-    RunDetailTab, RunExecutionState, RunHold, RunStatusEvent, RunStepStatus,
-    WorkflowEditorDocument, WorkflowRunViewData,
+    RunDetailTab, RunExecutionState, RunHold, RunStatusEvent, RunStepStatus, WorkflowRunViewData,
 };
 use nsh_core::prelude::*;
 
@@ -21,8 +20,6 @@ use crate::runs::registry::{ActiveRun, runner_registry};
 use crate::runs::spawn::resolve_runner_gate_by_id;
 use crate::shell::{ActiveView, Shell, set_status_message, shell};
 use crate::state::{Core, core};
-use crate::workflow_editor::workflow_editors;
-use crate::workflows_overview::workflows;
 
 /// The run views: what each workflow's run view shows, the runs still going in the background, and
 /// the run view's controls.
@@ -850,68 +847,18 @@ pub(crate) fn approve_run_review_gate(
 }
 
 pub fn edit_active_workflow() {
-    batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                run_views().with_untracked(|run_views| {
-                    workflows().with_untracked(|workflows| {
-                        workflow_editors().update(|editors| {
-                            let (project, workflow_name) =
-                                run_views.active_workflow_run_key.clone();
-                            let demo = core.demo_mode;
-                            let overview_entry = workflows
-                                .workflows_overview_for_name(core, &project)
-                                .workflows
-                                .into_iter()
-                                .find(|w| w.name.eq_ignore_ascii_case(&workflow_name));
-                            let key =
-                                if let Some(entry) = overview_entry {
-                                    let wf_id = entry.id.clone();
-                                    let key = (project.clone(), wf_id.clone());
-                                    // A real project's workflow opens from its definition, as it does from the Workflows
-                                    // page, so saving writes it back to the file it came from.
-                                    let catalog = if demo {
-                                        None
-                                    } else {
-                                        workflows.catalogs.get(&project)
-                                    };
-                                    editors.workflow_editors.entry(key.clone()).or_insert_with(|| {
-                if let Some(cat) = catalog
-                    && let Some(wf_def) = cat.resolve_workflow(&wf_id)
-                {
-                    WorkflowEditorDocument::from_workflow_def(&project, wf_def, cat)
-                } else {
-                    WorkflowEditorDocument::from_overview_entry_with_demo(&project, &entry, demo)
-                }
-            });
-                                    key
-                                } else {
-                                    let doc = if demo {
-                                        WorkflowEditorDocument::for_workflow_name(
-                                            &project,
-                                            &workflow_name,
-                                        )
-                                    } else {
-                                        WorkflowEditorDocument::empty(&project, &workflow_name)
-                                    };
-                                    let key = (project.clone(), doc.workflow_id.clone());
-                                    editors.workflow_editors.entry(key.clone()).or_insert(doc);
-                                    key
-                                };
-                            editors.active_workflow_editor_key = key;
-                            editors.workflow_editor_return_view = shell.active_view;
-                            editors.workflow_editor_inspector_visible = true;
-                            editors.workflow_editor_history_open = false;
-                            editors.workflow_editor_run_open = false;
-                            editors.workflow_editor_validation = None;
-                            shell.active_view = ActiveView::WorkflowEditor;
-                            shell.status_message = None;
-                        })
-                    })
-                })
-            })
-        })
+    let (_, name) = run_views().with_untracked(|views| views.active_workflow_run_key.clone());
+    let catalog = crate::active_chart_catalog();
+    let entry = catalog.workflow(&name).or_else(|| {
+        catalog
+            .workflows()
+            .find(|e| e.document.metadata().name.eq_ignore_ascii_case(&name))
     });
+    if let Some(entry) = entry {
+        crate::chart_editor::open(entry.document.id());
+    } else {
+        set_status_message(format!("Workflow ‘{name}’ is unavailable"));
+    }
 }
 
 /// A step of a run waiting for the user before its session opens.

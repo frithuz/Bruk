@@ -8,7 +8,7 @@
 
 use factory_modules::HostState;
 pub use factory_modules::StepTypeInfo;
-use factory_workflows::ModuleStepType;
+
 use nsh_core::prelude::*;
 
 use crate::{host::module_host_slot, jobs::run_in_background};
@@ -28,37 +28,15 @@ pub(crate) fn forget_everything() {
     state().set(StepTypesState::default());
 }
 
-fn to_editor(info: StepTypeInfo) -> ModuleStepType {
-    ModuleStepType {
-        uses: info.uses,
-        module_name: info.module_name,
-        descriptor: info.descriptor,
-        schema: info.schema,
-    }
+/// Enabled step descriptors available to module settings.
+pub fn module_step_types() -> Vec<StepTypeInfo> {
+    state().with(|s| s.types.clone()).unwrap_or_default()
 }
 
-/// The step types of the modules that are on, in load order: none while the host starts.
-pub fn module_step_types() -> Vec<ModuleStepType> {
-    state()
-        .with(|s| s.types.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .map(to_editor)
-        .collect()
-}
-
-/// The step type `uses` names, while a module that is on contributes it.
-pub fn module_step_type(uses: &str) -> Option<ModuleStepType> {
+pub fn module_step_type(uses: &str) -> Option<StepTypeInfo> {
     module_step_types()
         .into_iter()
-        .find(|step_type| step_type.uses == uses.trim())
-}
-
-/// The step types, without drawing again when they change; `None` while the host starts.
-pub(crate) fn module_step_types_untracked() -> Option<Vec<ModuleStepType>> {
-    state()
-        .with_untracked(|s| s.types.clone())
-        .map(|types| types.into_iter().map(to_editor).collect())
+        .find(|info| info.uses == uses.trim())
 }
 
 /// Reads the list from the host that is up, after it started or a module was turned on or off.
@@ -69,6 +47,7 @@ pub(crate) fn refresh_step_types() {
     let types = host.step_types();
     if state().with_untracked(|s| s.types.as_ref() != Some(&types)) {
         state().update(|s| s.types = Some(types));
+        crate::chart_editor::refresh_registry();
     }
 }
 

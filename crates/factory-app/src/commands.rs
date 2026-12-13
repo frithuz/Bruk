@@ -151,7 +151,7 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
             BuiltinCommand::new(
                 "validate",
                 "Validate Workflow",
-                store::validate_workflow_editor,
+                store::chart_editor::validate,
             )
             .shortcut("mod+shift+v"),
         );

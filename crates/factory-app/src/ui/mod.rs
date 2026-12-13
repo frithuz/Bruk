@@ -10,7 +10,7 @@ pub(crate) use factory_ui_ops::{
 };
 pub(crate) use factory_ui_preferences::preferences;
 pub(crate) use factory_ui_workflows::{
-    project_settings, runs, work_queue, workflow_editor, workflow_run, workflows,
+    chart_editor as workflow_editor, project_settings, runs, work_queue, workflow_run, workflows,
 };
 
 use factory_config::PreferencesTab;
@@ -204,7 +204,9 @@ fn header_title_block() -> impl IntoElement {
                 ActiveView::Machines => "Machines".to_owned(),
                 ActiveView::WorkQueue => "Work queue".to_owned(),
                 ActiveView::Workflows => "Workflows".to_owned(),
-                ActiveView::WorkflowEditor => store::active_workflow_editor().workflow_name,
+                ActiveView::WorkflowEditor => store::chart_editor::active()
+                    .map(|s| s.editor.document().metadata().name.clone())
+                    .unwrap_or_default(),
                 ActiveView::WorkflowRun => store::active_workflow_run().workflow_name,
                 ActiveView::ProjectSettings => "Project settings".to_owned(),
                 ActiveView::RegisterProject => "Register Project".to_owned(),
@@ -266,8 +268,10 @@ fn header_title_block() -> impl IntoElement {
                     }
                 }
                 ActiveView::WorkflowEditor => {
-                    let doc = store::active_workflow_editor();
-                    format!("{} › Workflows", doc.project_name)
+                    let name = store::selected_project()
+                        .map(|p| p.name)
+                        .unwrap_or_default();
+                    format!("{name} › Workflows")
                 }
                 ActiveView::WorkflowRun => {
                     let run = store::active_workflow_run();

@@ -95,7 +95,8 @@ pub(super) fn inspector(editor: &Editor, panel: model::Panel) -> AnyElement {
             body = body.child(invocation(editor, &site));
         }
     }
-    body.into_element()
+    body.child(factory_ui_common::module_slots::module_inspector_panels())
+        .into_element()
 }
 
 fn workflow(editor: &Editor) -> AnyElement {

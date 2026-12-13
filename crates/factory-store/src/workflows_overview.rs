@@ -20,7 +20,7 @@ use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::run_form::reset_run_form;
 use crate::shell::{ActiveView, open_project_workflow, shell};
 use crate::state::{Core, core, update_app_state};
-use crate::workflow_editor::{slugify_workflow_id, workflow_editors};
+use crate::workflow_editor::slugify_workflow_id;
 
 /// Each project's catalog and Workflows page, and the page's filters and drawers.
 #[derive(Clone, Default)]
@@ -978,7 +978,6 @@ pub fn delete_overview_workflow(id: &str) {
             shell().update(|shell| {
                 project_settings().update(|settings| {
                     workflows().update(|workflows| {
-                        workflow_editors().update(|editors| {
                             let project = core.selected_project_name();
                             if !core.demo_mode
                                 && let Some(project_root) = core.project_root_by_name(&project)
@@ -1003,8 +1002,7 @@ pub fn delete_overview_workflow(id: &str) {
                                 };
                                 match deleted {
                                     Ok(true) => {
-                                        editors.workflow_editors
-                                            .remove(&(project.clone(), id_owned.clone()));
+                                        crate::chart_editor::forget(&project,&id_owned);
                                         workflows.reload_catalog_for_project(core, settings, &project);
                                         workflows.workflows_more_menu_open = false;
                                         let remaining = workflows
@@ -1050,7 +1048,6 @@ pub fn delete_overview_workflow(id: &str) {
                                     shell.status_message = Some(err.to_string());
                                 }
                             }
-                        })
                     })
                 })
             })

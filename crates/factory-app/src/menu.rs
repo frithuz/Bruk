@@ -11,7 +11,7 @@ use factory_config::{PreferencesTab, ProjectSettingsTab};
 use factory_module_api::commands::{CommandSource, ModuleMenu};
 use factory_store::{ModuleMenuEntry, ModuleRunTab};
 use factory_types::ProjectId;
-use factory_workflows::{RunDetailTab, RunExecutionState, StepTypeKind};
+use factory_workflows::{RunDetailTab, RunExecutionState};
 use nsh_core::{
     desktop::{MenuRole, WindowMode},
     element::{
@@ -360,14 +360,14 @@ fn workflow_menu(snapshot: &MenuSnapshot) -> MenuItem {
             .shortcut("mod+e")
             .disabled(!(snapshot.on_workflow_run || snapshot.on_workflows))
             .on_select(edit_active_workflow),
-        MenuItem::new("Add Step…")
+        MenuItem::new("Switch Canvas and YAML")
             .shortcut("alt+mod+n")
             .disabled(!snapshot.on_workflow_editor)
-            .on_select(|| store::add_workflow_editor_step(StepTypeKind::ClaudeTask)),
+            .on_select(store::chart_editor::toggle_source),
         MenuItem::new("Validate")
             .shortcut("mod+shift+v")
             .disabled(!snapshot.on_workflow_editor)
-            .on_select(store::validate_workflow_editor),
+            .on_select(store::chart_editor::validate),
         MenuItem::separator(),
     ];
     if factory_flags::workflow_overview_actions() {
@@ -377,9 +377,14 @@ fn workflow_menu(snapshot: &MenuSnapshot) -> MenuItem {
                 .on_select(store::duplicate_selected_overview_workflow),
         );
     }
-    items.extend([MenuItem::new("Version History…")
-        .disabled(!snapshot.on_workflow_editor)
-        .on_select(store::toggle_workflow_editor_history)]);
+    items.extend([
+        MenuItem::new("Undo Workflow Edit")
+            .disabled(!snapshot.on_workflow_editor)
+            .on_select(store::chart_editor::undo),
+        MenuItem::new("Redo Workflow Edit")
+            .disabled(!snapshot.on_workflow_editor)
+            .on_select(store::chart_editor::redo),
+    ]);
     items.extend(from_modules_group(snapshot, ModuleMenu::Workflow));
     MenuItem::submenu("Workflow", items)
 }

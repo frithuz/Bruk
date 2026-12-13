@@ -116,8 +116,8 @@ pub fn open(id: &str) {
         global::<Sessions>().update(|s| s.active = key.clone());
         workflow_editors().update(|s| {
             s.active_workflow_editor_key = key;
-            s.workflow_editor_return_view = ActiveView::Workflows;
-            s.workflow_editor_history_open = false;
+            s.workflow_editor_return_view = shell().with_untracked(|s| s.active_view);
+            s.workflow_editor_inspector_visible = true;
             s.workflow_editor_run_open = false;
         });
         shell().update(|s| {
@@ -303,6 +303,10 @@ pub fn validate() {
         }
         s.editor.revalidate(&catalog.registry);
         s.refresh();
+        if let Some(problem) = intake_problem(&key.0, &s.editor) {
+            s.message = Some(problem);
+            return;
+        }
         s.message = Some(format!(
             "{} errors · {} warnings",
             s.editor.errors().len(),
@@ -333,6 +337,10 @@ pub fn save() {
                     Some("Keep the workflow ID unchanged when editing a saved workflow".into());
                 return;
             }
+            if let Some(problem) = intake_problem(project, &s.editor) {
+                s.message = Some(problem);
+                return;
+            }
             match s.editor.save(&root, &catalog, DefinitionKind::Workflow) {
                 Ok(path) => {
                     s.external_source = None;
@@ -360,5 +368,53 @@ pub fn save() {
                 });
             });
         }
+    });
+}
+
+pub(crate) fn forget_project(name: &str) {
+    global::<Sessions>().update(|s| s.sessions.retain(|(project, _), _| project != name));
+    global::<Fields>().update(|s| s.0.retain(|(project, _), _| project != name));
+}
+
+pub(crate) fn refresh_registry() {
+    if shell().with_untracked(|s| s.active_view == ActiveView::WorkflowEditor) {
+        let registry = active_chart_catalog().registry;
+        update(|s| {
+            s.editor.revalidate(&registry);
+            s.refresh()
+        });
+    }
+}
+
+/// Recheck assignments using the edited contract, including new required
+/// parameters that an intake cannot provide.
+fn intake_problem(project: &str, editor: &Editor) -> Option<String> {
+    let origin = editor.origin()?.clone();
+    let workflow = factory_workflows::WorkflowDef::from_chart(editor.document(), origin);
+    core().with_untracked(|core| {
+        project_settings().with_untracked(|settings| {
+            let project_settings = settings.project_settings.get(project)?;
+            workflows().with_untracked(|views| {
+                views
+                    .intake_assignment_issues(
+                        core,
+                        project,
+                        project_settings.intakes.iter(),
+                        Some(&workflow),
+                    )
+                    .into_iter()
+                    .next()
+            })
+        })
+    })
+}
+
+pub(crate) fn forget(project: &str, id: &str) {
+    let key = (project.to_owned(), id.to_owned());
+    global::<Sessions>().update(|s| {
+        s.sessions.remove(&key);
+    });
+    global::<Fields>().update(|s| {
+        s.0.remove(&key);
     });
 }

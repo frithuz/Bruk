@@ -7047,19 +7047,25 @@ fn intake_assignments_are_checked_on_save_and_in_the_workflow_editor() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("publish.yaml");
     let yaml = "id: publish
-name: Publish notes
-inputs:
-  ticket:
-    type: issue
-    required: true
-  version:
-    required: true
-    default: latest
-steps:
-  - kind: shell_command
-    id: notes
-    name: Notes
-    command: 'true'
+meta:
+  bruk:
+    name: Publish notes
+    inputs:
+      ticket:
+        type: issue
+        required: true
+      version:
+        required: true
+        default: latest
+initial: notes
+states:
+  notes:
+    invoke:
+      id: notes
+      src: bruk.shell
+      input: {command: 'true'}
+      onDone: {target: done}
+  done: {type: final}
 ";
     std::fs::write(&path, yaml).unwrap();
     std::fs::write(
@@ -7115,7 +7121,7 @@ steps:
     );
 
     // A catalog reload can invalidate an assignment that was valid when saved.
-    let changed = yaml.replace("    default: latest\n", "");
+    let changed = yaml.replace("        default: latest\n", "");
     std::fs::write(&path, &changed).unwrap();
     update_app_state(|s| {
         s.workflows
@@ -7125,11 +7131,10 @@ steps:
     let problem = crate::project_settings_error().unwrap();
     assert!(problem.contains("Notes") && problem.contains("'version' is required"));
     crate::open_workflow_editor_from_overview("publish");
-    for action in [crate::validate_workflow_editor, crate::save_workflow_editor] {
+    for action in [crate::chart_editor::validate, crate::chart_editor::save] {
         action();
-        let report = crate::workflow_editor_validation().unwrap();
-        assert!(!report.is_valid);
-        assert_eq!(report.issues, std::slice::from_ref(&problem));
+        let session = crate::chart_editor::active().unwrap();
+        assert_eq!(session.message.as_ref(), Some(&problem));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
     }
 }

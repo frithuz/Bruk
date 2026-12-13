@@ -24,8 +24,8 @@ use factory_module_api::{
     },
 };
 use factory_workflows::{
-    DiffLineKind, EditorSelection, RunExecutionState, RunStepDetail, RunStepStatus,
-    StepTranscriptEntry, WorkflowRunViewData,
+    DiffLineKind, RunExecutionState, RunStepDetail, RunStepStatus, StepTranscriptEntry,
+    WorkflowRunViewData,
 };
 use nsh_core::prelude::*;
 
@@ -33,7 +33,6 @@ use crate::{
     runs::view::run_views,
     shell::{ActiveView, active_view},
     state::core,
-    workflow_editor::workflow_editors,
 };
 
 /// How long after the window changes its copy is taken again, so a run's stream of events takes
@@ -138,15 +137,7 @@ fn selection_key() -> SelectionKey {
             )
         })
     });
-    let editor_step = workflow_editors().with(|editors| {
-        let doc = editors
-            .workflow_editors
-            .get(&editors.active_workflow_editor_key)?;
-        match &doc.selected {
-            EditorSelection::Step(id) => Some(id.clone()),
-            _ => None,
-        }
-    });
+    let editor_step = crate::workflow_editor::selected_editor_step().map(|s| s.id);
     SelectionKey {
         project,
         view,

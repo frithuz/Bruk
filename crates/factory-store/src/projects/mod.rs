@@ -386,9 +386,10 @@ impl AppStateMut<'_> {
         self.workflows.catalogs.remove(name);
         self.workflows.workflows_overviews.remove(name);
         self.workspace.selected_workflows.remove(name);
-        self.editors
-            .workflow_editors
-            .retain(|(project, _), _| project != name);
+        if self.editors.active_workflow_editor_key.0 == name {
+            self.editors.active_workflow_editor_key = Default::default();
+        }
+        crate::chart_editor::forget_project(name);
         self.run_views
             .workflow_runs_detail
             .retain(|(project, _), _| project != name);

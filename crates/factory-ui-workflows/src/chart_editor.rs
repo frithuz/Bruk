@@ -60,12 +60,38 @@ pub fn workflow_editor_header() -> impl IntoElement {
                 .gap(px(6.))
                 .min_w(px(0.))
                 .child(
+                    view()
+                        .test_id("wfe-breadcrumb-project")
+                        .max_w(px(200.))
+                        .flex_row()
+                        .min_w(px(0.))
+                        .child(
+                            text(
+                                store::selected_project()
+                                    .map(|p| p.name)
+                                    .unwrap_or_default(),
+                            )
+                            .shrink_and_truncate()
+                            .text_size(px(12.))
+                            .text_color(palette::text_muted()),
+                        ),
+                )
+                .child(
                     text(doc.metadata().name.clone())
+                        .test_id("wfe-breadcrumb-workflow")
                         .shrink_and_truncate()
                         .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
                 );
+            if let Some(origin) = editor.origin() {
+                row = row.child(
+                    view()
+                        .test_id("wfe-origin-badge")
+                        .flex_shrink_0()
+                        .child(label(origin.badge_label())),
+                );
+            }
             if doc.metadata().draft {
                 row = row.child(label("Draft"));
             }
@@ -74,7 +100,7 @@ pub fn workflow_editor_header() -> impl IntoElement {
             }
             if pending || editor.dirty() {
                 row = row.child(
-                    text("Unsaved")
+                    text("Unsaved changes")
                         .test_id("wfe-unsaved-badge")
                         .text_size(px(11.))
                         .text_color(palette::editor_unsaved_text()),
@@ -157,8 +183,9 @@ pub fn workflow_editor_view() -> impl IntoElement {
                             .min_w(px(0.))
                             .child(notices(&session))
                             .child(diagram),
-                    )
-                    .child(
+                    );
+                if store::workflow_editor_inspector_visible() {
+                    body = body.child(
                         scroll()
                             .test_id("wfe-inspector")
                             .w(px(332.))
@@ -166,6 +193,7 @@ pub fn workflow_editor_view() -> impl IntoElement {
                             .bg(palette::card_bg())
                             .child(inspector::inspector(editor, session.panel)),
                     );
+                }
             } else {
                 let mut sources = view()
                     .flex_1()
