@@ -765,6 +765,31 @@ fn step_status_icon(status: RunStepStatus) -> AnyElement {
     }
 }
 
+fn actor_pill(
+    badge: impl IntoReactive<SharedString>,
+    border: impl IntoReactive<AdaptiveColor>,
+    bg: impl IntoReactive<AdaptiveColor>,
+) -> impl IntoElement {
+    view().flex_row().child(
+        view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(5.5))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .child(
+                text(badge)
+                    .shrink_and_truncate()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_muted()),
+            ),
+    )
+}
+
 /// The card of the run's step `index`, which selects it: how it stands, how long it took, its
 /// title, its loop's badge and who runs it, each following the step in place, and marked while
 /// it's selected.
