@@ -133,23 +133,23 @@ fn alternative(editor: &Editor, edge: &factory_workflows::projection::Transition
         && matches!(kind, "after" | "on")
     {
         let old = group.to_owned();
-        form = form
-            .child(label(if kind == "after" {
-                "Delay · literal or named"
-            } else {
-                "Event name"
-            }))
-            .child(editor_input(
-                &format!("wfe-trigger-key{group}"),
-                name.to_owned(),
-                false,
-                move |e, next| {
-                    if next.trim().is_empty() {
-                        return Err(e.document().diagnostic(&old, "Enter a trigger name"));
-                    }
-                    e.edit(|d| d.rename(&old, next))
-                },
-            ));
+        let caption = if kind == "after" {
+            "Delay · literal or named"
+        } else {
+            "Event name"
+        };
+        form = form.child(label(caption)).child(editor_input(
+            &format!("wfe-trigger-key{group}"),
+            &format!("{caption} · {name}"),
+            name.to_owned(),
+            false,
+            move |e, next| {
+                if next.trim().is_empty() {
+                    return Err(e.document().diagnostic(&old, "Enter a trigger name"));
+                }
+                e.edit(|d| d.rename(&old, next))
+            },
+        ));
     }
     let target = child(at, "target");
     let target_type = if editor

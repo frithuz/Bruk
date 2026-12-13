@@ -47,6 +47,7 @@ fn picker(
     if options.is_empty() {
         return view().into_element();
     }
+    let accessible_name = caption.to_owned();
     let caption = caption.to_owned();
     let value = signal(String::new());
     let trigger = view()
@@ -68,7 +69,7 @@ fn picker(
             .text_color(palette::text_primary()),
         )
         .child(label("⌄"));
-    select().test_id(id).w_full()
+    select().test_id(id).accessibility_label(accessible_name).w_full()
         .items(move||options.iter().map(|(id,label)|SelectItem::new(id.clone(),label.clone())).collect::<Vec<_>>())
         .value(move||SelectValue::from(value.get()))
         .on_change(move|v:&Option<SharedString>|if let Some(key)=v.as_deref() {value.set(key.to_owned());apply(key)})

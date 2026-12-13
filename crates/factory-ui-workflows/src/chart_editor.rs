@@ -181,7 +181,12 @@ pub fn workflow_editor_view() -> impl IntoElement {
                         view()
                             .flex_1()
                             .min_w(px(0.))
-                            .child(notices(&session))
+                            // Background availability probes update the banners. Keep them
+                            // from remounting the canvas or discarding palette input.
+                            .child(dynamic(|| match model::active() {
+                                Some(session) => notices(&session),
+                                None => view().into_element(),
+                            }))
                             .child(diagram),
                     );
                 if store::workflow_editor_inspector_visible() {
@@ -210,6 +215,7 @@ pub fn workflow_editor_view() -> impl IntoElement {
                             .child(
                                 editor_input(
                                     "wfe-yaml",
+                                    "Workflow YAML",
                                     editor.source().to_owned(),
                                     true,
                                     Editor::replace_source,
@@ -407,6 +413,7 @@ fn label(caption: impl Into<String>) -> AnyElement {
 fn draft(id: &str, hint: &'static str, value: Signal<String>) -> AnyElement {
     input()
         .test_id(id)
+        .label(hint)
         .placeholder(hint)
         .on_change(move |v: &str| value.set(v.into()))
         .value(move || value.get())
@@ -420,6 +427,7 @@ fn draft(id: &str, hint: &'static str, value: Signal<String>) -> AnyElement {
 
 fn editor_input(
     id: &str,
+    caption: &str,
     initial: String,
     multiline: bool,
     apply: impl Fn(&mut Editor, &str) -> Result<(), Diagnostic> + 'static,
@@ -430,6 +438,7 @@ fn editor_input(
     let apply = Rc::new(apply);
     let field = input()
         .test_id(id)
+        .label(caption.to_owned())
         .value(move || model::field(&key, &shown))
         .on_change(move |next: &str| model::stage(&change_id, &initial, next, apply.clone()))
         .multiline(multiline)
@@ -461,6 +470,7 @@ fn field(editor: &Editor, at: &str, caption: &str, ty: Type) -> AnyElement {
         || matches!(ty, Type::Json | Type::StringList);
     let mut group = view().gap(px(4.)).child(label(caption)).child(editor_input(
         &id,
+        caption,
         shown,
         multiline,
         move |e, next| {

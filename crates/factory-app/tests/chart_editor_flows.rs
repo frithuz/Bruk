@@ -4,7 +4,7 @@ mod common;
 
 use std::{fs, path::PathBuf};
 
-use common::{App, manual_clock, on_a_mac};
+use common::{App, Layout, manual_clock, on_a_mac};
 use factory_ui_workflows::chart_editor::{workflow_editor_header, workflow_editor_view};
 use factory_workflows::chart::Document;
 use nsh_core::{
@@ -94,6 +94,28 @@ fn create_workflow_states_and_bind_named_shell_work() {
     app.press("id:wfe-add-bruk.shell").unwrap();
     app.wait_for("id:wfe-field/states/build/invoke/input/command")
         .unwrap();
+    for (label, id) in [
+        ("State key", "wfe-new-key"),
+        ("Selected state key", "wfe-state-key"),
+        (
+            "Invocation ID · compile",
+            "wfe-field/states/build/invoke/id",
+        ),
+    ] {
+        assert_eq!(
+            app.screen().id(&format!("label:{label}")).unwrap(),
+            app.screen().id(&format!("id:{id}")).unwrap()
+        );
+    }
+    let layout = Layout::of(app.screen());
+    for tab in ["details", "transitions", "actions", "scope"] {
+        layout.assert_inside(&format!("id:wfe-tab-{tab}"), "id:wfe-inspector");
+    }
+    layout.assert_inside("id:wfe-header-run", "id:wfe-header");
+    layout.assert_within_sides(
+        "id:wfe-field/states/build/invoke/input/command",
+        "id:wfe-inspector",
+    );
     app.type_text(
         "id:wfe-field/states/build/invoke/input/command",
         "cargo build",

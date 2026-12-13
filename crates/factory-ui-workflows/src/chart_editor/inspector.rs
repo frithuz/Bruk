@@ -55,6 +55,7 @@ pub(super) fn inspector(editor: &Editor, panel: model::Panel) -> AnyElement {
             .child(label("State key"))
             .child(editor_input(
                 "wfe-state-key",
+                "Selected state key",
                 key,
                 false,
                 move |e, value| e.rename_state(&target, value),
@@ -171,6 +172,7 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
         .child(label("Invocation ID"))
         .child(editor_input(
             &format!("wfe-field{pointer}/id"),
+            &format!("Invocation ID · {id}"),
             id.clone(),
             false,
             move |e, value| e.rename_invocation(&rename, value),
