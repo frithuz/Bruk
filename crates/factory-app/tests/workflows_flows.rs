@@ -5287,6 +5287,57 @@ fn real_project_loads_layered_agents_bruk_catalog_and_copy_on_edit_saves_yaml() 
 }
 
 #[test]
+fn workflow_editor_adds_a_required_pull_request_input() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("review");
+    let workflows = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let source = workflows.join("review.yaml");
+    std::fs::write(&source, "id: review\nname: Review\nsteps:\n  - {kind: shell_command, id: check, name: Check, command: echo ok}\n").unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "review").unwrap();
+    app.type_text("text:Repository path", &repo.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'review'").unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-review").unwrap();
+    app.press("id:wfo-row-review").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-node-inputs").unwrap();
+    app.press("id:wfe-node-inputs").unwrap();
+    app.press("id:wfe-input-add").unwrap();
+    app.type_text("id:wfe-input-name-0", "patch").unwrap();
+    app.press("id:wfe-input-0-pull_request").unwrap();
+    app.press("id:wfe-input-required-0").unwrap();
+    app.wait_for("text:inputs: patch (pull request, required)")
+        .unwrap();
+    app.press("id:wfe-input-add").unwrap();
+    app.type_text("id:wfe-input-name-1", "patch").unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_for("• More than one input is named 'patch'.")
+        .unwrap();
+    assert!(!std::fs::read_to_string(&source).unwrap().contains("patch"));
+    app.press("id:wfe-input-remove-1").unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_for("Saved 'Review' to .agents/bruk/workflows/review.yaml")
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(source)
+            .unwrap()
+            .contains("pull_request")
+    );
+    app.press("id:wfe-header-back").unwrap();
+    app.wait_for("patch · pull request · required").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("text:inputs: patch (pull request, required)")
+        .unwrap();
+}
+
+#[test]
 fn a_project_workflow_is_saved_and_deleted_by_the_file_it_was_loaded_from() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");

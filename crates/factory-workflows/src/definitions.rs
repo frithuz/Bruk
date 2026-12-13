@@ -684,7 +684,7 @@ impl SkillDef {
 }
 
 /// What Validate says of a workflow whose file still has `triggers:`.
-pub const TRIGGERS_DO_NOTHING: &str = "Its file has `triggers:`, which does nothing: a workflow runs from its inputs, with Run… or through intake for an issue. Saving it in the editor leaves `triggers:` out.";
+pub const TRIGGERS_DO_NOTHING: &str = "Its file has `triggers:`, which does nothing: a workflow runs from its inputs, with Run… or through intake for an issue or pull request. Saving it in the editor leaves `triggers:` out.";
 
 /// The `type` of a workflow input that takes an issue: a run of the workflow gets the issue's
 /// number, title and body through it.
@@ -766,6 +766,21 @@ impl WorkflowInputSpec {
         Self {
             work_kind: Some(WorkKind::Issue),
             ..Self::text(name)
+        }
+    }
+
+    pub fn pull_request(name: impl Into<String>) -> Self {
+        Self {
+            work_kind: Some(WorkKind::PullRequest),
+            ..Self::text(name)
+        }
+    }
+
+    pub fn type_label(&self) -> &'static str {
+        match self.work_kind {
+            Some(WorkKind::Issue) => "issue",
+            Some(WorkKind::PullRequest) => "pull request",
+            None => "text",
         }
     }
 

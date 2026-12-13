@@ -353,6 +353,19 @@ pub fn add_workflow_editor_module_step(uses: &str) {
     });
 }
 
+pub fn edit_workflow_editor_inputs(
+    edit: impl FnOnce(&mut Vec<factory_workflows::WorkflowInputSpec>),
+) {
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            let doc = editors.ensure_workflow_editor_mut(core);
+            edit(&mut doc.inputs);
+            doc.has_unsaved_changes = true;
+            editors.workflow_editor_validation = None;
+        })
+    });
+}
+
 /// Sets one input of the module step `step_id` from its inspector form, or clears it (`None`) so
 /// the form's default applies.
 pub fn set_workflow_editor_module_step_input(
@@ -876,7 +889,14 @@ pub fn save_workflow_editor() {
                     workflows().update(|workflows| {
                         workflow_editors().update(|editors| {
                             let (project, workflow_id) = editors.active_workflow_editor_key.clone();
-                            let wf_def = editors.ensure_workflow_editor_mut(core).to_workflow_def();
+                            let doc = editors.ensure_workflow_editor_mut(core);
+                            if !doc.input_issues().is_empty() {
+                                let report = doc.validate();
+                                shell.status_message = Some(report.summary.clone());
+                                editors.workflow_editor_validation = Some(report);
+                                return;
+                            }
+                            let wf_def = doc.to_workflow_def();
                             if let Some(settings) = settings.project_settings.get(&project) {
                                 let issues = workflows.intake_assignment_issues(
                                     core, &project, &settings.intakes, Some(&wf_def),
@@ -935,6 +955,7 @@ pub fn save_workflow_editor() {
                             };
                             let overview = workflows.ensure_workflows_overview_mut(core, &project);
                             if let Some(entry) = overview.workflow_mut(&workflow_id) {
+                                entry.inputs = wf_def.input_specs();
                                 entry.step_groups = step_groups;
                                 entry.edited_label = "Just now by you".to_owned();
                             }

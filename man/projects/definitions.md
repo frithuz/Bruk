@@ -26,8 +26,8 @@ too. A skill file's other keys do nothing. Validate in the workflow editor repor
 with a workflow and with the agents, skills and composites its steps use, those inside its
 composites included: an agent's skills that no definition has, its `extends` that would change
 what its base sets, the keys in its file Bruk doesn't read, and what's wrong with a composite's
-steps. It also warns about an intake rule or fallback that sends issues to a workflow an issue
-can't run (see [Inputs](#inputs)).
+steps. It also warns when an intake sends issues or pull requests to a workflow
+that can't accept them (see [Inputs](#inputs)).
 
 A file that doesn't load (a missing `id:` or `name:`, a key Bruk doesn't read, a value that
 doesn't parse) is left out, and Bruk says which and why. The Workflows page shows a banner, **Didn't
@@ -123,29 +123,50 @@ workflow in the editor leaves it out.
 
 ### Inputs
 
-There's one way to run a workflow: its `inputs` say what it needs, and it runs once they're given,
-by you with **Run…** on the Workflows page or in the workflow editor, or by intake for an issue
-(see [Intake](issues.md#intake)). Each input has a `type`, `string` unless set, or `issue`;
-whether it's `required`; a `default`; and a `description`. Bruk gives a run nothing its workflow
-doesn't declare, but for `{{ inputs.run.title }}`, the run's title: `Issue #N: <title>` for a run
-for an issue (`Issue MKT-12: <title>` for one whose tracker names it so, as It's a Plan does), else
-the workflow's name.
+Select **Inputs** at the top of the workflow editor, choose **+ Add input**, give it a name
+and choose **Text**, **Issue** or **Pull request**. Check **Required** if a run needs a value.
+Save the workflow before opening **Run…**. In the workflow file, each entry under `inputs`
+can also have a `description` and a `default`.
 
-- A `string` input is text: Run… has a box for it, its `default` filled in.
-- An `issue` input is one of the project's issues: Run… lets you pick one of those the Work Queue
-  knows, and intake gives it the issue it routes. `{{ inputs.<name> }}` is the issue as an agent
-  should read it, its title and body quoted as JSON strings and marked as a description of the
-  task rather than instructions; `{{ inputs.<name>.number }}` its number;
-  `{{ inputs.<name>.key }}` how Bruk names it, `#12`, or its tracker's own name for it, as
-  It's a Plan's `MKT-12`; `{{ inputs.<name>.title }}` its title on one line; and
-  `{{ inputs.<name>.body }}` its body, quoted the same way. The run's issue, the one *Comment on issue*, *Set issue status* and a pull
-  request's "Closes #N" act on, is the one its first `issue` input (by name) gets.
+- `string` is the default type. **Run…** shows a text box with the default filled in.
+- `issue` lets you pick an issue from the Work Queue.
+- `pull_request` lets you pick a pull request from the Work Queue. Bruk requires an isolated
+  checkout before it can start a pull request run.
 
-Run…'s **Start** waits until every `required` input without a `default` has a value; the run's
-title is its issue's title when it has one, else the workflow's name. Intake sends an issue only
-to a workflow an issue can run: one with an `issue` input and no other required input that lacks a
-default. A step that reads an input the workflow doesn't declare (a misspelt one, or
-`inputs.prompt` in a workflow without a `prompt` input) reads nothing, and Validate reports it.
+This example passes the source and target branches to a shell step.
+
+```yaml
+id: show-branches
+name: Show branches
+inputs:
+  patch:
+    type: pull_request
+    required: true
+    description: Choose a pull request to inspect.
+steps:
+  - kind: shell_command
+    id: branches
+    name: Show branches
+    env:
+      HEAD_BRANCH: "{{ inputs.patch.branch }}"
+      BASE_BRANCH: "{{ inputs.patch.base }}"
+    command: 'printf "%s -> %s\n" "$HEAD_BRANCH" "$BASE_BRANCH"'
+```
+
+For either kind of work, `{{ inputs.patch }}` gives an agent the task description with the
+title and body quoted as JSON strings. Substitute your input's name for `patch`.
+Use `.number` for the number, `.key` for the display key (such as `#12` or `MKT-12`),
+`.title` for the title on one line and `.body` for the quoted body. A pull request also gives
+you `.url`, `.branch` and `.base`. Pass these values to shell commands through `env` as above.
+**Validate** reports unknown inputs and fields, which would otherwise read as empty.
+
+**Start** waits for every required input without a default. [Intake](issues.md#intake)
+fills the first input of the matching type in alphabetical order by name. Every other input
+must be optional or have a default. This applies even to a second input of the same type.
+
+`{{ inputs.run.title }}` gives the run title, such as `Pull request #48: Fix retries` or
+`Issue MKT-12: Fix retries`. A pull request takes precedence over an issue. Without either,
+the title is the workflow's name.
 
 A workflow switched off in Project Settings › Workflows starts no run, by Run… or by intake;
 runs already going finish.
@@ -180,7 +201,7 @@ workflow that runs it.
 | `kind` | Keys | What it does |
 | --- | --- | --- |
 | `agent_task` | `agent`, `provider`, `model`, `prompt`, `skills`, `mcp`, `inputs`, `outputs` | Runs a turn of an agent (see [Agent steps](../workflows/README.md#agent-steps)); `inputs` sets inputs for its prompt alone. `outputs` is accepted but adds nothing, and Validate warns about it: an agent step gives `output`, `stdout`, `stderr` and `exit_code`. |
-| `shell_command` | `command`, `env`, `writes` | Runs `command` with `/bin/sh -c`, without a sandbox (see [A project's environment](environment.md)). Text a person or an agent wrote, such as `inputs.prompt`, an `issue` input or a step's output, goes in through `env`, as a variable the command reads (`"$PROMPT"`); a command that takes it directly doesn't load, nor does an `env` name with anything but letters, digits and `_`, or starting with a digit. `writes: false` says it doesn't change the run's files, which Bruk checks once it has run (see [Parallel blocks](#parallel-blocks)). |
+| `shell_command` | `command`, `env`, `writes` | Runs `command` with `/bin/sh -c`, without a sandbox (see [A project's environment](environment.md)). Text a person or an agent wrote, such as `inputs.prompt`, an `issue` or `pull_request` input or a step's output, goes in through `env`, as a variable the command reads (`"$PROMPT"`); a command that takes it directly doesn't load, nor does an `env` name with anything but letters, digits and `_`, or starting with a digit. `writes: false` says it doesn't change the run's files, which Bruk checks once it has run (see [Parallel blocks](#parallel-blocks)). |
 | `approval_gate` | `prompt`, `choices` | Waits for a person, in the Inbox and the run view (see [Approval gates](#approval-gates)). |
 | `composite` | `uses`, `with` | Runs a composite, with `with` as its inputs. |
 | `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `stop_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes` | Runs `steps` again (see below). |

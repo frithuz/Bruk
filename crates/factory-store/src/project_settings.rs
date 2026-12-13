@@ -277,10 +277,14 @@ impl Workflows {
                             .iter()
                             .find(|entry| entry.name.eq_ignore_ascii_case(name))
                     });
-                    if editing.is_some_and(|doc| entry.is_none_or(|entry| entry.id != doc.id)) {
-                        return None;
+                    if let Some(doc) = editing {
+                        if entry.is_none_or(|entry| entry.id != doc.id) {
+                            return None;
+                        }
+                        Some(doc.input_specs())
+                    } else {
+                        entry.map(|entry| entry.inputs.clone())
                     }
-                    entry.map(|entry| entry.inputs.clone())
                 } else {
                     let workflow = self
                         .catalogs

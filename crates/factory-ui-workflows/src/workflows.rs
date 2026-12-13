@@ -814,18 +814,17 @@ fn workflow_table_row(
     let row_test_id = format!("wfo-row-{}", workflow.id);
     let name_for_a11y = workflow.name.clone();
 
-    // Its inputs, an issue input marked with the work queue's icon: intake can run it for an
-    // issue when it takes issues. A line too long for the column, such as a long name that has no
+    // Mark issues and pull requests with the work queue's icon. A long name that has no
     // place to break, is cut with an ellipsis (BRUK-235).
     let mut inputs_col = table_column(INPUTS_COLUMN_WIDTH, INPUTS_COLUMN_MIN_WIDTH)
         .test_id(&format!("{row_test_id}-inputs"))
         .gap(px(3.5));
-    let mut issue_lines = workflow
+    let mut work_lines = workflow
         .inputs
         .iter()
         .map(|input| input.work_kind.is_some());
     for line in workflow.input_lines() {
-        let icon_el: AnyElement = if issue_lines.next().unwrap_or(false) {
+        let icon_el: AnyElement = if work_lines.next().unwrap_or(false) {
             icons::work_queue(palette::text_muted()).into_element()
         } else {
             icons::play_filled(palette::text_muted()).into_element()

@@ -4,13 +4,13 @@
 //! `13 WorkflowEditor.png`.
 
 use factory_config::PreferencesTab;
-use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
+use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween, WorkKind};
 use factory_ui_common::settings_form::{SettingsForm, SettingsFormState};
 use factory_workflows::graph::{BlockKind, DiagramHandler, DiagramItem, HandlerThen};
 use factory_workflows::{
     EditorBranchBlock, EditorLoopBlock, EditorParallelBlock, EditorSelection, EditorStep, JoinMode,
     LaneFailure, LoopExitCondition, ModuleStepType, PaletteCategory, SpineItem, StepList,
-    StepTypeKind, WorkflowEditorDocument,
+    StepTypeKind, WorkflowEditorDocument, WorkflowInputSpec, inputs_summary,
 };
 use nsh_base::{ButtonElement, SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
@@ -1085,7 +1085,7 @@ fn inputs_header_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
                     .text_color(palette::text_muted()),
             )
             .child(
-                text(doc.inputs_summary.clone())
+                text(inputs_summary(&doc.inputs))
                     .app_class("font-mono")
                     .text_size(px(11.5))
                     .text_color(palette::text_secondary()),
@@ -3870,7 +3870,134 @@ fn module_step_inputs(step_id: String) -> impl IntoElement {
     })
 }
 
+fn workflow_input_row(index: usize) -> impl IntoElement {
+    let mut types = view().flex_row().gap(px(10.0));
+    for (kind, label) in [
+        (None, "Text"),
+        (Some(WorkKind::Issue), "Issue"),
+        (Some(WorkKind::PullRequest), "Pull request"),
+    ] {
+        let id = kind.map_or("string", WorkKind::as_str);
+        types = types.child(
+            button()
+                .test_id(&format!("wfe-input-{index}-{id}"))
+                .accessibility_label(label)
+                .on_press(move || {
+                    store::edit_workflow_editor_inputs(|inputs| {
+                        if let Some(input) = inputs.get_mut(index) {
+                            input.work_kind = kind;
+                        }
+                    })
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(dynamic(move || {
+                    radio_dot(
+                        store::active_workflow_editor()
+                            .inputs
+                            .get(index)
+                            .is_some_and(|input| input.work_kind == kind),
+                    )
+                }))
+                .child(
+                    text(label)
+                        .text_size(px(12.0))
+                        .text_color(palette::text_primary()),
+                ),
+        );
+    }
+    view()
+        .gap(px(10.0))
+        .pb(px(12.0))
+        .border_b_1()
+        .border_color(palette::divider_color())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    input()
+                        .test_id(&format!("wfe-input-name-{index}"))
+                        .placeholder("Input name")
+                        .value(move || {
+                            store::active_workflow_editor()
+                                .inputs
+                                .get(index)
+                                .map(|input| input.name.clone())
+                                .unwrap_or_default()
+                        })
+                        .on_change(move |name: &str| {
+                            store::edit_workflow_editor_inputs(|inputs| {
+                                if let Some(input) = inputs.get_mut(index) {
+                                    name.clone_into(&mut input.name);
+                                }
+                            })
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.5))
+                        .border_1()
+                        .border_color(palette::border_color())
+                        .bg(palette::control_bg())
+                        .app_class("font-mono")
+                        .text_size(px(12.0))
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    button()
+                        .test_id(&format!("wfe-input-remove-{index}"))
+                        .accessibility_label(format!("Remove input {}", index + 1))
+                        .on_press(move || {
+                            store::edit_workflow_editor_inputs(|inputs| {
+                                if index < inputs.len() {
+                                    inputs.remove(index);
+                                }
+                            })
+                        })
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .items_center()
+                        .justify_center()
+                        .child(icons::close_x(palette::text_muted())),
+                ),
+        )
+        .child(types)
+        .child(
+            button()
+                .test_id(&format!("wfe-input-required-{index}"))
+                .accessibility_label("Required")
+                .on_press(move || {
+                    store::edit_workflow_editor_inputs(|inputs| {
+                        if let Some(input) = inputs.get_mut(index) {
+                            input.required = !input.required;
+                        }
+                    })
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(dynamic(move || {
+                    checkbox_box(
+                        store::active_workflow_editor()
+                            .inputs
+                            .get(index)
+                            .is_some_and(|input| input.required),
+                    )
+                }))
+                .child(
+                    text("Required")
+                        .text_size(px(12.0))
+                        .text_color(palette::text_primary()),
+                ),
+        )
+}
+
 fn inputs_inspector() -> impl IntoElement {
+    let count = computed(|| store::active_workflow_editor().inputs.len());
     view()
         .w_full()
         .child(
@@ -3894,27 +4021,20 @@ fn inputs_inspector() -> impl IntoElement {
             view()
                 .p(px(16.0))
                 .gap(px(14.0))
+                .child(dynamic(move || {
+                    let mut rows = view().gap(px(14.0));
+                    for index in 0..count.get() {
+                        rows = rows.child(workflow_input_row(index));
+                    }
+                    rows
+                }))
+                .child(button()
+                    .test_id("wfe-input-add")
+                    .accessibility_label("Add input")
+                    .on_press(|| store::edit_workflow_editor_inputs(|inputs| inputs.push(WorkflowInputSpec::text(""))))
+                    .child(text("+ Add input").text_size(px(12.0)).text_color(palette::link_blue())))
                 .child(
-                    view()
-                        .gap(px(6.0))
-                        .child(inspector_field_label("Inputs"))
-                        .child(
-                            view()
-                                .p(px(10.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::divider_color())
-                                .bg(palette::card_inset_bg())
-                                .child(
-                                    text(move || store::active_workflow_editor().inputs_summary)
-                                        .app_class("font-mono")
-                                        .text_size(px(11.5))
-                                        .text_color(palette::text_secondary()),
-                                ),
-                        ),
-                )
-                .child(
-                    text("A run is given these inputs, by Run… or, when the workflow has an input of type issue and no other required input without a default, by intake for an issue. The workflow file's inputs: declares them.")
+                    text("Run… asks for these inputs. Intake fills the first matching issue or pull request input by name. Every other required input needs a default.")
                         .test_id("wfe-inputs-note")
                         .text_size(px(11.5))
                         .text_color(palette::text_muted()),

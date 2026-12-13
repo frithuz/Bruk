@@ -327,9 +327,9 @@ impl WorkflowOverviewEntry {
             .iter()
             .map(|input| {
                 let mut line = input.name.clone();
-                if let Some(kind) = input.work_kind {
+                if input.work_kind.is_some() {
                     line.push_str(" · ");
-                    line.push_str(kind.as_str());
+                    line.push_str(input.type_label());
                 }
                 if input.needs_value() {
                     line.push_str(" · required");
@@ -1937,6 +1937,12 @@ steps:
         );
         assert_eq!(release.starts_from_label(), "Run… only");
         assert_eq!(release.input_lines(), ["version · required"]);
+
+        let mut review = release.clone();
+        review.inputs = vec![WorkflowInputSpec::pull_request("pr").required()];
+        assert_eq!(review.input_lines(), ["pr · pull request · required"]);
+        assert_eq!(review.starts_from_label(), "Intake or Run…");
+        assert!(!review.takes_issues());
 
         let needs_more = [
             WorkflowInputSpec::issue("issue"),

@@ -327,7 +327,7 @@ pub use workflow_editor::{
     add_workflow_editor_exit_condition, add_workflow_editor_module_step,
     add_workflow_editor_parallel_lane, add_workflow_editor_parallel_step, add_workflow_editor_step,
     add_workflow_editor_stop_condition, close_workflow_editor, close_workflow_editor_run_form,
-    dismiss_workflow_editor_validation, move_workflow_editor_item,
+    dismiss_workflow_editor_validation, edit_workflow_editor_inputs, move_workflow_editor_item,
     open_workflow_editor_for_selected_overview, open_workflow_editor_from_overview,
     open_workflow_editor_run_form, open_workflows_from_editor, remove_workflow_editor_branch_case,
     remove_workflow_editor_branch_condition, remove_workflow_editor_exit_condition,

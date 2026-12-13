@@ -177,7 +177,7 @@ fn issue_input(
     let search_change = spec.name.clone();
     view()
         .gap(px(4.0))
-        .child(input_label(spec, kind.as_str()))
+        .child(input_label(spec, spec.type_label()))
         .child(
             input()
                 .test_id(&format!("{prefix}-run-issue-search-{}", spec.name))

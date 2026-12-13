@@ -848,9 +848,9 @@ pub struct WorkflowEditorDocument {
     #[serde(default)]
     pub origin: Option<DefinitionOrigin>,
     pub has_unsaved_changes: bool,
-    /// Its inputs as the top of the canvas lists them (see [`inputs_summary`]).
+    /// Keep rows in edit order, including temporary blank or duplicate names.
     #[serde(default)]
-    pub inputs_summary: String,
+    pub inputs: Vec<WorkflowInputSpec>,
     pub nodes: Vec<EditorNode>,
     pub selected: EditorSelection,
     pub revisions: Vec<EditorRevision>,
@@ -878,7 +878,7 @@ impl WorkflowEditorDocument {
             is_draft: false,
             origin: None,
             has_unsaved_changes: true,
-            inputs_summary: inputs_summary(&[WorkflowInputSpec::issue("issue").required()]),
+            inputs: vec![WorkflowInputSpec::issue("issue").required()],
             nodes: vec![
                 EditorNode::Step(EditorStep {
                     id: "step-read-plan".to_owned(),
@@ -1189,7 +1189,7 @@ impl WorkflowEditorDocument {
             is_draft: false,
             origin: None,
             has_unsaved_changes: false,
-            inputs_summary: inputs_summary(&entry.inputs),
+            inputs: entry.inputs.clone(),
             nodes,
             selected: default_selection.unwrap_or(EditorSelection::Inputs),
             revisions: vec![EditorRevision {
@@ -1217,7 +1217,7 @@ impl WorkflowEditorDocument {
             is_draft: false,
             origin: None,
             has_unsaved_changes: false,
-            inputs_summary: inputs_summary(&[]),
+            inputs: Vec::new(),
             nodes: Vec::new(),
             selected: EditorSelection::Inputs,
             revisions: Vec::new(),
@@ -2467,9 +2467,23 @@ impl WorkflowEditorDocument {
         }
     }
 
+    /// Check names before collecting rows into the definition's map, where duplicates collapse.
+    pub fn input_issues(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut issues = Vec::new();
+        for input in &self.inputs {
+            if input.name.trim().is_empty() {
+                issues.push("Every input must have a name.".to_owned());
+            } else if !names.insert(&input.name) {
+                issues.push(format!("More than one input is named '{}'.", input.name));
+            }
+        }
+        issues
+    }
+
     /// Validates the workflow graph and returns structured diagnostics.
     pub fn validate(&self) -> ValidationReport {
-        let mut issues = Vec::new();
+        let mut issues = self.input_issues();
         if self.workflow_name.trim().is_empty() {
             issues.push("Workflow name cannot be empty.".to_owned());
         }
@@ -2842,8 +2856,6 @@ impl WorkflowEditorDocument {
             }
         }
 
-        let inputs_summary = inputs_summary(&workflow.input_specs());
-
         let origin_path = workflow
             .origin
             .display_path("workflows", &format!("{}.yaml", workflow.id));
@@ -2860,7 +2872,7 @@ impl WorkflowEditorDocument {
             is_draft: workflow.draft,
             origin: Some(workflow.origin.clone()),
             has_unsaved_changes: false,
-            inputs_summary,
+            inputs: workflow.input_specs(),
             nodes,
             selected: default_selection.unwrap_or(EditorSelection::Inputs),
             revisions: vec![EditorRevision {
@@ -2877,7 +2889,7 @@ impl WorkflowEditorDocument {
     /// `.agents/bruk/workflows/`, keeping the origin it was opened from so it's saved back to
     /// that file.
     ///
-    /// A document opened from a workflow keeps what the editor doesn't edit (its inputs, id and
+    /// A document opened from a workflow keeps what the editor doesn't edit (its id and
     /// subagents at once, and each step's settings the editor doesn't show), and writes back
     /// steps that weren't touched exactly as they were. A `triggers:` its file had, which does
     /// nothing, is left out.
@@ -2902,10 +2914,37 @@ impl WorkflowEditorDocument {
                 None => editor_node_to_workflow_node(node),
             })
             .collect();
-        let (inputs, max_concurrent_subagents, max_parallel_steps) = loaded
+        let inputs = self
+            .inputs
+            .iter()
+            .map(|input| {
+                // Keep existing type spellings when editing other settings.
+                let ty = loaded
+                    .and_then(|l| l.workflow.inputs.get(&input.name))
+                    .filter(|param| param.work_kind() == input.work_kind)
+                    .map_or_else(
+                        || {
+                            input
+                                .work_kind
+                                .map_or("string", |kind| kind.as_str())
+                                .to_owned()
+                        },
+                        |param| param.r#type.clone(),
+                    );
+                (
+                    input.name.clone(),
+                    crate::InputParamDef {
+                        r#type: ty,
+                        required: input.required,
+                        default: input.default.clone(),
+                        description: input.description.clone(),
+                    },
+                )
+            })
+            .collect();
+        let (max_concurrent_subagents, max_parallel_steps) = loaded
             .map(|loaded| {
                 (
-                    loaded.workflow.inputs.clone(),
                     loaded.workflow.max_concurrent_subagents,
                     loaded.workflow.max_parallel_steps,
                 )
@@ -3207,7 +3246,26 @@ impl WorkflowEditorDocument {
         // A step that reads an input the workflow doesn't declare reads nothing: inputs are what
         // a run is given, by Run… or by intake for an issue.
         for reference in workflow.undeclared_input_references() {
-            let issue = as_sentence(&reference.to_string());
+            let mut issue = as_sentence(&reference.to_string());
+            if let Some((name, _)) = reference
+                .expression
+                .strip_prefix("inputs.")
+                .and_then(|key| key.split_once('.'))
+                && let Some(kind) = workflow
+                    .inputs
+                    .get(name)
+                    .and_then(crate::InputParamDef::work_kind)
+            {
+                let fields = match kind {
+                    factory_types::WorkKind::Issue => crate::ISSUE_INPUT_FIELDS,
+                    factory_types::WorkKind::PullRequest => crate::PULL_REQUEST_INPUT_FIELDS,
+                };
+                issue.push_str(&format!(
+                    " Available fields for '{}': {}.",
+                    name,
+                    fields.join(", ")
+                ));
+            }
             if !report.issues.contains(&issue) {
                 report.issues.push(issue);
             }
@@ -3311,7 +3369,7 @@ pub fn inputs_summary(inputs: &[WorkflowInputSpec]) -> String {
     let described: Vec<String> = inputs
         .iter()
         .map(|input| {
-            let kind = input.work_kind.map_or("text", |kind| kind.as_str());
+            let kind = input.type_label();
             match (&input.default, input.required) {
                 (Some(default), _) => format!("{} ({kind}, default \"{default}\")", input.name),
                 (None, true) => format!("{} ({kind}, required)", input.name),
@@ -5508,6 +5566,48 @@ steps:
     /// Validate in the editor reports a step that reads an input the workflow doesn't declare,
     /// and warns about a `triggers:` its file had, which saving leaves out.
     #[test]
+    fn pull_request_inputs_round_trip_and_validate_their_fields() {
+        let catalog = BrukCatalog::builtin_only();
+        let parse = |yaml: &str| {
+            WorkflowDef::parse_yaml("review", yaml, DefinitionOrigin::BuiltIn, "review.yaml")
+                .unwrap()
+        };
+        let original = parse(
+            r#"
+id: review
+name: Review
+inputs:
+  patch: {type: pull_request, required: true, description: Change to review}
+  note: {default: hello}
+steps:
+  - kind: shell_command
+    id: show
+    name: Show
+    command: echo "$HEAD"
+    env:
+      HEAD: "{{ inputs.patch.branch }}"
+"#,
+        );
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        assert!(
+            doc.validate_with_catalog(&catalog, &AgentModels::default())
+                .is_valid
+        );
+        assert_eq!(parse(&doc.to_workflow_def().to_yaml().unwrap()), original);
+        doc.inputs[1].work_kind = Some(factory_types::WorkKind::Issue);
+        let report = doc.validate_with_catalog(&catalog, &AgentModels::default());
+        assert!(report.issues[0].contains("inputs.patch.branch"));
+        assert!(report.issues[0].contains("number, key, title, body."));
+        doc.inputs[1].work_kind = Some(factory_types::WorkKind::PullRequest);
+        doc.inputs[1].required = false;
+        let saved = parse(&doc.to_workflow_def().to_yaml().unwrap());
+        assert_eq!(saved.inputs["patch"].r#type, "pull_request");
+        assert!(!saved.inputs["patch"].required);
+        assert_eq!(saved.inputs["patch"].description, "Change to review");
+        assert_eq!(saved.inputs["note"], original.inputs["note"]);
+    }
+
+    #[test]
     fn validate_reports_undeclared_inputs_and_warns_about_triggers() {
         let catalog = BrukCatalog::builtin_only();
         let mut original =
@@ -5533,7 +5633,7 @@ steps:
         );
         assert_eq!(report.warnings, [TRIGGERS_DO_NOTHING]);
         assert!(!doc.to_workflow_def().has_triggers);
-        assert_eq!(doc.inputs_summary, "inputs: prompt (text)");
+        assert_eq!(inputs_summary(&doc.inputs), "inputs: prompt (text)");
     }
 
     /// Validate in the editor warns about a `{{ steps.<id>.<name> }}` that reads nothing and an
