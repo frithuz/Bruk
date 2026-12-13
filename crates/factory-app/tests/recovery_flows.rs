@@ -467,7 +467,7 @@ fn cut_between_approvals(root: &Path) -> ! {
     write_approval_flow(root, "old");
     let path = root.join("bruk.db");
     let db = ProjectDatabase::open(&path).unwrap();
-    db.register_project("checkout", &root.join("checkout"), "main", "")
+    db.register_project("checkout", root.join("checkout"), "main", "")
         .unwrap();
     let mut app = start_with_db(path);
     start_approvals(&mut app);
