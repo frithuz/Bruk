@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -363,6 +364,28 @@ class Protocol(unittest.TestCase):
         self.assertEqual(r["tools"][0]["decision"], "denied")
         self.assertEqual(explain("", sandbox="read_only", servers=["docs"])["servers"][0]["decision"], "excluded")
 
+    def installation(self):
+        root = self.client.cwd / "installation"
+        home = root / "home"
+        home.mkdir(parents=True)
+        db = sqlite3.connect(home / "bruk.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+            PRAGMA journal_mode=WAL;
+            PRAGMA user_version=11;
+            CREATE TABLE projects(id INTEGER PRIMARY KEY,name TEXT,root_path TEXT);
+            CREATE TABLE project_settings(project_id INTEGER PRIMARY KEY,value_json TEXT);
+            CREATE TABLE app_settings(key TEXT PRIMARY KEY,value_json TEXT);
+            CREATE TABLE module_state(module_id TEXT PRIMARY KEY,enabled INTEGER);
+        """)
+        return root, db
+
+    def connect(self, root, *flags):
+        client = Client(root, *flags)
+        client.initialize()
+        self.addCleanup(client.close)
+        return client
+
     def test_app_scope(self):
         for name in ["list_projects", "describe_project", "describe_intakes", "explain_run", "diagnose_project"]:
             self.assertNotIn(name, [t["name"] for t in self.tools])
@@ -382,6 +405,25 @@ class Protocol(unittest.TestCase):
         client.rejects("diagnose_project")
         client.rejects("list_workflows", root="/")
         client.close()
+
+    def test_list_projects(self):
+        root, db = self.installation()
+        client = self.connect(root, "--app-data")
+        self.assertFalse(client.call("list_projects")["projects"])
+        db.executemany("INSERT INTO projects VALUES(?,?,?)", [(i, f"A{i}", "/PRIVATE") for i in range(1, 54)])
+        db.commit()
+        def files():
+            return {p.name: p.read_bytes() for p in client.home.iterdir()}
+        before = files()
+        first = client.call("list_projects")
+        self.assertEqual(first, client.call("list_projects"))
+        self.assertNotIn("PRIVATE", str(first))
+        self.assertEqual(len(client.call("list_projects", after=first["next_after"])["projects"]), 3)
+        client.rejects("list_projects", after=-1)
+        self.assertEqual(before, files())
+        db.execute("UPDATE projects SET name='renamed' WHERE id=1")
+        db.commit()
+        self.assertEqual(client.call("list_projects")["projects"][0], dict(id=1, name="renamed"))
 
 
 if __name__ == "__main__":

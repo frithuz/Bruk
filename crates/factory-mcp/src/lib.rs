@@ -8,6 +8,7 @@ mod examples;
 mod expressions;
 mod intake;
 mod operations;
+mod projects;
 mod server;
 mod simulation;
 

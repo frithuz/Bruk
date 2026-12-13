@@ -135,3 +135,8 @@ in total. It never fetches definitions or runs hooks.
 
 The checkout grant is independent of `--app-data`. To combine them, include both flags
 and choose the project's registered path. Remove either flag and restart to revoke it.
+
+## Inspecting saved projects
+
+With `--app-data`, call `list_projects` with `{}` for registered names and numeric IDs.
+Pass `next_after` as `after` to get another 50. An ID stays the same through renames.

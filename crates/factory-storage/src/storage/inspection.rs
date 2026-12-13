@@ -173,3 +173,41 @@ mod tests {
         assert_eq!(contents(&dir), before);
     }
 }
+
+pub struct Project {
+    pub id: i64,
+    pub name: String,
+}
+
+fn project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+    let name: String = row.get(1)?;
+    let name =
+        if name.len() > 256 || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+            "[name withheld]".to_owned()
+        } else {
+            name
+        };
+    Ok(Project {
+        id: row.get(0)?,
+        name,
+    })
+}
+
+impl Saved {
+    pub fn projects(&self, after: i64) -> Result<Vec<Project>, Unavailable> {
+        self.read(|conn|{
+ let mut statement=conn.prepare("SELECT id, substr(name,1,257) FROM projects WHERE id>?1 AND id>0 ORDER BY id LIMIT 51")?;
+ Ok(statement.query_map([after],project)?.collect::<Result<_,_>>()?)
+ })
+    }
+
+    pub fn project(&self, id: i64) -> Result<Project, Unavailable> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT id, substr(name,1,257) FROM projects WHERE id=?1 AND id>0",
+                [id],
+                project,
+            )?)
+        })
+    }
+}

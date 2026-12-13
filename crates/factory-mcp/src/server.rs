@@ -16,7 +16,7 @@ pub(crate) struct Help {
 impl Help {
     pub fn new(
         version: String,
-        _saved: Option<factory_storage::storage::inspection::Saved>,
+        saved: Option<factory_storage::storage::inspection::Saved>,
         _checkout: Option<crate::checkout::Checkout>,
     ) -> Self {
         let mut help = Self {
@@ -32,6 +32,9 @@ impl Help {
         crate::simulation::register(&mut help);
         crate::agents::register(&mut help);
         crate::config::register(&mut help);
+        if let Some(saved) = saved {
+            crate::projects::register(&mut help, saved);
+        }
         help
     }
 
