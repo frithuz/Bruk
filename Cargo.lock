@@ -1590,6 +1590,7 @@ dependencies = [
  "factory-manual",
  "factory-modules",
  "factory-types",
+ "factory-workflow-runtime",
  "factory-workflows",
  "rmcp",
  "schemars 1.2.3",

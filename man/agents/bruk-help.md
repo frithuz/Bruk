@@ -77,3 +77,15 @@ Only the supplied inputs, steps, context and event are available.
 Check what the Issues & intake picker can fill with `check_intake`, for example
 `{"kind":"issue","yaml":"id: intake\nmeta: {bruk: {inputs: {task: {type: issue}}}}\ninitial: end\nstates: {end: {type: final}}"}`.
 The input decision is separate from compiler diagnostics.
+
+## Trying hypothetical outcomes
+
+Call `simulate_workflow` with
+`{"yaml":"id: ask\ninitial: check\nstates: {check: {invoke: {id: gate, src: bruk.gate}}}","outcomes":[]}`.
+The last frame shows pending work and the next timer. Repeat the call with the same YAML,
+optional `inputs` and the full ordered `outcomes` list. Use
+`{"type":"completed","invoke_id":"gate","attempt":1,"output":{"choice":"approve"}}`
+for a reply, or `"type":"failed"` and `error` for a launch failure. A nonzero exit is a
+completion. Use `{"type":"timer"}` to advance to the next deadline. Backoff uses midpoint
+jitter. Simulations stop at 64 events, 256 transitions, 24 simulated hours or 96 KiB of
+trace. They never start workers.

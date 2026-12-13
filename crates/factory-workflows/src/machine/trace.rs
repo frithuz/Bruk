@@ -10,13 +10,19 @@ const EDGE: &str = "bruk.transition";
 #[derive(Clone)]
 pub(super) struct Trace {
     view: Arc<Projection>,
+    observer: Option<Arc<dyn crate::registry::SimulationObserver>>,
     parent: NodePath,
 }
 
 impl Machine {
-    pub(crate) fn with_projection(mut self, view: Arc<Projection>) -> Self {
+    pub(crate) fn with_projection(
+        mut self,
+        view: Arc<Projection>,
+        observer: Option<Arc<dyn crate::registry::SimulationObserver>>,
+    ) -> Self {
         self.trace = Some(Trace {
             view,
+            observer,
             parent: NodePath::new(),
         });
         self
@@ -27,6 +33,7 @@ impl Trace {
     pub(super) fn under(&self, parent: &NodePath) -> Self {
         Self {
             parent: parent.clone(),
+            observer: self.observer.clone(),
             view: self.view.clone(),
         }
     }
@@ -102,6 +109,12 @@ impl Run {
         emitted.retain(|event| {
             if event["type"] != EDGE {
                 return true;
+            }
+            if let Some(observer) = &trace.observer
+                && let Some(index) = event["edge"].as_u64()
+                && let Some(edge) = trace.view.transitions.get(index as usize)
+            {
+                observer.transition(&trace.parent, edge);
             }
             if log::log_enabled!(target: TARGET, log::Level::Info)
                 && let Some(index) = event["edge"].as_u64()

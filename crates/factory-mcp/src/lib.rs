@@ -6,6 +6,7 @@ mod expressions;
 mod intake;
 mod operations;
 mod server;
+mod simulation;
 
 use rmcp::{
     ServiceExt,

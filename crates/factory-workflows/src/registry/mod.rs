@@ -229,12 +229,25 @@ impl Descriptor {
     }
 }
 
+/// A simulation can observe selected edges without recording payloads or
+/// installing a process-wide logger. The same observer follows composites.
+pub trait SimulationObserver: std::fmt::Debug + Send + Sync {
+    fn transition(&self, parent: &crate::NodePath, edge: &crate::projection::Transition);
+}
+
 #[derive(Clone, Debug)]
 pub struct Registry {
+    observer: Option<std::sync::Arc<dyn SimulationObserver>>,
     entries: BTreeMap<String, Descriptor>,
 }
 
 impl Registry {
+    /// Sample delays at their midpoint and collect only this session's edges.
+    pub fn for_simulation(mut self, observer: std::sync::Arc<dyn SimulationObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Descriptor> {
         self.entries.values()
     }
@@ -298,6 +311,7 @@ impl Default for Registry {
         use Operation::*;
         use Type::*;
         let mut registry = Self {
+            observer: None,
             entries: BTreeMap::new(),
         };
         let mut add = |id: &str,

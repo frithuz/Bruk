@@ -261,6 +261,33 @@ class Protocol(unittest.TestCase):
             self.assertTrue(check(kind, first + ", b: {required: true, default: ok}")["compatible"])
         self.client.rejects("check_intake", yaml="x", kind="invalid")
 
+    def test_simulate_workflow(self):
+        def done(name, attempt=1, **output):
+            return dict(type="completed", invoke_id=name, attempt=attempt, output=output)
+        def simulate(name, *outcomes):
+            return self.client.call("simulate_workflow", yaml=self.client.chart(name), outcomes=outcomes)
+        timer = {"type": "timer"}
+        events = [done("run_check", 1, exit_code=1), timer, done("run_check", 2, exit_code=1),
+                  timer, done("run_check", 3, exit_code=0)]
+        result = simulate("retry-check", *events)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result, simulate("retry-check", *events))
+        self.assertTrue(result["trace"][1]["transitions"])
+        self.assertEqual(simulate("retry-check", events[0])["trace"][-1]["timer_ms"], 500)
+        failed = dict(type="failed", invoke_id="run_check", attempt=1, error={"message": "offline"})
+        self.assertEqual(simulate("retry-check", failed)["status"], "failed")
+        review = simulate("revision", done("frontend_review", choice="request_changes", output="fix"),
+                          done("revise_ui", output="fixed"))
+        self.assertEqual(review["trace"][-1]["pending"][0]["attempt"], 2)
+        parallel = simulate("reviews", done("backend_review", output="ok"), done("frontend_review", output="ok"))
+        self.assertEqual(len(parallel["trace"][0]["pending"]), 2)
+        for event in [events[2], done("unknown")]:
+            self.client.rejects("simulate_workflow", yaml=self.client.chart("retry-check"), outcomes=[event])
+        source = self.client.chart("retry-check").replace("exit 1", "touch SHOULD_NOT_EXIST")
+        self.client.call("simulate_workflow", yaml=source)
+        self.assertFalse((self.client.cwd / "SHOULD_NOT_EXIST").exists())
+        self.client.rejects("simulate_workflow", yaml=source, outcomes=[timer] * 65)
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

@@ -41,6 +41,9 @@ fn no_inline_code(value: &Value, at: &str) -> Result<(), String> {
 
 impl Registry {
     pub fn compile(&self, doc: &Document) -> Result<Machine, Diagnostic> {
+        if self.observer.is_some() {
+            return self.compile_with_sample(doc, || 0.5);
+        }
         self.compile_with_sample(doc, || {
             let bytes = *Uuid::new_v4().as_bytes();
             u32::from_le_bytes(bytes[..4].try_into().unwrap()) as f64 / u32::MAX as f64
@@ -122,7 +125,7 @@ impl Registry {
         super::trace::instrument(&view, &mut chart);
         super::scope::instrument(&declarations, &scopes, &mut chart, &mut bindings);
         Machine::compile(&chart, &bindings)
-            .map(|m| m.with_projection(view))
+            .map(|m| m.with_projection(view, self.observer.clone()))
             .map_err(|e| doc.diagnostic("", e))
     }
 
