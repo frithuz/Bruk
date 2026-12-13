@@ -105,3 +105,247 @@ fn initial_final_is_done_without_work() {
     assert!(run.pending().is_empty());
     assert!(run.history().is_empty());
 }
+
+const INNER: &str = r#"
+id: inner
+meta:
+  bruk:
+    inputs:
+      summary: {default: local}
+      enabled: {type: boolean, required: true}
+    outputs:
+      result: {type: string}
+      enabled: {type: boolean}
+context: {private: 2}
+initial: ask
+states:
+  ask:
+    invoke:
+      id: check
+      src: bruk.gate
+      input: {prompt: "{{ inputs.summary }}"}
+      onDone: {target: test}
+  test:
+    invoke:
+      id: test
+      src: bruk.shell
+      input:
+        command: 'echo "$NOTE"'
+        env: {NOTE: "{{ steps.check.output }}"}
+      onDone: {target: done}
+  done: {type: final}
+output: {result: "{{ steps.test.stdout }}", enabled: "{{ inputs.enabled }}", private: "{{ context.private }}"}
+"#;
+
+fn nested() -> Frozen {
+    let bundle = DefinitionBundle::new()
+        .with_workflow(
+            "test",
+            r#"
+id: test
+meta:
+  bruk:
+    inputs:
+      enabled: {type: boolean, required: true}
+      summary: {default: parent}
+initial: first
+states:
+  first:
+    invoke:
+      id: check
+      src: composite/outer
+      input: {enabled: "{{ inputs.enabled }}"}
+      onDone: {target: second}
+  second:
+    invoke:
+      id: other
+      src: composite/outer
+      input: {summary: "{{ steps.check.result }}", enabled: false}
+      onDone: {target: done}
+  done: {type: final}
+output: {first: "{{ steps.check }}",second: "{{ steps.other }}"}
+"#,
+        )
+        .with_composite(
+            "outer",
+            r#"
+id: outer
+meta:
+  bruk:
+    inputs:
+      enabled: {type: boolean, required: true}
+      summary: {default: child}
+    outputs:
+      result: {type: string}
+      enabled: {type: boolean}
+initial: run
+states:
+  run:
+    invoke:
+      id: check
+      src: composite/inner
+      input: {enabled: "{{ inputs.enabled }}", summary: "{{ inputs.summary }}"}
+      onDone: {target: done}
+  done: {type: final}
+output: {result: "{{ steps.check.result }}", enabled: "{{ steps.check.enabled }}"}
+"#,
+        )
+        .with_composite("inner", INNER);
+    let catalog = Catalog::load(None, &bundle, &[], Registry::default());
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+    catalog.freeze("test").unwrap()
+}
+
+fn complete(run: &mut Execution, result: Value) {
+    run.apply(Event::Completed(run.pending()[0].id.clone(), result))
+        .unwrap();
+}
+
+#[test]
+fn child_inputs_results_and_attempts_are_private_and_survive_restore() {
+    let frozen = nested();
+    let mut run = Execution::start(
+        frozen.clone(),
+        &Registry::default(),
+        "nested",
+        json!({"enabled":true}),
+        0,
+    )
+    .unwrap();
+    assert_eq!(run.pending()[0].input["prompt"], "child");
+    assert_eq!(
+        run.pending()[0].id.path.to_string(),
+        "first/check/run/check/ask/check"
+    );
+    complete(&mut run, json!({"output":"use this note"}));
+    assert_eq!(run.pending()[0].input["env"]["NOTE"], "use this note");
+    let bytes = serde_json::to_vec(&run.snapshot()).unwrap();
+    let mut restored = Execution::resume(
+        frozen,
+        &Registry::default(),
+        &serde_json::from_slice(&bytes).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored.pending(), run.pending());
+    assert_eq!(restored.history(), run.history());
+    for instance in [&mut run, &mut restored] {
+        complete(instance, json!({"stdout":"one"}));
+        assert_eq!(
+            instance.context()["steps"],
+            json!({"check":{"result":"one","enabled":true}})
+        );
+        assert_eq!(instance.pending()[0].input["prompt"], "one");
+        assert_eq!(
+            instance.pending()[0].id.path.to_string(),
+            "second/other/run/check/ask/check"
+        );
+        complete(instance, json!({"output":"second note"}));
+        assert_eq!(instance.pending()[0].input["env"]["NOTE"], "second note");
+        complete(instance, json!({"stdout":"two"}));
+        assert_eq!(instance.status(), Status::Done);
+        assert_eq!(
+            instance.output(),
+            Some(
+                &json!({"first":{"result":"one","enabled":true},"second":{"result":"two","enabled":false}})
+            )
+        );
+    }
+    assert_eq!(run.output(), restored.output());
+}
+
+#[test]
+fn latest_step_and_explicit_copy_survive_reentry() {
+    let frozen = freeze(
+        r#"
+id: build
+initial: question
+states:
+  question:
+    invoke:
+      id: check
+      src: bruk.gate
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "steps.check.choice == 'repeat'"}}
+          actions: [{type: bruk.assign, params: {field: first, value: "{{ steps.check.output }}"}}]
+          target: question
+          reenter: true
+        - target: done
+  done: {type: final}
+output: {first: "{{ context.first }}", last: "{{ steps.check.output }}"}
+"#,
+    );
+    let mut run = Execution::start(frozen, &Registry::default(), "visit", json!({}), 0).unwrap();
+    complete(&mut run, json!({"choice":"repeat","output":"first"}));
+    complete(&mut run, json!({"choice":"done","output":"second"}));
+    assert_eq!(
+        run.output(),
+        Some(&json!({"first":"first","last":"second"}))
+    );
+    assert_eq!(run.history().len(), 2);
+    assert_ne!(run.history()[0].work.id, run.history()[1].work.id);
+}
+
+#[test]
+fn a_late_region_observes_the_entry_snapshot_until_the_join() {
+    let frozen = freeze(
+        r#"
+id: build
+context: {left: original, right: old}
+initial: pair
+states:
+  pair:
+    type: parallel
+    states:
+      left:
+        initial: ask
+        states:
+          ask:
+            invoke:
+              id: a
+              src: bruk.gate
+              onDone:
+                target: done
+                actions: [{type: bruk.assign, params: {field: left, value: "{{ event.output.note }}"}}]
+          done: {type: final}
+      right:
+        initial: ask
+        states:
+          ask:
+            invoke:
+              id: b
+              src: bruk.gate
+              onDone:
+                target: more
+                actions: [{type: bruk.assign, params: {field: right, value: "{{ context.left }}"}}]
+          more:
+            invoke:
+              id: later
+              src: bruk.gate
+              input: {prompt: "{{ context.left }} {{context.right}} {{ steps.b.note }}"}
+              onDone: {target: done}
+          done: {type: final}
+    onDone: {target: joined}
+  joined: {type: final}
+output: {left: "{{ context.left }}",right: "{{ context.right }}", a: "{{ steps.a.note }}", b: "{{ steps.b.note }}"}
+"#,
+    );
+    for order in [["a", "b"], ["b", "a"]] {
+        let mut run =
+            Execution::start(frozen.clone(), &Registry::default(), "pair", json!({}), 0).unwrap();
+        for name in order {
+            let work = run
+                .pending()
+                .iter()
+                .find(|job| job.invoke_id == name)
+                .unwrap();
+            run.apply(Event::Completed(work.id.clone(), json!({"note":name})))
+                .unwrap();
+        }
+        assert_eq!(run.pending()[0].input["prompt"], "original original b");
+        complete(&mut run, json!({}));
+        assert_eq!(
+            run.output(),
+            Some(&json!({"left":"a","right":"original","a":"a","b":"b"}))
+        );
+    }
+}

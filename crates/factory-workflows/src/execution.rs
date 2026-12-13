@@ -2,18 +2,21 @@
 //! the statechart chooses transitions. The host supplies the clock and raw
 //! outcomes of the operations exposed by `pending`.
 
+mod snapshot;
+pub use snapshot::Snapshot;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    RUN_TITLE_INPUT,
+    NodePath, RUN_TITLE_INPUT,
     chart::Document,
     frozen::Frozen,
-    machine::{Event, Run, Status, Work, WorkId},
-    registry::{Descriptor, Registry, parameter_port},
+    machine::{Event, Machine, Run, Status, Work, WorkId},
+    registry::{Descriptor, Operation, Registry, parameter_port},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Visit {
@@ -31,12 +34,38 @@ pub enum VisitResult {
     Canceled,
 }
 
+struct Child {
+    parent: NodePath,
+    invocation: Work,
+    run: Run,
+}
+
 pub struct Execution {
     frozen: Frozen,
     registry: Registry,
     root: Run,
+    children: BTreeMap<NodePath, Child>,
+    machines: BTreeMap<String, Machine>,
+    pending: Vec<Work>,
+    outstanding: BTreeMap<WorkId, usize>,
     history: Vec<Visit>,
     emitted: Vec<Value>,
+}
+
+fn compile_children(
+    frozen: &Frozen,
+    registry: &Registry,
+) -> Result<BTreeMap<String, Machine>, String> {
+    frozen
+        .composites
+        .iter()
+        .map(|(id, definition)| {
+            let machine = registry
+                .compile(&definition.document()?)
+                .map_err(|e| format!("{id}: {e}"))?;
+            Ok((id.clone(), machine))
+        })
+        .collect()
 }
 
 impl Execution {
@@ -50,6 +79,7 @@ impl Execution {
         let registry = frozen.registry(live)?;
         let doc = frozen.workflow.document()?;
         let machine = registry.compile(&doc).map_err(|e| e.to_string())?;
+        let machines = compile_children(&frozen, &registry)?;
         let inputs = root_inputs(&doc, inputs)?;
         let mut root = machine.start(run_id, inputs, now_ms)?;
         let emitted = root.take_emitted();
@@ -57,8 +87,12 @@ impl Execution {
             frozen,
             registry,
             root,
+            machines,
             emitted,
-            history: Vec::new(),
+            children: BTreeMap::new(),
+            pending: vec![],
+            outstanding: BTreeMap::new(),
+            history: vec![],
         };
         execution.sync()?;
         Ok(execution)
@@ -67,31 +101,109 @@ impl Execution {
     pub fn frozen(&self) -> &Frozen {
         &self.frozen
     }
-
     pub fn pending(&self) -> &[Work] {
-        self.root.pending()
+        &self.pending
     }
 
     /// Recheck an exact attempt and obtain its resolved operation for the executor.
     pub fn descriptor(&self, id: &WorkId) -> Result<&Descriptor, String> {
         let job = self
-            .pending()
+            .pending
             .iter()
             .find(|job| &job.id == id)
             .ok_or("No such pending attempt")?;
         self.registry.resolve(&job.src)
     }
 
-    pub fn apply(&mut self, event: Event) -> Result<Vec<Value>, String> {
-        let emitted = self.root.apply(event.clone())?;
-        match event {
-            Event::Completed(id, value) => self.finish(&id, VisitResult::Completed(value)),
-            Event::Failed(id, error) => self.finish(&id, VisitResult::Failed(error)),
-            Event::Time(_) | Event::External(_) => {}
+    fn frame(&self, path: &NodePath) -> Option<&Run> {
+        if path.is_empty() {
+            Some(&self.root)
+        } else {
+            self.children.get(path).map(|child| &child.run)
         }
-        self.emitted.extend(emitted);
+    }
+
+    fn frame_mut(&mut self, path: &NodePath) -> Option<&mut Run> {
+        if path.is_empty() {
+            Some(&mut self.root)
+        } else {
+            self.children.get_mut(path).map(|child| &mut child.run)
+        }
+    }
+
+    pub fn owner(&self, id: &WorkId) -> Result<NodePath, String> {
+        self.descriptor(id)?;
+        if self.root.is_pending(id) {
+            return Ok(NodePath::new());
+        }
+        self.children
+            .iter()
+            .find(|(_, child)| child.run.is_pending(id))
+            .map(|(path, _)| path.clone())
+            .ok_or_else(|| "No such pending attempt".into())
+    }
+
+    pub fn apply(&mut self, event: Event) -> Result<Vec<Value>, String> {
+        match &event {
+            Event::Time(now) => self.advance(*now)?,
+            Event::Completed(id, _) | Event::Failed(id, _) => {
+                self.deliver(&self.owner(id)?, event)?
+            }
+            Event::External(_) => self.deliver(&NodePath::new(), event)?,
+        }
         self.sync()?;
         Ok(self.take_emitted())
+    }
+
+    fn deliver(&mut self, path: &NodePath, event: Event) -> Result<(), String> {
+        let emitted = self
+            .frame_mut(path)
+            .ok_or("No such active scope")?
+            .apply(event.clone())?;
+        match event {
+            Event::Completed(id, data) => self.finish(&id, VisitResult::Completed(data)),
+            Event::Failed(id, data) => self.finish(&id, VisitResult::Failed(data)),
+            _ => {}
+        }
+        self.collect(path, emitted);
+        Ok(())
+    }
+
+    fn collect(&mut self, path: &NodePath, mut events: Vec<Value>) {
+        if !path.is_empty() {
+            for event in &mut events {
+                if event["type"] == "bruk.skipped"
+                    && let Some(relative) = event["path"].as_str()
+                {
+                    event["path"] = format!("{path}/{relative}").into();
+                }
+            }
+        }
+        self.emitted.extend(events);
+    }
+
+    /// Advance parents before children at the same deadline. Exiting a
+    /// composite on timeout withdraws its children before their timers run.
+    fn advance(&mut self, target: u64) -> Result<(), String> {
+        loop {
+            let now = self.next_deadline().map_or(target, |d| d.min(target));
+            let paths: Vec<_> = self.children.keys().cloned().collect();
+            self.deliver(&NodePath::new(), Event::Time(now))?;
+            self.sync()?;
+            for path in paths {
+                if self.children.contains_key(&path) {
+                    self.deliver(&path, Event::Time(now))?;
+                    self.sync()?;
+                }
+            }
+            if self.next_deadline().is_none_or(|d| d > target) {
+                break;
+            }
+            if self.next_deadline().is_some_and(|d| d <= now) {
+                return Err("Automatic timer loop made no progress".into());
+            }
+        }
+        Ok(())
     }
 
     pub fn take_emitted(&mut self) -> Vec<Value> {
@@ -99,7 +211,11 @@ impl Execution {
     }
 
     pub fn reissue(&mut self, id: &WorkId) -> Result<WorkId, String> {
-        let replacement = self.root.reissue(id)?;
+        let path = self.owner(id)?;
+        let replacement = self
+            .frame_mut(&path)
+            .ok_or("Missing retry scope")?
+            .reissue(id)?;
         self.sync()?;
         Ok(replacement)
     }
@@ -110,53 +226,136 @@ impl Execution {
     }
 
     fn finish(&mut self, id: &WorkId, result: VisitResult) {
-        if let Some(visit) = self
-            .history
-            .iter_mut()
-            .rev()
-            .find(|visit| &visit.work.id == id)
-        {
+        if let Some(index) = self.outstanding.remove(id) {
+            let visit = &mut self.history[index];
             visit.result = result;
             visit.ended_ms = Some(self.root.now());
         }
     }
 
-    fn sync(&mut self) -> Result<(), String> {
-        for prior in self
-            .history
-            .iter_mut()
-            .filter(|visit| visit.ended_ms.is_none())
-        {
-            if !self.root.is_pending(&prior.work.id) {
-                prior.result = VisitResult::Canceled;
-                prior.ended_ms = Some(self.root.now());
-            }
+    fn current(&self) -> Vec<(NodePath, Work)> {
+        let mut jobs: Vec<_> = self
+            .root
+            .pending()
+            .iter()
+            .map(|w| (NodePath::new(), w.clone()))
+            .collect();
+        for (path, child) in &self.children {
+            jobs.extend(
+                child
+                    .run
+                    .pending()
+                    .iter()
+                    .map(|w| (path.clone(), w.clone())),
+            );
         }
-        for job in self.root.pending() {
-            let descriptor = self.registry.resolve(&job.src)?;
-            if self.frozen.bindings.get(&job.src) != Some(&descriptor.operation) {
-                return Err(format!(
-                    "Work is not bound to the frozen source '{}'",
-                    job.src
-                ));
-            }
-            if !self
-                .history
-                .iter()
-                .rev()
-                .any(|visit| visit.work.id == job.id)
-            {
-                self.history.push(Visit {
-                    work: job.clone(),
-                    started_ms: self.root.now(),
-                    ended_ms: None,
-                    result: VisitResult::Pending,
-                });
-            }
-        }
-        Ok(())
+        jobs
     }
 
+    fn withdraw_children(&mut self) {
+        // Paths sort an ancestor before its descendants.
+        for path in self.children.keys().cloned().collect::<Vec<_>>() {
+            let child = &self.children[&path];
+            if !self
+                .frame(&child.parent)
+                .is_some_and(|parent| parent.is_pending(&child.invocation.id))
+            {
+                self.children.remove(&path);
+            }
+        }
+    }
+
+    /// Start named child machines in memory. Only leaf work reaches the
+    /// host. A child that reaches final immediately can itself settle a
+    /// parent, so bound this automatic chain independently of event turns.
+    fn sync(&mut self) -> Result<(), String> {
+        for _ in 0..1000 {
+            self.withdraw_children();
+            if let Some((path, _)) = self
+                .children
+                .iter()
+                .find(|(_, child)| child.run.status() != Status::Active)
+            {
+                let child = self.children.remove(&path.clone()).unwrap();
+                let descriptor = self.registry.resolve(&child.invocation.src)?;
+                let event = child_result(&child.run, descriptor, child.invocation.id);
+                self.deliver(&child.parent, event)?;
+                continue;
+            }
+            let jobs = self.current();
+            let stale: Vec<_> = self
+                .outstanding
+                .keys()
+                .filter(|id| !jobs.iter().any(|(_, job)| &job.id == *id))
+                .cloned()
+                .collect();
+            for id in stale {
+                self.finish(&id, VisitResult::Canceled);
+            }
+            self.pending.clear();
+            let mut mounted = false;
+            for (parent, job) in jobs {
+                let descriptor = self.registry.resolve(&job.src)?;
+                if self.frozen.bindings.get(&job.src) != Some(&descriptor.operation) {
+                    return Err(format!(
+                        "Work is not bound to the frozen source '{}'",
+                        job.src
+                    ));
+                }
+                if !self.outstanding.contains_key(&job.id) {
+                    self.outstanding.insert(job.id.clone(), self.history.len());
+                    self.history.push(Visit {
+                        work: job.clone(),
+                        started_ms: self.root.now(),
+                        ended_ms: None,
+                        result: VisitResult::Pending,
+                    });
+                }
+                let Operation::Composite(canonical) = &descriptor.operation else {
+                    self.pending.push(job);
+                    continue;
+                };
+                let path = job.id.path.clone();
+                if self.children.contains_key(&path) {
+                    continue;
+                }
+                let machine = self
+                    .machines
+                    .get(canonical)
+                    .ok_or("Missing composite definition")?
+                    .under(&path);
+                let input = descriptor.bind(job.input.clone())?;
+                match machine.start(&job.id.run_id, input, self.root.now()) {
+                    Ok(mut run) => {
+                        self.collect(&path, run.take_emitted());
+                        self.children.insert(
+                            path,
+                            Child {
+                                parent,
+                                invocation: job,
+                                run,
+                            },
+                        );
+                    }
+                    Err(message) => {
+                        self.deliver(&parent, Event::Failed(job.id, json!({"message":message})))?;
+                        mounted = true;
+                        break;
+                    }
+                }
+                mounted = true;
+            }
+            if !mounted {
+                return Ok(());
+            }
+        }
+        self.pending.clear();
+        Err("Automatic composite invocation limit exceeded".into())
+    }
+
+    pub fn scope(&self, path: &NodePath) -> Option<&Value> {
+        self.frame(path).map(Run::context)
+    }
     pub fn status(&self) -> Status {
         self.root.status()
     }
@@ -176,7 +375,15 @@ impl Execution {
         &self.history
     }
     pub fn next_deadline(&self) -> Option<u64> {
-        self.root.next_deadline()
+        self.root
+            .next_deadline()
+            .into_iter()
+            .chain(
+                self.children
+                    .values()
+                    .filter_map(|child| child.run.next_deadline()),
+            )
+            .min()
     }
     pub fn now(&self) -> u64 {
         self.root.now()
@@ -233,4 +440,30 @@ fn root_inputs(doc: &Document, mut inputs: Value) -> Result<Value, String> {
         }
     }
     Ok(inputs)
+}
+
+fn child_result(run: &Run, desc: &Descriptor, id: WorkId) -> Event {
+    if run.status() != Status::Done {
+        return Event::Failed(
+            id,
+            run.error()
+                .cloned()
+                .unwrap_or_else(|| json!({"message":"Child stopped"})),
+        );
+    }
+    let mut published = json!({});
+    for (name, port) in &desc.outputs {
+        let Some(value) = run
+            .output()
+            .and_then(|v| v.get(name))
+            .filter(|v| port.value_type.accepts(v))
+        else {
+            return Event::Failed(
+                id,
+                json!({"message":format!("Missing or invalid child output '{name}'")}),
+            );
+        };
+        published[name] = value.clone();
+    }
+    Event::Completed(id, published)
 }
