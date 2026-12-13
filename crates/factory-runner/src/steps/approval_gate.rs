@@ -34,10 +34,8 @@ impl Step for ApprovalGateStepDef {
 /// at a gate with choices of its own, to pick one of them or stop the run. The run's secrets don't
 /// wait in memory meanwhile.
 ///
-/// Request Changes fails the gate: outside a loop with its note as the error, which goes to the
-/// nearest `on_failure:` or fails the run; directly in a loop with exit code 1 and the note as its
-/// `output`, for the loop's exit conditions to judge, as any step that fails there does, so another
-/// attempt can start, which reads the note as `{{ loop.previous.<id>.output }}` (BRUK-172).
+/// Request Changes supplies a choice and a note on completion. The
+/// chart determines whether to repeat work, fail or continue.
 fn run_approval_gate(
     env: &mut StepEnv<'_>,
     step: &ApprovalGateStepDef,

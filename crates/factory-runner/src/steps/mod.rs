@@ -1,11 +1,5 @@
-//! The kinds of step a workflow runs: agent, shell, approval gate, issue, `fail` and
-//! module steps, one file each. Every kind runs on its own behind one signature ([`Step::run`]): the
-//! run's step environment ([`StepEnv`]) and the step's definition in, the step's result
-//! ([`StepResult`]) out. A step knows nothing of where it is in the workflow: the runner
-//! (`lib.rs`), going through the workflow's graph as its scheduler says (`scheduler.rs`), numbers
-//! it, holds the run before it when it can't run or finish, says what the run will definitely
-//! reach when the step holds the run at itself, and keeps what the step gave for the steps after
-//! it.
+//! Bruk's executors take bound arguments and return raw results. The
+//! chart driver owns work identities, accounting, controls and dispatch.
 
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
 
@@ -177,7 +171,7 @@ pub(crate) struct StepInput<'a> {
     pub(crate) path: NodePath,
     /// Optional progress metadata. The chart decides when work repeats.
     pub(crate) attempt: Option<u32>,
-    /// How many attempts the loop it is in makes.
+    /// Optional upper bound for the displayed progress.
     pub(crate) max_attempts: Option<u32>,
 }
 
@@ -204,7 +198,7 @@ impl From<Result<StepOutput, RunnerError>> for StepResult {
 /// What a step that ran to its end gave.
 #[derive(Debug, Default)]
 pub(crate) struct StepOutput {
-    /// How it went, for the loop it is in to judge.
+    /// The result presented to the machine.
     pub(crate) capture: StepOutputCapture,
     /// What the steps after it read as `steps.<id>.<field>`, by `<id>.<field>`.
     pub(crate) outputs: BTreeMap<String, String>,

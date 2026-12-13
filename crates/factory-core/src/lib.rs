@@ -63,7 +63,6 @@ pub use definitions::{
     validate_identifier,
 };
 pub use engine::{FactoryError, FactoryState};
-pub use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 pub use github::{
     AGENT_WORKING_LABEL, DetectedGitRemote, GH_BINARY_NAME, GitHubAuth, GitHubError,
     current_unix_seconds, detect_git_remote_info, format_synced_relative,
@@ -111,8 +110,8 @@ pub use secrets::{
     sanitize_env_segment, validate_env_name, validate_secret_value,
 };
 pub use step_context::{
-    StepContextBundle, StepContextError, SubagentContextSpec,
-    compile_step_context, default_step_runtime_dir,
+    StepContextBundle, StepContextError, SubagentContextSpec, compile_step_context,
+    default_step_runtime_dir,
 };
 pub use storage::{
     ChatUsageRecord, PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError,

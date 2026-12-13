@@ -54,7 +54,7 @@ pub use util::{
 };
 pub use work::{ProjectSourceId, WorkKey, WorkKind};
 pub use workflow::{
-    DiffFileChange, DiffLine, DiffLineKind, ExitField, ExitOperator, GITHUB_ISSUE_SOURCE,
-    GateChoice, ITS_A_PLAN_ISSUE_SOURCE, IssueSourceAuthMode, IssueSourceKind, LoopRepeatMode,
-    LoopWaitBetween, ProjectSandboxMode, parse_unified_diff,
+    DiffFileChange, DiffLine, DiffLineKind, GITHUB_ISSUE_SOURCE, GateChoice,
+    ITS_A_PLAN_ISSUE_SOURCE, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode,
+    parse_unified_diff,
 };

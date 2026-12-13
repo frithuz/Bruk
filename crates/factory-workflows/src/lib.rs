@@ -40,7 +40,6 @@ pub use definitions::{
     sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{FactoryError, FactoryState};
-pub use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween};
 pub use node_path::{InvalidNodePath, NodePath};
 pub use repository_deny_rules::{ClaudeBrukDenials, claude_bruk_denial_warning};
 pub use repository_hooks::{ClaudeRepositoryHooks, claude_hook_warning};

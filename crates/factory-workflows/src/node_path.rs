@@ -1,6 +1,4 @@
-//! Where a step is in its workflow (BRUK-164): the ids of the blocks it is in and its own, which
-//! every event the runner sends about a step carries beside the step's number in the run, so the
-//! graph, the diagram and a run's history can tell a step's place from the order steps started in.
+//! A stable address within a workflow, independent of visit order.
 
 use std::fmt;
 use std::str::FromStr;
@@ -8,17 +6,10 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-/// Where a step is in its workflow: the ids of the blocks it is in, outermost first, then its own,
-/// written with `/` between them (`fix_loop/run_tests`). A composite's steps are under the id of
-/// the composite step that uses it (`review/look`), so a composite used twice gives its steps two
-/// paths. An `on_failure:` handler's steps are beside the step or block they handle, in the same
-/// block (BRUK-170): a handler on `fix_loop` gives `report`, not `fix_loop/report`, and one on
-/// `review/look` gives `review/note`. A loop's attempts aren't part of it:
-/// a step has the same path in every attempt, and the events that say which attempt carry it
-/// beside the path. Empty, it is the workflow itself.
-///
-/// Saved and read as its text, which step ids can't make ambiguous: an id is an identifier, with
-/// no `/` in it.
+/// State keys separated by slashes, with the invocation ID appended
+/// for work. A composite's child states appear beneath its invocation
+/// path. Multiple visits share this path and have different attempt IDs.
+/// The empty path denotes the root.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodePath(Vec<String>);
 

@@ -1296,7 +1296,7 @@ impl ModuleDefinitions {
 
 /// A definition read from a module, before it's added to the catalog.
 enum ModuleDefinition {
-    Agent(AgentDef),
+    Agent(Box<AgentDef>),
     Skill(SkillDef),
 }
 
@@ -1771,7 +1771,7 @@ impl BrukCatalog {
                 AgentDef::parse_markdown_and_unknown_keys(id, text, origin, &path).map(
                     |(agent, unknown_keys)| {
                         self.push_unknown_agent_keys(&path, &agent, &unknown_keys);
-                        ModuleDefinition::Agent(agent)
+                        ModuleDefinition::Agent(Box::new(agent))
                     },
                 ),
             ),
@@ -1833,7 +1833,7 @@ impl BrukCatalog {
             return;
         }
         match definition {
-            ModuleDefinition::Agent(agent) => self.insert_agent(agent),
+            ModuleDefinition::Agent(agent) => self.insert_agent(*agent),
             ModuleDefinition::Skill(skill) => self.insert_skill(skill),
         }
     }
