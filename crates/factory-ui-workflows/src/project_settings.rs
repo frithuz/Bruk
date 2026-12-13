@@ -2,6 +2,8 @@
 //!
 //! Default `Issues & intake` pane matches `05 ProjectSettings.png`.
 
+mod completion;
+
 use factory_config::{PreferencesTab, ProjectIntake, ProjectSettingsTab, SandboxRequestAnswer};
 use factory_module_api::issues::{
     DEFAULT_TRUSTED_AUTHORS, IssueFilterClause, IssueFilterQualifier, find_qualifier, standard,
@@ -213,6 +215,7 @@ fn issues_and_intake_tab() -> impl IntoElement {
                 draft_rule_label,
                 draft_rule_workflow,
             ))
+            .child(completion::section())
             .child(trusted_authors_card())
             .child(auto_start_card())
             .child(issue_check_card())
@@ -3408,14 +3411,14 @@ fn macos_checkbox(
 }
 
 fn checkbox_line(
-    test_id: &'static str,
-    label: &'static str,
+    test_id: &str,
+    label: &str,
     checked: bool,
     on_toggle: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
         .test_id(test_id)
-        .accessibility_label(label)
+        .accessibility_label(label.to_owned())
         .on_press(on_toggle)
         .w_full()
         .flex_row()
@@ -3447,7 +3450,7 @@ fn checkbox_line(
                 )),
         )
         .child(
-            text(label)
+            text(label.to_owned())
                 .text_size(px(13.0))
                 .text_color(palette::text_primary()),
         )
@@ -3550,7 +3553,7 @@ fn stepper_control(
 }
 
 fn secondary_button(
-    test_id: &'static str,
+    test_id: &str,
     label: &'static str,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -3575,7 +3578,7 @@ fn secondary_button(
 }
 
 fn primary_button(
-    test_id: &'static str,
+    test_id: &str,
     label: &'static str,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {

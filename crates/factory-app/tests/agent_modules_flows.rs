@@ -34,7 +34,7 @@ use factory_module_api::{
     definitions::DefinitionBundle,
     issues::{
         Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceDescriptor,
-        IssueSourceProvider, WorkTarget,
+        IssueSourceProvider, TrackerState, WorkTarget,
     },
     services::{ActionTarget, Notification, NotificationAction, SettingsScope},
     settings::{
@@ -6117,6 +6117,19 @@ impl IssueSourceProvider for FakeIssueSource {
         Ok(SettingsSchema::new())
     }
 
+    fn tracker_states(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+        _kind: factory_types::WorkKind,
+        _cancel: &CancelToken,
+    ) -> Result<Vec<TrackerState>, ModuleError> {
+        Ok(vec![
+            TrackerState::new("review", "In Review", false),
+            TrackerState::new("done", "Closed", true),
+        ])
+    }
+
     fn list_issues(
         &self,
         _ctx: &ModuleContext,
@@ -6207,6 +6220,107 @@ fn add_intake_project(db_path: &Path, name: &str, repo_dir: &Path, workflow: &st
     settings.intakes.add(row).unwrap();
     db.save_project_settings(project.id, &settings).unwrap();
     project.id
+}
+
+fn completion_project() -> (TempDir, ProjectDatabase, u64) {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("completion");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    let project = add_intake_project(&db_path, "completion", &repo_dir, "review-it");
+    (temp, ProjectDatabase::open(&db_path).unwrap(), project)
+}
+
+const SAVE_COMPLETION: &str = "id:ps-done-test-issues-issue-save";
+
+fn edit_completion(temp: &TempDir) -> App {
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press_key("mod+shift+,").unwrap();
+    let edit = "id:ps-done-test-issues-issue-edit";
+    app.wait_for_within(edit, WAIT).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for_within(SAVE_COMPLETION, WAIT).unwrap();
+    app
+}
+
+#[test]
+fn completion_states_require_a_live_choice_and_allow_in_review() {
+    use factory_types::WorkKind;
+    use std::collections::BTreeMap;
+
+    let _modules = with_fake_and_issues(&Fake::ready());
+    let (temp, db, project) = completion_project();
+    let mut app = edit_completion(&temp);
+    app.press("id:ps-done-test-issues-issue-state-done")
+        .unwrap();
+    app.press(SAVE_COMPLETION).unwrap();
+    assert!(app.screen().shows("Choose at least one completion state."));
+    let settings = db.load_project_settings(project).unwrap().unwrap();
+    assert_eq!(
+        settings
+            .sources
+            .first()
+            .unwrap()
+            .settings
+            .completion_states(WorkKind::Issue),
+        None
+    );
+    app.press("id:ps-done-test-issues-issue-state-review")
+        .unwrap();
+    app.press(SAVE_COMPLETION).unwrap();
+    app.wait_for_within("id:ps-done-test-issues-issue >> text:In Review", WAIT)
+        .unwrap();
+    let settings = db.load_project_settings(project).unwrap().unwrap();
+    assert_eq!(
+        settings
+            .sources
+            .first()
+            .unwrap()
+            .settings
+            .completion_states(WorkKind::Issue),
+        Some(&BTreeMap::from([("review".into(), "In Review".into())]))
+    );
+}
+
+#[test]
+fn completion_states_flag_missing_choices_and_keep_renamed_ones() {
+    use factory_types::WorkKind;
+    use std::collections::BTreeMap;
+
+    let _modules = with_fake_and_issues(&Fake::ready());
+    let (temp, db, project) = completion_project();
+    let mut settings = db.load_project_settings(project).unwrap().unwrap();
+    settings
+        .sources
+        .first_settings_mut()
+        .unwrap()
+        .set_completion_states(
+            WorkKind::Issue,
+            BTreeMap::from([
+                ("review".into(), "Awaiting review".into()),
+                ("retired".into(), "Archived".into()),
+            ]),
+        )
+        .unwrap();
+    db.save_project_settings(project, &settings).unwrap();
+
+    let mut app = edit_completion(&temp);
+    assert!(
+        app.screen()
+            .shows("Archived is missing. Saving removes it from this selection.")
+    );
+    app.press(SAVE_COMPLETION).unwrap();
+    let settings = db.load_project_settings(project).unwrap().unwrap();
+    assert_eq!(
+        settings
+            .sources
+            .first()
+            .unwrap()
+            .settings
+            .completion_states(WorkKind::Issue),
+        Some(&BTreeMap::from([("review".into(), "In Review".into())]))
+    );
 }
 
 /// Opens the work queue of the first project and syncs its issues, which brings in #7.
