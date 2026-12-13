@@ -3,39 +3,40 @@
 //! A module that contributes a step type returns a [`WorkflowStepHandler`] from
 //! [`Module::step_handlers`](crate::Module::step_handlers), and its manifest lists the type's id
 //! ([`ModuleManifest::with_step_type`](crate::ModuleManifest::with_step_type)). The step type then
-//! shows in the Workflow Editor's palette under *From modules*, with its
-//! [`StepTypeDescriptor`] and the module's badge, and a workflow runs it with a `module_step`
-//! node that names it as `<module id>/<step type id>` ([`step_type_uses`]):
+//! appears in the editor with its [`StepTypeDescriptor`]. Use the module's
+//! registered source directly in the chart.
 //!
 //! ```yaml
-//! - kind: module_step
-//!   id: notify
-//!   name: Tell the channel
-//!   uses: acme.chat/post
-//!   with:
-//!     channel: "#builds"
-//!     message: "Plan ready: {{ steps.plan.output }}"
+//! id: notify-team
+//! initial: notify
+//! states:
+//!   notify:
+//!     invoke:
+//!       id: send
+//!       src: module/acme.chat/post
+//!       input: {channel: "#builds", message: Plan ready}
+//!       onDone: {target: done}
+//!   done: {type: final}
 //! ```
 //!
 //! # Inputs and outputs
 //!
 //! A step type declares its inputs and outputs in its descriptor ([`StepPort`]s, each with a
-//! [`StepValueType`]). Inputs are the keys a step's `with:` may set. The step inspector edits
+//! [`StepValueType`]). Inputs are the keys a step's `invoke.input` may set. The step inspector edits
 //! them with a form Bruk draws from the [`SettingsSchema`] the handler returns
 //! ([`WorkflowStepHandler::settings_schema`]); each of its fields is one of the inputs. By
 //! default the form is [`StepTypeDescriptor::default_schema`], a field per input.
 //!
 //! Before Bruk calls [`WorkflowStepHandler::execute`], it renders the `{{ }}` expressions in the
-//! `with:` values, reads text written for a number or a switch as one, fills in the schema's
+//! `invoke.input` values, reads text written for a number or a switch as one, fills in the schema's
 //! defaults, and checks every value against the form's field and the input's type
 //! ([`StepTypeDescriptor::prepare_inputs`]); a step whose inputs don't fit fails without reaching
 //! the module.
 //!
 //! What the step returns ([`StepExecOutcome`]) becomes its outputs for the steps after it: the
-//! summary is `steps.<step id>.output`, each declared output is `steps.<step id>.<output>`, and
-//! `steps.<step id>.exit_code` is `0` when it succeeded and `1` when it failed. A failed step
-//! goes to the nearest `on_failure:` handler around it, or fails the run; directly in a loop, the
-//! attempt goes on and the loop's exit conditions decide.
+//! summary is `steps.<invocation id>.output`, each declared output is `steps.<invocation id>.<output>`, and
+//! `steps.<invocation id>.exit_code` is `0` when it succeeded and `1` when it failed. The chart evaluates
+//! these results on `invoke.onDone`. An execution error takes `invoke.onError`.
 //!
 //! # Usage and cost
 //!
@@ -253,7 +254,7 @@ pub struct StepKindError {
 
 /// Whether `id` can name an input or an output: 1 to [`MAX_PORT_ID_LEN`] bytes of lowercase
 /// ASCII letters, digits, `_` and `-`, starting with a letter, so it reads well in a
-/// `with:` and in `{{ steps.<step id>.<output> }}`.
+/// `invoke.input` and in `{{ steps.<invocation id>.<output> }}`.
 pub fn is_port_id(id: &str) -> bool {
     id.len() <= MAX_PORT_ID_LEN
         && id.chars().next().is_some_and(|c| c.is_ascii_lowercase())
@@ -370,7 +371,7 @@ impl StepValueType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StepPort {
-    /// The key in a step's `with:` (an input), or the name in `steps.<step id>.<id>` (an
+    /// The key in a step's `invoke.input` (an input), or the name in `steps.<invocation id>.<id>` (an
     /// output). See [`is_port_id`].
     pub id: String,
     /// Shown to people (`"Channel"`).
@@ -419,10 +420,10 @@ pub struct StepTypeDescriptor {
     pub subtitle: String,
     /// One or two letters for the type's badge (`"PU"`).
     pub monogram: String,
-    /// The keys a step's `with:` may set, in the order the default form shows them.
+    /// The keys a step's `invoke.input` may set, in the order the default form shows them.
     #[serde(default)]
     pub inputs: Vec<StepPort>,
-    /// What the step gives the steps after it, besides its summary (`steps.<step id>.<output>`).
+    /// What the step gives the steps after it, besides its summary (`steps.<invocation id>.<output>`).
     #[serde(default)]
     pub outputs: Vec<StepPort>,
     /// Whether a step of the type changes the run's files (BRUK-175). One that does can't run in
@@ -559,7 +560,7 @@ impl StepTypeDescriptor {
             .collect()
     }
 
-    /// What Bruk does with a step's `with:`, its `{{ }}` expressions rendered, before the step
+    /// What Bruk does with a step's `invoke.input`, its `{{ }}` expressions rendered, before the step
     /// runs: reads text written for a number or a switch as one ([`Self::coerce_inputs`]), fills
     /// in `schema`'s defaults, and checks every value against its field and its input
     /// ([`Self::check_inputs`]). The inputs the step gets, or what's wrong with them.
@@ -680,7 +681,7 @@ pub struct StepExecRequest {
     /// The step's name, as the run shows it.
     #[serde(default)]
     pub step_name: String,
-    /// The step's inputs: its `with:`, with `{{ }}` expressions rendered and the form's defaults
+    /// The step's inputs: its `invoke.input`, with `{{ }}` expressions rendered and the form's defaults
     /// filled in, each checked against its input's type.
     #[serde(default)]
     pub inputs: SettingsMap,
@@ -776,10 +777,10 @@ pub struct StepExecOutcome {
     #[serde(default)]
     pub status: StepStatus,
     /// What the step did, in a line or a paragraph (`"Posted to #builds"`): the step's preview,
-    /// and `steps.<step id>.output`.
+    /// and `steps.<invocation id>.output`.
     #[serde(default)]
     pub summary: String,
-    /// The step's declared outputs, as text: `steps.<step id>.<output>`. Bruk leaves out any it
+    /// The step's declared outputs, as text: `steps.<invocation id>.<output>`. Bruk leaves out any it
     /// doesn't declare.
     #[serde(default)]
     pub outputs: BTreeMap<String, String>,
@@ -918,7 +919,7 @@ pub trait WorkflowStepHandler: Send + Sync {
     /// What the step type is. Keep it constant.
     fn descriptor(&self) -> StepTypeDescriptor;
 
-    /// The step inspector's form for a step of this type, whose values are the step's `with:`.
+    /// The step inspector's form for a step of this type, whose values are the step's `invoke.input`.
     /// Every field has to be one of the descriptor's inputs
     /// ([`StepTypeDescriptor::check_schema`]); Bruk refuses the module otherwise. A secret
     /// picker field keeps the picked secret's reference in the workflow; read the secret with

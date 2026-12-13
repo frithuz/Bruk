@@ -1170,15 +1170,20 @@ fn review_kit() -> DefinitionBundle {
         )
         .with_composite(
             "two-model-review",
-            "id: two-model-review\n\
-             name: Two-model review\n\
-             description: Two agents review the diff\n\
-             steps:\n\
-             \x20 - kind: agent_task\n\
-             \x20   id: security\n\
-             \x20   name: Security review\n\
-             \x20   agent: security-reviewer\n\
-             \x20   prompt: Review the diff.\n",
+            r#"id: two-model-review
+meta: {bruk: {name: Two-model review}}
+description: Review the diff for security problems
+initial: review
+states:
+  review:
+    meta: {bruk: {name: Security review}}
+    invoke:
+      id: security
+      src: bruk.agent
+      input: {agent: security-reviewer, prompt: Review the diff.}
+      onDone: {target: done}
+  done: {type: final}
+"#,
         )
         .with_skill(
             "threat-model",
@@ -1378,7 +1383,7 @@ fn a_step_type_module_loads_and_its_form_fits_its_inputs() {
     let descriptor = post.descriptor();
     let schema = post.settings_schema(&host.context()).unwrap();
     descriptor.check_schema(&schema).unwrap();
-    // What Bruk does with a step's `with:` before the step runs.
+    // What Bruk does with a step's `invoke.input` before the step runs.
     let with: SettingsMap = [
         ("message".to_owned(), json!("Plan ready")),
         ("urgent".to_owned(), json!("true")),
