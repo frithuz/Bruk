@@ -52,30 +52,46 @@ impl Fixture {
             fs::write(
                 workflows.join("review.yaml"),
                 r#"id: review
-name: Review and label
-inputs:
-  pr: {type: pull_request, required: true}
-steps:
-  - kind: shell_command
-    id: review
-    name: Check fix and hand off
-    env:
-      PR: "{{ inputs.pr.number }}"
-    command: grep -qx Fixed fix.txt && gh pr edit "$PR" --remove-label review --add-label reviewed
+meta:
+  bruk:
+    name: Review and label
+    inputs:
+      pr: {type: pull_request, required: true}
+initial: Check
+states:
+  Check:
+    meta: {bruk: {name: Check fix and hand off}}
+    invoke:
+      id: review
+      src: bruk.shell
+      input:
+        env:
+          PR: "{{ inputs.pr.number }}"
+        command: grep -qx Fixed fix.txt && gh pr edit "$PR" --remove-label review --add-label reviewed
+      onDone: {target: done}
+  done: {type: final}
 "#,
             )
             .unwrap();
             fs::write(
                 workflows.join("verify.yaml"),
                 r#"id: verify
-name: Verify reviewed PR
-inputs:
-  pr: {type: pull_request, required: true}
-steps:
-  - kind: shell_command
-    id: verify
-    name: Check the proposed commit
-    command: git show HEAD:fix.txt | grep -qx Fixed
+meta:
+  bruk:
+    name: Verify reviewed PR
+    inputs:
+      pr: {type: pull_request, required: true}
+initial: Check
+states:
+  Check:
+    meta: {bruk: {name: Check the proposed commit}}
+    invoke:
+      id: verify
+      src: bruk.shell
+      input:
+        command: git show HEAD:fix.txt | grep -qx Fixed
+      onDone: {target: done}
+  done: {type: final}
 "#,
             )
             .unwrap();
