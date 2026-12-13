@@ -467,3 +467,42 @@ impl Document {
         self.replace_range(pointer, start..end, &text, &expected)
     }
 }
+
+impl Document {
+    /// MachineJSON allows one object or a list. Wrap the original object
+    /// without reformatting it when a second invocation or route is added.
+    pub fn append_object(&self, pointer: &str, item: Value) -> Result<Self, Diagnostic> {
+        match self.authored.pointer(pointer) {
+            None => self.set(pointer, item),
+            Some(Value::Array(_)) => self.push(pointer, item),
+            Some(original @ Value::Object(_)) => {
+                let mut expected = self.authored.clone();
+                *expected.pointer_mut(pointer).unwrap() =
+                    Value::Array(vec![original.clone(), item.clone()]);
+                let syntax = self.syntax(pointer)?;
+                let range = syntax.value.clone();
+                let raw = &self.source[range.clone()];
+                let replacement = if syntax.block {
+                    let eol = self.eol();
+                    let indent = " ".repeat(syntax.column - 1);
+                    let nested = raw.replace(eol, &format!("{eol}  "));
+                    // Keep an inline comment on the original item's last
+                    // field with that field when appending the second entry.
+                    let end = self.line_end(range.end);
+                    let tail = self.source[range.end..end].trim_end_matches(['\r', '\n']);
+                    let text = format!("- {nested}{tail}{eol}{indent}- {}", inline(&item, ""));
+                    return self.replace_range(
+                        pointer,
+                        range.start..range.end + tail.len(),
+                        &text,
+                        &expected,
+                    );
+                } else {
+                    format!("[{raw}, {}]", inline(&item, ""))
+                };
+                self.replace_range(pointer, range, &replacement, &expected)
+            }
+            _ => Err(self.unsafe_edit(pointer)),
+        }
+    }
+}

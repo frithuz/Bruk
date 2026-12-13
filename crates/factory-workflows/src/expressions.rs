@@ -26,6 +26,7 @@
 //!   dynamic references or host calls.
 
 mod parser;
+mod rename;
 #[cfg(test)]
 mod tests;
 
