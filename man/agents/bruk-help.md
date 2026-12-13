@@ -89,3 +89,8 @@ for a reply, or `"type":"failed"` and `error` for a launch failure. A nonzero ex
 completion. Use `{"type":"timer"}` to advance to the next deadline. Backoff uses midpoint
 jitter. Simulations stop at 64 events, 256 transitions, 24 simulated hours or 96 KiB of
 trace. They never start workers.
+
+## Agents and skills
+
+Call `list_builtin_agents` with `{}` to see the definitions Bruk ships and their declared
+sandboxes. This list stays the same across projects and provider installations.

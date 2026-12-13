@@ -288,6 +288,17 @@ class Protocol(unittest.TestCase):
         self.assertFalse((self.client.cwd / "SHOULD_NOT_EXIST").exists())
         self.client.rejects("simulate_workflow", yaml=source, outcomes=[timer] * 65)
 
+    def test_list_builtin_agents(self):
+        def agents():
+            return self.client.call("list_builtin_agents")["agents"]
+        first = agents()
+        self.assertEqual({a["id"] for a in first}, {"planner", "implementer", "reviewer", "pr-author"})
+        self.assertTrue(all(a["origin"] == "builtin" and "instructions" not in a for a in first))
+        folder = self.client.cwd / ".agents/bruk/agents"
+        folder.mkdir(parents=True)
+        (folder / "reviewer.md").write_text("PRIVATE")
+        self.assertEqual(agents(), first)
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())
