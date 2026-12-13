@@ -717,6 +717,7 @@ fn the_workspace_sums_up_the_queue_and_whether_intake_starts_issues() {
         intake_id: None,
         matched_rule: String::new(),
         stage,
+        run_outcome: None,
         run_number: None,
         status_text: String::new(),
         agent_provider: None,
@@ -2765,6 +2766,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
         intake_id: None,
         matched_rule: String::new(),
         stage: WorkQueueStage::InProgress,
+        run_outcome: None,
         run_number: Some(3),
         status_text: "Run #3 frozen".to_owned(),
         agent_provider: None,
@@ -3661,6 +3663,7 @@ fn an_ad_hoc_run_a_queue_saved_is_dropped_as_bruk_loads() {
         intake_id: None,
         matched_rule: "ad-hoc → Release prep".to_owned(),
         stage: WorkQueueStage::DoneThisWeek,
+        run_outcome: None,
         run_number: Some(2),
         status_text: "Run #2 succeeded".to_owned(),
         agent_provider: None,
@@ -4413,6 +4416,7 @@ fn a_work_queue_item_is_only_its_own_bruks() {
         intake_id: None,
         matched_rule: String::new(),
         stage: WorkQueueStage::InProgress,
+        run_outcome: None,
         run_number: Some(3),
         status_text: "Run #3 started".to_owned(),
         agent_provider: None,
@@ -5983,7 +5987,7 @@ fn automatic_start_passes_over_only_the_stopped_trackers_issue() {
     );
     assert_eq!(
         queue.work_item(&github).unwrap().stage,
-        WorkQueueStage::ReadyForAgents
+        WorkQueueStage::WorkedOn
     );
     assert_eq!(
         queue.work_item(&plan).unwrap().stage,
@@ -5994,8 +5998,7 @@ fn automatic_start_passes_over_only_the_stopped_trackers_issue() {
 
 /// A run that ends starts the next queued issues that can start, until as many as the project
 /// runs at once are in progress, but only when the project starts matching work automatically.
-/// It passes over issues whose workflow can't take them, and the issue whose run just ended, which
-/// a stop put back in Ready for agents (BRUK-141).
+/// It passes over issues whose workflow can't take them, and stopped work.
 #[test]
 fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on() {
     let mut queue = ProjectWorkQueue::empty("web");
@@ -6034,7 +6037,7 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
     let mut settings = factory_config::ProjectSettings::empty("web", "/tmp/web", "main");
     settings.max_concurrent_runs = 2;
 
-    // #1's run is stopped: it goes back to Ready for agents, ahead of #2 and #4.
+    // #1's run is stopped: only #2 and #4 are ready.
     assert!(queue.finish_item_run(&github_issue(1), first, QueueRunOutcome::Stopped));
     let ready = |queue: &ProjectWorkQueue| {
         queue
@@ -6043,7 +6046,7 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
             .map(|item| item.work_key.number)
             .collect::<Vec<_>>()
     };
-    assert_eq!(ready(&queue), [1, 2, 4]);
+    assert_eq!(ready(&queue), [2, 4]);
 
     // Without automatic starting, nothing starts.
     assert!(take_matching_work(&mut queue, &settings, &waiting, Some(&github_issue(1))).is_empty());
@@ -6058,13 +6061,15 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
     assert_eq!(queue.busy_slots(), 2);
     assert!(take_matching_work(&mut queue, &settings, &waiting, None).is_empty());
 
-    // #3's run finishes, freeing a slot for #1.
+    // #3's run finishes, but #1 still requires explicit re-queue.
     let third = queue
         .work_item(&github_issue(3))
         .unwrap()
         .run_number
         .unwrap();
     assert!(queue.finish_item_run(&github_issue(3), third, QueueRunOutcome::Succeeded));
+    assert!(take_matching_work(&mut queue, &settings, &waiting, None).is_empty());
+    queue.requeue_issue(&github_issue(1)).unwrap();
     assert_eq!(
         take_matching_work(&mut queue, &settings, &waiting, Some(&github_issue(3))),
         [github_issue(1)]

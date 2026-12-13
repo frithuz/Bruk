@@ -59,6 +59,7 @@ fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
 
     let mut app = start_with_db(db_path);
     app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("Worked on").unwrap();
     app.press("id:wq-card-itsaplan-issue-12").unwrap();
     app.wait_for("acme/app MKT-12").unwrap();
     app.press("id:wq-inspector-requeue").unwrap();
@@ -70,7 +71,7 @@ fn work_queue_selects_and_requeues_each_trackers_issue_12_independently() {
     let saved = db.load_project_work_queue(project.id).unwrap().unwrap();
     assert_eq!(
         saved.work_item(&github).unwrap().stage,
-        WorkQueueStage::DoneThisWeek
+        WorkQueueStage::WorkedOn
     );
     assert_eq!(
         saved.work_item(&plan).unwrap().stage,
@@ -143,8 +144,7 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     app.press("id:wq-card-review-github-issue-318").unwrap();
     app.wait_for("acme/api-gateway #318").unwrap();
     app.press("id:wq-inspector-approve").unwrap();
-    app.wait_for("Approved review gate for #318 — PR merged")
-        .unwrap();
+    app.wait_for("Approved review gate for #318").unwrap();
 
     // Toggle to List view and back to Board view.
     app.press("role:button[List]").unwrap();
@@ -3274,7 +3274,7 @@ fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
     app.wait_for("billing-api · GitHub · acme/billing-api")
         .unwrap();
 
-    // Stop & Re-queue stops #101's run, and the run's end takes the working label off.
+    // Stop ends #101's run, and the run's end takes the working label off.
     app.press("id:wq-inspector-start-now").unwrap();
     app.wait_for("Fix issue · run #1").unwrap();
     wait_until(&mut app, "Fix issue's step to start", || {
@@ -3739,6 +3739,7 @@ fn save_queue_with_long_values(db_path: &std::path::Path, name: &str, repo_dir: 
         intake_id: None,
         matched_rule: format!("label {label} \u{2192} {workflow}"),
         stage,
+        run_outcome: None,
         run_number: None,
         status_text: status.to_owned(),
         agent_provider: None,
@@ -6667,7 +6668,7 @@ fn retry_step_runs_a_failed_shell_step_again_also_after_a_restart_and_the_run_su
 }
 
 /// Retry Step on a run that failed for a work queue item takes the item back to In progress, with
-/// the issue's working label, and it ends as the run ends this time (BRUK-250): here Done, as
+/// the issue's working label, and it ends as the run ends this time (BRUK-250): here Worked on, as
 /// the run succeeds. Its project and issue have names of their own: runs going are known across
 /// the tests that run at once.
 #[cfg(unix)]

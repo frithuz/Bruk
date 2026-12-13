@@ -336,6 +336,12 @@ fn board_view(
                 ))
                 .child(lane_container(
                     queue,
+                    WorkQueueStage::WorkedOn,
+                    selected_issue,
+                    workflow_picker_open,
+                ))
+                .child(lane_container(
+                    queue,
                     WorkQueueStage::DoneThisWeek,
                     selected_issue,
                     workflow_picker_open,
@@ -671,6 +677,11 @@ fn status_indicator(stage: WorkQueueStage, status_text: &str) -> impl IntoElemen
         WorkQueueStage::NeedsSetup => (
             icons::alert_circle(palette::pill_warning_text()).into_element(),
             palette::pill_warning_text(),
+            FontWeight::MEDIUM,
+        ),
+        WorkQueueStage::WorkedOn => (
+            icons::status_review(palette::text_secondary()).into_element(),
+            palette::text_secondary(),
             FontWeight::MEDIUM,
         ),
         WorkQueueStage::DoneThisWeek => (
@@ -1252,14 +1263,14 @@ fn inspector_content(
                     palette::pill_warning_text(),
                 ));
         }
-        WorkQueueStage::DoneThisWeek if completed_in_tracker => {
+        WorkQueueStage::DoneThisWeek => {
             meta = meta.child(metadata_row(
                 "Outcome",
                 item.status_text.clone(),
                 palette::success_text(),
             ));
         }
-        WorkQueueStage::DoneThisWeek => {
+        WorkQueueStage::WorkedOn => {
             let wf = match item.run_number {
                 Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
                 None => item.workflow_name.clone(),
@@ -1269,7 +1280,7 @@ fn inspector_content(
                 .child(metadata_row(
                     "Outcome",
                     item.status_text.clone(),
-                    palette::success_text(),
+                    palette::text_secondary(),
                 ));
         }
     }
@@ -1569,7 +1580,7 @@ fn inspector_actions(
                 .bg(palette::control_bg())
                 .hover(|s| s.bg(palette::subtle_surface_bg()))
                 .child(
-                    text("Stop & Re-queue")
+                    text("Stop Run")
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::text_primary()),
@@ -1591,7 +1602,7 @@ fn inspector_actions(
                         .bg(palette::nav_active_bg())
                         .active(|s| s.opacity(0.8))
                         .child(
-                            text("Approve & Merge")
+                            text("Approve Review")
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::nav_active_fg()),
@@ -1661,8 +1672,9 @@ fn inspector_actions(
                     ),
             ),
         // There's nothing left to do for an issue the tracker completed.
-        WorkQueueStage::DoneThisWeek if !queue.can_requeue(&item.work_key) => view(),
-        WorkQueueStage::DoneThisWeek => view().flex_row().child(
+        WorkQueueStage::DoneThisWeek => view(),
+        WorkQueueStage::WorkedOn if !queue.can_requeue(&item.work_key) => view(),
+        WorkQueueStage::WorkedOn => view().flex_row().child(
             button()
                 .test_id("wq-inspector-requeue")
                 .on_press(work_action(&item.work_key, store::requeue_work_queue_issue))

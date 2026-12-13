@@ -385,8 +385,7 @@ pub(crate) fn start_queue_item_run(project_name: &str, key: &WorkKey, announce: 
 /// the caller to start their runs ([`start_queue_item_run`]): when the project starts matching
 /// work automatically (`settings`), the first queued issues whose workflow can take them
 /// (`waiting` names those that can't, with why), until as many as it runs at once are in
-/// progress. `passing_over` stays queued: the issue whose run just ended, back in Ready for
-/// agents when it was stopped.
+/// progress. `passing_over` skips the issue whose run just ended.
 pub(crate) fn take_matching_work(
     queue: &mut ProjectWorkQueue,
     settings: &ProjectSettings,
@@ -424,8 +423,7 @@ pub(crate) fn take_matching_work(
 }
 
 /// Starts project `project_name`'s queued issues that can start, as many as it runs at once, when
-/// a run ends or a workflow becomes available. A stopped run's issue stays in Ready for
-/// agents during this pass (`passing_over`).
+/// a run ends or a workflow becomes available.
 pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<&WorkKey>) {
     let mut started = Vec::new();
     core().with_untracked(|core| {
@@ -578,7 +576,7 @@ pub fn approve_work_queue_review(key: &WorkKey) {
                             let issue = queue.work_reference(key);
                             queues.work_queue_selected_issue = Some(key.clone());
                             shell.status_message =
-                                Some(format!("Approved review gate for {issue} — PR merged"));
+                                Some(format!("Approved review gate for {issue}"));
                             queues.persist_active_work_queue(core);
                         }
                         Err(err) => {
@@ -616,7 +614,7 @@ pub fn request_changes_work_queue_review(key: &WorkKey) {
     });
 }
 
-/// Stops the run of an In progress work queue item and puts the item back in Ready for agents.
+/// Stops the run of an In progress work queue item and records it in Worked on.
 /// The run's end takes the working label off its issue; an item with no run going has it
 /// taken off here.
 pub fn stop_work_queue_issue(key: &WorkKey) {
@@ -631,8 +629,7 @@ pub fn stop_work_queue_issue(key: &WorkKey) {
                         Ok(()) => {
                             let issue = queue.work_reference(key);
                             queues.work_queue_selected_issue = Some(key.clone());
-                            shell.status_message =
-                                Some(format!("Stopped run for {issue} and re-queued"));
+                            shell.status_message = Some(format!("Stopped run for {issue}"));
                             queues.persist_active_work_queue(core);
                             stopped = Some(name);
                         }

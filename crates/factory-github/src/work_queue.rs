@@ -42,8 +42,9 @@ pub enum WorkQueueStage {
     NeedsYou,
     /// Unattended run paused before step 1 because a required secret or manager needs setup/unlock.
     NeedsSetup,
-    /// Done: by a Bruk run, or in the tracker ([`WorkQueueItem::completed_at`]). Saved queues
-    /// name it `done_this_week`, from when it showed only the week's runs.
+    /// A run ended while the work remains open.
+    WorkedOn,
+    /// The tracker reports a state counted as complete by this project.
     DoneThisWeek,
 }
 
@@ -53,6 +54,7 @@ impl WorkQueueStage {
         Self::InProgress,
         Self::NeedsYou,
         Self::NeedsSetup,
+        Self::WorkedOn,
         Self::DoneThisWeek,
     ];
 
@@ -62,6 +64,7 @@ impl WorkQueueStage {
             Self::InProgress => "In progress",
             Self::NeedsYou => "Needs you",
             Self::NeedsSetup => "Needs setup",
+            Self::WorkedOn => "Worked on",
             Self::DoneThisWeek => "Done",
         }
     }
@@ -76,7 +79,8 @@ pub struct ProjectWorkflowSummary {
 }
 
 /// How the workflow run of a work queue item ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QueueRunOutcome {
     Succeeded,
     Failed,
@@ -111,6 +115,8 @@ pub struct WorkQueueItem {
     pub intake_id: Option<IntakeId>,
     pub matched_rule: String,
     pub stage: WorkQueueStage,
+    /// Outcome of the linked run, independent of the tracker completion date and stage.
+    pub run_outcome: Option<QueueRunOutcome>,
     pub run_number: Option<u32>,
     pub status_text: String,
     pub agent_provider: Option<String>,
@@ -132,17 +138,18 @@ pub fn is_ad_hoc_number(number: u32) -> bool {
 }
 
 impl WorkQueueItem {
-    /// Tracker completions have no run. A project may count an open state
-    /// as complete, in which case the tracker has no completion date.
+    /// A project can count a tracker state as complete even without a completion date.
     pub fn completed_in_tracker(&self) -> bool {
-        self.stage == WorkQueueStage::DoneThisWeek && self.run_number.is_none()
+        self.stage == WorkQueueStage::DoneThisWeek
     }
 
     fn can_replace_from_tracker(&self) -> bool {
         self.completed_in_tracker()
             || matches!(
                 self.stage,
-                WorkQueueStage::ReadyForAgents | WorkQueueStage::NeedsSetup
+                WorkQueueStage::ReadyForAgents
+                    | WorkQueueStage::NeedsSetup
+                    | WorkQueueStage::WorkedOn
             )
     }
 
@@ -414,6 +421,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
+                    run_outcome: None,
                     run_number: None,
                     status_text: "Next in queue".to_owned(),
                     agent_provider: None,
@@ -430,6 +438,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
+                    run_outcome: None,
                     run_number: None,
                     status_text: "Queued".to_owned(),
                     agent_provider: None,
@@ -446,6 +455,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label docs → Docs refresh".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
+                    run_outcome: None,
                     run_number: None,
                     status_text: "Queued".to_owned(),
                     agent_provider: None,
@@ -462,6 +472,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "manual override → Dependency upgrade".to_owned(),
                     stage: WorkQueueStage::InProgress,
+                    run_outcome: None,
                     run_number: Some(44),
                     status_text: "Codex · loop attempt 1 of 3".to_owned(),
                     agent_provider: Some("Codex".to_owned()),
@@ -478,6 +489,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "fallback → Triage new issues".to_owned(),
                     stage: WorkQueueStage::InProgress,
+                    run_outcome: None,
                     run_number: Some(43),
                     status_text: "Claude · step 2 of 4".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
@@ -494,6 +506,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::NeedsYou,
+                    run_outcome: None,
                     run_number: Some(41),
                     status_text: "Review gate".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
@@ -510,6 +523,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::DoneThisWeek,
+                    run_outcome: Some(QueueRunOutcome::Succeeded),
                     run_number: Some(38),
                     status_text: "PR merged · issue closed".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
@@ -526,6 +540,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::DoneThisWeek,
+                    run_outcome: Some(QueueRunOutcome::Succeeded),
                     run_number: Some(35),
                     status_text: "PR merged · issue closed".to_owned(),
                     agent_provider: Some("Codex".to_owned()),
@@ -619,6 +634,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
+                    run_outcome: None,
                     run_number: None,
                     status_text: "Queued".to_owned(),
                     agent_provider: None,
@@ -635,6 +651,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label docs → Docs refresh".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
+                    run_outcome: None,
                     run_number: None,
                     status_text: "Queued".to_owned(),
                     agent_provider: None,
@@ -683,6 +700,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
+                    run_outcome: None,
                     run_number: None,
                     status_text: "Next in queue".to_owned(),
                     agent_provider: None,
@@ -699,6 +717,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label docs → Docs refresh".to_owned(),
                     stage: WorkQueueStage::InProgress,
+                    run_outcome: None,
                     run_number: Some(21),
                     status_text: "Claude · step 3 of 4".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
@@ -715,6 +734,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::DoneThisWeek,
+                    run_outcome: Some(QueueRunOutcome::Succeeded),
                     run_number: Some(19),
                     status_text: "PR merged · issue closed".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
@@ -790,6 +810,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::ReadyForAgents,
+                    run_outcome: None,
                     run_number: None,
                     status_text: "Next in queue".to_owned(),
                     agent_provider: None,
@@ -806,6 +827,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "label bug → Fix issue".to_owned(),
                     stage: WorkQueueStage::NeedsYou,
+                    run_outcome: None,
                     run_number: Some(14),
                     status_text: "Review gate".to_owned(),
                     agent_provider: Some("Codex".to_owned()),
@@ -822,6 +844,7 @@ impl ProjectWorkQueue {
                     intake_id: None,
                     matched_rule: "fallback → Triage new issues".to_owned(),
                     stage: WorkQueueStage::DoneThisWeek,
+                    run_outcome: Some(QueueRunOutcome::Succeeded),
                     run_number: Some(11),
                     status_text: "PR merged · issue closed".to_owned(),
                     agent_provider: Some("Claude".to_owned()),
@@ -887,6 +910,7 @@ impl ProjectWorkQueue {
                 intake_id: None,
                 matched_rule: "fallback → Triage new issues".to_owned(),
                 stage: WorkQueueStage::ReadyForAgents,
+                run_outcome: None,
                 run_number: None,
                 status_text: "Next in queue".to_owned(),
                 agent_provider: None,
@@ -1256,7 +1280,7 @@ impl ProjectWorkQueue {
 
     /// Apply returned issues, showing tracker completions in Done.
     ///
-    /// Preserves in-flight items (`InProgress`, `NeedsYou`, `DoneThisWeek`),
+    /// Preserves active and worked-on items,
     /// manual workflow overrides, and explicitly skipped work while reconciling
     /// `ReadyForAgents` and `unmatched_issues` against the ordered intakes.
     pub fn apply_issues(&mut self, source_label: &str, issues: &[Issue]) -> IntakeDiff {
@@ -1418,6 +1442,7 @@ impl ProjectWorkQueue {
                 intake_id: assignment.id,
                 matched_rule: assignment.description,
                 stage: WorkQueueStage::ReadyForAgents,
+                run_outcome: None,
                 run_number: None,
                 status_text: "Queued".to_owned(),
                 agent_provider: None,
@@ -1455,7 +1480,7 @@ impl ProjectWorkQueue {
     /// Shows the issues the source returned completed in Done, as completed in the tracker. None
     /// is queued, held in Unmatched or routed by an intake rule. One waiting in Ready for agents
     /// or Needs setup moves to Done. One a run is working on, or that waits on you, keeps its
-    /// run, as one closed in GitHub does, and one a Bruk run finished stays as it finished. Any
+    /// run. A finished run keeps its number and outcome alongside the tracker status. Any
     /// other shows only if it passes the intake filters, as it had to to become work.
     fn apply_completed_issues(
         &mut self,
@@ -1486,8 +1511,10 @@ impl ProjectWorkQueue {
                     item.description = description;
                     item.issue_url = issue.url.clone();
                     item.stage = WorkQueueStage::DoneThisWeek;
-                    item.run_number = None;
-                    item.agent_provider = None;
+                    if item.run_outcome.is_none() {
+                        item.run_number = None;
+                        item.agent_provider = None;
+                    }
                     item.status_text = status_text;
                     item.completed_at = completed_at;
                     self.manually_queued_work.remove(&work_key);
@@ -1513,6 +1540,7 @@ impl ProjectWorkQueue {
                 intake_id: None,
                 matched_rule: String::new(),
                 stage: WorkQueueStage::DoneThisWeek,
+                run_outcome: None,
                 run_number: None,
                 status_text,
                 agent_provider: None,
@@ -1741,7 +1769,7 @@ impl ProjectWorkQueue {
         Ok(())
     }
 
-    /// Approves a `NeedsYou` review gate and moves the issue to `DoneThisWeek`.
+    /// Approval lets the run continue. Only the tracker can complete the issue.
     pub fn approve_review(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
         let item = self
             .work_item_mut(key)
@@ -1751,8 +1779,8 @@ impl ProjectWorkQueue {
             return Err(WorkQueueError::InvalidStageTransition(item.reference()));
         }
 
-        item.stage = WorkQueueStage::DoneThisWeek;
-        item.status_text = "PR merged · issue closed".to_owned();
+        item.stage = WorkQueueStage::InProgress;
+        item.status_text = "Review approved".to_owned();
         Ok(())
     }
 
@@ -1772,26 +1800,22 @@ impl ProjectWorkQueue {
         Ok(())
     }
 
-    /// Stops an `InProgress` run and moves the issue back to `ReadyForAgents`.
+    /// Record a manual stop immediately, before the worker reports its end.
     pub fn stop_in_progress(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
         let item = self
-            .work_item_mut(key)
+            .work_item(key)
             .ok_or(WorkQueueError::IssueNotFound(key.number))?;
-
-        if item.stage != WorkQueueStage::InProgress {
-            return Err(WorkQueueError::InvalidStageTransition(item.reference()));
+        let run = item
+            .run_number
+            .ok_or_else(|| WorkQueueError::InvalidStageTransition(item.reference()))?;
+        if !self.finish_item_run(key, run, QueueRunOutcome::Stopped) {
+            return Err(WorkQueueError::InvalidStageTransition(
+                self.work_reference(key),
+            ));
         }
-
-        item.stage = WorkQueueStage::ReadyForAgents;
-        item.run_number = None;
-        item.agent_provider = None;
-        self.refresh_ready_labels();
         Ok(())
     }
 
-    /// Moves an In progress item on when its workflow run ends: to Done when the run succeeded or
-    /// failed (Re-queue Issue runs it again), or back to Ready for agents when it was stopped.
-    /// Returns whether the item moved; an item no longer In progress is left alone.
     /// Marks the item run `run_number` is for while the run is held before a step (BRUK-105): it
     /// stays in progress, saying so (`"Run #3 frozen"`). Returns whether it marked one.
     pub fn mark_item_run_held(&mut self, key: &WorkKey, run_number: u32, state: &str) -> bool {
@@ -1814,46 +1838,35 @@ impl ProjectWorkQueue {
         let Some(item) = self.work_item_mut(key) else {
             return false;
         };
-        if item.stage != WorkQueueStage::InProgress {
+        if item.stage != WorkQueueStage::InProgress || item.run_number != Some(run_number) {
             return false;
         }
-        match outcome {
-            QueueRunOutcome::Succeeded => {
-                item.stage = WorkQueueStage::DoneThisWeek;
-                item.status_text = format!("Run #{run_number} succeeded");
-            }
-            QueueRunOutcome::Failed => {
-                item.stage = WorkQueueStage::DoneThisWeek;
-                item.status_text = format!("Run #{run_number} failed");
-            }
-            QueueRunOutcome::Stopped => {
-                item.stage = WorkQueueStage::ReadyForAgents;
-                item.status_text = "Queued".to_owned();
-                item.run_number = None;
-                item.agent_provider = None;
-            }
-        }
-        self.refresh_ready_labels();
+        item.stage = WorkQueueStage::WorkedOn;
+        item.run_outcome = Some(outcome);
+        let result = match outcome {
+            QueueRunOutcome::Succeeded => "succeeded",
+            QueueRunOutcome::Failed => "failed",
+            QueueRunOutcome::Stopped => "stopped",
+        };
+        item.status_text = format!("Run #{run_number} {result}");
         true
     }
 
-    /// Takes the item run `run_number` failed for back to In progress as Retry Step runs again the
-    /// step the run failed at (BRUK-250): it ends as the run ends this time
-    /// ([`Self::finish_item_run`]). Returns whether it took one back: an item in Done for that run,
-    /// and not because the tracker completed it. One Re-queue Issue sent back since, or another
-    /// run took, stays as it is.
+    /// Retry Step takes back only the matching failed run while its work is still open.
     pub fn retry_item_run(&mut self, key: &WorkKey, run_number: u32) -> bool {
         let completed = self.tracker_completed(key);
         let Some(item) = self.work_item_mut(key) else {
             return false;
         };
-        if item.stage != WorkQueueStage::DoneThisWeek
+        if item.stage != WorkQueueStage::WorkedOn
+            || item.run_outcome != Some(QueueRunOutcome::Failed)
             || item.run_number != Some(run_number)
             || completed
         {
             return false;
         }
         item.stage = WorkQueueStage::InProgress;
+        item.run_outcome = None;
         item.status_text = format!("Run #{run_number} · retrying a step");
         self.refresh_ready_labels();
         true
@@ -1881,35 +1894,29 @@ impl ProjectWorkQueue {
         requeued
     }
 
-    /// Re-queues a `DoneThisWeek` issue a Bruk run finished back into `ReadyForAgents`. One the
-    /// tracker completed can't be ([`Self::can_requeue`]).
+    /// Explicitly allow another run for an open item, including after a manual stop.
     pub fn requeue_issue(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
-        let (stage, reference) = self
-            .work_item(key)
-            .map(|item| (item.stage, item.reference()))
-            .ok_or(WorkQueueError::IssueNotFound(key.number))?;
-        if stage != WorkQueueStage::DoneThisWeek {
-            return Err(WorkQueueError::InvalidStageTransition(reference));
-        }
-        if !self.can_requeue(key) {
-            return Err(WorkQueueError::IssueCompleted(reference));
-        }
-
+        let closed = self.tracker_completed(key);
         let item = self
             .work_item_mut(key)
             .ok_or(WorkQueueError::IssueNotFound(key.number))?;
+        if closed {
+            return Err(WorkQueueError::IssueCompleted(item.reference()));
+        }
+        if item.stage != WorkQueueStage::WorkedOn {
+            return Err(WorkQueueError::InvalidStageTransition(item.reference()));
+        }
         item.stage = WorkQueueStage::ReadyForAgents;
         item.run_number = None;
+        item.run_outcome = None;
         item.agent_provider = None;
         self.refresh_ready_labels();
         Ok(())
     }
 
-    /// Whether Re-queue Issue can send issue `key` from Done back to Ready for agents:
-    /// a Bruk run finished it, and the tracker hasn't completed it since.
     pub fn can_requeue(&self, key: &WorkKey) -> bool {
         self.work_item(key).is_some_and(|item| {
-            item.stage == WorkQueueStage::DoneThisWeek && !self.tracker_completed(&item.work_key)
+            item.stage == WorkQueueStage::WorkedOn && !self.tracker_completed(key)
         })
     }
 
@@ -1975,6 +1982,7 @@ impl ProjectWorkQueue {
             intake_id: assignment.id,
             matched_rule: assignment.description,
             stage: WorkQueueStage::ReadyForAgents,
+            run_outcome: None,
             run_number: None,
             status_text: "Queued".to_owned(),
             agent_provider: None,
@@ -2290,25 +2298,58 @@ mod tests {
     #[test]
     fn finished_runs_move_their_items_out_of_in_progress() {
         let mut queue = queue_with_started_issues(3);
-        let (done, failed, stopped) = (1, 2, 3);
         assert_eq!(queue.busy_slots(), 3);
-
-        assert!(queue.finish_item_run(&sample_issue(done), 7, QueueRunOutcome::Succeeded));
-        assert!(queue.finish_item_run(&sample_issue(failed), 8, QueueRunOutcome::Failed));
-        assert!(queue.finish_item_run(&sample_issue(stopped), 9, QueueRunOutcome::Stopped));
-        assert_eq!(queue.busy_slots(), 0);
-
-        fn item(queue: &ProjectWorkQueue, n: u32) -> &WorkQueueItem {
-            queue.items.iter().find(|i| i.work_key.number == n).unwrap()
+        for (number, outcome, label) in [
+            (1, QueueRunOutcome::Succeeded, "succeeded"),
+            (2, QueueRunOutcome::Failed, "failed"),
+            (3, QueueRunOutcome::Stopped, "stopped"),
+        ] {
+            let key = sample_issue(number);
+            let run = queue.work_item(&key).unwrap().run_number.unwrap();
+            assert!(!queue.finish_item_run(&key, run + 10, outcome));
+            assert!(queue.finish_item_run(&key, run, outcome));
+            assert!(!queue.finish_item_run(&key, run, QueueRunOutcome::Failed));
+            let saved = serde_json::to_string(&queue).unwrap();
+            queue = serde_json::from_str(&saved).unwrap();
+            let item = queue.work_item(&key).unwrap();
+            assert_eq!(item.stage, WorkQueueStage::WorkedOn);
+            assert_eq!(item.run_number, Some(run));
+            assert_eq!(item.run_outcome, Some(outcome));
+            assert_eq!(item.status_text, format!("Run #{run} {label}"));
+            assert!(!item.completed_in_tracker());
+            assert!(queue.can_requeue(&key));
+            if outcome != QueueRunOutcome::Failed {
+                assert!(!queue.retry_item_run(&key, run));
+            }
         }
-        assert_eq!(item(&queue, done).stage, WorkQueueStage::DoneThisWeek);
-        assert_eq!(item(&queue, done).status_text, "Run #7 succeeded");
-        assert_eq!(item(&queue, failed).stage, WorkQueueStage::DoneThisWeek);
-        assert_eq!(item(&queue, failed).status_text, "Run #8 failed");
-        assert_eq!(item(&queue, stopped).stage, WorkQueueStage::ReadyForAgents);
-        // Only an item still In progress moves.
-        assert!(!queue.finish_item_run(&sample_issue(done), 7, QueueRunOutcome::Failed));
-        assert_eq!(item(&queue, done).status_text, "Run #7 succeeded");
+        assert_eq!(queue.busy_slots(), 0);
+        assert_eq!(queue.waiting_count(), 0);
+    }
+
+    #[test]
+    fn manual_stop_waits_for_explicit_requeue_across_sync_and_reload() {
+        let mut queue = queue_with_started_issues(1);
+        let key = sample_issue(1);
+        let run = queue.work_item(&key).unwrap().run_number.unwrap();
+        let intakes = queue.intakes.clone();
+        queue.stop_in_progress(&key).unwrap();
+        queue = serde_json::from_str(&serde_json::to_string(&queue).unwrap()).unwrap();
+        queue.intakes = intakes;
+        queue.apply_issues("acme/app", &[labeled_issue(1, &[])]);
+        let item = queue.work_item(&key).unwrap();
+        assert_eq!(item.run_outcome, Some(QueueRunOutcome::Stopped));
+        assert!(!queue.automatic_start_allowed(item));
+        assert_eq!(
+            queue.start_next_queued(),
+            Err(WorkQueueError::NoQueuedIssues)
+        );
+        queue.requeue_issue(&key).unwrap();
+        let item = queue.work_item(&key).unwrap();
+        assert_eq!((item.run_number, item.run_outcome), (None, None));
+        assert!(queue.automatic_start_allowed(item));
+        let next = queue.start_issue(&key).unwrap();
+        assert!(!queue.finish_item_run(&key, run, QueueRunOutcome::Stopped));
+        assert!(queue.finish_item_run(&key, next, QueueRunOutcome::Succeeded));
     }
 
     /// Retry Step on the run an item failed with takes the item back to In progress, and it ends
@@ -2344,6 +2385,7 @@ mod tests {
         let item = queue.work_item(&sample_issue(retried)).unwrap();
         assert_eq!(item.stage, WorkQueueStage::InProgress);
         assert_eq!(item.run_number, Some(retried_run));
+        assert_eq!(item.run_outcome, None);
         assert_eq!(
             item.status_text,
             format!("Run #{retried_run} · retrying a step")
@@ -2384,7 +2426,12 @@ mod tests {
         );
         assert_eq!(queue.starts_label(true, in_three), "When a run finishes");
 
-        assert!(queue.finish_item_run(&sample_issue(1), 7, QueueRunOutcome::Succeeded));
+        let run = queue
+            .work_item(&sample_issue(1))
+            .unwrap()
+            .run_number
+            .unwrap();
+        assert!(queue.finish_item_run(&sample_issue(1), run, QueueRunOutcome::Succeeded));
         assert_eq!(
             queue.starts_label(true, in_three),
             "At the next check (in 3 min)"
@@ -2479,13 +2526,17 @@ mod tests {
         assert_eq!(queue.unmatched_issues.len(), 10);
         assert_eq!(queue.unmatched_issues[0].work_key.number, 334);
 
-        // Approve review gate on #318 -> moves to DoneThisWeek.
+        // Approval lets #318 continue without completing it.
         queue.approve_review(&sample_issue(318)).unwrap();
         assert_eq!(queue.stage_count(WorkQueueStage::NeedsYou), 0);
-        assert_eq!(queue.stage_count(WorkQueueStage::DoneThisWeek), 3);
+        assert_eq!(queue.stage_count(WorkQueueStage::DoneThisWeek), 2);
+        assert_eq!(
+            queue.work_item(&sample_issue(318)).unwrap().stage,
+            WorkQueueStage::InProgress
+        );
         assert_eq!(
             queue.work_item(&sample_issue(318)).unwrap().status_text,
-            "PR merged · issue closed"
+            "Review approved"
         );
     }
 
@@ -2808,6 +2859,7 @@ mod tests {
             intake_id: None,
             matched_rule: "ad-hoc → Release prep".to_owned(),
             stage: WorkQueueStage::ReadyForAgents,
+            run_outcome: None,
             run_number: None,
             status_text: "Queued".to_owned(),
             agent_provider: None,
@@ -3566,7 +3618,7 @@ mod tests {
             vec![completed(bug(1)), completed(bug(2)), completed(bug(3))],
             true,
         );
-        assert_eq!(queue.items, before);
+        assert_eq!(queue.items[..2], before[..2]);
         assert_eq!(
             queue.work_item(&plan_issue(1)).unwrap().run_number,
             Some(first_run)
@@ -3575,12 +3627,17 @@ mod tests {
             queue.work_item(&plan_issue(2)).unwrap().stage,
             WorkQueueStage::NeedsYou
         );
-        let finished = queue.work_item(&plan_issue(3)).unwrap();
-        assert!(!finished.completed_in_tracker());
+        let loaded: ProjectWorkQueue =
+            serde_json::from_str(&serde_json::to_string(&queue).unwrap()).unwrap();
+        let finished = loaded.work_item(&plan_issue(3)).unwrap();
+        assert!(finished.completed_in_tracker());
         assert_eq!(
-            finished.status_text,
-            format!("Run #{finished_run} succeeded")
+            finished.completed_at.as_deref(),
+            Some("2026-12-05T14:49:59Z")
         );
+        assert_eq!(finished.run_number, Some(finished_run));
+        assert_eq!(finished.run_outcome, Some(QueueRunOutcome::Succeeded));
+        assert_eq!(finished.status_text, "Completed in It's a Plan · Dec 5");
 
         // Nothing re-queues the finished issue, which the tracker completed.
         assert!(!queue.can_requeue(&plan_issue(3)));
@@ -3590,11 +3647,12 @@ mod tests {
         );
 
         // Out of the source's window, the finished run stays in Done.
+        let before = queue.items.clone();
         sync_from_plan(&mut queue, Vec::new(), true);
         assert_eq!(queue.items, before);
     }
 
-    /// An issue whose run was stopped after the tracker completed it waits in Ready for agents
+    /// An issue whose run was stopped after the tracker completed it waits in Worked on
     /// until the next sync moves it to Done, and nothing starts it meanwhile.
     #[test]
     fn nothing_starts_an_issue_the_tracker_completed_while_its_run_went_on() {
@@ -3610,11 +3668,11 @@ mod tests {
         assert!(queue.finish_item_run(&plan_issue(1), run, QueueRunOutcome::Stopped));
         assert_eq!(
             queue.work_item(&plan_issue(1)).unwrap().stage,
-            WorkQueueStage::ReadyForAgents
+            WorkQueueStage::WorkedOn
         );
         assert_eq!(
             queue.start_issue(&plan_issue(1)),
-            Err(WorkQueueError::IssueCompleted("#1".to_owned()))
+            Err(WorkQueueError::InvalidStageTransition("#1".to_owned()))
         );
         assert_eq!(queue.start_next_queued().unwrap().0, plan_issue(2));
         assert_eq!(
@@ -3693,7 +3751,7 @@ mod tests {
     }
 
     #[test]
-    fn omissions_keep_tracker_completions_and_finished_runs_in_done() {
+    fn omissions_keep_tracker_completions_and_worked_on_items() {
         let mut queue = completing_queue();
         sync_from_plan(&mut queue, vec![bug(1)], true);
         let run = queue.start_issue(&plan_issue(1)).unwrap();
@@ -3703,13 +3761,13 @@ mod tests {
             vec![bug(1), completed(bug(2)), completed(bug(3))],
             true,
         );
-        assert_eq!(done_numbers(&queue), [1, 2, 3]);
+        assert_eq!(done_numbers(&queue), [2, 3]);
 
         sync_from_plan(&mut queue, vec![completed(bug(3))], false);
-        assert_eq!(done_numbers(&queue), [1, 2, 3]);
+        assert_eq!(done_numbers(&queue), [2, 3]);
 
         sync_from_plan(&mut queue, vec![completed(bug(3))], true);
-        assert_eq!(done_numbers(&queue), [1, 2, 3]);
+        assert_eq!(done_numbers(&queue), [2, 3]);
         assert_eq!(
             queue.work_item(&plan_issue(1)).unwrap().status_text,
             format!("Run #{run} failed")
