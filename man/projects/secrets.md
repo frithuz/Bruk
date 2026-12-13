@@ -27,7 +27,7 @@ Plan*. Credentials stay sealed: no agent, chat or shell step gets one in its env
 
 What each kind is for:
 
-- **GitHub tokens** are what a project can sign in to GitHub with. Pick one for pull requests
+- **GitHub tokens** are what a project can sign in to GitHub with. Pick one for chat pull requests
   under Project Settings › General › Pull requests, or for the
   [GitHub](issues.md#github) source. A GitHub token's row lists the projects that
   sign in with it. **Use a Token Instead...** on a project's Sign-in row saves the token you paste
@@ -39,6 +39,14 @@ What each kind is for:
 GitHub tokens saved before credentials had kinds became GitHub token credentials, still picked
 wherever they were. Their Keychain items take the new names the next time Bruk starts and can
 reach the Keychain.
+
+## GitHub CLI in shell steps
+
+The GitHub credentials you select for chat and issue sources stay separate from workflow
+shell commands. To [open a pull request](../workflows/README.md#open-a-pull-request) with
+`gh`, sign in with `gh auth login` beforehand or add `GH_TOKEN` as an environment secret
+under **Project Settings › Environment** with **Agent and steps** access. That access also
+shares the secret with the project's agents. Shell steps never inherit Bruk's own `GH_TOKEN`.
 
 ## Expiry dates
 

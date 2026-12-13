@@ -103,10 +103,10 @@ access to comment or change labels and status, including on pull requests from f
   [pause automatic starts for that intake](#runs-that-fail-in-a-row).
 - **Check for new work every** (1 to 60, 5 unless changed) is how often Bruk syncs the
   project by itself (see [Syncing](#syncing)).
-- **Update the issue as work moves**: **Add the label agent-working while a run is active**, and,
-  with a GitHub source, **Link the pull request so merging closes the issue**, which adds
-  "Closes #N" to the pull request a run opens. Only GitHub can close an issue from a pull request,
-  so it isn't shown for other sources, and neither is the line saying so in an issue's inspector.
+- Under **Update the issue as work moves**, choose **Add the label agent-working while a run is
+  active**. To close a GitHub issue on merge, include `Closes #N` with its issue number in the
+  pull request body in [your shell command](definitions.md#opening-a-pull-request).
+  The built-in command leaves that line out.
 
 A queued issue's inspector says when it starts: **When a run finishes** while every one of the
 project's runs at once is taken, **At the next check (in 3 min)** while one is free, and **When you

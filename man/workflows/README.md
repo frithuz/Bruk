@@ -33,6 +33,23 @@ why (see [Definitions](../projects/definitions.md)).
   at a step that went quiet or moved its checkout, and workflows held back from new runs.
 - [Costs](../costs/README.md): what a run uses, and the costs its agents and services report.
 
+## Open a pull request
+
+**Fix issue** and the **Review and open PR** composite use a shell command to publish changes.
+Before starting a run, turn on **Run workflows in isolated git worktrees** in Project Settings.
+Check that [Git can push to origin and the GitHub CLI can sign in](../projects/environment.md#git-and-github-in-shell-steps)
+without prompting.
+
+Review the diff before choosing **Approve**. The command checks that the isolated worktree
+is on the run's branch (`BRUK_RUN_BRANCH`). It fails before committing or pushing if the run
+uses the project's checkout or the branch has changed. It stages and commits any changes,
+pushes the branch to `origin` and looks for an open pull request for that branch. It reuses
+one if found and runs `gh pr create` otherwise. **Fix issue** uses the run title, and the
+composite uses its `summary` input.
+
+Only the pull request URL goes to standard output. The composite exposes it as `pr_url`.
+See [Opening a pull request](../projects/definitions.md#opening-a-pull-request) for a workflow example.
+
 ## Review a pull request
 
 Choose **Review a pull request** and **Run…**, pick a pull request in **pr**, and optionally
@@ -375,8 +392,7 @@ steps in a branch on the failed step's `status`. See
 
 ### Retry Step on a failed run
 
-A run that failed at a shell command, Open pull request or Comment on issue step, such as an Open
-pull request whose `git commit` a pre-commit hook stopped, stays failed and frees its slot.
+A run that failed at a shell command or Comment on issue step stays failed and frees its slot.
 Open work moves to [Worked on](../projects/issues.md#worked-on-and-done).
 The run view says which step failed and offers **Retry
 Step**, after Bruk restarts too. Once you've fixed what failed it, Retry Step runs that step again
@@ -387,10 +403,10 @@ again, with the issue's working label when the project adds it. The run goes on 
 succeed, and if the step fails again, it fails again and still offers Retry Step. The `on_failure:`
 steps that ran after the step failed don't run again, unless it fails again.
 
-An Open pull request step is safe to run again: one whose branch has a pull request open already,
-as when `gh pr create` failed after another try opened one, takes that pull request. A Comment on
-issue step isn't: one whose comment was posted before it failed posts it again, and the run view
-says so.
+Check what the command already did before retrying. **Retry Step** runs the whole command again.
+The [built-in pull request command](#open-a-pull-request) pushes again and reuses an open pull
+request for the branch. A Comment on issue step can post the same comment twice if the first
+attempt posted it before failing. The run view warns you about that.
 
 A run that failed anywhere else offers no Retry Step: at an agent step, a module step or a `fail`
 step, in a loop (a loop out of attempts is what fails the run) or a parallel block's lane, or later

@@ -1,6 +1,6 @@
 id: review-and-open-pr
 name: Review and open PR
-description: Pause for human review, then draft and open a pull request.
+description: Pause for approval, then push the run's branch and open or reuse a pull request.
 inputs:
   summary:
     type: string

@@ -35,7 +35,7 @@ use factory_runner::{
     AgentModules, GateDecision, RunAccess, RunControlHandle, RunnerEvent, SubagentSettings,
     WorkflowRunRequest, spawn_workflow_run,
 };
-use factory_types::{IssueSourceAuthMode, ProjectSandboxMode};
+use factory_types::ProjectSandboxMode;
 use factory_workflows::{
     definitions::{
         AgentTaskStepDef, BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin, WorkflowDef,
@@ -205,10 +205,6 @@ impl Fixture {
             work_key: None,
             issue_key: None,
             issue_source: None,
-            github_repo: None,
-            github_auth: None,
-            github_auth_mode: IssueSourceAuthMode::GitHubCli,
-            github_pat_secret_id: None,
             secret_resolver: None,
             default_provider: provider.clone(),
             default_sandbox: sandbox,

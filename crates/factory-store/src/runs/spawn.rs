@@ -567,11 +567,6 @@ fn run_request(
                 &project.default_branch,
             )
         });
-    let github_repo = if settings.github_repo.trim().is_empty() {
-        None
-    } else {
-        Some(settings.github_repo.clone())
-    };
     let secret_resolver = if core.demo_mode {
         None
     } else {
@@ -605,10 +600,6 @@ fn run_request(
         checkout_retry: start.checkout_retry,
         issue_key: start.issue_key.clone(),
         issue_source,
-        github_repo,
-        github_auth: None,
-        github_auth_mode: settings.github_auth_mode,
-        github_pat_secret_id: settings.github_pat_id.clone(),
         default_provider: settings.default_provider,
         default_sandbox: settings.sandbox_mode,
         model_override: if settings.model_override.trim().is_empty() {

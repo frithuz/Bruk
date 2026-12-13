@@ -1,4 +1,4 @@
-//! The kinds of step a workflow runs: agent, shell, approval gate, issue, pull request, `fail` and
+//! The kinds of step a workflow runs: agent, shell, approval gate, issue, `fail` and
 //! module steps, one file each. Every kind runs on its own behind one signature ([`Step::run`]): the
 //! run's step environment ([`StepEnv`]) and the step's definition in, the step's result
 //! ([`StepResult`]) out. A step knows nothing of where it is in the workflow: the runner
@@ -45,8 +45,8 @@ pub(crate) trait Step {
 /// What every step of a run runs with.
 pub(crate) struct StepEnv<'a> {
     pub(crate) request: &'a WorkflowRunRequest,
-    /// The `PATH` the run's shell steps, agents and module steps get, and pull request steps look
-    /// for `gh` on (BRUK-229), read once when the run started (BRUK-225).
+    /// The `PATH` the run's shell steps, agents and module steps get, read once
+    /// when the run started (BRUK-225).
     pub(crate) command_path: &'a ResolvedCommandPath,
     /// What stops the step, and the gates and steering notes it takes: the step's own handle on
     /// the run's control (BRUK-175), which the run's Stop stops too.
@@ -404,8 +404,7 @@ pub(crate) fn report_command_path_problem(
     }
 }
 
-/// Where the `PATH` a step's commands run with comes from: the first of these that has one. A
-/// shell step's command, and the `gh` a pull request step runs (BRUK-229), get the same one.
+/// Where the `PATH` a step's commands run with comes from: the first of these that has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathSource {
     /// The step's `env:`.
@@ -476,9 +475,8 @@ const RUN_ENTRY_STDERR_LINES: usize = 40;
 
 /// The `Run` entry a step's transcript shows for a command that ran to its end, `target` as the
 /// entry names it: its exit code, then the first lines it printed to `stdout` and the first it
-/// printed to `stderr`, badged ERR, expanded when it failed. A shell step's command shows this
-/// way, and so does each `git` and `gh` command a pull request step runs (BRUK-249). The lines
-/// show as they are given, so they come redacted.
+/// printed to `stderr`, badged ERR, expanded when it failed. The caller redacts the lines
+/// before passing them in.
 pub(crate) fn run_entry(
     target: String,
     exit_code: i32,

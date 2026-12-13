@@ -23,16 +23,15 @@ use factory_config::{
     inbox::ReviewFileStat,
     mcp::{McpOrigin, McpProblem},
 };
-use factory_github::github::GitHubAuth;
 use factory_module_api::{CancelToken, issues::IssueProject};
 use factory_modules::{ChildOutcome, worktrees};
 use factory_secrets::{
-    CancellationToken, ResolvedSecrets, RunSecretsCache, SecretId, SecretProblem, SecretRedactor,
+    CancellationToken, ResolvedSecrets, RunSecretsCache, SecretProblem, SecretRedactor,
     SecretResolver, SecretsCache,
 };
 use factory_types::{
-    AgentProviderId, CommandPath, DiffFileChange, GateChoice, IssueSourceAuthMode, ProjectId,
-    ProjectSandboxMode, ProviderLabel, ResolvedCommandPath, SubagentEnd, SubagentStatus,
+    AgentProviderId, CommandPath, DiffFileChange, GateChoice, ProjectId, ProjectSandboxMode,
+    ProviderLabel, ResolvedCommandPath, SubagentEnd, SubagentStatus,
 };
 use factory_workflows::{
     definitions::{
@@ -389,13 +388,6 @@ pub struct WorkflowRunRequest {
     /// The configured source matching the saved work key. Missing for ad hoc runs
     /// and when the original connection is no longer configured.
     pub issue_source: Option<RunIssueSource>,
-    /// The repository pull requests are opened on.
-    pub github_repo: Option<String>,
-    pub github_auth: Option<GitHubAuth>,
-    /// GitHub sign-in mode (used with `github_pat_secret_id` for off-UI-thread PAT resolution).
-    pub github_auth_mode: IssueSourceAuthMode,
-    /// Optional GitHub token credential's secret id, resolved on the runner thread.
-    pub github_pat_secret_id: Option<SecretId>,
     /// Optional off-UI-thread secret resolver for Env & Internal secrets.
     pub secret_resolver: Option<Arc<SecretResolver>>,
     pub default_provider: AgentProviderId,
@@ -404,10 +396,9 @@ pub struct WorkflowRunRequest {
     pub use_isolated_worktrees: bool,
     pub branch_prefix: String,
     pub project_env: BTreeMap<String, String>,
-    /// Where the `PATH` of the run's shell steps, agents and module steps comes from (BRUK-225),
-    /// and the one its pull request steps look for `gh` on (BRUK-229): the login shell's when the
-    /// project inherits the host's (`inherit_host_path`), else Bruk's own. It is read once, when
-    /// the run starts. A `PATH` among `project_env`, or in a shell step's `env:`, wins over it.
+    /// The default `PATH` for shell steps, agents and module steps, read once at run start.
+    /// With `inherit_host_path` the run uses the login shell's `PATH`, otherwise Bruk's own.
+    /// A `PATH` in `project_env` or a shell step's `env:` overrides it.
     pub command_path: CommandPath,
     /// `SSH_AUTH_SOCK` from Settings › Advanced for shell steps, agents and Git commands.
     pub ssh_auth_sock: Option<String>,
@@ -596,9 +587,8 @@ struct Gates {
 struct ControlShared {
     stopped: AtomicBool,
     cancel: CancellationToken,
-    /// Cancelled on Stop: stops an agent module session that is still starting, and a step's
-    /// process (a shell step's command, or the `git` and `gh` calls that open a pull request)
-    /// the moment Stop is pressed.
+    /// Cancelled on Stop: stops an agent module session that is still starting, and a running
+    /// shell command the moment Stop is pressed.
     agent_cancel: CancelToken,
     gates: Mutex<Gates>,
     gate_cv: Condvar,
@@ -728,8 +718,7 @@ impl RunControlHandle {
         }
     }
 
-    /// Requests cancellation and unblocks gates. Every running step's process (a shell step, or
-    /// the `git` and `gh` calls that open a pull request) and any in-flight secret manager
+    /// Requests cancellation and unblocks gates. Running shell commands and in-flight secret manager
     /// subprocesses are stopped with everything they started, and an agent module session that
     /// is starting is stopped (the running step cancels its turn). Every lane stops.
     pub fn stop(&self) {
@@ -6225,10 +6214,6 @@ mod tests {
             work_key: None,
             issue_key: None,
             issue_source: None,
-            github_repo: None,
-            github_auth: None,
-            github_auth_mode: IssueSourceAuthMode::GitHubCli,
-            github_pat_secret_id: None,
             secret_resolver: None,
             default_provider: AgentProviderId::from_static("claude"),
             default_sandbox: ProjectSandboxMode::WorkspaceWrite,

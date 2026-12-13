@@ -550,7 +550,7 @@ fn source_status_card(
 
 // --- Pull requests (General) ----------------------------------------------------------------
 //
-// The repository pull requests are opened on, and how `gh` signs in to GitHub to open them.
+// Project repository and GitHub sign-in for chat pull requests.
 // Issues come from the project's issue source, which signs in on its own.
 
 fn pull_requests_section(
@@ -562,7 +562,7 @@ fn pull_requests_section(
         .gap(px(12.0))
         .child(section_heading(
             "Pull requests",
-            "The GitHub repository runs open pull requests on, and how Bruk signs in to GitHub to open them.",
+            "The project's GitHub repository and the sign-in used to open pull requests from chat.",
         ))
         .child(
             view()

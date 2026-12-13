@@ -23,10 +23,7 @@ use factory_module_api::{
 use factory_modules::{
     MemorySettings, ModuleHost, ModuleHostConfig, ModuleHostSlot, SettingsBackend,
 };
-use factory_types::{
-    ExitField, ExitOperator, IssueSourceAuthMode, LoopRepeatMode, LoopWaitBetween,
-    ProjectSandboxMode,
-};
+use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween, ProjectSandboxMode};
 use factory_workflows::{
     definitions::{
         BrukCatalog, CaseWhen, ConditionDef, DefinitionOrigin, FailureHandlerDef, HandlerThen,
@@ -253,10 +250,6 @@ fn request(
         )),
         issue_key: None,
         issue_source: None,
-        github_repo: None,
-        github_auth: None,
-        github_auth_mode: IssueSourceAuthMode::GitHubCli,
-        github_pat_secret_id: None,
         secret_resolver: None,
         default_provider: AgentProviderId::from_static("claude"),
         default_sandbox: ProjectSandboxMode::WorkspaceWrite,

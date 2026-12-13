@@ -209,7 +209,6 @@ workflow that runs it.
 | `parallel` | `lanes`, `join`, `on_lane_failure`, `pick`, `on_merge_conflict` | Runs its lanes' steps at once (see [Parallel blocks](#parallel-blocks)). |
 | `comment_on_issue` | `body` | Posts a comment on the run's pull request or issue through its original source. |
 | `set_issue_status` | `add_labels`, `remove_labels`, `status` | Changes labels and state on the run's pull request or issue. GitHub accepts `open` and `closed` for both, and `not_planned` for issues only. |
-| `open_pull_request` | `title`, `body`, `draft` | Opens a pull request from the run's branch with your `gh`, found on the `PATH` shell steps get (see [A project's environment](environment.md#what-commands-get)), titled with the workflow's name and run number when `title` is empty; `draft` goes over Project Settings' **Open pull requests as drafts by default**. Its transcript shows each `git` and `gh` command it runs, as a shell step's does, with its exit code and what it printed, the one that failed unfolded; when it fails for a reason no command printed, as without `gh`, on the default branch or without a Personal Access Token, the transcript says why. When the branch has an open pull request already, the step takes that one, and says so in its transcript. Its output is the pull request's address. |
 | `fail` | `message` | Fails on purpose, with `message` filled in as the reason ("step '<name>' failed on purpose" when it's empty); its failure goes to the nearest `on_failure:` as any step's does (see [When a step fails](#when-a-step-fails)). |
 | `module_step` | `uses`, `with` | Runs a step type a module adds (see [Module steps](../workflows/module-steps.md)). |
 
@@ -259,6 +258,26 @@ attempts fails ("loop 'Fix until tests pass' exhausted 5 attempts"), and that fa
 `on_failure:` (see below), or fails the run. A `fixed_count` loop never runs out of attempts, so
 unless it has `stop_conditions`, Validate warns that its `on_failure:` steps never run.
 
+### Opening a pull request
+
+Use the [Review and open PR](../workflows/README.md#open-a-pull-request) composite to put
+an approval gate before the shell command that commits and pushes the run's branch.
+
+```yaml
+  - kind: composite
+    id: publish
+    name: Review and open PR
+    uses: builtin/review-and-open-pr
+    with:
+      summary: "{{ inputs.run.title }}"
+```
+
+Read the URL as `{{ steps.publish.pr_url }}`. To customize the title, body or draft
+status yourself, copy the `shell_command` from **Fix issue** into your workflow after
+approval. Pass titles and bodies through `env`, quote the variables in the command and
+add `--draft` to `gh pr create` for a draft. The built-in shell step writes only the
+URL to `{{ steps.open_pr.stdout }}`.
+
 ### Approval gates
 
 An `approval_gate` waits for a person, who answers it in the Inbox or the run's view and can send a
@@ -303,7 +322,7 @@ on after it:
         when:
           - { step: run_tests, field: status, operator: equals, expected: ok }
         steps:
-          - { kind: open_pull_request, id: open_pr, name: Open pull request }
+          - { kind: composite, id: publish, name: Review and open PR, uses: builtin/review-and-open-pr }
       - id: rework
         when:
           any:
@@ -387,8 +406,8 @@ go to the block's `on_merge_conflict:` steps (see below), or without them hold t
 conflict** (see [Held runs](../workflows/held-runs.md#merge-conflicts)), and Validate warns about a
 `join: all` block with more than one lane that changes files and no `on_merge_conflict:`. Such a block
 needs the run's folder to be the top of a git repository with at least one commit: a run without
-one fails at the block, before any of its steps start, saying why. Validate reports an
-`open_pull_request` step in a lane, and Bruk doesn't run the workflow.
+one fails at the block, before any of its steps start, saying why. Put the pull request shell command
+after the block so it runs in the run's own worktree.
 A shell step with `writes: false` is checked once it has run, in a lane or not: if it changed files,
 Bruk puts them back and the step fails ("`lint` changed `src/app.ts` though it says
 `writes: false`"). With other steps running beside it, any of which could have made the change,
@@ -531,7 +550,7 @@ effect. A step that reads an output of one whose `on_failure:` goes on with `the
 read nothing, as it may have failed, and Validate warns about it. Stopping a run, or a run held
 before a step (see [Held runs](../workflows/held-runs.md)), runs no `on_failure:` steps; a run held
 before one of them goes on there with the failure it handles. A run that failed at a shell
-command, Open pull request or Comment on issue step, with or without `on_failure:` steps running
+command or Comment on issue step, with or without `on_failure:` steps running
 after it, can run that step again (see [Retry Step on a failed run](../workflows/README.md#retry-step-on-a-failed-run)).
 
 A `fail` step fails on purpose, so a workflow can decide at run time to fail, or, inside an

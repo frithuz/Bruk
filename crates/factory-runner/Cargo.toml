@@ -17,7 +17,6 @@ doc = false
 
 [dependencies]
 factory-config.workspace = true
-factory-github.workspace = true
 factory-module-api.workspace = true
 factory-modules.workspace = true
 factory-secrets.workspace = true

@@ -30,10 +30,7 @@ use factory_modules::{
     STARTING_AGENTS,
 };
 use factory_secrets::SecretStore;
-use factory_types::{
-    ExitField, ExitOperator, IssueSourceAuthMode, LoopRepeatMode, LoopWaitBetween,
-    ProjectSandboxMode,
-};
+use factory_types::{ExitField, ExitOperator, LoopRepeatMode, LoopWaitBetween, ProjectSandboxMode};
 use factory_workflows::{
     definitions::{
         AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, CaseWhen,
@@ -406,10 +403,6 @@ fn module_request(
         work_key: None,
         issue_key: None,
         issue_source: None,
-        github_repo: None,
-        github_auth: None,
-        github_auth_mode: IssueSourceAuthMode::GitHubCli,
-        github_pat_secret_id: None,
         secret_resolver: None,
         default_provider: AgentProviderId::from_static("claude"),
         default_sandbox: ProjectSandboxMode::WorkspaceWrite,
