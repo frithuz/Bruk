@@ -422,16 +422,17 @@ fn inspector_panels_show_for_the_kinds_of_step_they_name_in_the_run_and_the_edit
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("id:wfo-inspector-edit").unwrap();
     app.press("id:wfo-inspector-edit").unwrap();
-    app.wait_for("Unsaved changes").unwrap();
+    app.wait_for("id:wfe-state-plan").unwrap();
     assert!(!app.screen().matches(COST_CARD).unwrap());
-    app.press("id:wfe-node-step-read-plan").unwrap();
+    app.press("id:wfe-state-plan").unwrap();
     app.wait_for("Cost of Read issue & plan").unwrap();
     assert!(app.screen().shows("A step of kind agent_task"));
-    app.press("id:wfe-node-step-run-tests").unwrap();
+    app.press("id:wfe-state-fix").unwrap();
     app.wait_for_gone("Cost of Read issue & plan", Duration::from_secs(5))
         .unwrap();
-    app.press("id:wfe-node-step-review-gate").unwrap();
-    app.wait_for("Step 4 · Approval gate").unwrap();
+    app.press("id:wfe-state-review").unwrap();
+    app.wait_for("id:wfe-field/states/review/invoke/input/prompt")
+        .unwrap();
     assert!(!app.screen().matches(GATE_CARD).unwrap());
 }
 
@@ -806,20 +807,27 @@ fn a_module_steps_settings_form_stays_inside_the_workflow_editors_inspector() {
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("id:wfo-inspector-edit").unwrap();
     app.press("id:wfo-inspector-edit").unwrap();
-    app.wait_for("Unsaved changes").unwrap();
-    let palette_card = "id:wfe-palette-module-step-acme-radar-deploy";
+    app.wait_for("id:wfe-state-plan").unwrap();
+    app.type_text("id:wfe-new-key", "Deploy").unwrap();
+    app.press("id:wfe-add-state").unwrap();
+    app.type_text("id:wfe-new-invoke-id", "push").unwrap();
+    let palette_card = "id:wfe-add-module/acme.radar/deploy";
     app.wait_for_within(palette_card, wait).unwrap();
     app.press(palette_card).unwrap();
-    app.wait_for("id:wfe-module-step-environment").unwrap();
-    app.type_text("id:wfe-module-step-environment", "production-eu-central-1")
+    app.wait_for("id:wfe-module-step-push-environment").unwrap();
+    app.type_text(
+        "id:wfe-module-step-push-environment",
+        "production-eu-central-1",
+    )
+    .unwrap();
+    app.type_text("id:wfe-module-step-push-config", CONFIG_PATH)
         .unwrap();
-    app.type_text("id:wfe-module-step-config", CONFIG_PATH)
+    app.wait_for("id:wfe-module-step-push-environment-save")
         .unwrap();
-    app.wait_for("id:wfe-module-step-environment-save").unwrap();
-    app.wait_for("id:wfe-module-step-config-save").unwrap();
+    app.wait_for("id:wfe-module-step-push-config-save").unwrap();
 
-    let (inspector, card) = ("id:wfe-inspector", "id:wfe-module-step-section-deploy");
-    let control = |id: &str| format!("id:wfe-module-step-{id}");
+    let (inspector, card) = ("id:wfe-inspector", "id:wfe-module-step-push-section-deploy");
+    let control = |id: &str| format!("id:wfe-module-step-push-{id}");
     let in_card = |text: &str| format!("{card} >> text:{text}");
     let layout = Layout::of(app.screen());
     layout.assert_within_sides(card, inspector);

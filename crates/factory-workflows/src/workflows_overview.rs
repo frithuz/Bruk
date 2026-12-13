@@ -1589,6 +1589,9 @@ fn workflow_entry_from_def(wf: &WorkflowDef, catalog: &BrukCatalog) -> WorkflowO
                 let actor = match src {
                     "bruk.shell" => shell_step_actor(input["command"].as_str().unwrap_or_default()),
                     "bruk.gate" => "You".to_owned(),
+                    src if src.starts_with("module/") => {
+                        format!("Module · {}", &src["module/".len()..])
+                    }
                     "bruk.agent" => input["agent"]
                         .as_str()
                         .or_else(|| input["provider"].as_str())
@@ -1599,7 +1602,7 @@ fn workflow_entry_from_def(wf: &WorkflowDef, catalog: &BrukCatalog) -> WorkflowO
                         .resolve(src)
                         .map_or_else(|_| src.to_owned(), |d| d.title.clone()),
                 };
-                let name = site.value["id"].as_str().unwrap_or(src).to_owned();
+                let name = site.title(doc.machine());
                 WorkflowStepGroup::Single(WorkflowStepPreview {
                     number: index as u32 + 1,
                     name,
@@ -1683,6 +1686,7 @@ states:
       left: {target: b}
       right: {target: b}
   b:
+    meta: {bruk: {name: Choose a path}}
     invoke: {src: bruk.gate, id: choose, input: {}}
 "#,
             DefinitionOrigin::BuiltIn,
@@ -1693,7 +1697,7 @@ states:
         let [WorkflowStepGroup::Single(item)] = entry.step_groups.as_slice() else {
             panic!("expected a single invocation")
         };
-        assert_eq!(item.name, "choose");
+        assert_eq!(item.name, "Choose a path");
         assert_eq!(item.actor, "You");
     }
 

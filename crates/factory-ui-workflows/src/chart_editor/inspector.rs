@@ -1,4 +1,6 @@
 use super::*;
+use factory_config::PreferencesTab;
+use factory_ui_common::settings_form::{SettingsForm, SettingsFormState};
 use factory_workflows::registry::{Site, parameter_port};
 
 pub(super) fn inspector(editor: &Editor, panel: model::Panel) -> AnyElement {
@@ -169,7 +171,7 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
         .child(label("Invocation ID"))
         .child(editor_input(
             &format!("wfe-field{pointer}/id"),
-            id,
+            id.clone(),
             false,
             move |e, value| e.rename_invocation(&rename, value),
         ))
@@ -188,8 +190,51 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
             if let Operation::Composite(name) = &d.operation {
                 body = body.child(regions::inspect_composite(pointer, name));
             }
-            body = body.child(title("Arguments"));
+            let module = src
+                .strip_prefix("module/")
+                .and_then(store::module_step_type);
+            let prefix = format!("wfe-module-step-{id}");
+            if let Some(info) = &module {
+                body = body.child(label(format!("Module · {}", info.module_name)));
+                if !info.schema.is_empty() {
+                    let args = inputs.as_object().cloned().unwrap_or_default();
+                    let base = input.clone();
+                    body = body.child(
+                        SettingsForm::new(
+                            &prefix,
+                            info.schema.clone(),
+                            args.into_iter().collect(),
+                            SettingsFormState::new(),
+                        )
+                        .stacked()
+                        .secret_choices(store::pickable_secrets())
+                        .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
+                        .on_change(move |name, value| {
+                            let at = child(&base, name);
+                            model::edit(|e| match value {
+                                Some(v) => e.set(&at, v),
+                                None if e.document().authored().pointer(&at).is_some() => {
+                                    e.delete(&at)
+                                }
+                                None => Ok(()),
+                            });
+                        })
+                        .render(),
+                    );
+                }
+            }
+            let mut heading = false;
             for (name, arg) in &d.inputs {
+                if module
+                    .as_ref()
+                    .is_some_and(|info| info.schema.field(name).is_some())
+                {
+                    continue;
+                }
+                if !heading {
+                    body = body.child(title("Arguments"));
+                    heading = true;
+                }
                 let at = child(&input, name);
                 let mut caption =
                     format!("{} · {}", arg.port.label, arg.port.value_type.describe());
@@ -212,17 +257,31 @@ fn invocation(editor: &Editor, site: &Site<'_>) -> AnyElement {
             }
             if !d.outputs.is_empty() {
                 body = body.child(title("Outputs"));
+                let mut outputs = view()
+                    .test_id(&format!("wfe-outputs-{id}"))
+                    .min_w(px(0.))
+                    .gap(px(4.));
                 for (name, output) in &d.outputs {
-                    body = body.child(label(format!(
-                        "{} · {}",
-                        name,
-                        output.value_type.describe()
-                    )));
+                    outputs = outputs.child(
+                        text(format!(
+                            "steps.{id}.{name} · {}",
+                            output.value_type.describe()
+                        ))
+                        .shrink_and_truncate_middle()
+                        .app_class("font-mono")
+                        .text_size(px(11.5))
+                        .text_color(palette::text_secondary()),
+                    );
                 }
+                body = body.child(outputs);
             }
         }
         Err(ref message) => {
-            body = body.child(label(message));
+            body = body.child(
+                view()
+                    .test_id(&format!("wfe-missing-{id}"))
+                    .child(label(message)),
+            );
         }
     }
     if let Some(args) = inputs.as_object() {

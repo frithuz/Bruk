@@ -71,7 +71,13 @@ pub(crate) fn selected_editor_step() -> Option<factory_module_api::commands::Sel
         .find(|s| s.kind == Kind::Invoke && &s.state == e.selected())?;
     let id = site.value["id"].as_str()?;
     let source = site.value["src"].as_str()?;
-    let selected = SelectedStep::new(id, id);
+    let title = session
+        .diagram
+        .cards
+        .iter()
+        .find(|card| &card.path == e.selected())
+        .map_or(id, |card| card.title.as_str());
+    let selected = SelectedStep::new(id, title);
     let Ok(d) = e.registry().resolve(source) else {
         return Some(selected);
     };
