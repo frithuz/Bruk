@@ -2800,6 +2800,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
         "run-held",
         Some(&HeldRunRecord {
             task: "Fix the login page".to_owned(),
+            pull_request: None,
             work_key: Some(github_issue(7)),
             workflow: WorkflowDef {
                 id: "fix-issue".to_owned(),
@@ -2943,6 +2944,7 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
         "run-quiet",
         Some(&HeldRunRecord {
             task: "Fix the login page".to_owned(),
+            pull_request: None,
             work_key: None,
             workflow: WorkflowDef {
                 id: "fix-issue".to_owned(),
@@ -3080,6 +3082,7 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
         "run-moved",
         Some(&HeldRunRecord {
             task: "Fix the login page".to_owned(),
+            pull_request: None,
             work_key: None,
             workflow: WorkflowDef {
                 id: "fix-issue".to_owned(),
@@ -3217,6 +3220,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
         "run-settings",
         Some(&HeldRunRecord {
             task: "Fix the login page".to_owned(),
+            pull_request: None,
             work_key: None,
             workflow: WorkflowDef {
                 id: "fix-issue".to_owned(),
@@ -3452,6 +3456,7 @@ fn a_run_held_for_a_merge_conflict_offers_each_lanes_version_and_resume() {
         "run-conflict",
         Some(&HeldRunRecord {
             task: "Fix the login page".to_owned(),
+            pull_request: None,
             work_key: None,
             workflow: WorkflowDef {
                 id: "fix-issue".to_owned(),
@@ -4637,6 +4642,7 @@ fn a_run_that_failed_at_a_step_that_can_run_again_offers_retry_step_after_a_rest
         "run-retry-7",
         Some(&HeldRunRecord {
             task: "Fix".to_owned(),
+            pull_request: None,
             work_key: None,
             inputs: BTreeMap::new(),
             workflow: workflow_from(
@@ -4782,6 +4788,7 @@ fn held_before_plan() -> factory_workflows::HeldRunRecord {
 
     HeldRunRecord {
         task: "Fix".to_owned(),
+        pull_request: None,
         work_key: None,
         inputs: BTreeMap::new(),
         workflow: workflow_from(

@@ -5,6 +5,8 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 use factory_types::{ChildCommand, ChildError, ChildOutput, DiffFileChange, parse_unified_diff};
@@ -44,6 +46,61 @@ pub(crate) fn git_output(
     } else {
         format!("git {}: {tail}", args[0])
     })
+}
+
+/// Fetch the provider's full ref from the project remote. The source branch may
+/// live on a fork, and the commit listed in the work queue may already be stale.
+pub(crate) fn fetch_pull_request_head(
+    dir: &Path,
+    fetch_ref: &str,
+    ssh_auth_sock: Option<&str>,
+    cancel: &factory_module_api::CancelToken,
+) -> Result<String, String> {
+    if !fetch_ref.starts_with("refs/") || run_git(dir, &["check-ref-format", fetch_ref]).is_err() {
+        return Err("Invalid pull request fetch ref. Expected a full Git ref.".into());
+    }
+    // Without a configured remote Git would also accept a local folder called origin.
+    if run_git(dir, &["remote", "get-url", "origin"]).is_err() {
+        return Err("Couldn't find the project's origin remote for this pull request.".into());
+    }
+    // FETCH_HEAD is shared with concurrent fetches. Give each fetch its own
+    // destination and skip the remote's usual tracking refs and tags.
+    static NEXT_FETCH: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_FETCH.fetch_add(1, Ordering::Relaxed);
+    let destination = format!("refs/bruk/fetch/{}-{id}", std::process::id());
+    let refspec = format!("+{fetch_ref}:{destination}");
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "--refmap=",
+        "origin",
+        &refspec,
+    ];
+    let mut fetch = git_command(dir, &args).timeout(Duration::from_secs(5 * 60));
+    if let Some(sock) = ssh_auth_sock.filter(|s| !s.is_empty()) {
+        fetch = fetch.env("SSH_AUTH_SOCK", sock);
+    }
+    // Remote diagnostics can contain credentials from the URL.
+    let head = git_output(fetch.run_with_cancel(cancel), &args)
+        .map_err(|_| format!("Couldn't fetch pull request ref {fetch_ref} from origin."))
+        .and_then(|_| {
+            run_git(
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{destination}^{{commit}}"),
+                ],
+            )
+            .map_err(|_| format!("Pull request ref {fetch_ref} didn't resolve to a commit."))
+        });
+    if let Err(err) = run_git(dir, &["update-ref", "--no-deref", "-d", &destination]) {
+        log::warn!("Couldn't remove {destination}: {err}");
+    }
+    head
 }
 
 /// What a run's diff is taken against, captured before its first step.

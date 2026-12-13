@@ -477,6 +477,7 @@ fn save_held_run(db_path: &Path, root: &Path) {
     .unwrap();
     let record = HeldRunRecord {
         task: "Fix".to_owned(),
+        pull_request: None,
         work_key: None,
         inputs: Default::default(),
         workflow,

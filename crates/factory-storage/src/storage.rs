@@ -5307,6 +5307,7 @@ mod tests {
         };
         let hold = HeldRunRecord {
             task: "Fix the login page".to_owned(),
+            pull_request: None,
             work_key: Some(github_issue(7)),
             workflow: WorkflowDef {
                 id: "fix".to_owned(),

@@ -401,6 +401,7 @@ fn module_request(
         },
         catalog: BrukCatalog::builtin_only(),
         inputs: BTreeMap::new(),
+        pull_request: None,
         work_key: None,
         issue_key: None,
         issue_source: None,

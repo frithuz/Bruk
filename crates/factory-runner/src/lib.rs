@@ -373,6 +373,8 @@ pub struct WorkflowRunRequest {
     pub inputs: BTreeMap<String, String>,
     /// Tracker item selected for this run, absent for ad hoc runs.
     pub work_key: Option<factory_types::WorkKey>,
+    /// Private checkout metadata for a pull request, separate from template inputs.
+    pub pull_request: Option<factory_module_api::issues::PullRequest>,
     /// The key the run's issue's source names it by
     /// ([`Issue::key`](factory_module_api::issues::Issue::key), `MKT-12`), which the issue steps
     /// name it by. `None` names it `#<number>`.
@@ -1546,7 +1548,7 @@ pub fn execute_workflow_blocking(
     } else if let Some(resume) = resume.as_ref() {
         resumed_checkout(resume).map_err(RunnerError::Worktree)
     } else {
-        prepare_checkout(&request, &runtime_root).map_err(RunnerError::Worktree)
+        prepare_checkout(&request, &runtime_root, &control).map_err(RunnerError::Worktree)
     };
     let (working_dir, branch_name, is_isolated_worktree) = match &checkout {
         Ok(prepared) => prepared.clone(),
@@ -4003,6 +4005,7 @@ fn preflight_workflow_secrets(env: &mut StepEnv<'_>) -> Result<(), RunnerError> 
 fn prepare_checkout(
     request: &WorkflowRunRequest,
     runtime_root: &Path,
+    control: &RunControlHandle,
 ) -> Result<(PathBuf, String, bool), String> {
     let prefix = if request.branch_prefix.trim().is_empty() {
         "agent/"
@@ -4014,7 +4017,22 @@ fn prepare_checkout(
         None => format!("{prefix}{}-run-{}", request.workflow.id, request.run_number),
     };
 
-    if !request.use_isolated_worktrees || !is_git_repo_with_head(&request.project_root) {
+    let is_pr = request
+        .work_key
+        .as_ref()
+        .is_some_and(|key| key.kind == factory_types::WorkKind::PullRequest);
+    let start = match (is_pr, &request.pull_request) {
+        (true, Some(pr)) => git::fetch_pull_request_head(
+            &request.project_root,
+            &pr.fetch_ref,
+            request.ssh_auth_sock.as_deref(),
+            control.agent_cancel(),
+        )?,
+        (false, None) => "HEAD".to_owned(),
+        _ => return Err("Missing or inconsistent pull request checkout details.".into()),
+    };
+    if !is_pr && (!request.use_isolated_worktrees || !is_git_repo_with_head(&request.project_root))
+    {
         return Ok((
             request.project_root.clone(),
             request.default_branch.clone(),
@@ -4028,7 +4046,7 @@ fn prepare_checkout(
     match worktrees::add_branch_worktree(
         &request.project_root,
         &worktree_dir,
-        "HEAD",
+        &start,
         &wanted_branch,
     ) {
         Ok(branch_name) => {
@@ -6092,6 +6110,7 @@ mod tests {
             },
             catalog: BrukCatalog::builtin_only(),
             inputs: BTreeMap::new(),
+            pull_request: None,
             work_key: None,
             issue_key: None,
             issue_source: None,
@@ -7206,8 +7225,8 @@ mod tests {
     #[test]
     fn issue_steps_keep_same_numbered_issues_and_pull_requests_separate() {
         let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        git_ok(&origin, &["update-ref", "refs/pull/7/head", "main"]);
         let issues = fake_issues(None, None);
         let request = |name: &str, status: &str| {
             tool_only_request(
@@ -7238,6 +7257,13 @@ mod tests {
         pr.issue_source = issue.issue_source.clone();
         pr.work_key = issue.work_key.clone();
         pr.work_key.as_mut().unwrap().kind = WorkKind::PullRequest;
+        pr.pull_request = Some(factory_module_api::issues::PullRequest::new(
+            "topic",
+            "main",
+            run_git(&repo, &["rev-parse", "HEAD"]).unwrap(),
+            false,
+            "refs/pull/7/head",
+        ));
         for req in [issue, pr] {
             assert_eq!(
                 run_status(&run_to_end(req)),
@@ -7353,6 +7379,108 @@ mod tests {
             on_failure: None,
             writes: None,
         })]
+    }
+
+    fn pull_request_run(repo: &Path, runtime: PathBuf, fetch_ref: &str) -> WorkflowRunRequest {
+        let mut req = tool_only_request(repo, touch_marker_step(), runtime);
+        req.use_isolated_worktrees = false;
+        req.work_key = Some(factory_types::WorkKey::new(
+            factory_types::ProjectSourceId::new("github"),
+            WorkKind::PullRequest,
+            7,
+        ));
+        req.pull_request = Some(factory_module_api::issues::PullRequest::new(
+            "fork-topic",
+            "main",
+            run_git(repo, &["rev-parse", "HEAD"]).unwrap(),
+            false,
+            fetch_ref,
+        ));
+        req
+    }
+
+    #[test]
+    fn pull_request_run_fetches_the_updated_fork_tip_from_origin() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        let runtime = temp.path().join("rt");
+        let reference = "refs/pull/7/head";
+        git_ok(&origin, &["update-ref", reference, "main"]);
+        let req = pull_request_run(&repo, runtime.clone(), reference);
+
+        // The author pushes a new commit after selection. Only the provider's
+        // pull ref is published in the project remote.
+        let fork = temp.path().join("fork");
+        git_ok(
+            temp.path(),
+            &["clone", "-q", origin.to_str().unwrap(), "fork"],
+        );
+        git_ok(&fork, &["checkout", "-qb", "fork-topic"]);
+        fs::write(fork.join("status.txt"), "fixed").unwrap();
+        git_ok(
+            &fork,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--no-gpg-sign",
+                "-qam",
+                "fix",
+            ],
+        );
+        git_ok(&fork, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        let fetched = repo.join(".git/FETCH_HEAD");
+        fs::write(&fetched, "unrelated fetch").unwrap();
+
+        let events = run_to_end(req);
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        let tree = runtime.join(RUN_WORKTREE_DIR);
+        assert_eq!(
+            run_git(&tree, &["rev-parse", "HEAD"]),
+            run_git(&fork, &["rev-parse", "HEAD"])
+        );
+        assert!(tree.join("marker.txt").exists());
+        assert!(!repo.join("marker.txt").exists());
+        assert_eq!(fs::read_to_string(fetched).unwrap(), "unrelated fetch");
+        assert!(
+            run_git(&repo, &["for-each-ref", "refs/bruk/fetch"])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pull_request_run_stops_before_steps_for_invalid_missing_or_non_commit_refs() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        git_ok(
+            &origin,
+            &["update-ref", "refs/pull/7/blob", "main:status.txt"],
+        );
+        for (i, (reference, reason)) in [
+            ("main", "Invalid"),
+            ("refs/pull/7/head:refs/heads/main", "Invalid"),
+            ("refs/pull/7/head", "Couldn't fetch"),
+            ("refs/pull/7/blob", "resolve to a commit"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let runtime = temp.path().join(format!("rt-{i}"));
+            let events = run_to_end(pull_request_run(&repo, runtime.clone(), reference));
+            assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+            let message = run_error(&events).unwrap();
+            assert!(message.contains(reason), "{message}");
+            assert!(!runtime.join(RUN_WORKTREE_DIR).exists());
+            assert!(!repo.join("marker.txt").exists());
+        }
     }
 
     #[test]

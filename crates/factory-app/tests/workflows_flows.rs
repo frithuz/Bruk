@@ -733,6 +733,7 @@ fn held_and_failed_runs_keep_the_original_work_key_after_changing_trackers() {
         db.save_workflow_run(&run).unwrap();
         let record = HeldRunRecord {
             task: "Release".to_owned(),
+            pull_request: None,
             work_key: Some(key.clone()),
             inputs: [("item.key".to_owned(), "#12".to_owned())].into(),
             workflow: factory_core::WorkflowDef::parse_yaml(
@@ -819,6 +820,7 @@ fn a_held_runs_banner_shows_every_lanes_button() {
     .unwrap();
     let record = HeldRunRecord {
         task: "Release".to_owned(),
+        pull_request: None,
         work_key: None,
         inputs: Default::default(),
         workflow,
@@ -912,6 +914,7 @@ fn save_run_held_for_changed_settings(
     );
     let record = HeldRunRecord {
         task: workflow.to_owned(),
+        pull_request: None,
         work_key: None,
         inputs: Default::default(),
         workflow: factory_core::WorkflowDef::parse_yaml(

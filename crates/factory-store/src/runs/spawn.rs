@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use factory_config::{FailedRun, ProjectSettings};
 use factory_github::{QueueRunOutcome, issue_input_values, one_line};
-use factory_module_api::issues::{Issue, issue_reference};
+use factory_module_api::issues::{Issue, PullRequest, issue_reference};
 use factory_runner::{
     GateDecision, RunAccess, RunHoldReport, RunRetryReport, RunnerEvent, SubagentSettings,
     WorkflowRunRequest, approval_gate_id, spawn_workflow_run,
@@ -133,6 +133,8 @@ pub(crate) struct RunStart {
     issues: Vec<(String, Issue)>,
     /// The item the run is for. A pull request determines the checkout when both kinds are supplied.
     pub(crate) work_key: Option<WorkKey>,
+    /// The selected pull request, kept separately from the formatted inputs for restarts.
+    pull_request: Option<PullRequest>,
     /// The key the run's issue's source names it by ([`Issue::key`], `MKT-12`), when it has one.
     pub(crate) issue_key: Option<String>,
     /// The run's title: its issue's title, or else its workflow's name.
@@ -140,31 +142,11 @@ pub(crate) struct RunStart {
 }
 
 impl RunStart {
-    /// Keep the selected tip and fetch ref out of the workflow's template inputs.
-    fn pull_request(&self) -> Option<&factory_module_api::issues::PullRequest> {
-        self.issues
-            .iter()
-            .find_map(|(_, item)| item.pull_request.as_ref())
-    }
-
-    // Until the runner can isolate a PR checkout, refuse launches including fresh restarts.
-    fn check_checkout(&self) -> Result<(), NotStarted> {
-        if self
-            .work_key
-            .as_ref()
-            .is_some_and(|key| key.kind == WorkKind::PullRequest)
-        {
-            return Err(NotStarted::Failed(
-                "Pull request runs need an isolated checkout.".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// The inputs an earlier run was started with, again.
     pub(crate) fn again(
         inputs: BTreeMap<String, String>,
         work_key: Option<WorkKey>,
+        pull_request: Option<PullRequest>,
         issue_key: Option<String>,
         task: &str,
     ) -> Self {
@@ -172,6 +154,7 @@ impl RunStart {
             inputs,
             issues: Vec::new(),
             work_key,
+            pull_request,
             issue_key,
             task: task.to_owned(),
         }
@@ -214,6 +197,7 @@ pub(crate) fn resolve_run_inputs(
         inputs: BTreeMap::new(),
         issues: Vec::new(),
         work_key: None,
+        pull_request: None,
         issue_key: None,
         task: workflow.name.clone(),
     };
@@ -246,9 +230,10 @@ pub(crate) fn resolve_run_inputs(
             )));
         };
         if start.work_key.is_none()
-            || key.kind == WorkKind::PullRequest && start.pull_request().is_none()
+            || key.kind == WorkKind::PullRequest && start.pull_request.is_none()
         {
             start.work_key = Some(key.clone());
+            start.pull_request = found.pull_request.clone();
             start.issue_key = found.key.clone();
             start.task = one_line(&found.title);
         }
@@ -408,9 +393,6 @@ pub(crate) fn spawn_real_workflow_run(
                         Ok(start) => start,
                         Err(not_started) => return Some(Err(not_started)),
                     };
-                    if let Err(reason) = start.check_checkout() {
-                        return Some(Err(reason));
-                    }
                     if let Some(hold) = core.workflow_hold(settings, &catalog, &workflow) {
                         return Some(Err(NotStarted::HeldBack(hold)));
                     }
@@ -612,6 +594,7 @@ fn run_request(
         catalog,
         inputs,
         work_key: start.work_key.clone(),
+        pull_request: start.pull_request.clone(),
         issue_key: start.issue_key.clone(),
         issue_source,
         github_repo,
@@ -684,6 +667,7 @@ pub(crate) fn held_run_start(record: &HeldRunRecord) -> RunStart {
     RunStart::again(
         record.inputs.clone(),
         record.work_key.clone(),
+        record.pull_request.clone(),
         held_issue_key(record),
         &record.task,
     )
@@ -713,7 +697,6 @@ pub(crate) fn held_issue_key(record: &HeldRunRecord) -> Option<String> {
 /// in progress, with the issue's working label.
 pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
     let start = held_run_start(&held.record);
-    start.check_checkout().map_err(|reason| reason.message())?;
     let saved = held.saved.clone();
     let retried = held
         .record
@@ -853,6 +836,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     let work_key = request.work_key.clone();
     let held_workflow = request.workflow.clone();
     let held_inputs = request.inputs.clone();
+    let pull_request = request.pull_request.clone();
     let resume = request.resume.clone();
     // Whether Retry Step runs again the step the run failed at (BRUK-250).
     let retried = resume.as_ref().is_some_and(RunResume::retries_failed_step);
@@ -1249,6 +1233,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 saved: persisted.clone(),
                                 record: HeldRunRecord {
                                     task: task.clone(),
+                                    pull_request: pull_request.clone(),
                                     work_key: work_key.clone(),
                                     inputs: held_inputs.clone(),
                                     workflow: held_workflow.clone(),
@@ -1272,6 +1257,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 saved: persisted.clone(),
                                 record: HeldRunRecord {
                                     task: task.clone(),
+                                    pull_request: pull_request.clone(),
                                     work_key: work_key.clone(),
                                     inputs: held_inputs.clone(),
                                     workflow: held_workflow.clone(),
@@ -1578,7 +1564,6 @@ mod tests {
 
     #[test]
     fn intake_and_run_bind_the_same_pull_request_without_launching_on_the_project() {
-        use factory_module_api::issues::PullRequest;
         use factory_types::ProjectSourceId;
 
         let workflow = workflow_from(
@@ -1606,8 +1591,7 @@ mod tests {
             let start = resolve_run_inputs(&workflow, given, |k| (k == &key).then(|| item.clone()))
                 .unwrap();
             assert_eq!(start.work_key.as_ref(), Some(&key));
-            assert_eq!(start.pull_request(), Some(&pull));
-            assert!(start.check_checkout().is_err());
+            assert_eq!(start.pull_request.as_ref(), Some(&pull));
             let values = start.inputs("GitHub");
             assert_eq!(values["run.title"], r#"Pull request #48: Fix "this""#);
             assert!(values["change"].starts_with("Work on pull request #48 from GitHub."));
@@ -1623,6 +1607,21 @@ Body: "Stop\u000a\u202e$(id)""#
             assert_eq!(values["change.branch"], pull.branch);
             assert_eq!(values["change.base"], pull.base);
             assert_eq!(values.len(), 9);
+            let held = serde_json::from_value::<HeldRunRecord>(serde_json::json!({
+                "task": start.task,
+                "work_key": key,
+                "pull_request": start.pull_request,
+                "inputs": values,
+                "workflow": workflow,
+                "before_step": { "index": 0, "title": "Run" },
+                "ahead": [],
+            }))
+            .unwrap();
+            let again =
+                resolve_run_inputs(&workflow, RunInputs::Again(held_run_start(&held)), |_| None)
+                    .unwrap();
+            assert_eq!(again.pull_request.as_ref(), Some(&pull));
+            assert_eq!(again.inputs("GitHub"), values);
         }
         assert!(
             resolve_run_inputs(&workflow, RunInputs::Issue(key), |_| Some(Issue::new(
@@ -1719,6 +1718,8 @@ steps:
                 matches!(number, 1 | 3).then_some("github")
             );
             assert_eq!(request.link_pr_closes_issue, number == 1);
+            assert_eq!(request.pull_request, start.pull_request);
+            assert_eq!(request.pull_request.is_some(), number == 3);
             let launch = RunLaunch {
                 request,
                 task: start.task,
@@ -1777,7 +1778,7 @@ steps:
   - {kind: shell_command, id: test, name: Test, command: pnpm test}
 ",
                 ),
-                &RunStart::again(BTreeMap::new(), None, None, "Tools"),
+                &RunStart::again(BTreeMap::new(), None, None, None, "Tools"),
                 "run-tools".to_owned(),
                 1,
             )
@@ -1840,7 +1841,7 @@ steps:
             &project,
             BrukCatalog::load_for_project(&root),
             workflow,
-            &RunStart::again(BTreeMap::new(), None, None, "Review"),
+            &RunStart::again(BTreeMap::new(), None, None, None, "Review"),
             run_id.to_owned(),
             1,
         );
@@ -1948,7 +1949,7 @@ steps:
   - {kind: approval_gate, id: review, name: Review}
 ",
                 ),
-                &RunStart::again(BTreeMap::new(), None, None, "Review"),
+                &RunStart::again(BTreeMap::new(), None, None, None, "Review"),
                 run_id.clone(),
                 run_number,
             );

@@ -244,6 +244,9 @@ pub struct HeldRunRecord {
     pub task: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_key: Option<WorkKey>,
+    /// Private checkout metadata retained for a fresh start, even after the queue changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<factory_module_api::issues::PullRequest>,
     /// The inputs the run was started with, as its steps read them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
@@ -992,6 +995,7 @@ steps:
         template.loop_attempt = Some(2);
         let record = HeldRunRecord {
             task: "Fix it".to_owned(),
+            pull_request: None,
             work_key: Some(WorkKey::new(
                 factory_types::ProjectSourceId::new("plan"),
                 factory_types::WorkKind::Issue,
