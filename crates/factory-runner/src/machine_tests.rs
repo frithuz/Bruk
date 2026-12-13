@@ -2,12 +2,11 @@
 //! destinations. Only raw replies, clock ticks and recovery drive a session.
 //! See machine_tests/coverage.md for the baseline behavior inventory.
 use factory_module_api::definitions::DefinitionBundle;
+use factory_workflow_runtime::{execution::VisitResult, session::Session};
 use factory_workflows::{
     catalog::{Catalog, builtins},
-    execution::VisitResult,
     machine::{Event, Status, Work},
     registry::Registry,
-    session::Session,
 };
 use serde_json::{Value, json};
 

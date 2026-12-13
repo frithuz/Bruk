@@ -6,15 +6,13 @@
 #[cfg(test)]
 mod tests;
 
-use crate::{
-    GateAnswer, LaneCopy, RunExecutionState, RunUsage, StepSettingsChange,
-    frozen::Frozen,
-    machine::WorkId,
-    registry::Registry,
-    session::{Session, SessionState},
-};
+use crate::session::{Session, SessionState};
 use factory_module_api::issues::PullRequest;
 use factory_types::{CheckoutRetrySettings, WorkKey};
+use factory_workflows::{
+    GateAnswer, LaneCopy, RunExecutionState, RunUsage, StepSettingsChange, frozen::Frozen,
+    machine::WorkId, registry::Registry,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

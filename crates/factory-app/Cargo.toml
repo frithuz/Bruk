@@ -54,6 +54,7 @@ factory-module-itsaplan.workspace = true
 factory-modules = { workspace = true, features = ["testing"] }
 # Timing jitter, which stress runs turn on (`pnpm test:stress`); off otherwise.
 factory-store = { workspace = true, features = ["testing"] }
+factory-workflow-runtime.workspace = true
 nsh-engine.workspace = true
 nsh-testing.workspace = true
 serde_json.workspace = true

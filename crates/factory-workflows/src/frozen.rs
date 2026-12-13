@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod preflight;
+pub use preflight::PlannedWork;
+
 #[cfg(test)]
 mod tests;
 

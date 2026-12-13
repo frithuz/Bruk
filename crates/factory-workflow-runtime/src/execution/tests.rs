@@ -1,10 +1,10 @@
 use super::*;
-use crate::{catalog::Catalog, registry::Operation};
 use factory_module_api::{
     ModuleId, StepTypeId,
     definitions::DefinitionBundle,
     steps::{StepPort, StepTypeDescriptor},
 };
+use factory_workflows::{catalog::Catalog, registry::Operation};
 
 fn freeze(yaml: &str) -> Frozen {
     let bundle = DefinitionBundle::new().with_workflow("build", yaml);

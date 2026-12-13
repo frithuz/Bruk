@@ -1,7 +1,8 @@
 //! Rewind only the machine. Accounting, row numbering and the append-only
 //! event log belong to the entire run, including abandoned handlers.
 use super::*;
-use factory_workflows::{registry::Registry, session::SessionState};
+use factory_workflow_runtime::session::SessionState;
+use factory_workflows::registry::Registry;
 
 pub(super) fn rewind(
     session: Session,

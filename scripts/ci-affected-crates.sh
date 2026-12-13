@@ -30,6 +30,7 @@ factory-github
 factory-secrets
 factory-config
 factory-workflows
+factory-workflow-runtime
 factory-chat
 factory-runner-api
 factory-runner

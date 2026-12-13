@@ -1,10 +1,12 @@
-use super::*;
-use crate::{
+use factory_module_api::definitions::DefinitionBundle;
+use factory_workflow_runtime::session::Session;
+use factory_workflows::{
     GateAnswer,
+    catalog::{Catalog, builtins},
     machine::{Event, Status, Work},
-    session::Session,
+    registry::Registry,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn start(bundle: DefinitionBundle, key: &str, inputs: Value) -> Session {
     let reg = Registry::default();

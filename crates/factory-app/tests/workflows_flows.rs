@@ -1560,7 +1560,7 @@ states:
         // current tracker and the presence of an intake queue item.
         let charts = factory_workflows::BrukCatalog::load_for_project(&dir).charts;
         let frozen = charts.freeze_document(&record.workflow).unwrap();
-        let session = factory_workflows::session::Session::start(
+        let session = factory_workflow_runtime::session::Session::start(
             frozen,
             &charts.registry,
             &run.id,
@@ -1568,7 +1568,7 @@ states:
             0,
         )
         .unwrap();
-        let host = factory_workflows::checkpoint::HostState {
+        let host = factory_workflow_runtime::checkpoint::HostState {
             task: record.task.clone(),
             inputs: record.inputs.clone(),
             work_key: Some(key.clone()),
@@ -1582,12 +1582,13 @@ states:
             run.project_id,
         );
         let mut journal =
-            factory_workflows::journal::Journal::start(&session, &host, &store, &[]).unwrap();
+            factory_workflow_runtime::journal::Journal::start(&session, &host, &store, &[])
+                .unwrap();
         journal
             .commit(
                 &session,
                 &host,
-                factory_workflows::journal::Phase::Held,
+                factory_workflow_runtime::journal::Phase::Held,
                 &store,
                 &[],
             )

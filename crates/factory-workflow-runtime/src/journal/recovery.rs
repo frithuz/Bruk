@@ -2,7 +2,7 @@
 //! before allowing a separate Continue action to send any event.
 
 use super::*;
-use crate::{
+use factory_workflows::{
     machine::Event,
     registry::{Registry, verification::VerificationMethod},
 };

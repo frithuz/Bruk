@@ -7,8 +7,6 @@ use crate::{NodePath, expressions::Template, machine::Bindings};
 use serde_json::{Value, json};
 
 pub(super) mod picker;
-#[cfg(test)]
-mod tests;
 
 pub(super) fn bind(
     site: &Site<'_>,

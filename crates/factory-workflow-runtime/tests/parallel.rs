@@ -1,11 +1,12 @@
-use super::*;
-use crate::{
+use factory_module_api::definitions::DefinitionBundle;
+use factory_workflow_runtime::{execution::VisitResult, session::Session};
+use factory_workflows::{
+    ConflictFile, GateAnswer,
     catalog::Catalog,
     machine::{Event, Status, Work},
     registry::Registry,
-    session::Session,
 };
-use factory_module_api::definitions::DefinitionBundle;
+use serde_json::{Value, json};
 
 fn start(source: &str) -> Session {
     let bundle = DefinitionBundle::new().with_workflow("flow", source);
@@ -288,9 +289,10 @@ fn first_success_withdraws_the_loser_and_waits_for_acknowledgment() {
         let waiting = work(&run, "stopped");
         assert_eq!(run.execution.pending(), std::slice::from_ref(&waiting));
         assert!(
-            run.execution.history().iter().any(
-                |v| v.work.id == late.id && v.result == crate::execution::VisitResult::Canceled
-            )
+            run.execution
+                .history()
+                .iter()
+                .any(|v| v.work.id == late.id && v.result == VisitResult::Canceled)
         );
         run = reopen(&run);
         let context = run.execution.context().clone();
@@ -396,7 +398,7 @@ fn picker_offers_only_eligible_results_and_keeps_exactly_one_lane() {
             let choose = |name: &str| {
                 picker.answer_gate(
                     &picker.gate_id().unwrap(),
-                    &crate::GateAnswer::Choice {
+                    &GateAnswer::Choice {
                         id: name.to_owned(),
                         note: None,
                     },
@@ -509,8 +511,8 @@ fn resolving(shell: bool) -> Session {
     run
 }
 
-fn conflict() -> crate::run_hold::ConflictFile {
-    crate::run_hold::ConflictFile {
+fn conflict() -> ConflictFile {
+    ConflictFile {
         path: "common.txt".into(),
         lanes: vec!["frontend".into(), "backend".into()],
     }

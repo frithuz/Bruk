@@ -1,5 +1,5 @@
 use super::*;
-use crate::machine::Checkpoint;
+use factory_workflows::machine::Checkpoint;
 
 /// A point a run can rewind to. Deliberate retries replace the outstanding
 /// attempt token, even when this snapshot still contains the older one.

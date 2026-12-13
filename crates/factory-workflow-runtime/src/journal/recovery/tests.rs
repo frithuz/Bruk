@@ -1,6 +1,7 @@
 use super::*;
-use crate::{catalog::Catalog, execution::VisitResult};
+use crate::execution::VisitResult;
 use factory_module_api::{agent::UsageReport, definitions::DefinitionBundle};
+use factory_workflows::catalog::Catalog;
 use serde_json::json;
 use std::{cell::Cell, sync::Mutex};
 
@@ -327,7 +328,7 @@ output: {choice: "{{ steps.review.choice }}", private: hidden}
         .unwrap();
     host.gate_answers.insert(
         job.gate_id().unwrap(),
-        crate::GateAnswer::RequestChanges { note: None },
+        GateAnswer::RequestChanges { note: None },
     );
     journal
         .commit(&session, &host, Phase::Running, &store, &[])
@@ -387,7 +388,7 @@ fn held_gate_answers_freeze_the_occurrence_without_dispatch_or_transition() {
     );
     let gate = &session.execution.pending()[0];
     let key = gate.gate_id().unwrap();
-    let answer = crate::GateAnswer::Approve { note: None };
+    let answer = GateAnswer::Approve { note: None };
     assert!(journal.answering(&key, &answer).is_err());
     journal.undispatched(&gate.id);
     journal
@@ -512,7 +513,7 @@ states:
         let gate = &session.execution.pending()[1];
         let key = gate.gate_id().unwrap();
         host.gate_answers
-            .insert(key, crate::GateAnswer::Approve { note: None });
+            .insert(key, GateAnswer::Approve { note: None });
         journal.undispatched(&gate.id);
         if buffered {
             journal.undispatched(&post.id);
@@ -526,7 +527,10 @@ states:
         let access = Access::default();
         journal.recover(&registry, &access, &storage).unwrap();
         let resumed = journal.continue_run(&registry, &access, &storage).unwrap();
-        assert_eq!(resumed.execution.status(), crate::machine::Status::Done);
+        assert_eq!(
+            resumed.execution.status(),
+            factory_workflows::machine::Status::Done
+        );
         assert_eq!(access.calls.get(), usize::from(!buffered));
         let observed = access.observed.borrow();
         assert_eq!(observed.len(), 1);
@@ -695,7 +699,7 @@ states:
         let mut host = journal.checkpoint.host().clone();
         host.gate_answers.insert(
             gate,
-            crate::GateAnswer::Approve {
+            GateAnswer::Approve {
                 note: Some("private-note".into()),
             },
         );

@@ -2,10 +2,8 @@ use super::*;
 use factory_module_api::definitions::DefinitionBundle;
 use factory_storage::JournalStore;
 use factory_types::{ProjectSourceId, WorkKey, WorkKind};
-use factory_workflows::{
-    WorkflowRunViewData, catalog::Catalog, checkpoint::HostState, journal::Destination,
-    registry::Registry, session::Session,
-};
+use factory_workflow_runtime::{checkpoint::HostState, journal::Destination, session::Session};
+use factory_workflows::{WorkflowRunViewData, catalog::Catalog, registry::Registry};
 use serde_json::json;
 use std::sync::Mutex;
 

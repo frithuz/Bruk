@@ -2,10 +2,8 @@
 //! revision is checked again by the database when dispatch is claimed.
 use super::*;
 use factory_runner_api::Launch;
-use factory_workflows::{
-    journal::{Journal, Phase},
-    registry::Registry,
-};
+use factory_workflow_runtime::journal::{Journal, Phase};
+use factory_workflows::registry::Registry;
 
 pub(crate) fn recovery_request(
     project_name: &str,

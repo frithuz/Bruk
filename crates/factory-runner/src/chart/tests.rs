@@ -166,7 +166,7 @@ states:
     assert_eq!(run.execution.status(), Status::Done);
     assert!(matches!(
         run.execution.history()[0].result,
-        factory_workflows::execution::VisitResult::Failed(_)
+        factory_workflow_runtime::execution::VisitResult::Failed(_)
     ));
 }
 

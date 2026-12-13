@@ -380,6 +380,20 @@ EOF
   fi
 }
 
+@test "Linux tests the workflow runtime and its edits leave definitions and chat cached" {
+  source "$SCRIPT"
+  local workspace affected
+  workspace="$(load_workspace "$REPO_ROOT")"
+  affected="$(expand_reverse_deps factory-workflow-runtime "$workspace")"
+  in_list factory-workflow-runtime "$DOMAIN_CRATES"
+  in_list factory-store "$affected"
+  in_list factory-app "$affected"
+  if in_list factory-workflows "$affected" || in_list factory-chat "$affected"; then
+    echo "$affected"
+    return 1
+  fi
+}
+
 @test "a project, workflow or chat UI edit reaches the app and desktop without the other views" {
   source "$SCRIPT"
   local workspace view affected

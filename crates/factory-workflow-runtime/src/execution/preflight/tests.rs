@@ -1,6 +1,7 @@
 use super::*;
-use crate::{catalog::Catalog, machine::Event};
 use factory_module_api::definitions::DefinitionBundle;
+use factory_workflows::{catalog::Catalog, frozen::Frozen, machine::Event, registry::Registry};
+use serde_json::{Value, json};
 
 fn freeze(source: &str) -> Frozen {
     load(DefinitionBundle::new().with_workflow("flow", source))
@@ -197,7 +198,8 @@ states:
             .unwrap();
     }
     let mut changed = Registry::default();
-    let edited = crate::chart::Document::parse(&child.replace("edit,", "rewritten,")).unwrap();
+    let edited =
+        factory_workflows::chart::Document::parse(&child.replace("edit,", "rewritten,")).unwrap();
     changed.composite("team", "builtin/team", &edited).unwrap();
     let run = Execution::resume(frozen, &changed, &run.snapshot()).unwrap();
     let mut planned = agents(run.planned_work().unwrap());

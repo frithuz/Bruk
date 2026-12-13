@@ -9,7 +9,7 @@ use crate::{
 };
 use factory_module_api::CancelToken;
 use factory_storage::JournalStore;
-use factory_workflows::{
+use factory_workflow_runtime::{
     execution::VisitResult,
     journal::{OperationId, Verification},
 };

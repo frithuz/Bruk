@@ -1,7 +1,8 @@
 //! Resolve the original destination again before recovery. No access token,
 //! settings map, command or prompt is a correlation key.
 use crate::WorkflowRunRequest;
-use factory_workflows::{journal::Destination, machine::Work};
+use factory_workflow_runtime::journal::Destination;
+use factory_workflows::machine::Work;
 
 /// The journal owns the right to dispatch. These OS locks also cover the
 /// period after a crash where a local worker could still produce an effect.
@@ -102,12 +103,12 @@ use crate::{
     RUN_WORKTREE_DIR, RunStepStatus, RunnerEvent, chart::history, chart_lanes::ChartLanes,
 };
 use factory_module_api::CancelToken;
-use factory_workflows::{
+use factory_workflow_runtime::{
     checkpoint::HostState,
     journal::{Evidence, OperationId, RecoveryAccess, Verification},
-    machine::WorkId,
     session::Session,
 };
+use factory_workflows::machine::WorkId;
 use serde_json::Value;
 
 /// Used on the recovery worker only. These checks consult current app

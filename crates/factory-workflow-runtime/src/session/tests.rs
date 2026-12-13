@@ -1,6 +1,7 @@
 use super::*;
-use crate::{catalog::Catalog, execution::VisitResult};
+use crate::execution::VisitResult;
 use factory_module_api::definitions::DefinitionBundle;
+use factory_workflows::catalog::Catalog;
 
 const MACHINE: &str = r#"
 id: test

@@ -11,8 +11,9 @@ Bruk is a Rust workspace of crates under `crates/`, built into one macOS app wit
   settings and views), `factory-ui-chat`, `factory-ui-projects`, `factory-ui-workflows`,
   `factory-ui-ops` and `factory-ui-preferences`.
 - **Domain**: `factory-types`, `factory-config` (the Bruk folder), `factory-secrets`,
-  `factory-workflows` (the workflow engine), `factory-runner-api` (run requests, controls and
-  events), `factory-runner` (runs steps), `factory-chat`,
+  `factory-workflows` (definitions and planning), `factory-workflow-runtime` (execution and
+  recovery), `factory-runner-api` (run requests, controls and events), `factory-runner`
+  (runs steps), `factory-chat`,
   `factory-storage` (SQLite persistence), `factory-github` and `factory-machines`. None of them
   depends on the UI or AppKit, so they build and test on Linux too. `factory-core` re-exports them
   under one name for the app's headless UI tests.
@@ -203,9 +204,14 @@ cycle and parallel ownership checks, agent preflight and diagrams. It never choo
 The registry compiles the supported named actions, guards, delays and input expressions on
 demand. The pure evaluator has per-expression and aggregate budgets.
 
-`machine` confines the pinned `xmachines-runtime` work and snapshot types to an adapter.
-`execution` owns each run's mutable machine and any child machines. Each scope sees its inputs,
-latest named results, context and current event. Each parallel region starts from shared data
+`factory-workflows` keeps the `xmachines-runtime` adapter with the compiler and validator.
+`Frozen::planned_work` finds work common to successful paths through a frozen definition.
+`factory-workflow-runtime` owns each run's mutable machine and any child machines. For live
+preflight, `Execution::planned_work` supplies the active states of each frame to the same query
+and adds any pending operations the query missed.
+
+Each scope sees its inputs, latest named results, context and current event.
+Each parallel region starts from shared data
 and sees its own writes until the join. A child receives explicitly bound arguments and
 publishes only declared outputs. State paths distinguish nested sites, stable invocation IDs
 address results and attempt IDs distinguish visits. Restoring preserves pending IDs. Reissuing
@@ -331,6 +337,10 @@ event from the moment the app starts ([Building](building.md#tests)).
   including headless ones. The store keeps it in that app's nsh runtime and passes it to
   background jobs for recovery and lane cleanup. The runner owns dispatch, worker coordination,
   provider checks and lane operations.
+- Chat uses the catalog, agent definitions and step context from `factory-workflows`. Both
+  crates stay cached when `factory-workflow-runtime` changes. The runner API carries checkpoints
+  and journals, storage commits journals, and the store reads them for startup and recovery.
+  Those dependencies still carry runtime changes through the store to its views.
 - `factory-module-api` depends on no other `factory-*` crate.
 - `factory-acp` and the module crates (`factory-module-*`) depend only on `factory-module-api` (and
   `factory-acp`), as a module from outside Bruk would.

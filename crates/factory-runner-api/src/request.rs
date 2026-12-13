@@ -10,11 +10,13 @@ use factory_module_api::issues::IssueProject;
 use factory_modules::{AgentModules, SubagentSettings};
 use factory_secrets::SecretResolver;
 use factory_types::{AgentProviderId, CommandPath, ProjectId, ProjectSandboxMode};
-use factory_workflows::{
+use factory_workflow_runtime::{
     checkpoint::HostState,
+    journal::{Journal, Store},
+};
+use factory_workflows::{
     definitions::{BrukCatalog, WorkflowDef},
     frozen::Frozen,
-    journal::{Journal, Store},
     registry::Registry,
     run_hold::{RunResume, StepAgent},
     run_status::RunHold,

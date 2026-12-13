@@ -67,6 +67,25 @@ fn load(root: &str, outer: &str, inner: &str) -> Catalog {
 }
 
 #[test]
+fn static_preflight_follows_frozen_children_without_a_live_catalog() {
+    let frozen = load(ROOT, OUTER, INNER).freeze("build").unwrap();
+    let live = Registry::default();
+    let planned = frozen.planned_work(&live, &[]).unwrap();
+    let [job] = planned.as_slice() else {
+        panic!("Expected just the nested shell command, got {planned:?}");
+    };
+    assert_eq!(job.path.to_string(), "run/test/run/test/work/verify");
+    assert_eq!(job.input["command"], "{{ inputs.cmd }}");
+    assert_eq!(frozen.planned_work(&live, &["build.run"]).unwrap(), planned);
+    assert!(
+        frozen
+            .planned_work(&live, &["build.done"])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn reopen_after_child_edit_or_removal() {
     let first = load(ROOT, OUTER, INNER).freeze("build").unwrap();
     let bytes = serde_json::to_vec(&first).unwrap();

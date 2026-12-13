@@ -6,9 +6,9 @@ use super::{
     steps::{LaneScope, StepEnv},
 };
 use factory_secrets::SecretRedactor;
+use factory_workflow_runtime::execution::{Execution, Lane};
 use factory_workflows::{
     NodePath,
-    execution::{Execution, Lane},
     machine::{Work, WorkId},
     registry::Operation,
     run_hold::{LaneCopy, MergeConflict, StepSettingsChange},

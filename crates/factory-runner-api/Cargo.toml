@@ -13,6 +13,7 @@ factory-module-api.workspace = true
 factory-modules.workspace = true
 factory-secrets.workspace = true
 factory-types.workspace = true
+factory-workflow-runtime.workspace = true
 factory-workflows.workspace = true
 log.workspace = true
 serde.workspace = true

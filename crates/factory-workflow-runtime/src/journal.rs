@@ -4,12 +4,15 @@
 //! process died before its worker managed to start.
 
 mod recovery;
-pub use crate::registry::verification::{Evidence, OperationId, Verification};
 use crate::{
     checkpoint::{Checkpoint, HostState},
+    session::Session,
+};
+pub use factory_workflows::registry::verification::{Evidence, OperationId, Verification};
+use factory_workflows::{
+    GateAnswer,
     machine::{Work, WorkId},
     registry::verification::Correlation,
-    session::Session,
 };
 pub use recovery::RecoveryAccess;
 use serde::{Deserialize, Serialize};
@@ -280,7 +283,7 @@ impl Journal {
 
     /// Produce the next revision for storage alongside the held run record.
     /// Taking an answer does not release the hold or re-enter the machine.
-    pub fn answering(&self, key: &str, answer: &crate::GateAnswer) -> Result<Self, String> {
+    pub fn answering(&self, key: &str, answer: &GateAnswer) -> Result<Self, String> {
         self.verify()?;
         if self.phase != Phase::Held {
             return Err("This run is no longer held".into());

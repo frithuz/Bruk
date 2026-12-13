@@ -19,8 +19,6 @@ use std::{
 };
 
 #[cfg(test)]
-mod shipped;
-#[cfg(test)]
 mod tests;
 
 /// Load shipped charts through the same parser and registry as project files.

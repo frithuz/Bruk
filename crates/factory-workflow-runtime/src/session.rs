@@ -1,7 +1,7 @@
 //! The machine handles errors. The session remembers *which* operation
 //! failed, without deciding where a handler goes or retrying work.
-use crate::{
-    execution::{Execution, Snapshot},
+use crate::execution::{Execution, Snapshot};
+use factory_workflows::{
     frozen::Frozen,
     machine::{Event, Status, WorkId},
     registry::{Operation, Registry},

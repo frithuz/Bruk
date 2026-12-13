@@ -10,7 +10,8 @@ use factory_module_api::CancelToken;
 use factory_runner_api::{
     GateDecision, Launch, RunControl, RunHandle, Runner, RunnerEvent, WorkflowRunRequest,
 };
-use factory_workflows::{journal::RecoveryAccess, run_hold::MergeConflict};
+use factory_workflow_runtime::journal::RecoveryAccess;
+use factory_workflows::run_hold::MergeConflict;
 
 use crate::{RunControlHandle, chart, lanes, recovery::Providers};
 

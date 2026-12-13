@@ -1,9 +1,9 @@
 use super::*;
-use crate::{
+use factory_module_api::definitions::DefinitionBundle;
+use factory_workflows::{
     catalog::Catalog,
     machine::{Event, Status},
 };
-use factory_module_api::definitions::DefinitionBundle;
 use serde_json::{Value, json};
 
 fn launch(yaml: &str, inputs: Value) -> Session {

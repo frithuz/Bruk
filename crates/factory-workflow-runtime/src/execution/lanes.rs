@@ -2,11 +2,12 @@
 //! Include ancestors across composite calls. Never infer the merge policy.
 
 use super::{Execution, Operation, WorkId};
-use crate::{
+use factory_workflows::{
     NodePath,
+    chart::Document,
     registry::{Kind, sites},
+    run_hold::ConflictFile,
 };
-use crate::{chart::Document, run_hold::ConflictFile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

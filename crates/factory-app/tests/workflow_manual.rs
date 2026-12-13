@@ -1,10 +1,10 @@
 //! Keep the manual on the same loading and execution path as project YAML.
 //! Bind shipped operations, but never call a provider or run a user's command.
+use factory_workflow_runtime::session::Session;
 use factory_workflows::{
     catalog::{Catalog, builtins},
     machine::{Event, Status},
     registry::Registry,
-    session::Session,
 };
 use serde_json::{Value, json};
 

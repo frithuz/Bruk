@@ -10,11 +10,8 @@ use super::{
 use factory_github::work_queue::QueueRunOutcome;
 use factory_runner_api::RunnerEvent;
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
-use factory_workflows::{
-    RunExecutionState, RunStatusEvent, WorkflowDef,
-    journal::{Journal, Phase},
-    run_hold::HeldRunRecord,
-};
+use factory_workflow_runtime::journal::{Journal, Phase};
+use factory_workflows::{RunExecutionState, RunStatusEvent, WorkflowDef, run_hold::HeldRunRecord};
 use std::sync::Arc;
 
 #[derive(Clone)]

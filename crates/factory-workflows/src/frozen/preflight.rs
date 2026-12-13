@@ -1,19 +1,15 @@
 //! Plan only work common to every successful continuation. This is a query
 //! over the frozen graph, never a dispatcher or a choice of runtime target.
 
-use super::{Execution, Frozen, Operation, Registry, Status};
+use super::{Definition, Frozen};
 use crate::{
     NodePath,
     expressions::Expression,
-    frozen::Definition,
     projection::{Projection, StateKind, Transition},
-    registry::{Kind, sites},
+    registry::{Kind, Operation, Registry, sites},
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
-#[cfg(test)]
-mod tests;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedWork {
@@ -25,118 +21,77 @@ pub struct PlannedWork {
     pub input: Value,
 }
 
-impl Execution {
-    /// Use the actual configuration of every running composite. In particular
-    /// re-opening a run must not check work the child has already passed.
-    pub fn planned_work(&self) -> Result<Vec<PlannedWork>, String> {
-        if self.status() != Status::Active {
-            return Ok(vec![]);
-        }
-        let mut frames = BTreeMap::from([(NodePath::new(), self.active_states())]);
-        for (prefix, child) in &self.children {
-            frames.insert(prefix.clone(), child.run.active_states());
-        }
-        let mut jobs = plan(&self.frozen, &self.registry, &frames)?;
-        // Concurrent invocations on ancestors of the active leaves are
-        // known exactly, regardless of the static prediction.
-        for job in self.pending() {
-            if !jobs.iter().any(|candidate| candidate.path == job.id.path) {
-                jobs.push(PlannedWork {
-                    title: job.invoke_id.clone(),
-                    path: job.id.path.clone(),
-                    src: job.src.clone(),
-                    input: job.input.clone(),
-                });
-            }
-        }
-        Ok(jobs)
-    }
-
-    /// Consult the host on every check, including every resume. Availability
-    /// and credentials are deliberately absent from the frozen definition.
-    pub fn preflight_agents(
-        &self,
-        mut check: impl FnMut(&PlannedWork) -> Result<(), String>,
-    ) -> Result<(), String> {
-        for job in self.planned_work()? {
-            if job.src == "bruk.agent" {
-                check(&job)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 impl Frozen {
-    /// An empty configuration means initial entry. For live nested frames
-    /// use Execution::planned_work instead.
+    /// Plan from the root configuration. An empty configuration means initial entry.
     pub fn planned_work(
         &self,
         live: &Registry,
         active: &[&str],
     ) -> Result<Vec<PlannedWork>, String> {
-        plan(
-            self,
+        self.planned_work_in_frames(
             &self.registry(live)?,
             &BTreeMap::from([(NodePath::new(), active.to_vec())]),
         )
     }
-}
 
-fn plan(
-    frozen: &Frozen,
-    registry: &Registry,
-    frames: &BTreeMap<NodePath, Vec<&str>>,
-) -> Result<Vec<PlannedWork>, String> {
-    enum Next<'a> {
-        Call(NodePath, &'a Definition),
-        Leaf(PlannedWork),
-    }
-    let mut todo = vec![Next::Call(NodePath::new(), &frozen.workflow)];
-    let mut initial = BTreeMap::new();
-    let mut result = Vec::new();
-    // Repeated references can expand an acyclic composite graph exponentially.
-    // Bound speculative work only. Actual pending jobs are always checked.
-    let mut remaining = 16384usize;
-    while let Some(next) = todo.pop() {
-        let (prefix, definition) = match next {
-            Next::Call(prefix, definition) => (prefix, definition),
-            Next::Leaf(job) => {
-                result.push(job);
+    /// Plan with the registry returned by [Self::registry] and the active
+    /// states of each frame, keyed by its invocation path. A missing frame
+    /// starts at its initial state.
+    pub fn planned_work_in_frames(
+        &self,
+        registry: &Registry,
+        frames: &BTreeMap<NodePath, Vec<&str>>,
+    ) -> Result<Vec<PlannedWork>, String> {
+        enum Next<'a> {
+            Call(NodePath, &'a Definition),
+            Leaf(PlannedWork),
+        }
+        let mut todo = vec![Next::Call(NodePath::new(), &self.workflow)];
+        let mut initial = BTreeMap::new();
+        let mut result = Vec::new();
+        // Repeated references can expand an acyclic composite graph exponentially.
+        // Bound speculative work only. Actual pending jobs are always checked.
+        let mut remaining = 16384usize;
+        while let Some(next) = todo.pop() {
+            let (prefix, definition) = match next {
+                Next::Call(prefix, definition) => (prefix, definition),
+                Next::Leaf(job) => {
+                    result.push(job);
+                    continue;
+                }
+            };
+            if remaining == 0 {
                 continue;
             }
-        };
-        if remaining == 0 {
-            continue;
-        }
-        remaining -= 1;
-        let jobs = if let Some(active) = frames.get(&prefix) {
-            required(definition, registry, active)?
-        } else {
-            let key = &definition.canonical_id;
-            if !initial.contains_key(key) {
-                initial.insert(key, required(definition, registry, &[])?);
-            }
-            initial[key].clone()
-        };
-        for mut job in jobs.into_iter().rev() {
-            let mut path = prefix.clone();
-            for key in job.path.ids() {
-                path.push(key);
-            }
-            job.path = path;
-            if let Operation::Composite(id) = &registry.resolve(&job.src)?.operation {
-                let child = frozen
-                    .composites
-                    .get(id)
-                    .ok_or_else(|| format!("Missing frozen composite {id}"))?;
-                todo.push(Next::Call(job.path, child));
+            remaining -= 1;
+            let jobs = if let Some(active) = frames.get(&prefix) {
+                required(definition, registry, active)?
             } else {
-                todo.push(Next::Leaf(job));
+                let key = &definition.canonical_id;
+                if !initial.contains_key(key) {
+                    initial.insert(key, required(definition, registry, &[])?);
+                }
+                initial[key].clone()
+            };
+            for mut job in jobs.into_iter().rev() {
+                let mut path = prefix.clone();
+                for key in job.path.ids() {
+                    path.push(key);
+                }
+                job.path = path;
+                if let Operation::Composite(id) = &registry.resolve(&job.src)?.operation {
+                    let child = self
+                        .composites
+                        .get(id)
+                        .ok_or_else(|| format!("Missing frozen composite {id}"))?;
+                    todo.push(Next::Call(job.path, child));
+                } else {
+                    todo.push(Next::Leaf(job));
+                }
             }
         }
+        Ok(result)
     }
-    Ok(result)
 }
 
 // Each continuation is one possible route, with all of its destinations

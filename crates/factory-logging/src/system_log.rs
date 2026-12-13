@@ -428,7 +428,7 @@ pub(crate) fn classify_target(target: &str) -> (Category, bool) {
                 "definitions" => Category::Projects,
                 _ => Category::Workflow,
             },
-            "factory_runner" => Category::Workflow,
+            "factory_workflow_runtime" | "factory_runner" => Category::Workflow,
             "factory_secrets" => Category::Secrets,
             "factory_github" => match module {
                 "work_queue" => Category::WorkQueue,
@@ -470,6 +470,7 @@ fn split_factory_target(target: &str) -> Option<(&str, &str)> {
             | "factory_github"
             | "factory_secrets"
             | "factory_workflows"
+            | "factory_workflow_runtime"
             | "factory_config"
             | "factory_storage"
             | "factory_chat"
@@ -711,6 +712,10 @@ mod tests {
         );
         assert_eq!(
             classify_target("factory_core::runner"),
+            (Category::Workflow, true)
+        );
+        assert_eq!(
+            classify_target("factory_workflow_runtime::journal"),
             (Category::Workflow, true)
         );
         assert_eq!(classify_target("factory_app::store"), (Category::App, true));

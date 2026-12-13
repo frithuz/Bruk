@@ -22,6 +22,7 @@ factory-modules.workspace = true
 factory-runner-api.workspace = true
 factory-secrets.workspace = true
 factory-types.workspace = true
+factory-workflow-runtime.workspace = true
 factory-workflows.workspace = true
 log.workspace = true
 secrecy.workspace = true

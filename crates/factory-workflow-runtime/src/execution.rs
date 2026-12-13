@@ -5,13 +5,12 @@
 mod lanes;
 pub use lanes::Lane;
 mod preflight;
-pub use preflight::PlannedWork;
 mod snapshot;
 pub use snapshot::Snapshot;
 #[cfg(test)]
 mod tests;
 
-use crate::{
+use factory_workflows::{
     NodePath, RUN_TITLE_INPUT,
     chart::Document,
     frozen::Frozen,

@@ -1,17 +1,13 @@
-//! Bruk statecharts, layered definitions, source editing, validation and execution.
+//! Bruk statecharts, layered definitions, source editing, validation and static planning.
 //! The projection supplies diagrams and preflight. Only the interpreter
 //! selects transitions. The host owns side effects and checkpoint storage.
 
 pub mod catalog;
 pub mod chart;
-pub mod checkpoint;
 pub mod definitions;
 pub mod engine;
-pub mod execution;
 pub mod expressions;
 pub mod frozen;
-
-pub mod journal;
 pub mod machine;
 pub mod node_path;
 pub mod projection;
@@ -20,11 +16,8 @@ pub mod repository_deny_rules;
 pub mod repository_hooks;
 pub mod run_hold;
 pub mod run_status;
-pub mod session;
 pub mod shell_safety;
 pub mod step_context;
-#[cfg(test)]
-mod test_log;
 pub mod workflow_run;
 pub mod workflows_overview;
 

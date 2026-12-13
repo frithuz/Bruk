@@ -3,15 +3,14 @@
 use super::*;
 use crate::chart_lanes::ChartLanes;
 use factory_module_api::{steps::StepValueType, verification::OperationId};
+use factory_workflow_runtime::{checkpoint::HostState, session::Session};
 use factory_workflows::{
-    checkpoint::HostState,
     definitions::{
         AgentTaskStepDef, ApprovalGateStepDef, CommentOnIssueStepDef, ModuleStepDef,
         SetIssueStatusStepDef, ShellCommandStepDef,
     },
     machine::{Event, Status, Work, WorkId},
     registry::{Descriptor, Operation},
-    session::Session,
 };
 use serde_json::{Value, json};
 
@@ -28,7 +27,7 @@ pub use standalone::standalone_journal;
 mod dispatch;
 
 use dispatch::{completed, dispatch};
-use factory_workflows::journal::{Journal, Phase, Store};
+use factory_workflow_runtime::journal::{Journal, Phase, Store};
 
 #[cfg(test)]
 pub(crate) mod tests;

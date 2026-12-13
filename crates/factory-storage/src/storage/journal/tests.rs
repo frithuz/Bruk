@@ -1,14 +1,11 @@
 use super::*;
 use factory_module_api::definitions::DefinitionBundle;
-use factory_workflows::{
-    GateAnswer,
-    catalog::Catalog,
+use factory_workflow_runtime::{
     checkpoint::HostState,
     journal::{Destination, Phase},
-    machine::Event,
-    registry::Registry,
     session::Session,
 };
+use factory_workflows::{GateAnswer, catalog::Catalog, machine::Event, registry::Registry};
 use serde_json::json;
 
 fn launch() -> Session {

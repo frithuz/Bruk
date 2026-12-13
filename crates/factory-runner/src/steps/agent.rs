@@ -2703,7 +2703,7 @@ mod tests {
     fn settings_checkpoints_scrub_diff_and_never_restore_credentials_or_placeholders() {
         use factory_secrets::SecretRedactor;
         use factory_types::SettingsFileContent;
-        use factory_workflows::checkpoint::HostState;
+        use factory_workflow_runtime::checkpoint::HostState;
         use std::fs;
 
         let root = tempfile::tempdir().unwrap();

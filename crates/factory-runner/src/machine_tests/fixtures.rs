@@ -2,10 +2,8 @@
 //! invocation declares its own target. State order only selects the initial
 //! state and preserves the author's presentation order.
 use crate::WorkflowRunRequest;
-use factory_workflows::{
-    definitions::{DefinitionOrigin, WorkflowDef},
-    execution::Execution,
-};
+use factory_workflow_runtime::execution::Execution;
+use factory_workflows::definitions::{DefinitionOrigin, WorkflowDef};
 use serde_json::{Value, json};
 
 pub(crate) type State = (String, Value);

@@ -217,7 +217,7 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub(crate) fn run_id(&self) -> &str {
+    pub fn run_id(&self) -> &str {
         &self.run_id
     }
 }
@@ -513,7 +513,8 @@ impl Run {
         self.actor.now()
     }
 
-    pub(crate) fn parallel_visit(&self, path: &NodePath) -> Option<u64> {
+    /// Entry count of a parallel state in this machine, preserved on restore.
+    pub fn parallel_visit(&self, path: &NodePath) -> Option<u64> {
         self.actor.context()?[format!("begin/{path}")]["visit"].as_u64()
     }
 

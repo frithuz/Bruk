@@ -6,10 +6,8 @@ mod request;
 mod view;
 
 use factory_module_api::CancelToken;
-use factory_workflows::{
-    journal::RecoveryAccess,
-    run_hold::{GateAnswer, MergeConflict},
-};
+use factory_workflow_runtime::journal::RecoveryAccess;
+use factory_workflows::run_hold::{GateAnswer, MergeConflict};
 use std::{
     path::PathBuf,
     sync::{Arc, mpsc},

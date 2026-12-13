@@ -17,6 +17,7 @@ members = [
     "crates/factory-secrets",
     "crates/factory-config",
     "crates/factory-workflows",
+    "crates/factory-workflow-runtime",
     "crates/factory-chat",
     "crates/factory-runner-api",
     "crates/factory-runner",
@@ -79,6 +80,7 @@ factory-ui-preferences = { path = "crates/factory-ui-preferences" }
 factory-ui-projects = { path = "crates/factory-ui-projects" }
 factory-ui-workflows = { path = "crates/factory-ui-workflows" }
 factory-updater = { path = "crates/factory-updater" }
+factory-workflow-runtime = { path = "crates/factory-workflow-runtime" }
 factory-workflows = { path = "crates/factory-workflows" }
 agent-client-protocol = "5.6.1"
 aho-corasick = "1.1"

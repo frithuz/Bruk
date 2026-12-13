@@ -29,6 +29,7 @@ factory-secrets.workspace = true
 factory-storage.workspace = true
 factory-types.workspace = true
 factory-updater.workspace = true
+factory-workflow-runtime.workspace = true
 factory-workflows.workspace = true
 log.workspace = true
 nsh-core.workspace = true

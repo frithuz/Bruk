@@ -4,10 +4,8 @@
 
 use super::{PersistedWorkflowRun, ProjectDatabase, ProjectId, StorageError};
 use factory_types::current_unix_millis;
-use factory_workflows::{
-    journal::{Journal, Store},
-    run_hold::HeldRunRecord,
-};
+use factory_workflow_runtime::journal::{Journal, Store};
+use factory_workflows::run_hold::HeldRunRecord;
 use rusqlite::{OptionalExtension, params};
 use std::sync::{Arc, Mutex};
 
