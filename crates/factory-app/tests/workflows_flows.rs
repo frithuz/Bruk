@@ -83,6 +83,9 @@ fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
             "itsaplan",
         ))
         .unwrap();
+    let board = settings.sources.settings_mut(&plan.source_id).unwrap();
+    board.add_working_label = false;
+    board.apply_sync_error("Board unavailable");
     settings.intakes = queue.intakes.clone();
     db.save_project_settings(project.id, &settings).unwrap();
     let first = queue.start_issue(&github).unwrap();
@@ -111,6 +114,56 @@ fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
         app.wait_for(&format!("id:wq-unmatched-{key}-13 >> text:{label}"))
             .unwrap();
     }
+    app.wait_for("app · GitHub + It's a Plan").unwrap();
+    app.wait_for("id:wq-header-sync >> text:Sync all").unwrap();
+    app.wait_for("Sync error: It's a Plan · Board unavailable")
+        .unwrap();
+    app.wait_for("GitHub · Bruk automatically queues work only from members and collaborators.")
+        .unwrap();
+    app.wait_for("It's a Plan · Bruk automatically queues work only from trusted authors.")
+        .unwrap();
+    app.press("id:wq-filter-source-github").unwrap();
+    assert!(
+        !app.screen()
+            .shows("It's a Plan · Bruk automatically queues work only from trusted authors.")
+    );
+    app.wait_for("id:wq-count-WorkedOn >> text:1").unwrap();
+    assert!(!app.screen().matches("id:wq-sync-error-banner").unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:wq-card-itsaplan-issue-12")
+            .unwrap()
+    );
+    app.press("id:wq-filter-pull_request").unwrap();
+    app.wait_for("id:wq-count-WorkedOn >> text:0").unwrap();
+    app.wait_for("1 open pull request doesn't match the intake rules")
+        .unwrap();
+    app.wait_for("GitHub · Pull request #12").unwrap();
+    app.wait_for("Bruk will update the pull request").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:wq-unmatched-github-issue-13")
+            .unwrap()
+    );
+    app.press("id:wq-filter-source-itsaplan").unwrap();
+    app.wait_for("No item selected").unwrap();
+    assert!(!app.screen().matches("id:wq-unmatched-toggle").unwrap());
+    app.press("role:button[List]").unwrap();
+    app.press("id:wq-filter-issue").unwrap();
+    app.wait_for("id:wq-list-row-itsaplan-issue-12").unwrap();
+    app.wait_for("id:wq-count-WorkedOn >> text:1").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:wq-list-row-github-issue-12")
+            .unwrap()
+    );
+    app.press("id:wq-filter-clear").unwrap();
+    app.wait_for("id:wq-count-WorkedOn >> text:2").unwrap();
+    app.wait_for("3 open items don't match the intake rules")
+        .unwrap();
+    app.wait_for("id:wq-list-row-github-pull_request-12")
+        .unwrap();
+    app.press("role:button[Board]").unwrap();
     app.press("id:wq-card-github-pull_request-12").unwrap();
     for value in [
         "GitHub · Pull request #12",
@@ -134,6 +187,10 @@ fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
     assert!(!app.screen().shows("Bruk will update the issue"));
     app.press("id:wq-inspector-requeue").unwrap();
     app.wait_for("Re-queued issue MKT-12").unwrap();
+    assert!(
+        !app.screen()
+            .shows("Add label agent-working when the run starts")
+    );
     app.press("role:button[List]").unwrap();
     app.wait_for("id:wq-count-WorkedOn >> text:1").unwrap();
     app.wait_for("id:wq-count-Done >> text:0").unwrap();
@@ -201,6 +258,7 @@ fn work_queue_keeps_a_single_issue_only_source_compact() {
     app.press("id:wq-unmatched-toggle").unwrap();
     app.wait_for("id:wq-unmatched-board-issue-13").unwrap();
     assert!(!app.screen().shows("It's a Plan · Issue"));
+    assert!(!app.screen().matches("id:wq-filters").unwrap());
 }
 
 #[test]
@@ -5776,6 +5834,10 @@ esac
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("id:wq-card-github-issue-41").unwrap();
     app.wait_for("id:wq-card-github-pull_request-42").unwrap();
+    assert!(!app.screen().matches("id:wq-filter-sources").unwrap());
+    app.press("id:wq-filter-pull_request").unwrap();
+    assert!(!app.screen().matches("id:wq-card-github-issue-41").unwrap());
+    app.press("id:wq-filter-kinds").unwrap();
     app.press("id:wq-card-github-pull_request-42").unwrap();
     app.wait_for("Improve pagination").unwrap();
     app.wait_for("id:wq-card-github-issue-41 >> text:GitHub · Issue")

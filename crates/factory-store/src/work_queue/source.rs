@@ -597,7 +597,7 @@ fn apply_listings<'a>(
                         .sources
                         .settings_mut(source_id)?
                         .apply_sync_success(kind, diff.total_open as u32, now);
-                    summaries.push(sync_summary(&list.list, &diff));
+                    summaries.push(sync_summary(kind, &list.list, &diff));
                 }
             }
         }
@@ -619,7 +619,11 @@ fn apply_listings<'a>(
     })
 }
 
-fn sync_summary(list: &IssueList, diff: &factory_github::work_queue::IntakeDiff) -> String {
+fn sync_summary(
+    kind: WorkKind,
+    list: &IssueList,
+    diff: &factory_github::work_queue::IntakeDiff,
+) -> String {
     let partial = if list.complete {
         ""
     } else {
@@ -630,8 +634,13 @@ fn sync_summary(list: &IssueList, diff: &factory_github::work_queue::IntakeDiff)
     } else {
         format!("{} newly queued, ", diff.newly_queued.len())
     };
+    let kind_label = match kind {
+        WorkKind::Issue => "",
+        WorkKind::PullRequest if diff.total_open == 1 => " pull request",
+        WorkKind::PullRequest => " pull requests",
+    };
     format!(
-        "Synced {} — {} open ({} ready, {newly}{} unmatched){partial}",
+        "Synced {} — {} open{kind_label} ({} ready, {newly}{} unmatched){partial}",
         list.source_label, diff.total_open, diff.ready_count, diff.unmatched_count
     )
 }

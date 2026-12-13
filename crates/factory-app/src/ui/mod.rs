@@ -234,6 +234,16 @@ fn header_title_block() -> impl IntoElement {
                     let queue = store::active_work_queue();
                     if queue.project_name.is_empty() {
                         "No project selected".to_owned()
+                    } else if let settings = store::active_project_settings()
+                        && settings.sources.iter().count() > 1
+                    {
+                        let sources = store::issue_sources();
+                        let names = settings
+                            .sources
+                            .iter()
+                            .map(|s| store::issue_source_name(&sources, &s.module_source_id))
+                            .collect::<Vec<_>>();
+                        format!("{} · {}", queue.project_name, names.join(" + "))
                     } else if queue.repo_slug.is_empty() {
                         format!("{} · No issue source connected", queue.project_name)
                     } else {
@@ -472,10 +482,12 @@ fn work_queue_header_controls() -> impl IntoElement {
                 .child(icons::sync_arrows(palette::text_secondary()))
                 .child(
                     text(|| {
-                        if store::work_queue_syncing() {
-                            "Syncing…".to_owned()
-                        } else {
-                            "Sync".to_owned()
+                        let multiple = store::active_project_settings().sources.iter().count() > 1;
+                        match (multiple, store::work_queue_syncing()) {
+                            (true, true) => "Syncing sources…",
+                            (true, false) => "Sync all",
+                            (false, true) => "Syncing…",
+                            (false, false) => "Sync",
                         }
                     })
                     .text_size(px(12.5))
@@ -1215,7 +1227,7 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                             text(move || {
                                 let q = store::work_queue_for_project(id);
                                 let tracker = q.tracker_short_label();
-                                if tracker.is_empty() {
+                                if tracker.is_empty() || q.source_rules.len() > 1 {
                                     q.active_queue_count().to_string()
                                 } else {
                                     format!("{tracker} · {}", q.active_queue_count())

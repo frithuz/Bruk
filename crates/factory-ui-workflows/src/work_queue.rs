@@ -21,7 +21,7 @@ use factory_ui_kit::{
     long_text::{TextInRow, label_value_row},
     palette,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::held_back::{held_back_banner, notice_banner};
 
@@ -37,6 +37,7 @@ const ROW_TITLE_MIN_WIDTH: f32 = 120.0;
 /// Main Work Queue split view (board/list canvas on left, contextual inspector on right).
 pub fn work_queue_view() -> impl IntoElement {
     let workflow_picker_open = signal(false);
+    let filters = signal(QueueFilter::default());
 
     view()
         .flex_1()
@@ -85,11 +86,20 @@ pub fn work_queue_view() -> impl IntoElement {
                     .into_element();
             }
 
-            let queue = store::active_work_queue();
+            let mut queue = store::active_work_queue();
+            let settings = store::active_project_settings();
+            let labels = QueueLabels::new(&settings, &queue);
+            let filter = filters.get().for_project(&settings);
+            let is_unconfigured_empty = queue.items.is_empty()
+                && queue.unmatched_issues.is_empty()
+                && queue.repo_slug.is_empty()
+                && labels.names.len() <= 1;
+
+            // Only narrow the view's copy. Starts, slots and queue positions stay project-wide.
+            queue.items.retain(|item| filter.matches(&item.work_key));
+            queue.unmatched_issues.retain(|item| filter.matches(&item.work_key));
             let view_mode = store::work_queue_view_mode();
-            let selected_issue = store::selected_work_queue_issue()
-                .filter(|key| queue.work_item(key).is_some())
-                .or_else(|| queue.default_selected_issue());
+            let selected_issue = filter.selection(&queue);
             let unmatched_expanded = store::work_queue_unmatched_expanded();
 
             let mut body = view()
@@ -97,19 +107,28 @@ pub fn work_queue_view() -> impl IntoElement {
                 .p(px(18.0))
                 .gap(px(14.0))
                 .child(intake_banner(&queue));
-
-            let settings = store::active_project_settings();
-            let labels = QueueLabels::new(&settings);
-            if let Some(err) = settings
-                .sources.iter().find_map(|s| s.settings.last_error.clone())
-                .filter(|e| !e.trim().is_empty())
-            {
-                body = body.child(sync_error_banner(err));
+            if !is_unconfigured_empty && (labels.names.len() > 1 || labels.kinds.len() > 1 || filter.kind.is_some()) {
+                body = body.child(filter.controls(&labels, filters, workflow_picker_open));
             }
-
-            let is_unconfigured_empty = queue.items.is_empty()
-                && queue.unmatched_issues.is_empty()
-                && queue.repo_slug.is_empty();
+            let errors = settings
+                .sources
+                .iter()
+                .filter(|s| filter.source.as_ref().is_none_or(|id| id == &s.id))
+                .filter_map(|s| {
+                    let error = s.settings.last_error.as_deref()?.trim();
+                    if error.is_empty() {
+                        return None;
+                    }
+                    Some(if labels.names.len() > 1 {
+                        format!("{} · {error}", labels.names[&s.id])
+                    } else {
+                        error.to_owned()
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !errors.is_empty() {
+                body = body.child(sync_error_banner(errors.join("\n")));
+            }
 
             if is_unconfigured_empty {
                 body = body.child(work_queue_empty_card());
@@ -130,7 +149,7 @@ pub fn work_queue_view() -> impl IntoElement {
             body.into_element()
         })))
         .child(when(store::work_queue_inspector_visible, move || {
-            inspector_panel(workflow_picker_open)
+            inspector_panel(workflow_picker_open, filters)
         }))
 }
 
@@ -296,15 +315,147 @@ fn work_queue_empty_card() -> impl IntoElement {
         )
 }
 
+#[derive(Clone, Default, PartialEq)]
+struct QueueFilter {
+    project: String,
+    source: Option<ProjectSourceId>,
+    kind: Option<WorkKind>,
+}
+
+impl QueueFilter {
+    fn for_project(self, settings: &factory_config::ProjectSettings) -> Self {
+        if self.project == settings.project_name
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|id| settings.sources.get(id).is_some())
+        {
+            self
+        } else {
+            Self {
+                project: settings.project_name.clone(),
+                ..Self::default()
+            }
+        }
+    }
+
+    fn matches(&self, key: &WorkKey) -> bool {
+        self.source.as_ref().is_none_or(|id| id == &key.source_id)
+            && self.kind.is_none_or(|kind| kind == key.kind)
+    }
+
+    fn selection(&self, queue: &ProjectWorkQueue) -> Option<WorkKey> {
+        store::selected_work_queue_issue()
+            .filter(|key| self.matches(key) && queue.work_item(key).is_some())
+            .or_else(|| {
+                WorkQueueStage::ALL.iter().find_map(|stage| {
+                    queue
+                        .items
+                        .iter()
+                        .find(|item| item.stage == *stage && self.matches(&item.work_key))
+                        .map(|item| item.work_key.clone())
+                })
+            })
+    }
+
+    fn controls(&self, labels: &QueueLabels, filters: Signal<Self>, picker: Signal<bool>) -> View {
+        let choice = |id: &str, label: &str, active: bool, next: Self| {
+            button()
+                .test_id(&format!("wq-filter-{id}"))
+                .accessibility_label(label.to_owned())
+                .on_press(move || {
+                    picker.set(false);
+                    filters.set(next.clone());
+                })
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(7.0))
+                .bg(if active {
+                    palette::nav_active_bg()
+                } else {
+                    palette::control_bg()
+                })
+                .hover(|s| s.opacity(0.8))
+                .child(
+                    text(label.to_owned())
+                        .text_size(px(12.0))
+                        .text_color(if active {
+                            palette::nav_active_fg()
+                        } else {
+                            palette::text_primary()
+                        }),
+                )
+        };
+        let mut row = view()
+            .test_id("wq-filters")
+            .flex_row()
+            .flex_wrap()
+            .gap(px(6.0));
+        if labels.names.len() > 1 {
+            row = row.child(choice(
+                "sources",
+                "All sources",
+                self.source.is_none(),
+                Self {
+                    source: None,
+                    ..self.clone()
+                },
+            ));
+            for (id, name) in &labels.names {
+                row = row.child(choice(
+                    &format!("source-{}", id.as_str()),
+                    name,
+                    self.source.as_ref() == Some(id),
+                    Self {
+                        source: Some(id.clone()),
+                        ..self.clone()
+                    },
+                ));
+            }
+        }
+        if labels.kinds.len() > 1 {
+            row = row.child(choice(
+                "kinds",
+                "All kinds",
+                self.kind.is_none(),
+                Self {
+                    kind: None,
+                    ..self.clone()
+                },
+            ));
+            for kind in &labels.kinds {
+                let name = match kind {
+                    WorkKind::Issue => "Issues",
+                    WorkKind::PullRequest => "Pull requests",
+                };
+                row = row.child(choice(
+                    kind.as_str(),
+                    name,
+                    self.kind == Some(*kind),
+                    Self {
+                        kind: Some(*kind),
+                        ..self.clone()
+                    },
+                ));
+            }
+        }
+        if self.source.is_some() || self.kind.is_some() {
+            row = row.child(choice("clear", "Clear filters", false, Self::default()));
+        }
+        row
+    }
+}
+
 /// Resolve module names and capabilities once per render, including kinds
 /// that have no work in the current listing.
 struct QueueLabels {
     names: BTreeMap<ProjectSourceId, String>,
+    kinds: BTreeSet<WorkKind>,
     compact: bool,
 }
 
 impl QueueLabels {
-    fn new(settings: &factory_config::ProjectSettings) -> Self {
+    fn new(settings: &factory_config::ProjectSettings, queue: &ProjectWorkQueue) -> Self {
         let sources = store::issue_sources();
         let names: BTreeMap<_, _> = settings
             .sources
@@ -316,14 +467,25 @@ impl QueueLabels {
                 )
             })
             .collect();
-        let compact = names.len() == 1
-            && settings.sources.first().is_some_and(|source| {
-                sources.iter().any(|info| {
-                    info.descriptor.id.as_str() == source.module_source_id
-                        && info.descriptor.work_kinds.len() == 1
-                })
-            });
-        Self { names, compact }
+        let kinds: BTreeSet<_> = settings
+            .sources
+            .iter()
+            .filter_map(|source| {
+                sources
+                    .iter()
+                    .find(|info| info.descriptor.id.as_str() == source.module_source_id)
+            })
+            .flat_map(|info| info.descriptor.work_kinds.iter().copied())
+            .chain(settings.intakes.iter().map(|row| row.kind))
+            .chain(queue.items.iter().map(|item| item.work_key.kind))
+            .chain(queue.unmatched_issues.iter().map(|item| item.work_key.kind))
+            .collect();
+        let compact = names.len() == 1 && kinds.len() == 1;
+        Self {
+            names,
+            kinds,
+            compact,
+        }
     }
 
     fn name<'a>(&'a self, key: &'a WorkKey) -> &'a str {
@@ -494,7 +656,7 @@ fn lane_container(
                 .border_color(palette::border_color())
                 .bg(palette::card_bg())
                 .child(
-                    text("No issues in this column")
+                    text("No work in this column")
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
@@ -850,7 +1012,7 @@ fn list_view(
         if items.is_empty() {
             group = group.child(
                 view().px(px(14.0)).py(px(12.0)).child(
-                    text("No issues in this stage")
+                    text("No work in this stage")
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
@@ -1030,7 +1192,17 @@ fn unmatched_issues_footer(
     expanded: bool,
 ) -> impl IntoElement {
     let count = queue.unmatched_issues.len();
-    let disclosure_label = if count == 1 {
+    let disclosure_label = if queue
+        .unmatched_issues
+        .iter()
+        .any(|item| item.work_key.kind == WorkKind::PullRequest)
+    {
+        if count == 1 {
+            "1 open pull request doesn't match the intake rules".to_owned()
+        } else {
+            format!("{count} open items don't match the intake rules")
+        }
+    } else if count == 1 {
         "1 open issue doesn't match the intake rules".to_owned()
     } else {
         format!("{count} open issues don't match the intake rules")
@@ -1059,6 +1231,24 @@ fn unmatched_issues_footer(
     );
 
     if expanded && !queue.unmatched_issues.is_empty() {
+        for (id, rules) in &queue.source_rules {
+            if rules.trusted_authors_only
+                && queue
+                    .unmatched_issues
+                    .iter()
+                    .any(|item| &item.work_key.source_id == id)
+                && let Some(name) = labels.names.get(id)
+            {
+                section = section.child(
+                    text(format!(
+                        "{name} · Bruk automatically queues work only from {}.",
+                        rules.trusted_authors
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted()),
+                );
+            }
+        }
         let mut card = view()
             .rounded(px(10.0))
             .border_1()
@@ -1176,7 +1366,10 @@ fn unmatched_issue_row(
 
 // --- Right Inspector Panel --------------------------------------------------------------
 
-fn inspector_panel(workflow_picker_open: Signal<bool>) -> impl IntoElement {
+fn inspector_panel(
+    workflow_picker_open: Signal<bool>,
+    filters: Signal<QueueFilter>,
+) -> impl IntoElement {
     view()
         .test_id("wq-inspector-panel")
         .w(px(INSPECTOR_WIDTH))
@@ -1186,9 +1379,10 @@ fn inspector_panel(workflow_picker_open: Signal<bool>) -> impl IntoElement {
         .bg(palette::card_bg())
         .child(scroll().flex_1().child(dynamic(move || {
             let queue = store::active_work_queue();
-            let selected_issue = store::selected_work_queue_issue()
-                .filter(|key| queue.work_item(key).is_some())
-                .or_else(|| queue.default_selected_issue());
+            let selected_issue = filters
+                .get()
+                .for_project(&store::active_project_settings())
+                .selection(&queue);
             let picker_open = workflow_picker_open.get();
 
             let Some(item) = selected_issue.as_ref().and_then(|key| queue.work_item(key)) else {
@@ -1196,13 +1390,13 @@ fn inspector_panel(workflow_picker_open: Signal<bool>) -> impl IntoElement {
                     .p(px(18.0))
                     .gap(px(6.0))
                     .child(
-                        text("No issue selected")
+                        text("No item selected")
                             .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_primary()),
                     )
                     .child(
-                        text("Select an issue card from the board to inspect its intake rule and actions.")
+                        text("Select an item to inspect its intake rule and actions.")
                             .text_size(px(12.0))
                             .text_color(palette::text_muted()),
                     )
@@ -1221,7 +1415,7 @@ fn inspector_content(
 ) -> impl IntoElement {
     let issue_url = item.issue_url.clone();
     let settings = store::active_project_settings();
-    let labels = QueueLabels::new(&settings);
+    let labels = QueueLabels::new(&settings, queue);
     let tracker_short = labels.name(&item.work_key);
     let tracker_open_label = format!("Open on {tracker_short}");
     // repo_slug belongs to the most recent listing, which may be another source.
@@ -1440,32 +1634,30 @@ fn inspector_content(
         return panel;
     }
 
-    // "Bruk will update the issue" bulleted list
-    let mut updates = view()
-        .pt(px(6.0))
-        .gap(px(6.0))
-        .child(
-            text(match item.work_key.kind {
-                WorkKind::Issue => "Bruk will update the issue",
-                WorkKind::PullRequest => "Bruk will update the pull request",
-            })
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette::text_secondary()),
-        )
-        .child(bullet_item("Add label agent-working when the run starts"))
-        .child(bullet_item(
-            "Comment with a link to the run and the final summary",
-        ));
-    // Only a GitHub Issues source's issues can be closed by a pull request.
-    if item.work_key.kind == WorkKind::Issue
-        && settings
-            .sources
-            .get(&item.work_key.source_id)
-            .is_some_and(|s| s.module_source_id == factory_types::GITHUB_ISSUE_SOURCE)
-    {
+    let Some(source) = settings.sources.get(&item.work_key.source_id) else {
+        return panel;
+    };
+    let link = settings.link_pr_closes_issue
+        && item.work_key.kind == WorkKind::Issue
+        && source.module_source_id == factory_types::GITHUB_ISSUE_SOURCE;
+    if !source.settings.add_working_label && !link {
+        return panel;
+    }
+    let mut updates = view().pt(px(6.0)).gap(px(6.0)).child(
+        text(match item.work_key.kind {
+            WorkKind::Issue => "Bruk will update the issue",
+            WorkKind::PullRequest => "Bruk will update the pull request",
+        })
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette::text_secondary()),
+    );
+    if source.settings.add_working_label {
+        updates = updates.child(bullet_item("Add label agent-working when the run starts"));
+    }
+    if link {
         updates = updates.child(bullet_item(&format!(
-            "Link the pull request; {tracker_short} closes the issue on merge"
+            "Link the pull request so {tracker_short} closes the issue on merge"
         )));
     }
 
