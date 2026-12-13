@@ -144,7 +144,21 @@ fn run_shell_step(
     {
         command = command.env("PATH", path);
     }
-    let command = command.envs(&shell_env).envs(&step_env);
+    // A project checkout can itself be a linked worktree. Only the runner knows whether
+    // this is the run's own checkout. Neither project nor step variables can assert that.
+    let run_branch = if env.is_isolated_worktree
+        && env.working_dir == env.request.runtime_root().join(crate::RUN_WORKTREE_DIR)
+        && !env.working_dir.is_symlink()
+        && env.working_dir.join(".git").is_file()
+    {
+        env.branch_name
+    } else {
+        ""
+    };
+    let command = command
+        .envs(&shell_env)
+        .envs(&step_env)
+        .env("BRUK_RUN_BRANCH", run_branch);
     #[cfg(test)]
     let command = match env.request.test_hooks.shell_drain_timeout {
         Some(drain_timeout) => command.drain_timeout(drain_timeout),

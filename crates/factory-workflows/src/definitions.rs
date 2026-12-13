@@ -4942,14 +4942,17 @@ mod tests {
     fn the_builtin_fix_issue_workflow_titles_its_pull_request_with_the_runs_title() {
         let catalog = BrukCatalog::builtin_only();
         let workflow = catalog.resolve_workflow("fix-issue").unwrap();
-        let open_pr_title = workflow
-            .nodes
-            .iter()
-            .find_map(|node| match node {
-                WorkflowNodeDef::OpenPullRequest(step) => Some(step.title.clone()),
-                _ => None,
-            })
-            .unwrap();
+        let composite = catalog.resolve_composite("review-and-open-pr").unwrap();
+        let Some(WorkflowNodeDef::ShellCommand(open_pr)) = workflow.nodes.last() else {
+            panic!("Fix issue ends with a shell step");
+        };
+        let Some(WorkflowNodeDef::ShellCommand(review_pr)) = composite.nodes.last() else {
+            panic!("Review and open PR ends with a shell step");
+        };
+        assert_eq!(open_pr.command, review_pr.command);
+        assert!(!open_pr.command.contains("{{"));
+        assert_eq!(review_pr.env["PR_TITLE"], "{{ inputs.summary }}");
+        assert_eq!(composite.outputs["pr_url"], "{{ steps.open_pr.stdout }}");
 
         // The run's inputs, as the runner renders them.
         let run = TemplateContext {
@@ -4966,7 +4969,10 @@ mod tests {
             ..TemplateContext::default()
         };
 
-        assert_eq!(run.render(&open_pr_title), "Issue #7: App crashes on start");
+        assert_eq!(
+            run.render(&open_pr.env["PR_TITLE"]),
+            "Issue #7: App crashes on start"
+        );
     }
 
     #[test]

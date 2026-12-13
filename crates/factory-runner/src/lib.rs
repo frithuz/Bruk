@@ -1517,6 +1517,17 @@ pub fn spawn_workflow_run(
     (control, rx)
 }
 
+impl WorkflowRunRequest {
+    fn runtime_root(&self) -> PathBuf {
+        self.runtime_root.clone().unwrap_or_else(|| {
+            default_step_runtime_dir(&self.run_id, 0)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir)
+        })
+    }
+}
+
 /// Executes a workflow synchronously on the calling thread, streaming [`RunnerEvent`]s to `tx`.
 pub fn execute_workflow_blocking(
     request: WorkflowRunRequest,
@@ -1524,12 +1535,7 @@ pub fn execute_workflow_blocking(
     tx: mpsc::Sender<RunnerEvent>,
 ) -> RunOutcomeSummary {
     let started_at = Instant::now();
-    let runtime_root = request.runtime_root.clone().unwrap_or_else(|| {
-        default_step_runtime_dir(&request.run_id, 0)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir)
-    });
+    let runtime_root = request.runtime_root();
     let _ = fs::create_dir_all(&runtime_root);
     // The workflow's graph, compiled once: what the run plans to run, and whether it can.
     let graph = WorkflowGraph::compile(&request.workflow, &request.catalog);
