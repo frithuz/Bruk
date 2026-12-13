@@ -18,6 +18,8 @@ pub struct Lane {
     /// One writable operation anywhere in the lane requires isolation for
     /// the entire visit, even when its first operation is read-only.
     pub writes: bool,
+    /// Distinct for a fresh entry, stable across restoration of the visit.
+    pub visit: String,
 }
 
 impl Execution {
@@ -102,7 +104,13 @@ impl Execution {
                         break;
                     }
                 }
+                let visit = self
+                    .frame(&prefix)
+                    .and_then(|run| run.parallel_visit(&owner.state))
+                    .ok_or("Missing parallel entry snapshot")?;
+                let frame_id = frame.map_or("root", |child| child.invocation.id.attempt.as_str());
                 stack.push(Lane {
+                    visit: format!("{frame_id}/{visit}"),
                     block,
                     id: name.clone(),
                     writes,
@@ -115,6 +123,26 @@ impl Execution {
         }
         stack.reverse();
         Ok(stack)
+    }
+
+    /// Validate a block relative to the requesting frame and return the
+    /// declaration order of its region keys.
+    pub fn workspace_members(&self, id: &WorkId, name: &str) -> Result<Vec<String>, String> {
+        let doc = self.frame_document(&self.owner(id)?)?;
+        let path = name.parse::<NodePath>().map_err(|e| e.to_string())?;
+        let owner = sites(doc.machine())
+            .into_iter()
+            .find(|site| {
+                site.kind == Kind::State && site.state == path && site.value["type"] == "parallel"
+            })
+            .ok_or_else(|| format!("Unknown parallel state {name}"))?;
+        Ok(owner.value["states"]
+            .as_object()
+            .ok_or("Missing parallel regions")?
+            .iter()
+            .filter(|(_, lane)| lane["type"] != "history")
+            .map(|(id, _)| id.clone())
+            .collect())
     }
 
     /// Resolve a workspace reference relative to this invocation's machine.

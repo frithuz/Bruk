@@ -465,6 +465,10 @@ impl Run {
         self.actor.now()
     }
 
+    pub(crate) fn parallel_visit(&self, path: &NodePath) -> Option<u64> {
+        self.actor.context()?[format!("begin/{path}")]["visit"].as_u64()
+    }
+
     pub fn active_states(&self) -> Vec<&str> {
         self.actor.configuration()
     }

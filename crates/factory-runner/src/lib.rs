@@ -60,6 +60,7 @@ use factory_workflows::{
 #[cfg(test)]
 mod agent_module_tests;
 pub mod chart;
+pub(crate) mod chart_lanes;
 mod git;
 mod lanes;
 #[cfg(test)]

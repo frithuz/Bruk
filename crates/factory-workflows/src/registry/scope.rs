@@ -134,7 +134,8 @@ pub(super) fn instrument(sites: &[Site<'_>], chart: &mut Value, bindings: &mut B
                 bindings.expr(&site.pointer, move |raw, event, _| {
                     let mut base = scope.read(raw, event);
                     base.as_object_mut().unwrap().remove("event");
-                    Ok(json!({"context":{(key.clone()):{"base":base,"revision":revision(raw)}}}))
+                    let visit=raw[&key]["visit"].as_u64().unwrap_or(0).checked_add(1).ok_or("Parallel visit overflow")?;
+                    Ok(json!({"context":{(key.clone()):{"base":base,"revision":revision(raw),"visit":visit}}}))
                 });
             }
             Kind::Invoke => {
