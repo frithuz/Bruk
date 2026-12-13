@@ -342,6 +342,19 @@ pub fn toggle_project_intake(id: factory_types::IntakeId) {
     });
 }
 
+/// Reordering changes priority only, so existing workflow assignments need no validation.
+pub fn move_project_intake(id: factory_types::IntakeId, position: usize) {
+    edit_project_routing("move intake", |_, settings, queue| {
+        let previous = settings.intakes.clone();
+        settings
+            .intakes
+            .move_to(id, position)
+            .map_err(|err| err.to_string())?;
+        queue.reconcile_intakes(&previous, &settings.intakes);
+        Ok(())
+    });
+}
+
 /// Save the entire ordered list only if all assigned workflows accept their intake's work.
 pub fn save_project_intakes(intakes: factory_types::ProjectIntakes) -> bool {
     edit_project_routing("save intakes", |core, settings, queue| {

@@ -911,11 +911,12 @@ fn intakes_section() -> impl IntoElement {
                 .bg(palette::card_bg())
                 .overflow_hidden();
 
+            let order = IntakeOrder::new(settings.intakes.iter().len());
             for (idx, rule) in settings.intakes.iter().enumerate() {
                 if idx > 0 {
                     table = table.child(card_divider());
                 }
-                table = table.child(intake_rule_row(idx + 1, rule, settings.sources.get(&rule.source_id)));
+                table = table.child(intake_rule_row(order, idx, rule, settings.sources.get(&rule.source_id)));
             }
             view().gap(px(8.0)).child(table).child(
                 text("Turning off or removing the last enabled intake for a source and kind stops discovery and clears its waiting and unmatched work. Active runs and run history stay intact.")
@@ -1266,8 +1267,101 @@ fn negate_toggle_button(
     })
 }
 
+#[derive(Clone, Copy)]
+struct IntakeOrder {
+    count: usize,
+    bounds: Stored<Vec<Bounds<Points>>>,
+    drag: Signal<Option<(usize, usize)>>,
+}
+
+impl IntakeOrder {
+    fn new(count: usize) -> Self {
+        let drag = signal(None);
+        effect(move || {
+            if drag.get().is_some() {
+                on_key_with("escape", KeyOptions::default(), move |_| drag.set(None));
+            }
+        });
+        Self {
+            count,
+            bounds: stored(vec![Bounds::default(); count]),
+            drag,
+        }
+    }
+
+    // The grip starts at the top of the row. Use each row's actual height, including warnings.
+    fn destination(self, index: usize, event: &ResponderEvent) -> usize {
+        self.bounds.with(|rows| {
+            let y = rows[index].origin.y + event.location.y;
+            rows.iter()
+                .position(|row| y < row.origin.y + row.size.height)
+                .unwrap_or(self.count - 1)
+        })
+    }
+
+    fn grip(self, index: usize, id: factory_types::IntakeId) -> impl IntoElement {
+        view()
+            .test_id(&format!("ps-intake-drag-{id}"))
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .w(px(28.0))
+            .h(px(52.0))
+            .items_center()
+            .justify_center()
+            .cursor(Cursor::Grab)
+            .claim_touches(TouchClaim::on_start())
+            .keep_touches(true)
+            .on_responder_grant(move |_: &ResponderEvent| self.drag.set(Some((index, index))))
+            .on_responder_move(move |e: &ResponderEvent| {
+                if self.drag.get_untracked().is_some() {
+                    self.drag.set(Some((index, self.destination(index, e))));
+                }
+            })
+            .on_responder_release(move |e: &ResponderEvent| {
+                if self.drag.get_untracked().is_some() {
+                    self.drag.set(None);
+                    let to = self.destination(index, e);
+                    if to != index {
+                        store::move_project_intake(id, to);
+                    }
+                }
+            })
+            .on_responder_terminate(move |_: &ResponderEvent| self.drag.set(None))
+            .child(
+                text("⠿")
+                    .pointer_events(PointerEvents::None)
+                    .text_color(palette::text_muted()),
+            )
+    }
+
+    fn controls(self, index: usize, row: &ProjectIntake) -> impl IntoElement {
+        let id = row.id;
+        let step = |direction, arrow, to: usize| {
+            button()
+                .test_id(&format!("ps-intake-{direction}-{id}"))
+                .accessibility_label(format!("Move intake {} {direction}", row.name))
+                .disabled(to == index)
+                .on_press(move || store::move_project_intake(id, to))
+                .w(px(24.0))
+                .h(px(21.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .focus_visible(|s| s.bg(palette::subtle_surface_bg()))
+                .opacity(if to == index { 0.3 } else { 1.0 })
+                .child(text(arrow).text_size(px(13.0)))
+        };
+        view()
+            .child(step("up", "↑", index.saturating_sub(1)))
+            .child(step("down", "↓", (index + 1).min(self.count - 1)))
+    }
+}
+
 fn intake_rule_row(
-    order: usize,
+    order: IntakeOrder,
+    index: usize,
     rule: &ProjectIntake,
     source: Option<&factory_config::ProjectSource>,
 ) -> impl IntoElement {
@@ -1359,10 +1453,11 @@ fn intake_rule_row(
         .flex_row()
         .items_center()
         .px(px(16.0))
-        .py(px(11.0))
+        .pl(px(28.0))
+        .py(px(7.0))
         .gap(px(10.0))
         .child(
-            text(order.to_string())
+            text((index + 1).to_string())
                 .text_size(px(13.0))
                 .tabular_nums()
                 .text_color(palette::text_muted()),
@@ -1376,6 +1471,7 @@ fn intake_rule_row(
                 .items_center()
                 .gap(px(10.0))
                 .child(summary)
+                .child(order.controls(index, rule))
                 .child(macos_switch(
                     Some(format!("ps-intake-switch-{rule_id}")),
                     format!(
@@ -1409,7 +1505,16 @@ fn intake_rule_row(
                         )
                 }),
         );
-    let mut block = view().test_id(&format!("ps-intake-{rule_id}")).child(row);
+    let mut block = view()
+        .test_id(&format!("ps-intake-{rule_id}"))
+        .on_layout(move |bounds: &Bounds<Points>| order.bounds.with(|rows| rows[index] = *bounds))
+        .style_with(move |s| match order.drag.get() {
+            Some((from, _)) if index == from => s.opacity(0.45),
+            Some((_, to)) if index == to => s.bg(palette::subtle_surface_bg()),
+            _ => s,
+        })
+        .child(row)
+        .child(order.grip(index, rule_id));
     if let Some(reason) = unavailable {
         block = block.child(
             view().px(px(16.0)).pb(px(10.0)).child(

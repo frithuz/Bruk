@@ -1018,6 +1018,117 @@ fn missing_intake_source_does_not_resolve_a_module_with_the_same_id() {
 }
 
 #[test]
+fn intake_order_by_drag_and_keyboard_survives_restart_and_changes_the_first_match() {
+    use factory_github::ProjectWorkQueue;
+    use factory_module_api::issues::{Issue, IssueList};
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let source = ProjectSourceId::new("github");
+    let key = WorkKey::new(source.clone(), WorkKind::Issue, 1);
+    let rows = ["Alpha", "Beta", "Gamma"]
+        .map(|name| ProjectIntake::new(name, source.clone(), WorkKind::Issue));
+    let mut app = project_settings_at_1100(
+        &temp,
+        "priority",
+        "ps-tab-issues-intake",
+        |db, id, settings| {
+            let mut queue = ProjectWorkQueue::empty("priority");
+            for row in &rows {
+                queue.intakes.add(row.clone()).unwrap();
+            }
+            settings.intakes = queue.intakes.clone();
+            queue.apply_issue_list(
+                &source,
+                WorkKind::Issue,
+                "Tracker",
+                &IssueList::new(
+                    "repo",
+                    vec![Issue::new(1, "Work", "").with_author_trusted(true)],
+                ),
+            );
+            db.save_project_work_queue(id, &queue).unwrap();
+        },
+    );
+    let check = |app: &App, order: [usize; 3]| {
+        let db = factory_core::ProjectDatabase::open(&path).unwrap();
+        let project = db.list_projects().unwrap()[0].id;
+        let settings = db.load_project_settings(project).unwrap().unwrap();
+        let queue = db.load_project_work_queue(project).unwrap().unwrap();
+        assert_eq!(
+            settings
+                .intakes
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            order.map(|index| rows[index].id)
+        );
+        assert_eq!(
+            queue.work_item(&key).unwrap().intake_id,
+            Some(rows[order[0]].id)
+        );
+        for (index, row) in order.iter().enumerate() {
+            let id = rows[*row].id;
+            assert!(
+                app.screen()
+                    .matches(&format!("id:ps-intake-{id} >> text:{}", index + 1))
+                    .unwrap()
+            );
+            assert_eq!(
+                app.screen()
+                    .enabled(&format!("id:ps-intake-up-{id}"))
+                    .unwrap(),
+                index > 0
+            );
+            assert_eq!(
+                app.screen()
+                    .enabled(&format!("id:ps-intake-down-{id}"))
+                    .unwrap(),
+                index < 2
+            );
+        }
+    };
+    let grip = |i: usize| format!("id:ps-intake-drag-{}", rows[i].id);
+    check(&app, [0, 1, 2]);
+    let drag = |app: &mut App, from, to| {
+        let y = layout_bounds(app, &grip(to)).center().y.0;
+        app.drag(&grip(from), drag_to_y(app, &grip(from), y))
+            .unwrap();
+    };
+    let last = layout_bounds(&app, &grip(2)).center().y.0;
+    app.drag_and_hold(&grip(0), drag_to_y(&app, &grip(0), last))
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.drop_held().unwrap();
+    check(&app, [0, 1, 2]);
+
+    drag(&mut app, 0, 2);
+    check(&app, [1, 2, 0]);
+    drag(&mut app, 2, 1);
+    check(&app, [2, 1, 0]);
+    // Tab to the button using its visible focus cue, without depending on prior tab stops.
+    let down = format!("id:ps-intake-down-{}", rows[2].id);
+    let unfocused = app.screen().view_style(&down).unwrap();
+    for _ in 0..100 {
+        app.press_key("tab").unwrap();
+        if app.screen().view_style(&down).unwrap() != unfocused {
+            break;
+        }
+    }
+    assert_ne!(app.screen().view_style(&down).unwrap(), unfocused);
+    app.press_key("space").unwrap();
+    check(&app, [1, 2, 0]);
+    drop(app);
+    let mut app = start_with_db(path.clone());
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("priority · Issues & intake").unwrap();
+    check(&app, [1, 2, 0]);
+    app.press("role:button[Move intake Gamma up]").unwrap();
+    check(&app, [2, 1, 0]);
+}
+
+#[test]
 fn turning_off_the_last_intake_only_clears_waiting_work_for_its_source_and_kind() {
     use factory_github::ProjectWorkQueue;
     use factory_module_api::issues::{Issue, IssueFilterClause, IssueList, PullRequest};
