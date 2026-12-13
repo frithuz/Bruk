@@ -448,7 +448,9 @@ impl Driver<'_> {
         }
         // A listener can resume a hold as soon as it receives RunFinished.
         // Finish both persistence and cleanup before releasing the lease.
-        drop(lease);
+        lease
+            .unlock()
+            .map_err(|_| "Cannot release workflow lease")?;
         let _ = self.live.send(end);
         Ok(())
     }
