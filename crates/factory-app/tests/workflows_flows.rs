@@ -3552,6 +3552,147 @@ mod its_a_plan {
             .any(|text| text.trim().starts_with(start))
     }
 
+    #[test]
+    fn mixed_intakes_keep_edits_order_switches_and_source_settings_across_restarts() {
+        let plan = Arc::new(FakePlan::default());
+        let _modules = use_modules(modules(&plan));
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("factory.db");
+        let repo = temp.path().join("web");
+        std::fs::create_dir(&repo).unwrap();
+        let db = ProjectDatabase::open(&path).unwrap();
+        let project = db.register_project("web", &repo, "main", "").unwrap();
+        db.save_project_settings(
+            project.id,
+            &factory_core::ProjectSettings::empty("web", &repo.display().to_string(), "main"),
+        )
+        .unwrap();
+        let saved = || db.load_project_settings(project.id).unwrap().unwrap();
+        let secrets = Arc::new(factory_core::secrets::MemoryStore::new());
+        let start = || start_with_db_and_secret_store(path.clone(), secrets.clone());
+        let open = |app: &mut App| {
+            app.press_key("mod+shift+,").unwrap();
+            app.wait_for("web · Issues & intake").unwrap();
+        };
+        let mut app = start();
+        app.press_key("mod+,").unwrap();
+        app.press("id:prefs-tab-secrets").unwrap();
+        app.wait_for("id:prefs-secrets-store-status").unwrap();
+        let key = add_app_secret(&mut app, &path, "WEB_PLAN_KEY", PROJECT_KEY);
+        app.press_window_close("preferences").unwrap();
+        open(&mut app);
+        app.press("id:ps-source-edit-github").unwrap();
+        app.wait_for("id:ps-source-setting-repository").unwrap();
+        app.type_text("id:ps-source-setting-repository", "acme/web")
+            .unwrap();
+        app.press("id:ps-source-setting-repository-save").unwrap();
+        app.press("id:ps-trusted-authors-checkbox").unwrap();
+        app.press("id:ps-source-add-itsaplan").unwrap();
+        app.wait_for("id:ps-source-setting-server").unwrap();
+        app.type_text("id:ps-source-setting-server", SERVER)
+            .unwrap();
+        app.press("id:ps-source-setting-server-save").unwrap();
+        app.press("id:ps-source-setting-api_key").unwrap();
+        app.press(&format!("id:ps-source-setting-api_key-option-{key}"))
+            .unwrap();
+        app.wait_until_idle().unwrap();
+        app.press("id:ps-source-setting-project").unwrap();
+        app.press("id:ps-source-setting-project-option-acme.MKT")
+            .unwrap();
+        app.wait_for("Marketing · acme.MKT").unwrap();
+        app.press("id:ps-update-working-label").unwrap();
+
+        let name = |app: &mut App, value| {
+            app.clear("id:ps-intake-name").unwrap();
+            app.type_text("id:ps-intake-name", value).unwrap();
+        };
+        app.press("id:ps-add-rule-btn").unwrap();
+        name(&mut app, "Marketing");
+        app.press("id:ps-rule-save").unwrap();
+        app.wait_for("It's a Plan · Issues").unwrap();
+        app.press("id:ps-add-rule-btn").unwrap();
+        app.press("id:ps-intake-source").unwrap();
+        app.press("role:option[GitHub · acme/web]").unwrap();
+        app.press("id:ps-intake-kind").unwrap();
+        app.press("role:option[Pull requests]").unwrap();
+        name(&mut app, "Review");
+        app.press("id:ps-new-rule-qualifier").unwrap();
+        app.press("role:option[Base branch]").unwrap();
+        app.type_text("id:ps-new-rule-label", "main").unwrap();
+        app.press("id:ps-rule-save").unwrap();
+        app.wait_for("GitHub · Pull requests").unwrap();
+        let before = saved();
+        let [issues, prs] = before.intakes.iter().collect::<Vec<_>>()[..] else {
+            panic!("expected two intakes")
+        };
+        app.press("role:button[Edit intake Marketing]").unwrap();
+        name(&mut app, "Launch");
+        app.type_text("id:ps-new-rule-label", "ready").unwrap();
+        app.press("id:ps-rule-save").unwrap();
+        app.press("role:button[Move intake Review up]").unwrap();
+        app.press("role:button[Turn off intake Launch]").unwrap();
+        drop(app);
+
+        let check_sources = |app: &mut App| {
+            app.press("id:ps-source-edit-github").unwrap();
+            app.wait_for("id:ps-source-setting-repository").unwrap();
+            assert_eq!(
+                app.screen()
+                    .input_text("id:ps-source-setting-repository")
+                    .unwrap(),
+                Some("acme/web")
+            );
+            app.press("id:ps-source-edit-itsaplan").unwrap();
+            app.wait_for("Marketing · acme.MKT").unwrap();
+            assert_eq!(
+                app.screen()
+                    .input_text("id:ps-source-setting-server")
+                    .unwrap(),
+                Some(SERVER)
+            );
+            let settings = saved();
+            let github = &settings.sources.by_module("github").unwrap().settings;
+            let board = &settings.sources.by_module("itsaplan").unwrap().settings;
+            assert!(!github.trusted_authors_only && github.add_working_label);
+            assert!(board.trusted_authors_only && !board.add_working_label);
+        };
+        let mut app = start();
+        open(&mut app);
+        app.wait_for("role:button[Turn on intake Launch]").unwrap();
+        app.wait_for("role:button[Turn off intake Review]").unwrap();
+        for (id, position, source) in [
+            (prs.id, 1, "GitHub · Pull requests"),
+            (issues.id, 2, "It's a Plan · Issues"),
+        ] {
+            for text in [position.to_string().as_str(), source] {
+                app.wait_for(&format!("id:ps-intake-{id} >> text:{text}"))
+                    .unwrap();
+            }
+        }
+        let mut launch = issues.clone();
+        launch.name = "Launch".into();
+        launch.filters = vec![IssueFilterClause::label("ready")];
+        launch.enabled = false;
+        assert_eq!(prs.filters, [IssueFilterClause::raw("base", "main", false)]);
+        assert_eq!(saved().intakes.iter().collect::<Vec<_>>(), [prs, &launch]);
+        check_sources(&mut app);
+        app.press("role:button[Edit intake Launch]").unwrap();
+        app.press("id:ps-intake-delete").unwrap();
+        app.press("id:ps-intake-delete-confirm").unwrap();
+        drop(app);
+
+        let mut app = start();
+        open(&mut app);
+        app.wait_for("role:button[Turn off intake Review]").unwrap();
+        assert!(
+            !app.screen()
+                .matches(&format!("id:ps-intake-{}", issues.id))
+                .unwrap()
+        );
+        assert_eq!(saved().intakes.iter().collect::<Vec<_>>(), [prs]);
+        check_sources(&mut app);
+    }
+
     /// It's a Plan sits beside GitHub under Issues & intake, its pane under Settings ›
     /// Modules. A project that picks it is told to set the server and key before its project,
     /// then, once the pane has a server and key, says at once that it uses them, lists the
