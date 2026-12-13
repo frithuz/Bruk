@@ -159,6 +159,14 @@ pub fn is_ad_hoc_number(number: u32) -> bool {
 }
 
 impl WorkQueueItem {
+    fn return_to_ready(&mut self) {
+        self.stage = WorkQueueStage::ReadyForAgents;
+        self.run_number = None;
+        self.run_routing = None;
+        self.run_outcome = None;
+        self.agent_provider = None;
+    }
+
     /// A project can count a tracker state as complete even without a completion date.
     pub fn completed_in_tracker(&self) -> bool {
         self.stage == WorkQueueStage::Done
@@ -355,6 +363,15 @@ struct Assignment {
 }
 
 impl Assignment {
+    fn from_intake(row: &ProjectIntake) -> Self {
+        let workflow = row.assigned_workflow().unwrap_or("Unassigned");
+        Self {
+            id: Some(row.id),
+            workflow: workflow.into(),
+            description: format!("{} → {workflow}", row.name),
+        }
+    }
+
     fn manual() -> Self {
         Self {
             id: None,
@@ -1195,19 +1212,46 @@ impl ProjectWorkQueue {
             |_| true,
             |id, _| matches.contains(id, issue.number),
         )?;
-        let (id, workflow) = match route {
-            IntakeRoute::Assigned {
-                intake_id,
-                workflow_name,
-            } => (intake_id, workflow_name),
-            IntakeRoute::Unassigned { intake_id } => (intake_id, "Unassigned"),
+        let id = match route {
+            IntakeRoute::Assigned { intake_id, .. } | IntakeRoute::Unassigned { intake_id } => {
+                intake_id
+            }
         };
-        let winner = self.intakes.get(id)?;
-        Some(Assignment {
-            id: Some(id),
-            workflow: workflow.into(),
-            description: format!("{} → {workflow}", winner.name),
-        })
+        self.intakes.get(id).map(Assignment::from_intake)
+    }
+
+    /// Compare the latest verified open winner with the run's baseline, not
+    /// the preceding poll. A temporary non-match must not replay the same intake.
+    fn hand_off_open_work(&mut self, index: usize) -> bool {
+        let item = &self.items[index];
+        let key = &item.work_key;
+        let (Some(routing), Some(OpenIntake::Verified(Some(id)))) =
+            (item.run_routing, self.open_intakes.get(key))
+        else {
+            return false;
+        };
+        if item.stage != WorkQueueStage::WorkedOn
+            || !matches!(
+                item.run_outcome,
+                Some(QueueRunOutcome::Succeeded | QueueRunOutcome::Failed)
+            )
+            || routing.observed_intake_id == Some(*id)
+            || routing.intake_id == Some(*id)
+            || !self.verified_work.contains(key)
+            || self
+                .snapshot(key)
+                .is_none_or(|issue| self.author_failure(key, issue).is_some())
+        {
+            return false;
+        }
+        let Some(row) = self.intakes.get(*id) else {
+            return false;
+        };
+        self.manually_queued_work.remove(key);
+        let item = &mut self.items[index];
+        Assignment::from_intake(row).apply(item);
+        item.return_to_ready();
+        true
     }
 
     fn pick_primary_badge(&self, issue: &Issue, assignment: Option<&Assignment>) -> String {
@@ -1349,7 +1393,7 @@ impl ProjectWorkQueue {
 
     /// Apply returned issues, showing tracker completions in Done.
     ///
-    /// Preserves active and worked-on items,
+    /// Preserves active items, worked-on items without a new winner,
     /// manual workflow overrides, and explicitly skipped work while reconciling
     /// `ReadyForAgents` and `unmatched_issues` against the ordered intakes.
     pub fn apply_issues(&mut self, source_label: &str, issues: &[Issue]) -> IntakeDiff {
@@ -1474,6 +1518,10 @@ impl ProjectWorkQueue {
                 self.items[existing_idx].issue_url = issue.url.clone();
                 self.items[existing_idx].label = primary_badge.clone();
 
+                if stage == WorkQueueStage::WorkedOn && self.hand_off_open_work(existing_idx) {
+                    newly_queued.push(work_key);
+                    continue;
+                }
                 if stage != WorkQueueStage::ReadyForAgents || is_manual {
                     continue;
                 }
@@ -1940,16 +1988,19 @@ impl ProjectWorkQueue {
         run_number: u32,
         outcome: QueueRunOutcome,
     ) -> bool {
-        let Some(item) = self.work_item_mut(key) else {
+        let Some(index) = self.items.iter().position(|item| item.work_key == *key) else {
             return false;
         };
+        let item = &mut self.items[index];
         if item.stage != WorkQueueStage::InProgress || item.run_number != Some(run_number) {
             return false;
         }
         item.stage = WorkQueueStage::WorkedOn;
         item.run_outcome = Some(outcome);
         item.status_text = outcome.status(run_number);
-        self.apply_closed_work(key);
+        if !self.apply_closed_work(key) && self.hand_off_open_work(index) {
+            self.refresh_ready_labels();
+        }
         true
     }
 
@@ -2009,11 +2060,7 @@ impl ProjectWorkQueue {
         if item.stage != WorkQueueStage::WorkedOn {
             return Err(WorkQueueError::InvalidStageTransition(item.reference()));
         }
-        item.stage = WorkQueueStage::ReadyForAgents;
-        item.run_number = None;
-        item.run_routing = None;
-        item.run_outcome = None;
-        item.agent_provider = None;
+        item.return_to_ready();
         self.refresh_ready_labels();
         Ok(())
     }

@@ -55,6 +55,13 @@ impl ProjectIntake {
             suspended: false,
         }
     }
+
+    pub fn assigned_workflow(&self) -> Option<&str> {
+        self.workflow_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -274,8 +281,8 @@ impl ProjectIntakes {
                 })
         })?;
         let intake_id = winner.id;
-        Some(match winner.workflow_name.as_deref().map(str::trim) {
-            None | Some("") => IntakeRoute::Unassigned { intake_id },
+        Some(match winner.assigned_workflow() {
+            None => IntakeRoute::Unassigned { intake_id },
             Some(workflow_name) => IntakeRoute::Assigned {
                 intake_id,
                 workflow_name,

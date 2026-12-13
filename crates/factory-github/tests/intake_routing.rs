@@ -241,15 +241,31 @@ fn run_keeps_its_intake_and_open_winner_through_sync_and_reload() {
         assert!(queue.finish_item_run(&key(n), run, QueueRunOutcome::Succeeded));
     }
     queue = reload(queue);
-    for n in 1..=3 {
+    // Only #3 gained a new winner during the run, even though the provider
+    // exposes no team field in the snapshot.
+    let handed_off = queue.work_item(&key(3)).unwrap();
+    assert_eq!(handed_off.stage, WorkQueueStage::ReadyForAgents);
+    assert_eq!(handed_off.intake_id, Some(remote.id));
+    assert_eq!(handed_off.workflow_name, "Fix");
+    assert!(queue.automatic_start_allowed(handed_off));
+    for n in 1..=2 {
         assert_eq!(
             queue.work_item(&key(n)).unwrap().run_routing,
             Some(RunRouting {
                 intake_id: (n == 1).then_some(remote.id),
-                observed_intake_id: (n != 3).then_some(remote.id),
+                observed_intake_id: Some(remote.id),
             })
         );
     }
+    sync(&mut queue, &[1, 2]);
+    for n in 1..=2 {
+        assert_eq!(
+            queue.work_item(&key(n)).unwrap().stage,
+            WorkQueueStage::WorkedOn
+        );
+    }
+    // The handoff cleared the manual override. #3 now follows ordinary intake.
+    assert!(queue.work_item(&key(3)).is_none());
 }
 
 fn reload(queue: ProjectWorkQueue) -> ProjectWorkQueue {
@@ -350,4 +366,143 @@ fn settings_edits_rebase_open_work_without_replacing_the_run() {
     queue = reload(queue);
     assert!(sync(&mut queue, "Another title change").is_empty());
     check(&queue, Some(fallback));
+}
+
+#[test]
+fn open_pulls_move_between_review_and_fixes_only_when_a_different_intake_wins() {
+    use factory_github::QueueRunOutcome;
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList, PullRequest};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind, intake::IntakeListing};
+
+    let source = ProjectSourceId::new("repo");
+    let kind = WorkKind::PullRequest;
+    let key = WorkKey::new(source.clone(), kind, 1);
+    let mut queue = ProjectWorkQueue::empty("web");
+    let [review, fixes] = ["Review", "Fixes"].map(|name| {
+        let mut row = ProjectIntake::new(name, source.clone(), kind);
+        row.workflow_name = Some(name.into());
+        row.filters.push(IssueFilterClause::label(name));
+        row.filters
+            .push(IssueFilterClause::raw("draft", "false", false));
+        queue.intakes.add(row.clone()).unwrap();
+        row
+    });
+    let rows = [review.clone(), fixes.clone()];
+    let sync = |queue: &mut ProjectWorkQueue, label: &str, sha: &str, draft: bool, trusted| {
+        let pull = Issue::new(1, "Pull", "")
+            .with_author_trusted(trusted)
+            .with_label(label)
+            .with_pull_request(PullRequest::new(
+                "fix",
+                "main",
+                sha,
+                draft,
+                "refs/pull/1/head",
+            ));
+        let listing = IntakeListing::read(&rows, |filters| {
+            let hit = filters.is_empty() || (!draft && filters[0].value == label);
+            Ok(
+                IssueList::new("repo", hit.then(|| pull.clone()).into_iter().collect())
+                    .with_server_filtered(true),
+            )
+        })
+        .unwrap();
+        queue
+            .apply_intake_listing(&source, kind, "Tracker", &listing)
+            .newly_queued
+    };
+    sync(&mut queue, "Review", "abc", false, true);
+    for outcome in [QueueRunOutcome::Succeeded, QueueRunOutcome::Failed] {
+        let run = queue.start_issue(&key).unwrap();
+        assert!(queue.finish_item_run(&key, run, outcome));
+        for (label, draft, trusted) in [
+            ("Review", false, true),
+            ("Other", false, true),
+            ("Fixes", true, true),
+            ("Fixes", false, false),
+            ("Review", false, true),
+        ] {
+            assert!(sync(&mut queue, label, "def", draft, trusted).is_empty());
+            let item = queue.work_item(&key).unwrap();
+            assert_eq!(item.stage, WorkQueueStage::WorkedOn);
+            assert_eq!(item.run_number, Some(run));
+            assert_eq!(item.run_outcome, Some(outcome));
+        }
+        assert_eq!(
+            sync(&mut queue, "Fixes", "def", false, true),
+            std::slice::from_ref(&key)
+        );
+        let item = queue.work_item(&key).unwrap();
+        assert_eq!(item.intake_id, Some(fixes.id));
+        assert_eq!(item.workflow_name, "Fixes");
+        assert!(queue.automatic_start_allowed(item));
+        assert_eq!(item.run_number, None);
+        assert_eq!(item.run_outcome, None);
+        assert_eq!(item.run_routing, None);
+        assert_eq!(item.agent_provider, None);
+        assert!(sync(&mut queue, "Fixes", "def", false, true).is_empty());
+
+        // The fixes workflow restores the review label before the run ends.
+        let run = queue.start_issue(&key).unwrap();
+        assert!(sync(&mut queue, "Review", "ghi", false, true).is_empty());
+        assert_eq!(queue.work_item(&key).unwrap().intake_id, Some(fixes.id));
+        queue = reload(queue);
+        assert!(queue.finish_item_run(&key, run, outcome));
+        let item = queue.work_item(&key).unwrap();
+        assert_eq!(item.intake_id, Some(review.id));
+        assert_eq!(item.workflow_name, "Review");
+        assert!(queue.automatic_start_allowed(item));
+        assert_eq!(queue.items.len(), 1);
+    }
+}
+
+#[test]
+fn edited_filters_cannot_replay_the_original_intake_but_allow_a_new_unassigned_winner() {
+    use factory_github::QueueRunOutcome;
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind};
+
+    let source = ProjectSourceId::new("repo");
+    let kind = WorkKind::Issue;
+    let key = WorkKey::new(source.clone(), kind, 1);
+    let mut queue = ProjectWorkQueue::empty("web");
+    let mut first = ProjectIntake::new("First", source.clone(), kind);
+    first.workflow_name = Some("Fix".into());
+    let first_id = first.id;
+    queue.intakes.add(first).unwrap();
+    let sync = |queue: &mut ProjectWorkQueue, label: &str| {
+        let issue = Issue::new(1, "Work", "")
+            .with_author_trusted(true)
+            .with_label(label);
+        queue
+            .apply_issue_list(
+                &source,
+                kind,
+                "Tracker",
+                &IssueList::new("repo", vec![issue]),
+            )
+            .newly_queued
+    };
+    sync(&mut queue, "initial");
+    let run = queue.start_issue(&key).unwrap();
+    assert!(queue.finish_item_run(&key, run, QueueRunOutcome::Failed));
+
+    let mut rows = queue.intakes.clone();
+    rows.edit(first_id, |row| {
+        row.filters.push(IssueFilterClause::label("bug"))
+    })
+    .unwrap();
+    let mut second = ProjectIntake::new("Second", source.clone(), kind);
+    second.filters.push(IssueFilterClause::label("docs"));
+    rows.add(second.clone()).unwrap();
+    queue.reconcile_intakes(&queue.intakes.clone(), &rows);
+    let mut queue = reload(queue);
+    assert!(sync(&mut queue, "bug").is_empty());
+    assert_eq!(queue.work_item(&key).unwrap().run_number, Some(run));
+    assert_eq!(sync(&mut queue, "docs"), std::slice::from_ref(&key));
+    let item = queue.work_item(&key).unwrap();
+    assert_eq!(item.intake_id, Some(second.id));
+    assert_eq!(item.stage, WorkQueueStage::ReadyForAgents);
+    assert_eq!(item.workflow_name, "Unassigned");
+    assert!(!queue.automatic_start_allowed(item));
 }
