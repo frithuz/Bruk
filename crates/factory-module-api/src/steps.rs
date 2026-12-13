@@ -69,29 +69,26 @@ use crate::{
     verification::{OperationId, OperationVerifier},
 };
 
-/// The outputs Bruk records for every step itself, which a step type can't declare.
-pub const RESERVED_OUTPUTS: [&str; 4] = ["output", "exit_code", "stdout", "stderr"];
+/// Result fields reserved by the chart adapter and host.
+pub const RESERVED_OUTPUTS: [&str; 5] = ["output", "exit_code", "status", "stdout", "stderr"];
 
 /// The longest port id allowed, in bytes.
 pub const MAX_PORT_ID_LEN: usize = 64;
 
-/// What a workflow's `uses:` names the step type `step` of module `module` by:
-/// `<module id>/<step type id>` (`acme.chat/post`).
+/// The host key for a module step, such as `acme.chat/post`. A workflow
+/// addresses that step with `invoke.src: module/acme.chat/post`.
 pub fn step_type_uses(module: &ModuleId, step: &StepTypeId) -> String {
     format!("{module}/{step}")
 }
 
-/// The module and step type a `uses:` names, when it's `<module id>/<step type id>` with both
-/// valid ids.
+/// Split a host key of the form `<module id>/<step type id>`, checking both ids.
 pub fn split_step_type_uses(uses: &str) -> Option<(ModuleId, StepTypeId)> {
     let (module, step) = uses.trim().split_once('/')?;
     Some((ModuleId::new(module).ok()?, StepTypeId::new(step).ok()?))
 }
 
-/// What kind of step a workflow step is: one of the kinds Bruk runs itself, as a workflow's
-/// `kind:` names it, or a step type a module contributes (`step.type`), as a step's `uses:`
-/// names it. An [inspector panel](crate::views::InspectorPanelContribution) says which kinds of
-/// step it is for with these. Since API 0.3.
+/// An [inspector panel](crate::views::InspectorPanelContribution) selects steps by
+/// their host kind. Use the module's host key for contributed step types. Since API 0.3.
 ///
 /// It is written as text ([`StepKind::parse`]): `"agent_task"`, `"shell_command"`,
 /// `"approval_gate"`, `"composite"`, `"loop"`, `"comment_on_issue"`, `"set_issue_status"`,
@@ -697,7 +694,7 @@ pub struct StepExecRequest {
     /// The issue the run is for, when it's for one.
     #[serde(default)]
     pub issue_number: Option<u32>,
-    /// The attempt, when the step is in a loop (`1` for the first).
+    /// Optional display number. Chart invocations use `operation_id` for correlation.
     #[serde(default)]
     pub attempt: Option<u32>,
     /// The step's environment: the project's variables and "Agent and steps" secrets. Good only
@@ -768,9 +765,9 @@ pub enum StepStatus {
 
 /// What a step did.
 ///
-/// Return `Err` from [`WorkflowStepHandler::execute`] when the step couldn't run at all (an
-/// input it can't use, a service it can't reach); return a [`StepStatus::Failed`] outcome when it
-/// ran and its work failed, so a loop around it can try again.
+/// Return `Err` from [`WorkflowStepHandler::execute`] for an execution error (`invoke.onError`).
+/// When the service answers negatively, a [`StepStatus::Failed`] outcome delivers that result
+/// to `invoke.onDone` with exit code 1.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StepExecOutcome {
@@ -1063,6 +1060,12 @@ mod tests {
             reserved.to_string(),
             "step type `x` declares the output `exit_code`, which Bruk records for every step itself"
         );
+        assert!(matches!(
+            StepTypeDescriptor::new(id(), "X", "X")
+                .with_output(StepPort::new("status", "Status", StepValueType::Bool))
+                .validate(),
+            Err(StepTypeError::ReservedOutput { .. })
+        ));
         // An input and an output may share a name.
         StepTypeDescriptor::new(id(), "X", "X")
             .with_input(StepPort::text("url", "URL"))
