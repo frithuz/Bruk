@@ -14,6 +14,7 @@ use factory_workflows::{
 };
 use serde_json::{Value, json};
 
+mod controls;
 mod dispatch;
 
 use dispatch::{completed, dispatch};
@@ -146,10 +147,12 @@ impl<'a> Driver<'a> {
     where
         'a: 's,
     {
-        let base = self.session.execution.now();
+        let mut clock = self.session.execution.now();
+        let mut tick = Instant::now();
         loop {
             self.flush_events()?;
             if self.env.control.is_stopped() && self.session.execution.status() == Status::Active {
+                self.host.buffered.clear();
                 self.session.execution.stop()?;
                 self.save(Phase::Running)?;
             }
@@ -160,8 +163,12 @@ impl<'a> Driver<'a> {
                     self.env.control.hold_step(job.index);
                 }
             }
-            if self.held.is_none() && self.session.execution.status() == Status::Active {
-                let now = base.saturating_add(self.started.elapsed().as_millis() as u64);
+            let paused = self.env.control.is_paused();
+            if !paused && self.held.is_none() && self.session.execution.status() == Status::Active {
+                self.settle_buffered()?;
+                clock = clock.saturating_add(tick.elapsed().as_millis() as u64);
+                tick = Instant::now();
+                let now = clock;
                 if self
                     .session
                     .execution
@@ -172,7 +179,10 @@ impl<'a> Driver<'a> {
                     continue;
                 }
                 for work in self.session.execution.pending().to_vec() {
-                    if self.env.control.is_stopped() || self.held.is_some() {
+                    if self.env.control.is_stopped()
+                        || self.held.is_some()
+                        || self.env.control.is_paused()
+                    {
                         break;
                     }
                     if self.running.contains_key(&work.id) {
@@ -192,7 +202,10 @@ impl<'a> Driver<'a> {
             {
                 return Ok(());
             }
-            let now = base.saturating_add(self.started.elapsed().as_millis() as u64);
+            if paused {
+                tick = Instant::now();
+            }
+            let now = clock.saturating_add(tick.elapsed().as_millis() as u64);
             let wait = self
                 .session
                 .execution
@@ -200,8 +213,12 @@ impl<'a> Driver<'a> {
                 .map_or(20, |d| d.saturating_sub(now).clamp(1, 20));
             if let Ok(outcome) = rx.recv_timeout(Duration::from_millis(wait)) {
                 // A new wait starts when work ends, not at the last timer tick.
-                let now = base.saturating_add(self.started.elapsed().as_millis() as u64);
-                if self.held.is_none()
+                if paused {
+                    tick = Instant::now();
+                }
+                let now = clock.saturating_add(tick.elapsed().as_millis() as u64);
+                if !self.env.control.is_paused()
+                    && self.held.is_none()
                     && self.session.execution.status() == Status::Active
                     && now > self.session.execution.now()
                     && !self.env.control.is_stopped()
@@ -227,6 +244,11 @@ impl<'a> Driver<'a> {
         let index = self.host.row(&work.id);
         let gate = work.gate_id().is_some();
         let mut env = self.env.fork(self.env.control.for_step(index));
+        if let Some(hold) = self.check_access(&work, &env)? {
+            self.env.control.end_step(index);
+            self.held = Some(hold);
+            return Ok(());
+        }
         let destination = recovery::destination(env.request, &work)?;
         self.flush_events()?;
         let operation = self.journal.dispatch(
@@ -286,7 +308,8 @@ impl<'a> Driver<'a> {
                 self.env.control.stop();
                 return Ok(());
             }
-            Err(RunnerError::Held(hold)) => {
+            Err(RunnerError::Held(mut hold)) => {
+                hold.ahead = controls::agents(self.env.request, &self.session)?;
                 self.held.get_or_insert(hold);
                 self.journal.undispatched(&work.id);
                 return self.save(Phase::Running);
@@ -298,6 +321,11 @@ impl<'a> Driver<'a> {
             Err(e) => Err(e.to_string()),
             Ok(output) => completed(&work, &desc, output),
         };
+        if self.env.control.is_paused() || self.held.is_some() {
+            self.journal.undispatched(&work.id);
+            self.host.buffered.push((work.id,raw.map_err(|message|json!({"message":self.env.redactor.redact(&message),"code":"execution"}))));
+            return self.save(Phase::Running);
+        }
         let event = match raw {
             Ok(value) => Event::Completed(work.id, value),
             Err(message) => Event::Failed(

@@ -2,7 +2,10 @@ use super::*;
 
 /// Decode already-bound arguments straight into the executor's request.
 /// Invocation and operation identities come only from the live machine.
-fn arguments<T: serde::de::DeserializeOwned>(work: &Work, title: &str) -> Result<T, RunnerError> {
+pub(super) fn arguments<T: serde::de::DeserializeOwned>(
+    work: &Work,
+    title: &str,
+) -> Result<T, RunnerError> {
     let mut args = work.input.clone();
     args["id"] = json!(work.invoke_id);
     args["name"] = json!(title);

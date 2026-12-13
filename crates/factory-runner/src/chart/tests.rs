@@ -16,6 +16,17 @@ impl Store for Memory {
 }
 
 pub(crate) fn run(request: WorkflowRunRequest, registry: Registry, yaml: &str) -> Session {
+    let (session, held) = controlled(request, registry, yaml, |_, _| {});
+    assert!(held.is_none(), "{held:?}");
+    session
+}
+
+fn controlled(
+    request: WorkflowRunRequest,
+    registry: Registry,
+    yaml: &str,
+    operator: impl FnOnce(RunControlHandle, mpsc::Receiver<RunnerEvent>) + Send,
+) -> (Session, Option<Box<RunHeldAt>>) {
     let catalog = Catalog::load(
         None,
         &DefinitionBundle::new().with_workflow("test", yaml),
@@ -33,7 +44,7 @@ pub(crate) fn run(request: WorkflowRunRequest, registry: Registry, yaml: &str) -
     .unwrap();
     let command_path = run_command_path(&request);
     let (tx, events) = mpsc::channel();
-    let (live, _rx) = mpsc::channel();
+    let (live, rx) = mpsc::channel();
     let env = StepEnv {
         request: &request,
         command_path: &command_path,
@@ -68,9 +79,12 @@ pub(crate) fn run(request: WorkflowRunRequest, registry: Registry, yaml: &str) -
         held: None,
         limit: request.parallel_steps,
     };
-    d.drive().unwrap();
-    assert!(d.held.is_none(), "{:?}", d.held);
-    d.session
+    std::thread::scope(|scope| {
+        let control = d.env.control.clone();
+        scope.spawn(move || operator(control, rx));
+        d.drive().unwrap();
+    });
+    (d.session, d.held)
 }
 
 #[test]
@@ -148,4 +162,143 @@ states:
         run.execution.history()[0].result,
         factory_workflows::execution::VisitResult::Failed(_)
     ));
+}
+
+#[test]
+fn pause_queues_a_real_gate_answer_until_unpaused() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = crate::tests::tool_only_request(dir.path(), vec![], dir.path().join("rt"));
+    let (session, held) = controlled(
+        request,
+        Registry::default(),
+        r#"
+id: test
+initial: gate
+states:
+  gate:
+    invoke:
+      id: review
+      src: bruk.gate
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+          target: action
+        - target: done
+  action:
+    invoke: {id: record, src: bruk.shell, input: {command: touch record}, onDone: {target: done}}
+  done: {type: final}
+"#,
+        |control, rx| {
+            while let Ok(event) = rx.recv_timeout(Duration::from_secs(3)) {
+                if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+                    control.set_paused(true);
+                    assert!(control.resolve_gate(
+                        &gate_id,
+                        GateDecision::RequestChanges {
+                            note: Some("revise".into())
+                        }
+                    ));
+                    std::thread::sleep(Duration::from_millis(75));
+                    let ran = dir.path().join("record").exists();
+                    control.set_paused(false);
+                    assert!(!ran);
+                    return;
+                }
+            }
+            control.stop();
+            panic!("Missing gate")
+        },
+    );
+    assert!(held.is_none());
+    assert_eq!(session.execution.status(), Status::Done);
+    assert!(dir.path().join("record").exists());
+}
+
+#[test]
+fn stop_does_not_run_the_error_handler_and_timeout_drops_the_late_callback() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = r#"
+id: test
+initial: gate
+states:
+  gate:
+    invoke:
+      id: review
+      src: bruk.gate
+      timeout: 200ms
+      onTimeout: {target: done}
+      onError: {target: failed}
+  failed:
+    invoke: {id: bad, src: bruk.shell, input: {command: touch wrong}, onDone: {target: done}}
+  done: {type: final}
+"#;
+    for stop in [true, false] {
+        let request = crate::tests::tool_only_request(dir.path(), vec![], dir.path().join("rt"));
+        let (session, held) = controlled(request, Registry::default(), yaml, |control, rx| {
+            if !stop {
+                return;
+            }
+            while let Ok(event) = rx.recv_timeout(Duration::from_secs(3)) {
+                if matches!(event, RunnerEvent::ApprovalRequested { .. }) {
+                    control.stop();
+                    return;
+                }
+            }
+            control.stop();
+        });
+        assert!(held.is_none());
+        assert_eq!(
+            session.execution.status(),
+            if stop { Status::Stopped } else { Status::Done }
+        );
+        assert!(!dir.path().join("wrong").exists());
+    }
+}
+
+#[test]
+fn an_agent_only_needed_on_error_does_not_block_launch() {
+    for blocked in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let request = crate::tests::tool_only_request(dir.path(), vec![], dir.path().join("rt"));
+        request.access.set(BTreeMap::from([(
+            StepAgent {
+                provider: request.default_provider.clone(),
+                model: None,
+            },
+            AgentHold {
+                needs_sign_in: true,
+                cause: "signed out".into(),
+            },
+        )]));
+        let (session, held) = controlled(
+            request,
+            Registry::default(),
+            &r#"
+id: test
+initial: start
+states:
+  start:
+    invoke:
+      id: prepare
+      src: bruk.shell
+      input: {command: touch ran}
+      onDone: {target: SUCCESS}
+      onError: {target: agent}
+  agent:
+    invoke: {id: write, src: bruk.agent, input: {prompt: write}, onDone: {target: done}}
+  done: {type: final}
+"#
+            .replace("SUCCESS", if blocked { "agent" } else { "done" }),
+            |_, _| {},
+        );
+        assert_eq!(held.is_some(), blocked);
+        assert_eq!(dir.path().join("ran").exists(), !blocked);
+        assert_eq!(
+            session.execution.status(),
+            if blocked {
+                Status::Active
+            } else {
+                Status::Done
+            }
+        );
+    }
 }

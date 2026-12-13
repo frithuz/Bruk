@@ -479,8 +479,7 @@ pub fn toggle_workflow_run_inspector() {
     });
 }
 
-/// Pauses or resumes the open run's view. The run itself keeps going, so this does nothing
-/// unless the `run-pause` build flag is on.
+/// Pause dispatch and the machine clock together with the run view.
 pub fn toggle_pause_workflow_run() {
     if !factory_flags::run_pause() {
         return;
@@ -490,8 +489,12 @@ pub fn toggle_pause_workflow_run() {
             shell().update(|shell| {
                 run_views().update(|run_views| {
                     let (project, workflow) = run_views.active_workflow_run_key.clone();
+                    let control=run_views.workflow_run_slots.get(&(project.clone(),workflow.clone())).and_then(|id|runner_registry().lock().ok()?.active_runs.get(id).map(|r|r.control.clone()));
                     let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
                     if run.toggle_pause() {
+                        if let Some(control)=control {
+                            control.set_paused(run.execution_state==RunExecutionState::Paused);
+                        }
                         let state_label = if run.execution_state == RunExecutionState::Paused {
                             "Paused"
                         } else {

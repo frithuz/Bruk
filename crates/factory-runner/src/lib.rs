@@ -60,13 +60,13 @@ use factory_workflows::{
 #[cfg(test)]
 mod agent_module_tests;
 mod chart;
-pub mod recovery;
 mod git;
 mod lanes;
 #[cfg(test)]
 mod module_step_tests;
 #[cfg(test)]
 mod parallel_tests;
+pub mod recovery;
 mod scheduler;
 mod steps;
 
@@ -587,6 +587,7 @@ struct Gates {
 }
 
 struct ControlShared {
+    paused: AtomicBool,
     stopped: AtomicBool,
     cancel: CancellationToken,
     /// Cancelled on Stop: stops an agent module session that is still starting, and a running
@@ -684,9 +685,18 @@ impl Default for RunControlHandle {
 }
 
 impl RunControlHandle {
+    /// Suspend machine time and dispatch. Workers already started can finish.
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::SeqCst)
+    }
+    pub fn is_paused(&self) -> bool {
+        self.shared.paused.load(Ordering::SeqCst)
+    }
+
     pub fn new() -> Self {
         Self {
             shared: Arc::new(ControlShared {
+                paused: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
                 cancel: CancellationToken::new(),
                 agent_cancel: CancelToken::new(),

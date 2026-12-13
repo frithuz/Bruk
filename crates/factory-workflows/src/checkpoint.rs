@@ -50,6 +50,8 @@ pub struct HostState {
     pub pending_settings: Vec<StepSettingsChange>,
     pub gate_answers: BTreeMap<String, GateAnswer>,
     pub held_reason: Option<RunExecutionState>,
+    /// Accepted while suspended. Their attempts may not be issued again.
+    pub buffered: Vec<(WorkId, Result<serde_json::Value, serde_json::Value>)>,
 }
 
 impl HostState {
@@ -79,6 +81,17 @@ impl HostState {
                 || !issued.contains(id)
             {
                 return Err("Invalid workflow row or attempt identity".into());
+            }
+        }
+        let mut buffered = BTreeSet::new();
+        for (id, _) in &self.buffered {
+            if !buffered.insert(id)
+                || !visits
+                    .history()
+                    .iter()
+                    .any(|v| v.work.id == *id && v.ended_ms.is_none())
+            {
+                return Err("Invalid deferred workflow result".into());
             }
         }
         for gate in self.gate_answers.keys() {
