@@ -349,3 +349,34 @@ output: {left: "{{ context.left }}",right: "{{ context.right }}", a: "{{ steps.a
         );
     }
 }
+
+#[test]
+fn clock_reaches_the_requested_time_after_a_deadline_and_restore() {
+    let frozen = freeze(
+        r#"
+id: build
+initial: wait
+states:
+  wait:
+    after: {20ms: {target: gate}}
+  gate:
+    invoke: {id: review, src: bruk.gate, onDone: {target: cooldown}}
+  cooldown:
+    after: {20ms: {target: done}}
+  done: {type: final}
+"#,
+    );
+    let live = Registry::default();
+    let mut run = Execution::start(frozen.clone(), &live, "r", json!({}), 0).unwrap();
+    run.apply(Event::Time(35)).unwrap();
+    assert_eq!(run.now(), 35);
+    assert_eq!(run.history()[0].started_ms, 20);
+    let mut run = Execution::resume(frozen, &live, &run.snapshot()).unwrap();
+    run.apply(Event::Completed(run.pending()[0].id.clone(), json!({})))
+        .unwrap();
+    assert_eq!(run.next_deadline(), Some(55));
+    run.apply(Event::Time(54)).unwrap();
+    assert_eq!(run.status(), Status::Active);
+    run.apply(Event::Time(55)).unwrap();
+    assert_eq!(run.status(), Status::Done);
+}

@@ -207,7 +207,9 @@ impl Execution {
                     self.sync()?;
                 }
             }
-            if self.next_deadline().is_none_or(|d| d > target) {
+            // Even when no timers remain, live frames must reach the
+            // requested time before the host can deliver another outcome.
+            if now == target || self.status() != Status::Active {
                 break;
             }
             if self.next_deadline().is_some_and(|d| d <= now) {
