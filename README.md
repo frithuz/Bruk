@@ -23,9 +23,10 @@ a chat gives you the same agents with the same project context.
 
 ### Workflows
 
-Chain agent steps, shell commands and module steps into a workflow, with conditions and loops.
-A workflow runs from its inputs: give them with Run…, or let intake run it for an issue. Runs
-that lose access to an agent stop before the step they can't run, and pick up where they left off.
+[Build a statechart](man/workflows/statecharts.md) on the canvas or in YAML. Route test results
+and review decisions to the next state, run checks in parallel and share work through composites.
+Start a run yourself or let intake pick up an issue or pull request. After an interruption,
+[review the saved work](man/workflows/held-runs.md#checking-interrupted-work) before continuing.
 
 </td>
 <td width="50%" valign="top">
@@ -104,7 +105,7 @@ The [manual](man/README.md) covers each of these in depth.
 | [Projects](man/projects/README.md) | The Bruk folder, projects, issues and intake, and the definitions a project keeps |
 | [Agents](man/agents/README.md) | Installing and signing in to agents, MCP servers, network access and sandbox escapes |
 | [Chats](man/chats/README.md) | Conversations, attachments, worktrees and changes |
-| [Workflows](man/workflows/README.md) | Agent and module steps, held runs |
+| [Workflows](man/workflows/README.md) | [Statechart YAML](man/workflows/statecharts.md), agent and module steps, held runs and recovery |
 | [Costs](man/costs/README.md) | Tokens, the costs agents report, and the Dashboard |
 | [Modules](man/modules/README.md) | Managing modules, and writing your own |
 | [Working on Bruk](docs/README.md) | Architecture and building from source |
