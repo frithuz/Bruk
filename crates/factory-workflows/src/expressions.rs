@@ -288,6 +288,25 @@ impl Template {
         })
     }
 
+    /// The source pointer and path for each read, with the last flag set only
+    /// when the expression passes that value through without a conversion.
+    pub(crate) fn bindings(&self) -> Vec<(&str, Vec<String>, bool)> {
+        let mut reads = Vec::new();
+        for (pointer, parts) in &self.fields {
+            for part in parts {
+                if let Part::Expression(_, expr) = part {
+                    let direct = parts.len() == 1 && matches!(expr.node, Node::Path(_));
+                    reads.extend(
+                        expr.references()
+                            .into_iter()
+                            .map(|path| (pointer.as_str(), path, direct)),
+                    );
+                }
+            }
+        }
+        reads
+    }
+
     pub fn is_literal(&self) -> bool {
         self.fields.is_empty()
     }

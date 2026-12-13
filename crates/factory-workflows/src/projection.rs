@@ -1,0 +1,223 @@
+//! Read-only view of a single machine. The graph records every declared
+//! alternative, including edges out of nested states and repeated visits.
+//! It never evaluates guards, starts actors or supplies a destination to a run.
+
+mod checks;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    NodePath,
+    chart::{Diagnostic, Document},
+    machine::invocation_paths,
+    registry::{Kind, Registry, sites},
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateKind {
+    Atomic,
+    Compound,
+    Parallel,
+    Final,
+    History,
+    Choice,
+}
+
+impl StateKind {
+    fn of(node: &Value) -> Self {
+        match node["type"].as_str() {
+            Some("parallel") => Self::Parallel,
+            Some("final") => Self::Final,
+            Some("choice") => Self::Choice,
+            Some("compound") => Self::Compound,
+            Some("history") => Self::History,
+            _ if node["states"].as_object().is_some_and(|s| !s.is_empty()) => Self::Compound,
+            _ if node.get("history").is_some() => Self::History,
+            _ => Self::Atomic,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    pub path: NodePath,
+    pub pointer: String,
+    pub kind: StateKind,
+    pub initial: Option<NodePath>,
+    /// Explicit state ID, independent of any invocation ID.
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transition {
+    pub from: NodePath,
+    /// Empty for a targetless action, multiple entries for parallel targets.
+    pub to: Vec<NodePath>,
+    pub pointer: String,
+    pub trigger: String,
+    pub invoke_id: Option<String>,
+    pub guard: Option<Value>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Projection {
+    /// Document order, starting with the root at the empty path.
+    pub states: Vec<State>,
+    pub transitions: Vec<Transition>,
+    pub invocations: BTreeMap<String, NodePath>,
+    pub errors: Vec<Diagnostic>,
+    pub warnings: Vec<Diagnostic>,
+    index: BTreeMap<NodePath, usize>,
+    ids: BTreeMap<String, NodePath>,
+}
+
+impl Projection {
+    /// Includes the registry's type and binding diagnostics, even for editable drafts.
+    pub fn build(doc: &Document, registry: &Registry) -> Self {
+        let mut view = Self::inspect(doc, registry);
+        if let Err(error) = registry.compile(doc)
+            && !view.errors.contains(&error)
+        {
+            view.errors.push(error);
+        }
+        view
+    }
+
+    pub fn validate(&self) -> Result<(), Diagnostic> {
+        self.errors.first().map_or(Ok(()), |err| Err(err.clone()))
+    }
+
+    pub fn state(&self, path: &NodePath) -> Option<&State> {
+        self.index.get(path).map(|i| &self.states[*i])
+    }
+
+    /// Maps both explicit and generated runtime state IDs to diagram nodes.
+    pub fn path(&self, runtime_id: &str) -> Option<&NodePath> {
+        self.ids.get(runtime_id)
+    }
+
+    pub fn children<'a>(&'a self, parent: &'a NodePath) -> impl Iterator<Item = &'a State> {
+        self.states.iter().filter(move |s| {
+            s.path.ids().len() == parent.ids().len() + 1 && s.path.is_within(parent)
+        })
+    }
+
+    /// Used inside the compiler, so every launch runs the same ownership checks.
+    pub(crate) fn inspect(doc: &Document, registry: &Registry) -> Self {
+        let mut view = Self {
+            invocations: invocation_paths(doc.machine()).unwrap_or_default(),
+            errors: doc.diagnostics().to_vec(),
+            ..Self::default()
+        };
+        let declarations = sites(doc.machine());
+        for site in declarations.iter().filter(|s| s.kind == Kind::State) {
+            let path = &site.state;
+            let id = site.value["id"].as_str().map(str::to_owned);
+            let runtime_id = id.clone().unwrap_or_else(|| {
+                std::iter::once(doc.id())
+                    .chain(path.ids().iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(".")
+            });
+            view.ids.insert(runtime_id, path.clone());
+            view.index.insert(path.clone(), view.states.len());
+            view.states.push(State {
+                path: path.clone(),
+                pointer: site.pointer.clone(),
+                kind: StateKind::of(site.value),
+                initial: None,
+                id,
+            });
+        }
+        for site in &declarations {
+            let source = &site.state;
+            let value = site.value;
+            match &site.kind {
+                Kind::State => {
+                    let index = view.index[source];
+                    if view.states[index].kind == StateKind::History {
+                        view.transitions.push(Transition {
+                            from: source.clone(),
+                            to: view.targets(source, &value["target"]),
+                            pointer: site.pointer.clone(),
+                            trigger: "history".into(),
+                            invoke_id: None,
+                            guard: None,
+                        });
+                    }
+                    let initial = &value["initial"];
+                    if let Some(key) = initial.as_str().or_else(|| initial["target"].as_str()) {
+                        view.states[index].initial = view.below(source.clone(), key);
+                    }
+                }
+                Kind::Transition { trigger, invoke_id } => {
+                    view.transitions.push(Transition {
+                        from: source.clone(),
+                        to: view.targets(source, &value["target"]),
+                        pointer: site.pointer.clone(),
+                        trigger: trigger.clone(),
+                        invoke_id: invoke_id.clone(),
+                        guard: value.get("guard").or_else(|| value.get("when")).cloned(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        view.check(doc, registry, &declarations);
+        view
+    }
+
+    fn targets(&self, source: &NodePath, target: &Value) -> Vec<NodePath> {
+        target
+            .as_array()
+            .map_or(std::slice::from_ref(target), Vec::as_slice)
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|target| {
+                let mut base = source.clone();
+                let relative = if let Some(child) = target.strip_prefix('.') {
+                    child
+                } else {
+                    if !target.starts_with('#') {
+                        base.pop()?;
+                    }
+                    target
+                };
+                self.below(base, relative)
+            })
+            .collect()
+    }
+
+    // MachineJSON keeps escaped dots in the key. Other escapes quote one character.
+    fn below(&self, mut base: NodePath, key: &str) -> Option<NodePath> {
+        if let Some(id) = key.strip_prefix('#') {
+            return self.path(id).cloned();
+        }
+        let mut segment = String::new();
+        let mut chars = key.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '.' if segment.is_empty() => break,
+                '.' => {
+                    base.push(&segment);
+                    segment.clear();
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        if next == '.' {
+                            segment.push('\\');
+                        }
+                        segment.push(next);
+                    }
+                }
+                other => segment.push(other),
+            }
+        }
+        if !segment.is_empty() {
+            base.push(&segment);
+        }
+        self.index.contains_key(&base).then_some(base)
+    }
+}
