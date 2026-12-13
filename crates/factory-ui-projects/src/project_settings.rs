@@ -7,6 +7,7 @@ use factory_config::{PreferencesTab, ProjectIntake, ProjectSettingsTab, SandboxR
 use factory_module_api::issues::DEFAULT_TRUSTED_AUTHORS;
 use factory_types::{AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode};
 use factory_ui_common::{
+    held_back::state_pill,
     secrets::{SecretUpdateDrafts, update_secret_button, update_secret_form},
     settings_form::{SettingsForm, SettingsFormState},
 };
@@ -1629,7 +1630,7 @@ fn workflows_tab() -> impl IntoElement {
                             view().test_id(&id).child(setting_row(
                                 item.label(),
                                 item.reason.clone(),
-                                crate::held_back::state_pill(&format!("{id}-pill"), "Not loaded"),
+                                state_pill(&format!("{id}-pill"), "Not loaded"),
                             )),
                         );
                     }

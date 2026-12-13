@@ -15,6 +15,7 @@ use nsh_core::{LineHeight, prelude::*};
 
 use factory_store as store;
 use factory_types::{ProjectSourceId, WorkKey, WorkKind};
+use factory_ui_common::held_back::{held_back_banner, notice_banner};
 use factory_ui_common::markdown::untrusted_markdown;
 use factory_ui_kit::{
     icons,
@@ -22,8 +23,6 @@ use factory_ui_kit::{
     palette,
 };
 use std::collections::{BTreeMap, BTreeSet};
-
-use crate::held_back::{held_back_banner, notice_banner};
 
 const INSPECTOR_WIDTH: f32 = 294.0;
 /// The list view's Workflow column, as wide as this while its row has room.

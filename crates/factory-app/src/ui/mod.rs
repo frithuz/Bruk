@@ -9,8 +9,9 @@ pub(crate) use factory_ui_ops::{
     dashboard, home_setup, inbox, machines, menubar, register_project,
 };
 pub(crate) use factory_ui_preferences::preferences;
+pub(crate) use factory_ui_projects::{project_settings, work_queue};
 pub(crate) use factory_ui_workflows::{
-    chart_editor as workflow_editor, project_settings, runs, work_queue, workflow_run, workflows,
+    chart_editor as workflow_editor, runs, workflow_run, workflows,
 };
 
 use factory_config::PreferencesTab;

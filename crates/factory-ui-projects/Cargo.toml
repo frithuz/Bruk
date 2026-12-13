@@ -1,0 +1,23 @@
+[package]
+name = "factory-ui-projects"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+factory-config.workspace = true
+factory-flags.workspace = true
+factory-github.workspace = true
+factory-module-api.workspace = true
+factory-secrets.workspace = true
+factory-store.workspace = true
+factory-types.workspace = true
+factory-ui-common.workspace = true
+factory-ui-kit.workspace = true
+factory-workflows.workspace = true
+nsh-base.workspace = true
+nsh-core.workspace = true

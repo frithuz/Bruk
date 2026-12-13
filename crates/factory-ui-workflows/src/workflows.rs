@@ -11,14 +11,15 @@ use nsh_base::{SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
 
 use factory_store as store;
+use factory_ui_common::{
+    held_back::{held_back_banner, held_back_pill, notice_banner, state_pill},
+    run_form::run_form_card,
+};
 use factory_ui_kit::{
     icons,
     long_text::{TextInRow, label_value_row},
     palette,
 };
-
-use crate::held_back::{held_back_banner, held_back_pill, notice_banner, state_pill};
-use crate::run_form::run_form_card;
 
 const INSPECTOR_WIDTH: f32 = 300.0;
 /// The least the table's Workflow column keeps in a narrow window: it takes the room the other

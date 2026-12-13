@@ -380,6 +380,17 @@ EOF
   fi
 }
 
+@test "a project, workflow or chat UI edit reaches the app and desktop without the other views" {
+  source "$SCRIPT"
+  local workspace view affected
+  workspace="$(load_workspace "$REPO_ROOT")"
+  for view in factory-ui-projects factory-ui-workflows factory-ui-chat; do
+    affected="$(expand_reverse_deps "$view" "$workspace")"
+    [ "$(pkg_flags "$affected")" = "-p factory-app -p factory-desktop -p $view" ]
+    [ -z "$(intersect "$affected" "$DOMAIN_CRATES")" ]
+  done
+}
+
 @test "the crate lists name only workspace crates" {
   source "$SCRIPT"
   local crates crate entry mapped

@@ -1156,6 +1156,8 @@ fn the_run_history_pages_through_a_projects_runs_and_opens_any_of_them() {
 /// (BRUK-218).
 #[test]
 fn the_run_history_follows_runs_as_they_go_and_marks_held_ones() {
+    use factory_ui_kit::palette;
+
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let payments = temp.path().join("payments");
@@ -1180,8 +1182,19 @@ states:
     // The held run is listed, kept among those active and marked on the sidebar row.
     app.press("id:sidebar-project-1").unwrap();
     app.wait_for("id:workspace-runs-all").unwrap();
+    let status_color = |app: &App, selector: &str| app.screen().span_style(selector).unwrap().color;
+    let held = status_color(&app, "id:workspace-run-row-1-status >> text:Frozen");
+    assert_eq!(held, palette::pill_warning_text().light.into());
+    assert_eq!(
+        status_color(&app, "id:workspace-inspector-status >> text:Frozen"),
+        held
+    );
     app.press("id:workspace-runs-all").unwrap();
     app.wait_for("id:runs-row-1 >> text:Frozen").unwrap();
+    assert_eq!(
+        status_color(&app, "id:runs-row-1-status >> text:Frozen"),
+        held
+    );
     assert!(app.screen().shows("Stopped before step 'Plan'"));
     assert!(
         app.screen()
@@ -1199,6 +1212,10 @@ states:
     run_from_workspace(&mut app, "slow", "Started run #2 (Slow)");
     app.press("id:sidebar-run-history-1").unwrap();
     app.wait_for("id:runs-row-2 >> text:Running").unwrap();
+    assert_eq!(
+        status_color(&app, "id:runs-row-2-status >> text:Running"),
+        palette::link_blue().light.into()
+    );
     assert!(
         app.screen()
             .matches("id:sidebar-run-history-1-running")
@@ -1210,6 +1227,10 @@ states:
         std::time::Duration::from_secs(30),
     )
     .unwrap();
+    assert_eq!(
+        status_color(&app, "id:runs-row-2-status >> text:Done"),
+        palette::success_text().light.into()
+    );
     app.wait_for_gone(
         "id:sidebar-run-history-1-running",
         std::time::Duration::from_secs(10),

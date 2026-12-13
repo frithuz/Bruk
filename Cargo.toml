@@ -29,6 +29,7 @@ members = [
     "crates/factory-store",
     "crates/factory-ui-common",
     "crates/factory-ui-preferences",
+    "crates/factory-ui-projects",
     "crates/factory-ui-workflows",
     "crates/factory-ui-chat",
     "crates/factory-ui-ops",
@@ -75,6 +76,7 @@ factory-ui-common = { path = "crates/factory-ui-common" }
 factory-ui-kit = { path = "crates/factory-ui-kit" }
 factory-ui-ops = { path = "crates/factory-ui-ops" }
 factory-ui-preferences = { path = "crates/factory-ui-preferences" }
+factory-ui-projects = { path = "crates/factory-ui-projects" }
 factory-ui-workflows = { path = "crates/factory-ui-workflows" }
 factory-updater = { path = "crates/factory-updater" }
 factory-workflows = { path = "crates/factory-workflows" }

@@ -9,12 +9,12 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 
 use factory_store as store;
-use factory_ui_kit::{icons, long_text::TextInRow, palette};
-use factory_ui_workflows::held_back::{
-    held_back_banner, held_back_pill, notice_banner, state_pill,
+use factory_ui_common::{
+    held_back::{held_back_banner, held_back_pill, notice_banner, state_pill},
+    run_form::run_form_card,
+    run_status::run_status_color,
 };
-use factory_ui_workflows::run_form::run_form_card;
-use factory_ui_workflows::runs::run_status_color;
+use factory_ui_kit::{icons, long_text::TextInRow, palette};
 
 /// How tall the run history and inspector are, under the project's workflows.
 const RUNS_HEIGHT: f32 = 440.0;

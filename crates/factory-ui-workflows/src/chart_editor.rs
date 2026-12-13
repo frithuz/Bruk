@@ -5,6 +5,10 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use factory_module_api::steps::StepValueType as Type;
 use factory_store::{self as store, chart_editor as model};
+use factory_ui_common::{
+    held_back::{held_back_banner, notice_banner},
+    run_form::run_form_card,
+};
 use factory_ui_kit::{long_text::TextInRow, palette};
 use factory_workflows::{
     NodePath,
@@ -16,11 +20,7 @@ use nsh_base::{ButtonElement, button, input};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
-use crate::{
-    chart_diagram::canvas,
-    held_back::{held_back_banner, notice_banner},
-    run_form::run_form_card,
-};
+use crate::chart_diagram::canvas;
 
 mod inspector;
 mod regions;

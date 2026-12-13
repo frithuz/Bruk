@@ -8,8 +8,8 @@ Bruk is a Rust workspace of crates under `crates/`, built into one macOS app wit
 - **App**: `factory-desktop` is the binary and the workspace's default member; it starts
   `factory-app`, the AppKit application, with its fonts, icon and build flags. `factory-store` holds
   the app's state, and the views are `factory-ui-kit`, `factory-ui-common` (which also draws modules'
-  settings and views), `factory-ui-chat`, `factory-ui-workflows`, `factory-ui-ops` and
-  `factory-ui-preferences`.
+  settings and views), `factory-ui-chat`, `factory-ui-projects`, `factory-ui-workflows`,
+  `factory-ui-ops` and `factory-ui-preferences`.
 - **Domain**: `factory-types`, `factory-config` (the Bruk folder), `factory-secrets`,
   `factory-workflows` (the workflow engine), `factory-runner-api` (run requests, controls and
   events), `factory-runner` (runs steps), `factory-chat`,
@@ -321,6 +321,11 @@ event from the moment the app starts ([Building](building.md#tests)).
 
 ## Boundaries
 
+- `factory-app` brings together Workspace and chat (`factory-ui-chat`), Project Settings and
+  Work Queue (`factory-ui-projects`), and workflows and run history (`factory-ui-workflows`).
+  These crates share the held-back banners, run form and status colors through
+  `factory-ui-common` so editing one view crate leaves the others cached. Only the editor and
+  run detail use the chart diagram, so it stays in `factory-ui-workflows`.
 - The store and views depend on `factory-runner-api` so Cargo can reuse them when a worker
   changes. `factory-app` supplies `factory_runner::LocalRunner` when it initializes each store,
   including headless ones. The store keeps it in that app's nsh runtime and passes it to

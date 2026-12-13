@@ -2,7 +2,7 @@
 //! time, narrowed by status, workflow and search. Pressing a run opens it in the run view.
 
 use factory_types::current_unix_seconds;
-use factory_workflows::RunExecutionState;
+use factory_ui_common::run_status::run_status_color;
 use nsh_base::{
     PaginationItemKind, PaginationItemState, SelectItem, SelectValue, button, input, pagination,
     select,
@@ -17,22 +17,6 @@ const ALL_WORKFLOWS_VALUE: &str = "__all_workflows__";
 /// The widest a picker's button grows: a longer value, such as a long workflow name, is cut with
 /// an ellipsis (BRUK-234).
 const PICKER_MAX_WIDTH: f32 = 240.0;
-
-/// The color a run's status says itself in, wherever runs are listed.
-pub fn run_status_color(state: RunExecutionState) -> AdaptiveColor {
-    match state {
-        RunExecutionState::Running | RunExecutionState::Paused => palette::link_blue(),
-        RunExecutionState::NeedsApproval => palette::workflow_now_amber(),
-        RunExecutionState::Succeeded => palette::success_text(),
-        RunExecutionState::Failed | RunExecutionState::Stopped => palette::destructive_text(),
-        RunExecutionState::Frozen
-        | RunExecutionState::NeedsSignIn
-        | RunExecutionState::TimedOut
-        | RunExecutionState::SettingsChanged
-        | RunExecutionState::Interrupted
-        | RunExecutionState::MergeConflict => palette::pill_warning_text(),
-    }
-}
 
 /// The Run history page of the selected project: its filters, one page of its runs and the pages
 /// to move among (`runs-page`, `runs-no-project` while no project is selected).

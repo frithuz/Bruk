@@ -36,6 +36,7 @@ factory-ui-common.workspace = true
 factory-ui-kit.workspace = true
 factory-ui-ops.workspace = true
 factory-ui-preferences.workspace = true
+factory-ui-projects.workspace = true
 factory-ui-workflows.workspace = true
 factory-updater.workspace = true
 factory-workflows.workspace = true
