@@ -325,3 +325,42 @@ fn check_input_names(doc: &Document, value: &Value, pointer: &str) -> Result<(),
     }
     Ok(())
 }
+
+impl Catalog {
+    /// Editing a lower layer creates a project override. An existing project
+    /// document keeps its original filename and the opened source revision.
+    pub fn save_project(
+        &self,
+        root: &Path,
+        kind: DefinitionKind,
+        original: Option<&Entry>,
+        edited: &Document,
+    ) -> Result<PathBuf, String> {
+        if !matches!(kind, DefinitionKind::Workflow | DefinitionKind::Composite) {
+            return Err("Expected a workflow or composite".into());
+        }
+        validate_identifier(edited.id()).map_err(|e| e.to_string())?;
+        if !edited.metadata().draft {
+            validate_parameters(edited)?;
+            self.registry.compile(edited).map_err(|e| e.to_string())?;
+        }
+        let dir = root.join(BRUK_CONFIG_DIR).join(kind.folder());
+        let (path, expected) = match original {
+            Some(Entry {
+                origin: DefinitionOrigin::Project { file_path },
+                document,
+            }) => {
+                if file_path.parent() != Some(dir.as_path()) {
+                    return Err("Definition is outside this project".into());
+                }
+                (file_path.clone(), Some(document.source()))
+            }
+            _ => (dir.join(format!("{}.yaml", edited.id())), None),
+        };
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        edited
+            .save_checked(&path, expected)
+            .map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+}

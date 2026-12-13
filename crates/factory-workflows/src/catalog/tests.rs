@@ -151,3 +151,53 @@ fn a_bad_machine_or_missing_operation_does_not_hide_a_sibling() {
         None
     );
 }
+
+#[test]
+fn edit_a_module_workflow_without_touching_the_bundle_or_external_edits() {
+    let tmp = tempdir().unwrap();
+    let modules = [ModuleDefinitions::new(
+        ModuleId::new("team.tools").unwrap(),
+        "Tools",
+        DefinitionBundle::new()
+            .with_workflow("call", CALL)
+            .with_composite("child", child("installed")),
+    )];
+    let load = || {
+        Catalog::load(
+            Some(tmp.path()),
+            &DefinitionBundle::new(),
+            &modules,
+            Registry::default(),
+        )
+    };
+    let initial = load();
+    let entry = initial.workflow("call").unwrap();
+    let edited = Document::parse(&CALL.replace("name: Call", "name: Override")).unwrap();
+    let save = |catalog: &Catalog, original: &Entry| {
+        catalog.save_project(
+            tmp.path(),
+            DefinitionKind::Workflow,
+            Some(original),
+            &edited,
+        )
+    };
+    let path = save(&initial, entry).unwrap();
+    let reopened = load();
+    let local = reopened.workflow("call").unwrap();
+    assert_eq!(local.document.metadata().name, "Override");
+    assert_eq!(
+        reopened
+            .workflow("team.tools/call")
+            .unwrap()
+            .document
+            .source(),
+        CALL
+    );
+    fs::write(&path, format!("# edited externally\n{}", edited.source())).unwrap();
+    assert!(save(&reopened, local).is_err());
+    assert!(
+        fs::read_to_string(path)
+            .unwrap()
+            .starts_with("# edited externally")
+    );
+}
