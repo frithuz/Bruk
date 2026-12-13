@@ -77,6 +77,10 @@ access to comment or change labels and status, including on pull requests from f
   in the source's words: **members and collaborators** for GitHub, and **trusted authors**
   for It's a Plan, whose projects each choose who they are (see
   [Trusted authors](#trusted-authors)).
+  Queueing or re-queueing this work doesn't let it start automatically. When you start it
+  from the queue, use **Run…** or choose **Restart Fresh**, Bruk asks you to review the
+  source and author. **Cancel** starts nothing. **Run Once** allows just this run. Bruk
+  asks again next time and leaves the source’s trust settings unchanged.
 - **Intakes** run in order. The first matching intake for the source and kind of work
   picks the workflow. To catch everything else, leave the last intake's conditions empty.
   The workflow needs an input matching the intake (`issue` or `pull_request`). Every other

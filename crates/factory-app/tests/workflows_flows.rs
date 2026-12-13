@@ -9,6 +9,113 @@ use tempfile::TempDir;
 use common::*;
 
 #[test]
+fn untrusted_author_requires_confirmation_for_each_manual_start() {
+    use factory_github::{ProjectWorkQueue, WorkQueueStage};
+    use factory_module_api::issues::{Issue, IssueList};
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("app");
+    let workflows = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(workflows.join("triage.yaml"),
+        "id: triage\nname: Triage\ninputs:\n  item: {type: issue, required: true}\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo done\n"
+    ).unwrap();
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("app", &repo, "main", "").unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty("app", &repo.to_string_lossy(), "main");
+    let source = ProjectSourceId::new("github");
+    settings
+        .sources
+        .settings_mut(&source)
+        .unwrap()
+        .add_working_label = false;
+    let mut row = ProjectIntake::new("Triage", source.clone(), WorkKind::Issue);
+    row.workflow_name = Some("Triage".into());
+    let mut queue = ProjectWorkQueue::empty("app");
+    queue.intakes.add(row).unwrap();
+    settings.intakes = queue.intakes.clone();
+    let key = WorkKey::new(source.clone(), WorkKind::Issue, 13);
+    let issue = Issue::new(13, "Outside", "")
+        .with_author("mallory")
+        .with_author_trusted(false);
+    queue.apply_issue_list(
+        &source,
+        WorkKind::Issue,
+        "GitHub",
+        &IssueList::new("acme/app", vec![issue]),
+    );
+    db.save_project_settings(project.id, &settings).unwrap();
+    db.save_project_work_queue(project.id, &queue).unwrap();
+    let saved = || db.load_project_work_queue(project.id).unwrap().unwrap();
+
+    let mut app = start_with_db(db_path.clone());
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press("id:wq-unmatched-toggle").unwrap();
+    app.press("id:wq-queue-unmatched-github-issue-13").unwrap();
+    app.press("id:wq-inspector-start-now").unwrap();
+    app.wait_for("Run work from an untrusted author?").unwrap();
+    let warning = "app · GitHub · Issue #13\nOpened by @mallory, not one of the project's members and collaborators.";
+    app.wait_for(warning).unwrap();
+    app.press("id:manual-start-dialog >> role:button[Cancel]")
+        .unwrap();
+    assert!(db.list_all_workflow_runs().unwrap().is_empty());
+    let ready = saved();
+    let item = ready.work_item(&key).unwrap();
+    assert_eq!(item.stage, WorkQueueStage::ReadyForAgents);
+    assert!(!ready.automatic_start_allowed(item));
+
+    app.press_key("alt+mod+enter").unwrap();
+    app.wait_for(warning).unwrap();
+    app.press("role:button[Run Once]").unwrap();
+    app.wait_for("Run #1 succeeded").unwrap();
+    app.press("id:wq-inspector-requeue").unwrap();
+    app.press("id:wq-inspector-start-now").unwrap();
+    app.wait_for("Run work from an untrusted author?").unwrap();
+    app.press("id:manual-start-dialog >> role:button[Cancel]")
+        .unwrap();
+
+    for confirm in [true, false] {
+        app.press("id:sidebar-workflows-1").unwrap();
+        app.press("id:wfo-row-triage").unwrap();
+        app.press("id:wfo-inspector-run").unwrap();
+        app.press("id:wfo-run-issue-item-github-issue-13").unwrap();
+        app.press("id:wfo-run-start").unwrap();
+        app.wait_for(warning).unwrap();
+        if confirm {
+            app.press("id:manual-start-dialog >> role:button[Cancel]")
+                .unwrap();
+            assert_eq!(db.list_all_workflow_runs().unwrap().len(), 1);
+            app.press("id:wfo-run-start").unwrap();
+            app.wait_for(warning).unwrap();
+            app.press("role:button[Run Once]").unwrap();
+            runs_once_saved(&mut app, &db_path, |n, status| {
+                n == 2 && status == factory_core::RunExecutionState::Succeeded
+            });
+        } else {
+            app.press("id:manual-start-dialog >> role:button[Cancel]")
+                .unwrap();
+            app.wait_for("id:wfo-run-start").unwrap();
+        }
+    }
+    assert_eq!(db.list_all_workflow_runs().unwrap().len(), 2);
+    assert!(
+        db.load_project_settings(project.id)
+            .unwrap()
+            .unwrap()
+            .sources
+            .get(&source)
+            .unwrap()
+            .settings
+            .trusted_authors_only
+    );
+    let ready = saved();
+    assert!(!ready.automatic_start_allowed(ready.work_item(&key).unwrap()));
+}
+
+#[test]
 fn work_queue_distinguishes_equal_numbers_across_sources_and_kinds() {
     use factory_github::{ProjectWorkQueue, QueueRunOutcome, WorkQueueStage};
     use factory_module_api::issues::{Issue, IssueList, PullRequest};
@@ -1090,6 +1197,7 @@ fn held_and_failed_runs_keep_the_original_work_key_after_changing_trackers() {
         db.save_workflow_run(&run).unwrap();
         let record = HeldRunRecord {
             task: "Release".to_owned(),
+            input_keys: Vec::new(),
             pull_request: None,
             work_key: Some(key.clone()),
             inputs: [("item.key".to_owned(), "#12".to_owned())].into(),
@@ -1124,6 +1232,16 @@ fn held_and_failed_runs_keep_the_original_work_key_after_changing_trackers() {
             open_first_run(&mut app);
             app.wait_for(action).unwrap();
             app.press(action).unwrap();
+            if number == 2 {
+                // The original source is gone. Starting fresh still needs consent,
+                // whereas resuming the existing run above does not.
+                app.wait_for("Run work from an untrusted author?").unwrap();
+                app.press("id:manual-start-dialog >> role:button[Cancel]")
+                    .unwrap();
+                assert_eq!(db.list_all_workflow_runs().unwrap().len(), 1);
+                app.press(action).unwrap();
+                app.press("role:button[Run Once]").unwrap();
+            }
             app.wait_for("id:wf-failed-retry-step").unwrap();
             let failed = db.list_retryable_workflow_runs().unwrap();
             assert_eq!(failed.len(), 1);
@@ -1177,6 +1295,7 @@ fn a_held_runs_banner_shows_every_lanes_button() {
     .unwrap();
     let record = HeldRunRecord {
         task: "Release".to_owned(),
+        input_keys: Vec::new(),
         pull_request: None,
         work_key: None,
         inputs: Default::default(),
@@ -1271,6 +1390,7 @@ fn save_run_held_for_changed_settings(
     );
     let record = HeldRunRecord {
         task: workflow.to_owned(),
+        input_keys: Vec::new(),
         pull_request: None,
         work_key: None,
         inputs: Default::default(),

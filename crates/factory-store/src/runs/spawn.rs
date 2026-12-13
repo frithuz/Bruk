@@ -121,7 +121,7 @@ pub(crate) enum RunInputs {
     /// Run… supplies text and selected work keys by input name.
     Given(BTreeMap<String, RunValue>),
     /// Restart Fresh's: the inputs an earlier run was started with, for the same issue.
-    Again(RunStart),
+    Again(Box<RunStart>),
 }
 
 /// A run's inputs, worked out from what they were given (see [`resolve_run_inputs`]).
@@ -131,6 +131,7 @@ pub(crate) struct RunStart {
     inputs: BTreeMap<String, String>,
     /// Selected issues and pull requests by input name, including private fetch metadata.
     issues: Vec<(String, Issue)>,
+    input_keys: Vec<WorkKey>,
     /// The item the run is for. A pull request determines the checkout when both kinds are supplied.
     pub(crate) work_key: Option<WorkKey>,
     /// The selected pull request, kept separately from the formatted inputs for restarts.
@@ -153,6 +154,7 @@ impl RunStart {
         Self {
             inputs,
             issues: Vec::new(),
+            input_keys: Vec::new(),
             work_key,
             pull_request,
             issue_key,
@@ -178,7 +180,7 @@ pub(crate) fn resolve_run_inputs(
     issue: impl Fn(&WorkKey) -> Option<Issue>,
 ) -> Result<RunStart, NotStarted> {
     let values = match given {
-        RunInputs::Again(start) => return Ok(start),
+        RunInputs::Again(start) => return Ok(*start),
         RunInputs::Issue(key) => {
             if let Some(reason) = workflow.intake_problem(key.kind) {
                 return Err(NotStarted::Incompatible {
@@ -196,6 +198,7 @@ pub(crate) fn resolve_run_inputs(
     let mut start = RunStart {
         inputs: BTreeMap::new(),
         issues: Vec::new(),
+        input_keys: Vec::new(),
         work_key: None,
         pull_request: None,
         issue_key: None,
@@ -237,6 +240,7 @@ pub(crate) fn resolve_run_inputs(
             start.issue_key = found.key.clone();
             start.task = one_line(&found.title);
         }
+        start.input_keys.push(key.clone());
         start.issues.push((name.clone(), found));
     }
     if !missing.is_empty() {
@@ -431,6 +435,7 @@ pub(crate) fn spawn_real_workflow_run(
                     );
 
                     Some(Ok(RunLaunch {
+                        input_keys: start.input_keys,
                         request,
                         task,
                         from_queue,
@@ -518,6 +523,7 @@ pub(crate) fn spawn_real_workflow_run(
 
 /// What a run is launched with, besides its request.
 pub(crate) struct RunLaunch {
+    input_keys: Vec<WorkKey>,
     pub(crate) request: WorkflowRunRequest,
     from_queue: bool,
     /// Its title: its issue's title, or else its workflow's name.
@@ -668,13 +674,15 @@ fn workflow_agents(request: &WorkflowRunRequest) -> Vec<StepAgent> {
 /// Resume, Retry Step and Restart Fresh keep the original target even if the
 /// project changed trackers or the run never had a queue item.
 pub(crate) fn held_run_start(record: &HeldRunRecord) -> RunStart {
-    RunStart::again(
+    let mut start = RunStart::again(
         record.inputs.clone(),
         record.work_key.clone(),
         record.pull_request.clone(),
         held_issue_key(record),
         &record.task,
-    )
+    );
+    start.input_keys = record.input_keys.clone();
+    start
 }
 
 /// The key held run `record`'s issue was named by when the run started: what its workflow's
@@ -744,6 +752,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                         view
                     });
                     Some(RunLaunch {
+                        input_keys: start.input_keys,
                         request,
                         task: held.record.task.clone(),
                         from_queue: false,
@@ -830,6 +839,7 @@ impl RunLaunch {
 fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     let record = launch.active_record();
     let RunLaunch {
+        input_keys,
         request,
         from_queue,
         task,
@@ -1239,6 +1249,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 saved: persisted.clone(),
                                 record: HeldRunRecord {
                                     task: task.clone(),
+                                    input_keys: input_keys.clone(),
                                     pull_request: pull_request.clone(),
                                     work_key: work_key.clone(),
                                     inputs: held_inputs.clone(),
@@ -1263,6 +1274,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 saved: persisted.clone(),
                                 record: HeldRunRecord {
                                     task: task.clone(),
+                                    input_keys: input_keys.clone(),
                                     pull_request: pull_request.clone(),
                                     work_key: work_key.clone(),
                                     inputs: held_inputs.clone(),
@@ -1610,9 +1622,12 @@ Body: "Stop\u000a\u202e$(id)""#
                 "ahead": [],
             }))
             .unwrap();
-            let again =
-                resolve_run_inputs(&workflow, RunInputs::Again(held_run_start(&held)), |_| None)
-                    .unwrap();
+            let again = resolve_run_inputs(
+                &workflow,
+                RunInputs::Again(Box::new(held_run_start(&held))),
+                |_| None,
+            )
+            .unwrap();
             assert_eq!(again.pull_request.as_ref(), Some(&pull));
             assert_eq!(again.inputs("GitHub"), values);
         }
@@ -1714,6 +1729,7 @@ steps:
             assert_eq!(request.pull_request, start.pull_request);
             assert_eq!(request.pull_request.is_some(), number == 3);
             let launch = RunLaunch {
+                input_keys: start.input_keys,
                 request,
                 task: start.task,
                 from_queue,

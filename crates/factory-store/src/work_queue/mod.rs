@@ -265,6 +265,17 @@ pub fn toggle_work_queue_unmatched_expanded() {
 }
 
 pub fn start_work_queue_issue(key: &WorkKey) {
+    request_start(key.clone(), false);
+}
+
+fn request_start(key: WorkKey, next: bool) {
+    let project = core().with_untracked(|core| core.selected_project_name());
+    crate::manual_start::request(project, vec![key.clone()], false, move |_| {
+        start_selected_issue(&key, next);
+    });
+}
+
+fn start_selected_issue(key: &WorkKey, next: bool) {
     let mut real_run = None;
     batch(|| {
         core().with_untracked(|core| {
@@ -297,8 +308,14 @@ pub fn start_work_queue_issue(key: &WorkKey) {
                         Ok(run_number) => {
                             let issue = queue.work_reference(key);
                             queues.work_queue_selected_issue = Some(key.clone());
+                            let action = if next {
+                                shell.active_view = ActiveView::WorkQueue;
+                                "Started next queued issue"
+                            } else {
+                                "Started issue"
+                            };
                             shell.status_message =
-                                Some(format!("Started issue {issue} as run #{run_number}"));
+                                Some(format!("{action} {issue} as run #{run_number}"));
                             queues.persist_active_work_queue(core);
                             if !demo {
                                 real_run = Some(name);
@@ -451,68 +468,36 @@ pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<&Work
 }
 
 pub fn start_next_queued_issue() {
-    let mut started_issue = None;
-    batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                queues().update(|queues| {
-                    let name = core.selected_project_name();
-                    let demo = core.demo_mode;
-                    // Issues whose workflow is switched off, can't take issues or is held back
-                    // (BRUK-106) wait; the next one that can start does.
-                    let held = if demo {
-                        BTreeMap::new()
-                    } else {
-                        project_settings().with_untracked(|settings| {
-                            workflows().with_untracked(|workflows| {
-                                queues
-                                    .work_queues
-                                    .get(&name)
-                                    .map_or_else(BTreeMap::new, |queue| {
-                                        waiting_queue_workflows(core, settings, workflows, queue)
-                                    })
-                            })
-                        })
-                    };
-                    let queue = queues.ensure_queue_mut(core, &name);
-                    let next = queue.start_next_queued_where(|item| {
-                        !held.contains_key(&(item.workflow_name.clone(), item.work_key.kind))
-                    });
-                    if let Err(WorkQueueError::NoQueuedIssues) = next
-                        && let Some(wait) = queue
-                            .items_in_stage(WorkQueueStage::ReadyForAgents)
-                            .first()
-                            .and_then(|item| {
-                                held.get(&(item.workflow_name.clone(), item.work_key.kind))
-                            })
-                    {
-                        shell.status_message =
-                            Some(format!("No queued issue can start: {}", wait.message()));
-                        return;
-                    }
-                    match next {
-                        Ok((key, run_number)) => {
-                            let issue = queue.work_reference(&key);
-                            shell.active_view = ActiveView::WorkQueue;
-                            queues.work_queue_selected_issue = Some(key.clone());
-                            shell.status_message = Some(format!(
-                                "Started next queued issue {issue} as run #{run_number}"
-                            ));
-                            queues.persist_active_work_queue(core);
-                            if !demo {
-                                started_issue = Some((name, key));
-                            }
-                        }
-                        Err(err) => {
-                            shell.status_message = Some(err.to_string());
-                        }
-                    }
+    let next = core().with_untracked(|core| {
+        let name = core.selected_project_name();
+        let queue = queues().with_untracked(|queues| queues.queue_for_name(core, &name));
+        let held = if core.demo_mode {
+            BTreeMap::new()
+        } else {
+            project_settings().with_untracked(|settings| {
+                workflows().with_untracked(|workflows| {
+                    waiting_queue_workflows(core, settings, workflows, &queue)
                 })
             })
-        })
+        };
+        queue
+            .next_queued_where(|item| {
+                !held.contains_key(&(item.workflow_name.clone(), item.work_key.kind))
+            })
+            .ok_or_else(|| {
+                queue
+                    .items_in_stage(WorkQueueStage::ReadyForAgents)
+                    .first()
+                    .and_then(|item| held.get(&(item.workflow_name.clone(), item.work_key.kind)))
+                    .map_or_else(
+                        || WorkQueueError::NoQueuedIssues.to_string(),
+                        |wait| format!("No queued issue can start: {}", wait.message()),
+                    )
+            })
     });
-    if let Some((project_name, key)) = started_issue {
-        start_queue_item_run(&project_name, &key, true);
+    match next {
+        Ok(key) => request_start(key, true),
+        Err(message) => set_status_message(message),
     }
 }
 

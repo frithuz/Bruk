@@ -1218,6 +1218,20 @@ fn settle_held_run_settings(run_id: &str, undo: bool) {
 /// same issue, and stops the held one, keeping its finished work and its worktree. The new run
 /// takes the held one's place in the work queue. A workflow switched off since starts none.
 pub fn restart_held_run_fresh(run_id: &str) {
+    let Some((project, keys)) = held_runs().with_untracked(|held| {
+        let run = held.runs.get(run_id)?;
+        // Older records only carry the primary work key.
+        let mut keys = run.record.input_keys.clone();
+        keys.extend(run.record.work_key.clone());
+        Some((run.saved.project_name.clone(), keys))
+    }) else {
+        return;
+    };
+    let id = run_id.to_owned();
+    crate::manual_start::request(project, keys, true, move |_| restart_confirmed(&id));
+}
+
+fn restart_confirmed(run_id: &str) {
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
         return;
     };
@@ -1225,7 +1239,7 @@ pub fn restart_held_run_fresh(run_id: &str) {
     let started = spawn_real_workflow_run(
         &saved.project_name,
         &saved.workflow_id,
-        RunInputs::Again(held_run_start(&run.record)),
+        RunInputs::Again(Box::new(held_run_start(&run.record))),
         true,
     );
     let (new_run_id, new_number) = match started {

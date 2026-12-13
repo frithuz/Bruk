@@ -49,6 +49,10 @@ pub(crate) fn shell() -> impl IntoElement {
             || store::active_view() != ActiveView::WorkflowEditor,
             top_header_bar,
         ))
+        .child(when(
+            || store::manual_start_warning().is_some(),
+            manual_start_dialog,
+        ))
         .child(when(store::updater_banner_visible, update_banner))
         .child(module_shortcuts())
         .child(when(
@@ -1876,6 +1880,41 @@ fn status_banner() -> impl IntoElement {
         )
 }
 
+fn manual_start_dialog() -> impl IntoElement {
+    let title = "Run work from an untrusted author?";
+    let panel = view()
+        .test_id("manual-start-dialog")
+        .w(px(440.0))
+        .p(px(20.0))
+        .gap(px(14.0))
+        .rounded(px(12.0))
+        .bg(palette::card_bg())
+        .child(text(title).font_weight(FontWeight::SEMIBOLD).text_color(palette::text_primary()))
+        .child(scroll().max_h(px(180.0)).child(
+            text(|| store::manual_start_warning().unwrap_or_default())
+                .text_size(px(13.0))
+                .text_color(palette::text_primary())
+        ))
+        .child(text("The workflow may act on instructions from this author. Only continue if you’ve reviewed the work. This allows one run and leaves trust settings unchanged.")
+            .text_size(px(13.0)).text_color(palette::text_secondary()))
+        .child(view().flex_row().justify_end().gap(px(8.0))
+            .child(secondary_button("Cancel", store::cancel_manual_start))
+            .child(primary_button("Run Once", store::confirm_manual_start)));
+    nsh_base::dialog()
+        .label(title)
+        .animation(nsh_core::ModalAnimation::None)
+        .on_cancel(store::cancel_manual_start)
+        .child(
+            view()
+                .flex_1()
+                .p(px(20.0))
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000055))
+                .child(panel),
+        )
+}
+
 fn update_banner() -> impl IntoElement {
     use crate::updater::{UpdaterState, format_bytes};
 
@@ -1927,30 +1966,28 @@ fn update_banner() -> impl IntoElement {
             let mut actions = view().flex_row().items_center().gap(px(8.0));
             match &state {
                 UpdaterState::Available(update) if update.can_install => {
-                    actions = actions.child(update_banner_primary_button(
+                    actions = actions.child(primary_button(
                         "Download Update",
                         store::download_available_update,
                     ));
                 }
                 UpdaterState::Available(_) => {
-                    actions = actions.child(update_banner_primary_button(
-                        "Download",
-                        store::open_update_download_url,
-                    ));
+                    actions =
+                        actions.child(primary_button("Download", store::open_update_download_url));
                 }
                 UpdaterState::ReadyToRestart { .. } => {
                     actions = actions
-                        .child(update_banner_secondary_button(
+                        .child(secondary_button(
                             "Install on Quit",
                             store::stage_update_for_quit,
                         ))
-                        .child(update_banner_primary_button(
+                        .child(primary_button(
                             "Restart to Update",
                             store::install_and_restart_update,
                         ));
                 }
                 UpdaterState::StagedOnQuit { .. } => {
-                    actions = actions.child(update_banner_secondary_button(
+                    actions = actions.child(secondary_button(
                         "Restart Now",
                         store::restart_for_staged_update,
                     ));
@@ -1959,10 +1996,7 @@ fn update_banner() -> impl IntoElement {
             }
 
             if !state.is_busy() {
-                actions = actions.child(update_banner_secondary_button(
-                    "Later",
-                    store::dismiss_updater_banner,
-                ));
+                actions = actions.child(secondary_button("Later", store::dismiss_updater_banner));
             }
 
             view()
@@ -1981,10 +2015,7 @@ fn update_banner() -> impl IntoElement {
         }))
 }
 
-fn update_banner_primary_button(
-    label: &'static str,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+fn primary_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
     button()
         .on_press(on_press)
         .px(px(10.0))
@@ -2000,10 +2031,7 @@ fn update_banner_primary_button(
         )
 }
 
-fn update_banner_secondary_button(
-    label: &'static str,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+fn secondary_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
     button()
         .on_press(on_press)
         .px(px(10.0))

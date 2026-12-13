@@ -1196,6 +1196,11 @@ impl ProjectWorkQueue {
         None
     }
 
+    /// Explain the same author exclusion as automatic intake, even after manual queueing.
+    pub fn manual_start_warning(&self, key: &WorkKey) -> Option<String> {
+        self.author_failure(key, self.snapshot(key)?)
+    }
+
     fn author_failure(&self, key: &WorkKey, issue: &Issue) -> Option<String> {
         let rules = self.source_rules.get(&key.source_id);
         if !issue.author_trusted && rules.is_none_or(|rules| rules.trusted_authors_only) {
@@ -2129,13 +2134,18 @@ impl ProjectWorkQueue {
         startable: impl Fn(&WorkQueueItem) -> bool,
     ) -> Result<(WorkKey, u32), WorkQueueError> {
         let next_issue = self
-            .items_in_stage(WorkQueueStage::ReadyForAgents)
-            .into_iter()
-            .find(|item| self.can_start_item(item) && startable(item))
-            .map(|item| item.work_key.clone())
+            .next_queued_where(startable)
             .ok_or(WorkQueueError::NoQueuedIssues)?;
         let run_number = self.start_issue(&next_issue)?;
         Ok((next_issue, run_number))
+    }
+
+    /// Choose the exact item before asking for confirmation, without reserving a slot.
+    pub fn next_queued_where(&self, startable: impl Fn(&WorkQueueItem) -> bool) -> Option<WorkKey> {
+        self.items_in_stage(WorkQueueStage::ReadyForAgents)
+            .into_iter()
+            .find(|item| self.can_start_item(item) && startable(item))
+            .map(|item| item.work_key.clone())
     }
 
     /// Overrides the workflow assigned to a queued issue.
@@ -3781,6 +3791,12 @@ mod tests {
             Some(WorkQueueStage::ReadyForAgents)
         );
 
+        assert_eq!(
+            queue.manual_start_warning(&sample_issue(4)).as_deref(),
+            Some("Opened by @stranger, not one of the project's members and collaborators")
+        );
+        assert!(queue.manual_start_warning(&sample_issue(1)).is_none());
+
         // A queued issue whose author turns out not to be trusted goes back to Unmatched.
         let mut demoted = issues.clone();
         demoted[1].author_trusted = false;
@@ -3801,6 +3817,7 @@ mod tests {
             .trusted_authors_only = false;
         let diff = queue.apply_issues("acme/my-app", &demoted);
         assert_eq!(diff.newly_queued, [2, 3, 5, 6].map(sample_issue));
+        assert!(queue.manual_start_warning(&sample_issue(4)).is_none());
         assert!(queue.unmatched_issues.is_empty());
     }
 

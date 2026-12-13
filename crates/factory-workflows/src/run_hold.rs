@@ -244,6 +244,9 @@ pub struct HeldRunRecord {
     pub task: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_key: Option<WorkKey>,
+    /// Every work input, so Restart Fresh can check authors beyond the primary work item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_keys: Vec<WorkKey>,
     /// Private checkout metadata retained for a fresh start, even after the queue changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<factory_module_api::issues::PullRequest>,
@@ -994,6 +997,7 @@ steps:
         template.loop_attempt = Some(2);
         let record = HeldRunRecord {
             task: "Fix it".to_owned(),
+            input_keys: Vec::new(),
             pull_request: None,
             work_key: Some(WorkKey::new(
                 factory_types::ProjectSourceId::new("plan"),

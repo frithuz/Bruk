@@ -24,6 +24,7 @@ mod jobs;
 mod load;
 mod machines;
 mod main_window;
+mod manual_start;
 mod mcp;
 mod module_pages;
 mod module_views;
@@ -156,6 +157,7 @@ pub use machines::{
     update_all_suggested_cores, update_machine_core,
 };
 pub use main_window::{MAIN_WINDOW_ID, hand_over_main_window, main_window};
+pub use manual_start::{cancel_manual_start, confirm_manual_start, manual_start_warning};
 pub use mcp::{
     McpServerError, ProjectMcpView, apply_mcp_fix, open_project_mcp_file, project_mcp_view,
 };

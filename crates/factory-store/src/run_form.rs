@@ -246,15 +246,26 @@ pub fn start_run_from_form(workflow_id: &str) -> bool {
     let (project, demo) =
         core().with_untracked(|core| (core.selected_project_name(), core.demo_mode));
     let values = run_form().with_untracked(|form| form.values_for(&project, workflow_id));
-    let started = if demo {
-        start_demo_run(workflow_id, &values)
-    } else {
-        spawn_real_workflow_run(&project, workflow_id, RunInputs::Given(values), true).is_ok()
-    };
-    if started {
-        close_run_forms();
-    }
-    started
+    let keys = values
+        .values()
+        .filter_map(|value| match value {
+            RunValue::Issue(key) => Some(key.clone()),
+            RunValue::Text(_) => None,
+        })
+        .collect();
+    let workflow = workflow_id.to_owned();
+    crate::manual_start::request(project, keys, false, move |project| {
+        let workflow_id = workflow.as_str();
+        let started = if demo {
+            start_demo_run(workflow_id, &values)
+        } else {
+            spawn_real_workflow_run(project, workflow_id, RunInputs::Given(values), true).is_ok()
+        };
+        if started {
+            close_run_forms();
+        }
+        started
+    })
 }
 
 /// Demo Mode's Run…, which starts no real run: the workflow's overview counts one, titled after
