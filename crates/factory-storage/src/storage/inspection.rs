@@ -1,8 +1,12 @@
 //! A fresh, read-only transaction for a narrowly projected saved-data query.
 //! This path never enters ProjectDatabase setup, recovery or preferences migration.
-use rusqlite::{Connection, OpenFlags};
+use factory_workflow_runtime::journal::Phase;
+use factory_workflows::RunExecutionState;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Deserialize;
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -46,6 +50,17 @@ impl Saved {
         if active != regular(&shm)? {
             return Err(Unavailable);
         }
+        // WAL databases have both file format version bytes set to 2.
+        // A rollback-mode database still needs SQLite's normal read lock
+        // even if no journal has been created by the exclusive writer yet.
+        let mut header = [0; 20];
+        fs::File::open(db)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .map_err(|_| Unavailable)?;
+        if &header[..16] != b"SQLite format 3\0" {
+            return Err(Unavailable);
+        }
+        let closed_wal = !active && header[18..] == [2, 2];
         let before = fs::metadata(db)
             .and_then(|m| m.modified())
             .map_err(|_| Unavailable)?;
@@ -62,10 +77,10 @@ impl Saved {
                 write!(uri, "%{b:02X}").unwrap();
             }
         }
-        uri.push_str(if active {
-            "?mode=ro&readonly_shm=1"
-        } else {
+        uri.push_str(if closed_wal {
             "?mode=ro&immutable=1"
+        } else {
+            "?mode=ro&readonly_shm=1"
         });
         let conn = Connection::open_with_flags(
             uri,
@@ -94,83 +109,9 @@ impl Saved {
     }
 
     /// Can a consistent transaction be opened on a supported schema?
-    pub fn available(&self) -> bool {
+    #[cfg(test)]
+    fn available(&self) -> bool {
         self.read(|_| Ok(())).is_ok()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
-        fs::read_dir(dir)
-            .unwrap()
-            .map(|e| {
-                let p = e.unwrap().path();
-                let bytes = fs::read(&p).unwrap();
-                (p, bytes)
-            })
-            .collect()
-    }
-    #[test]
-    fn read_from_separate_process() {
-        let Some(db) = std::env::var_os("BRUK_INSPECTION_TEST_DB") else {
-            return;
-        };
-        let saved = Saved(Some(db.into()));
-        let count: i64 = saved
-            .read(|conn| Ok(conn.query_row("SELECT count(*) FROM projects", [], |r| r.get(0))?))
-            .unwrap();
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn absent_closed_and_live_wal() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("private ?#");
-        let db = dir.join("bruk.db");
-        let saved = Saved(Some(db.clone()));
-        assert!(!saved.available());
-        assert!(!dir.exists());
-        let writer = super::super::ProjectDatabase::open(&db).unwrap();
-        let count = || {
-            saved
-                .read(|conn| {
-                    Ok(conn
-                        .query_row("SELECT count(*) FROM projects", [], |r| r.get::<_, i64>(0))?)
-                })
-                .unwrap()
-        };
-        writer
-            .conn
-            .execute(
-                "INSERT INTO projects(name,root_path) VALUES('a','PRIVATE')",
-                [],
-            )
-            .unwrap();
-        let before = contents(&dir);
-        // SQLite reuses the writer's writable shm mapping in the same process.
-        // The help executable always opens its own read-only mapping.
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "storage::inspection::tests::read_from_separate_process",
-            ])
-            .env("BRUK_INSPECTION_TEST_DB", &db)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert!(contents(&dir) == before);
-        drop(writer);
-        let before = contents(&dir);
-        assert_eq!(count(), 1);
-        assert_eq!(contents(&dir), before);
-        let writer = Connection::open(&db).unwrap();
-        writer.pragma_update(None, "user_version", 999).unwrap();
-        drop(writer);
-        let before = contents(&dir);
-        assert!(!saved.available());
-        assert_eq!(contents(&dir), before);
     }
 }
 
@@ -195,25 +136,17 @@ fn project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
 
 impl Saved {
     pub fn projects(&self, after: i64) -> Result<Vec<Project>, Unavailable> {
-        self.read(|conn|{
- let mut statement=conn.prepare("SELECT id, substr(name,1,257) FROM projects WHERE id>?1 AND id>0 ORDER BY id LIMIT 51")?;
- Ok(statement.query_map([after],project)?.collect::<Result<_,_>>()?)
- })
-    }
-
-    pub fn project(&self, id: i64) -> Result<Project, Unavailable> {
         self.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT id, substr(name,1,257) FROM projects WHERE id=?1 AND id>0",
-                [id],
-                project,
-            )?)
+            let mut statement = conn.prepare(
+                "SELECT id, substr(name,1,257) FROM projects
+                 WHERE id>?1 AND id>0 ORDER BY id LIMIT 51",
+            )?;
+            Ok(statement
+                .query_map([after], project)?
+                .collect::<Result<_, _>>()?)
         })
     }
 }
-
-use rusqlite::OptionalExtension;
-use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct Settings {
@@ -248,7 +181,14 @@ fn settings<T: serde::de::DeserializeOwned>(
     conn: &Connection,
     id: i64,
 ) -> Result<Option<T>, Unavailable> {
-    let raw:Option<String>=conn.query_row("SELECT CASE WHEN length(value_json)<=2097152 THEN value_json END FROM project_settings WHERE project_id=?1",[id],|r|r.get(0)).optional()?;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT CASE WHEN length(value_json)<=2097152 THEN value_json END
+         FROM project_settings WHERE project_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
     raw.map(|s| serde_json::from_str(&s).map_err(|_| Unavailable))
         .transpose()
 }
@@ -268,8 +208,8 @@ impl Saved {
             let limits = conn
                 .query_row(
                     "SELECT json_extract(value_json,'$.general.max_parallel_steps'),
- json_extract(value_json,'$.general.max_concurrent_subagents') FROM app_settings
- WHERE key=?1 AND json_extract(value_json,'$.schema_version')=?2",
+                            json_extract(value_json,'$.general.max_concurrent_subagents') FROM app_settings
+                     WHERE key=?1 AND json_extract(value_json,'$.schema_version')=?2",
                     (
                         super::PREFERENCES_KEY,
                         factory_config::preferences::PREFERENCES_SCHEMA_VERSION,
@@ -394,9 +334,6 @@ impl Saved {
     }
 }
 
-use factory_workflow_runtime::journal::Phase;
-use factory_workflows::RunExecutionState;
-
 pub struct RunSnapshot {
     pub state: Option<RunExecutionState>,
     pub retry_record: bool,
@@ -469,5 +406,80 @@ impl Saved {
             }
             Ok(snapshot)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                let bytes = fs::read(&p).unwrap();
+                (p, bytes)
+            })
+            .collect()
+    }
+    #[test]
+    fn read_from_separate_process() {
+        let Some(db) = std::env::var_os("BRUK_INSPECTION_TEST_DB") else {
+            return;
+        };
+        let saved = Saved(Some(db.into()));
+        let count: i64 = saved
+            .read(|conn| Ok(conn.query_row("SELECT count(*) FROM projects", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn absent_closed_and_live_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private ?#");
+        let db = dir.join("bruk.db");
+        let saved = Saved(Some(db.clone()));
+        assert!(!saved.available());
+        assert!(!dir.exists());
+        let writer = super::super::ProjectDatabase::open(&db).unwrap();
+        let count = || {
+            saved
+                .read(|conn| {
+                    Ok(conn
+                        .query_row("SELECT count(*) FROM projects", [], |r| r.get::<_, i64>(0))?)
+                })
+                .unwrap()
+        };
+        writer
+            .conn
+            .execute(
+                "INSERT INTO projects(name,root_path) VALUES('a','PRIVATE')",
+                [],
+            )
+            .unwrap();
+        let before = contents(&dir);
+        // SQLite reuses the writer's writable shm mapping in the same process.
+        // The help executable always opens its own read-only mapping.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::inspection::tests::read_from_separate_process",
+            ])
+            .env("BRUK_INSPECTION_TEST_DB", &db)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(contents(&dir) == before);
+        drop(writer);
+        let before = contents(&dir);
+        assert_eq!(count(), 1);
+        assert_eq!(contents(&dir), before);
+        let writer = Connection::open(&db).unwrap();
+        writer.pragma_update(None, "user_version", 999).unwrap();
+        drop(writer);
+        let before = contents(&dir);
+        assert!(!saved.available());
+        assert_eq!(contents(&dir), before);
     }
 }

@@ -364,14 +364,15 @@ class Protocol(unittest.TestCase):
         self.assertEqual(r["tools"][0]["decision"], "denied")
         self.assertEqual(explain("", sandbox="read_only", servers=["docs"])["servers"][0]["decision"], "excluded")
 
-    def installation(self):
+    def installation(self, wal=True):
         root = self.client.cwd / "installation"
         home = root / "home"
         home.mkdir(parents=True)
         db = sqlite3.connect(home / "bruk.db")
         self.addCleanup(db.close)
+        if wal:
+            db.execute('PRAGMA journal_mode=WAL')
         db.executescript("""
-            PRAGMA journal_mode=WAL;
             PRAGMA user_version=11;
             CREATE TABLE projects(id INTEGER PRIMARY KEY,name TEXT,root_path TEXT);
             CREATE TABLE project_settings(project_id INTEGER PRIMARY KEY,value_json TEXT);
@@ -560,6 +561,16 @@ class Protocol(unittest.TestCase):
         recovery = read("interrupted")
         self.assertTrue(recovery["outcome_uncertain"])
         self.assertIn("Recover Run", recovery["action"])
+
+    def test_locked_store(self):
+        root, db = self.installation(wal=False)
+        c = self.connect(root, "--app-data")
+        before = {p: p.read_bytes() for p in c.home.iterdir()}
+        db.execute("BEGIN EXCLUSIVE")
+        c.rejects("list_projects")
+        db.rollback()
+        self.assertEqual(before, {p: p.read_bytes() for p in c.home.iterdir()})
+        self.assertEqual(c.call("list_projects")["projects"], [])
 
 
 if __name__ == "__main__":
