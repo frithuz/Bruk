@@ -154,6 +154,49 @@ impl ProjectDatabase {
         )?)
     }
 
+    pub fn workflow_journal_revision(
+        &self,
+        project: ProjectId,
+        id: &str,
+    ) -> Result<u64, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT revision FROM workflow_journals WHERE run_id=?1 AND project_id=?2",
+            params![id, project as i64],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
+    }
+
+    /// Stop is available even if this version cannot read the checkpoint.
+    /// Retain its original bytes, seal the row against late responses and
+    /// commit the final projection and event in the same transaction.
+    pub fn stop_unreadable_run(
+        &self,
+        saved: &PersistedWorkflowRun,
+        revision: u64,
+        event: &str,
+    ) -> Result<(), StorageError> {
+        self.in_transaction(|| {
+            if saved.status != factory_workflows::RunExecutionState::Stopped
+                || self.conn.execute(
+                    "UPDATE workflow_journals SET revision=revision+1,terminal=1
+                 WHERE run_id=?1 AND project_id=?2 AND revision=?3 AND terminal=0",
+                    params![saved.id, saved.project_id as i64, revision as i64],
+                )? != 1
+            {
+                return Err(StorageError::Journal(
+                    "The interrupted run has changed".into(),
+                ));
+            }
+            self.save_workflow_run(saved)?;
+            self.insert_run_events(
+                &saved.id,
+                saved.project_id,
+                current_unix_millis(),
+                &[event.to_owned()],
+            )
+        })
+    }
+
     pub fn workflow_journal(
         &self,
         project: ProjectId,

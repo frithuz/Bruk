@@ -264,6 +264,9 @@ pub use runs::overview::{
 pub use runs::project_runs::{
     InspectedRun, InspectedStep, ProjectRun, ProjectRunKind, WaitingRequest,
 };
+pub use runs::recovery::actions::{
+    RecoveryBanner, active_recovery_banner, continue_recovered_run, recover_run,
+};
 pub use runs::retry::{
     FailedRunBanner, active_failed_run_banner, queue_failed_run_banner, retry_failed_run,
 };

@@ -105,6 +105,7 @@ pub fn workflow_run_view() -> impl IntoElement {
                     // A run held before a step has no step to steer.
                     || {
                         !store::active_workflow_run_state().is_held()
+                            && store::active_workflow_run_state() != RunExecutionState::Interrupted
                             && !store::active_workflow_run().is_empty()
                     },
                     move || steering_composer_bar(steer_draft),
@@ -128,6 +129,7 @@ fn run_canvas(
         let steps = run.with(|run| run.steps.len());
         store::workflow_run_selected_step().min(steps.saturating_sub(1))
     });
+    let recovery = computed(store::active_recovery_banner);
     let held = computed(store::active_held_run_banner);
     let failed = computed(store::active_failed_run_banner);
     view()
@@ -138,6 +140,7 @@ fn run_canvas(
         .pb(px(14.0))
         .gap(px(14.0))
         .child(run_header(run))
+        .child(dynamic(move || recovery.get().map(recovery_banner)))
         .child(dynamic(move || {
             held.get()
                 .map(|banner| held_run_banner(banner, ui.collapsed_settings_files))
@@ -361,6 +364,75 @@ fn run_header_view(run: &HeaderShown) -> AnyElement {
                 .text_color(palette::text_muted()),
         )
         .into_element()
+}
+
+fn recovery_banner(banner: store::RecoveryBanner) -> impl IntoElement {
+    let mut panel = view()
+        .test_id("wf-recovery-banner")
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::pill_warning_border())
+        .bg(palette::pill_warning_bg())
+        .child(
+            text(banner.summary)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::pill_warning_text()),
+        );
+    for operation in banner.operations {
+        panel = panel.child(
+            text(operation)
+                .selectable(true)
+                .text_size(px(12.0))
+                .text_color(palette::text_primary()),
+        );
+    }
+    if let Some(error) = banner.error {
+        panel = panel.child(
+            text(error)
+                .test_id("wf-recovery-error")
+                .selectable(true)
+                .text_size(px(12.5))
+                .text_color(palette::destructive_text()),
+        );
+    }
+    let mut actions = view().flex_row().items_center().gap(px(8.0));
+    if banner.busy {
+        return panel.child(
+            text("Checking access and saved results…")
+                .test_id("wf-recovery-progress")
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        );
+    }
+    let id = banner.run_id.clone();
+    if banner.can_recover {
+        panel = panel.child(
+            text("Recover Run checks access and saved results. No work runs until you continue.")
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        );
+        actions = actions.child(held_banner_button(
+            "wf-recovery-check",
+            "Recover Run".into(),
+            move || store::recover_run(&id),
+        ));
+    } else if banner.can_continue {
+        actions = actions.child(held_banner_button(
+            "wf-recovery-continue",
+            "Continue".into(),
+            move || store::continue_recovered_run(&id),
+        ));
+    }
+    panel.child(actions.child(held_banner_button(
+        "wf-recovery-stop",
+        "Stop Run".into(),
+        move || {
+            store::stop_held_run(&banner.run_id);
+        },
+    )))
 }
 
 /// Says why the run is held before a step (BRUK-105): frozen, or needing its agent signed in,
@@ -1164,6 +1236,7 @@ fn output_tab_view(
         let step = step?;
         (step.status == RunStepStatus::NeedsApproval
             && !state.is_terminal()
+            && state != RunExecutionState::Interrupted
             && (!state.is_held()
                 || store::workflow_run_waiting_review_steps().contains(&step_index)))
         .then_some(step.gate_choices)

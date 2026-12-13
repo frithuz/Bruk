@@ -556,6 +556,10 @@ pub fn stop_workflow_run_by_id(run_id: &str) -> bool {
 }
 
 pub fn stop_workflow_run() {
+    if let Some(run) = super::recovery::actions::active_recovery_banner() {
+        stop_held_run(&run.run_id);
+        return;
+    }
     // A run held before a step isn't going: stopping it ends it where it stopped (BRUK-105).
     let held = run_views().with_untracked(|views| {
         held_runs()
@@ -665,6 +669,9 @@ pub fn workflow_run_waiting_review_steps() -> Vec<usize> {
             .enumerate()
             .filter(|(_, step)| step.status == RunStepStatus::NeedsApproval)
             .map(|(index, _)| index);
+        if run.execution_state == RunExecutionState::Interrupted {
+            return Vec::new();
+        }
         if run.execution_state.is_held() {
             return held_runs().with(|held| {
                 let Some(run) = views.shown_held_run(held) else {

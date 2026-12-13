@@ -1,6 +1,8 @@
 //! Startup only reads local state. The last journal and its ordered events
 //! are authoritative if the UI never received the worker's last message.
 
+pub(crate) mod actions;
+
 use super::{
     hold::{HeldRun, HeldRuns},
     registry::runner_registry,
@@ -17,6 +19,8 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct Interrupted {
+    pub(crate) busy: bool,
+    pub(crate) revision: Option<u64>,
     pub(crate) saved: PersistedWorkflowRun,
     pub(crate) journal: Option<Arc<Journal>>,
     pub(crate) error: Option<String>,
@@ -69,6 +73,10 @@ pub(super) fn discover(db: &ProjectDatabase, held: &mut HeldRuns) {
         held.interrupted.insert(
             id,
             Interrupted {
+                busy: false,
+                revision: db
+                    .workflow_journal_revision(saved.project_id, &saved.id)
+                    .ok(),
                 saved,
                 journal: journal.map(Arc::new),
                 error,

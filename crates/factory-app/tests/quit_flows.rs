@@ -109,7 +109,7 @@ states:
         .expect("quitting left the step's background process running");
 
     // A second restart must discover the same request without relaunching it.
-    for _ in 0..2 {
+    for restart in 0..2 {
         let mut reopened = start_with_db(db_path.clone());
         reopened.wait_until_idle().unwrap();
         let saved = db.list_all_workflow_runs().unwrap();
@@ -133,8 +133,30 @@ states:
                     factory_core::RunnerEvent::RunFinished { .. }
                 ))
         );
+        reopened.press("id:sidebar-inbox-btn").unwrap();
+        reopened.wait_for("id:inbox-held-open-run").unwrap();
+        reopened.press("id:inbox-held-open-run").unwrap();
+        reopened.wait_for("id:wf-recovery-check").unwrap();
+        if restart == 1 {
+            reopened.press("id:wf-recovery-check").unwrap();
+            reopened.wait_for(&format!("Wait/wait · bruk.shell · bruk.shell · target {} · attempt {} · Outcome unknown", journal.issued()[0].destination.target_hint(),journal.issued()[0].work.attempt)).unwrap();
+            let checked = db
+                .workflow_journal(run.project_id, &run.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(checked.issued().len(), 1);
+            assert_eq!(checked.issued()[0].operation_id(), request);
+            assert!(checked.issued()[0].uncertain());
+            reopened.press("id:wf-recovery-stop").unwrap();
+            reopened.wait_for("Stopped · step 1 of 1").unwrap();
+        }
         drop(reopened);
     }
+    let mut reopened = start_with_db(db_path.clone());
+    reopened.wait_until_idle().unwrap();
+    let saved = db.list_all_workflow_runs().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].status, factory_core::RunExecutionState::Stopped);
 }
 
 /// Bruk quits with its main window, whatever other window is open: it doesn't stay in the Dock or

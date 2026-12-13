@@ -771,7 +771,13 @@ impl Inbox {
         &mut self,
         run: &HeldRun,
     ) -> Option<nsh_core::notifications::Notification> {
-        let req = run.attention_request();
+        self.file_saved_request(run.attention_request())
+    }
+
+    fn file_saved_request(
+        &mut self,
+        req: AttentionRequest,
+    ) -> Option<nsh_core::notifications::Notification> {
         if self.inbox.pending.iter().any(|r| r.id == req.id) {
             return None;
         }
@@ -993,6 +999,38 @@ pub(crate) fn keep_held_gate_answer(gate_id: &str, decision: &GateDecision) -> b
 
 /// Files the Inbox items of the runs held when Bruk opened.
 pub(crate) fn file_held_run_items(inbox: &mut Inbox, held: &HeldRuns) {
+    for item in held.interrupted.values() {
+        let run = &item.saved;
+        let why = item.error.as_ref().unwrap_or(&run.summary).clone();
+        let title = format!("Run #{} was interrupted", run.run_number);
+        let state = run.status.label().to_owned();
+        let _ = inbox.file_saved_request(AttentionRequest {
+            id: held_run_item_id(&run.id),
+            kind: AttentionRequestKind::Setup,
+            agent: default_provider(),
+            project_name: run.project_name.clone(),
+            workflow_name: run.workflow_name.clone(),
+            context_label: super::run_context(&run.workflow_name, run.work_key.as_ref()),
+            run_number: run.run_number,
+            machine_name: "This Mac".to_owned(),
+            inbox_title: title.clone(),
+            inbox_subtitle: why.clone(),
+            menubar_title: format!("{} · {title}", run.project_name),
+            menubar_subtitle: format!("{} #{}", run.workflow_name, run.run_number),
+            waiting_minutes: 0,
+            past_reminder_threshold: false,
+            status_pill: state.clone(),
+            why_text: why.clone(),
+            deadline_badge: None,
+            timeout_footer: "Open the run to check its last saved work, or stop it.".into(),
+            note_placeholder: String::new(),
+            body: AttentionRequestBody::RunHeld(RunHeldDetail {
+                run_id: run.id.clone(),
+                state_label: state,
+                message: why,
+            }),
+        });
+    }
     for run in held.runs.values() {
         let _ = inbox.file_held_run(run);
     }
@@ -1073,6 +1111,10 @@ pub(crate) fn recheck_shown_held_run_agents() {
 
 /// Opens held run `run_id` in the run view, in place of the run its workflow's run view shows.
 pub fn open_held_run(run_id: &str) {
+    if held_runs().with_untracked(|held| held.interrupted.contains_key(run_id)) {
+        super::view::open_workflow_run_by_id(run_id);
+        return;
+    }
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
         return;
     };
@@ -1356,6 +1398,24 @@ fn restart_confirmed(run_id: &str) {
 
 /// Ends held run `run_id`: Stop Run on a run that is held. Returns whether it was held.
 pub fn stop_held_run(run_id: &str) -> bool {
+    if let Some(run) = held_runs().with_untracked(|held| held.interrupted.get(run_id).cloned()) {
+        if run.busy
+            || !runner_registry()
+                .lock()
+                .is_ok_and(|r| !r.active_runs.contains_key(run_id))
+        {
+            set_status_message("Wait until recovery finishes checking the operation.");
+            return false;
+        }
+        let summary = format!("Stopped interrupted run #{}", run.saved.run_number);
+        return end_saved_run(
+            SavedRun::Interrupted(&run),
+            summary,
+            "Stopped run",
+            true,
+            false,
+        );
+    }
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
         return false;
     };
@@ -1378,7 +1438,31 @@ fn end_held_run(
     finishes_queue_item: bool,
     may_clean_up: bool,
 ) -> bool {
-    let mut saved = run.saved.clone();
+    end_saved_run(
+        SavedRun::Held(run),
+        summary,
+        outcome,
+        finishes_queue_item,
+        may_clean_up,
+    )
+}
+
+enum SavedRun<'a> {
+    Held(&'a HeldRun),
+    Interrupted(&'a super::recovery::Interrupted),
+}
+
+fn end_saved_run(
+    run: SavedRun<'_>,
+    summary: String,
+    outcome: &str,
+    finishes_queue_item: bool,
+    may_clean_up: bool,
+) -> bool {
+    let (mut saved, record) = match run {
+        SavedRun::Held(item) => (item.saved.clone(), Some(&item.record)),
+        SavedRun::Interrupted(item) => (item.saved.clone(), None),
+    };
     let run_id = saved.id.clone();
     let usage = saved.view.usage.clone();
     let end = RunnerEvent::RunFinished {
@@ -1393,8 +1477,33 @@ fn end_held_run(
         summary: summary.clone(),
         error: None,
     };
+    apply_runner_event_to_view_data(&mut saved.view, &end);
+    // Stopped, as that end left its view.
+    saved.status = saved.view.execution_state;
+    saved.summary = summary.clone();
+    saved.finished_at = Some(current_unix_seconds());
     if let Some(db) = core().with_untracked(|c| c.db.clone()) {
         let result = (|| -> Result<(), String> {
+            let history = [end.to_history_json().map_err(|e| e.to_string())?];
+            if let SavedRun::Interrupted(item) = run {
+                if let Some(journal) = &item.journal {
+                    let store = factory_storage::JournalStore::new(db, saved.project_id);
+                    journal
+                        .as_ref()
+                        .clone()
+                        .stop_interrupted(&store, &history)?;
+                } else {
+                    db.lock()
+                        .map_err(|_| "Run storage is unavailable")?
+                        .stop_unreadable_run(
+                            &saved,
+                            item.revision.ok_or("Reopen Bruk to check the saved run")?,
+                            &history[0],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                return Ok(());
+            }
             let journal = db
                 .lock()
                 .map_err(|_| "Run storage is unavailable")?
@@ -1402,20 +1511,18 @@ fn end_held_run(
                 .map_err(|e| e.to_string())?;
             if let Some(mut journal) = journal {
                 let store = factory_storage::JournalStore::new(db, saved.project_id);
-                journal.stop_held(&store, &[end.to_history_json().map_err(|e| e.to_string())?])?;
+                journal.stop_held(&store, &history)?;
             }
             Ok(())
         })();
         if let Err(err) = result {
-            set_status_message(format!("Could not stop the held run. {err}"));
+            set_status_message(format!("Could not stop the run. {err}"));
             return false;
         }
+    } else if matches!(run, SavedRun::Interrupted(_)) {
+        set_status_message("Could not stop the interrupted run. Reopen Bruk to check storage.");
+        return false;
     }
-    apply_runner_event_to_view_data(&mut saved.view, &end);
-    // Stopped, as that end left its view.
-    saved.status = saved.view.execution_state;
-    saved.summary = summary.clone();
-    saved.finished_at = Some(current_unix_seconds());
     let mut finished_key = None;
     let key = (saved.project_name.clone(), saved.workflow_name.clone());
     let mut closed = None;
@@ -1442,6 +1549,7 @@ fn end_held_run(
             );
         }
         s.held.runs.remove(&run_id);
+        s.held.interrupted.remove(&run_id);
         s.workspace.saved_run_changed(s.core, saved.project_id);
         s.runs_overview.saved_run_changed(saved.project_id);
         s.run_views
@@ -1470,7 +1578,7 @@ fn end_held_run(
         }
         if finishes_queue_item
             && let Some(queue) = s.queues.work_queues.get_mut(&saved.project_name)
-            && let Some(issue) = run.queue_key(queue)
+            && let Some(issue) = saved.work_key.clone()
             && queue.finish_item_run(&issue, saved.run_number, QueueRunOutcome::Stopped)
         {
             finished_key = Some(issue);
@@ -1513,7 +1621,7 @@ fn end_held_run(
     }
     // The copies its parallel blocks' writing lanes worked in (BRUK-176) go as a stopped run's
     // do: unless failed runs keep theirs.
-    let copies = held_lane_copies(&run.record);
+    let copies = record.map(held_lane_copies).unwrap_or_default();
     if may_clean_up && !keep_failed && !copies.is_empty() {
         let removing = work_in_flight().start(format!(
             "{}: removing its lanes' copies",
@@ -1527,10 +1635,8 @@ fn end_held_run(
             });
         });
     }
-    let checkout = run
-        .record
-        .resume
-        .as_ref()
+    let checkout = record
+        .and_then(|r| r.resume.as_ref())
         .filter(|resume| resume.is_isolated_worktree);
     if worktree_goes && let Some(resume) = checkout {
         let project_root = core().with_untracked(|core| {
