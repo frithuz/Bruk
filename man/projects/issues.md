@@ -38,7 +38,8 @@ access to comment or change labels and status, including on pull requests from f
 - **Start matching work automatically** starts queued work at each sync, and each time one of the
   project's runs ends (finished, failed or stopped), until as many as **Runs at once for this
   project** says (1 to 16, 2 unless changed; also under Agents & limits) are in progress.
-  Stopping a run leaves its item in **Worked on**. With automatic starts off, queued items wait in
+  [Stopping a run](#stopping-and-resuming-work) leaves its item in **Worked on**.
+  With automatic starts off, queued items wait in
   Ready for agents until you press **Start Now**, which starts one whatever that limit says, its
   workflow getting the issue or pull request. Two of the project's runs failing in a row turn it off (see
   [Runs that fail in a row](#runs-that-fail-in-a-row)).
@@ -112,10 +113,10 @@ The Work Queue counts these stages separately in both Board and List.
   successful run can leave a pull request waiting for review. A failed run may offer
   [Retry Step](../workflows/README.md#retry-step-on-a-failed-run) in the inspector to continue
   the same run. **Re-queue Issue** sends open work back to Ready for agents for a new run.
-  Work you stopped stays in Worked on even if the tracker later closes it.
+  Work you stopped also stays here, even if the tracker later closes it.
 - **Done** shows work in a tracker state your project counts as complete. Select an item to
   see its completion date when available and how its last linked run ended. Done items stay
-  out of the open count, intake routing and **Run…**. New items must pass the search filters
+  out of the open count and **Run…**. New items must pass the search filters
   and any trusted author check. Work in progress or waiting on you keeps its run.
 
 Under **Project Settings › Issues & intake › What counts as done**, choose **Edit** beside
@@ -128,7 +129,48 @@ also count an open state such as **In Review** as Done.
 When a list omits work Bruk knows about, Bruk checks each missing item individually, even
 outside the source's date range. If a check fails or the source can't find the item, it stays
 where it was and that sync won't start it. Bruk checks again on the next sync. A confirmed
-reopening sends the item back through intake.
+reopening sends the item back through intake, subject to [Stop](#stopping-and-resuming-work).
+
+### When open work runs again
+
+After a run succeeds or fails, open work queues again automatically only when the work
+changes and a different intake wins. A new commit or title edit that leaves the same
+intake first doesn't start another run. Neither does losing a match and then returning
+to the same intake. Editing or reordering intakes resets the comparison for existing
+runs. Bruk waits for the next sync to establish that comparison if only the tracker can
+check a filter.
+
+For example, set up two pull request intakes. Have one run Review for `label:review`
+and the other run Fixes for `label:needs-fixes`. When Review finds a problem, replace
+`review` with `needs-fixes` to queue Fixes. After the fix, replace `needs-fixes` with
+`review` to queue another review. If Bruk sees the change during a run, it waits for
+that run to end before handing off.
+
+### Repeating completed work
+
+By default, intakes skip completed work. If you enable completed work on an intake,
+**every successful sync can queue it again, even when nothing changed**. The first
+eligible intake wins. Bruk waits while the item is queued, running or held. Finishing
+a run returns it to Done until the next sync. With automatic starts on, a workflow
+that posts a comment could post it again on every check.
+
+By default this applies only to work completed since you enabled the option. If the
+tracker supplies no completion date, Bruk uses the first change it sees from open to
+Done. Opt in to include already completed work to cover older items and those first
+seen complete without a date. The source's discovery window still limits which older
+items Bruk finds.
+
+### Stopping and resuming work
+
+**Stop** leaves the item in **Worked on** marked **Stopped**, including after a restart.
+It leaves the tracker state alone and doesn't count as a failure. It also suppresses
+repeats of completed work. There are two ways to resume.
+
+- Choose **Re-queue Issue** in the inspector to send the item to Ready for agents.
+  For completed work, Bruk must have verified a matching intake that accepts it.
+- Change the work so a different intake wins on a later sync. For example, replace
+  `review` with `needs-fixes` on the pull request above. Changing intake settings
+  alone won't undo Stop.
 
 ## GitHub
 

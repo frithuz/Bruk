@@ -115,7 +115,7 @@ pub enum NextIssueCheck {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRouting {
     pub intake_id: Option<IntakeId>,
-    /// Open work winner to compare against after the run, including no match.
+    /// Winner to compare against after the run, including no match.
     pub observed_intake_id: Option<IntakeId>,
 }
 
@@ -159,6 +159,14 @@ pub fn is_ad_hoc_number(number: u32) -> bool {
 }
 
 impl WorkQueueItem {
+    /// A temporary non-match must not replay the same intake. Settings
+    /// edits can also establish a new baseline without replacing the run.
+    fn has_new_winner(&self, winner: IntakeId) -> bool {
+        self.run_routing.is_some_and(|routing| {
+            routing.observed_intake_id != Some(winner) && routing.intake_id != Some(winner)
+        })
+    }
+
     fn return_to_ready(&mut self) {
         self.stage = WorkQueueStage::ReadyForAgents;
         self.run_number = None;
@@ -260,17 +268,22 @@ enum ClosedWork {
 /// A settings edit can make the winner unknowable from the saved snapshot.
 /// Persist that distinction from a verified non-match until this key returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum OpenIntake {
+enum IntakeWinner {
     Verified(Option<IntakeId>),
     AwaitingProvider,
 }
 
-impl OpenIntake {
-    fn from_snapshot(rows: &ProjectIntakes, source: &ProjectSourceId, issue: &Issue) -> Self {
+impl IntakeWinner {
+    fn from_snapshot(
+        rows: &ProjectIntakes,
+        source: &ProjectSourceId,
+        issue: &Issue,
+        eligible: impl Fn(&ProjectIntake) -> bool,
+    ) -> Self {
         // If accepting every unknown clause changes the winner, only a fresh
         // listing can establish the baseline under the new settings.
-        let local = rows.route(source, issue);
-        if local != rows.route_with(source, issue, |_| true, |_, _| true) {
+        let local = rows.route_with(source, issue, &eligible, |_, _| false);
+        if local != rows.route_with(source, issue, eligible, |_, _| true) {
             return Self::AwaitingProvider;
         }
         Self::Verified(local.map(|route| match route {
@@ -299,9 +312,9 @@ pub struct ProjectWorkQueue {
     #[serde(default)]
     issue_labels: BTreeMap<WorkKey, Vec<String>>,
     issue_snapshots: BTreeMap<WorkKey, Issue>,
-    /// Winner at the latest open listing, including provider-only matches
+    /// Winner at the latest listing, including provider-only matches
     /// that cannot be reconstructed from the issue snapshot at run start.
-    open_intakes: BTreeMap<WorkKey, OpenIntake>,
+    intake_winners: BTreeMap<WorkKey, IntakeWinner>,
     /// Work closed or counted as done at its last successful read. Changing
     /// settings must not reclassify a snapshot until its next verification.
     closed_work: BTreeMap<WorkKey, ClosedWork>,
@@ -436,7 +449,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
-            open_intakes: BTreeMap::new(),
+            intake_winners: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
@@ -706,7 +719,7 @@ impl ProjectWorkQueue {
             next_run_number: 45,
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
-            open_intakes: BTreeMap::new(),
+            intake_winners: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
@@ -858,7 +871,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
-            open_intakes: BTreeMap::new(),
+            intake_winners: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
@@ -963,7 +976,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
-            open_intakes: BTreeMap::new(),
+            intake_winners: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
@@ -1030,7 +1043,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
-            open_intakes: BTreeMap::new(),
+            intake_winners: BTreeMap::new(),
             closed_work: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
@@ -1213,6 +1226,14 @@ impl ProjectWorkQueue {
         None
     }
 
+    fn intake_eligible(&self, key: &WorkKey, row: &ProjectIntake) -> bool {
+        match self.closed_work.get(key) {
+            Some(ClosedWork::Done { completed_ms, .. }) => row.accepts_completion(*completed_ms),
+            Some(ClosedWork::Excluded) => false,
+            None => true,
+        }
+    }
+
     fn assignment(
         &self,
         key: &WorkKey,
@@ -1225,13 +1246,7 @@ impl ProjectWorkQueue {
         let route = self.intakes.route_with(
             &key.source_id,
             issue,
-            |row| match self.closed_work.get(key) {
-                Some(ClosedWork::Done { completed_ms, .. }) => {
-                    row.accepts_completion(*completed_ms)
-                }
-                Some(ClosedWork::Excluded) => false,
-                None => true,
-            },
+            |row| self.intake_eligible(key, row),
             |id, _| matches.contains(id, issue.number),
         )?;
         let id = match route {
@@ -1242,23 +1257,30 @@ impl ProjectWorkQueue {
         self.intakes.get(id).map(Assignment::from_intake)
     }
 
+    fn record_winner(&mut self, key: &WorkKey, winner: Option<IntakeId>) {
+        let previous = self
+            .intake_winners
+            .insert(key.clone(), IntakeWinner::Verified(winner));
+        if previous == Some(IntakeWinner::AwaitingProvider)
+            && let Some(routing) = self
+                .work_item_mut(key)
+                .and_then(|item| item.run_routing.as_mut())
+        {
+            routing.observed_intake_id = winner;
+        }
+    }
+
     /// Compare the latest verified open winner with the run's baseline, not
     /// the preceding poll. A temporary non-match must not replay the same intake.
     fn hand_off_open_work(&mut self, index: usize) -> bool {
         let item = &self.items[index];
         let key = &item.work_key;
-        let (Some(routing), Some(OpenIntake::Verified(Some(id)))) =
-            (item.run_routing, self.open_intakes.get(key))
-        else {
+        let Some(IntakeWinner::Verified(Some(id))) = self.intake_winners.get(key) else {
             return false;
         };
         if item.stage != WorkQueueStage::WorkedOn
-            || !matches!(
-                item.run_outcome,
-                Some(QueueRunOutcome::Succeeded | QueueRunOutcome::Failed)
-            )
-            || routing.observed_intake_id == Some(*id)
-            || routing.intake_id == Some(*id)
+            || item.run_outcome.is_none()
+            || !item.has_new_winner(*id)
             || !self.verified_work.contains(key)
             || self
                 .snapshot(key)
@@ -1320,26 +1342,29 @@ impl ProjectWorkQueue {
     }
 
     /// A completed item may start only through its verified winning intake.
+    fn completed_intake(&self, key: &WorkKey) -> Option<&ProjectIntake> {
+        let ClosedWork::Done {
+            repeat: Some(id),
+            completed_ms,
+            ..
+        } = self.closed_work.get(key)?
+        else {
+            return None;
+        };
+        let row = self.intakes.get(*id)?;
+        (self.verified_work.contains(key)
+            && row.accepts_completion(*completed_ms)
+            && self.author_failure(key, self.snapshot(key)?).is_none())
+        .then_some(row)
+    }
+
     fn can_start_item(&self, item: &WorkQueueItem) -> bool {
         let key = &item.work_key;
-        match self.closed_work.get(key) {
-            None => !item.completed_in_tracker(),
-            Some(ClosedWork::Done {
-                repeat: Some(id),
-                completed_ms,
-                ..
-            }) => {
-                item.intake_id == Some(*id)
-                    && self.verified_work.contains(key)
-                    && self
-                        .intakes
-                        .get(*id)
-                        .is_some_and(|row| row.accepts_completion(*completed_ms))
-                    && self
-                        .snapshot(key)
-                        .is_some_and(|issue| self.author_failure(key, issue).is_none())
-            }
-            _ => false,
+        if self.closed_work.contains_key(key) {
+            self.completed_intake(key)
+                .is_some_and(|row| item.intake_id == Some(row.id))
+        } else {
+            !item.completed_in_tracker()
         }
     }
 
@@ -1533,7 +1558,7 @@ impl ProjectWorkQueue {
                         .map(|at| at.timestamp_millis()),
                     None => match self.closed_work.get(&key) {
                         Some(ClosedWork::Done { completed_ms, .. }) => *completed_ms,
-                        _ if self.open_intakes.contains_key(&key) => Some(observed_ms),
+                        _ if self.intake_winners.contains_key(&key) => Some(observed_ms),
                         _ => None,
                     },
                 };
@@ -1545,7 +1570,9 @@ impl ProjectWorkQueue {
             } else {
                 ClosedWork::Excluded
             };
-            self.open_intakes.remove(&key);
+            if disposition == ClosedWork::Excluded {
+                self.intake_winners.remove(&key);
+            }
             self.closed_work.insert(key.clone(), disposition);
             self.unmatched_details.remove(&key);
             self.manually_queued_work.remove(&key);
@@ -1556,14 +1583,14 @@ impl ProjectWorkQueue {
         let mut newly_queued = Vec::new();
         for key in closed_keys {
             let issue = &self.issue_snapshots[&key];
-            let assignment = if busy.contains(&key) || self.author_failure(&key, issue).is_some() {
-                None
-            } else {
-                self.assignment(&key, issue, matches)
-            };
+            let winner = self.assignment(&key, issue, matches);
+            let allowed = !busy.contains(&key) && self.author_failure(&key, issue).is_none();
             if let Some(ClosedWork::Done { repeat, .. }) = self.closed_work.get_mut(&key) {
-                *repeat = assignment.as_ref().and_then(|a| a.id);
+                let id = winner.as_ref().and_then(|a| a.id);
+                *repeat = id.filter(|_| allowed);
+                self.record_winner(&key, id);
             }
+            let assignment = winner.filter(|_| allowed);
             if !self.apply_closed_work(&key) {
                 self.add_completed_issue(key.clone(), &filters, matches);
             }
@@ -1573,7 +1600,10 @@ impl ProjectWorkQueue {
                 && let Some(item) = self.work_item_mut(&key)
             {
                 match item.stage {
-                    WorkQueueStage::Done => {
+                    WorkQueueStage::WorkedOn
+                        if item.run_outcome == Some(QueueRunOutcome::Stopped)
+                            && !assignment.id.is_some_and(|id| item.has_new_winner(id)) => {}
+                    WorkQueueStage::Done | WorkQueueStage::WorkedOn => {
                         assignment.apply(item);
                         item.return_to_ready();
                         newly_queued.push(key);
@@ -1607,20 +1637,12 @@ impl ProjectWorkQueue {
             let description = issue_description(issue);
             let failure = self.author_failure(&work_key, issue);
             let mut assignment = self.assignment(&work_key, issue, matches);
-            let winner = assignment.as_ref().and_then(|a| a.id);
-            let previous = self
-                .open_intakes
-                .insert(work_key.clone(), OpenIntake::Verified(winner));
+            self.record_winner(&work_key, assignment.as_ref().and_then(|a| a.id));
             let primary_badge = self.pick_primary_badge(issue, assignment.as_ref());
 
             // Check if this issue is already tracked in `self.items`.
             if let Some(existing_idx) = self.items.iter().position(|item| item.work_key == work_key)
             {
-                if previous == Some(OpenIntake::AwaitingProvider)
-                    && let Some(routing) = &mut self.items[existing_idx].run_routing
-                {
-                    routing.observed_intake_id = winner;
-                }
                 let stage = self.items[existing_idx].stage;
                 let is_manual = self.queued_by_hand(&self.items[existing_idx]);
 
@@ -1739,15 +1761,17 @@ impl ProjectWorkQueue {
         if matches!(
             item.stage,
             WorkQueueStage::InProgress | WorkQueueStage::NeedsYou
-        ) || item.run_outcome == Some(QueueRunOutcome::Stopped)
-        {
+        ) {
             return true;
         }
+        let stopped = item.run_outcome == Some(QueueRunOutcome::Stopped);
         let ClosedWork::Done {
             tracker, repeat, ..
         } = disposition
         else {
-            self.items.remove(index);
+            if !stopped {
+                self.items.remove(index);
+            }
             return true;
         };
         let issue = &self.issue_snapshots[key];
@@ -1756,11 +1780,12 @@ impl ProjectWorkQueue {
         item.description = issue_description(issue);
         item.issue_url = issue.url.clone();
         item.completed_at = issue.completed_at.clone();
-        if repeat.is_some()
-            && matches!(
-                item.stage,
-                WorkQueueStage::ReadyForAgents | WorkQueueStage::NeedsSetup
-            )
+        if stopped
+            || repeat.is_some()
+                && matches!(
+                    item.stage,
+                    WorkQueueStage::ReadyForAgents | WorkQueueStage::NeedsSetup
+                )
         {
             return true;
         }
@@ -1827,7 +1852,7 @@ impl ProjectWorkQueue {
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.closed_work
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
-        self.open_intakes
+        self.intake_winners
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.issue_snapshots
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
@@ -1948,8 +1973,8 @@ impl ProjectWorkQueue {
         item.stage = WorkQueueStage::InProgress;
         item.run_routing = Some(RunRouting {
             intake_id: item.intake_id,
-            observed_intake_id: match self.open_intakes.get(key) {
-                Some(OpenIntake::Verified(id)) => *id,
+            observed_intake_id: match self.intake_winners.get(key) {
+                Some(IntakeWinner::Verified(id)) => *id,
                 _ => match self.closed_work.get(key) {
                     Some(ClosedWork::Done { repeat, .. }) => *repeat,
                     _ => None,
@@ -2120,7 +2145,17 @@ impl ProjectWorkQueue {
         item.stage = WorkQueueStage::WorkedOn;
         item.run_outcome = Some(outcome);
         item.status_text = outcome.status(run_number);
-        if !self.apply_closed_work(key) && self.hand_off_open_work(index) {
+        // Stop supersedes any handoff already observed during the run.
+        if outcome == QueueRunOutcome::Stopped
+            && let Some(routing) = &mut item.run_routing
+            && let Some(IntakeWinner::Verified(id)) = self.intake_winners.get(key)
+        {
+            routing.observed_intake_id = *id;
+        }
+        if !self.apply_closed_work(key)
+            && outcome != QueueRunOutcome::Stopped
+            && self.hand_off_open_work(index)
+        {
             self.refresh_ready_labels();
         }
         true
@@ -2170,17 +2205,40 @@ impl ProjectWorkQueue {
         requeued
     }
 
-    /// Explicitly allow another run for an open item, including after a manual stop.
-    pub fn requeue_issue(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
-        let closed = self.tracker_completed(key);
-        let item = self
-            .work_item_mut(key)
+    fn requeue_target(
+        &self,
+        key: &WorkKey,
+    ) -> Result<(usize, Option<&ProjectIntake>), WorkQueueError> {
+        let index = self
+            .items
+            .iter()
+            .position(|item| item.work_key == *key)
             .ok_or(WorkQueueError::IssueNotFound(key.number))?;
-        if closed {
-            return Err(WorkQueueError::IssueCompleted(item.reference()));
-        }
+        let item = &self.items[index];
+        let assignment = if self.tracker_completed(key) {
+            let Some(row) = self
+                .completed_intake(key)
+                .filter(|_| item.run_outcome == Some(QueueRunOutcome::Stopped))
+            else {
+                return Err(WorkQueueError::IssueCompleted(item.reference()));
+            };
+            Some(row)
+        } else {
+            None
+        };
         if item.stage != WorkQueueStage::WorkedOn {
             return Err(WorkQueueError::InvalidStageTransition(item.reference()));
+        }
+        Ok((index, assignment))
+    }
+
+    /// Re-queue open work or a stopped completion with a verified intake.
+    pub fn requeue_issue(&mut self, key: &WorkKey) -> Result<(), WorkQueueError> {
+        let (index, row) = self.requeue_target(key)?;
+        let assignment = row.map(Assignment::from_intake);
+        let item = &mut self.items[index];
+        if let Some(assignment) = assignment {
+            assignment.apply(item);
         }
         item.return_to_ready();
         self.refresh_ready_labels();
@@ -2188,9 +2246,7 @@ impl ProjectWorkQueue {
     }
 
     pub fn can_requeue(&self, key: &WorkKey) -> bool {
-        self.work_item(key).is_some_and(|item| {
-            item.stage == WorkQueueStage::WorkedOn && !self.tracker_completed(key)
-        })
+        self.requeue_target(key).is_ok()
     }
 
     /// Whether the last sync that listed issue `key` said the tracker completed it, or
@@ -2392,11 +2448,15 @@ impl ProjectWorkQueue {
 
         // Include hand-queued and unmatched work so a run started before
         // the next sync also observes the edited settings.
-        for (key, winner) in &mut self.open_intakes {
+        for (key, issue) in &self.issue_snapshots {
             let pair = (&key.source_id, key.kind);
-            if before.get(&pair) != after.get(&pair) {
-                *winner =
-                    OpenIntake::from_snapshot(current, &key.source_id, &self.issue_snapshots[key]);
+            if before.get(&pair) != after.get(&pair)
+                && !matches!(self.closed_work.get(key), Some(ClosedWork::Excluded))
+            {
+                let winner = IntakeWinner::from_snapshot(current, &key.source_id, issue, |row| {
+                    self.intake_eligible(key, row)
+                });
+                self.intake_winners.insert(key.clone(), winner);
             }
         }
 
@@ -2409,22 +2469,23 @@ impl ProjectWorkQueue {
                 continue;
             }
             if let Some(routing) = &mut item.run_routing
-                && let Some(OpenIntake::Verified(id)) = self.open_intakes.get(key)
+                && let Some(IntakeWinner::Verified(id)) = self.intake_winners.get(key)
             {
                 routing.observed_intake_id = *id;
-            }
-            if item.stage != WorkQueueStage::ReadyForAgents {
-                kept.push(item);
-                continue;
             }
             if let Some(ClosedWork::Done {
                 repeat, tracker, ..
             }) = self.closed_work.get_mut(key)
             {
-                // Recheck provider-only matches on the next listing. A settings
-                // edit alone must never schedule a completed item.
+                // Wait for verification under the new settings before allowing another run.
                 *repeat = None;
-                item.mark_done(tracker);
+                if item.stage == WorkQueueStage::ReadyForAgents {
+                    item.mark_done(tracker);
+                }
+                kept.push(item);
+                continue;
+            }
+            if item.stage != WorkQueueStage::ReadyForAgents {
                 kept.push(item);
                 continue;
             }
@@ -2631,6 +2692,70 @@ mod tests {
         }
         assert_eq!(queue.busy_slots(), 0);
         assert_eq!(queue.waiting_count(), 0);
+    }
+
+    #[test]
+    fn stopped_work_requires_a_new_winner_or_manual_requeue_even_after_reload() {
+        for done in [false, true] {
+            let mut queue = ProjectWorkQueue::empty("app");
+            let rows = ["review", "needs-fixes", "publish"].map(|label| {
+                let mut row = intake(label, &[label]);
+                row.accept_done = true;
+                row.include_already_completed = true;
+                row
+            });
+            configure(&mut queue, rows.to_vec());
+            let key = sample_issue(1);
+            let sync = |queue: &mut ProjectWorkQueue, labels: &[&str]| {
+                let issue = labeled_issue(1, labels);
+                queue
+                    .apply_issues("web", &[if done { completed(issue) } else { issue }])
+                    .newly_queued
+            };
+            let reload = |queue: ProjectWorkQueue| {
+                let mut saved: ProjectWorkQueue =
+                    serde_json::from_slice(&serde_json::to_vec(&queue).unwrap()).unwrap();
+                saved.intakes = queue.intakes;
+                saved
+            };
+            sync(&mut queue, &["review"]);
+            let first = queue.start_issue(&key).unwrap();
+            queue.stop_in_progress(&key).unwrap();
+            queue = reload(queue);
+            assert!(queue.can_requeue(&key));
+            for labels in [&["review"][..], &[], &["review", "other"]] {
+                assert!(sync(&mut queue, labels).is_empty());
+                let item = queue.work_item(&key).unwrap();
+                assert_eq!(item.stage, WorkQueueStage::WorkedOn);
+                assert_eq!(item.run_number, Some(first));
+                assert_eq!(item.run_outcome, Some(QueueRunOutcome::Stopped));
+                assert_eq!(queue.snapshot(&key).unwrap().is_completed(), done);
+                assert!(!queue.automatic_start_allowed(item));
+            }
+            queue.requeue_issue(&key).unwrap();
+            let second = queue.start_issue(&key).unwrap();
+            assert_ne!(first, second);
+            // A change already seen when Stop is pressed must not undo it.
+            assert!(sync(&mut queue, &["needs-fixes"]).is_empty());
+            queue.stop_in_progress(&key).unwrap();
+            queue = reload(queue);
+            assert!(sync(&mut queue, &["needs-fixes"]).is_empty());
+            assert!(queue.can_requeue(&key));
+            let mut edited = rows.to_vec();
+            edited[2].filters.clear();
+            edited.rotate_right(1);
+            configure(&mut queue, edited);
+            queue = reload(queue);
+            assert!(sync(&mut queue, &["needs-fixes"]).is_empty());
+            configure(&mut queue, rows.to_vec());
+            assert!(sync(&mut queue, &["needs-fixes"]).is_empty());
+            assert_eq!(sync(&mut queue, &["publish"]), std::slice::from_ref(&key));
+            let item = queue.work_item(&key).unwrap();
+            assert_eq!(item.workflow_name, "publish");
+            assert_eq!(item.run_outcome, None);
+            assert!(queue.automatic_start_allowed(item));
+            assert!(sync(&mut queue, &["publish"]).is_empty());
+        }
     }
 
     #[test]
@@ -4061,7 +4186,7 @@ mod tests {
         assert!(queue.finish_item_run(&key, number, QueueRunOutcome::Succeeded));
         assert_eq!(queue.items[0].stage, WorkQueueStage::Done);
         assert!(!queue.automatic_start_allowed(&queue.items[0]));
-        assert_eq!(sync(&mut queue).newly_queued, [key.clone()]);
+        assert_eq!(sync(&mut queue).newly_queued, std::slice::from_ref(&key));
         assert!(queue.automatic_start_allowed(&queue.items[0]));
         let next = queue.start_issue(&key).unwrap();
         assert_ne!(next, number);
@@ -4089,7 +4214,7 @@ mod tests {
         let run = queue.start_issue(&key).unwrap();
         queue.finish_item_run(&key, run, QueueRunOutcome::Failed);
         let sync = |q: &mut ProjectWorkQueue| q.apply_issues("web", &[review(1), review(2)]);
-        assert_eq!(sync(&mut queue).newly_queued, [key.clone()]);
+        assert_eq!(sync(&mut queue).newly_queued, std::slice::from_ref(&key));
         assert_eq!(queue.work_item(&key).unwrap().workflow_name, "Recent");
         let run = queue.start_issue(&key).unwrap();
         queue.finish_item_run(&key, run, QueueRunOutcome::Succeeded);
