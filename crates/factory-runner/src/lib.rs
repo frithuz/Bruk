@@ -4443,6 +4443,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     transcript: Vec::new(),
                     next_callout: None,
                     gate_choices: Vec::new(),
+                    gate_id: None,
                     skipped_by: None,
                 })
                 .collect();
@@ -4484,6 +4485,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     transcript: Vec::new(),
                     next_callout: None,
                     gate_choices: Vec::new(),
+                    gate_id: None,
                     skipped_by: None,
                 });
             }
@@ -4754,6 +4756,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         RunnerEvent::ApprovalRequested {
             step_index,
             prompt,
+            gate_id,
             choices,
             ..
         } => {
@@ -4761,6 +4764,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 step.status = RunStepStatus::NeedsApproval;
                 step.next_callout = Some(("Review required".to_owned(), prompt.clone()));
                 step.gate_choices.clone_from(choices);
+                step.gate_id = Some(gate_id.clone());
             }
             // The run needs approval once no other step runs (BRUK-175).
             view.settle_status();

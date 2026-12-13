@@ -309,6 +309,9 @@ pub struct RunStepDetail {
     pub outputs: Vec<StepOutputChip>,
     pub transcript: Vec<StepTranscriptEntry>,
     pub next_callout: Option<(String, String)>,
+    /// The original occurrence, even while held or after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_id: Option<String>,
     /// The choices an approval gate offers while it waits, in place of Approve and Request
     /// Changes (BRUK-171); empty for any other step, and for a gate that offers those two.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -700,6 +703,7 @@ impl WorkflowRunViewData {
                     "Next: draft changelog".to_owned(),
                     "Claude will turn the commit summary into user-facing release notes for v2.8.0.".to_owned(),
                 )),
+                gate_id: None,
                 gate_choices: Vec::new(),
                 skipped_by: None,
             },
@@ -763,6 +767,7 @@ impl WorkflowRunViewData {
                     "Next: fix until tests pass".to_owned(),
                     "Codex will bump the package version and loop until the test suite passes cleanly.".to_owned(),
                 )),
+                gate_id: None,
                 gate_choices: Vec::new(),
                 skipped_by: None,
             },
@@ -894,6 +899,7 @@ impl WorkflowRunViewData {
                     "Next: approval gate".to_owned(),
                     "You'll get a notification to review the diff and test report before the pull request opens.".to_owned(),
                 )),
+                gate_id: None,
                 gate_choices: Vec::new(),
                 skipped_by: None,
             },
@@ -947,6 +953,7 @@ impl WorkflowRunViewData {
                     "Next: open pull request".to_owned(),
                     "After you approve, Claude will push release/2.8 and open the release pull request.".to_owned(),
                 )),
+                gate_id: None,
                 gate_choices: Vec::new(),
                 skipped_by: None,
             },
@@ -997,6 +1004,7 @@ impl WorkflowRunViewData {
                     body: "Queued behind Review gate. Will push branch release/2.8 and open a GitHub pull request with the v2.8.0 changelog summary.".to_owned(),
                 }],
                 next_callout: None,
+                gate_id: None,
                 gate_choices: Vec::new(),
                 skipped_by: None,
             },
