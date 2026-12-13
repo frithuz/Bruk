@@ -28,7 +28,6 @@ pub(crate) struct RunnerRegistry {
     /// The work queue item each run started from the queue is for, by run id. Kept here rather
     /// than in the app state so a state rebuild doesn't lose it.
     pub(crate) queue_items: BTreeMap<String, QueueItem>,
-    pub(crate) run_seq: u64,
     /// The next run number to hand out per project, by the project's root path (one process
     /// can open more than one database, whose project ids overlap). A run's row is only written
     /// when it finishes, so the database alone would give overlapping runs the same number (and

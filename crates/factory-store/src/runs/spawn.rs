@@ -393,14 +393,9 @@ pub(crate) fn spawn_real_workflow_run(
                         .unwrap_or(1);
                     let run_number = reserve_run_number(&project.root_path, next_in_database);
 
-                    let seq = runner_registry()
-                        .lock()
-                        .map(|mut reg| {
-                            reg.run_seq += 1;
-                            reg.run_seq
-                        })
-                        .unwrap_or(1);
-                    let run_id = format!("run-{}-{seq}", current_unix_seconds());
+                    // A process can restart and launch another run in the
+                    // same second while the first still owns a checkpoint.
+                    let run_id = format!("run-{}", uuid::Uuid::new_v4());
                     let task = start.task.clone();
                     let request = run_request(
                         core,

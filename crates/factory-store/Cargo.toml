@@ -35,6 +35,7 @@ nsh-core.workspace = true
 secrecy.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 # Bruk's icon on the Bruk folder (`src/folder_icon.rs`).
 [target.'cfg(target_os = "macos")'.dependencies]
