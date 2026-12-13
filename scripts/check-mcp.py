@@ -123,6 +123,24 @@ class Protocol(unittest.TestCase):
         self.client.rejects("search_docs", query="")
         self.client.rejects("search_docs", query="abc", limit=26)
 
+    def test_list_docs(self):
+        seen = set()
+        def visit(key):
+            self.assertNotIn(key, seen)
+            seen.add(key)
+            offset = 0
+            while offset is not None:
+                page = self.client.call("list_docs", page_id=key, limit=5, offset=offset)
+                for item in page["entries"]:
+                    if item["type"] == "page":
+                        self.assertEqual(item["parent"], key)
+                        visit(item["page_id"])
+                offset = page["next_offset"]
+        visit("index")
+        self.assertIn("modules/agent-providers", seen)
+        self.assertEqual(seen, {r["name"] for r in self.client.request("resources/list")["result"]["resources"]})
+        self.client.rejects("list_docs", page_id="missing")
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

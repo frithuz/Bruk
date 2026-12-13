@@ -30,3 +30,6 @@ the installed Bruk version during initialization.
 
 Call `search_docs` with `{"query":"Intake settings","limit":5}`. Each result gives a
 heading, an excerpt and the IDs to cite. Ask for up to 25 sections.
+
+Start with `list_docs` and `{}`. Pass `{"page_id":"workflows"}` for its pages and outline.
+When a response has a non-null `next_offset`, pass it as `offset` with the same selection.
