@@ -1151,6 +1151,9 @@ pub struct PlannedStepSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunnerEvent {
+    ChartStarted {
+        diagram: factory_workflows::chart::diagram::Diagram,
+    },
     RunStarted {
         run_id: String,
         run_number: u32,
@@ -1461,7 +1464,8 @@ impl RunnerEvent {
             Self::SecretProblem { node_path, .. } => node_path.as_ref(),
             Self::RunHeld { report } => Some(&report.before.path),
             Self::RunFailedAtStep { report } => Some(&report.step.path),
-            Self::RunStarted { .. }
+            Self::ChartStarted { .. }
+            | Self::RunStarted { .. }
             | Self::McpServersReady { .. }
             | Self::DiffUpdated { .. }
             | Self::LaneDiffUpdated { .. }
@@ -4379,6 +4383,7 @@ pub fn run_view_from_history<'e>(
 /// Applies a [`RunnerEvent`] directly onto a [`WorkflowRunViewData`] model for live UI rendering.
 pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &RunnerEvent) {
     match event {
+        RunnerEvent::ChartStarted { diagram } => view.chart = Some(diagram.clone()),
         RunnerEvent::RunStarted {
             run_number,
             branch_name,
@@ -4443,8 +4448,8 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     outputs: Vec::new(),
                     transcript: Vec::new(),
                     next_callout: None,
-                    gate_choices: Vec::new(),
                     gate_id: None,
+                    gate_choices: Vec::new(),
                     skipped_by: None,
                 })
                 .collect();
@@ -4485,8 +4490,8 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     outputs: Vec::new(),
                     transcript: Vec::new(),
                     next_callout: None,
-                    gate_choices: Vec::new(),
                     gate_id: None,
+                    gate_choices: Vec::new(),
                     skipped_by: None,
                 });
             }
@@ -4756,16 +4761,16 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         } => view.set_lane_diff(block, block_name, lane, diffs.clone()),
         RunnerEvent::ApprovalRequested {
             step_index,
-            prompt,
             gate_id,
+            prompt,
             choices,
             ..
         } => {
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = RunStepStatus::NeedsApproval;
                 step.next_callout = Some(("Review required".to_owned(), prompt.clone()));
-                step.gate_choices.clone_from(choices);
                 step.gate_id = Some(gate_id.clone());
+                step.gate_choices.clone_from(choices);
             }
             // The run needs approval once no other step runs (BRUK-175).
             view.settle_status();

@@ -231,6 +231,7 @@ fn execute(
     for (id, answer) in &host.gate_answers {
         control.keep_gate_decision(id, GateDecision::from(answer));
     }
+    let diagram = history::diagram(&session, &registry)?;
     if resumed && request.resume.is_some() {
         let first = session.execution.pending().first();
         let index = first
@@ -256,6 +257,9 @@ fn execute(
             is_isolated_worktree: host.is_isolated_worktree,
             steps: vec![],
             diagram: Default::default(),
+        });
+        let _ = tx.send(RunnerEvent::ChartStarted {
+            diagram: diagram.clone(),
         });
     }
     let started = Instant::now();
@@ -296,6 +300,7 @@ fn execute(
     };
     lanes.acknowledged_after_recovery();
     let mut d = Driver {
+        diagram,
         lanes,
         env,
         session,

@@ -65,6 +65,7 @@ fn controlled(
     let store = Memory::default();
     let journal = Journal::start(&session, &host, &store, &[]).unwrap();
     let mut d = Driver {
+        diagram: history::diagram(&session, &registry).unwrap(),
         lanes: ChartLanes::new(request.runtime_root(), request.project_root.clone()),
         env,
         session,

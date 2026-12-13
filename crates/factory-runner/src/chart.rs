@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 mod controls;
 pub use controls::agents;
+mod history;
 mod launch;
 mod retry;
 pub use launch::{Launch, resume_info, spawn};
@@ -42,6 +43,7 @@ struct Outcome<'a> {
 /// Only the coordinator mutates the interpreter. Workers have a forked
 /// environment, a copy of the bound arguments and one operation ID.
 struct Driver<'a> {
+    diagram: factory_workflows::chart::diagram::Diagram,
     lanes: ChartLanes,
     env: StepEnv<'a>,
     session: Session,
@@ -263,6 +265,15 @@ impl<'a> Driver<'a> {
         let desc = self.session.execution.descriptor(&work.id)?.clone();
         let index = self.host.row(&work.id);
         let gate = work.gate_id().is_some();
+        let plan = self.plan(&work, &desc);
+        let title = plan.title.clone();
+        let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
+            step_index: index,
+            node_path: work.id.path.clone(),
+            planned: Some(plan),
+            status: RunStepStatus::Queued,
+            output_preview: String::new(),
+        });
         if matches!(
             desc.operation,
             Operation::Merge | Operation::VerifyResolution | Operation::AwaitStops
@@ -306,7 +317,7 @@ impl<'a> Driver<'a> {
                 if env.control.is_stopped() {
                     return Err(RunnerError::Stopped).into();
                 }
-                dispatch(&mut env, index, &work, &desc, &work.invoke_id, &operation)
+                dispatch(&mut env, index, &work, &desc, &title, &operation)
             }));
             let _ = done.send(Outcome {
                 work,
@@ -336,6 +347,19 @@ impl<'a> Driver<'a> {
         self.batch.clear();
         let result = self.lanes.service(&self.session.execution, &work);
         self.lanes.merged_settings(&mut self.host.pending_settings);
+        if !matches!(result, Ok(None)) {
+            let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
+                step_index: index,
+                node_path: work.id.path.clone(),
+                planned: None,
+                status: if result.is_ok() {
+                    RunStepStatus::Done
+                } else {
+                    RunStepStatus::Failed
+                },
+                output_preview: String::new(),
+            });
+        }
         match result {
             Ok(Some(data)) => self.apply(Event::Completed(work.id, data)),
             Ok(None) => {
