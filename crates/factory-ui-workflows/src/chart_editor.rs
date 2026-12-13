@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod inspector;
+mod transitions;
 
 pub fn workflow_editor_header() -> impl IntoElement {
     view()
@@ -162,7 +163,7 @@ pub fn workflow_editor_view() -> impl IntoElement {
                             .w(px(332.))
                             .flex_shrink_0()
                             .bg(palette::card_bg())
-                            .child(inspector::inspector(editor)),
+                            .child(inspector::inspector(editor, session.panel)),
                     );
             } else {
                 let mut sources = view()
@@ -261,12 +262,13 @@ fn notices_for_source(editor: &Editor, message: Option<&str>) -> AnyElement {
     }
     for (i, d) in editor.errors().iter().chain(editor.warnings()).enumerate() {
         let owner = editor.owner(&d.pointer).clone();
+        let ptr = d.pointer.clone();
         let line = d.to_string();
         list = list.child(
             button()
                 .test_id(&format!("wfe-diagnostic-{i}"))
                 .accessibility_label(line.clone())
-                .on_press(move || model::select(owner.clone()))
+                .on_press(move || model::inspect(owner.clone(), &ptr))
                 .child(
                     text(line)
                         .text_size(px(12.))
@@ -455,7 +457,7 @@ fn field(editor: &Editor, at: &str, caption: &str, ty: Type) -> AnyElement {
 fn remove(at: &str, caption: &str) -> ButtonElement {
     let ptr = at.to_owned();
     action(&format!("wfe-remove{at}"), caption, move || {
-        model::edit(|e| e.delete(&ptr))
+        model::edit(|e| e.remove_item(&ptr))
     })
 }
 

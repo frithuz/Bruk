@@ -20,6 +20,7 @@ use super::{Diagnostic, Document, History};
 mod states;
 #[cfg(test)]
 mod tests;
+mod transitions;
 
 #[derive(Debug, Clone)]
 pub struct Editor {

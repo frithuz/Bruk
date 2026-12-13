@@ -29,8 +29,16 @@ struct Sessions {
     sessions: BTreeMap<Key, Session>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    Details,
+    Transitions,
+    Actions,
+}
+
 #[derive(Clone)]
 pub struct Session {
+    pub panel: Panel,
     pub editor: Editor,
     pub diagram: Arc<Diagram>,
     pub yaml: bool,
@@ -96,6 +104,7 @@ pub fn open(id: &str) {
                     editor,
                     diagram,
                     yaml: false,
+                    panel: Panel::Details,
                     message: None,
                     external_source: None,
                 },
@@ -158,16 +167,23 @@ pub fn discard_fields() {
 }
 
 fn update(f: impl FnOnce(&mut Session)) {
-    global::<Sessions>().update(|s| {
-        if let Some(session) = s.sessions.get_mut(&s.active) {
-            f(session);
-        }
+    // A committed form clears its Fields signal. Notify subscribers only
+    // after the session is available again to their controlled inputs.
+    batch(|| {
+        global::<Sessions>().update(|s| {
+            if let Some(session) = s.sessions.get_mut(&s.active) {
+                f(session);
+            }
+        });
     });
 }
 
 fn commit(session: &mut Session, key: &Key) -> bool {
     // Stage against a copy so a rejected key or invalid field cannot
     // partially apply a form or erase any of the user's text.
+    if !global::<Fields>().with_untracked(|s| s.0.contains_key(key)) {
+        return true;
+    }
     let result = global::<Fields>().with_untracked(|s| {
         if let Some(fields) = s.0.get(key) {
             let mut editor = session.editor.clone();
@@ -221,6 +237,38 @@ pub fn redo() {
     edit(|e| {
         e.redo();
         Ok(())
+    });
+}
+
+pub fn panel(panel: Panel) {
+    let key = key();
+    update(|s| {
+        if commit(s, &key) {
+            s.panel = panel;
+            s.refresh();
+        }
+    });
+}
+
+pub fn inspect(path: NodePath, pointer: &str) {
+    select(path);
+    update(|s| {
+        s.yaml = false;
+        s.panel = if s.editor.projection().transitions.iter().any(|t| {
+            pointer == t.pointer
+                || pointer
+                    .strip_prefix(&t.pointer)
+                    .is_some_and(|p| p.starts_with('/'))
+        }) {
+            Panel::Transitions
+        } else if pointer.starts_with("/meta/bruk/delays/")
+            || pointer.contains("/entry/")
+            || pointer.contains("/exit/")
+        {
+            Panel::Actions
+        } else {
+            Panel::Details
+        };
     });
 }
 

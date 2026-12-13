@@ -1,7 +1,7 @@
 use super::*;
 use factory_workflows::registry::{Site, parameter_port};
 
-pub(super) fn inspector(editor: &Editor) -> AnyElement {
+pub(super) fn inspector(editor: &Editor, panel: model::Panel) -> AnyElement {
     let mut body = view().p(px(14.)).gap(px(12.));
     let path = editor.selected().clone();
     let Ok(at) = editor.state_pointer(&path) else {
@@ -9,7 +9,32 @@ pub(super) fn inspector(editor: &Editor) -> AnyElement {
             .child(label("Repair the YAML to inspect this state."))
             .into_element();
     };
-    body = body.child(title(path_name(&path)));
+    let mut tabs = view().flex_row().gap(px(5.));
+    for (id, caption, to) in [
+        ("details", "Details", model::Panel::Details),
+        ("transitions", "Transitions", model::Panel::Transitions),
+        ("actions", "Actions", model::Panel::Actions),
+    ] {
+        let mut tab = action(&format!("wfe-tab-{id}"), caption, move || model::panel(to));
+        if panel == to {
+            tab = tab
+                .bg(palette::card_selected_bg())
+                .border_color(palette::card_selected_border());
+        }
+        tabs = tabs.child(tab);
+    }
+    body = body.child(title(path_name(&path))).child(tabs);
+    match panel {
+        model::Panel::Transitions => {
+            return body.child(transitions::routes(editor, &at)).into_element();
+        }
+        model::Panel::Actions => {
+            return body
+                .child(transitions::state_actions(editor, &at))
+                .into_element();
+        }
+        model::Panel::Details => {}
+    }
     if path.is_empty() {
         body = body.child(workflow(editor));
     } else {

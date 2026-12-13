@@ -128,3 +128,61 @@ fn create_workflow_states_and_bind_named_shell_work() {
     app.wait_until_idle().unwrap();
     assert_eq!(fixture.read().source(), doc.source());
 }
+
+#[test]
+fn create_a_choice_in_the_inspector_and_run_the_saved_guard_order() {
+    let fixture = Fixture::new(
+        r#"id: ship
+initial: build
+states:
+  build:
+    invoke:
+      id: compile
+      src: bruk.shell
+      input: {command: compile}
+  ok: {type: final}
+  failed: {type: final}
+"#,
+    );
+    let mut app = fixture.start();
+    app.press("id:wfe-state-build").unwrap();
+    app.press("id:wfe-tab-transitions").unwrap();
+    let ptr = "/states/build/invoke";
+    for target in ["ok", "failed", "ok"] {
+        app.type_text(&format!("id:wfe-target{ptr}"), target)
+            .unwrap();
+        app.press(&format!("id:wfe-add{ptr}/onDone")).unwrap();
+    }
+    for (index, condition) in ["event.output.exit_code == 0", "event.output.exit_code < 2"]
+        .iter()
+        .enumerate()
+    {
+        app.press(&format!("id:wfe-when{ptr}/onDone/{index}"))
+            .unwrap();
+        app.type_text(
+            &format!("id:wfe-field{ptr}/onDone/{index}/guard/params/expr"),
+            condition,
+        )
+        .unwrap();
+        app.press("id:wfe-apply").unwrap();
+    }
+    let outcome = |app: &mut App| {
+        app.press("id:wfe-header-save").unwrap();
+        app.wait_until_idle().unwrap();
+        let machine = factory_workflows::registry::Registry::default()
+            .compile(&fixture.read())
+            .unwrap();
+        let mut run = machine.start("test", serde_json::json!({}), 0).unwrap();
+        run.apply(factory_workflows::machine::Event::Completed(
+            run.pending()[0].id.clone(),
+            serde_json::json!({"exit_code":0}),
+        ))
+        .unwrap();
+        run.active_states().join(",")
+    };
+    assert!(outcome(&mut app).contains("ok"));
+    app.press(&format!("id:wfe-order{ptr}/onDone/1/0")).unwrap();
+    assert!(outcome(&mut app).contains("failed"));
+    app.press("id:wfe-undo").unwrap();
+    assert!(outcome(&mut app).contains("ok"));
+}
