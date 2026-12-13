@@ -1,53 +1,49 @@
 # Module steps
 
-A module can also add **workflow step types**, which the Workflow Editor offers under *From
-modules* in its palette, each with the module's badge. The step inspector draws a step's form
-from what its type describes, and the workflow keeps the step as a `module_step` naming the type
-as `<module id>/<step type id>`:
+An enabled module can contribute operations to the workflow palette. Select one to inspect
+the arguments, types and result fields it declares. The operation's registered name goes
+directly in `invoke.src`. Bruk evaluates expressions in `input` as data and checks their types.
+The module receives those values with the step environment and permitted secrets. Bruk
+redacts known secrets from logs and results. Review the module's capabilities before enabling it.
 
-```yaml
-steps:
-  - kind: module_step
-    id: notify
-    name: Tell the channel
-    uses: acme.chat/post
-    with:
-      channel: "#builds"
-      message: "Plan ready: {{ steps.plan.output }}"
-```
-
-The runner renders the `{{ }}` expressions in `with:` and hands the values to the module as data,
-never to a shell, so they may hold untrusted text. The step's summary becomes
-`steps.<id>.output`, each output its type declares `steps.<id>.<output>`, and `exit_code` is 0, or
-1 when the step failed; Validate warns about a `steps.<id>.<output>` its type doesn't declare. A
-failed step fails the run, except in a loop, whose exit conditions judge it. A step whose type no
-module that is on provides fails, saying which module it needs. A step type can also say what a
-step used of a paid service, its tokens and its cost: the run counts them with its agent steps'. A
-step that reports tokens without a cost adds its tokens and no cost, and the run's cost then says
-it covers only the steps that reported one (see [Costs](../costs/README.md)).
-
-Bruk gives a module step the step's environment, the project's variables and "Agent and steps"
-secrets, as a shell step gets, and removes the run's secrets from its log, summary, outputs and
-errors. A module can't be turned off while it runs a step. Modules are managed in Settings ›
-Modules (see [Managing modules](../modules/managing.md)); to write one, see
-[Step types](../modules/step-types.md).
+An unknown source prevents launch. Check the module ID and operation ID, turn on the module in
+Settings › Modules, reload the workflow and validate again. See
+[Managing modules](../modules/managing.md) or [Writing a step type](../modules/step-types.md).
 
 ## Model call (OpenRouter)
 
-Bruk's own **OpenRouter** module adds one: *Model call* sends one prompt, with an optional system
-prompt, to a model through [OpenRouter](https://openrouter.ai), and its reply is the step's
-output, as text or as JSON (any JSON object, or one that matches a JSON Schema; the JSON is also
-`steps.<id>.json`):
+The OpenRouter module sends a prompt to a model with your configured account. Running this
+example can incur charges. The reply becomes `steps.summarize.output`. In JSON mode the operation
+also supplies `steps.summarize.json`. A refusal or invalid reply can be
+a completed result with exit code 1. Check the code before using the reply. An execution error
+follows `onError` if supplied.
 
 ```yaml
-steps:
-  - kind: module_step
-    id: summarize
-    name: Summarize the plan
-    uses: bruk.openrouter/model_call
-    with:
-      prompt: "Summarize in three bullet points: {{ steps.plan.output }}"
-      model: openrouter/auto
+id: summarize-plan
+meta:
+  bruk:
+    inputs:
+      plan: {type: string, required: true}
+initial: summarize
+states:
+  summarize:
+    invoke:
+      id: summarize
+      src: module/bruk.openrouter/model_call
+      input:
+        prompt: "Summarize in three bullet points: {{ inputs.plan }}"
+        model: openrouter/auto
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - target: failed
+  failed:
+    invoke:
+      id: invalid_reply
+      src: bruk.fail
+      input: {message: No usable model reply.}
+  done: {type: final}
+output: {summary: "{{ steps.summarize.output }}"}
 ```
 
 Pick your OpenRouter key from Bruk's secrets under Settings › Modules › OpenRouter, where

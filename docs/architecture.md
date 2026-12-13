@@ -207,8 +207,8 @@ demand. The pure evaluator has per-expression and aggregate budgets.
 latest named results, context and current event. Each parallel region starts from shared data
 and sees its own writes until the join. A child receives explicitly bound arguments and
 publishes only declared outputs. State paths distinguish nested sites, stable invocation IDs
-address results and a separate attempt identity survives rewind. The event history retains
-every visit.
+address results and attempt IDs distinguish visits. Restoring preserves pending IDs. Reissuing
+work after a rewind allocates fresh IDs. The event history retains every visit.
 
 The runner's chart driver services pending work within the run's concurrency limit. It owns
 checkouts, isolated lane copies, agents, commands, gates, Git, module calls, cancellation and
@@ -364,12 +364,9 @@ header changes its view at once, before the run's own events say so. Approve the
 the run's gate, and its view follows the run's events from there, as it does when the gate is
 approved in the Inbox.
 
-The history keeps every event in full, transcripts and subagents' transcripts included, with one
-exception: a `DiffUpdated` is saved with each file's path and how many lines it gained and lost,
-without what changed in it (`RunnerEvent::for_history`). A run sends its whole diff again each time
-it changes, as an agent edits files and after each step, so its diff is the one part of the
-history that would grow with every change, and each copy is out of date by the next. `view_json` keeps the latest diff in full, and any
-diff can be worked out again from the run's worktree and its diff base (`RunDiffBase`).
+The history keeps step and subagent transcripts. `RunnerEvent::for_history` strips content from
+`DiffUpdated` and `LaneDiffUpdated` while keeping paths and line counts. This avoids duplicating
+an entire changing diff on every edit. The saved view keeps the latest diff.
 
 Removing a project removes its run records and events. Interrupted runs retain their history.
 

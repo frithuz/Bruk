@@ -148,17 +148,21 @@ when the project sets none.
 
 ```yaml
 id: review
-name: Review
-max_concurrent_subagents: 2
-inputs:
-  prompt:
-    required: true
-steps:
-  - kind: agent_task
-    id: lead
-    name: Lead the review
-    agent: lead
-    prompt: Review {{ inputs.prompt }}
+meta:
+  bruk:
+    name: Review
+    max_concurrent_subagents: 2
+    inputs:
+      prompt: {type: string, required: true}
+initial: review
+states:
+  review:
+    invoke:
+      id: lead
+      src: bruk.agent
+      input: {agent: lead, prompt: "Review {{ inputs.prompt }}"}
+      onDone: {target: done}
+  done: {type: final}
 ```
 
 ## Questions, costs and Stop

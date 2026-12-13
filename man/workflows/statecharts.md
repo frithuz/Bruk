@@ -1,0 +1,276 @@
+# Authoring a workflow
+
+Save one YAML statechart under `.agents/bruk/workflows/` or create a workflow from Workflows.
+Start with this machine. It prints the subject in the run's checkout. The shell reads the value
+from its environment so punctuation in the subject cannot become a command.
+
+```yaml
+id: greeting
+meta:
+  bruk:
+    name: Greeting
+    inputs:
+      subject: {type: string, default: World}
+initial: greet
+states:
+  greet:
+    invoke:
+      id: say_hello
+      src: bruk.shell
+      input:
+        command: 'printf "Hello, %s!\n" "$SUBJECT"'
+        env: {SUBJECT: "{{ inputs.subject }}"}
+        writes: false
+      onDone: {target: done}
+  done: {type: final}
+```
+
+Bruk accepts its supported XState MachineJSON fields directly in YAML. Earlier lists of steps
+and saved positions cannot run. Rewrite those files as states with explicit transitions, validate
+the draft and start a new run. Bruk doesn't convert files or resume an earlier format.
+
+## Editing a chart
+
+Choose a state on the canvas. To group work, add a state, select it and use **Add initial** for
+its first child and **Add child** for another. Set the target of the first child's completion
+to the second. For independent paths choose a parallel parent and add a region for each path.
+Inside each region, set its own initial state. The parallel example below uses the same child
+name twice. The full path through the region distinguishes the cards.
+
+Choose an operation from the palette and fill in its invocation ID and inputs. In its completion
+transitions put the most specific condition first. Use **Add condition** and the ordering controls
+to put a fallback without a guard last. The first matching transition wins. Swap the guards in a
+draft to see how an outcome that matches both can change destination. Moving a card on the canvas
+changes its layout. Change a target to change the route.
+
+Switch to YAML to inspect the same definition. Follow a diagnostic to the object and source
+location, correct the value and validate again. You can keep editing a broken draft. Fix errors
+before running it. Save and reopen to check the result. A save without changes preserves the file
+byte for byte. A field edit touches the affected range, keeping other comments, quoting, blank
+lines and line endings. If the file changed on disk, compare your draft, reload the external
+changes and reapply your edit. A run uses the definition saved at launch, including its composites.
+
+- A **state key** such as `greet` names a state in its parent. A target such as `done` selects
+  a sibling. Give a state an explicit `id: finish` to address it as `target: '#finish'`.
+- Every **invocation ID** such as `say_hello` must be nonempty and unique in the whole machine,
+  including nested states and parallel regions. Keep it when you rename or move the state.
+  The result reference `steps.say_hello.stdout` will still work.
+- A **runtime attempt** identifies one execution of that invocation. Each repeat has its own
+  history entry. The result under `steps` is the latest for that ID. A composite has its own IDs
+  and data, so its internal names can be reused in the parent.
+
+## Approval and waiting cycles
+
+Here the state is `review` and its invocation is `frontend_review`. Request Changes completes the
+gate and sends the note to the agent. The loop waits for work and another decision each time.
+Approval publishes the latest answer as the machine's output.
+
+```yaml
+id: revision
+initial: review
+states:
+  review:
+    invoke:
+      id: frontend_review
+      src: bruk.gate
+      input: {prompt: "Approve this change or describe the revision."}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+          target: revise
+        - target: done
+  revise:
+    invoke:
+      id: revise_ui
+      src: bruk.agent
+      input:
+        agent: implementer
+        prompt: "Address this review note: {{ steps.frontend_review.output }}"
+      onDone: {target: review}
+  done: {type: final}
+output: {answer: "{{ steps.frontend_review.output }}"}
+```
+
+An unconditional `always: {target: review}` on an otherwise empty `review` state would loop without
+waiting. Replace that automatic transition with the gate above, or put a positive wait such as
+`after: {5s: {target: review, reenter: true}}` in a polling state. Use `reenter: true` to start
+a fresh invocation on a self-transition. Bruk rejects provable automatic cycles and limits how
+many automatic transitions can follow one event.
+
+## Expressions and data
+
+Read launch arguments from `inputs`, completed results from `steps`, and your own fields from
+`context`. Use `event` only for the event currently being handled. A guard's `expr` is an
+expression directly. A whole value like `"{{ event.output.exit_code }}"` retains its type.
+Surround it with text to produce a string. Objects and arrays in text become compact JSON.
+Bruk never evaluates the resulting text again.
+
+| Example | Meaning |
+| --- | --- |
+| `steps["build-ui"].stdout` and `context.files[0]` | Select a literal key or a zero-based array index. |
+| `exists(context.note) && context.note != null` | Check presence and then exclude explicit null. |
+| `trim(steps.frontend_review.output ?? '')` | Use the fallback for a missing or null value. |
+| `context.attempt + 1 <= 3 && !context.blocked` | Combine arithmetic, comparison and boolean logic. |
+| `contains(lower(inputs.subject), 'test')` | Search text. Other text functions include `upper`, `starts_with` and `ends_with`. Use `len` on text or arrays. |
+
+Use decimal numbers, quoted strings, `true`, `false` and `null`. Use parentheses to group
+expressions. Arithmetic supports `+ - * / %`. Adding two strings concatenates them.
+Comparisons support `== != < <= > >=`. There is no implicit conversion. For example,
+`context.attempt + '1'` needs a number in place of the string, and a guard returning text needs
+an explicit comparison. A missing property is an error outside `exists` or the left of `??`.
+Check spelling first. If a path can genuinely skip a call, supply a default.
+`&&`, `||` and `??` skip evaluation of an unnecessary right side.
+
+Each expression allows 4,096 UTF-8 bytes, 256 operations and 32 levels of nesting. A template
+allows 4,096 operations across its fields. Parsing and evaluation each have a 1 MiB data budget.
+Keep complex rules, large transformations and external calls in a registered operation.
+Expressions cannot run scripts, call the host or loop.
+
+## Failure and bounded retries
+
+This command deliberately exits with code 1. Try changing it to 0. Both are completed processes
+and reach `onDone`. A command that Bruk cannot launch goes to `onError`. A shell that starts
+and reports a missing executable with exit 127 still completed. The chart chooses to fail
+immediately on 127. It tries other nonzero exits up to three times.
+
+```yaml
+id: retry-check
+meta:
+  bruk:
+    delays:
+      cooldown: {type: bruk.backoff, params: {field: attempt, base_ms: 500, max_ms: 4000, jitter: 0.1}}
+context: {attempt: 0, last_code: null}
+initial: begin
+states:
+  begin:
+    entry: [{type: bruk.reset, params: {field: attempt}}]
+    always: {target: test}
+  test:
+    entry: [{type: bruk.increment, params: {field: attempt}}]
+    invoke:
+      id: run_check
+      src: bruk.shell
+      input: {command: "exit 1", writes: false}
+      timeout: 2m
+      onTimeout: {target: retry}
+      onError: {target: unavailable}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0"}}
+          target: passed
+        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 127"}}
+          target: failed
+        - actions: [{type: bruk.assign, params: {field: last_code, value: "{{ event.output.exit_code }}"}}]
+          target: retry
+  retry:
+    always:
+      - guard: {type: bruk.attempts_left, params: {field: attempt, limit: 3}}
+        target: wait
+      - target: failed
+  wait:
+    after:
+      cooldown: {target: test}
+  unavailable:
+    invoke: {id: launch_error, src: bruk.fail, input: {message: "Could not start the command."}}
+  failed:
+    invoke:
+      id: exhausted
+      src: bruk.fail
+      input: {message: "Check failed after {{ context.attempt }} attempt(s)."}
+  passed: {type: final}
+```
+
+For a fixed wait, replace `cooldown` under `after` with `5s`. Backoff doubles the base wait up to
+the cap. Omit `jitter` for a predictable schedule. The timeout belongs to this invocation.
+`bruk.reset` as a counter action resets a field. The separate operation `src: bruk.reset`
+discards working changes, so use it only when you intend to discard them.
+
+An unreachable tracker also follows the invocation's `onError`. Read `event.error.message` there.
+An unhandled execution error fails the run. Reaching a successful final state can finish the run
+even after a negative answer or nonzero exit. Use `bruk.fail` to fail intentionally.
+[Retry Step](README.md#retry-step-on-a-failed-run) is a manual decision after failure.
+[Recovery](held-runs.md#checking-interrupted-work) deals with uncertainty after interruption.
+Pause suspends progress, a hold needs attention and Stop ends the run. None answers a gate.
+
+## Parallel reviews
+
+Both reviewers see the starting subject. Each lane owns a different field. Here the gates collect
+feedback and both answers count as completed reviews. The report combines their notes after both
+finish. A real approval policy can branch on each answer as in the revision example.
+
+```yaml
+id: reviews
+context: {subject: Checkout, frontend: "", backend: ""}
+initial: reviews
+states:
+  reviews:
+    type: parallel
+    states:
+      ui:
+        initial: review
+        states:
+          review:
+            invoke:
+              id: frontend_review
+              src: bruk.gate
+              input: {prompt: "Review the interface for {{ context.subject }}."}
+              onDone:
+                actions: [{type: bruk.assign, params: {field: frontend, value: "{{ event.output.output }}"}}]
+                target: done
+          done:
+            type: final
+            entry: [{type: bruk.lane, params: {status: ok, value: "{{ event.output }}"}}]
+      api:
+        initial: review
+        states:
+          review:
+            invoke:
+              id: backend_review
+              src: bruk.gate
+              input: {prompt: "Review the API for {{ context.subject }}."}
+              onDone:
+                actions: [{type: bruk.assign, params: {field: backend, value: "{{ event.output.output }}"}}]
+                target: done
+          done:
+            type: final
+            entry: [{type: bruk.lane, params: {status: ok, value: "{{ event.output }}"}}]
+    onDone:
+      actions: [{type: bruk.join, params: {field: results}}]
+      target: report
+  report:
+    invoke:
+      id: summary
+      src: bruk.gate
+      input: {prompt: "UI: {{ context.frontend }} / API: {{ context.backend }}"}
+      onDone: {target: done}
+  done: {type: final}
+```
+
+A lane sees its own updates. Its sibling's results and updates become available after the join.
+If both assign `frontend`, validation reports that the parallel regions both write
+`context.frontend`. Use separate fields even if you expect one to finish earlier. Writing a
+whole object and a field inside it also overlaps. Joining the data doesn't select Git changes.
+Pass the kept lanes as typed data to `bruk.merge` using `lanes: "{{ context.results.kept }}"`.
+See [Parallel blocks](README.md#parallel-blocks) for workspace choices.
+
+## Notes and payloads
+
+A YAML comment can sit beside any line. A multiline `description` on an invocation travels with
+that object. Neither participates in expressions, work or the execution digest. In an open map
+such as `input`, `description` is literal data. Use `$description` for a note on the map and
+`$$description` to send the literal key `$description`. These invocation fields illustrate a
+module that declares a text argument named `description`.
+
+```yaml
+invoke:
+  id: describe_change
+  src: module/acme.reports/describe
+  description: |
+    This note explains why the report is needed.
+    Even {{ expressions }} here remain plain text.
+  input:
+    $description: These are the report arguments.
+    description: "Release report for {{ inputs.subject }}"  # sent to the module
+```
+
+Read notes in the source. The run diagram follows the executable states and their visits.
+See [composite inputs and outputs](../projects/definitions.md#composites) and
+[a real module operation](module-steps.md) for complete examples.

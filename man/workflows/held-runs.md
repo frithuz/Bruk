@@ -11,19 +11,12 @@ settings, hooks or rules (see [Agent settings changes](#agent-settings-changes))
 **Merge conflict** at the end of a parallel block whose lanes changed files in ways that conflict
 (see [Merge conflicts](#merge-conflicts)).
 
-A workflow run stops before its next step, rather than failing when it gets there, as soon as a
-step it will definitely reach uses an agent or model that can't be reached: every step on its way
-from where it is to its end, taking each step to succeed, each gate to be approved and each loop to
-pass at its first attempt, with each step's agent and model as the step, its agent definition and
-the project's settings resolve them. A loop's steps count once the run gets to the loop, since its
-first attempt always runs, and so do a composite's steps. A branch's case's steps count only once
-the run takes that case (see [Branches](../projects/definitions.md#branches)): before the branch
-decides, only the steps after it are ahead of the run. An `on_failure:` step (see
-[When a step fails](../projects/definitions.md#when-a-step-fails)) counts only once what it handles
-has failed and the run goes to it: a run whose `on_failure:` step's agent can't be reached starts
-and goes on as usual, and stops before that step only if it gets there, keeping the failure it
-handles; Resume then runs it, after which the run goes on as its `then:` says. A run held or
-stopped runs no `on_failure:` steps.
+Before a run starts, Bruk checks the agents and models required on the way ahead. It follows
+the statechart into composites and checks work common to the possible paths. An agent used only
+on one conditional path can become a blocker once the machine takes it. The same applies to
+a handler entered on error. A hold preserves the active states. It sends no failure to the
+workflow and runs no error handler by itself.
+
 Bruk reads that the way it freezes a chat (see [Chats](../chats/README.md#frozen-chats)): the run
 is **Frozen** when a step's agent isn't added in Settings › Providers, its module is turned off in
 Settings › Modules or didn't load, or its module no longer lists the step's model, and it
@@ -48,9 +41,10 @@ started), with the workflow it started with. **Restart Fresh** starts a new run 
 with the inputs the held one was started with, for the same issue, and stops the held one, leaving
 its worktree as it is; a workflow switched off since starts none. **Stop Run** ends it, as it would any run. While an agent it needs is signed
 out, it offers only that agent's page in Settings › Providers (and Stop Run), and opening the run
-checks the agent again. A run held by an earlier version of Bruk, which saved where it stopped in
-a way this one can't read, can't go on from there: Resume or Retry Step fails it, saying so, and
-Restart Fresh starts the workflow again.
+checks the agent again.
+
+Earlier workflow files and saved positions cannot resume. Recreate the workflow as a
+[statechart](statecharts.md) and check previous effects before starting a new run.
 
 ## Pull request checkout
 
@@ -223,7 +217,9 @@ It doesn't go on by itself:
   removes the files the step added, writes back the ones it changed or removed with their saved
   permissions, and restores symbolic links. If a parent folder has since been replaced by a
   symbolic link, Undo reports the affected path. Undo also reports any file too large for Bruk
-  to have kept a copy of (over 4 MB). In either case, the run keeps waiting.
+  to have kept a copy of (over 4 MB). If the original path or contents included a recognized
+  credential, Bruk omits the sensitive restoration data. Restore that file manually. The run
+  keeps waiting while you review the change.
 - **Stop Run** ends it, leaving the files as they are.
 
 Keep and Undo are offered once nothing else holds the run: while the next step's agent or model
@@ -239,21 +235,19 @@ In a parallel block's lane that changes files, a step works in the lane's own co
 files (see [Parallel blocks](../projects/definitions.md#parallel-blocks)), and Bruk checks the
 agents' settings there. A change holds that lane before its own next agent step: the other lanes
 finish the step they're on, and then the run is held, naming the lane ("Claude changed the agents'
-settings in step 'Implement' of lane 'api'"). Keep and Undo act on that lane's copy. A change nobody
-kept or undid comes into the run's files with the rest of what the lane changed when the block ends,
-and holds the run before its next agent step after the block, naming the lane, as above. A change
-you already kept isn't asked about again, and a lane whose changes don't come in (it failed, or
-another lane won under `join: first`) brings nothing in.
+settings in step 'Implement' of lane 'api'"). Keep and Undo act on that lane's copy. A change in a
+selected lane comes into the run's files when `bruk.merge` applies it. Bruk checks for changes
+before the next agent step. A change you already kept isn't asked about again. A lane whose
+changes weren't selected brings nothing in.
 
 ## Merge conflicts
 
-When a parallel block's lanes that change files are done, Bruk brings in what each one changed, in
-the order the block lists them (see [Parallel blocks](../projects/definitions.md#parallel-blocks)).
+`bruk.join` records the result of the [parallel state](README.md#parallel-blocks). The workflow
+then invokes `bruk.merge` with its block path and the IDs of the lanes to apply.
 When two of them changed the same lines of a file, or one deleted a file another changed, the
-changes conflict. A block with `on_merge_conflict:` steps runs them first (see
-[When lanes conflict](README.md#when-lanes-conflict)), and the run is held only when a file still
-holds conflict markers once they're done. Otherwise the run is held at the end of the block as
-**Merge conflict** at once. Everything
+changes conflict. A chart can direct the merge result to a resolution state and check the
+remaining files (see [When lanes conflict](README.md#when-lanes-conflict)). If Bruk holds the
+run as **Merge conflict**, everything
 that doesn't conflict is already in the run's files, and each file that does holds git's conflict
 markers, named for the lanes (`<<<<<<< lint`, `>>>>>>> test`). The steps after the block don't run
 yet. The run keeps its finished steps, their outputs, its worktree and what it has spent, saved with
@@ -271,9 +265,7 @@ It doesn't go on by itself:
   conflict markers holds the run again, naming the files left.
 - **Stop Run** ends it, leaving the files as they are.
 
-Either way, the run goes on after the block, which gives `status` `ok`; Restart Fresh isn't
-offered. Validate warns about a block under `join: all` with more than one lane that changes
-files and no `on_merge_conflict:` steps: "Conflicts here will wait for you."
+Once resolved, the run continues from the saved merge. Restart Fresh isn't offered here.
 
 ## Held-back workflows
 
@@ -310,6 +302,11 @@ Runs already in progress continue.
 
 ## Checking interrupted work
 
+After quitting or a crash, open the interrupted run. Nothing restarts automatically. Check the
+invocation and attempt, including its lane or child machine. Recovery uses the saved definitions
+and rechecks live permissions, modules and credentials. Resolve any access problem first.
+An explicit **Stop Run** is terminal.
+
 A run interrupted during an action may have lost the reply even though the action took effect.
 **Recover Run** checks what happened without repeating the action. **Continue** delivers confirmed
 results to the workflow. A pending approval still waits for your answer. A saved answer belongs
@@ -324,3 +321,9 @@ Checking the current files cannot establish which changes an interrupted action 
 
 For an uncertain action, you can stop the run or explicitly retry that action. Retrying can repeat
 an external effect, such as posting a second comment.
+
+For example, if a provider receipt identifies the exact original post and supplies its full
+result, **Continue** passes that result to the saved workflow once. If the lookup cannot tell,
+check the destination yourself before choosing **Confirm Retry**. If the effect is already there,
+stop and reconcile it before starting fresh. A fresh run uses current files and can repeat work
+from the beginning. See [verification by a module](../modules/verification.md).

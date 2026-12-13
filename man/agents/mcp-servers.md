@@ -104,13 +104,19 @@ session says which servers it started without. To use a server in a read-only st
 the step's or its agent's `mcp:` list. A read-only chat uses its agent's list.
 
 ```yaml
-steps:
-  - kind: agent_task
-    id: triage
-    name: Triage
-    prompt: Triage the issue.
-    mcp:
-      - linear
+id: triage
+initial: inspect
+states:
+  inspect:
+    invoke:
+      id: triage_issue
+      src: bruk.agent
+      input:
+        agent: reviewer
+        prompt: Triage the issue.
+        mcp: [linear]
+      onDone: {target: done}
+  done: {type: final}
 ```
 
 **When a server doesn't work**, Bruk says so before the agent starts if it can tell (an invalid
