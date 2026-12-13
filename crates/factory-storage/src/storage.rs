@@ -36,6 +36,7 @@ use factory_types::{
 use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
 
+pub mod inspection;
 mod journal;
 pub use journal::JournalStore;
 

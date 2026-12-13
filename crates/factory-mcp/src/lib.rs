@@ -20,10 +20,16 @@ pub fn run_if_asked(version: impl FnOnce() -> String) -> Option<i32> {
     if args.next()?.as_os_str() != "mcp" {
         return None;
     }
-    if args.next().is_some() {
-        eprintln!("Usage: Bruk mcp");
-        return Some(2);
+    let mut app_data = false;
+    for arg in args {
+        if arg == "--app-data" && !app_data {
+            app_data = true;
+        } else {
+            eprintln!("Usage: Bruk mcp [--app-data]");
+            return Some(2);
+        }
     }
+    let saved = app_data.then(factory_storage::storage::inspection::Saved::system);
     // Even a panic in a parser must not log an argument or an excerpt.
     std::panic::set_hook(Box::new(|_| eprintln!("Bruk mcp: internal error")));
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -36,7 +42,7 @@ pub fn run_if_asked(version: impl FnOnce() -> String) -> Option<i32> {
         let (input, output) = stdio();
         let transport =
             AsyncRwTransport::new_server(input, output).with_max_line_length(256 * 1024);
-        let Ok(service) = server::Help::new(version()).serve(transport).await else {
+        let Ok(service) = server::Help::new(version(), saved).serve(transport).await else {
             return 1;
         };
         i32::from(service.waiting().await.is_err())

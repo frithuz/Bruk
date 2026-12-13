@@ -1591,6 +1591,7 @@ dependencies = [
  "factory-manual",
  "factory-module-api",
  "factory-modules",
+ "factory-storage",
  "factory-types",
  "factory-workflow-runtime",
  "factory-workflows",

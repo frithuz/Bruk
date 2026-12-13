@@ -363,6 +363,17 @@ class Protocol(unittest.TestCase):
         self.assertEqual(r["tools"][0]["decision"], "denied")
         self.assertEqual(explain("", sandbox="read_only", servers=["docs"])["servers"][0]["decision"], "excluded")
 
+    def test_app_scope(self):
+        for name in ["list_projects", "describe_project", "describe_intakes", "explain_run", "diagnose_project"]:
+            self.assertNotIn(name, [t["name"] for t in self.tools])
+            self.assertIn("error", self.client.request("tools/call", name=name, arguments={}))
+        client = Client(self.client.cwd, "--app-data")
+        client.initialize()
+        client.rejects("list_workflows")
+        client.rejects("diagnose_project")
+        client.rejects("list_projects", root="/")
+        client.close()
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

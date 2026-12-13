@@ -116,3 +116,11 @@ Try `explain_permissions` with
 `{"markdown":"---\ntools: {allow: [Read]}\n---","tools":["Read","Edit"],"sandbox":"read_only"}`.
 Add `step_mcp`, `servers` and `mcp_json` to check server selection. Use names such as
 `mcp__docs__search` to check individual tools. A provider can impose further restrictions.
+
+## Allowing saved data
+
+To share saved project and run metadata, change the client arguments to
+`["mcp","--app-data"]` and restart the client. This allows inspection of all projects
+in your configured Bruk folder. It gives no permission to open their checkouts.
+Missing, busy or unsupported data may be unavailable. The server never sets up or
+upgrades a folder. Remove the flag and restart to withdraw access.
