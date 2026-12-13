@@ -346,6 +346,23 @@ class Protocol(unittest.TestCase):
         self.assertTrue(mixed["invalid"])
         self.assertEqual(check("{SENTINEL")["line"], 1)
 
+    def test_explain_permissions(self):
+        config = json.dumps({"mcpServers": {"docs": {"command": "SENTINEL"}, "off": {"url": "SENTINEL", "disabled": True}}})
+        def explain(markdown, **args):
+            r = self.client.call("explain_permissions", markdown=markdown, mcp_json=config, **args)
+            self.assertNotIn("SENTINEL", str(r))
+            return r
+        r = explain("---\ntools: {allow: [Read, Edit], deny: [Edit]}\n---", tools=["Read", "Write", "Bash"], sandbox="workspace_write")
+        self.assertEqual([t["decision"] for t in r["tools"]], ["conditional", "denied", "denied"])
+        r = explain("---\ntools: {allow: [Read, mcp__docs__find]}\n---", step_mcp=["docs", "off", "gone"],
+                    servers=["docs", "off", "gone"], tools=["mcp__docs__find", "mcp__docs__edit"])
+        self.assertEqual([s["decision"] for s in r["servers"]], ["selected", "excluded", "excluded"])
+        self.assertEqual(r["tools"][1]["decision"], "denied")
+        r = explain("---\nextends: builtin/reviewer\n---", servers=["docs"], tools=["Edit"])
+        self.assertEqual(r["servers"][0]["decision"], "excluded")
+        self.assertEqual(r["tools"][0]["decision"], "denied")
+        self.assertEqual(explain("", sandbox="read_only", servers=["docs"])["servers"][0]["decision"], "excluded")
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

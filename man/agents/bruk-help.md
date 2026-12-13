@@ -111,3 +111,8 @@ Call `validate_mcp_config` with
 `{"json":"{\"mcpServers\":{\"docs\":{\"command\":\"docs-server\"}}}","requested_servers":["docs"]}`.
 Pass names in `available_variables` to check references. Omit the list when you don't know
 which variables are set. Bruk reports fallback availability without showing values.
+
+Try `explain_permissions` with
+`{"markdown":"---\ntools: {allow: [Read]}\n---","tools":["Read","Edit"],"sandbox":"read_only"}`.
+Add `step_mcp`, `servers` and `mcp_json` to check server selection. Use names such as
+`mcp__docs__search` to check individual tools. A provider can impose further restrictions.

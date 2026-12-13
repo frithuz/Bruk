@@ -29,7 +29,7 @@ pub fn register(help: &mut Help) {
 use factory_workflows::BrukCatalog;
 use std::sync::LazyLock;
 
-static BUILTINS: LazyLock<BrukCatalog> = LazyLock::new(BrukCatalog::builtin_only);
+pub static BUILTINS: LazyLock<BrukCatalog> = LazyLock::new(BrukCatalog::builtin_only);
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
