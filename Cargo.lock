@@ -1589,6 +1589,7 @@ version = "0.0.0"
 dependencies = [
  "factory-manual",
  "factory-modules",
+ "factory-types",
  "factory-workflows",
  "rmcp",
  "schemars 1.2.3",

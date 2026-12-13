@@ -73,3 +73,7 @@ Call `evaluate_expression` with
 `{"mode":"expression","source":"steps.test.exit_code == 0","steps":{"test":{"exit_code":0}}}`.
 Use `"mode":"template"` to try text containing `{{ steps.test.exit_code }}`.
 Only the supplied inputs, steps, context and event are available.
+
+Check what the Issues & intake picker can fill with `check_intake`, for example
+`{"kind":"issue","yaml":"id: intake\nmeta: {bruk: {inputs: {task: {type: issue}}}}\ninitial: end\nstates: {end: {type: final}}"}`.
+The input decision is separate from compiler diagnostics.

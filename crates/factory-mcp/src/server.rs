@@ -24,6 +24,7 @@ impl Help {
         crate::examples::register(&mut help);
         crate::draft::register(&mut help);
         crate::expressions::register(&mut help);
+        crate::intake::register(&mut help);
         help
     }
 

@@ -3,6 +3,7 @@ mod docs;
 mod draft;
 mod examples;
 mod expressions;
+mod intake;
 mod operations;
 mod server;
 

@@ -248,6 +248,19 @@ class Protocol(unittest.TestCase):
             self.assertEqual(evaluate(template, "template", steps={"test": {"exit_code": 7}})["value"], expected)
         self.assertEqual(evaluate("{{ inputs.a }}", "template", inputs={"a": "{{ inputs.b }}"})["value"], "{{ inputs.b }}")
 
+    def test_check_intake(self):
+        def check(kind, inputs):
+            yaml = "id: sample\nmeta: {bruk: {inputs: {" + inputs + "}}}\ninitial: end\nstates: {end: {type: final}}"
+            return self.client.call("check_intake", yaml=yaml, kind=kind)["intake"]
+        for kind in ["issue", "pull_request"]:
+            first = "a: {type: " + kind + "}"
+            self.assertEqual(check(kind, first)["fills"], "a")
+            self.assertFalse(check(kind, "")["compatible"])
+            for other in ["string", kind]:
+                self.assertEqual(check(kind, first + ", b: {type: " + other + ", required: true}")["blocking"], "b")
+            self.assertTrue(check(kind, first + ", b: {required: true, default: ok}")["compatible"])
+        self.client.rejects("check_intake", yaml="x", kind="invalid")
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())
