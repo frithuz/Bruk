@@ -315,6 +315,25 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn reject_before_dispatch(
+        &mut self,
+        index: usize,
+        id: WorkId,
+        code: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        self.env.control.end_step(index);
+        let message = self.env.redactor.redact(message);
+        let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
+            step_index: index,
+            node_path: id.path.clone(),
+            planned: None,
+            status: RunStepStatus::Failed,
+            output_preview: message.clone(),
+        });
+        self.apply(Event::Failed(id, json!({"message":message,"code":code})))
+    }
+
     fn start<'s>(
         &mut self,
         scope: &'s std::thread::Scope<'s, '_>,
@@ -344,11 +363,7 @@ impl<'a> Driver<'a> {
         }
         let mut env = self.env.fork(self.env.control.for_step(index));
         if let Err(message) = self.lanes.prepare(&self.session.execution, &work, &mut env) {
-            self.env.control.end_step(index);
-            return self.apply(Event::Failed(
-                work.id,
-                json!({"message":self.env.redactor.redact(&message),"code":"workspace"}),
-            ));
+            return self.reject_before_dispatch(index, work.id, "workspace", &message);
         }
         if let Some(hold) = self.check_access(&work, &env)? {
             self.env.control.end_step(index);
@@ -357,7 +372,13 @@ impl<'a> Driver<'a> {
             return Ok(());
         }
         self.snapshot_lanes()?;
-        let destination = recovery::destination(env.request, &work)?;
+        let destination = match recovery::destination(env.request, &work) {
+            Ok(target) => target,
+            Err(message) => {
+                self.lanes.stopped(&work.id);
+                return self.reject_before_dispatch(index, work.id, "destination", &message);
+            }
+        };
         self.flush_events()?;
         let operation = self.journal.dispatch(
             &self.session,
