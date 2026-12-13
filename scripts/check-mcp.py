@@ -299,6 +299,14 @@ class Protocol(unittest.TestCase):
         (folder / "reviewer.md").write_text("PRIVATE")
         self.assertEqual(agents(), first)
 
+    def test_describe_agent(self):
+        for name in ["reviewer", "implementer"]:
+            agent = self.client.call("describe_agent", id=name)
+            self.assertEqual(agent, self.client.call("describe_agent", id="builtin/" + name))
+            source = Path(__file__).resolve().parents[1] / "crates/factory-workflows/builtins/agents" / (name + ".md")
+            self.assertIn(agent["instructions"], source.read_text())
+        self.client.rejects("describe_agent", id="project/reviewer")
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())
