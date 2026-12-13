@@ -102,9 +102,22 @@ struct Access {
     lookup_error: Cell<bool>,
     unknown: Cell<bool>,
     never: Cell<bool>,
+    observed: std::cell::RefCell<Vec<(Vec<WorkId>, Vec<Value>)>>,
 }
 
 impl RecoveryAccess for Access {
+    fn observations(
+        &self,
+        _: &Session,
+        _: &mut HostState,
+        withdrawn: &[WorkId],
+        emitted: &[Value],
+    ) -> Result<Vec<String>, String> {
+        self.observed
+            .borrow_mut()
+            .push((withdrawn.to_vec(), emitted.to_vec()));
+        Ok(vec![])
+    }
     fn authorize(&self, _: &Session, _: &HostState) -> Result<(), String> {
         if self.revoked.get() {
             Err("access revoked".into())
@@ -459,4 +472,74 @@ fn each_unknown_lane_needs_a_separate_durable_decision() {
         assert_ne!(new, old);
     }
     assert_eq!(access.calls.get(), 2);
+}
+
+#[test]
+fn buffered_and_verified_results_both_publish_skips_and_withdraw_held_gates() {
+    let machine = r#"
+id: recover
+initial: race
+states:
+  race:
+    type: parallel
+    states:
+      posting:
+        initial: send
+        states:
+          send:
+            invoke:
+              id: post
+              src: bruk.comment
+              input: {body: Review}
+              onDone:
+                - guard: {type: bruk.when, params: {expr: event.output.exit_code == 1}}
+                  target: end
+                - target: extra
+          extra: {invoke: {id: more, src: bruk.gate}}
+          end:
+            type: final
+            entry: [{type: bruk.lane, params: {status: ok}}]
+      review:
+        invoke: {id: approval, src: bruk.gate}
+    always: {guard: {type: bruk.lane_succeeded}, target: closed}
+  closed: {type: final}
+"#;
+    let registry = Registry::default();
+    for buffered in [true, false] {
+        let (session, storage, mut journal) = start(machine);
+        let mut host = journal.checkpoint.host().clone();
+        let post = &session.execution.pending()[0];
+        let gate = &session.execution.pending()[1];
+        let key = gate.gate_id().unwrap();
+        host.gate_answers
+            .insert(key, crate::GateAnswer::Approve { note: None });
+        journal.undispatched(&gate.id);
+        if buffered {
+            journal.undispatched(&post.id);
+            host.buffered
+                .push((post.id.clone(), Ok(json!({"exit_code":1}))));
+        }
+        journal
+            .commit(&session, &host, Phase::Running, &storage, &[])
+            .unwrap();
+        let mut journal = storage.reload();
+        let access = Access::default();
+        journal.recover(&registry, &access, &storage).unwrap();
+        let resumed = journal.continue_run(&registry, &access, &storage).unwrap();
+        assert_eq!(resumed.execution.status(), crate::machine::Status::Done);
+        assert_eq!(access.calls.get(), usize::from(!buffered));
+        let observed = access.observed.borrow();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].0.as_slice(), std::slice::from_ref(&gate.id));
+        let skips = observed[0]
+            .1
+            .iter()
+            .filter(|e| e["type"] == "bruk.skipped")
+            .collect::<Vec<_>>();
+        assert_eq!(skips.len(), 1);
+        assert_eq!(skips[0]["path"], "race/posting/extra/more");
+        let saved = storage.reload();
+        assert!(saved.checkpoint.host().gate_answers.is_empty());
+        assert!(saved.checkpoint.host().buffered.is_empty());
+    }
 }

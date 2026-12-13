@@ -317,7 +317,8 @@ impl ChartLanes {
 
     /// A held lane can be withdrawn on resume before it gets a new worker.
     /// Drop the last displayed diff as soon as this region loses its work.
-    pub(crate) fn withdrawn(&mut self, id: &WorkId, run: &Execution, tx: &Sender<RunnerEvent>) {
+    pub(crate) fn withdrawn(&mut self, id: &WorkId, run: &Execution) -> Vec<RunnerEvent> {
+        let mut events = vec![];
         for (path, block) in &mut self.blocks {
             if !id.path.is_within(path) {
                 continue;
@@ -332,7 +333,7 @@ impl ChartLanes {
                 continue;
             }
             if block.stopped.insert(lane.clone()) {
-                let _ = tx.send(RunnerEvent::LaneDiffUpdated {
+                events.push(RunnerEvent::LaneDiffUpdated {
                     block: path.clone(),
                     block_name: path.to_string(),
                     lane: lane.clone(),
@@ -340,6 +341,7 @@ impl ChartLanes {
                 });
             }
         }
+        events
     }
 
     pub(crate) fn stopped(&mut self, id: &WorkId) {

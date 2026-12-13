@@ -98,12 +98,14 @@ pub fn destination(request: &WorkflowRunRequest, work: &Work) -> Result<Destinat
     }
 }
 
-use crate::{PlannedStepSummary, RUN_WORKTREE_DIR, RunStepStatus, RunnerEvent};
+use crate::{
+    RUN_WORKTREE_DIR, RunStepStatus, RunnerEvent, chart::history, chart_lanes::ChartLanes,
+};
 use factory_module_api::CancelToken;
 use factory_workflows::{
-    NodePath,
     checkpoint::HostState,
     journal::{Evidence, OperationId, RecoveryAccess, Verification},
+    machine::WorkId,
     session::Session,
 };
 use serde_json::Value;
@@ -250,10 +252,10 @@ impl RecoveryAccess for Providers<'_> {
 
     fn history(
         &self,
+        session: &Session,
         host: &mut HostState,
         work: &Work,
         evidence: &Evidence,
-        emitted: &[Value],
     ) -> Result<Vec<String>, String> {
         let (status, preview) = match evidence.outcome {
             Verification::Completed(_) => (RunStepStatus::Done, "Verified the original result"),
@@ -265,13 +267,11 @@ impl RecoveryAccess for Providers<'_> {
             step_index: row,
             node_path: work.id.path.clone(),
             status,
-            planned: Some(PlannedStepSummary {
-                step_id: work.invoke_id.clone(),
-                node_path: work.id.path.clone(),
-                title: work.invoke_id.clone(),
-                actor_badge: work.src.clone(),
-                step_kind: work.src.clone(),
-            }),
+            planned: Some(history::plan(
+                work,
+                session.execution.descriptor(&work.id)?,
+                history::pending_title(session, work),
+            )),
             output_preview: preview.into(),
         }];
         let mut totals = crate::steps::RunUsageTotals::default();
@@ -287,29 +287,55 @@ impl RecoveryAccess for Providers<'_> {
             cost_is_estimate: usage.cost_is_estimate,
             cost_unreported: usage.cost_unreported,
         });
-        for e in emitted {
-            if e["type"] == "bruk.skipped"
-                && let Ok(path) = serde_json::from_value::<NodePath>(e["path"].clone())
-            {
-                let id = path.id().unwrap_or_default().to_owned();
-                events.push(RunnerEvent::StepSkipped {
-                    step_index: host.next_step_index,
-                    node_path: path,
-                    step_id: id.clone(),
-                    title: id,
-                    actor_badge: String::new(),
-                    step_kind: String::new(),
-                    branch: NodePath::new(),
-                });
-                host.next_step_index += 1;
-            }
-        }
-        events
-            .into_iter()
-            .map(|e| {
-                e.to_history_json()
-                    .map_err(|_| "Could not encode verified step".into())
-            })
-            .collect()
+        history_json(events)
     }
+
+    fn observations(
+        &self,
+        session: &Session,
+        host: &mut HostState,
+        withdrawn: &[WorkId],
+        emitted: &[Value],
+    ) -> Result<Vec<String>, String> {
+        let mut events = vec![];
+        if !withdrawn.is_empty() {
+            let mut lanes = host
+                .lane_state
+                .take()
+                .map(serde_json::from_value::<ChartLanes>)
+                .transpose()
+                .map_err(|e| format!("Invalid lane workspace: {e}"))?;
+            for id in withdrawn {
+                if let Some(lanes) = &mut lanes {
+                    events.extend(lanes.withdrawn(id, &session.execution));
+                }
+                if let Some(index) = host
+                    .rows
+                    .iter()
+                    .find_map(|(&i, work)| (work == id).then_some(i))
+                {
+                    events.push(history::stopped(index, id.path.clone()));
+                }
+            }
+            host.lane_state = lanes
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+        }
+        events.extend(emitted.iter().filter_map(|e| {
+            history::skipped(e, session, host, &self.request.catalog.charts.registry)
+        }));
+        history_json(events)
+    }
+}
+
+fn history_json(events: Vec<RunnerEvent>) -> Result<Vec<String>, String> {
+    events
+        .into_iter()
+        .map(|event| {
+            event
+                .to_history_json()
+                .map_err(|_| "Could not encode recovered step".into())
+        })
+        .collect()
 }

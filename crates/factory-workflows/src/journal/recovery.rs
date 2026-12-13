@@ -32,9 +32,21 @@ pub trait RecoveryAccess {
     /// persisted together with the resulting actor and usage.
     fn history(
         &self,
+        _session: &Session,
         _host: &mut HostState,
         _work: &Work,
         _evidence: &Evidence,
+    ) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+
+    /// A buffered result already has a completion row. Both buffered and
+    /// verified completions can emit skips or withdraw pending siblings.
+    fn observations(
+        &self,
+        _session: &Session,
+        _host: &mut HostState,
+        _withdrawn: &[WorkId],
         _emitted: &[Value],
     ) -> Result<Vec<String>, String> {
         Ok(vec![])
@@ -183,7 +195,7 @@ impl Journal {
                     Ok(output) => Event::Completed(id, output),
                     Err(error) => Event::Failed(id, error),
                 };
-                session.apply(event)?;
+                events.extend(replay(&mut session, &mut host, access, event)?);
             }
         }
         for request in &self.issued {
@@ -209,8 +221,8 @@ impl Journal {
                 }
             }
             if let Ok(work) = pending(&session, &id).cloned() {
-                let emitted = session.apply(event)?;
-                events.extend(access.history(&mut host, &work, evidence, &emitted)?);
+                events.extend(access.history(&session, &mut host, &work, evidence)?);
+                events.extend(replay(&mut session, &mut host, access, event)?);
             }
         }
         access.authorize(&session, &host)?;
@@ -241,6 +253,39 @@ impl Journal {
         *self = next.save(store, events)?;
         Ok(())
     }
+}
+
+/// Deliver one recorded completion while the updated interpreter state,
+/// history rows and host bookkeeping are still part of one transaction.
+fn replay(
+    session: &mut Session,
+    host: &mut HostState,
+    access: &dyn RecoveryAccess,
+    event: Event,
+) -> Result<Vec<String>, String> {
+    let completing = match &event {
+        Event::Completed(id, _) | Event::Failed(id, _) => id,
+        _ => return Err("Expected a recorded completion".into()),
+    };
+    let siblings = session
+        .execution
+        .pending()
+        .iter()
+        .filter(|job| &job.id != completing)
+        .map(|job| (job.id.clone(), job.gate_id()))
+        .collect::<Vec<_>>();
+    let emitted = session.apply(event)?;
+    let mut withdrawn = vec![];
+    for (id, gate) in siblings {
+        if session.execution.pending().iter().any(|work| work.id == id) {
+            continue;
+        }
+        if let Some(gate) = gate {
+            host.gate_answers.remove(&gate);
+        }
+        withdrawn.push(id);
+    }
+    access.observations(session, host, &withdrawn, &emitted)
 }
 
 fn pending<'a>(session: &'a Session, id: &WorkId) -> Result<&'a Work, String> {
