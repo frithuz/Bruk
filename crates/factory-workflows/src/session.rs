@@ -141,8 +141,10 @@ impl Session {
 }
 
 fn eligible(run: &Execution, id: &WorkId) -> Result<bool, String> {
-    // A rewind cannot also repeat work in another active lane.
+    // A region may be last to finish after its siblings already settled.
+    // Rewinding it would reopen a join whose workspaces may be retired.
     Ok(run.pending().len() == 1
+        && run.lane_stack(id)?.is_empty()
         && matches!(
             run.descriptor(id)?.operation,
             Operation::Shell | Operation::Comment

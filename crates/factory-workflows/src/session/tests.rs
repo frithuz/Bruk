@@ -242,3 +242,30 @@ fn missing_command_stops_early_and_stop_cancels_a_wait() {
     assert!(run.execution.pending().is_empty());
     assert_eq!(run.execution.status(), Status::Stopped);
 }
+
+#[test]
+fn last_outstanding_parallel_region_cannot_reopen_a_failed_join() {
+    let mut session = start(
+        r#"
+id: test
+initial: checks
+states:
+  checks:
+    type: parallel
+    states:
+      fast: {initial: end, states: {end: {type: final}}}
+      slow:
+        initial: run
+        states:
+          run: {invoke: {id: check, src: bruk.shell, input: {command: check}, onDone: {target: end}}}
+          end: {type: final}
+    onDone: {target: failure}
+  failure:
+    invoke: {id: failed, src: bruk.fail, input: {message: Failed}}
+"#,
+    );
+    assert_eq!(session.execution.pending().len(), 1);
+    reply(&mut session, 1);
+    assert_eq!(session.execution.status(), Status::Error);
+    assert!(session.retry_point().is_none());
+}
