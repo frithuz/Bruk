@@ -12,6 +12,7 @@ use factory_module_api::{
         StepExecOutcome, StepExecRequest, StepLogEntry, StepLogLevel, StepLogSink, StepPort,
         StepTypeDescriptor, StepValueType, WorkflowStepHandler,
     },
+    verification::{Evidence, OperationId, OperationVerifier, Verification},
 };
 use factory_secrets::SecretRedactor;
 use serde_json::json;
@@ -54,6 +55,7 @@ struct Post {
     behaviour: Mutex<Behaviour>,
     seen: Arc<Mutex<Seen>>,
     stray_field: bool,
+    receipts: Receipts,
     hold: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     /// Told when a step waiting for its cancel starts waiting.
     waiting: Mutex<Option<mpsc::Sender<()>>>,
@@ -66,6 +68,7 @@ impl Post {
             behaviour: Mutex::new(Behaviour::Post),
             seen: Arc::default(),
             stray_field: false,
+            receipts: Receipts::default(),
             hold: Mutex::new(None),
             waiting: Mutex::new(None),
         }
@@ -76,7 +79,28 @@ impl Post {
     }
 }
 
+#[derive(Default)]
+struct Receipts(Mutex<Option<Evidence>>);
+
+impl OperationVerifier for Receipts {
+    fn lookup(
+        &self,
+        _id: OperationId,
+        _cancel: &CancelToken,
+    ) -> Result<Option<Evidence>, ModuleError> {
+        lock(&self.0)
+            .clone()
+            .map(Some)
+            .ok_or_else(|| ModuleError::other("lookup unavailable"))
+    }
+}
+
 impl WorkflowStepHandler for Post {
+    fn operation_verifier(&self) -> Option<&dyn OperationVerifier> {
+        (*lock(&self.behaviour) == Behaviour::Post)
+            .then_some(&self.receipts as &dyn OperationVerifier)
+    }
+
     fn descriptor(&self) -> StepTypeDescriptor {
         StepTypeDescriptor::new(StepTypeId::new(self.id).unwrap(), "Post update", "PU")
             .with_subtitle("Posts to a channel")
@@ -604,4 +628,54 @@ fn stopping_the_run_cancels_the_step() {
         .unwrap_err();
     stopper.join().unwrap();
     assert!(err.is_cancelled(), "{err}");
+}
+
+#[test]
+fn verification_reads_only_matching_step_receipts() {
+    let chat = Arc::new(ChatModule::new("acme.chat"));
+    let (_home, host) = host(Arc::new(MemorySettings::new()), vec![chat.clone()]);
+    let id = OperationId::from_digest([42; 32]);
+    let cancel = CancelToken::new();
+    let post = chat.post();
+    let lookup = || host.verify_step("acme.chat/post", id, &cancel);
+    host.run_step(
+        "acme.chat/post",
+        request(json!({"channel":"#builds"})).with_operation_id(id),
+        &Log::default(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(lock(&post.seen).requests[0].operation_id, Some(id));
+    assert!(
+        lookup().is_none(),
+        "a lookup error cannot prove execution failure"
+    );
+    let receipt = Evidence::new(
+        id,
+        Verification::Completed(
+            json!({"output":"Posted","message_id":"m-1","status":"ok","exit_code":0}),
+        ),
+    );
+    *lock(&post.receipts.0) = Some(receipt.clone());
+    assert_eq!(lookup(), Some(receipt));
+    assert!(
+        host.verify_step("acme.chat/post", OperationId::from_digest([1; 32]), &cancel)
+            .is_none()
+    );
+    post.behave(Behaviour::Panic);
+    assert!(lookup().is_none(), "unsupported");
+    post.behave(Behaviour::Post);
+    let _lease = host.shared.redactors.register(Arc::new(
+        SessionEnvironment::new()
+            .with_secret("API_KEY", SECRET)
+            .redactor(),
+    ));
+    *lock(&post.receipts.0) = Some(Evidence::new(
+        id,
+        Verification::Completed(json!({"nested":{"type":SECRET}})),
+    ));
+    assert!(lookup().is_none());
+    host.set_module_enabled("acme.chat", false).unwrap();
+    assert!(lookup().is_none());
+    assert_eq!(lock(&post.seen).requests.len(), 1);
 }

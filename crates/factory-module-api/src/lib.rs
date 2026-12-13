@@ -86,6 +86,7 @@ pub mod services;
 pub mod settings;
 pub mod steps;
 pub mod testing;
+pub mod verification;
 mod version;
 pub mod views;
 

@@ -65,6 +65,7 @@ use crate::{
     agent::UsageReport,
     services::SessionEnvToken,
     settings::{Field, FieldKind, FieldProblem, SettingsMap, SettingsSchema, SettingsSection},
+    verification::{OperationId, OperationVerifier},
 };
 
 /// The outputs Bruk records for every step itself, which a step type can't declare.
@@ -668,6 +669,9 @@ pub enum StepTypeError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StepExecRequest {
+    /// Recorded before dispatch. Keep this with the receipt for an exact lookup on recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
     /// The run's id.
     #[serde(default)]
     pub run_id: String,
@@ -703,6 +707,7 @@ pub struct StepExecRequest {
 impl StepExecRequest {
     pub fn new(step_id: impl Into<String>, env_token: SessionEnvToken) -> Self {
         Self {
+            operation_id: None,
             run_id: String::new(),
             step_id: step_id.into(),
             step_name: String::new(),
@@ -737,6 +742,7 @@ impl StepExecRequest {
 }
 
 setters!(StepExecRequest {
+    with_operation_id(operation_id): some_exact OperationId;
     with_run_id(run_id): into String;
     with_step_name(step_name): into String;
     with_inputs(inputs): exact SettingsMap;
@@ -904,6 +910,11 @@ where
 /// [`WorkflowStepHandler::settings_schema`] once, when the module is turned on, and
 /// [`WorkflowStepHandler::execute`] from a run's thread for each step of the type.
 pub trait WorkflowStepHandler: Send + Sync {
+    /// Only offer a verifier when the provider can prove the outcome for the exact request.
+    fn operation_verifier(&self) -> Option<&dyn OperationVerifier> {
+        None
+    }
+
     /// What the step type is. Keep it constant.
     fn descriptor(&self) -> StepTypeDescriptor;
 

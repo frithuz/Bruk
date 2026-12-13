@@ -5,6 +5,7 @@
 mod compile;
 pub mod helpers;
 mod sites;
+pub mod verification;
 pub use sites::{Kind, Site, sites};
 #[cfg(test)]
 mod tests;

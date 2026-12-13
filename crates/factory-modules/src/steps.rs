@@ -19,6 +19,7 @@ use factory_module_api::{
         StepExecOutcome, StepExecRequest, StepLogEntry, StepLogSink, StepTypeDescriptor,
         WorkflowStepHandler, step_type_uses,
     },
+    verification::{Evidence, OperationId, OperationVerifier},
 };
 use factory_secrets::SecretRedactor;
 
@@ -78,6 +79,8 @@ impl LoadedStepType {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct StepRunRequest {
+    /// The same durable key is used when recovering a lost result.
+    pub operation_id: Option<OperationId>,
     pub run_id: String,
     /// The step's id in the workflow.
     pub step_id: String,
@@ -99,6 +102,7 @@ pub struct StepRunRequest {
 impl StepRunRequest {
     pub fn new(step_id: impl Into<String>, working_dir: impl Into<PathBuf>) -> Self {
         Self {
+            operation_id: None,
             run_id: String::new(),
             step_id: step_id.into(),
             step_name: String::new(),
@@ -111,6 +115,12 @@ impl StepRunRequest {
             environment: SessionEnvironment::new(),
             redactor: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_operation_id(mut self, id: OperationId) -> Self {
+        self.operation_id = Some(id);
+        self
     }
 
     #[must_use]
@@ -223,6 +233,55 @@ impl ModuleHost {
         }
     }
 
+    /// Look up a receipt only after the operator has requested recovery and the caller
+    /// has checked current permissions and the original provider, account and target.
+    pub fn verify_step(
+        &self,
+        uses: &str,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Option<Evidence> {
+        let (loaded, _busy) = self.loaded_step_type(uses).ok()?;
+        self.lookup_operation(id, cancel, || loaded.handler.operation_verifier())
+    }
+
+    pub(crate) fn lookup_operation<'a>(
+        &self,
+        id: OperationId,
+        cancel: &CancelToken,
+        verifier: impl FnOnce() -> Option<&'a dyn OperationVerifier>,
+    ) -> Option<Evidence> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let evidence = self
+            .call("looking up an operation receipt", || match verifier() {
+                Some(provider) => provider.lookup(id, cancel),
+                None => Ok(None),
+            })
+            .ok()??;
+        if cancel.is_cancelled() || evidence.operation_id != id {
+            return None;
+        }
+        // Reject evidence containing a credential rather than delivering an altered
+        // value to the workflow. This includes nested keys and variant names.
+        fn safe(value: &serde_json::Value, redactors: &ActiveRedactors) -> bool {
+            match value {
+                serde_json::Value::String(text) => redactors.redact(text) == *text,
+                serde_json::Value::Object(map) => map
+                    .iter()
+                    .all(|(k, v)| redactors.redact(k) == *k && safe(v, redactors)),
+                serde_json::Value::Array(items) => items.iter().all(|v| safe(v, redactors)),
+                _ => true,
+            }
+        }
+        safe(
+            &serde_json::to_value(&evidence).ok()?,
+            &self.shared.redactors,
+        )
+        .then_some(evidence)
+    }
+
     /// Runs one step of the step type `uses` names. Blocks; the run's thread calls it.
     ///
     /// The step's `with:` is prepared as
@@ -263,6 +322,9 @@ impl ModuleHost {
             .with_inputs(inputs)
             .with_working_dir(request.working_dir)
             .with_project_name(request.project_name);
+        if let Some(id) = request.operation_id {
+            exec = exec.with_operation_id(id);
+        }
         if let Some(id) = request.project_id {
             exec = exec.with_project_id(id);
         }

@@ -80,6 +80,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     CancelToken, IssueSourceId, ModuleContext, ModuleError,
     settings::{FieldProblem, SettingsMap, SettingsSchema},
+    verification::{OperationId, OperationVerifier},
 };
 
 /// Which number space to use when addressing work on a tracker.
@@ -1232,6 +1233,25 @@ pub trait IssueSourceProvider: Send + Sync {
         _cancel: &CancelToken,
     ) -> Result<Option<Issue>, ModuleError> {
         Err(ModuleError::unsupported("looking up work"))
+    }
+
+    /// Post a workflow comment. Trackers with a request-ID facility can keep the ID
+    /// on their receipt. Other trackers post normally and stay unverifiable.
+    fn comment_for_operation(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        target: WorkTarget,
+        body: &str,
+        _id: OperationId,
+        cancel: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        self.comment_on_issue(ctx, project, target, body, cancel)
+    }
+
+    /// Optional read-only receipt lookup for comments posted with an operation ID.
+    fn comment_verifier(&self) -> Option<&dyn OperationVerifier> {
+        None
     }
 
     /// Posts `body` (Markdown) as a comment on `target`.

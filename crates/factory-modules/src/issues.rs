@@ -18,6 +18,7 @@ use factory_module_api::{
     },
     services::SettingsScope,
     settings::{SettingsMap, SettingsSchema},
+    verification::{Evidence, OperationId},
 };
 
 use crate::{
@@ -489,6 +490,40 @@ impl ModuleHost {
                 cancel,
             )
         })
+    }
+
+    /// As for an ordinary comment, with an ID durably recorded before the write.
+    pub fn comment_for_operation(
+        &self,
+        source: &str,
+        project: &IssueProject,
+        target: WorkTarget,
+        body: &str,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Result<(), HostError> {
+        let prepared = self.prepare_target(source, project, target)?;
+        self.call("commenting on an issue", || {
+            prepared.source.provider.comment_for_operation(
+                &prepared.source.ctx,
+                &prepared.project,
+                target,
+                body,
+                id,
+                cancel,
+            )
+        })
+    }
+
+    /// Read the receipt for an already authorized recovery. Never search by comment text.
+    pub fn verify_comment(
+        &self,
+        source: &str,
+        id: OperationId,
+        cancel: &CancelToken,
+    ) -> Option<Evidence> {
+        let (loaded, _busy) = self.loaded_issue_source(source).ok()?;
+        self.lookup_operation(id, cancel, || loaded.provider.comment_verifier())
     }
 
     /// Adds the labels in `add` to `target` and removes those in `remove`. Blocks.
