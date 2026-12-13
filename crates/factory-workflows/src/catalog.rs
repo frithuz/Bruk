@@ -145,6 +145,33 @@ impl Catalog {
         modules: &[ModuleDefinitions],
         registry: Registry,
     ) -> Self {
+        Self::load_layers(root, builtins, modules, registry, std::iter::empty())
+    }
+
+    /// Load already-authorized sources from lower to higher precedence.
+    /// Never use their provenance paths to open files.
+    pub fn from_sources<'a>(
+        modules: &[ModuleDefinitions],
+        registry: Registry,
+        sources: impl IntoIterator<Item = (DefinitionKind, DefinitionOrigin, &'a str)>,
+    ) -> Self {
+        Self::load_layers(None, &builtins(), modules, registry, sources)
+    }
+
+    pub fn all_workflows(&self) -> impl Iterator<Item = &Entry> {
+        self.workflows.entries.values()
+    }
+    pub fn unloaded(&self) -> &[crate::UnloadedDefinition] {
+        &self.unloaded
+    }
+
+    fn load_layers<'a>(
+        root: Option<&Path>,
+        builtins: &DefinitionBundle,
+        modules: &[ModuleDefinitions],
+        registry: Registry,
+        sources: impl IntoIterator<Item = (DefinitionKind, DefinitionOrigin, &'a str)>,
+    ) -> Self {
         let mut catalog = Self {
             registry,
             ..Default::default()
@@ -206,6 +233,16 @@ impl Catalog {
                 }
             }
             catalog.directory(&dir, |file_path| DefinitionOrigin::Project { file_path });
+        }
+        for (kind, origin, raw) in sources {
+            if !matches!(kind, DefinitionKind::Workflow | DefinitionKind::Composite) {
+                continue;
+            }
+            if let Err(message) = catalog.add(kind, raw, origin.clone(), None) {
+                let id =
+                    crate::definitions::declared_id(unloaded_kind(kind), raw).unwrap_or_default();
+                catalog.refused(kind, &origin, &id, origin.namespace().to_owned(), message);
+            }
         }
         catalog.resolve();
         catalog

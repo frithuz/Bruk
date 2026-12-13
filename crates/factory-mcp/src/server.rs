@@ -17,7 +17,7 @@ impl Help {
     pub fn new(
         version: String,
         saved: Option<factory_storage::storage::inspection::Saved>,
-        _checkout: Option<crate::checkout::Checkout>,
+        checkout: Option<crate::checkout::Checkout>,
     ) -> Self {
         let mut help = Self {
             version,
@@ -32,6 +32,9 @@ impl Help {
         crate::simulation::register(&mut help);
         crate::agents::register(&mut help);
         crate::config::register(&mut help);
+        if let Some(root) = checkout {
+            crate::workflows::register(&mut help, root);
+        }
         if let Some(saved) = saved {
             crate::projects::register(&mut help, saved);
         }

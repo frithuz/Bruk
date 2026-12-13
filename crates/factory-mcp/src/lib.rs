@@ -11,6 +11,7 @@ mod operations;
 mod projects;
 mod server;
 mod simulation;
+mod workflows;
 
 use rmcp::{
     ServiceExt,

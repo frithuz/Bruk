@@ -144,3 +144,10 @@ Pass `next_after` as `after` to get another 50. An ID stays the same through ren
 Use `describe_project` with `{"project_id":1}`, substituting an ID from your list.
 Check the provider, sandbox, worktree settings, module switches and limits. A missing
 override follows Settings › General. Live provider readiness isn't checked.
+
+## Inspecting checkout workflows
+
+With `--checkout`, call `list_workflows` with `{}`. Check `effective` for the definition
+selected by a short name. Qualified IDs identify alternatives. The project wins over
+local packs, which win over built-ins. Installed module definitions may be unavailable.
+Use `next_offset` as `offset` to continue.

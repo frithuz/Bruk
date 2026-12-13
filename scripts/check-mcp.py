@@ -449,6 +449,29 @@ class Protocol(unittest.TestCase):
         db.commit()
         client.rejects("describe_project", project_id=1)
 
+    def test_list_workflows(self):
+        root = self.client.cwd
+        folder = root / ".agents/bruk/workflows"
+        folder.mkdir(parents=True)
+        team = root / "team/workflows"
+        team.mkdir(parents=True)
+        (folder.parent / "bruk.yaml").write_text("modules: [{name: team, source: {path: team}}, {name: out, source: {path: ../out}}]")
+        yaml = "id: fix-issue\ninitial: done\nstates: {done: {type: final}}\n# PRIVATE"
+        for path in [folder / "a.yaml", folder / "b.yml", team / "a.yaml"]:
+            path.write_text(yaml)
+        (folder / "bad.yaml").write_text("PRIVATE: [")
+        (folder / "draft.yaml").write_text("id: demo\nmeta: {bruk: {draft: true}}")
+        client = self.connect(root, "--checkout", str(root))
+        result = client.call("list_workflows")
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertTrue(result["skipped"])
+        rows = result["workflows"]
+        self.assertIn("draft", [w["status"] for w in rows])
+        self.assertTrue(any(w.get("diagnostic") == "Duplicate definition" for w in rows))
+        self.assertIn("team/fix-issue", [w["canonical_id"] for w in rows])
+        self.assertEqual([w["origin"] for w in rows if w["effective"] and w["id"] == "fix-issue"], ["project"])
+        client.rejects("list_workflows", offset=9999)
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())
