@@ -40,9 +40,9 @@ struct NumericColumn {
 /// The "Projects worked on" table's numeric columns, left to right.
 const NUMERIC_COLUMNS: [NumericColumn; 6] = [
     NumericColumn {
-        heading: "Issues resolved",
-        key: "issues",
-        width: 100.0,
+        heading: "Work items processed",
+        key: "work-items",
+        width: 128.0,
         min_width: 44.0,
     },
     NumericColumn {
@@ -307,9 +307,9 @@ fn kpi_row(snap: &DashboardSnapshot) -> impl IntoElement {
         .items_stretch()
         .gap(px(12.0))
         .child(kpi_card(
-            "Issues resolved",
-            snap.issues_resolved.to_string(),
-            snap.issues_delta_text.clone(),
+            "Work items processed",
+            snap.work_items_processed.to_string(),
+            snap.work_items_delta_text.clone(),
         ))
         .child(kpi_card(
             "Pull requests merged",
@@ -937,6 +937,11 @@ fn projects_worked_on_card(snap: &DashboardSnapshot) -> impl IntoElement {
         )
         .child(header)
         .child(rows)
+        .child(
+            text("Work items processed includes open and closed issues and pull requests. Each counts once if a run succeeded this period.")
+                .text_size(px(11.0))
+                .text_color(palette::text_muted()),
+        )
 }
 
 fn table_col_header(label: &'static str) -> Text {
@@ -1030,7 +1035,7 @@ fn project_activity_row(row: &ProjectActivityRow, index: usize, is_last: bool) -
                 ),
         );
     let values = [
-        row.issues_resolved.to_string(),
+        row.work_items_processed.to_string(),
         row.prs_merged.to_string(),
         row.runs.to_string(),
         row.chats.to_string(),

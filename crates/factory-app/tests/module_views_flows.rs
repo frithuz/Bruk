@@ -407,7 +407,7 @@ fn a_view_that_fails_shows_its_error_in_its_card_and_nothing_else_breaks() {
     );
     // The window carries on: the footer, the other item, the pages.
     assert!(app.screen().shows("Coverage 87%"));
-    assert!(app.screen().shows("Issues resolved"));
+    assert!(app.screen().shows("Work items processed"));
 
     // Fixed, Try Again draws it.
     watch.state(|s| s.deploys_fixed = true);

@@ -388,7 +388,7 @@ pub fn start_with_demo_db(db_path: PathBuf) -> App {
     config.viewport = Size::new(px(1360.0), px(920.0));
     config.clock = manual_clock();
     let mut app = bruk_app(Headless::start(config).unwrap(), work);
-    app.wait_for("Issues resolved").unwrap();
+    app.wait_for("Work items processed").unwrap();
     app
 }
 

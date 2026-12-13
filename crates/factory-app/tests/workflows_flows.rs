@@ -2708,7 +2708,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
 
     // Navigate back to Dashboard inside the main window cleanly.
     app.press_key("mod+shift+d").unwrap();
-    app.wait_for("Issues resolved").unwrap();
+    app.wait_for("Work items processed").unwrap();
     assert!(app.window_state("project-settings").unwrap().is_none());
 }
 

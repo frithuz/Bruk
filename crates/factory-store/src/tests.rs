@@ -7238,6 +7238,8 @@ fn saved_completion_states_take_effect_on_next_verified_sync() {
     let runtime = Runtime::default();
     let _entered = runtime.enter();
     update_app_state(|s| s.set(state_for(&path)));
+    // Tracker closure alone contributes no processed work to the Dashboard.
+    assert_eq!(crate::dashboard_snapshot().work_items_processed, 0);
     let chosen = BTreeMap::from([
         ("review".into(), "Review".into()),
         ("gone".into(), "Missing".into()),

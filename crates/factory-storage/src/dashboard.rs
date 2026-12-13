@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 pub use factory_types::ProjectColor;
 
 use factory_github::work_queue::is_ad_hoc_number;
-use factory_types::model::Project;
-use factory_types::{AgentProviderId, ProviderLabel, micros_to_cents};
+use factory_types::model::{Project, ProjectId};
+use factory_types::{AgentProviderId, ProviderLabel, WorkKey, micros_to_cents};
 use factory_workflows::workflow_run::RunExecutionState;
 
 use crate::storage::{ChatUsageRecord, PersistedWorkflowRun, WorkflowRunSummary};
@@ -72,7 +72,7 @@ pub struct ProjectActivityRow {
     pub project_name: String,
     pub source: String,
     pub color: ProjectColor,
-    pub issues_resolved: u32,
+    pub work_items_processed: u32,
     pub prs_merged: u32,
     pub runs: u32,
     pub succeeded: u32,
@@ -231,8 +231,8 @@ pub struct DashboardSnapshot {
     pub filter_label: String,
     pub can_step_prev: bool,
     pub can_step_next: bool,
-    pub issues_resolved: u32,
-    pub issues_delta_text: String,
+    pub work_items_processed: u32,
+    pub work_items_delta_text: String,
     pub prs_merged: u32,
     pub prs_delta_text: String,
     pub total_runs: u32,
@@ -265,11 +265,11 @@ impl DashboardSnapshot {
         self.project_rows.is_empty() && !self.has_activity()
     }
 
-    /// True when any runs, tokens, issues, or PRs have been recorded in this snapshot.
+    /// True when any runs, tokens, processed work items, or merged PRs have been recorded in this snapshot.
     pub fn has_activity(&self) -> bool {
         self.total_runs > 0
             || self.total_tokens > 0
-            || self.issues_resolved > 0
+            || self.work_items_processed > 0
             || self.prs_merged > 0
     }
 }
@@ -280,7 +280,7 @@ struct PeriodData {
     offset: i32,
     period_label: String,
     date_range_label: String,
-    issues_delta_prev: i32,
+    work_items_delta_prev: i32,
     prs_delta_prev: i32,
     /// `None` when the period before used no tokens but this one did.
     tokens_delta_pct: Option<i32>,
@@ -337,7 +337,7 @@ impl DashboardDataset {
                 offset: 0,
                 period_label: "This week".to_owned(),
                 date_range_label: "No activity yet".to_owned(),
-                issues_delta_prev: 0,
+                work_items_delta_prev: 0,
                 prs_delta_prev: 0,
                 tokens_delta_pct: Some(0),
                 billed_cost_cents: 0,
@@ -356,7 +356,7 @@ impl DashboardDataset {
                 offset: 0,
                 period_label: "This month".to_owned(),
                 date_range_label: "No activity yet".to_owned(),
-                issues_delta_prev: 0,
+                work_items_delta_prev: 0,
                 prs_delta_prev: 0,
                 tokens_delta_pct: Some(0),
                 billed_cost_cents: 0,
@@ -617,7 +617,7 @@ impl DashboardDataset {
                         project_name: project.name.clone(),
                         source: "Local".to_owned(),
                         color: ProjectColor::for_project_name(&project.name),
-                        issues_resolved: 0,
+                        work_items_processed: 0,
                         prs_merged: 0,
                         runs: 0,
                         succeeded: 0,
@@ -737,7 +737,7 @@ impl DashboardDataset {
                 .collect(),
         };
 
-        let issues_resolved: u32 = rows.iter().map(|r| r.issues_resolved).sum();
+        let work_items_processed: u32 = rows.iter().map(|r| r.work_items_processed).sum();
         let prs_merged: u32 = rows.iter().map(|r| r.prs_merged).sum();
         let total_runs: u32 = rows.iter().map(|r| r.runs).sum();
         let succeeded_runs: u32 = rows.iter().map(|r| r.succeeded).sum();
@@ -766,12 +766,12 @@ impl DashboardDataset {
         let has_baseline_data =
             !period.buckets.is_empty() || !period.project_rows.is_empty() || period_all_tokens > 0;
 
-        let issues_delta_text = if filter.is_some() {
+        let work_items_delta_text = if filter.is_some() {
             format!("In {filter_label}")
-        } else if !has_baseline_data && issues_resolved == 0 {
+        } else if !has_baseline_data && work_items_processed == 0 {
             "No activity yet".to_owned()
         } else {
-            format_count_delta(period.issues_delta_prev, period_unit)
+            format_count_delta(period.work_items_delta_prev, period_unit)
         };
         let prs_delta_text = if filter.is_some() {
             format!("In {filter_label}")
@@ -861,8 +861,8 @@ impl DashboardDataset {
             filter_label,
             can_step_prev,
             can_step_next,
-            issues_resolved,
-            issues_delta_text,
+            work_items_processed,
+            work_items_delta_text,
             prs_merged,
             prs_delta_text,
             total_runs,
@@ -893,7 +893,7 @@ impl DashboardDataset {
             offset: 0,
             period_label: "Last week".to_owned(),
             date_range_label: "Mon Nov 9 – Sun Nov 15, 2026".to_owned(),
-            issues_delta_prev: 4,
+            work_items_delta_prev: 4,
             prs_delta_prev: 2,
             tokens_delta_pct: Some(12),
             billed_cost_cents: 890,
@@ -977,7 +977,7 @@ impl DashboardDataset {
                     project_name: "api-gateway".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Blue,
-                    issues_resolved: 9,
+                    work_items_processed: 9,
                     prs_merged: 7,
                     runs: 31,
                     succeeded: 28,
@@ -990,7 +990,7 @@ impl DashboardDataset {
                     project_name: "marketing-site".to_owned(),
                     source: "itsaplan".to_owned(),
                     color: ProjectColor::Orange,
-                    issues_resolved: 3,
+                    work_items_processed: 3,
                     prs_merged: 3,
                     runs: 12,
                     succeeded: 11,
@@ -1003,7 +1003,7 @@ impl DashboardDataset {
                     project_name: "mobile-app".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Green,
-                    issues_resolved: 2,
+                    work_items_processed: 2,
                     prs_merged: 1,
                     runs: 9,
                     succeeded: 7,
@@ -1087,7 +1087,7 @@ impl DashboardDataset {
             offset: -1,
             period_label: "2 weeks ago".to_owned(),
             date_range_label: "Mon Nov 2 – Sun Nov 8, 2026".to_owned(),
-            issues_delta_prev: 1,
+            work_items_delta_prev: 1,
             prs_delta_prev: 1,
             tokens_delta_pct: Some(6),
             billed_cost_cents: 740,
@@ -1171,7 +1171,7 @@ impl DashboardDataset {
                     project_name: "api-gateway".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Blue,
-                    issues_resolved: 6,
+                    work_items_processed: 6,
                     prs_merged: 5,
                     runs: 26,
                     succeeded: 24,
@@ -1184,7 +1184,7 @@ impl DashboardDataset {
                     project_name: "marketing-site".to_owned(),
                     source: "itsaplan".to_owned(),
                     color: ProjectColor::Orange,
-                    issues_resolved: 2,
+                    work_items_processed: 2,
                     prs_merged: 2,
                     runs: 10,
                     succeeded: 9,
@@ -1197,7 +1197,7 @@ impl DashboardDataset {
                     project_name: "mobile-app".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Green,
-                    issues_resolved: 2,
+                    work_items_processed: 2,
                     prs_merged: 2,
                     runs: 8,
                     succeeded: 7,
@@ -1278,7 +1278,7 @@ impl DashboardDataset {
             offset: -2,
             period_label: "3 weeks ago".to_owned(),
             date_range_label: "Mon Oct 26 – Sun Nov 1, 2026".to_owned(),
-            issues_delta_prev: -1,
+            work_items_delta_prev: -1,
             prs_delta_prev: 0,
             tokens_delta_pct: Some(-4),
             billed_cost_cents: 680,
@@ -1362,7 +1362,7 @@ impl DashboardDataset {
                     project_name: "api-gateway".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Blue,
-                    issues_resolved: 5,
+                    work_items_processed: 5,
                     prs_merged: 5,
                     runs: 22,
                     succeeded: 20,
@@ -1375,7 +1375,7 @@ impl DashboardDataset {
                     project_name: "marketing-site".to_owned(),
                     source: "itsaplan".to_owned(),
                     color: ProjectColor::Orange,
-                    issues_resolved: 2,
+                    work_items_processed: 2,
                     prs_merged: 2,
                     runs: 9,
                     succeeded: 8,
@@ -1388,7 +1388,7 @@ impl DashboardDataset {
                     project_name: "mobile-app".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Green,
-                    issues_resolved: 2,
+                    work_items_processed: 2,
                     prs_merged: 1,
                     runs: 7,
                     succeeded: 6,
@@ -1434,7 +1434,7 @@ impl DashboardDataset {
             offset: 1,
             period_label: "This week".to_owned(),
             date_range_label: "Mon Nov 16 – Sun Nov 22, 2026".to_owned(),
-            issues_delta_prev: -5,
+            work_items_delta_prev: -5,
             prs_delta_prev: -4,
             tokens_delta_pct: Some(-28),
             billed_cost_cents: 590,
@@ -1518,7 +1518,7 @@ impl DashboardDataset {
                     project_name: "api-gateway".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Blue,
-                    issues_resolved: 6,
+                    work_items_processed: 6,
                     prs_merged: 4,
                     runs: 21,
                     succeeded: 19,
@@ -1531,7 +1531,7 @@ impl DashboardDataset {
                     project_name: "marketing-site".to_owned(),
                     source: "itsaplan".to_owned(),
                     color: ProjectColor::Orange,
-                    issues_resolved: 2,
+                    work_items_processed: 2,
                     prs_merged: 2,
                     runs: 8,
                     succeeded: 7,
@@ -1544,7 +1544,7 @@ impl DashboardDataset {
                     project_name: "mobile-app".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Green,
-                    issues_resolved: 1,
+                    work_items_processed: 1,
                     prs_merged: 1,
                     runs: 7,
                     succeeded: 6,
@@ -1604,7 +1604,7 @@ impl DashboardDataset {
             offset: 0,
             period_label: "November 2026".to_owned(),
             date_range_label: "Sun Nov 1 – Mon Nov 30, 2026".to_owned(),
-            issues_delta_prev: 9,
+            work_items_delta_prev: 9,
             prs_delta_prev: 7,
             tokens_delta_pct: Some(18),
             billed_cost_cents: 2910,
@@ -1664,7 +1664,7 @@ impl DashboardDataset {
                     project_name: "api-gateway".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Blue,
-                    issues_resolved: 26,
+                    work_items_processed: 26,
                     prs_merged: 21,
                     runs: 100,
                     succeeded: 91,
@@ -1677,7 +1677,7 @@ impl DashboardDataset {
                     project_name: "marketing-site".to_owned(),
                     source: "itsaplan".to_owned(),
                     color: ProjectColor::Orange,
-                    issues_resolved: 9,
+                    work_items_processed: 9,
                     prs_merged: 9,
                     runs: 39,
                     succeeded: 35,
@@ -1690,7 +1690,7 @@ impl DashboardDataset {
                     project_name: "mobile-app".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Green,
-                    issues_resolved: 7,
+                    work_items_processed: 7,
                     prs_merged: 5,
                     runs: 31,
                     succeeded: 26,
@@ -1776,7 +1776,7 @@ impl DashboardDataset {
             offset: -1,
             period_label: "October 2026".to_owned(),
             date_range_label: "Thu Oct 1 – Sat Oct 31, 2026".to_owned(),
-            issues_delta_prev: 5,
+            work_items_delta_prev: 5,
             prs_delta_prev: 4,
             tokens_delta_pct: Some(9),
             billed_cost_cents: 2420,
@@ -1836,7 +1836,7 @@ impl DashboardDataset {
                     project_name: "api-gateway".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Blue,
-                    issues_resolved: 20,
+                    work_items_processed: 20,
                     prs_merged: 16,
                     runs: 82,
                     succeeded: 74,
@@ -1849,7 +1849,7 @@ impl DashboardDataset {
                     project_name: "marketing-site".to_owned(),
                     source: "itsaplan".to_owned(),
                     color: ProjectColor::Orange,
-                    issues_resolved: 8,
+                    work_items_processed: 8,
                     prs_merged: 7,
                     runs: 34,
                     succeeded: 31,
@@ -1862,7 +1862,7 @@ impl DashboardDataset {
                     project_name: "mobile-app".to_owned(),
                     source: "GitHub".to_owned(),
                     color: ProjectColor::Green,
-                    issues_resolved: 5,
+                    work_items_processed: 5,
                     prs_merged: 5,
                     runs: 26,
                     succeeded: 22,
@@ -2059,8 +2059,8 @@ struct ProjectTally {
     runs: u32,
     succeeded: u32,
     failed: u32,
-    /// The issues the period's succeeded runs resolved, each once however many runs it took.
-    issues: BTreeSet<u32>,
+    /// Rows group by display name, but work keys are scoped to a project ID.
+    processed: BTreeSet<(ProjectId, WorkKey)>,
     chats: u32,
     tokens: u64,
     // Costs add up in millionths of a dollar, as runs and chats keep them, and are rounded to
@@ -2133,7 +2133,7 @@ struct PeriodTally {
 /// What the period after this one measures its changes against.
 #[derive(Default)]
 struct PeriodTotals {
-    issues_resolved: u32,
+    work_items_processed: u32,
     tokens: u64,
 }
 
@@ -2165,15 +2165,10 @@ impl PeriodTally {
         match run.status {
             RunExecutionState::Succeeded => {
                 project.succeeded += 1;
-                // Only a run of an issue resolves one: the number of an ad-hoc run Bruk once
-                // started isn't an issue's.
-                if let Some(issue) = run
-                    .work_key
-                    .as_ref()
-                    .map(|key| key.number)
-                    .filter(|n| !is_ad_hoc_number(*n))
+                if let Some(key) = &run.work_key
+                    && !is_ad_hoc_number(key.number)
                 {
-                    project.issues.insert(issue);
+                    project.processed.insert((run.project_id, key.clone()));
                 }
             }
             RunExecutionState::Failed | RunExecutionState::Stopped => project.failed += 1,
@@ -2298,14 +2293,14 @@ impl PeriodTally {
             estimated_micros = estimated_micros.saturating_add(project.estimated_micros);
             duration_ms = duration_ms.saturating_add(project.duration_ms);
         }
-        let issues_resolved: u32 = projects.values().map(|p| p.issues.len() as u32).sum();
+        let work_items_processed: u32 = projects.values().map(|p| p.processed.len() as u32).sum();
         let project_rows = projects
             .iter()
             .map(|(name, tally)| ProjectActivityRow {
                 project_name: name.clone(),
                 source: "Local runner".to_owned(),
                 color: ProjectColor::for_project_name(name),
-                issues_resolved: tally.issues.len() as u32,
+                work_items_processed: tally.processed.len() as u32,
                 prs_merged: 0,
                 runs: tally.runs,
                 succeeded: tally.succeeded,
@@ -2343,7 +2338,8 @@ impl PeriodTally {
             offset,
             period_label: calendar.period_label(offset),
             date_range_label: calendar.date_range_label(offset),
-            issues_delta_prev: issues_resolved as i32 - previous.issues_resolved as i32,
+            work_items_delta_prev: work_items_processed as i32
+                - previous.work_items_processed as i32,
             prs_delta_prev: 0,
             tokens_delta_pct,
             billed_cost_cents: micros_to_cents(cost_micros.saturating_sub(estimated_micros)),
@@ -2367,7 +2363,7 @@ impl PeriodTally {
         (
             period,
             PeriodTotals {
-                issues_resolved,
+                work_items_processed,
                 tokens,
             },
         )
@@ -2970,46 +2966,64 @@ mod tests {
     }
 
     #[test]
-    fn issues_resolved_counts_each_issue_once() {
-        let at = noon(12, 1);
-        let of_issue = |project: &str, issue: Option<u32>, status| WorkflowRunSummary {
-            work_key: issue.map(|number| {
-                factory_types::WorkKey::new(
-                    factory_types::ProjectSourceId::new("github"),
-                    factory_types::WorkKind::Issue,
-                    number,
-                )
-            }),
-            status,
-            ..run(project, at, 100, 0)
+    fn work_items_processed_counts_distinct_successes_in_each_period() {
+        use factory_types::{ProjectSourceId, WorkKind};
+
+        let item =
+            |source: &str, kind, number| WorkKey::new(ProjectSourceId::new(source), kind, number);
+        let issue = item("github", WorkKind::Issue, 7);
+        let success = |key: &WorkKey, at| WorkflowRunSummary {
+            work_key: Some(key.clone()),
+            ..run("api", at, 100, 0)
         };
+        let at = noon(12, 1);
+        let earlier = item("github", WorkKind::Issue, 9);
         let runs = [
-            of_issue("api", Some(7), RunExecutionState::Succeeded),
-            of_issue("api", Some(7), RunExecutionState::Succeeded),
-            of_issue("api", Some(9), RunExecutionState::Failed),
-            of_issue(
-                "api",
-                Some(FIRST_AD_HOC_NUMBER),
-                RunExecutionState::Succeeded,
+            success(&earlier, noon(11, 25)),
+            success(&issue, at),
+            success(&issue, at + 300),
+            WorkflowRunSummary {
+                status: RunExecutionState::Failed,
+                ..success(&issue, at + 600)
+            },
+            WorkflowRunSummary {
+                status: RunExecutionState::Failed,
+                ..success(&earlier, at + 900)
+            },
+            success(&item("second", WorkKind::Issue, 7), at + 1200),
+            success(&item("github", WorkKind::PullRequest, 7), at + 1500),
+            success(
+                &item("github", WorkKind::Issue, FIRST_AD_HOC_NUMBER),
+                at + 1800,
             ),
-            of_issue("api", None, RunExecutionState::Succeeded),
-            of_issue("web", Some(7), RunExecutionState::Succeeded),
+            run("api", at + 2100, 100, 0),
+            WorkflowRunSummary {
+                project_id: 2,
+                work_key: Some(issue),
+                ..run("web", at, 100, 0)
+            },
         ];
         let dataset = DashboardDataset::from_usage_at(&runs, &[], &now());
-        let snap = dataset.snapshot(&DashboardQuery::default(), &[]);
-
-        assert_eq!(snap.issues_resolved, 2);
-        assert_eq!(snap.issues_delta_text, "2 more than the week before");
-        assert_eq!(
-            (snap.total_runs, snap.succeeded_runs, snap.failed_runs),
-            (6, 5, 1)
-        );
-        let rows: Vec<(&str, u32, u32)> = snap
-            .project_rows
-            .iter()
-            .map(|r| (r.project_name.as_str(), r.issues_resolved, r.succeeded))
-            .collect();
-        assert_eq!(rows, vec![("api", 1, 4), ("web", 1, 1)]);
+        assert_eq!(filtered(&dataset, "api").work_items_processed, 3);
+        for (granularity, comparison) in [
+            (DashboardGranularity::Week, "3 more than the week before"),
+            (DashboardGranularity::Month, "3 more than the month before"),
+        ] {
+            let snap = period(&dataset, granularity, 0);
+            assert_eq!(snap.work_items_processed, 4);
+            assert_eq!(snap.work_items_delta_text, comparison);
+            assert_eq!(
+                (snap.total_runs, snap.succeeded_runs, snap.failed_runs),
+                (9, 7, 2)
+            );
+            let rows: Vec<_> = snap
+                .project_rows
+                .iter()
+                .map(|r| (r.project_name.as_str(), r.work_items_processed, r.succeeded))
+                .collect();
+            assert_eq!(rows, [("api", 3, 6), ("web", 1, 1)]);
+            assert_eq!(period(&dataset, granularity, -1).work_items_processed, 1);
+        }
     }
 
     #[test]
@@ -3135,8 +3149,8 @@ mod tests {
 
         assert_eq!(snap.period_label, "Last week");
         assert_eq!(snap.date_range_label, "Mon Nov 9 – Sun Nov 15, 2026");
-        assert_eq!(snap.issues_resolved, 14);
-        assert_eq!(snap.issues_delta_text, "4 more than the week before");
+        assert_eq!(snap.work_items_processed, 14);
+        assert_eq!(snap.work_items_delta_text, "4 more than the week before");
         assert_eq!(snap.prs_merged, 11);
         assert_eq!(snap.prs_delta_text, "2 more than the week before");
         assert_eq!(snap.total_runs, 52);
@@ -3191,7 +3205,7 @@ mod tests {
         let snap = dataset.snapshot(&query, &[]);
 
         assert_eq!(snap.filter_label, "api-gateway");
-        assert_eq!(snap.issues_resolved, 9);
+        assert_eq!(snap.work_items_processed, 9);
         assert_eq!(snap.prs_merged, 7);
         assert_eq!(snap.total_runs, 31);
         assert_eq!(format_tokens(snap.total_tokens), "11.4M");

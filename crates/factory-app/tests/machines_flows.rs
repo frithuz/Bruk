@@ -38,7 +38,7 @@ fn window_menu_shortcut_opens_machines() {
     app.wait_for(DEMO_FLEET_SUBTITLE).unwrap();
 
     app.press_key("mod+shift+d").unwrap();
-    app.wait_for("Issues resolved").unwrap();
+    app.wait_for("Work items processed").unwrap();
 }
 
 #[test]

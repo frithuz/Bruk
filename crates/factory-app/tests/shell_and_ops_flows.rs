@@ -698,7 +698,7 @@ fn application_menu_shortcuts_navigate_views_and_toggle_sidebar() {
     assert!(app.window_state("inbox").unwrap().is_none());
 
     app.press_key("mod+shift+d").unwrap();
-    app.wait_for("Issues resolved").unwrap();
+    app.wait_for("Work items processed").unwrap();
 
     // View › Hide Sidebar / Show Sidebar (⌃⌘S).
     assert!(app.screen().shows("Projects"));
@@ -736,7 +736,7 @@ fn machines_stay_unreachable_without_the_machines_build_flag() {
         assert!(!app.screen().matches("id:sidebar-machines-btn").unwrap());
         assert!(!app.screen().shows("Machines"));
         let _ = app.press_key("alt+mod+m");
-        assert!(app.screen().shows("Issues resolved"));
+        assert!(app.screen().shows("Work items processed"));
         assert!(!app.screen().shows("Add Machine..."));
 
         // Project Settings offers no runner to prefer.
@@ -1366,7 +1366,7 @@ fn long_workflow_and_tracker_names_are_cut_inside_the_sidebars_rows() {
 /// The "Projects worked on" table's numeric columns, by the key of their test ids, with the width
 /// each has while its row has room.
 const PROJECT_TABLE_COLUMNS: [(&str, f32); 6] = [
-    ("issues", 100.0),
+    ("work-items", 128.0),
     ("prs", 84.0),
     ("runs", 56.0),
     ("chats", 56.0),

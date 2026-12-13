@@ -66,7 +66,7 @@ Every token and cent a chat uses is recorded per turn and counted on the **Dashb
 workflow runs, even after the chat is deleted, together with whether its cost was an agent's own
 estimate and whether some of its tokens came without a cost.
 
-The Dashboard's cards are **Issues resolved**, **Pull requests merged**, **Runs**, **Tokens used**,
+The Dashboard's cards are **Work items processed**, **Pull requests merged**, **Runs**, **Tokens used**,
 **Reported cost** (what runs and chats reported, agents' estimates included, with what was billed
 under it) and **Agent working time**; below them come tokens per day, by project and by provider,
 the projects worked on, the runs and chats that used the most tokens, how long agents waited on
@@ -75,6 +75,10 @@ out the costs agents worked out at API rates themselves, which are marked ~."
 
 The Dashboard shows one week (Monday to Sunday) or one month at a time by the local calendar,
 back to the first recorded run or chat: a run counts in the period it started in, and a chat turn
-in the one it was recorded in. **Issues resolved** counts each issue once however many of its
-runs succeeded, and leaves out runs that weren't for an issue. Filtered to one project, the billed
-cost, working time, providers and what the costs cover are that project's own.
+in the one it was recorded in. Filtered to one project, the billed cost, working time, providers
+and what the costs cover are that project's own.
+
+**Work items processed** counts each issue or pull request with at least one successful run in
+the selected period. Repeated successes and later failures leave the count at one. Items with
+the same number count separately across projects, sources and kinds. Closing an item in the
+tracker has no effect on the count. The **Runs** card includes all runs, including ad hoc runs.
