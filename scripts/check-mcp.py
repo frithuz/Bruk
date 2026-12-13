@@ -141,6 +141,27 @@ class Protocol(unittest.TestCase):
         self.assertEqual(seen, {r["name"] for r in self.client.request("resources/list")["result"]["resources"]})
         self.client.rejects("list_docs", page_id="missing")
 
+    def test_read_docs(self):
+        key = "workflows/statecharts"
+        def read(**selection):
+            text, offset = "", 0
+            while offset is not None:
+                result = self.client.call("read_docs", offset=offset, **selection)
+                text += result["markdown"]
+                offset = result["next_offset"]
+            return text
+        source = self.client.request("resources/read", uri="bruk://manual/" + key)["result"]["contents"][0]["text"]
+        self.assertEqual(source, read(page_id=key))
+        for section, example in [("approval-and-waiting-cycles", "revision"), ("failure-and-bounded-retries", "retry-check")]:
+            passage = read(page_id=key, section_id=section)
+            self.assertIn("id: " + example, passage)
+            self.assertIn(passage, source)
+        parent = read(page_id="workflows", section_id="parallel-blocks")
+        child = read(page_id="workflows", section_id="when-lanes-conflict")
+        self.assertEqual(parent.count(child), 1)
+        self.client.rejects("read_docs", page_id=key, section_id="intake")
+        self.client.rejects("read_docs", page_id="../docs")
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

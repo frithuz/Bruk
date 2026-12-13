@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub fn register(help: &mut Help) {
+    help.add("read_docs","Read exact manual Markdown by page and optional section ID. Resume with next_offset in bytes.",read);
     help.add(
         "list_docs",
         "Browse direct child pages and the selected page outline. Start at index.",
@@ -62,5 +63,40 @@ fn list(a: Directory) -> Result<Value, &'static str> {
     let next = (end < entries.len()).then_some(end);
     Ok(
         json!({"page_id":p.id,"title":p.title,"uri":p.uri,"entries":entries.drain(offset..end).collect::<Vec<_>>(),"next_offset":next}),
+    )
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    page_id: String,
+    section_id: Option<String>,
+    /// UTF-8 byte offset returned by a previous call.
+    offset: Option<usize>,
+}
+
+fn read(a: Read) -> Result<Value, &'static str> {
+    let p = factory_manual::page(&a.page_id).ok_or("Unknown manual page ID.")?;
+    let (source, context) = match a.section_id.as_deref() {
+        Some(id) => {
+            let h = p.heading(id).ok_or("Unknown heading on this page.")?;
+            (
+                p.section(id).unwrap(),
+                p.context(h.own.start)
+                    .into_iter()
+                    .map(|h| h.text)
+                    .collect::<Vec<_>>(),
+            )
+        }
+        None => (p.markdown, vec![p.title]),
+    };
+    let start = a.offset.unwrap_or_default();
+    if !source.is_char_boundary(start) {
+        return Err("Use a byte offset returned by read_docs.");
+    }
+    let end = source.floor_char_boundary((start + 8192).min(source.len()));
+    Ok(
+        json!({"title":p.title,"uri":p.uri,"page_id":p.id,"section_id":a.section_id,"context":context,
+ "markdown":&source[start..end],"next_offset":(end<source.len()).then_some(end)}),
     )
 }

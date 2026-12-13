@@ -19,6 +19,7 @@ and while Bruk is closed. Leave the name `bruk` for Bruk's private subagent serv
 By default the server sees only bundled material and what the client sends in a call.
 Your client can send questions, drafts and results to its model. Leave credentials out of
 examples. You choose what to save or run. Remove the entry and restart the client to turn it off.
+
 ## Manual resources
 
 Open `bruk://manual/index` for the directory. An area's address uses its folder name, such
@@ -26,6 +27,7 @@ as `bruk://manual/workflows`. A page adds its name without the file extension.
 Read the page URI as Markdown. To cite a passage, append its heading ID, as in
 `bruk://manual/workflows/statecharts#failure-and-bounded-retries`. The server reports
 the installed Bruk version during initialization.
+
 ## Finding instructions
 
 Call `search_docs` with `{"query":"Intake settings","limit":5}`. Each result gives a
@@ -33,3 +35,7 @@ heading, an excerpt and the IDs to cite. Ask for up to 25 sections.
 
 Start with `list_docs` and `{}`. Pass `{"page_id":"workflows"}` for its pages and outline.
 When a response has a non-null `next_offset`, pass it as `offset` with the same selection.
+
+Use `read_docs` with `{"page_id":"workflows/statecharts","section_id":"approval-and-waiting-cycles"}`
+for a section and its subsections. Omit `section_id` for the page. Join successive Markdown
+chunks without separators.
