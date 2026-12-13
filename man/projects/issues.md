@@ -1,9 +1,10 @@
 # Issues and intake
 
 A project can take work from several issue trackers at once. Each source adds its work to the
-same Work Queue. Project Settings › Issues & intake lists the sources that enabled modules
-provide, including [GitHub](#github) and [It's a Plan](#its-a-plan). Each source
-keeps its own settings for the project.
+same Work Queue. Open **Project Settings › Issues & intake › Sources** and choose
+[**Add GitHub**](#github) or [**Add It's a Plan**](#its-a-plan). To change an existing
+connection, choose **Edit** beside it. Each source has its own connection settings,
+author checks and working label preference.
 
 The `agent-working` label and the *Comment on issue* and *Set issue status* workflow steps go
 through the source the work came from. Its module needs to be on, and you can't turn it off
@@ -30,6 +31,11 @@ Under **Filters**, choose a condition and enter its value. Use **Is** or **Not**
 available to include or exclude matches. Choose **+ Add Filter** to narrow the match
 further. Work must match every filter. **Remove** deletes a condition. With no filters
 or all values blank, the intake matches all work from that source of the selected kind.
+
+Intake filters depend on the source and kind of work. Bruk checks standard conditions such
+as labels and assignees itself. It asks the source to check conditions such as GitHub's
+`involves:` and It's a Plan's `priority:`. If Bruk can't verify a match, it reports a sync
+error instead of handing that work to a later intake.
 
 **Workflow** lists workflows whose inputs Bruk can fill for that kind of work. Choose
 **Unassigned** to let someone pick a workflow in the Work Queue. Changing **Source**
@@ -70,7 +76,7 @@ is on, [the built-in review](../workflows/README.md#review-a-pull-request) waits
 before posting findings. A workflow without a gate can post unattended. The source needs write
 access to comment or change labels and status, including on pull requests from forks.
 
-- **Search filters** narrow what becomes work. An issue that doesn't pass them waits in Unmatched,
+- An issue that matches no intake waits in **Unmatched**,
   where you can still queue it yourself. So does one whose author the source doesn't trust, while
   **Only queue issues from …** is on, as it is unless turned off. The switch, and why such an issue
   waits ("Opened by @bob, not one of the project's members and collaborators"), name those people
@@ -103,8 +109,9 @@ access to comment or change labels and status, including on pull requests from f
   [pause automatic starts for that intake](#runs-that-fail-in-a-row).
 - **Check for new work every** (1 to 60, 5 unless changed) is how often Bruk syncs the
   project by itself (see [Syncing](#syncing)).
-- Under **Update the issue as work moves**, choose **Add the label agent-working while a run is
-  active**. To close a GitHub issue on merge, include `Closes #N` with its issue number in the
+- Under **Sources**, choose **Edit** beside a connection. Under **Update the issue as work moves**,
+  choose **Add the label agent-working while a run is active**.
+  To close a GitHub issue on merge, include `Closes #N` with its issue number in the
   pull request body in [your shell command](definitions.md#opening-a-pull-request).
   The built-in command leaves that line out.
 
@@ -136,10 +143,6 @@ and on leaves the pause in place. Resuming leaves the project switch unchanged. 
 **Start matching work automatically** is on, Bruk can start waiting work at the next sync
 or when a slot opens.
 
-Filters and rules use the source's qualifiers. Bruk checks the standard ones (labels, assignees,
-author, milestone, mentions, missing fields, text, comments, dates and search expressions of those)
-on the issues the source lists, and leaves the source's own (GitHub's `involves:`) to it.
-
 ## Finding work in the queue and Run…
 
 In **Work Queue**, use **Board** or **List** to see the same work by stage. When the project
@@ -153,7 +156,7 @@ stage counts and **Unmatched**. **All sources** or **All kinds** clears one choi
 another visible item or **No item selected**. Check its heading before choosing **Start Now**,
 **Stop**, **Re-queue Issue** or **Retry Step**. Each acts on the item in the inspector.
 
-These filters leave intake rules, queue order and the project's run limit unchanged.
+These filters leave intakes, queue order and the project's run limit unchanged.
 The sidebar counts ready and running work across the project. **Sync all** checks every
 source with an enabled intake, even when the queue shows just one.
 
@@ -293,12 +296,10 @@ Closing a pull request leaves it unmerged. Only issues also accept `not_planned`
 
 ## It's a Plan
 
-The built-in It's a Plan module (`bruk.itsaplan`) makes an It's a Plan project's issues a project's
-work. Three of its settings can be made in two places: on the module's pane in Settings › Modules ›
-It's a Plan, for every project, and on a project's page under Project Settings › Issues & intake,
-for that project alone. A value the project sets wins; a field it leaves blank says what it gets
-from the pane. A project's page lists them in the order you fill them in: Server, API key,
-Project, then Show completed issues for.
+Choose **Add It's a Plan** under **Sources**, or **Edit** beside an existing connection.
+Pick the **Project** whose issues you want in the Work Queue. You can set **Server**,
+**API key** and **Show completed issues for** here or set defaults for all projects in
+**Settings › Modules › It's a Plan**. Leave a field blank to use the default shown beside it.
 
 - **Server**: the address of your It's a Plan, `https://` and its host
   (`https://plan.example.com`); its API's address, ending in `/api`, works too. Every It's a Plan
@@ -314,18 +315,14 @@ Project, then Show completed issues for.
   It's a Plan. The default is 7 days and the maximum is 90. Set it to 0 to skip discovery
   of completed issues. Bruk still checks issues it knows about.
 
-**Test Connection** on the pane asks the server who the key acts as. A project's page also has:
+Choose **Test Connection** in the module settings to check whose account the key uses.
 
-- **Project**: the It's a Plan project whose issues become work, picked from a pop-up of the
-  projects whose work items the key can read and edit, shown by name and ref (`Marketing ·
-  acme.MKT`), with a box at the top of a long list to narrow it by typing part of a name or ref.
-  Picking one saves its ref, `team.KEY`. The pop-up lists them with the server and
-  key the project uses, its own or the pane's, and lists them again when either changes, on the
-  page or on the pane. Until there's a server and a key, it says which to set first and offers
-  nothing to pick; when It's a Plan can't list them (a key it rejects, a server it can't reach),
-  a note under it says why and which server and key Bruk used. A project saved before it was a
-  pop-up keeps what it had, even a key alone (`MKT`) or a project the key can no longer work in:
-  the pop-up still shows it, and it stays until you pick another.
+Once you've set the server and key, open **Project** in the source settings. Bruk lists
+projects the key can read and edit by name and ref (for example, **Marketing · acme.MKT**).
+For a long list, type part of either to narrow it. Bruk saves the ref, such as `acme.MKT`.
+Changing the server or key refreshes the list. If the list can't load, the note below
+**Project** explains why. A previously saved project stays selected until you pick another,
+even when the key can no longer access it.
 
 **Test & Sync** asks the server who the key acts as, checks that the project exists and what the
 key may do in it, and says which server and key it used and where each was set, before it syncs.
@@ -334,20 +331,17 @@ project picked, it says to pick one.
 
 ### Which issues sync
 
-A sync lists the issues in the project's open columns, those whose state is backlog, unstarted or
-started, oldest first and up to 1000, and the issues completed within **Show completed issues
-for**, which show in Done. Canceled issues don't sync. Bruk names each issue as It's a Plan does,
-`MKT-12` rather than `#12`: on its Work Queue card and in Unmatched, in **Run…**, in what the
-agent is told to work on, in the run's title and in what the issue steps report. Besides the standard qualifiers, Search
-filters take It's a Plan's own: `state:` narrows the open columns to one state (`state:started`),
-and `column:`, `type:`, `priority:` and `delegate:` narrow by column, issue type, priority
-(`none` for issues without one) and the AI agent an issue is delegated to. Only It's a Plan can
-check those, so they work in Search filters, but an intake rule that uses one never matches: route
-issues by labels and the other standard qualifiers.
+Bruk lists up to 1,000 issues from backlog, unstarted and started columns, oldest first.
+It also lists recent completions within **Show completed issues for**. It skips canceled
+columns when looking for new work. If an issue already in the queue is canceled, Bruk
+checks it individually. Completed and canceled columns both count as
+[Done](#worked-on-and-done) by default.
 
-A project that had picked the itsaplan card Bruk showed under Issues & intake before It's a Plan had
-a module has It's a Plan picked, with nothing set on its page, so it uses the pane's server and key
-once its project is picked.
+Bruk uses the tracker key (for example, `MKT-12`) in the queue, **Run…**, agent prompts,
+run titles and issue steps. Use It's a Plan filters to route issues to different workflows.
+For example, put an intake with `state:started` before one that takes all issues.
+You can also filter by column (`column:`), issue type (`type:`), priority (`priority:`,
+including `none`) and the AI agent an issue is delegated to (`delegate:`).
 
 ### Trusted authors
 
@@ -366,7 +360,7 @@ page, and **Only queue issues from trusted authors** holds everyone else's in Un
   GitLab, Gitea, Forgejo or Bitbucket, whoever opened them there.
 
 An issue is trusted when any choice that's on covers it, so the defaults trust the project's people
-and nobody else, as GitHub does. Search filters (`author:`, `label:`, `state:` and the
+and nobody else, as GitHub does. Intake filters (`author:`, `label:`, `state:` and the
 rest) narrow what's queued further.
 
 ### Comments, labels and status

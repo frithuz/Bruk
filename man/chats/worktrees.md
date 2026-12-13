@@ -26,8 +26,9 @@ publish the chat branch. Open a pull request on GitHub from that branch into the
 default branch, or run `gh pr create` and follow the prompts.
 
 You can also ask the agent to push the branch and open a pull request. It needs a signed-in
-`gh` in its environment and a sandbox that allows network access. The project's
-[GitHub sign-in for cleanup](../projects/secrets.md#github-in-chats) stays separate.
+`gh` in its environment and a sandbox that allows network access. Choosing a token for
+[worktree cleanup](../projects/secrets.md#github-in-chats) or for the
+[GitHub source](../projects/issues.md#github) doesn't give it to the chat agent.
 
 ## Pruning merged worktrees
 

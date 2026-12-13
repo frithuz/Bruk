@@ -6736,6 +6736,11 @@ fn source_removal_identifies_active_and_held_runs() {
     let db = ProjectDatabase::open(&path).unwrap();
     let mut app = start_with_claude(path);
     sync_intake(&mut app);
+    // The queue card can appear before the run reaches its approval gate.
+    // Disabling Claude earlier would freeze the run before Check.
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for_within("label:Select Check", WAIT).unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
     let check_blocked = |app: &mut App, state: &str| {
         app.press_key("mod+shift+,").unwrap();
         app.wait_for_within("id:ps-source-edit-test-issues", WAIT)

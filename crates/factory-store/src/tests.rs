@@ -5948,7 +5948,7 @@ fn each_project_checks_for_new_issues_at_launch_and_then_on_its_own_interval() {
     let api_syncing = BTreeSet::from([api.clone()]);
     assert_eq!(
         sources_due(&checks, projects(), &api_syncing, launch),
-        [web.clone()]
+        std::slice::from_ref(&web)
     );
     assert_eq!(
         checks.next_check(&api, minutes(5), true, launch),
@@ -5965,7 +5965,7 @@ fn each_project_checks_for_new_issues_at_launch_and_then_on_its_own_interval() {
     );
     assert_eq!(
         sources_due(&checks, projects(), &idle, launch + minutes(5) + secs(2)),
-        [api.clone()]
+        std::slice::from_ref(&api)
     );
     assert_eq!(
         sources_due(&checks, projects(), &idle, launch + minutes(15) + secs(3)),
@@ -6020,7 +6020,7 @@ fn automatic_start_passes_over_only_the_stopped_trackers_issue() {
     settings.max_concurrent_runs = 2;
     assert_eq!(
         take_matching_work(&mut queue, &settings, &BTreeMap::new(), Some(&github)),
-        [plan.clone()]
+        std::slice::from_ref(&plan)
     );
     assert_eq!(
         queue.work_item(&github).unwrap().stage,
@@ -7119,7 +7119,7 @@ steps:
         action();
         let report = crate::workflow_editor_validation().unwrap();
         assert!(!report.is_valid);
-        assert_eq!(report.issues, [problem.clone()]);
+        assert_eq!(report.issues, std::slice::from_ref(&problem));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
     }
 }
@@ -7566,7 +7566,10 @@ fn a_slow_source_does_not_hold_up_another_in_the_same_project() {
     let fast = SyncKey::new("api", &ProjectSourceId::new("board"));
     let sources = || [(slow.clone(), interval), (fast.clone(), interval)];
     let mut busy = BTreeSet::from([slow.clone()]);
-    assert_eq!(sources_due(&checks, sources(), &busy, now), [fast.clone()]);
+    assert_eq!(
+        sources_due(&checks, sources(), &busy, now),
+        std::slice::from_ref(&fast)
+    );
     busy.insert(fast.clone());
     assert!(sources_due(&checks, sources(), &busy, now).is_empty());
     busy.remove(&fast);

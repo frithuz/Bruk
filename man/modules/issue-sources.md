@@ -1,18 +1,15 @@
 # Issue sources
 
-A module can contribute an issue source (`issues.backend`): an issue tracker a project takes its
-work from. Each source is a choice under Project Settings › Issues & intake, with the module named
-on its card. A project that picks it gets the source's settings page there, which Bruk draws from
-the `SettingsSchema` the source returns for that project and stores per project
-(`SettingsScope::Project`); the Work Queue then syncs the project's open issues from it, when
-people press Sync and, once they have synced, by itself at launch and every few minutes (see
-[Syncing](../projects/issues.md#syncing)), and the workflow steps *Comment on issue* and *Set
-issue status*, and the `agent-working` label (when the project adds it while a run is active), go
-through it to the run's issue. While the module is off,
-its sources leave Project Settings, a project that uses one says the module is turned off, and its
-syncs and issue steps fail saying so. Bruk's own module sources are GitHub
-(`crates/factory-module-github`) and It's a Plan (`crates/factory-module-itsaplan`), whose
-server and API key can also be set on its module's pane, for every project that leaves them blank.
+A module can contribute an issue source (`issues.backend`) for issues, pull requests or both.
+Projects connect sources under **Project Settings › Issues & intake › Sources**. Bruk draws
+the settings from the source's `SettingsSchema` and stores them per project
+(`SettingsScope::Project`). Multiple sources can feed the same Work Queue. Comments, status
+changes and the `agent-working` label go through the source the run's work came from.
+
+Only kinds with enabled intakes participate in [syncs](../projects/issues.md#syncing).
+Turning off a module leaves its existing connections and intakes listed with a warning.
+See GitHub (`crates/factory-module-github`) and It's a Plan (`crates/factory-module-itsaplan`)
+for examples.
 
 Implement `issues::IssueSourceProvider`, list its id in the manifest, and return it from
 `Module::issue_sources`:
@@ -92,8 +89,8 @@ one settings map per project between them, so their field ids must differ.
 | `settings_schema`, `validate_settings` | The settings page, read offline before every call and save to fill in defaults and check values, and checking values before Bruk saves them |
 | `settings_page` | Drawing the settings page, when it's shown and after each change on it is saved: `settings_schema` unless the page offers what the tracker has (see [Settings pages](#settings-pages)) |
 | `test_and_sync` | *Test & Sync* on the settings page: say what's wrong with the settings, then list as `list_issues` does |
-| `list_issues` | The Work Queue's Sync, and the checks Bruk makes by itself at launch and every few minutes, one at a time per project: the open issues that pass the project's intake filters, and any completed recently (see [Completed issues](#completed-issues)) |
-| `list_pull_requests` | Pull requests that pass the pull request intake filters |
+| `list_issues` | Issue discovery and filtered searches. Syncs are serialized per source. Different sources can sync concurrently (see [Completed issues](#completed-issues)) |
+| `list_pull_requests` | Pull request discovery and filtered searches |
 | `tracker_states` | All states for a project and work kind, including final states |
 | `lookup_work` | Reading one item by kind and number, even when it falls outside a list |
 | `comment_on_issue` | *Comment on issue* steps |
@@ -201,17 +198,19 @@ previous record in place.
 
 ## Filters
 
-Intake filters narrow what becomes work, and intake rules route issues to workflows; both are
-lists of `IssueFilterClause`s. Return the qualifiers in editor order from
-`filter_qualifiers(kind)`. Bruk checks `list_issues` and `test_and_sync` filters against issue
+Each intake has a list of `IssueFilterClause`s. The first eligible match wins.
+Return the qualifiers in editor order from `filter_qualifiers(kind)`. Bruk checks `list_issues` and `test_and_sync` filters against issue
 qualifiers and `list_pull_requests` filters against pull request qualifiers. An unsupported
-qualifier causes the call to fail. Apply the filters the tracker can and set
-`with_server_filtered(true)` when you did.
+qualifier causes the call to fail.
 
-Bruk checks the *standard qualifiers* (`issues::standard`) on the issues you return, and evaluates
-intake rules with them: `label`, `assignee`, `author`, `milestone`, `mentions`, `no`,
-`in_title`, `in_body`, `text`, `comments`, `created`, `updated`, and `raw_query` for a search
+Bruk first requests an unfiltered list. It checks *standard qualifiers* (`issues::standard`)
+locally, including `label`, `assignee`, `author`, `milestone`, `mentions`, `no`, `in_title`,
+`in_body`, `text`, `comments`, `created`, `updated`, and `raw_query` for a search
 expression made of those. Offer one of these ids and it gets Bruk's checks and wording ("has label
-bug", "Missing label bug"). A qualifier of your own (GitHub's `involves`) works in filters, which
-you apply, but only you can check it, so a rule that uses one never matches; give it a `summary`
-and `negated_summary` (`"involves {value}"`) so it reads well.
+bug", "Missing label bug").
+
+For qualifiers only your tracker can check (such as GitHub's `involves`), Bruk requests the
+intake's filtered list when needed. Return `with_server_filtered(true)` to confirm matches.
+A partial filtered list proves only the matches it includes. If Bruk can't verify a candidate,
+the sync for that kind fails so a later intake won't take it by mistake. Give custom qualifiers
+a `summary` and `negated_summary` (for example, `"involves {value}"`).

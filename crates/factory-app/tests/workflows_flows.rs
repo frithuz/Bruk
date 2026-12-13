@@ -550,9 +550,11 @@ steps:
         app.press("id:sidebar-work-queue-1").unwrap();
         app.press("id:wq-card-start-github-pull_request-12")
             .unwrap();
-        wait_until(&mut app, "checkout to freeze", || {
-            !db.list_held_workflow_runs().unwrap().is_empty()
+        let runs = runs_once_saved(&mut app, &db_path, |n, status| {
+            n == 1 && status == RunExecutionState::Frozen
         });
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, RunExecutionState::Frozen);
         let (run, record) = db.list_held_workflow_runs().unwrap().pop().unwrap();
         assert!(run.summary.contains("Couldn't fetch"), "{}", run.summary);
         assert_eq!(record.checkout_attempts, Some(1));
@@ -3075,7 +3077,7 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     );
     assert!(
         app.screen()
-            .shows("Built-in · Pause for human review, then draft and open a pull request.")
+            .shows("Built-in · Pause for approval, then push the run's branch and open or reuse a pull request.")
     );
     assert!(!app.screen().shows("Two-model review"));
     assert!(app.screen().shows("Issues"));
@@ -6837,6 +6839,10 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
 #[cfg(unix)]
 #[test]
 fn two_failed_runs_suspend_only_their_intake() {
+    use factory_core::RunExecutionState::{Failed, Succeeded};
+    use factory_module_api::issues::{IssueFilterClause, standard};
+    use factory_types::{ProjectIntake, WorkKind};
+
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let bin_dir = temp.path().join("bin");
@@ -6845,13 +6851,13 @@ fn two_failed_runs_suspend_only_their_intake() {
     std::fs::create_dir_all(&marks).unwrap();
     let repo_dir = github_repo_dir(temp.path(), "flaky-api");
 
-    // Fix issue's one step says it has started its issue, then fails except for the manual run.
+    // Only the manual run (#313) and the other intake (#317) succeed.
     let workflows = repo_dir.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&workflows).unwrap();
     std::fs::write(
         workflows.join("fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      test \"$ISSUE_NUMBER\" = 313 || exit 3\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
+            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      test \"$ISSUE_NUMBER\" = 313 || test \"$ISSUE_NUMBER\" = 317 || exit 3\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
             dir = marks.display()
         ),
     )
@@ -6868,7 +6874,7 @@ fn two_failed_runs_suspend_only_their_intake() {
             search.display()
         ),
     );
-    let project_id = {
+    let (project_id, intake, other) = {
         let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
         let project = db
             .register_project("flaky-api", &repo_dir, "main", "")
@@ -6876,8 +6882,23 @@ fn two_failed_runs_suspend_only_their_intake() {
         let mut settings = synced_intake_settings("flaky-api", &repo_dir);
         settings.auto_start_matching_work = true;
         settings.max_concurrent_runs = 1;
+        let intake = settings.intakes.iter().next().unwrap().id;
+        let mut other = ProjectIntake::new(
+            "Other",
+            settings.sources.first().unwrap().id.clone(),
+            WorkKind::Issue,
+        );
+        other.filters.push(IssueFilterClause::standard(
+            standard::IN_TITLE,
+            "Issue 317",
+            false,
+        ));
+        other.workflow_name = Some("Fix issue".into());
+        let other_id = other.id;
+        settings.intakes.add(other).unwrap();
+        settings.intakes.move_to(other_id, 0).unwrap();
         db.save_project_settings(project.id, &settings).unwrap();
-        project.id
+        (project.id, intake, other_id)
     };
     let saved_settings = || {
         factory_core::ProjectDatabase::open(&db_path)
@@ -6887,29 +6908,41 @@ fn two_failed_runs_suspend_only_their_intake() {
             .unwrap()
     };
     let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
-    wait_until(&mut app, "#312's run to start", || started(312));
-    wait_until(&mut app, "the intake to suspend", || {
-        saved_settings().intakes.iter().next().unwrap().suspended
-    });
+    wait_for_run_saved(&mut app, 1, Failed);
+    wait_for_run_saved(&mut app, 2, Failed);
+    assert!(started(311) && started(312));
     app.wait_until_idle().unwrap();
     let saved = saved_settings();
     assert!(saved.auto_start_matching_work);
-    assert_eq!(saved.intakes.iter().next().unwrap().failure_streak, 2);
+    assert!(saved.intakes.get(intake).unwrap().suspended);
+    assert_eq!(saved.intakes.get(intake).unwrap().failure_streak, 2);
     assert!(!started(313));
-    let intake = saved.intakes.iter().next().unwrap().id;
     drop(app);
 
-    // A launch sync still queues new work. A successful manual run can't resume it.
-    std::fs::write(&search, issue_list_json("flaky-api", &[311, 312, 313, 314])).unwrap();
+    // The title-specific intake can use the same workflow and the project's only
+    // slot even with #313 and #314 waiting ahead of it.
+    std::fs::write(
+        &search,
+        issue_list_json("flaky-api", &[311, 312, 313, 314, 317]),
+    )
+    .unwrap();
     let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
     app.press("id:sidebar-work-queue-1").unwrap();
+    wait_for_run_saved(&mut app, 3, Succeeded);
+    assert!(started(317));
+    let saved = saved_settings();
+    assert!(!saved.intakes.get(other).unwrap().suspended);
+    assert_eq!(saved.intakes.get(other).unwrap().failure_streak, 0);
+    assert!(saved.intakes.get(intake).unwrap().suspended);
+    assert!(!started(314));
+
+    // A successful manual run can't resume the suspended intake.
     app.wait_for("id:wq-card-github-issue-314").unwrap();
     app.press("id:wq-card-github-issue-313").unwrap();
     app.wait_for("When you press Start Now").unwrap();
     assert!(!started(313));
     app.press("id:wq-inspector-start-now").unwrap();
-    app.wait_for_within("Run #3 succeeded", std::time::Duration::from_secs(30))
-        .unwrap();
+    wait_for_run_saved(&mut app, 4, Succeeded);
     assert!(started(313));
     assert!(!started(314));
 
@@ -6937,7 +6970,7 @@ fn two_failed_runs_suspend_only_their_intake() {
     // A sync after resume still respects the project switch.
     std::fs::write(
         &search,
-        issue_list_json("flaky-api", &[311, 312, 313, 314, 315, 316]),
+        issue_list_json("flaky-api", &[311, 312, 313, 314, 315, 316, 317]),
     )
     .unwrap();
     app.press("id:wq-header-sync").unwrap();
@@ -6949,9 +6982,9 @@ fn two_failed_runs_suspend_only_their_intake() {
     app.press("id:ps-auto-start-checkbox").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
     app.press("id:wq-header-sync").unwrap();
-    wait_until(&mut app, "two fresh failures to suspend the intake", || {
-        saved_settings().intakes.get(intake).unwrap().suspended
-    });
+    wait_for_run_saved(&mut app, 6, Failed);
+    app.wait_until_idle().unwrap();
+    assert!(saved_settings().intakes.get(intake).unwrap().suspended);
     assert!(started(314) && started(315));
     assert!(!started(316));
 }

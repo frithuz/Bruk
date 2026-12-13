@@ -18,8 +18,8 @@ contributes nothing:
 - a new run of a workflow with a step that uses one of its agents doesn't start, and a run already
   going whose steps ahead use one stops before its next step, held until you resume it once the
   module is back on (see [Held runs](../workflows/held-runs.md));
-- its definitions leave every project's catalog, its issue sources leave Project Settings (a
-  project that uses one says the module is off), and its step types, commands, items and views
+- its definitions leave every project's catalog, its existing source connections stay listed
+  with a warning in Project Settings, and its step types, commands, items and views
   leave the window.
 
 Turning a module off is refused while one of its agents has a session open or is opening one,
@@ -45,8 +45,8 @@ everything the module says from then on.
   modules > built-in`), so a name the repository also uses means the repository's, and
   `<module id>/<name>` reaches the module's. They show with the module's badge ("Module · Review
   Kit") on the Workflows page, in the Workflow Editor's palette and wherever agents are picked.
-- **Issue sources** are the choices under Project Settings › Issues & intake, each card naming its
-  module ("Module · GitHub") (see [Issues and intake](../projects/issues.md)).
+- **Issue sources** appear under Project Settings › Issues & intake › Sources. A project can
+  [connect several sources](../projects/issues.md) and use each in multiple intakes.
 - **Workflow step types** join the Workflow Editor's palette under *From modules* (see
   [Module steps](../workflows/module-steps.md)).
 - **Commands** are in the command palette (⌘K), which opens from every page and lists Bruk's own

@@ -290,10 +290,10 @@ in Ready for agents, marked as held back: **Start Now** is unavailable and the i
 says why, **Start Next Queued Issue** starts the next issue that can start instead, and a sync, a
 check for new issues Bruk makes by itself or a run that ends, when they start matching work, pass
 them over (see [Syncing](../projects/issues.md#syncing)). In a project that starts matching work
-by itself (**Start matching work automatically** in Project Settings › Issues & intake), they
-start on their own once everything the workflow needs is reachable again, as many as the project
-runs at once, without waiting for its next check; otherwise they wait for Start Now as before. All of it follows access being lost and coming back
-while Bruk is open.
+by itself (**Start matching work automatically** in Project Settings › Issues & intake),
+eligible items can start as soon as the workflow is available and a slot opens. An intake
+[paused after two failures](../projects/issues.md#runs-that-fail-in-a-row) still needs
+**Resume automatic starting**. You can also start an individual item with **Start Now**.
 
 A step that only a branch's case runs doesn't hold its workflow back, since a run is held for it
 only once it takes that case. While its agent or model can't be reached, the Workflows page's
@@ -305,5 +305,5 @@ and a run that takes the case is held before the step, as above.
 A workflow switched off in Project Settings › Workflows is passed over the same way, whatever its
 agents: the Workflows page marks it **Off**, Run… and Start Now are unavailable, saying it's
 switched off, and its issues wait in Ready for agents as **Off**, starting by themselves once it's
-switched back on in a project that starts matching work by itself. Runs of it already going
-finish.
+switched back on if both the project and intake allow automatic starts.
+Runs already in progress continue.

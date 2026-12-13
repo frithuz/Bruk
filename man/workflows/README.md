@@ -12,13 +12,17 @@ given.
 - **Run…**, in the Workflows page's inspector and the workflow editor's header (Run › Run…, ⌘R,
   for the selected workflow or the one the editor has open), opens a form built from the
   workflow's inputs: a box for each text input, its default filled in and a required one marked,
-  and a picker for each issue or pull request input. Pick from the project's Work Queue.
+  and a picker for each issue or pull request input. Each picker shows open work of its kind
+  across [all connected sources](../projects/issues.md#finding-work-in-the-queue-and-run),
+  including unmatched work. Check the source as well as the number before choosing.
   **Start** waits until every required input without a default has a value. The run opens with
   a title such as **Pull request #48: Fix retries** or **Issue #7: Fix retries**. Without a work
   item, the title is the workflow's name. The project's Workspace page offers the same
   **Run…** for the selected workflow (see [A project's runs](#a-projects-runs)).
 - [Intake](../projects/issues.md#intake) fills an input matching the kind of work it queues.
   Every other required input needs a default. **Start Now** runs the queued item's workflow.
+  Two consecutive failures [pause automatic starts](../projects/issues.md#runs-that-fail-in-a-row)
+  for that intake. Other intakes can still start the same workflow.
 
 The Workflows page lists each workflow's inputs, and its inspector says whether it starts from
 intake or only from Run…; the **Picks up issues** filter shows the workflows an issue can run.
