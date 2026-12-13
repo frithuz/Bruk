@@ -473,7 +473,7 @@ fn help_menu() -> MenuItem {
     MenuItem::submenu(
         "Help",
         [
-            MenuItem::new("Bruk Help").disabled(true),
+            MenuItem::new("Documentation").on_select(crate::ui::documentation::open),
             MenuItem::new("Workflow Reference").disabled(true),
             MenuItem::new("Module API").disabled(true),
             MenuItem::separator(),
@@ -607,6 +607,9 @@ fn toggle_command_palette() {
 }
 
 fn close_active_window() {
+    if crate::ui::documentation::close_if_focused() {
+        return;
+    }
     if store::preferences_open() && store::preferences_focused() {
         store::close_preferences();
     } else if !crate::ui::licenses::close_licenses_if_focused() {

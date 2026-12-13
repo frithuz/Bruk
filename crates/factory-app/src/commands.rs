@@ -94,6 +94,12 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
             .keywords(&["preferences"]),
         BuiltinCommand::new("modules", "Modules…", menu::open_modules_preferences)
             .keywords(&["extensions", "plugins"]),
+        BuiltinCommand::new(
+            "documentation",
+            "Documentation",
+            crate::ui::documentation::open,
+        )
+        .keywords(&["help", "manual", "docs"]),
         BuiltinCommand::new("licenses", "Licenses…", crate::ui::licenses::open_licenses).keywords(
             &[
                 "acknowledgements",

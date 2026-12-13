@@ -228,6 +228,7 @@ fn app_surface() -> impl IntoElement {
         .child(ui::menubar::menubar_popover_window())
         .child(ui::preferences::preferences_window())
         .child(ui::licenses::licenses_window())
+        .child(ui::documentation::documentation_window())
 }
 
 /// Bruk's main window. Closing it quits Bruk, whatever else is open.
