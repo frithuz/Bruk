@@ -461,3 +461,145 @@ fn picker_and_merge_failures_follow_authored_transitions() {
         );
     }
 }
+
+fn resolving(shell: bool) -> Session {
+    let resolver = if shell {
+        r#"src: bruk.shell
+      input: {command: resolve, env: {FILE: "{{ steps.apply.files[0] }}"}}"#
+    } else {
+        r#"src: bruk.gate
+      input:
+        prompt: "Resolve {{ steps.apply.conflicts[0].path }}"
+        choices: [{id: frontend, label: Front}, {id: backend, label: Back}]"#
+    };
+    let handler = r#"
+      onDone:
+        - guard: {type: bruk.has_conflicts}
+          target: resolve
+        - target: report
+      onError: {target: handler}
+  resolve:
+    invoke:
+      id: resolver
+      RESOLVER
+      onDone: {target: verify}
+      onError: {target: handler}
+  verify:
+    invoke:
+      id: inspect
+      src: bruk.verify_resolution
+      input: {block: reviews, conflicts: "{{ steps.apply.conflicts }}"KEEP}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.resolved == true"}}
+          target: report
+        - target: handler
+"#
+    .replace("RESOLVER", resolver)
+    .replace(
+        "KEEP",
+        if shell {
+            ""
+        } else {
+            r#", keep: "{{ steps.resolver.choice }}""#
+        },
+    );
+    let mut run = start(&ALL.replace("\n      onDone: {target: report}\n", &handler));
+    complete(&mut run, "fe", result("fe"));
+    complete(&mut run, "be", result("be"));
+    run
+}
+
+fn conflict() -> crate::run_hold::ConflictFile {
+    crate::run_hold::ConflictFile {
+        path: "common.txt".into(),
+        lanes: vec!["frontend".into(), "backend".into()],
+    }
+}
+
+#[test]
+fn clean_merge_bypasses_handler_and_unhandled_conflict_stays_at_join() {
+    let mut clean = resolving(false);
+    let job = work(&clean, "apply");
+    let outcome = clean
+        .execution
+        .merge_result(&job.id, &[], json!({}))
+        .unwrap()
+        .unwrap();
+    complete(&mut clean, "apply", outcome);
+    assert_eq!(clean.execution.value(), "report");
+    let mut run = start(ALL);
+    complete(&mut run, "fe", result("fe"));
+    complete(&mut run, "be", result("be"));
+    let job = work(&run, "apply");
+    assert!(
+        run.execution
+            .merge_result(&job.id, &[conflict()], json!({}))
+            .unwrap()
+            .is_none()
+    );
+    let mut restored = reopen(&run);
+    assert_eq!(restored.execution.pending(), std::slice::from_ref(&job));
+    let outcome = restored
+        .execution
+        .merge_result(&job.id, &[], json!({}))
+        .unwrap()
+        .unwrap();
+    complete(&mut restored, "apply", outcome);
+    assert_eq!(restored.execution.value(), "report");
+    assert_eq!(
+        restored
+            .execution
+            .history()
+            .iter()
+            .filter(|v| v.work.src == "bruk.merge")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn resolution_must_be_verified_after_resolver_and_after_restore() {
+    for shell in [true, false] {
+        let mut run = resolving(shell);
+        let job = work(&run, "apply");
+        let outcome = run
+            .execution
+            .merge_result(&job.id, &[conflict()], json!({}))
+            .unwrap()
+            .unwrap();
+        complete(&mut run, "apply", outcome);
+        let mut failed = reopen(&run);
+        reject(&mut failed, "resolver");
+        assert_eq!(failed.execution.value(), "handler");
+        assert_eq!(
+            failed.execution.context()["steps"]["apply"]["files"][0],
+            "common.txt"
+        );
+        run = reopen(&run);
+        if shell {
+            assert_eq!(work(&run, "resolver").input["env"]["FILE"], "common.txt");
+            complete(&mut run, "resolver", json!({"exit_code":0}));
+        } else {
+            assert_eq!(work(&run, "resolver").input["prompt"], "Resolve common.txt");
+            complete(&mut run, "resolver", json!({"choice":"backend"}));
+            assert_eq!(work(&run, "inspect").input["keep"], "backend");
+        }
+        assert_eq!(
+            work(&run, "inspect").input["conflicts"],
+            json!([conflict()])
+        );
+        let mut unresolved = reopen(&run);
+        complete(&mut unresolved, "inspect", json!({"resolved":false}));
+        assert_eq!(unresolved.execution.value(), "handler");
+        complete(&mut run, "inspect", json!({"resolved":true}));
+        assert_eq!(run.execution.value(), "report");
+        assert_eq!(
+            run.execution
+                .history()
+                .iter()
+                .filter(|v| v.work.src == "bruk.merge")
+                .count(),
+            1
+        );
+    }
+}

@@ -89,7 +89,8 @@ impl Descriptor {
     }
 
     pub fn writes_workspace(&self, input: &Value) -> bool {
-        self.writes && !(self.operation == Operation::Shell && input["writes"] == false)
+        (self.writes && !(self.operation == Operation::Shell && input["writes"] == false))
+            || (self.operation == Operation::VerifyResolution && input.get("keep").is_some())
     }
 
     /// Validate a mapping before binding. Delay dynamic type checks until
@@ -412,15 +413,23 @@ impl Default for Registry {
                 ("block", Text, false, Literal),
                 ("lanes", Json, true, Expression),
             ],
-            &[("conflicts", Json), ("changes", Json)],
+            &[
+                ("conflicts", Json),
+                ("files", StringList),
+                ("changes", Json),
+            ],
         );
         add(
             "verify_resolution",
             "Check resolution",
             VerifyResolution,
             false,
-            &[("conflicts", Json, true, Expression)],
-            &[("resolved", Bool)],
+            &[
+                ("block", Text, false, Literal),
+                ("conflicts", Json, true, Expression),
+                ("keep", Text, false, Expression),
+            ],
+            &[("resolved", Bool), ("conflicts", Json)],
         );
         registry
     }

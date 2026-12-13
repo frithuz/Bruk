@@ -6,7 +6,9 @@ use crate::{
     NodePath,
     registry::{Kind, sites},
 };
+use crate::{chart::Document, run_hold::ConflictFile};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lane {
@@ -19,25 +21,56 @@ pub struct Lane {
 }
 
 impl Execution {
+    fn frame_document(&self, prefix: &NodePath) -> Result<Document, String> {
+        if prefix.is_empty() {
+            return self.frozen.workflow.document();
+        }
+        let child = self.children.get(prefix).ok_or("Missing composite frame")?;
+        let Operation::Composite(name) = &self.registry.resolve(&child.invocation.src)?.operation
+        else {
+            return Err("Expected a composite workspace".into());
+        };
+        self.frozen
+            .composites
+            .get(name)
+            .ok_or("Missing child definition")?
+            .document()
+    }
+
+    /// A conflicting merge without an authored conflict transition must
+    /// remain pending. The host can persist the original result and check
+    /// the files on resume without applying the trees a second time.
+    pub fn merge_result(
+        &self,
+        id: &WorkId,
+        conflicts: &[ConflictFile],
+        changes: Value,
+    ) -> Result<Option<Value>, String> {
+        if self.descriptor(id)?.operation != Operation::Merge {
+            return Err("Expected an outstanding merge request".into());
+        }
+        if !conflicts.is_empty() {
+            let doc = self.frame_document(&self.owner(id)?)?;
+            let configured=sites(doc.machine()).iter().any(|s|{
+                matches!(&s.kind,Kind::Transition{trigger,invoke_id} if trigger=="onDone" && invoke_id.as_deref()==id.path.id())
+                    && s.value["guard"]["type"]=="bruk.has_conflicts"
+            });
+            if !configured {
+                return Ok(None);
+            }
+        }
+        let files = conflicts.iter().map(|file| &file.path).collect::<Vec<_>>();
+        Ok(Some(
+            json!({"status":"completed","output":"","exit_code":0,"changes":changes,"conflicts":conflicts,"files":files}),
+        ))
+    }
+
     pub fn lane_stack(&self, id: &WorkId) -> Result<Vec<Lane>, String> {
         let mut prefix = self.owner(id)?;
         let mut stack = vec![];
         loop {
             let frame = self.children.get(&prefix);
-            let definition = if let Some(child) = frame {
-                let Operation::Composite(name) =
-                    &self.registry.resolve(&child.invocation.src)?.operation
-                else {
-                    return Err("Expected a composite workspace".into());
-                };
-                self.frozen
-                    .composites
-                    .get(name)
-                    .ok_or("Missing child definition")?
-            } else {
-                &self.frozen.workflow
-            };
-            let doc = definition.document()?;
+            let doc = self.frame_document(&prefix)?;
             let declarations = sites(doc.machine());
             for owner in declarations
                 .iter()

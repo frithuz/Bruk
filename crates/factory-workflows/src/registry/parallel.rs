@@ -24,6 +24,28 @@ pub(super) fn bind(
         return Ok(true);
     }
     if site.kind == Kind::Guard {
+        if site.value["type"] == "bruk.has_conflicts" {
+            if site.value.as_object().is_none_or(|o| o.len() != 1) {
+                return Err("bruk.has_conflicts takes no arguments".into());
+            }
+            if !sites.iter().any(|s| {
+                s.kind == Kind::Invoke
+                    && s.value["src"] == "bruk.merge"
+                    && site.pointer.starts_with(&format!("{}/onDone/", s.pointer))
+            }) {
+                return Err("bruk.has_conflicts belongs on a merge completion transition".into());
+            }
+            bindings.guard(&site.pointer, |_, event, _| {
+                event["output"]["conflicts"]
+                    .as_array()
+                    .map(|files| !files.is_empty())
+                    .ok_or_else(|| "Missing conflict list".into())
+            });
+            *chart
+                .pointer_mut(&site.pointer)
+                .ok_or("Missing conflict guard")? = json!({"type":site.pointer});
+            return Ok(true);
+        }
         let status = match site.value["type"].as_str() {
             Some("bruk.lane_succeeded") => "ok",
             Some("bruk.lane_failed") => "failed",
