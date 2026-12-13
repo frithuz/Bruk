@@ -35,6 +35,7 @@ pub enum Operation {
     Fail,
     Reset,
     Merge,
+    AwaitStops,
     VerifyResolution,
     Module(ModuleId, StepTypeId),
     /// The canonical owner and id, even for an unqualified call.
@@ -388,6 +389,14 @@ impl Default for Registry {
             &[],
         );
         add("reset", "Discard changes", Reset, true, &[], &[]);
+        add(
+            "await_stops",
+            "Wait for canceled lanes",
+            AwaitStops,
+            false,
+            &[("block", Text, true, Literal)],
+            &[],
+        );
         add(
             "merge",
             "Merge lanes",

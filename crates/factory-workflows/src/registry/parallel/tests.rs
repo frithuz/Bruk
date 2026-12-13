@@ -250,3 +250,97 @@ states:
     }
     assert_eq!(run.execution.status(), Status::Done);
 }
+
+fn racing(policy: &str, guard: &str) -> Session {
+    let early = r#"
+    always:
+      guard: {type: GUARD}
+      actions: [{type: bruk.join, params: {field: results}}]
+      target: stopping
+    onDone:
+      actions: [{type: bruk.join, params: {field: results}}]
+      target: check
+  stopping:
+    invoke:
+      id: stopped
+      src: bruk.await_stops
+      input: {block: reviews}
+      onDone: {target: check}
+"#;
+    let source=ALL.replace("\n    onDone:\n      actions: [{type: bruk.join, params: {field: results}}]\n      target: check\n",early)
+        .replace("GUARD",guard)
+        .replace("field: results}",&format!("field: results, policy: {policy}}}"));
+    start(&source)
+}
+
+fn reject(run: &mut Session, id: &str) {
+    let work = work(run, id);
+    run.apply(Event::Failed(work.id, json!({"message":"unreachable"})))
+        .unwrap();
+}
+
+#[test]
+fn first_success_withdraws_the_loser_and_waits_for_acknowledgment() {
+    for (winner, loser, kept) in [("fe", "be", "frontend"), ("be", "fe", "backend")] {
+        let mut run = racing("first", "bruk.lane_succeeded");
+        let late = work(&run, loser);
+        complete(&mut run, winner, result(winner));
+        let waiting = work(&run, "stopped");
+        assert_eq!(run.execution.pending(), std::slice::from_ref(&waiting));
+        assert!(
+            run.execution.history().iter().any(
+                |v| v.work.id == late.id && v.result == crate::execution::VisitResult::Canceled
+            )
+        );
+        run = reopen(&run);
+        let context = run.execution.context().clone();
+        assert!(run.apply(Event::Completed(late.id, result(loser))).is_err());
+        assert_eq!(&context, run.execution.context());
+        assert_eq!(run.execution.pending(), [waiting]);
+        complete(&mut run, "stopped", json!({}));
+        assert_eq!(work(&run, "apply").input["lanes"], json!([kept]));
+    }
+}
+
+#[test]
+fn first_success_keeps_going_after_failure_but_detects_exhaustion() {
+    for success in [false, true] {
+        let mut run = racing("first", "bruk.lane_succeeded");
+        reject(&mut run, "fe");
+        assert_eq!(run.execution.pending().len(), 1);
+        if success {
+            complete(&mut run, "be", result("be"));
+            if run.execution.pending()[0].src == "bruk.await_stops" {
+                complete(&mut run, "stopped", json!({}));
+            }
+            assert_eq!(work(&run, "apply").input["lanes"], json!(["backend"]));
+        } else {
+            reject(&mut run, "be");
+            assert_eq!(run.execution.value(), "handler");
+            assert_eq!(
+                run.execution.context()["context"]["results"]["kept"],
+                json!([])
+            );
+        }
+    }
+}
+
+#[test]
+fn cancel_on_failure_never_applies_a_late_success() {
+    let mut run = racing("cancel", "bruk.lane_failed");
+    let late = work(&run, "be");
+    reject(&mut run, "fe");
+    assert!(run.apply(Event::Completed(late.id, result("be"))).is_err());
+    assert_eq!(
+        run.execution.context()["context"]["results"]["lanes"][1]["status"],
+        "stopped"
+    );
+    complete(&mut run, "stopped", json!({}));
+    assert_eq!(run.execution.value(), "handler");
+    assert!(
+        !run.execution
+            .history()
+            .iter()
+            .any(|v| v.work.src == "bruk.merge")
+    );
+}

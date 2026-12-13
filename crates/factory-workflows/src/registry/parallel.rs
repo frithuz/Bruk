@@ -15,6 +15,28 @@ pub(super) fn bind(
     chart: &mut Value,
     bindings: &mut Bindings,
 ) -> Result<bool, String> {
+    if site.kind == Kind::Guard {
+        let status = match site.value["type"].as_str() {
+            Some("bruk.lane_succeeded") => "ok",
+            Some("bruk.lane_failed") => "failed",
+            _ => return Ok(false),
+        };
+        if site.value.as_object().is_none_or(|o| o.len() != 1) {
+            return Err("Lane status guards take no arguments".into());
+        }
+        let group = Group::owner(&site.state, sites)?;
+        bindings.guard(&site.pointer, move |raw, _, _| {
+            Ok(group.members.iter().any(|id| {
+                group
+                    .record(raw, id)
+                    .is_some_and(|(_, v)| v["status"] == status)
+            }))
+        });
+        *chart
+            .pointer_mut(&site.pointer)
+            .ok_or("Missing lane guard")? = json!({"type":site.pointer});
+        return Ok(true);
+    }
     if site.kind != Kind::Action {
         return Ok(false);
     }
@@ -67,10 +89,42 @@ pub(super) fn bind(
             });
         }
         Some("bruk.join") => {
-            let (_, field) = parameters(value, "bruk.join", &[])?;
+            let (params, field) = parameters(value, "bruk.join", &["policy"])?;
+            let policy = match params.get("policy") {
+                None => Policy::All,
+                Some(v) if v == "all" => Policy::All,
+                Some(v) if v == "first" => Policy::First,
+                Some(v) if v == "cancel" => Policy::Cancel,
+                _ => return Err("Expected join policy all, first or cancel".into()),
+            };
             let block = Group::owner(&site.state, sites)?;
+            let transition = sites
+                .iter()
+                .find(|s| {
+                    s.state == site.state
+                        && matches!(
+                            s.kind,
+                            Kind::Transition {
+                                invoke_id: None,
+                                ..
+                            }
+                        )
+                        && ptr.starts_with(&format!("{}/actions", s.pointer))
+                })
+                .ok_or("A join is an action on the parallel completion or early exit transition")?;
+            let complete =
+                matches!(&transition.kind,Kind::Transition{trigger,..} if trigger=="onDone");
+            if !complete
+                && !matches!(
+                    (policy, transition.value["guard"]["type"].as_str()),
+                    (Policy::First, Some("bruk.lane_succeeded"))
+                        | (Policy::Cancel, Some("bruk.lane_failed"))
+                )
+            {
+                return Err("An early join requires the corresponding terminal lane guard".into());
+            }
             bindings.expr(ptr, move |raw, _, _| {
-                let joined = block.join(raw);
+                let joined = block.join(raw, policy, complete);
                 Ok(scope.write(raw, format!("field/{field}"), &joined))
             });
         }
@@ -78,6 +132,13 @@ pub(super) fn bind(
     }
     *chart.pointer_mut(ptr).ok_or("Missing parallel action")? = code(ptr);
     Ok(true)
+}
+
+#[derive(Clone, Copy)]
+enum Policy {
+    All,
+    First,
+    Cancel,
 }
 
 struct Group {
@@ -104,26 +165,43 @@ impl Group {
         })
     }
 
-    fn join(&self, raw: &Value) -> Value {
+    // Ignore a terminal record from a prior visit even after restore.
+    fn record<'a>(&self, raw: &'a Value, id: &str) -> Option<(u64, &'a Value)> {
+        let start = raw[format!("begin/{}", self.path)]["revision"].as_u64()?;
+        let slot = &raw[format!("lane/{}", self.path.child(id))];
+        let revision = slot[0].as_u64()?;
+        (revision > start).then_some((revision, &slot[2]))
+    }
+
+    fn join(&self, raw: &Value, policy: Policy, complete: bool) -> Value {
         let mut lanes = Vec::new();
         let mut successful = vec![];
-        // A previous visit can leave a terminal record. Only newer values
-        // belong to this visit. A lane with no output still participates.
-        let start = raw[format!("begin/{}", self.path)]["revision"].as_u64();
+        let mut winner = None;
         for id in &self.members {
-            let slot = &raw[format!("lane/{}", self.path.child(id))];
-            let lane = if slot[0].as_u64() > start {
-                slot[2].clone()
+            let (revision, lane) = if let Some((revision, value)) = self.record(raw, id) {
+                (revision, value.clone())
             } else {
-                json!({"id":id,"status":"ok","output":null,"changes":null})
+                // A region with no output participates in a normal join.
+                // Only unfinished regions are marked stopped on early exit.
+                (
+                    u64::MAX,
+                    json!({"id":id,"status":if complete{"ok"}else{"stopped"},"output":null,"changes":null}),
+                )
             };
             if lane["status"] == "ok" {
                 successful.push(id);
+                if winner.is_none_or(|(first, _)| revision < first) {
+                    winner = Some((revision, id));
+                }
             }
             lanes.push(lane);
         }
-        let ok = successful.len() == lanes.len();
-        let kept = if ok { successful.clone() } else { vec![] };
+        let kept = match policy {
+            Policy::First => winner.into_iter().map(|(_, id)| id).collect(),
+            Policy::All | Policy::Cancel if successful.len() == lanes.len() => successful.clone(),
+            _ => vec![],
+        };
+        let ok = !kept.is_empty() || lanes.is_empty();
         json!({"status":if ok{"ok"}else{"failed"},"lanes":lanes,"successful":successful,"kept":kept})
     }
 }
