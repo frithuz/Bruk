@@ -23,6 +23,8 @@ pub mod run_status;
 pub mod session;
 pub mod shell_safety;
 pub mod step_context;
+#[cfg(test)]
+mod test_log;
 pub mod workflow_run;
 pub mod workflows_overview;
 
