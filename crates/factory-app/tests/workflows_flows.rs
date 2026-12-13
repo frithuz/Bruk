@@ -1018,6 +1018,86 @@ fn missing_intake_source_does_not_resolve_a_module_with_the_same_id() {
 }
 
 #[test]
+fn intake_dialog_switches_from_pull_requests_to_an_issues_only_connection() {
+    use factory_config::ProjectSource;
+    use factory_types::{ProjectSourceId, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let board = ProjectSourceId::new("marketing");
+    let mut app =
+        project_settings_at_1100(&temp, "kinds", "ps-tab-issues-intake", |_, _, settings| {
+            settings
+                .sources
+                .add(ProjectSource::new(board.clone(), "itsaplan"))
+                .unwrap();
+        });
+    app.press("id:ps-add-rule-btn").unwrap();
+    app.clear("id:ps-intake-name").unwrap();
+    app.type_text("id:ps-intake-name", "Requests").unwrap();
+    app.press("id:ps-intake-kind").unwrap();
+    app.press("role:option[Pull requests]").unwrap();
+    app.wait_for("id:ps-intake-dialog >> text:Pull requests")
+        .unwrap();
+    app.press("id:ps-intake-source").unwrap();
+    app.press("role:option[It's a Plan]").unwrap();
+    assert!(!app.screen().matches("id:ps-intake-kind").unwrap());
+    assert!(!app.screen().matches("id:ps-intake-connect").unwrap());
+    assert_eq!(
+        app.screen().input_text("id:ps-intake-name").unwrap(),
+        Some("Requests")
+    );
+    app.clear("id:ps-new-rule-workflow").unwrap();
+    app.press("id:ps-rule-save").unwrap();
+    app.wait_for("It's a Plan · Issues").unwrap();
+    let db = factory_core::ProjectDatabase::open(temp.path().join("factory.db")).unwrap();
+    let project = db.list_projects().unwrap()[0].id;
+    let settings = db.load_project_settings(project).unwrap().unwrap();
+    let saved = settings.intakes.iter().next().unwrap();
+    assert_eq!(saved.source_id, board);
+    assert_eq!(saved.kind, WorkKind::Issue);
+    assert_eq!(saved.name, "Requests");
+    app.press(&format!("id:ps-intake-edit-{}", saved.id))
+        .unwrap();
+    app.wait_for("id:ps-intake-dialog >> text:It's a Plan")
+        .unwrap();
+    assert!(!app.screen().matches("id:ps-intake-kind").unwrap());
+}
+
+#[test]
+fn intake_dialog_can_connect_a_first_source_without_saving_the_intake() {
+    let temp = TempDir::new().unwrap();
+    let mut app = project_settings_at_1100(
+        &temp,
+        "connect",
+        "ps-tab-issues-intake",
+        |_, _, settings| {
+            settings.sources = Default::default();
+        },
+    );
+    app.press("id:ps-add-rule-btn").unwrap();
+    app.wait_for("id:ps-intake-connect").unwrap();
+    app.press("id:ps-rule-save").unwrap();
+    app.wait_for("Connect a source before saving this intake.")
+        .unwrap();
+    app.clear("id:ps-intake-name").unwrap();
+    app.type_text("id:ps-intake-name", "First draft").unwrap();
+    app.press("id:ps-intake-connect").unwrap();
+    app.wait_for("id:ps-intake-setting-repository").unwrap();
+    app.type_text("id:ps-intake-setting-repository", "acme/shop")
+        .unwrap();
+    app.press("id:ps-intake-setting-repository-save").unwrap();
+    app.wait_for("id:ps-intake-dialog >> text:GitHub · acme/shop")
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text("id:ps-intake-name").unwrap(),
+        Some("First draft")
+    );
+    app.press("id:ps-rule-cancel").unwrap();
+    app.wait_for("id:ps-source-status-github").unwrap();
+    assert!(!app.screen().matches("id:ps-intake-rules-table").unwrap());
+}
+
+#[test]
 fn intake_dialog_rejects_duplicate_names_discards_drafts_and_preserves_identity() {
     use factory_module_api::issues::IssueFilterClause;
     use factory_types::{ProjectIntake, ProjectSourceId, WorkKind};
@@ -1329,7 +1409,7 @@ fn empty_intake_settings_save_project_controls_without_a_source() {
         app.wait_for("id:ps-project-controls").unwrap();
         assert!(
             app.screen()
-                .shows("No sources yet. Set up a source before adding an intake.")
+                .shows("No sources yet. Connect one here or when adding an intake.")
         );
         assert!(
             app.screen()

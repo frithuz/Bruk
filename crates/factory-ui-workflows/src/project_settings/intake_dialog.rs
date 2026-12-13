@@ -3,7 +3,9 @@ use factory_module_api::issues::{
     IssueFilterClause, IssueFilterQualifier, find_qualifier, standard,
 };
 use factory_store as store;
-use factory_types::{IntakeError, IntakeId, IssueSourceKind, ProjectIntake, WorkKind};
+use factory_types::{
+    IntakeError, IntakeId, IssueSourceKind, ProjectIntake, ProjectSourceId, WorkKind,
+};
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
 use nsh_base::{SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
@@ -20,10 +22,14 @@ impl Editor {
 
     pub(super) fn add(self) {
         let settings = store::active_project_settings();
-        let Some(source) = settings.sources.first() else {
-            return;
-        };
-        let mut row = ProjectIntake::new("Intake 1", source.id.clone(), WorkKind::Issue);
+        let source = settings
+            .sources
+            .iter()
+            .find(|source| store::issue_source(&source.module_source_id).is_some());
+        // A new intake can start before the project has any connections. Save resolves
+        // the selected module to a real project identity after connection.
+        let id = source.map_or_else(|| ProjectSourceId::new(""), |source| source.id.clone());
+        let mut row = ProjectIntake::new("Intake 1", id, WorkKind::Issue);
         let mut index = 1;
         while settings.intakes.validate_name(row.id, &row.name).is_err() {
             index += 1;
@@ -64,6 +70,16 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
     let id = row.id;
     let editing = settings.intakes.get(id).is_some();
     let title = if editing { "Edit Intake" } else { "Add Intake" };
+    let initial = match settings.sources.get(&row.source_id) {
+        Some(source) => source.module_source_id.clone(),
+        None if editing => String::new(),
+        None => store::issue_sources()
+            .first()
+            .map(|info| info.descriptor.id.as_str().to_owned())
+            .unwrap_or_default(),
+    };
+    let module = signal(initial.clone());
+    let kind = signal(supported_kind(&initial, row.kind).unwrap_or(row.kind));
     let qualifiers = stored(
         settings
             .sources
@@ -113,15 +129,28 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
     };
 
     let save_rule = move || {
+        let settings = store::active_project_settings();
+        let selected = module.get_untracked();
+        let Some(source) = settings.sources.by_module(&selected) else {
+            error.set(Some("Connect a source before saving this intake.".into()));
+            return;
+        };
+        let take = kind.get_untracked();
+        if supported_kind(&selected, take) != Some(take) {
+            error.set(Some("Choose an available source and work kind.".into()));
+            return;
+        }
         let mut clauses = draft_rule_clauses.get_untracked();
         append_clause(&mut clauses, current_clause());
         let workflow = draft_rule_workflow.get_untracked();
         let apply = |draft: &mut ProjectIntake| {
+            draft.source_id = source.id.clone();
+            draft.kind = take;
             draft.name = name.get_untracked();
             draft.filters = clauses;
             draft.workflow_name = (!workflow.trim().is_empty()).then(|| workflow.trim().to_owned());
         };
-        let mut rows = store::active_project_settings().intakes;
+        let mut rows = settings.intakes;
         let result = if editing {
             rows.edit(id, apply)
         } else {
@@ -179,6 +208,7 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
                 .text_color(palette::destructive_text())
                 .into_element()
         }))
+        .child(source_fields(module, kind, error))
         .child(dynamic(move || {
             let staged = draft_rule_clauses.get();
             if staged.is_empty() {
@@ -391,6 +421,146 @@ fn qualifier_select(
     qualifier: Signal<String>,
     negated: Signal<bool>,
 ) -> impl IntoElement {
+    picker(
+        test_id,
+        accessibility_label,
+        move || {
+            qualifiers
+                .get()
+                .into_iter()
+                .map(|q| (q.id, q.label))
+                .collect()
+        },
+        move || qualifier.get(),
+        move |raw| {
+            let negatable =
+                find_qualifier(&qualifiers.get(), raw).is_some_and(IssueFilterQualifier::negatable);
+            qualifier.set(raw.to_owned());
+            if !negatable {
+                negated.set(false);
+            }
+        },
+    )
+}
+
+fn supported_kind(module: &str, preferred: WorkKind) -> Option<WorkKind> {
+    let kinds = store::issue_source(module)?.descriptor.work_kinds;
+    if kinds.contains(&preferred) {
+        Some(preferred)
+    } else {
+        kinds.first().copied()
+    }
+}
+
+fn source_fields(
+    module: Signal<String>,
+    kind: Signal<WorkKind>,
+    error: Signal<Option<String>>,
+) -> impl IntoElement {
+    let form = super::SettingsFormState::new();
+    let original = stored(store::active_project_settings().sources);
+    let source = picker(
+        "ps-intake-source",
+        "Intake source",
+        source_options,
+        move || module.get(),
+        move |id| {
+            form.reset();
+            error.set(None);
+            if let Some(next) = supported_kind(id, kind.get_untracked()) {
+                kind.set(next);
+            }
+            module.set(id.to_owned());
+        },
+    );
+    view().gap(px(6.0))
+        .child(text("Source").text_size(px(12.0)).text_color(palette::text_secondary()))
+        .child(source)
+        .child(dynamic(move || {
+            let id = module.get();
+            let Some(info) = store::issue_source(&id) else {
+                return text("Choose an available source or enable its module in Settings.")
+                    .text_size(px(12.0)).text_color(palette::warning_text()).into_element();
+            };
+            let mut fields = view().gap(px(8.0));
+            if info.descriptor.work_kinds.len() > 1 {
+                fields = fields.child(take_picker(kind, error));
+            }
+            if store::active_project_settings().sources.by_module(&id).is_none() {
+                fields = fields.child(view().items_start().gap(px(6.0))
+                    .child(text("Connect this source to the project. The connection stays if you cancel the intake.")
+                        .text_size(px(12.0)).text_color(palette::text_secondary()))
+                    .child(secondary_button("ps-intake-connect", "Connect", move || {
+                        error.set(None);
+                        store::set_project_issue_source(IssueSourceKind::Module(id.clone()));
+                    })));
+            } else if original.with(|sources| sources.by_module(&id).is_none()) {
+                store::ensure_issue_source_page(&id);
+                let page = store::issue_source_page(&id);
+                if let Some(message) = page.error.clone() {
+                    fields = fields.child(text(message).text_size(px(12.0)).text_color(palette::destructive_text()));
+                }
+                fields = fields.child(super::source_form("ps-intake-setting", &id, page, form));
+            }
+            fields.into_element()
+        }))
+}
+
+fn source_options() -> Vec<(String, String)> {
+    let settings = store::active_project_settings();
+    store::issue_sources()
+        .into_iter()
+        .map(|info| {
+            let id = info.descriptor.id.as_str();
+            let label = if settings.sources.by_module(id).is_some() {
+                super::source_title(id, &store::issue_source_page(id), &settings.github_repo)
+            } else {
+                info.descriptor.name
+            };
+            (id.to_owned(), label)
+        })
+        .collect()
+}
+
+fn take_picker(kind: Signal<WorkKind>, error: Signal<Option<String>>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text("Take")
+                .text_size(px(12.0))
+                .text_color(palette::text_secondary()),
+        )
+        .child(picker(
+            "ps-intake-kind",
+            "Take",
+            || {
+                vec![
+                    (WorkKind::Issue.as_str().into(), "Issues".into()),
+                    (
+                        WorkKind::PullRequest.as_str().into(),
+                        "Pull requests".into(),
+                    ),
+                ]
+            },
+            move || kind.get().as_str().to_owned(),
+            move |raw| {
+                if let Ok(next) = raw.parse() {
+                    error.set(None);
+                    kind.set(next);
+                }
+            },
+        ))
+}
+
+fn picker(
+    test_id: &'static str,
+    accessibility_label: &'static str,
+    options: impl Fn() -> Vec<(String, String)> + Copy + 'static,
+    value: impl Fn() -> String + Copy + 'static,
+    change: impl Fn(&str) + 'static,
+) -> impl IntoElement {
     let trigger = view()
         .h(px(30.0))
         .px(px(10.0))
@@ -405,9 +575,13 @@ fn qualifier_select(
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(
             text(move || {
-                let id = qualifier.get();
-                find_qualifier(&qualifiers.get(), &id).map_or(id, |def| def.label.clone())
+                let selected = value();
+                options()
+                    .into_iter()
+                    .find(|(id, _)| id == &selected)
+                    .map_or_else(|| accessibility_label.to_owned(), |(_, label)| label)
             })
+            .shrink_and_truncate()
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette::text_primary()),
@@ -418,20 +592,12 @@ fn qualifier_select(
         .test_id(test_id)
         .accessibility_label(accessibility_label)
         .items(move || {
-            qualifiers.get()
-                .into_iter()
-                .map(|q| SelectItem::new(q.id, q.label))
-                .collect::<Vec<_>>()
+            options().into_iter().map(|(id, label)| SelectItem::new(id, label)).collect::<Vec<_>>()
         })
-        .value(move || SelectValue::from(qualifier.get()))
+        .value(move || SelectValue::from(value()))
         .on_change(move |value: &Option<SharedString>| {
             if let Some(raw) = value.as_deref() {
-                let negatable = find_qualifier(&qualifiers.get(), raw)
-                    .is_some_and(IssueFilterQualifier::negatable);
-                qualifier.set(raw.to_owned());
-                if !negatable {
-                    negated.set(false);
-                }
+                change(raw);
             }
         })
         .cover(false)

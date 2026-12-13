@@ -18,7 +18,13 @@ choose under **What counts as done**.
 
 Choose **Add Intake** or **Edit** beside an existing intake. Each name must be unique
 within the project. For example, if you already have **Bugs**, Bruk flags **bugs** beside
-the name field. **Save** keeps an edited intake in its place. **Cancel** discards your changes.
+the name field. **Save** keeps an edited intake in its place. **Cancel** discards your intake edits.
+
+Choose a **Source** from the enabled modules. If the project hasn’t used that source yet,
+choose **Connect** and fill in its settings in the dialog. The connection belongs to the
+project and stays if you cancel the intake. For a source that offers both kinds of work,
+choose **Issues** or **Pull requests** under **Take**. Switching to an issues-only source
+automatically selects issues and hides **Take**.
 
 Use the switch beside an intake to turn matching on or off. Turning off or removing the
 last enabled intake for a source and kind stops discovery and clears its waiting and

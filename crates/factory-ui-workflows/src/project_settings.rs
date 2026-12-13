@@ -242,7 +242,7 @@ fn module_source_details(editor: SourceEditor) -> impl IntoElement {
     let mut details = view().gap(px(12.0));
     if settings.sources.first().is_none() {
         details = details.child(
-            text("No sources yet. Set up a source before adding an intake.")
+            text("No sources yet. Connect one here or when adding an intake.")
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
         );
@@ -264,27 +264,7 @@ fn module_source_details(editor: SourceEditor) -> impl IntoElement {
             open.as_ref()
                 .is_some_and(|(name, id)| name == &project && id == module)
         });
-        let name = source_name(module);
-        // Only show known public identifiers. Other fields may refer to credentials.
-        let connection = match module.as_str() {
-            factory_types::GITHUB_ISSUE_SOURCE => page
-                .values
-                .get("repository")
-                .and_then(|v| v.as_str())
-                .or_else(|| {
-                    page.schema
-                        .is_none()
-                        .then_some(settings.github_repo.as_str())
-                }),
-            factory_types::ITS_A_PLAN_ISSUE_SOURCE => {
-                page.values.get("project").and_then(|v| v.as_str())
-            }
-            _ => None,
-        };
-        let title = match connection.filter(|value| !value.is_empty()) {
-            Some(value) => format!("{name} · {value}"),
-            None => name,
-        };
+        let title = source_title(module, &page, &settings.github_repo);
         let edit_module = module.clone();
         details = details.child(source_status_card(
             source,
@@ -301,7 +281,7 @@ fn module_source_details(editor: SourceEditor) -> impl IntoElement {
                     .text_size(px(12.5))
                     .text_color(palette::warning_text()),
             );
-        } else if let Some(error) = page.error {
+        } else if let Some(error) = page.error.clone() {
             details = details.child(
                 text(error)
                     .test_id(&format!("ps-source-error-{}", source.id.as_str()))
@@ -310,25 +290,7 @@ fn module_source_details(editor: SourceEditor) -> impl IntoElement {
             );
         }
         if editing && available {
-            if let Some(schema) = page.schema {
-                let module = module.clone();
-                details = details.child(
-                    SettingsForm::new("ps-source-setting", schema, page.values, editor.form)
-                        .problems(page.problems)
-                        .secret_choices(store::pickable_secrets())
-                        .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
-                        .on_change(move |field, value| {
-                            store::set_issue_source_setting(&module, field, value)
-                        })
-                        .render(),
-                );
-            } else if page.loading {
-                details = details.child(
-                    text("Loading the source’s settings…")
-                        .text_size(px(12.5))
-                        .text_color(palette::text_muted()),
-                );
-            }
+            details = details.child(source_form("ps-source-setting", module, page, editor.form));
         }
         if editing {
             details = details
@@ -356,6 +318,50 @@ fn module_source_details(editor: SourceEditor) -> impl IntoElement {
         );
     }
     details
+}
+
+fn source_title(module: &str, page: &store::IssueSourcePage, github_repo: &str) -> String {
+    let name = source_name(module);
+    // Only show known public identifiers. Other fields may refer to credentials.
+    let connection = match module {
+        factory_types::GITHUB_ISSUE_SOURCE => page
+            .values
+            .get("repository")
+            .and_then(|v| v.as_str())
+            .or_else(|| page.schema.is_none().then_some(github_repo)),
+        factory_types::ITS_A_PLAN_ISSUE_SOURCE => {
+            page.values.get("project").and_then(|v| v.as_str())
+        }
+        _ => None,
+    };
+    match connection.filter(|value| !value.is_empty()) {
+        Some(value) => format!("{name} · {value}"),
+        None => name,
+    }
+}
+
+fn source_form(
+    prefix: &'static str,
+    module: &str,
+    page: store::IssueSourcePage,
+    form: SettingsFormState,
+) -> AnyElement {
+    if let Some(schema) = page.schema {
+        let module = module.to_owned();
+        return SettingsForm::new(prefix, schema, page.values, form)
+            .problems(page.problems)
+            .secret_choices(store::pickable_secrets())
+            .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
+            .on_change(move |field, value| store::set_issue_source_setting(&module, field, value))
+            .render()
+            .into_element();
+    } else if page.loading {
+        return text("Loading the source’s settings…")
+            .text_size(px(12.5))
+            .text_color(palette::text_muted())
+            .into_element();
+    }
+    view().into_element()
 }
 
 fn source_removal(
@@ -847,10 +853,7 @@ fn intakes_section() -> impl IntoElement {
                     "Intakes",
                     "Work goes to the first intake it matches, from the top.",
                 )))
-                .child(when(
-                    || store::active_project_settings().sources.first().is_some(),
-                    move || secondary_button("ps-add-rule-btn", "Add Intake", move || editor.add()),
-                )),
+                .child(secondary_button("ps-add-rule-btn", "Add Intake", move || editor.add())),
         )
         .child(dynamic(move || {
             let settings = store::active_project_settings();
