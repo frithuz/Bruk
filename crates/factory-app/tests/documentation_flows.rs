@@ -120,3 +120,78 @@ fn palette_refocuses_the_reader_and_close_tracks_the_front_window() {
     assert!(app.window_state("main").unwrap().unwrap().focused);
     assert!(!app.quit());
 }
+
+fn reader(tmp: &TempDir) -> App {
+    let mut app = start_with_db(tmp.path().join("manual.db"));
+    palette(&mut app, "docs", "documentation");
+    app.wait_for("id:docs-heading-using-bruk").unwrap();
+    app
+}
+
+#[test]
+fn contents_reach_every_page_once_and_indexes_open_separately() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    assert!(app.shows("Managing modules"));
+    assert!(app.shows("Building on Bruk"));
+    app.press("id:docs-topic-modules").unwrap();
+    app.wait_for("id:docs-heading-writing-a-module").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:docs-topic-modules/agent-providers")
+            .unwrap()
+    );
+    for p in factory_manual::PAGES {
+        if p.parent.is_some() && p.children().next().is_some() {
+            app.press(&format!("id:docs-toggle-{}", p.id)).unwrap();
+        }
+    }
+    let nodes = app.screen().layout_nodes();
+    let mut actual: Vec<_> = nodes
+        .iter()
+        .filter_map(|n| n.test_id.as_deref()?.strip_prefix("docs-topic-"))
+        .collect();
+    let mut expected: Vec<_> = factory_manual::PAGES.iter().map(|p| p.id).collect();
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+    app.press("id:docs-topic-modules/agent-providers/sessions")
+        .unwrap();
+    app.wait_for("id:docs-heading-agent-sessions").unwrap();
+    assert!(
+        app.screen()
+            .selected("id:docs-topic-modules/agent-providers/sessions")
+            .unwrap()
+    );
+    if let Some(page) = factory_manual::PAGES.iter().find(|p| p.headings.len() == 1) {
+        app.press(&format!("id:docs-topic-{}", page.id)).unwrap();
+        assert!(!app.screen().matches("id:docs-outline").unwrap());
+    }
+}
+
+#[test]
+fn outline_jumps_and_the_sidebar_fits_at_minimum_size() {
+    use nsh_core::prelude::{Size, px};
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    resize_window_holding(&mut app, "id:docs-article", Size::new(px(760.), px(480.)));
+    app.press("id:docs-toggle-workflows").unwrap();
+    app.press("id:docs-topic-workflows/statecharts").unwrap();
+    app.press("id:docs-outline").unwrap();
+    app.wait_for("Approval and waiting cycles").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.settle();
+    let layout = Layout::of(app.screen());
+    let top = layout
+        .edges("id:docs-heading-approval-and-waiting-cycles")
+        .top;
+    let article = layout.edges("id:docs-article");
+    assert!(
+        (article.top..article.bottom).contains(&top),
+        "{top} {article:?}"
+    );
+    assert!(article.right <= 760.);
+    layout.assert_within_sides("id:docs-outline", "id:docs-article");
+}

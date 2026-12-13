@@ -1,4 +1,5 @@
 //! The installed manual, independent of the project and of the help server.
+mod contents;
 mod reader;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +30,7 @@ struct Documentation {
     open: bool,
     window: Option<WindowRef>,
     current: Location,
+    expanded: std::collections::BTreeSet<&'static str>,
 }
 
 fn state() -> Signal<Documentation> {
@@ -64,7 +66,10 @@ pub(crate) fn close_if_focused() -> bool {
 }
 
 fn navigate(location: Location) {
-    state().update(|s| s.current = location);
+    state().update(|s| {
+        s.current = location;
+        s.expand_parents();
+    });
 }
 
 pub(crate) fn documentation_window() -> impl IntoElement {
@@ -118,12 +123,44 @@ fn surface() -> impl IntoElement {
                         .font_weight(FontWeight::SEMIBOLD),
                 ),
         )
-        .child(reader::reader(target, |source, url| {
-            if let factory_manual::Link::Manual(page, heading) = source.resolve(url) {
-                navigate(Location {
-                    page: page.id,
-                    section: heading.map(|h| h.id),
-                });
-            }
-        }))
+        .child(
+            view()
+                .flex_row()
+                .flex_1()
+                .min_h(px(0.))
+                .child(
+                    view()
+                        .w(px(260.))
+                        .flex_shrink_0()
+                        .bg(palette::sidebar_bg())
+                        .border_r_1()
+                        .border_color(palette::border_color())
+                        .child(contents::contents()),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .h(px(46.))
+                                .items_center()
+                                .px(px(16.))
+                                .gap(px(10.))
+                                .border_b_1()
+                                .border_color(palette::divider_color())
+                                .child(contents::outline(target)),
+                        )
+                        .child(reader::reader(target, |source, url| {
+                            if let factory_manual::Link::Manual(page, heading) = source.resolve(url)
+                            {
+                                navigate(Location {
+                                    page: page.id,
+                                    section: heading.map(|h| h.id),
+                                });
+                            }
+                        })),
+                ),
+        )
 }
