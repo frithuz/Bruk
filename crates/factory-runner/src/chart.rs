@@ -128,6 +128,8 @@ impl<'a> Driver<'a> {
             if self.active(&id) {
                 continue;
             }
+            self.lanes
+                .withdrawn(&id, &self.session.execution, self.env.tx);
             if let Some(gate) = gate {
                 self.env.control.forget_gate_decision(&gate);
                 self.host.gate_answers.remove(&gate);

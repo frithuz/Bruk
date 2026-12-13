@@ -315,6 +315,33 @@ impl ChartLanes {
         }
     }
 
+    /// A held lane can be withdrawn on resume before it gets a new worker.
+    /// Drop the last displayed diff as soon as this region loses its work.
+    pub(crate) fn withdrawn(&mut self, id: &WorkId, run: &Execution, tx: &Sender<RunnerEvent>) {
+        for (path, block) in &mut self.blocks {
+            if !id.path.is_within(path) {
+                continue;
+            }
+            let lane = &id.path.ids()[path.ids().len()];
+            if !block.copies.contains_key(lane)
+                || run
+                    .pending()
+                    .iter()
+                    .any(|w| w.id.path.is_within(&path.child(lane)))
+            {
+                continue;
+            }
+            if block.stopped.insert(lane.clone()) {
+                let _ = tx.send(RunnerEvent::LaneDiffUpdated {
+                    block: path.clone(),
+                    block_name: path.to_string(),
+                    lane: lane.clone(),
+                    diffs: vec![],
+                });
+            }
+        }
+    }
+
     pub(crate) fn stopped(&mut self, id: &WorkId) {
         let Ok(job) = self.end(id) else {
             return;
