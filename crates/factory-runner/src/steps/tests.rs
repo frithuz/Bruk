@@ -74,6 +74,7 @@ pub(crate) fn run_alone(
                 usage: RunUsageTotals::default(),
             };
             let input = StepInput {
+                machine: None,
                 index,
                 path: alone_at(),
                 attempt,

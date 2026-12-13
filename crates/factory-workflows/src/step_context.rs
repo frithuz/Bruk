@@ -48,6 +48,10 @@ pub enum StepContextError {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TemplateContext {
+    /// The statechart has already evaluated every input. Never interpret its
+    /// result as more expressions.
+    #[serde(skip)]
+    pub bound: bool,
     pub inputs: BTreeMap<String, String>,
     /// Keyed as `<step_id>.<field>` (e.g. `read_plan.output`, `run_tests.stderr`).
     pub step_outputs: BTreeMap<String, String>,
@@ -61,6 +65,9 @@ impl TemplateContext {
     /// Substitutes `{{ key }}` expressions (supporting `inputs.*`, `steps.*`, `loop.attempt`,
     /// and `loop.previous.*`). Unknown keys expand to an empty string so prompts stay clean.
     pub fn render(&self, template: &str) -> String {
+        if self.bound {
+            return template.to_owned();
+        }
         let mut out = String::with_capacity(template.len());
         for piece in TemplatePieces::new(template) {
             match piece {
@@ -556,6 +563,7 @@ mod tests {
     #[test]
     fn render_substitutes_each_kind_of_expression_and_leaves_unclosed_braces() {
         let ctx = TemplateContext {
+            bound: false,
             inputs: BTreeMap::from([
                 ("prompt".to_owned(), "Fix it".to_owned()),
                 ("issue.number".to_owned(), "42".to_owned()),

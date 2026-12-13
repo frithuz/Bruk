@@ -110,6 +110,7 @@ fn run_module_step(
         attempt,
         max_attempts,
         template: ctx,
+        ..
     } = *input;
     let started = Instant::now();
     let uses = step.uses.trim().to_owned();
@@ -232,6 +233,10 @@ fn run_module_step(
         .with_attempt(attempt)
         .with_environment(environment)
         .with_redactor(Arc::new(env.redactor.clone()));
+    let request = match input.machine {
+        Some((_, id)) => request.with_operation_id(*id),
+        None => request,
+    };
     let outcome = host.run_step(&uses, request, &log, env.control.agent_cancel());
     let lines = std::mem::take(
         &mut *lines
@@ -314,7 +319,7 @@ fn run_module_step(
 
     let status = if env.control.is_stopped() {
         RunStepStatus::Stopped
-    } else if succeeded {
+    } else if succeeded || input.machine.is_some() {
         RunStepStatus::Done
     } else {
         RunStepStatus::Failed
@@ -344,7 +349,7 @@ fn run_module_step(
         return Err(RunnerError::Stopped);
     }
     // Inside a loop, a failed step is for the loop's exit conditions to judge.
-    if !succeeded && attempt.is_none() {
+    if !succeeded && attempt.is_none() && input.machine.is_none() {
         return Err(RunnerError::ModuleStep(format!(
             "step '{}' failed: {summary}",
             step.name

@@ -1,0 +1,117 @@
+use super::*;
+
+/// Decode already-bound arguments straight into the executor's request.
+/// Invocation and operation identities come only from the live machine.
+fn arguments<T: serde::de::DeserializeOwned>(work: &Work, title: &str) -> Result<T, RunnerError> {
+    let mut args = work.input.clone();
+    args["id"] = json!(work.invoke_id);
+    args["name"] = json!(title);
+    serde_json::from_value(args)
+        .map_err(|e| RunnerError::Process(format!("Invalid {} arguments: {e}", work.src)))
+}
+
+pub(super) fn dispatch(
+    env: &mut StepEnv<'_>,
+    index: usize,
+    work: &Work,
+    desc: &Descriptor,
+    title: &str,
+    id: &OperationId,
+) -> StepResult {
+    let ctx = TemplateContext {
+        bound: true,
+        ..Default::default()
+    };
+    let input = StepInput {
+        machine: Some((work, id)),
+        index,
+        path: work.id.path.clone(),
+        attempt: None,
+        max_attempts: None,
+        template: &ctx,
+    };
+    let mut result = || -> Result<StepResult, RunnerError> {
+        Ok(match &desc.operation {
+            Operation::Agent => arguments::<AgentTaskStepDef>(work, title)?.run(env, &input),
+            Operation::Shell => arguments::<ShellCommandStepDef>(work, title)?.run(env, &input),
+            Operation::Gate => arguments::<ApprovalGateStepDef>(work, title)?.run(env, &input),
+            Operation::Comment => arguments::<CommentOnIssueStepDef>(work, title)?.run(env, &input),
+            Operation::Status => arguments::<SetIssueStatusStepDef>(work, title)?.run(env, &input),
+            Operation::Module(module, step) => ModuleStepDef {
+                id: work.invoke_id.clone(),
+                name: title.into(),
+                uses: factory_module_api::steps::step_type_uses(module, step),
+                with: serde_json::from_value(work.input.clone())
+                    .map_err(|e| RunnerError::ModuleStep(e.to_string()))?,
+                on_failure: None,
+            }
+            .run(env, &input),
+            Operation::Reset => {
+                if !env.is_isolated_worktree && env.lane.is_none() {
+                    return Err(RunnerError::Worktree(
+                        "Cannot discard changes in the project checkout".into(),
+                    ));
+                }
+                run_git(&env.working_dir, &["checkout", "--", "."])
+                    .map_err(RunnerError::Worktree)?;
+                Ok(StepOutput::default()).into()
+            }
+            _ => {
+                return Err(RunnerError::Process(format!(
+                    "Unexpected host request {}",
+                    work.src
+                )));
+            }
+        })
+    };
+    result().unwrap_or_else(|e| Err(e).into())
+}
+
+pub(super) fn completed(
+    work: &Work,
+    desc: &Descriptor,
+    output: StepOutput,
+) -> Result<Value, String> {
+    let capture = output.capture;
+    let mut result =
+        json!({"output":capture.output,"exit_code":capture.exit_code,"status":"completed"});
+    match desc.operation {
+        Operation::Shell => {
+            result["stdout"] = json!(capture.stdout);
+            result["stderr"] = json!(capture.stderr);
+        }
+        Operation::Gate => {
+            result["choice"] = json!(
+                output
+                    .outputs
+                    .get(&format!("{}.choice", work.invoke_id))
+                    .ok_or("Missing gate choice")?
+            );
+            result["note"] = json!(capture.output);
+        }
+        Operation::Module(..) => {
+            for (name, port) in &desc.outputs {
+                if result.get(name).is_some() {
+                    continue;
+                }
+                let Some(raw) = output.outputs.get(&format!("{}.{name}", work.invoke_id)) else {
+                    if port.required {
+                        return Err(format!("Missing required output '{name}'"));
+                    }
+                    continue;
+                };
+                let value = if port.value_type == StepValueType::Text {
+                    json!(raw)
+                } else {
+                    serde_json::from_str(raw).map_err(|_| format!("Invalid output '{name}'"))?
+                };
+                if !port.value_type.accepts(&value) {
+                    return Err(format!("Unexpected type for output '{name}'"));
+                }
+                result[name] = value;
+            }
+        }
+        _ => {}
+    }
+    Ok(result)
+}

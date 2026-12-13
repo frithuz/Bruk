@@ -747,3 +747,54 @@ fn a_module_step_reported_only_in_tokens_counts_them_and_no_cost() {
         "{notices:?}"
     );
 }
+
+#[test]
+fn chart_dispatches_typed_module_inputs_and_delivers_the_public_result_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, post) = chat_host(temp.path(), Behaviour::Post);
+    let req = request(&repo, vec![], temp.path().join("rt"), &host);
+    let mut registry = factory_workflows::registry::Registry::default();
+    registry
+        .module(
+            ModuleId::from_static("acme.chat"),
+            &post.descriptor(),
+            &[Capability::AgentEnvironment],
+        )
+        .unwrap();
+    let run = crate::chart::tests::run(
+        req,
+        registry,
+        r#"
+id: test
+initial: task
+states:
+  task:
+    invoke:
+      id: notify
+      src: module/acme.chat/post
+      input: {channel: builds}
+      onDone: {target: receipt}
+  receipt:
+    invoke:
+      id: record
+      src: bruk.shell
+      input: {command: 'echo "$RECEIPT" > receipt', env: {RECEIPT: "{{ steps.notify.message_id }}"}}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
+    assert_eq!(
+        run.execution.status(),
+        factory_workflows::machine::Status::Done,
+        "{:?}",
+        run.execution.error()
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("receipt")).unwrap(),
+        "m-1\n"
+    );
+    assert_eq!(lock(&post.requests).len(), 1);
+    assert!(lock(&post.requests)[0].operation_id.is_some());
+}

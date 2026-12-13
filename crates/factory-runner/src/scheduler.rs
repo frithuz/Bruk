@@ -1350,6 +1350,7 @@ impl<'g> Mover<'g> {
             RegionKind::Composite { step, composite } => {
                 let outer = self.position.scope();
                 let mut inner = TemplateContext {
+                    bound: false,
                     inputs: BTreeMap::new(),
                     step_outputs: outer.step_outputs.clone(),
                     loop_attempt: None,

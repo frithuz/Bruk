@@ -1,0 +1,310 @@
+//! A machine owns routing and data flow. The host runs only its pending
+//! operations, once per durable attempt, using the normal step environment.
+use super::*;
+use factory_module_api::{steps::StepValueType, verification::OperationId};
+use factory_workflows::{
+    checkpoint::HostState,
+    definitions::{
+        AgentTaskStepDef, CommentOnIssueStepDef, ModuleStepDef, SetIssueStatusStepDef,
+        ShellCommandStepDef,
+    },
+    machine::{Event, Status, Work, WorkId},
+    registry::{Descriptor, Operation},
+    session::Session,
+};
+use serde_json::{Value, json};
+
+mod dispatch;
+
+use dispatch::{completed, dispatch};
+use factory_workflows::journal::{Journal, Phase, Store};
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+struct RunningWork {
+    index: usize,
+    gate: bool,
+}
+struct Outcome<'a> {
+    work: Work,
+    desc: Descriptor,
+    env: StepEnv<'a>,
+    result: std::thread::Result<StepResult>,
+}
+
+/// Only the coordinator mutates the interpreter. Workers have a forked
+/// environment, a copy of the bound arguments and one operation ID.
+struct Driver<'a> {
+    env: StepEnv<'a>,
+    session: Session,
+    host: HostState,
+    journal: Journal,
+    store: &'a dyn Store,
+    events: mpsc::Receiver<RunnerEvent>,
+    live: &'a mpsc::Sender<RunnerEvent>,
+    batch: Vec<String>,
+    running: BTreeMap<WorkId, RunningWork>,
+    started: Instant,
+    start_ms: u64,
+    held: Option<Box<RunHeldAt>>,
+    limit: usize,
+}
+
+impl<'a> Driver<'a> {
+    fn flush_events(&mut self) -> Result<(), String> {
+        for event in self.events.try_iter() {
+            self.batch
+                .push(event.to_history_json().map_err(|e| e.to_string())?);
+            let _ = self.live.send(event);
+        }
+        let used = self.env.usage;
+        self.host.usage = RunUsage {
+            tokens: used.tokens,
+            spent_micros: used.cost_micros,
+            cost_is_estimate: used.cost_is_estimate,
+            estimated_micros: used.estimated_cost_micros,
+            cost_unreported: used.cost_unreported,
+        };
+        self.host.elapsed_ms = self
+            .start_ms
+            .saturating_add(self.started.elapsed().as_millis() as u64);
+        Ok(())
+    }
+
+    fn save(&mut self, phase: Phase) -> Result<(), String> {
+        self.flush_events()?;
+        self.journal
+            .commit(&self.session, &self.host, phase, self.store, &self.batch)?;
+        self.batch.clear();
+        Ok(())
+    }
+
+    fn apply(&mut self, event: Event) -> Result<(), String> {
+        let emitted = self.session.apply(event)?;
+        self.observe(emitted);
+        self.save(Phase::Running)
+    }
+
+    fn observe(&mut self, emitted: Vec<Value>) {
+        for e in emitted {
+            if e["type"] == "bruk.skipped"
+                && let Ok(path) = serde_json::from_value::<NodePath>(e["path"].clone())
+            {
+                let index = self.host.next_step_index;
+                self.host.next_step_index += 1;
+                let id = path.id().unwrap_or_default().to_string();
+                let _ = self.env.tx.send(RunnerEvent::StepSkipped {
+                    step_index: index,
+                    node_path: path.clone(),
+                    step_id: id.clone(),
+                    title: id,
+                    actor_badge: String::new(),
+                    step_kind: String::new(),
+                    branch: NodePath::new(),
+                });
+            }
+        }
+    }
+
+    fn active(&self, id: &WorkId) -> bool {
+        self.session.execution.pending().iter().any(|w| &w.id == id)
+    }
+
+    fn drive(&mut self) -> Result<(), String> {
+        if let Some(limit) = self
+            .session
+            .execution
+            .frozen()
+            .workflow
+            .document()?
+            .metadata()
+            .max_parallel_steps
+        {
+            self.limit = limit as usize;
+        }
+        let initial = self.session.execution.take_emitted();
+        self.observe(initial);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let result = self.turns(scope, &tx, &rx);
+            // A failed write may leave an uncertain effect. Never start a
+            // dependent request or wait indefinitely on an unanswered gate.
+            if result.is_err() {
+                self.env.control.stop()
+            }
+            result
+        })
+    }
+
+    fn turns<'s>(
+        &mut self,
+        scope: &'s std::thread::Scope<'s, '_>,
+        tx: &mpsc::Sender<Outcome<'a>>,
+        rx: &mpsc::Receiver<Outcome<'a>>,
+    ) -> Result<(), String>
+    where
+        'a: 's,
+    {
+        let base = self.session.execution.now();
+        loop {
+            self.flush_events()?;
+            if self.env.control.is_stopped() && self.session.execution.status() == Status::Active {
+                self.session.execution.stop()?;
+                self.save(Phase::Running)?;
+            }
+            for (id, job) in &self.running {
+                if !self.active(id) {
+                    self.env.control.stop_step(job.index);
+                } else if self.held.is_some() && job.gate {
+                    self.env.control.hold_step(job.index);
+                }
+            }
+            if self.held.is_none() && self.session.execution.status() == Status::Active {
+                let now = base.saturating_add(self.started.elapsed().as_millis() as u64);
+                if self
+                    .session
+                    .execution
+                    .next_deadline()
+                    .is_some_and(|d| d <= now)
+                {
+                    self.apply(Event::Time(now))?;
+                    continue;
+                }
+                for work in self.session.execution.pending().to_vec() {
+                    if self.env.control.is_stopped() || self.held.is_some() {
+                        break;
+                    }
+                    if self.running.contains_key(&work.id) {
+                        continue;
+                    }
+                    let gate = work.gate_id().is_some();
+                    if !gate
+                        && self.running.values().filter(|r| !r.gate).count() >= self.limit.max(1)
+                    {
+                        continue;
+                    }
+                    self.start(scope, tx, work)?;
+                }
+            }
+            if self.running.is_empty()
+                && (self.held.is_some() || self.session.execution.status() != Status::Active)
+            {
+                return Ok(());
+            }
+            let now = base.saturating_add(self.started.elapsed().as_millis() as u64);
+            let wait = self
+                .session
+                .execution
+                .next_deadline()
+                .map_or(20, |d| d.saturating_sub(now).clamp(1, 20));
+            if let Ok(outcome) = rx.recv_timeout(Duration::from_millis(wait)) {
+                // A new wait starts when work ends, not at the last timer tick.
+                let now = base.saturating_add(self.started.elapsed().as_millis() as u64);
+                if self.held.is_none()
+                    && self.session.execution.status() == Status::Active
+                    && now > self.session.execution.now()
+                    && !self.env.control.is_stopped()
+                {
+                    let emitted = self.session.apply(Event::Time(now))?;
+                    self.observe(emitted);
+                }
+                self.finish(outcome)?;
+            }
+        }
+    }
+
+    fn start<'s>(
+        &mut self,
+        scope: &'s std::thread::Scope<'s, '_>,
+        tx: &mpsc::Sender<Outcome<'a>>,
+        work: Work,
+    ) -> Result<(), String>
+    where
+        'a: 's,
+    {
+        let desc = self.session.execution.descriptor(&work.id)?.clone();
+        let index = self.host.row(&work.id);
+        let gate = work.gate_id().is_some();
+        let mut env = self.env.fork(self.env.control.for_step(index));
+        let destination = recovery::destination(env.request, &work)?;
+        self.flush_events()?;
+        let operation = self.journal.dispatch(
+            &self.session,
+            &self.host,
+            &work.id,
+            destination,
+            self.store,
+            &self.batch,
+        )?;
+        self.batch.clear();
+        self.running
+            .insert(work.id.clone(), RunningWork { index, gate });
+        if gate {
+            self.env.secrets_cache.clear_and_zeroize()
+        }
+        let done = tx.clone();
+        scope.spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if env.control.is_stopped() {
+                    return Err(RunnerError::Stopped).into();
+                }
+                dispatch(&mut env, index, &work, &desc, &work.invoke_id, &operation)
+            }));
+            let _ = done.send(Outcome {
+                work,
+                desc,
+                env,
+                result,
+            });
+        });
+        Ok(())
+    }
+
+    fn finish(&mut self, outcome: Outcome<'a>) -> Result<(), String> {
+        let Outcome {
+            work,
+            desc,
+            env,
+            result,
+        } = outcome;
+        let Some(job) = self.running.remove(&work.id) else {
+            return Ok(());
+        };
+        self.env.control.end_step(job.index);
+        self.env.absorb(env);
+        if !self.active(&work.id) || self.env.control.is_stopped() {
+            return Ok(());
+        }
+        let result =
+            result.map_err(|_| format!("Worker for {} terminated unexpectedly", work.src))?;
+        if let Some(change) = result.settings_change {
+            self.host.pending_settings.push(change);
+        }
+        let raw = match result.outcome {
+            Err(RunnerError::Stopped) => {
+                self.env.control.stop();
+                return Ok(());
+            }
+            Err(RunnerError::Held(hold)) => {
+                self.held.get_or_insert(hold);
+                self.journal.undispatched(&work.id);
+                return self.save(Phase::Running);
+            }
+            Err(RunnerError::HeldAtGate) => {
+                self.journal.undispatched(&work.id);
+                return self.save(Phase::Running);
+            }
+            Err(e) => Err(e.to_string()),
+            Ok(output) => completed(&work, &desc, output),
+        };
+        let event = match raw {
+            Ok(value) => Event::Completed(work.id, value),
+            Err(message) => Event::Failed(
+                work.id,
+                json!({"message":self.env.redactor.redact(&message),"code":"execution"}),
+            ),
+        };
+        self.apply(event)
+    }
+}

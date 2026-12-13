@@ -5560,3 +5560,35 @@ esac
         );
     }
 }
+
+#[test]
+fn chart_dispatches_a_real_agent_session_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(
+        temp.path(),
+        caps(),
+        Arc::new(|_| Ok(PromptOutcome::new(StopReason::EndTurn))),
+    );
+    let req = module_request(&repo, vec![], temp.path().join("rt"), modules(&host));
+    let run = crate::chart::tests::run(
+        req,
+        Default::default(),
+        r#"
+id: test
+initial: task
+states:
+  task:
+    invoke: {id: inspect, src: bruk.agent, input: {prompt: inspect}, onDone: {target: done}}
+  done: {type: final}
+"#,
+    );
+    assert_eq!(
+        run.execution.status(),
+        factory_workflows::machine::Status::Done,
+        "{:?}",
+        run.execution.error()
+    );
+    assert_eq!(rec.prompt_texts().len(), 1);
+}

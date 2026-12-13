@@ -39,6 +39,7 @@ fn run_shell_step(
         attempt,
         max_attempts,
         template: ctx,
+        ..
     } = *input;
     let started = Instant::now();
     let rendered_cmd = ctx.render(&step.command);
@@ -240,7 +241,7 @@ fn run_shell_step(
 
     let step_status = if env.control.is_stopped() {
         RunStepStatus::Stopped
-    } else if exit_code == 0 {
+    } else if exit_code == 0 || input.machine.is_some() {
         RunStepStatus::Done
     } else {
         RunStepStatus::Failed
@@ -268,7 +269,7 @@ fn run_shell_step(
         return Err(RunnerError::Stopped);
     }
     // Inside a loop (`attempt.is_some()`), non-zero exit codes are evaluated by loop exit conditions!
-    if exit_code != 0 && attempt.is_none() {
+    if exit_code != 0 && attempt.is_none() && input.machine.is_none() {
         return Err(RunnerError::Process(format!(
             "shell step '{}' exited with status {exit_code}",
             step.name

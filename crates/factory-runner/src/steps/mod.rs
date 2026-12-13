@@ -168,6 +168,10 @@ pub(crate) struct LaneScope {
 /// What a step runs as besides its definition, as the runner gives it from where the run is in its
 /// workflow's graph.
 pub(crate) struct StepInput<'a> {
+    pub(crate) machine: Option<(
+        &'a factory_workflows::machine::Work,
+        &'a factory_module_api::verification::OperationId,
+    )>,
     /// Its number in the run, which its events carry.
     pub(crate) index: usize,
     /// Its place in the workflow (BRUK-164), which its events carry beside its number.

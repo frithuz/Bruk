@@ -59,6 +59,8 @@ use factory_workflows::{
 
 #[cfg(test)]
 mod agent_module_tests;
+mod chart;
+pub mod recovery;
 mod git;
 mod lanes;
 #[cfg(test)]
@@ -2230,6 +2232,7 @@ fn agent_defaults(request: &WorkflowRunRequest) -> StepAgentDefaults<'_> {
 /// its workflow it wasn't given.
 fn starting_template(request: &WorkflowRunRequest) -> TemplateContext {
     let mut ctx = TemplateContext {
+        bound: false,
         inputs: request.inputs.clone(),
         step_outputs: BTreeMap::new(),
         loop_attempt: None,
@@ -2729,6 +2732,7 @@ impl<'a> GraphRun<'a> {
         scope.spawn(move || {
             let step = lane_gate.as_ref().unwrap_or(step);
             let input = StepInput {
+                machine: None,
                 index,
                 path,
                 attempt,

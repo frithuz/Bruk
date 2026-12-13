@@ -75,7 +75,10 @@ fn run_approval_gate(
     let (diffs, diff_summary) = gate_diffs(env);
     let _ = env.tx.send(RunnerEvent::DiffUpdated { diffs });
 
-    let gate_id = crate::approval_gate_id(&env.request.run_id, step_index);
+    let gate_id = input
+        .machine
+        .and_then(|(work, _)| work.gate_id())
+        .unwrap_or_else(|| crate::approval_gate_id(&env.request.run_id, step_index));
     // Open the gate before announcing it: listeners may resolve it as soon as they receive
     // ApprovalRequested, possibly before this thread reaches wait_for_gate.
     // A gate answered while its run was held there (BRUK-175) takes that answer as it opens, and
@@ -157,7 +160,7 @@ fn run_approval_gate(
 
     match decision {
         GateDecision::Approve { note } => {
-            let note = given_note(note);
+            let note = given_note(note).map(|n| env.redactor.redact(&n));
             let msg = match &note {
                 Some(n) => format!("Approved: {n}"),
                 None => "Approved by operator.".to_owned(),
@@ -167,7 +170,7 @@ fn run_approval_gate(
             Ok(gate_output(step_id, APPROVE, 0, note, ""))
         }
         GateDecision::Choice { id, note } => {
-            let note = given_note(note);
+            let note = given_note(note).map(|n| env.redactor.redact(&n));
             let label = step
                 .choices
                 .listed()
@@ -183,7 +186,7 @@ fn run_approval_gate(
             Ok(gate_output(step_id, &id, 0, note, ""))
         }
         GateDecision::RequestChanges { note } => {
-            let note = given_note(note);
+            let note = given_note(note).map(|n| env.redactor.redact(&n));
             let reason = note
                 .clone()
                 .unwrap_or_else(|| "Changes requested at review gate".to_owned());
@@ -191,6 +194,10 @@ fn run_approval_gate(
                 Some(n) => format!("Requested changes: {n}"),
                 None => "Requested changes.".to_owned(),
             });
+            if input.machine.is_some() {
+                finish(RunStepStatus::Done, &reason);
+                return Ok(gate_output(step_id, REQUEST_CHANGES, 0, note, ""));
+            }
             finish(RunStepStatus::Failed, &reason);
             // Inside a loop (`attempt.is_some()`), the loop's exit conditions judge it, as they do
             // any step that fails there.
