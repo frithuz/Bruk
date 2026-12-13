@@ -288,7 +288,15 @@ fn execute(
         run_secrets: vec![],
         usage,
     };
+    let mut lanes = match host.lane_state.take() {
+        Some(saved) => {
+            serde_json::from_value(saved).map_err(|e| format!("Invalid lane workspace: {e}"))?
+        }
+        None => ChartLanes::new(root, host.working_dir.clone()),
+    };
+    lanes.acknowledged_after_recovery();
     let mut d = Driver {
+        lanes,
         env,
         session,
         host,
@@ -320,6 +328,7 @@ fn execute(
 impl Driver<'_> {
     fn terminal(&mut self, mut error: Option<String>) -> Result<(), String> {
         self.flush_events()?;
+        self.snapshot_lanes()?;
         let started = error.is_none() && !self.host.working_dir.as_os_str().is_empty();
         let (phase, event, summary) = if self.env.control.is_stopped()
             || self.session.execution.status() == Status::Stopped
@@ -395,6 +404,13 @@ impl Driver<'_> {
             .push(end.to_history_json().map_err(|e| e.to_string())?);
         self.journal
             .commit(&self.session, &self.host, phase, self.store, &self.batch)?;
+        if phase == Phase::Completed
+            || (matches!(phase, Phase::Failed | Phase::Stopped)
+                && !self.env.request.keep_failed_lane_copies
+                && self.session.retry_point().is_none())
+        {
+            self.lanes.cleanup();
+        }
         let _ = self.live.send(end);
         Ok(())
     }

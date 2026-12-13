@@ -65,6 +65,7 @@ fn controlled(
     let store = Memory::default();
     let journal = Journal::start(&session, &host, &store, &[]).unwrap();
     let mut d = Driver {
+        lanes: ChartLanes::new(request.runtime_root(), request.project_root.clone()),
         env,
         session,
         host,
@@ -479,6 +480,7 @@ states:
         } else {
             assert_eq!(saved.phase(), Phase::Completed, "{:?}", events.last());
             assert_eq!(host.rows.len(), 2, "{:?}", host.rows);
+            assert_eq!(host.next_step_index, 3);
             assert_eq!(host.rows[&1].path.id(), Some("check"));
         }
     }

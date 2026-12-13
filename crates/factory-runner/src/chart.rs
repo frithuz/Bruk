@@ -1,6 +1,7 @@
 //! A machine owns routing and data flow. The host runs only its pending
 //! operations, once per durable attempt, using the normal step environment.
 use super::*;
+use crate::chart_lanes::ChartLanes;
 use factory_module_api::{steps::StepValueType, verification::OperationId};
 use factory_workflows::{
     checkpoint::HostState,
@@ -41,6 +42,7 @@ struct Outcome<'a> {
 /// Only the coordinator mutates the interpreter. Workers have a forked
 /// environment, a copy of the bound arguments and one operation ID.
 struct Driver<'a> {
+    lanes: ChartLanes,
     env: StepEnv<'a>,
     session: Session,
     host: HostState,
@@ -77,7 +79,14 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
+    fn snapshot_lanes(&mut self) -> Result<(), String> {
+        self.host.lane_copies = self.lanes.copies();
+        self.host.lane_state = Some(serde_json::to_value(&self.lanes).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
     fn save(&mut self, phase: Phase) -> Result<(), String> {
+        self.snapshot_lanes()?;
         self.flush_events()?;
         self.journal
             .commit(&self.session, &self.host, phase, self.store, &self.batch)?;
@@ -165,6 +174,7 @@ impl<'a> Driver<'a> {
             }
             for (id, job) in &self.running {
                 if !self.active(id) {
+                    self.lanes.cancel(id);
                     self.env.control.stop_step(job.index);
                 } else if self.held.is_some() && job.gate {
                     self.env.control.hold_step(job.index);
@@ -192,7 +202,7 @@ impl<'a> Driver<'a> {
                     {
                         break;
                     }
-                    if self.running.contains_key(&work.id) {
+                    if self.running.contains_key(&work.id) || !self.active(&work.id) {
                         continue;
                     }
                     let gate = work.gate_id().is_some();
@@ -253,12 +263,27 @@ impl<'a> Driver<'a> {
         let desc = self.session.execution.descriptor(&work.id)?.clone();
         let index = self.host.row(&work.id);
         let gate = work.gate_id().is_some();
+        if matches!(
+            desc.operation,
+            Operation::Merge | Operation::VerifyResolution | Operation::AwaitStops
+        ) {
+            return self.service(work, index);
+        }
         let mut env = self.env.fork(self.env.control.for_step(index));
+        if let Err(message) = self.lanes.prepare(&self.session.execution, &work, &mut env) {
+            self.env.control.end_step(index);
+            return self.apply(Event::Failed(
+                work.id,
+                json!({"message":self.env.redactor.redact(&message),"code":"workspace"}),
+            ));
+        }
         if let Some(hold) = self.check_access(&work, &env)? {
             self.env.control.end_step(index);
+            self.lanes.stopped(&work.id);
             self.held = Some(hold);
             return Ok(());
         }
+        self.snapshot_lanes()?;
         let destination = recovery::destination(env.request, &work)?;
         self.flush_events()?;
         let operation = self.journal.dispatch(
@@ -293,6 +318,62 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
+    fn service(&mut self, work: Work, index: usize) -> Result<(), String> {
+        if self.running.keys().any(|id| !self.active(id)) {
+            return Ok(());
+        }
+        self.flush_events()?;
+        self.snapshot_lanes()?;
+        let dest = recovery::destination(self.env.request, &work)?;
+        self.journal.dispatch(
+            &self.session,
+            &self.host,
+            &work.id,
+            dest,
+            self.store,
+            &self.batch,
+        )?;
+        self.batch.clear();
+        let result = self.lanes.service(&self.session.execution, &work);
+        self.lanes.merged_settings(&mut self.host.pending_settings);
+        match result {
+            Ok(Some(data)) => self.apply(Event::Completed(work.id, data)),
+            Ok(None) => {
+                self.journal.undispatched(&work.id);
+                if let Some(conflict) = self.lanes.conflict() {
+                    let mut hold = preflight_hold(
+                        &[],
+                        AgentStepRef {
+                            step_id: work.invoke_id.clone(),
+                            title: work.invoke_id.clone(),
+                            agent: StepAgent {
+                                provider: self.env.request.default_provider.clone(),
+                                model: None,
+                            },
+                        },
+                        AgentHold {
+                            needs_sign_in: false,
+                            cause: conflict.cause(),
+                        },
+                        controls::agents(self.env.request, &self.session)?,
+                    );
+                    hold.before = HeldStep {
+                        index,
+                        title: work.invoke_id,
+                        path: work.id.path,
+                    };
+                    hold.merge_conflict = Some(conflict.clone());
+                    self.held = Some(Box::new(hold));
+                }
+                self.save(Phase::Running)
+            }
+            Err(e) => self.apply(Event::Failed(
+                work.id,
+                json!({"message":self.env.redactor.redact(&e),"code":"workspace"}),
+            )),
+        }
+    }
+
     fn finish(&mut self, outcome: Outcome<'a>) -> Result<(), String> {
         let Outcome {
             work,
@@ -304,14 +385,29 @@ impl<'a> Driver<'a> {
             return Ok(());
         };
         self.env.control.end_step(job.index);
+        let lane_dir = env.lane.is_some().then(|| env.working_dir.clone());
         self.env.absorb(env);
+        self.lanes.set_redactor(&self.env.redactor);
         if !self.active(&work.id) || self.env.control.is_stopped() {
+            self.lanes.cancel(&work.id);
+            self.lanes.stopped(&work.id);
+            let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
+                step_index: job.index,
+                node_path: work.id.path.clone(),
+                planned: None,
+                status: RunStepStatus::Stopped,
+                output_preview: String::new(),
+            });
             return Ok(());
         }
         let result =
             result.map_err(|_| format!("Worker for {} terminated unexpectedly", work.src))?;
-        if let Some(change) = result.settings_change {
+        if let Some(mut change) = result.settings_change {
+            change.dir = lane_dir;
             self.host.pending_settings.push(change);
+        }
+        if result.outcome.is_err() {
+            self.lanes.stopped(&work.id);
         }
         let raw = match result.outcome {
             Err(RunnerError::Stopped) => {
@@ -329,7 +425,10 @@ impl<'a> Driver<'a> {
                 return self.save(Phase::Running);
             }
             Err(e) => Err(e.to_string()),
-            Ok(output) => completed(&work, &desc, output),
+            Ok(output) => completed(&work, &desc, output).and_then(|mut result| {
+                self.lanes.complete(&work.id, &mut result)?;
+                Ok(result)
+            }),
         };
         if self.env.control.is_paused() || self.held.is_some() {
             self.journal.undispatched(&work.id);
