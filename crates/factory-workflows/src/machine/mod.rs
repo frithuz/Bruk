@@ -163,8 +163,12 @@ impl Machine {
             input: Some(input),
             ..Default::default()
         };
-        let actor = Actor::start_with(self.definition.clone(), options)
-            .map_err(|e| self.budget.explain(&e.to_string()))?;
+        let (actor, failure) =
+            bindings::evaluate(|| Actor::start_with(self.definition.clone(), options));
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let actor = actor.map_err(|e| self.budget.explain(&e.to_string()))?;
         if let Some(error) = actor.error() {
             return Err(self
                 .budget
@@ -182,12 +186,19 @@ impl Machine {
         }
         let actor = Actor::restore(self.definition.clone(), &checkpoint.snapshot)
             .map_err(|e| format!("Invalid machine checkpoint: {e}"))?;
-        Run::new(
+        let mut run = Run::new(
             self,
             checkpoint.run_id.clone(),
             actor,
             Some(&checkpoint.outstanding),
-        )
+        )?;
+        if let Some(error) = &checkpoint.binding_error {
+            if run.status() == Status::Active {
+                return Err("Invalid terminal binding error".into());
+            }
+            run.diagnostic = Some(error.clone());
+        }
+        Ok(run)
     }
 }
 
@@ -197,6 +208,8 @@ pub struct Checkpoint {
     run_id: String,
     snapshot: Value,
     outstanding: Vec<WorkId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding_error: Option<Value>,
 }
 
 impl Checkpoint {
@@ -390,10 +403,16 @@ impl Run {
                 event
             }
         };
-        let step = self
-            .actor
-            .apply(&[input])
-            .map_err(|e| self.budget.explain(e.message()))?;
+        if self.status() == Status::Error {
+            return Err("The workflow has failed".into());
+        }
+        let (step, failure) = bindings::evaluate(|| self.actor.apply(&[input]));
+        if let Some(error) = failure {
+            self.stop()?;
+            self.diagnostic = Some(json!({"message":error}));
+            return Ok(Vec::new());
+        }
+        let step = step.map_err(|e| self.budget.explain(e.message()))?;
         self.refresh(step.work, None)?;
         Ok(step.emitted)
     }
@@ -414,7 +433,9 @@ impl Run {
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
-        self.actor.stop().map_err(|e| e.to_string())?;
+        bindings::evaluate(|| self.actor.stop())
+            .0
+            .map_err(|e| e.to_string())?;
         self.pending.clear();
         Ok(())
     }
@@ -423,11 +444,18 @@ impl Run {
         Checkpoint {
             run_id: self.run_id.clone(),
             snapshot: self.actor.persist(),
+            binding_error: self
+                .diagnostic
+                .clone()
+                .filter(|_| self.actor.status() != xmachines_runtime::Status::Error),
             outstanding: self.pending.iter().map(|job| job.id.clone()).collect(),
         }
     }
 
     pub fn status(&self) -> Status {
+        if self.diagnostic.is_some() {
+            return Status::Error;
+        }
         match self.actor.status() {
             xmachines_runtime::Status::Active => Status::Active,
             xmachines_runtime::Status::Done => Status::Done,

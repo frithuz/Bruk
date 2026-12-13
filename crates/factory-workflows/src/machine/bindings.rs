@@ -1,6 +1,7 @@
 //! The only host callbacks allowed inside a transition are pure computations.
 //! Named invocations become pending work even when their source is a composite.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -8,6 +9,24 @@ use serde_json::Value;
 use xmachines_runtime::{Registry, step::async_logic};
 
 use crate::NodePath;
+
+// In 8.0.1 the runtime allocates children before evaluating entry
+// actions and invocation inputs. Reporting an error to it at this point
+// makes it try to stop a child that has no snapshot yet, which panics.
+// Bindings are synchronous and pure. Complete initialization with an empty
+// object, then fail the enclosing turn before publishing any of its work.
+// Scope this to the calling thread and restore any enclosing computation.
+thread_local! {
+    static FAILURE: Cell<Option<String>> = const { Cell::new(None) };
+}
+
+pub(super) fn evaluate<T>(f: impl FnOnce() -> T) -> (T, Option<String>) {
+    FAILURE.with(|slot| {
+        let outer = slot.take();
+        let value = f();
+        (value, slot.replace(outer))
+    })
+}
 
 type Guard = Arc<dyn Fn(&Value, &Value, &Value) -> Result<bool, String> + Send + Sync>;
 type Delay = Arc<dyn Fn(&Value, &Value) -> Result<u64, String> + Send + Sync>;
@@ -102,8 +121,8 @@ impl Bindings {
             let f = Arc::clone(f);
             registry.expr(name, move |args| {
                 f(args.context, &args.event.to_json(), args.params).unwrap_or_else(|error| {
-                    args.fail(error);
-                    Value::Null
+                    FAILURE.with(|slot| slot.set(slot.take().or(Some(error))));
+                    Value::Object(Default::default())
                 })
             });
         }

@@ -244,3 +244,25 @@ fn malformed_multibyte_delays_are_diagnostics_and_literal_text_survives() {
     validate(&chart).unwrap();
     Machine::compile(&chart, &Bindings::default()).unwrap();
 }
+
+#[test]
+fn an_invalid_input_during_child_initialization_publishes_no_work() {
+    let mut bindings = Bindings::default();
+    bindings.invoke("worker").unwrap();
+    bindings.expr("invalid", |_, _, _| Err("Missing input".into()));
+    let machine=Machine::compile(&json!({
+        "initial":"start","states":{
+            "start":{"invoke":{"id":"first","src":"worker","onDone":{"target":"next"}}},
+            "next":{"invoke":{"id":"second","src":"worker","input":{"@code":"invalid","@lang":"rust"}}}
+        }
+    }),&bindings).unwrap();
+    let mut run = machine.start("test", json!({}), 0).unwrap();
+    let first = run.pending()[0].id.clone();
+    let emitted = run.apply(Event::Completed(first, json!({}))).unwrap();
+    assert!(emitted.is_empty());
+    for failed in [&run, &machine.restore(&run.checkpoint()).unwrap()] {
+        assert!(failed.pending().is_empty());
+        assert_eq!(failed.status(), Status::Error);
+        assert_eq!(failed.error().unwrap()["message"], "Missing input");
+    }
+}
