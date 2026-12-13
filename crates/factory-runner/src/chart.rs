@@ -15,6 +15,9 @@ use factory_workflows::{
 use serde_json::{Value, json};
 
 mod controls;
+pub use controls::agents;
+mod launch;
+pub use launch::{Launch, resume_info, spawn};
 mod dispatch;
 
 use dispatch::{completed, dispatch};
@@ -151,6 +154,9 @@ impl<'a> Driver<'a> {
         let mut tick = Instant::now();
         loop {
             self.flush_events()?;
+            if self.env.control.is_interrupted() {
+                return Ok(());
+            }
             if self.env.control.is_stopped() && self.session.execution.status() == Status::Active {
                 self.host.buffered.clear();
                 self.session.execution.stop()?;
@@ -225,6 +231,9 @@ impl<'a> Driver<'a> {
                 {
                     let emitted = self.session.apply(Event::Time(now))?;
                     self.observe(emitted);
+                    if !self.active(&outcome.work.id) {
+                        self.save(Phase::Running)?
+                    }
                 }
                 self.finish(outcome)?;
             }

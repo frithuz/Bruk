@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn agents(
+pub fn agents(
     request: &WorkflowRunRequest,
     session: &Session,
 ) -> Result<Vec<AgentStepRef>, String> {
@@ -14,6 +14,9 @@ pub(super) fn agents(
         input["name"] = input["id"].clone();
         // Dynamic inputs do not participate in provider selection.
         input["inputs"] = json!({});
+        if let Some(obj) = input.as_object_mut() {
+            obj.remove("lanes");
+        }
         let step = serde_json::from_value::<AgentTaskStepDef>(input).map_err(|e| e.to_string())?;
         let agent = agent_defaults(request)
             .agent_step(&step)

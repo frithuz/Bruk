@@ -6,7 +6,7 @@ pub(super) fn arguments<T: serde::de::DeserializeOwned>(
     work: &Work,
     title: &str,
 ) -> Result<T, RunnerError> {
-    let mut args = work.input.clone();
+    let mut args = work.dispatch_input();
     args["id"] = json!(work.invoke_id);
     args["name"] = json!(title);
     serde_json::from_value(args)

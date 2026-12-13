@@ -30,6 +30,8 @@ const RUNTIME: &str = "8.0.1";
 #[serde(deny_unknown_fields)]
 pub struct HostState {
     pub task: String,
+    pub inputs: BTreeMap<String, String>,
+    pub issue_key: Option<String>,
     pub work_key: Option<WorkKey>,
     pub input_keys: Vec<WorkKey>,
     pub checkout_retry: CheckoutRetrySettings,

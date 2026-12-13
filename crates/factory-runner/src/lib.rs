@@ -59,7 +59,7 @@ use factory_workflows::{
 
 #[cfg(test)]
 mod agent_module_tests;
-mod chart;
+pub mod chart;
 mod git;
 mod lanes;
 #[cfg(test)]
@@ -587,6 +587,7 @@ struct Gates {
 }
 
 struct ControlShared {
+    interrupted: AtomicBool,
     paused: AtomicBool,
     stopped: AtomicBool,
     cancel: CancellationToken,
@@ -685,6 +686,21 @@ impl Default for RunControlHandle {
 }
 
 impl RunControlHandle {
+    /// Application shutdown cancels workers without declaring an operator Stop.
+    pub fn interrupt(&self) {
+        if self
+            .shared
+            .stopped
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.shared.interrupted.store(true, Ordering::SeqCst);
+            self.stop();
+        }
+    }
+    pub fn is_interrupted(&self) -> bool {
+        self.shared.interrupted.load(Ordering::SeqCst)
+    }
     /// Suspend machine time and dispatch. Workers already started can finish.
     pub fn set_paused(&self, paused: bool) {
         self.shared.paused.store(paused, Ordering::SeqCst)
@@ -696,6 +712,7 @@ impl RunControlHandle {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(ControlShared {
+                interrupted: AtomicBool::new(false),
                 paused: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
                 cancel: CancellationToken::new(),

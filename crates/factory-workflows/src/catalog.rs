@@ -387,3 +387,74 @@ impl Catalog {
         Ok(path)
     }
 }
+
+impl crate::WorkflowDef {
+    /// Launch metadata for the picker, project settings and queue. Execution
+    /// always uses the separately frozen definition closure.
+    pub fn from_chart(doc: &Document, origin: DefinitionOrigin) -> Self {
+        let meta = doc.metadata();
+        Self {
+            id: doc.id().to_owned(),
+            origin,
+            name: if meta.name.is_empty() {
+                doc.id().to_owned()
+            } else {
+                meta.name.clone()
+            },
+            description: doc.authored()["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            draft: meta.draft,
+            inputs: meta
+                .inputs
+                .iter()
+                .map(|(name, p)| {
+                    (
+                        name.clone(),
+                        crate::definitions::InputParamDef {
+                            r#type: p.r#type.clone(),
+                            required: p.required,
+                            default: p.default.as_ref().map(|v| {
+                                v.as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| v.to_string())
+                            }),
+                            description:
+                                doc.authored()["meta"]["bruk"]["inputs"][name]["description"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                        },
+                    )
+                })
+                .collect(),
+            max_parallel_steps: meta.max_parallel_steps,
+            max_concurrent_subagents: meta.max_concurrent_subagents,
+            nodes: vec![],
+            has_triggers: false,
+        }
+    }
+
+    pub fn from_frozen(frozen: &crate::frozen::Frozen) -> Result<Self, String> {
+        frozen.validate()?;
+        let doc = frozen.workflow.document()?;
+        let (owner, _) = frozen
+            .workflow
+            .canonical_id
+            .split_once('/')
+            .ok_or("Missing workflow namespace")?;
+        let origin = match owner {
+            "builtin" => DefinitionOrigin::BuiltIn,
+            "project" => DefinitionOrigin::Project {
+                file_path: Default::default(),
+            },
+            name => DefinitionOrigin::Module {
+                name: name.into(),
+                file_path: Default::default(),
+                source: String::new(),
+            },
+        };
+        Ok(Self::from_chart(&doc, origin))
+    }
+}
