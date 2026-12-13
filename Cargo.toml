@@ -100,6 +100,7 @@ toml = "0.8.23"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1.8"
+xmachines-runtime = "=8.0.1"
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
 security-framework = "3"
 security-framework-sys = "2"
