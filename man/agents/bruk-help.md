@@ -156,3 +156,9 @@ Use `describe_intakes` with `{"project_id":1}` and `--app-data` to review Projec
 Issues & intake in evaluation order. The first eligible enabled match wins even if it has
 no assigned workflow. The server shows filter counts and automatic-start settings without
 sending filter values or checking a tracker.
+
+## Diagnosing workflow availability
+
+Enable both grants for the same project and call `diagnose_project` with `{"project_id":1}`.
+Review missing references, unavailable operations, disabled modules and incompatible intake
+inputs. A skipped check means Bruk lacked the necessary information. No changes are applied.

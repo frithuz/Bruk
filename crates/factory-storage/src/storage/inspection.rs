@@ -359,6 +359,29 @@ impl Routing {
 }
 
 impl Saved {
+    /// Check the database's path only for equality, never for opening.
+    pub fn for_checkout(
+        &self,
+        id: i64,
+        matches: impl FnOnce(&Path) -> bool,
+    ) -> Result<(Routing, Option<Vec<String>>), Unavailable> {
+        self.read(|conn| {
+            lookup(conn, id)?;
+            let path: String =
+                conn.query_row("SELECT root_path FROM projects WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+            if !matches(Path::new(&path)) {
+                return Err(Unavailable);
+            }
+            let routing = settings::<Routing>(conn, id)?.unwrap_or_default();
+            if routing.intakes.len() > 256 {
+                return Err(Unavailable);
+            }
+            Ok((routing, disabled(conn).ok().filter(|v| v.len() <= 512)))
+        })
+    }
+
     pub fn routing(&self, id: i64) -> Result<Routing, Unavailable> {
         self.read(|conn| {
             lookup(conn, id)?;

@@ -495,6 +495,30 @@ class Protocol(unittest.TestCase):
         self.assertEqual(result[3]["source"], "GitHub")
         c.rejects("describe_intakes", project_id=99)
 
+    def test_diagnose_project(self):
+        root, db = self.installation()
+        folder = root / ".agents/bruk/workflows"
+        folder.mkdir(parents=True)
+        db.executemany("INSERT INTO projects VALUES(?,?,?)", [(1, "A", str(root)), (2, "B", "/PRIVATE")])
+        db.commit()
+        c = self.connect(root, "--checkout", str(root), "--app-data")
+        def check():
+            return c.call("diagnose_project", project_id=1)["findings"]
+        self.assertEqual(check(), [])
+        c.rejects("diagnose_project", project_id=2)
+        rules = [dict(name="PRIVATE", source_id="gh", kind="pull_request", enabled=True,
+                      workflow_name=n, filters=[]) for n in ["fix-issue", "missing"]]
+        record = dict(sources=[], intakes=rules, archived=False, auto_start_matching_work=True)
+        db.execute("INSERT INTO project_settings VALUES(1,?)", [json.dumps(record)])
+        db.execute("INSERT INTO module_state VALUES('bruk.openrouter',0)")
+        db.commit()
+        for i, src in enumerate(["composite/missing", "module/bruk.openrouter/model_call"]):
+            (folder / f"{i}.yaml").write_text(f"id: flow{i}\ninitial: a\nstates:\n  a:\n    invoke: {{id: action, src: {src}}}")
+        result = check()
+        self.assertNotIn("PRIVATE", str(result))
+        for cause in ["Missing workflow", "cannot fill", "composite", "disabled module"]:
+            self.assertIn(cause, str(result))
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

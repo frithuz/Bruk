@@ -32,6 +32,9 @@ impl Help {
         crate::simulation::register(&mut help);
         crate::agents::register(&mut help);
         crate::config::register(&mut help);
+        if let (Some(saved), Some(root)) = (&saved, &checkout) {
+            crate::diagnosis::register(&mut help, saved.clone(), root.clone());
+        }
         if let Some(root) = checkout {
             crate::workflows::register(&mut help, root);
         }

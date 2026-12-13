@@ -2,6 +2,7 @@
 mod agents;
 mod checkout;
 mod config;
+mod diagnosis;
 mod docs;
 mod draft;
 mod examples;

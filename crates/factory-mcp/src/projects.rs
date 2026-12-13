@@ -50,8 +50,8 @@ fn list(saved: &Saved, a: List) -> Result<Value, &'static str> {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ProjectId {
-    project_id: i64,
+pub struct ProjectId {
+    pub project_id: i64,
 }
 
 fn describe(saved: &Saved, a: ProjectId) -> Result<Value, &'static str> {
