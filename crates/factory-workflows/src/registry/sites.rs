@@ -25,6 +25,24 @@ pub struct Site<'a> {
     pub value: &'a Value,
 }
 
+impl Site<'_> {
+    /// Use the authored state name in availability and hold messages.
+    pub(crate) fn title(&self, root: &Value) -> String {
+        let state = self
+            .state
+            .ids()
+            .iter()
+            .fold(root, |node, key| &node["states"][key]);
+        state["meta"]["bruk"]["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.state.id())
+            .or_else(|| self.value["id"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
 pub fn sites(root: &Value) -> Vec<Site<'_>> {
     let mut result = Vec::new();
     visit(&mut result, &NodePath::new(), "", root);

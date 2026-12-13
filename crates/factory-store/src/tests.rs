@@ -26,7 +26,7 @@ use factory_types::{
     AgentProviderId, AppearanceMode, ClaudeModelOption, Project, ProjectId, ProjectSandboxMode,
 };
 use factory_workflows::{
-    BrukCatalog, DefinitionOrigin, RunDetailTab, RunExecutionState, WorkflowDef, WorkflowNodeDef,
+    BrukCatalog, DefinitionOrigin, RunDetailTab, RunExecutionState, WorkflowDef,
     WorkflowRunViewData,
 };
 use nsh_core::element::{Runtime, create_root, effect};
@@ -152,12 +152,31 @@ fn issue_42(key: &factory_types::WorkKey) -> Option<factory_module_api::issues::
 /// its issue, or else its workflow. A required input without a default has to be given.
 #[test]
 fn a_run_gets_the_inputs_it_was_given_with_defaults_and_its_issue() {
-    let workflow = workflow_from(concat!(
-        "id: wf\nname: Ship it\n",
-        "inputs:\n  bug:\n    type: issue\n  target:\n    required: true\n",
-        "  mode:\n    required: true\n    default: fast\n  note: {}\n",
-        "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
-    ));
+    let workflow = workflow_from(
+        r#"id: wf
+meta:
+  bruk:
+    name: Ship it
+    inputs:
+      bug:
+        type: issue
+      target:
+        required: true
+      mode:
+        required: true
+        default: fast
+      note: {}
+initial: start
+states:
+  start:
+    invoke:
+      id: run
+      src: bruk.shell
+      input: {command: "true"}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
 
     let start = resolve_run_inputs(
         &workflow,
@@ -259,10 +278,25 @@ fn mkt_12(key: &factory_types::WorkKey) -> Option<factory_module_api::issues::Is
 /// issue by it, to the agent and in `<name>.key`. A run held for it goes on naming it so.
 #[test]
 fn a_run_for_an_issue_with_a_key_is_named_by_it() {
-    let workflow = workflow_from(concat!(
-        "id: wf\nname: Fix it\ninputs:\n  bug:\n    type: issue\n",
-        "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
-    ));
+    let workflow = workflow_from(
+        r#"id: wf
+meta:
+  bruk:
+    name: Fix it
+    inputs:
+      bug:
+        type: issue
+initial: start
+states:
+  start:
+    invoke:
+      id: run
+      src: bruk.shell
+      input: {command: "true"}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
     let start = resolve_run_inputs(
         &workflow,
         RunInputs::Issue(plan_issue(12), Default::default()),
@@ -342,11 +376,29 @@ fn runs_issue_pick_finds_issues_by_number_key_or_title() {
 /// waiting, saying why.
 #[test]
 fn intake_refuses_a_workflow_an_issue_cannot_run() {
-    let fix = workflow_from(concat!(
-        "id: wf\nname: Fix it\ninputs:\n  issue:\n    type: issue\n    required: true\n",
-        "  test_command:\n    required: true\n    default: cargo test\n",
-        "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
-    ));
+    let fix = workflow_from(
+        r#"id: wf
+meta:
+  bruk:
+    name: Fix it
+    inputs:
+      issue:
+        type: issue
+        required: true
+      test_command:
+        required: true
+        default: cargo test
+initial: start
+states:
+  start:
+    invoke:
+      id: run
+      src: bruk.shell
+      input: {command: "true"}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
     let start = resolve_run_inputs(
         &fix,
         RunInputs::Issue(github_issue(42), Default::default()),
@@ -356,10 +408,27 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
     assert_eq!(start.work_key, Some(github_issue(42)));
     assert!(start.inputs("GitHub Issues").contains_key("issue.body"));
 
-    let needs_more = workflow_from(concat!(
-        "id: wf\nname: Release\ninputs:\n  issue:\n    type: issue\n  version:\n    required: true\n",
-        "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
-    ));
+    let needs_more = workflow_from(
+        r#"id: wf
+meta:
+  bruk:
+    name: Release
+    inputs:
+      issue:
+        type: issue
+      version:
+        required: true
+initial: start
+states:
+  start:
+    invoke:
+      id: run
+      src: bruk.shell
+      input: {command: "true"}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
     let refused = resolve_run_inputs(
         &needs_more,
         RunInputs::Issue(github_issue(42), Default::default()),
@@ -372,10 +441,25 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
         "An issue can't run 'Release': its input 'version' is required and has no default. Intake only sends issues to a workflow with an input of type issue and no other required input without a default."
     );
 
-    let no_issue_input = workflow_from(concat!(
-        "id: wf\nname: Review\ninputs:\n  prompt:\n    required: true\n",
-        "steps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
-    ));
+    let no_issue_input = workflow_from(
+        r#"id: wf
+meta:
+  bruk:
+    name: Review
+    inputs:
+      prompt:
+        required: true
+initial: start
+states:
+  start:
+    invoke:
+      id: run
+      src: bruk.shell
+      input: {command: "true"}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
     let refused = resolve_run_inputs(
         &no_issue_input,
         RunInputs::Issue(github_issue(42), Default::default()),
@@ -393,7 +477,20 @@ fn intake_refuses_a_workflow_an_issue_cannot_run() {
 #[test]
 fn a_workflow_switched_off_or_a_new_draft_starts_no_run() {
     let mut workflow = workflow_from(
-        "id: wf\nname: Ship it\nsteps:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+        r#"id: wf
+meta:
+  bruk:
+    name: Ship it
+initial: start
+states:
+  start:
+    invoke:
+      id: run
+      src: bruk.shell
+      input: {command: "true"}
+      onDone: {target: done}
+  done: {type: final}
+"#,
     );
     let mut settings = factory_config::ProjectSettings::empty("web", "/tmp/web", "main");
     assert!(!workflow_switched_off(Some(&settings), &workflow));
@@ -415,23 +512,53 @@ fn a_workflow_switched_off_or_a_new_draft_starts_no_run() {
 }
 
 /// Writes the workflows the Workspace tests use into `root`'s `.agents/bruk/workflows`: Ship,
-/// which needs a note, Tag, which needs nothing, and a file without a name, which doesn't load.
+/// which needs a note, Tag, which needs nothing, and a file with an invalid initial state, which doesn't load.
 fn workspace_project(root: &Path) {
     let workflows_dir = root.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&workflows_dir).unwrap();
     std::fs::write(
         workflows_dir.join("ship.yaml"),
-        "id: ship\nname: Ship\ndescription: Ships it\ninputs:\n  note:\n    required: true\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: \"true\"\n",
+        r#"id: ship
+description: Ships it
+meta:
+  bruk:
+    name: Ship
+    inputs:
+      note:
+        required: true
+initial: start
+states:
+  start:
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: "true"}
+      onDone: {target: done}
+  done: {type: final}
+"#,
     )
     .unwrap();
     std::fs::write(
         workflows_dir.join("tag.yaml"),
-        "id: tag\nname: Tag\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: \"true\"\n",
+        r#"id: tag
+meta:
+  bruk:
+    name: Tag
+initial: start
+states:
+  start:
+    invoke:
+      id: tag
+      src: bruk.shell
+      input: {command: "true"}
+      onDone: {target: done}
+  done: {type: final}
+"#,
     )
     .unwrap();
     std::fs::write(
         workflows_dir.join("nameless.yaml"),
-        "id: nameless\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: \"true\"\n",
+        "id: nameless\ninitial: missing\nstates: [\n",
     )
     .unwrap();
 }
@@ -1414,31 +1541,19 @@ fn agent_check_stops_at_a_composite_that_uses_itself() {
     std::fs::create_dir_all(&composites).unwrap();
     std::fs::write(
         composites.join("again.yaml"),
-        "id: again\nname: Again\nsteps:\n  - kind: shell_command\n    id: touch\n    name: Touch\n    command: \"true\"\n  - kind: composite\n    id: recurse\n    name: Recurse\n    uses: again\n",
+        r#"id: again
+initial: recursive
+states:
+  recursive:
+    invoke: {id: recurse, src: composite/again}
+"#,
     )
     .unwrap();
     let catalog = BrukCatalog::load_for_project(temp.path());
     assert!(catalog.resolve_composite("again").is_some());
-    let workflow = WorkflowDef {
-        id: "loops".to_owned(),
-        name: "Loops".to_owned(),
-        description: String::new(),
-        draft: false,
-        inputs: BTreeMap::new(),
-        nodes: vec![WorkflowNodeDef::Composite(
-            factory_workflows::definitions::CompositeStepDef {
-                id: "outer".to_owned(),
-                name: "Outer".to_owned(),
-                uses: "again".to_owned(),
-                with: BTreeMap::new(),
-                on_failure: None,
-            },
-        )],
-        max_concurrent_subagents: None,
-        origin: Default::default(),
-        has_triggers: false,
-        max_parallel_steps: None,
-    };
+    let workflow = workflow_from(
+        "id: loops\ninitial: call\nstates: {call: {invoke: {id: outer, src: composite/again}}}",
+    );
     assert!(!workflow_requires_agent(&workflow, &catalog));
 }
 
@@ -2260,8 +2375,8 @@ fn a_chat_whose_agent_isnt_added_is_frozen_sends_nothing_and_starts_fresh_with_o
 
 /// A workflow is held back from new runs (BRUK-106) while a step a run of it will definitely reach
 /// can't run, with its agent as the step, its agent definition and the project's settings resolve
-/// it; one with no agent step never is, and nor is one whose only agent step is a loop's
-/// `on_failure:` step, which a run goes to only once the loop runs out of attempts (BRUK-169,
+/// it; one with no agent step never is, and nor is one whose only agent step is an
+/// `onError` handler, reached only when an operation fails (BRUK-169,
 /// BRUK-170). What it says names the step, what can't be reached and what lets it run,
 /// in the words a held run uses, and the work queue knows which of its waiting issues' workflows
 /// are held back.
@@ -2280,17 +2395,50 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
     std::fs::create_dir_all(&workflows_dir).unwrap();
     std::fs::write(
         workflows_dir.join("review.yaml"),
-        "id: review\nname: Review it\ninputs:\n  issue:\n    type: issue\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n  - kind: loop\n    id: fix\n    name: Fix\n    steps:\n      - kind: agent_task\n        id: plan\n        name: Plan\n",
+        r#"id: review
+meta: {bruk: {name: Review it, inputs: {issue: {type: issue}}}}
+initial: build
+states:
+  build:
+    invoke: {id: build, src: bruk.shell, input: {command: make}, onDone: {target: plan}}
+  plan:
+    meta: {bruk: {name: Plan}}
+    invoke: {id: plan, src: bruk.agent, input: {prompt: Plan}}
+"#,
     )
     .unwrap();
     std::fs::write(
         workflows_dir.join("build.yaml"),
-        "id: build\nname: Build only\ninputs:\n  issue:\n    type: issue\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n",
+        r#"id: build
+meta:
+  bruk:
+    name: Build only
+    inputs:
+      issue:
+        type: issue
+initial: start
+states:
+  start:
+    invoke:
+      id: build
+      src: bruk.shell
+      input: {command: make}
+      onDone: {target: done}
+  done: {type: final}
+"#,
     )
     .unwrap();
     std::fs::write(
         workflows_dir.join("rescue.yaml"),
-        "id: rescue\nname: Rescue it\nsteps:\n  - kind: loop\n    id: fix\n    name: Fix\n    steps:\n      - kind: shell_command\n        id: test\n        name: Test\n        command: make test\n    on_failure:\n      steps:\n        - kind: agent_task\n          id: rescue\n          name: Rescue\n",
+        r#"id: rescue
+meta: {bruk: {name: Rescue it}}
+initial: check
+states:
+  check:
+    invoke: {id: test, src: bruk.shell, input: {command: make test}, onError: {target: rescue}}
+  rescue:
+    invoke: {id: rescue, src: bruk.agent, input: {prompt: Fix}}
+"#,
     )
     .unwrap();
     let catalog = BrukCatalog::load_for_project(&root);
@@ -2468,19 +2616,23 @@ fn a_branch_only_step_whose_agent_cant_run_warns_without_holding_the_workflow_ba
     std::fs::write(
         workflows_dir.join("docs.yaml"),
         "id: docs
-name: Docs
-steps:
-  - { kind: shell_command, id: build, name: Build, command: make }
-  - kind: branch
-    id: route
-    name: Route
-    cases:
-      - id: changed
-        when:
-          - { step: build, field: stdout, operator: contains, expected: api }
-        steps:
-          - { kind: agent_task, id: docs, name: Write docs, provider: codex }
-  - { kind: shell_command, id: after, name: After, command: echo }
+meta: {bruk: {name: Docs}}
+initial: build
+states:
+  build:
+    invoke:
+      id: build
+      src: bruk.shell
+      input: {command: make}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.stdout == 'api'}}
+          target: docs
+        - target: after
+  docs:
+    meta: {bruk: {name: Write docs}}
+    invoke: {id: docs, src: bruk.agent, input: {provider: codex, prompt: Write docs}, onDone: {target: after}}
+  after:
+    invoke: {id: after, src: bruk.shell, input: {command: echo}}
 ",
     )
     .unwrap();
@@ -2833,10 +2985,9 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
                 description: String::new(),
                 draft: false,
                 inputs: BTreeMap::new(),
-                nodes: Vec::new(),
+                source: "id: fix-issue\nmeta: {bruk: {name: Fix issue}}\ninitial: done\nstates: {done: {type: final}}".into(),
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
-                has_triggers: false,
                 max_parallel_steps: None,
             },
             before_step: HeldStep {
@@ -2982,10 +3133,9 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
                 description: String::new(),
                 draft: false,
                 inputs: BTreeMap::new(),
-                nodes: Vec::new(),
+                source: "id: fix-issue\nmeta: {bruk: {name: Fix issue}}\ninitial: done\nstates: {done: {type: final}}".into(),
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
-                has_triggers: false,
                 max_parallel_steps: None,
             },
             before_step: HeldStep {
@@ -3123,10 +3273,9 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
                 description: String::new(),
                 draft: false,
                 inputs: BTreeMap::new(),
-                nodes: Vec::new(),
+                source: "id: fix-issue\nmeta: {bruk: {name: Fix issue}}\ninitial: done\nstates: {done: {type: final}}".into(),
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
-                has_triggers: false,
                 max_parallel_steps: None,
             },
             before_step: HeldStep {
@@ -3203,8 +3352,7 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
 fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
     use factory_types::AgentSettingsSnapshot;
     use factory_workflows::{
-        AgentStepRef, HeldRunRecord, HeldStep, RunPosition, RunResume, StepAgent,
-        StepSettingsChange,
+        AgentStepRef, HeldRunRecord, HeldStep, RunResume, StepAgent, StepSettingsChange,
     };
 
     let temp = TempDir::new().unwrap();
@@ -3264,10 +3412,9 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                 description: String::new(),
                 draft: false,
                 inputs: BTreeMap::new(),
-                nodes: Vec::new(),
+                source: "id: fix-issue\nmeta: {bruk: {name: Fix issue}}\ninitial: done\nstates: {done: {type: final}}".into(),
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
-                has_triggers: false,
                 max_parallel_steps: None,
             },
             before_step: HeldStep {
@@ -3289,19 +3436,6 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                 is_isolated_worktree: false,
                 diff_base_commit: None,
                 diff_base_snapshot: None,
-                positions: vec![RunPosition {
-                    node: factory_workflows::NodePath::new().child("review"),
-                    scopes: vec![Default::default()],
-                    loops: Vec::new(),
-                    failures: Vec::new(),
-                    step_index: None,
-                    last_output: String::new(),
-                    lane_end: None,
-                    copies: Vec::new(),
-                    conflict: None,
-                    resolving: Vec::new(),
-                    picking: Vec::new(),
-                }],
                 next_step_index: 1,
                 total_tokens: 120,
                 total_cost_micros: 30_000,
@@ -3503,10 +3637,9 @@ fn a_run_held_for_a_merge_conflict_offers_each_lanes_version_and_resume() {
                 description: String::new(),
                 draft: false,
                 inputs: BTreeMap::new(),
-                nodes: Vec::new(),
+                source: "id: fix-issue\nmeta: {bruk: {name: Fix issue}}\ninitial: done\nstates: {done: {type: final}}".into(),
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
-                has_triggers: false,
                 max_parallel_steps: None,
             },
             before_step: HeldStep {
@@ -4661,7 +4794,7 @@ fn the_active_runs_state_is_its_views_without_copying_it() {
 /// says why it can't (BRUK-250). A failed run without such a record offers nothing.
 #[test]
 fn a_run_that_failed_at_a_step_that_can_run_again_offers_retry_step_after_a_restart() {
-    use factory_workflows::{HeldRunRecord, HeldStep, RetryableStep, RunPosition, RunResume};
+    use factory_workflows::{HeldRunRecord, HeldStep, RetryableStep, RunResume};
 
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -4693,13 +4826,20 @@ fn a_run_that_failed_at_a_step_that_can_run_again_offers_retry_step_after_a_rest
             work_key: None,
             inputs: BTreeMap::new(),
             workflow: workflow_from(
-                "id: fix
-name: Fix
-steps:
-  - kind: comment_on_issue
-    id: report
-    name: Report
-    body: Done.\n",
+                r#"id: fix
+meta:
+  bruk:
+    name: Fix
+initial: start
+states:
+  start:
+    invoke:
+      id: report
+      src: bruk.comment
+      input: {body: Done.\n}
+      onDone: {target: done}
+  done: {type: final}
+"#,
             ),
             before_step: HeldStep {
                 index: 0,
@@ -4713,19 +4853,6 @@ steps:
                 is_isolated_worktree: true,
                 diff_base_commit: None,
                 diff_base_snapshot: None,
-                positions: vec![RunPosition {
-                    node: path,
-                    scopes: vec![Default::default()],
-                    loops: Vec::new(),
-                    failures: Vec::new(),
-                    step_index: Some(0),
-                    last_output: String::new(),
-                    lane_end: None,
-                    copies: Vec::new(),
-                    conflict: None,
-                    resolving: Vec::new(),
-                    picking: Vec::new(),
-                }],
                 next_step_index: 1,
                 total_tokens: 0,
                 total_cost_micros: 0,
@@ -4842,13 +4969,20 @@ fn held_before_plan() -> factory_workflows::HeldRunRecord {
         work_key: None,
         inputs: BTreeMap::new(),
         workflow: workflow_from(
-            "id: fix
-name: Fix
-steps:
-  - kind: shell_command
-    id: plan
-    name: Plan
-    command: \"true\"\n",
+            r#"id: fix
+meta:
+  bruk:
+    name: Fix
+initial: start
+states:
+  start:
+    invoke:
+      id: plan
+      src: bruk.shell
+      input: {command: "true"}
+      onDone: {target: done}
+  done: {type: final}
+"#,
         ),
         before_step: HeldStep {
             index: 0,
@@ -7021,7 +7155,7 @@ fn intake_waits_are_specific_to_both_workflow_and_work_kind() {
         (WorkKind::PullRequest, WorkKind::Issue),
     ] {
         std::fs::write(dir.join("build.yaml"), format!(
-            "id: build\nname: Build\ninputs:\n  target: {{type: {}}}\nsteps:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n", accepted.as_str()
+            "id: build\nmeta:\n  bruk:\n    name: Build\n    inputs:\n      target: {{type: {}}}\ninitial: build\nstates:\n  build:\n    invoke: {{id: build, src: bruk.shell, input: {{command: make}}}}\n", accepted.as_str()
         )).unwrap();
         state.workflows.catalogs.insert(
             "web".into(),

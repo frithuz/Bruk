@@ -17,6 +17,7 @@ mod tests;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedWork {
+    pub title: String,
     pub path: NodePath,
     pub src: String,
     /// Authored input. Agent, model and provider are literal fields. Other
@@ -41,6 +42,7 @@ impl Execution {
         for job in self.pending() {
             if !jobs.iter().any(|candidate| candidate.path == job.id.path) {
                 jobs.push(PlannedWork {
+                    title: job.invoke_id.clone(),
                     path: job.id.path.clone(),
                     src: job.src.clone(),
                     input: job.input.clone(),
@@ -229,6 +231,7 @@ fn required(
     {
         let id = site.value["id"].as_str().ok_or("Missing invocation ID")?;
         invocations[ids[&site.state]].push(PlannedWork {
+            title: site.title(doc.machine()),
             path: site.state.child(id),
             src: site.value["src"]
                 .as_str()

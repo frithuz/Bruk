@@ -70,12 +70,12 @@ impl StepAgentDefaults<'_> {
     }
 }
 
-fn agent(id: &str, mut input: serde_json::Value) -> Option<AgentTaskStepDef> {
+fn agent(id: &str, title: &str, mut input: serde_json::Value) -> Option<AgentTaskStepDef> {
     let map = input.as_object_mut()?;
     map.remove("lanes");
     map.insert("inputs".into(), serde_json::json!({}));
     map.insert("id".into(), id.into());
-    map.insert("name".into(), id.into());
+    map.insert("name".into(), title.into());
     serde_json::from_value(input).ok()
 }
 
@@ -98,6 +98,7 @@ pub fn visit_agent_steps(
             if src == "bruk.agent" {
                 if let Some(step) = agent(
                     site.value["id"].as_str().unwrap_or_default(),
+                    &site.title(doc.machine()),
                     site.value["input"].clone(),
                 ) {
                     visit(&step);
@@ -134,7 +135,7 @@ pub fn definite_agent_steps_from_start(
         .unwrap_or_default()
         .into_iter()
         .filter(|w| w.src == "bruk.agent")
-        .filter_map(|w| agent(w.path.id()?, w.input))
+        .filter_map(|w| agent(w.path.id()?, &w.title, w.input))
         .filter_map(|step| defaults.agent_step(&step))
         .collect()
 }

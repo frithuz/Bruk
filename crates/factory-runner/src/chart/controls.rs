@@ -11,7 +11,7 @@ pub fn agents(
         }
         let mut input = job.input;
         input["id"] = json!(job.path.id().unwrap_or_default());
-        input["name"] = input["id"].clone();
+        input["name"] = json!(job.title);
         // Dynamic inputs do not participate in provider selection.
         input["inputs"] = json!({});
         if let Some(obj) = input.as_object_mut() {
