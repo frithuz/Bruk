@@ -39,6 +39,34 @@ pub(crate) fn shell_lease(
     lease(&root.join(format!(".shell-{attempt}.lock")))
 }
 
+#[cfg(unix)]
+fn check_shells(root: &std::path::Path) -> Result<(), String> {
+    let error = "Cannot inspect the original shell workers";
+    for item in std::fs::read_dir(root).map_err(|_| error)? {
+        let entry = item.map_err(|_| error)?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".shell-") && name.ends_with(".lock") {
+            if !entry.file_type().map_err(|_| error)?.is_file() {
+                return Err(error.into());
+            }
+            let file = std::fs::File::open(entry.path()).map_err(|_| error)?;
+            file.try_lock().map_err(|_|"An earlier shell process is still running. Wait for it to exit before recovering this run.")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn a_shell_no_longer_pending_still_blocks_recovery_until_it_exits() {
+    let root = tempfile::tempdir().unwrap();
+    let held = lease(&root.path().join(".shell-canceled.lock")).unwrap();
+    assert!(check_shells(root.path()).is_err());
+    drop(held);
+    check_shells(root.path()).unwrap();
+}
+
 pub fn destination(request: &WorkflowRunRequest, work: &Work) -> Result<Destination, String> {
     let project = request.project_id.to_string();
     let repository = request.project_root.to_string_lossy();
@@ -133,15 +161,10 @@ impl RecoveryAccess for Providers<'_> {
         // The running host holds this from launch through worker shutdown.
         // A shell can outlive the host and inherits its own attempt lock.
         let _worker = worker_lease(request)?;
+        // Check the entire run. A canceled sibling may already have been
+        // removed from the snapshot when its process was asked to exit.
         #[cfg(unix)]
-        for work in session
-            .execution
-            .pending()
-            .iter()
-            .filter(|w| w.src == "bruk.shell")
-        {
-            drop(shell_lease(request, work)?);
-        }
+        check_shells(&root)?;
         let expected = if host.is_isolated_worktree {
             root.join(RUN_WORKTREE_DIR)
         } else {
