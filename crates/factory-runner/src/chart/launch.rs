@@ -103,7 +103,7 @@ fn execute(
     control: RunControlHandle,
     live: &mpsc::Sender<RunnerEvent>,
 ) -> Result<(), String> {
-    let _lease = crate::recovery::worker_lease(&request)?;
+    let lease = crate::recovery::worker_lease(&request)?;
     let Launch {
         frozen,
         registry,
@@ -348,11 +348,11 @@ fn execute(
     if d.env.control.is_interrupted() {
         return Ok(());
     }
-    d.terminal(failure)
+    d.terminal(failure, lease)
 }
 
 impl Driver<'_> {
-    fn terminal(&mut self, mut error: Option<String>) -> Result<(), String> {
+    fn terminal(&mut self, mut error: Option<String>, lease: std::fs::File) -> Result<(), String> {
         self.flush_events()?;
         self.snapshot_lanes()?;
         let started = error.is_none() && !self.host.working_dir.as_os_str().is_empty();
@@ -446,6 +446,9 @@ impl Driver<'_> {
         {
             self.lanes.cleanup();
         }
+        // A listener can resume a hold as soon as it receives RunFinished.
+        // Finish both persistence and cleanup before releasing the lease.
+        drop(lease);
         let _ = self.live.send(end);
         Ok(())
     }
