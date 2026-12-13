@@ -26,6 +26,8 @@
 //!   dynamic references or host calls.
 
 mod parser;
+#[cfg(test)]
+mod tests;
 
 use serde_json::Value;
 
