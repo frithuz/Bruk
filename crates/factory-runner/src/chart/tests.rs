@@ -302,3 +302,118 @@ states:
         );
     }
 }
+
+fn launch_for(dir: &Path, yaml: &str, store: &Arc<Memory>) -> (WorkflowRunRequest, Launch) {
+    let registry = Registry::default();
+    let catalog = Catalog::load(
+        None,
+        &DefinitionBundle::new().with_workflow("test", yaml),
+        &[],
+        registry.clone(),
+    );
+    let frozen = catalog.freeze("test").unwrap();
+    let mut request = crate::tests::tool_only_request(dir, vec![], dir.join("rt"));
+    request.use_isolated_worktrees = false;
+    request.workflow = WorkflowDef::from_frozen(&frozen).unwrap();
+    let launch = Launch {
+        frozen,
+        registry,
+        journal: None,
+        store: store.clone(),
+        task: "original".into(),
+        input_keys: vec![],
+    };
+    (request, launch)
+}
+
+fn launch_events(request: WorkflowRunRequest, launch: Launch) -> Vec<RunnerEvent> {
+    let (control, rx) = spawn(request, launch);
+    let mut events = vec![];
+    loop {
+        let event = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = &event {
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+        let end = matches!(event, RunnerEvent::RunFinished { .. });
+        events.push(event);
+        if end {
+            return events;
+        }
+    }
+}
+
+#[test]
+fn resume_reopens_original_gate_and_cannot_apply_a_later_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Memory::default());
+    let yaml = r#"
+id: test
+initial: gate
+states:
+  gate:
+    invoke:
+      id: approve
+      src: bruk.gate
+      onDone: {target: run}
+  run:
+    invoke:
+      id: record
+      src: bruk.shell
+      input: {command: 'echo original >> record'}
+      onDone: {target: done}
+  done: {type: final}
+"#;
+    let (req, launch) = launch_for(dir.path(), yaml, &store);
+    let (control, rx) = spawn(req, launch);
+    let gate_id = loop {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } =
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        {
+            break gate_id;
+        }
+    };
+    control.interrupt();
+    let _: Vec<_> = rx.into_iter().collect();
+    let journal = store.0.lock().unwrap().last().unwrap().clone();
+    let checkpoint = journal.checkpoint();
+    assert!(!dir.path().join("record").exists());
+    let session = checkpoint.restore(&Registry::default()).unwrap();
+    let mut host = checkpoint.host().clone();
+    let work = session.execution.pending()[0].clone();
+    assert_eq!(gate_id, work.gate_id().unwrap());
+    host.gate_answers
+        .insert(gate_id, GateAnswer::Approve { note: None });
+    let mut held = journal.clone();
+    held.undispatched(&work.id);
+    held.commit(&session, &host, Phase::Held, store.as_ref(), &[])
+        .unwrap();
+    let (mut req, mut launch) = launch_for(dir.path(), &yaml.replace("original", "edited"), &store);
+    req.resume = Some(resume_info(&host));
+    launch.frozen = checkpoint.frozen().clone();
+    launch.journal = Some(held);
+    let events = launch_events(req, launch);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RunnerEvent::ApprovalRequested { .. }))
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(RunnerEvent::RunFinished {
+                status: RunExecutionState::Succeeded,
+                ..
+            })
+        ),
+        "{:?}",
+        events.last()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("record")).unwrap(),
+        "original\n"
+    );
+    let guard = store.0.lock().unwrap();
+    let last = guard.last().unwrap();
+    assert_eq!(last.phase(), Phase::Completed);
+    assert_eq!(last.checkpoint().host().rows.len(), 2);
+}

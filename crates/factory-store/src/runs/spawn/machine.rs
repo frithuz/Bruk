@@ -1,0 +1,171 @@
+//! Reconstruct live dependencies around a frozen definition. The journal
+//! revision is checked again by the database when dispatch is claimed.
+use super::*;
+use factory_runner::chart::Launch;
+use factory_workflows::{
+    journal::{Journal, Phase},
+    registry::Registry,
+};
+
+pub(crate) fn recovery_request(
+    project_name: &str,
+    number: u32,
+    journal: &Journal,
+) -> Result<(WorkflowRunRequest, Registry), String> {
+    journal.verify()?;
+    let host = journal.checkpoint().host();
+    let frozen = journal.checkpoint().frozen();
+    let registry = crate::host::chart_registry(&crate::host::module_host_slot())?;
+    frozen.registry(&registry)?;
+    let workflow = WorkflowDef::from_frozen(frozen)?;
+    let mut start = RunStart::again(
+        host.inputs.clone(),
+        host.work_key.clone(),
+        host.pull_request.clone(),
+        host.issue_key.clone(),
+        &host.task,
+    );
+    start.checkout_retry = host.checkout_retry;
+    start.input_keys = host.input_keys.clone();
+    let mut request = core()
+        .with_untracked(|core| {
+            project_settings().with_untracked(|state| {
+                secrets().with_untracked(|secrets| {
+                    let project = core
+                        .factory
+                        .projects()
+                        .iter()
+                        .find(|p| p.name == project_name)?;
+                    let catalog = crate::host::load_catalog(&project.root_path);
+                    Some(run_request(
+                        core,
+                        state,
+                        secrets,
+                        project,
+                        catalog,
+                        workflow,
+                        &start,
+                        journal.run_id().into(),
+                        number,
+                    ))
+                })
+            })
+        })
+        .ok_or("The original project is unavailable")?;
+    request.resume = (!host.working_dir.as_os_str().is_empty())
+        .then(|| factory_runner::chart::resume_info(host));
+    Ok((request, registry))
+}
+
+pub(crate) fn resume_recovered(
+    project_name: &str,
+    number: u32,
+    journal: Journal,
+) -> Result<(), String> {
+    if journal.phase() != Phase::Running || !journal.issued().is_empty() {
+        return Err("Resolve all uncertain operations before continuing".into());
+    }
+    let (request, _) = recovery_request(project_name, number, &journal)?;
+    let db = core()
+        .with_untracked(|c| c.db.clone())
+        .ok_or("Run storage is unavailable")?;
+    let id = journal.run_id();
+    let (saved, events) = {
+        let db = db.lock().map_err(|e| e.to_string())?;
+        let saved = db
+            .get_workflow_run_by_id(id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Missing run")?;
+        if saved.project_id != request.project_id || saved.run_number != number {
+            return Err("Run does not belong to this project".into());
+        }
+        let events = db
+            .list_run_events(id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|e| RunnerEvent::from_history_json(&e.event_json).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        (saved, events)
+    };
+    let view =
+        factory_runner::run_view_from_history(project_name, &saved.workflow_name, number, &events);
+    let host = journal.checkpoint().host();
+    let launch = RunLaunch {
+        input_keys: host.input_keys.clone(),
+        request,
+        from_queue: false,
+        task: host.task.clone(),
+        started_at: saved.started_at,
+        db: Some(db),
+        view: Some(view),
+    };
+    let config = prepare(&launch, Some(journal))?;
+    start_machine(launch, true, config);
+    Ok(())
+}
+
+pub(super) fn prepare(launch: &RunLaunch, saved: Option<Journal>) -> Result<Launch, String> {
+    let req = &launch.request;
+    let db = launch.db.clone().ok_or("Run storage is unavailable")?;
+    let registry = crate::host::chart_registry(&crate::host::module_host_slot())?;
+    let mut store = factory_storage::JournalStore::new(db, req.project_id);
+    let frozen = if let Some(journal) = &saved {
+        journal.verify()?;
+        if journal.run_id() != req.run_id || !journal.issued().is_empty() {
+            return Err("This run requires manual recovery".into());
+        }
+        let point = journal.checkpoint();
+        point.restore(&registry)?;
+        let host = point.host();
+        if !host.working_dir.as_os_str().is_empty() && !host.working_dir.is_dir()
+            || host
+                .lane_copies
+                .iter()
+                .any(|c| !c.dir.is_dir() || c.dir.is_symlink())
+        {
+            return Err("The saved workflow workspace is missing".into());
+        }
+        point.frozen().clone()
+    } else {
+        let slot = crate::host::module_host_slot();
+        let catalog = factory_workflows::catalog::Catalog::load(
+            Some(&req.project_root),
+            &factory_workflows::catalog::builtins(),
+            &crate::host::module_definitions_in(&slot),
+            registry.clone(),
+        );
+        let frozen = catalog.freeze(&req.workflow.canonical_id())?;
+        store = store.with_initial(PersistedWorkflowRun {
+            id: req.run_id.clone(),
+            project_id: req.project_id,
+            project_name: req.project_name.clone(),
+            workflow_id: req.workflow.id.clone(),
+            workflow_name: req.workflow.name.clone(),
+            run_number: req.run_number,
+            status: RunExecutionState::Running,
+            provider: req.default_provider.label(),
+            work_key: req.work_key.clone(),
+            branch_name: String::new(),
+            total_tokens: 0,
+            total_cost_micros: 0,
+            duration_ms: 0,
+            summary: String::new(),
+            view: WorkflowRunViewData::starting(
+                &req.project_name,
+                &req.workflow.name,
+                req.run_number,
+            ),
+            started_at: launch.started_at,
+            finished_at: None,
+        });
+        frozen
+    };
+    Ok(Launch {
+        frozen,
+        registry,
+        journal: saved,
+        store: Arc::new(store),
+        task: launch.task.clone(),
+        input_keys: launch.input_keys.clone(),
+    })
+}

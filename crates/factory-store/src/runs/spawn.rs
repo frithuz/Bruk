@@ -1,5 +1,8 @@
 //! Starting a workflow run on the runner and applying what it reports back as it goes.
 
+mod machine;
+pub(crate) use machine::{recovery_request, resume_recovered};
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -824,6 +827,21 @@ impl RunLaunch {
 /// Starts `launch`'s run on the runner and applies what it reports back as it goes. Only a run
 /// someone started to watch (`open_run_view`) opens the run view on itself.
 fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
+    start(launch, open_run_view, None)
+}
+
+fn start_machine(
+    launch: RunLaunch,
+    open_run_view: bool,
+    config: factory_runner::chart::Launch,
+) -> (String, u32) {
+    start(launch, open_run_view, Some(config))
+}
+fn start(
+    launch: RunLaunch,
+    open_run_view: bool,
+    config: Option<factory_runner::chart::Launch>,
+) -> (String, u32) {
     let record = launch.active_record();
     let RunLaunch {
         input_keys,
@@ -862,7 +880,10 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     // has gone: busy, or parked while it waits on something outside the app.
     let name = run_name(run_number, &wf_name);
     let work = Arc::new(RunWork::start(name.clone()));
-    let (control, rx) = spawn_workflow_run(request);
+    let (control, rx) = match config {
+        Some(machine) => factory_runner::chart::spawn(request, machine),
+        None => spawn_workflow_run(request),
+    };
     if let Ok(mut reg) = runner_registry().lock() {
         reg.register(
             run_id.clone(),
