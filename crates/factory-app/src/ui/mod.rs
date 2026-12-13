@@ -1800,6 +1800,7 @@ fn run_footer_summary() -> impl IntoElement {
             | RunExecutionState::NeedsSignIn
             | RunExecutionState::TimedOut
             | RunExecutionState::SettingsChanged
+            | RunExecutionState::Interrupted
             | RunExecutionState::MergeConflict => palette::review_amber(),
             RunExecutionState::Failed | RunExecutionState::Stopped => palette::destructive_text(),
         };

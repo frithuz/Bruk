@@ -1878,6 +1878,7 @@ fn recent_run_row(workflow_name: &str, run: &WorkflowRecentRun) -> impl IntoElem
         | RecentRunStatus::NeedsSignIn
         | RecentRunStatus::TimedOut
         | RecentRunStatus::SettingsChanged
+        | RecentRunStatus::Interrupted
         | RecentRunStatus::MergeConflict => palette::pill_warning_text(),
     };
 

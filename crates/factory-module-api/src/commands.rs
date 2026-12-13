@@ -341,6 +341,8 @@ impl View {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RunState {
+    /// Awaiting explicit operator recovery.
+    Interrupted,
     Running,
     Paused,
     /// Waiting for someone to approve a step.
@@ -367,7 +369,8 @@ pub enum RunState {
 }
 
 impl RunState {
-    pub const ALL: [RunState; 11] = [
+    pub const ALL: [RunState; 12] = [
+        RunState::Interrupted,
         RunState::Running,
         RunState::Paused,
         RunState::NeedsApproval,
@@ -384,6 +387,7 @@ impl RunState {
     /// The state's name in a [`When`] (`"needs_approval"`).
     pub fn as_str(self) -> &'static str {
         match self {
+            RunState::Interrupted => "interrupted",
             RunState::Running => "running",
             RunState::Paused => "paused",
             RunState::NeedsApproval => "needs_approval",

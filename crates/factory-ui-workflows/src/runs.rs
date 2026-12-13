@@ -29,6 +29,7 @@ pub fn run_status_color(state: RunExecutionState) -> AdaptiveColor {
         | RunExecutionState::NeedsSignIn
         | RunExecutionState::TimedOut
         | RunExecutionState::SettingsChanged
+        | RunExecutionState::Interrupted
         | RunExecutionState::MergeConflict => palette::pill_warning_text(),
     }
 }

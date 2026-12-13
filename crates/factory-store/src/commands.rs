@@ -234,6 +234,7 @@ pub fn command_context() -> CommandContext {
             RunExecutionState::NeedsSignIn => RunState::NeedsSignIn,
             RunExecutionState::TimedOut => RunState::TimedOut,
             RunExecutionState::SettingsChanged => RunState::SettingsChanged,
+            RunExecutionState::Interrupted => RunState::Interrupted,
             RunExecutionState::MergeConflict => RunState::MergeConflict,
         });
     }

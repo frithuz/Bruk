@@ -48,7 +48,8 @@ impl RunHold {
             RunExecutionState::TimedOut => Some(Self::TimedOut),
             RunExecutionState::SettingsChanged => Some(Self::SettingsChanged),
             RunExecutionState::MergeConflict => Some(Self::MergeConflict),
-            RunExecutionState::Running
+            RunExecutionState::Interrupted
+            | RunExecutionState::Running
             | RunExecutionState::Paused
             | RunExecutionState::NeedsApproval
             | RunExecutionState::Succeeded
@@ -61,6 +62,10 @@ impl RunHold {
 /// What happened to a run, as far as its status goes: what [`RunExecutionState::after`] takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatusEvent {
+    /// The worker exited without committing a terminal outcome.
+    Interrupted,
+    /// The operator confirmed recovery after verification.
+    Recovered,
     /// Its runner started it at its first step.
     Started,
     /// It goes on from where it was held: Resume or Retry Step, then its runner.
@@ -134,6 +139,8 @@ impl RunExecutionState {
         let live = matches!(self, State::Running | State::Paused | State::NeedsApproval);
         let going = matches!(self, State::Running | State::Paused);
         let next = match event {
+            Event::Interrupted if live || self == State::Interrupted => Some(State::Interrupted),
+            Event::Recovered if self == State::Interrupted => Some(State::Running),
             Event::Started if going || self == State::Stopped || self.is_held() => {
                 Some(State::Running)
             }
@@ -195,7 +202,7 @@ mod tests {
     use RunStatusEvent as E;
 
     /// Every state, in the order of the columns of [`expected`].
-    const STATES: [S; 11] = [
+    const STATES: [S; 12] = [
         S::Running,
         S::Paused,
         S::NeedsApproval,
@@ -207,6 +214,7 @@ mod tests {
         S::TimedOut,
         S::SettingsChanged,
         S::MergeConflict,
+        S::Interrupted,
     ];
 
     /// Where `state` is in [`STATES`]. A state added to [`RunExecutionState`] doesn't build until
@@ -224,9 +232,11 @@ mod tests {
             S::TimedOut => 8,
             S::SettingsChanged => 9,
             S::MergeConflict => 10,
+            S::Interrupted => 11,
         }
     }
 
+    const I: Option<S> = Some(S::Interrupted);
     const R: Option<S> = Some(S::Running);
     const P: Option<S> = Some(S::Paused);
     const A: Option<S> = Some(S::NeedsApproval);
@@ -244,30 +254,34 @@ mod tests {
     /// What each event does to a run in each state, in the order of [`STATES`]: the state it goes
     /// to, or [`NO`] when it's refused. An event added to [`RunStatusEvent`] doesn't build until
     /// it has a row.
-    fn expected(event: E) -> [Option<S>; 11] {
+    fn expected(event: E) -> [Option<S>; 12] {
         match event {
-            // Running, Paused, NeedsApproval, Succeeded, Failed, Stopped, then the five held.
-            E::Started => [R, R, NO, NO, NO, R, R, R, R, R, R],
-            E::Resumed => [R, R, NO, NO, NO, NO, R, R, R, R, R],
-            E::Retried => [R, R, NO, NO, R, NO, NO, NO, NO, NO, NO],
-            E::StepStarted => [R, R, R, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::Paused => [P, P, NO, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::Unpaused => [R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::ApprovalRequested => [A, A, A, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::Approved => [OK, OK, OK, NO, NO, NO, NO, NO, NO, NO, NO],
-            E::Held(RunHold::Frozen) => [FZ, FZ, FZ, NO, NO, FZ, FZ, FZ, FZ, FZ, FZ],
-            E::Held(RunHold::NeedsSignIn) => [SI, SI, SI, NO, NO, SI, SI, SI, SI, SI, SI],
-            E::Held(RunHold::TimedOut) => [TO, TO, TO, NO, NO, TO, TO, TO, TO, TO, TO],
-            E::Held(RunHold::SettingsChanged) => [SC, SC, SC, NO, NO, SC, SC, SC, SC, SC, SC],
-            E::Held(RunHold::MergeConflict) => [MC, MC, MC, NO, NO, MC, MC, MC, MC, MC, MC],
-            E::Succeeded => [OK, OK, OK, NO, NO, OK, NO, NO, NO, NO, NO],
-            E::Failed => [F, F, F, NO, NO, F, NO, NO, NO, NO, NO],
-            E::Stopped => [X, X, X, NO, NO, X, X, X, X, X, X],
+            // Running, paused, approval, terminal states, holds, interrupted.
+            E::Interrupted => [I, I, I, NO, NO, NO, NO, NO, NO, NO, NO, I],
+            E::Recovered => [NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, R],
+            E::Started => [R, R, NO, NO, NO, R, R, R, R, R, R, NO],
+            E::Resumed => [R, R, NO, NO, NO, NO, R, R, R, R, R, NO],
+            E::Retried => [R, R, NO, NO, R, NO, NO, NO, NO, NO, NO, NO],
+            E::StepStarted => [R, R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Paused => [P, P, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Unpaused => [R, R, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::ApprovalRequested => [A, A, A, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Approved => [OK, OK, OK, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+            E::Held(RunHold::Frozen) => [FZ, FZ, FZ, NO, NO, FZ, FZ, FZ, FZ, FZ, FZ, NO],
+            E::Held(RunHold::NeedsSignIn) => [SI, SI, SI, NO, NO, SI, SI, SI, SI, SI, SI, NO],
+            E::Held(RunHold::TimedOut) => [TO, TO, TO, NO, NO, TO, TO, TO, TO, TO, TO, NO],
+            E::Held(RunHold::SettingsChanged) => [SC, SC, SC, NO, NO, SC, SC, SC, SC, SC, SC, NO],
+            E::Held(RunHold::MergeConflict) => [MC, MC, MC, NO, NO, MC, MC, MC, MC, MC, MC, NO],
+            E::Succeeded => [OK, OK, OK, NO, NO, OK, NO, NO, NO, NO, NO, NO],
+            E::Failed => [F, F, F, NO, NO, F, NO, NO, NO, NO, NO, NO],
+            E::Stopped => [X, X, X, NO, NO, X, X, X, X, X, X, X],
         }
     }
 
     /// Every event, each hold included.
-    const EVENTS: [E; 16] = [
+    const EVENTS: [E; 18] = [
+        E::Interrupted,
+        E::Recovered,
         E::Started,
         E::Resumed,
         E::Retried,

@@ -50,6 +50,7 @@ pub(crate) fn run_worktree_goes(
         | RunExecutionState::NeedsSignIn
         | RunExecutionState::TimedOut
         | RunExecutionState::SettingsChanged
+        | RunExecutionState::Interrupted
         | RunExecutionState::MergeConflict => false,
     }
 }

@@ -39,6 +39,8 @@ impl RunDetailTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunExecutionState {
+    /// No worker remains. Only explicit recovery or Stop may move this run.
+    Interrupted,
     Running,
     Paused,
     NeedsApproval,
@@ -89,6 +91,7 @@ impl RunExecutionState {
     /// The state's name, as the run view, its history and the sidebar say it.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Interrupted => "Interrupted",
             Self::Running => "Running",
             Self::Paused => "Paused",
             Self::NeedsApproval => "Needs approval",
@@ -1299,6 +1302,7 @@ impl WorkflowRunViewData {
             RunExecutionState::SettingsChanged => {
                 format!("Agent settings changed · before step {step_num} of {total}")
             }
+            RunExecutionState::Interrupted => "Interrupted · awaiting recovery".to_owned(),
             RunExecutionState::MergeConflict => {
                 format!("Merge conflict · step {step_num} of {total}")
             }
@@ -1314,6 +1318,9 @@ impl WorkflowRunViewData {
             .map(|s| format!(" · {s}"))
             .unwrap_or_default();
         match self.execution_state {
+            RunExecutionState::Interrupted => {
+                "Review the last saved work before continuing".to_owned()
+            }
             RunExecutionState::Running => format!(
                 "{} running in worktree {} on {}{}",
                 self.active_provider_name, self.worktree_name, self.branch_name, suffix
