@@ -6413,6 +6413,174 @@ fn issue_list_json_with_bodies(repo: &str, issues: &[(u32, &str)]) -> String {
     serde_json::to_string(&items).unwrap()
 }
 
+/// A first sync enables checks on later launches. The same issue stays open
+/// after its first run, then GitHub closes it and each new listing can run it
+/// again until the operator stops it.
+#[cfg(unix)]
+#[test]
+fn single_source_runs_unattended_and_repeats_completed_work_until_stopped() {
+    use factory_core::{ProjectDatabase, RunExecutionState};
+    use factory_github::{QueueRunOutcome, WorkQueueStage};
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind};
+    use std::fs;
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let path = root.join("factory.db");
+    let repo = root.join("audit");
+    let workflows = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&workflows).unwrap();
+    fs::write(
+        workflows.join("audit.yaml"),
+        r#"id: audit
+name: Audit
+inputs:
+  issue: {type: issue, required: true}
+steps:
+  - kind: shell_command
+    id: check
+    name: Check issue
+    env:
+      NUMBER: "{{ inputs.issue.number }}"
+    command: check-issue "$NUMBER"
+"#,
+    )
+    .unwrap();
+    let _ = local_origin(&repo);
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    write_fake_cli(
+        &bin,
+        "check-issue",
+        r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+echo "$1" >> checked
+if test -p hold; then read line < hold; fi
+"#,
+    );
+    write_fake_cli(
+        &bin,
+        "gh",
+        r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+case "$*" in
+  api*repos/acme/audit/issues*state=closed*) echo listed >> syncs; cat closed ;;
+  api*repos/acme/audit/issues*) cat open ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    fs::write(root.join("open"), issue_list_json("audit", &[12])).unwrap();
+    // Closed before the intake existed, #11 must never run.
+    let mut closed: serde_json::Value =
+        serde_json::from_str(&issue_list_json("audit", &[11])).unwrap();
+    closed[0]["state"] = "closed".into();
+    closed[0]["closed_at"] = (chrono::Utc::now() - chrono::Duration::days(1))
+        .to_rfc3339()
+        .into();
+    fs::write(root.join("closed"), closed.to_string()).unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db.register_project("audit", &repo, "main", "").unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty("audit", &repo.to_string_lossy(), "main");
+    settings.github_repo = "acme/audit".into();
+    settings.auto_start_matching_work = true;
+    settings.max_concurrent_runs = 2;
+    settings.comment_with_run_summary = false;
+    settings
+        .sources
+        .first_settings_mut()
+        .unwrap()
+        .add_working_label = false;
+    let key = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 12);
+    let mut row = ProjectIntake::new("Audit", key.source_id.clone(), WorkKind::Issue);
+    row.workflow_name = Some("Audit".into());
+    row.accept_done = true;
+    settings.intakes.add(row).unwrap();
+    db.save_project_settings(project.id, &settings).unwrap();
+
+    let start = || {
+        let mut app = start_with_db_and_path_env(path.clone(), bin.clone().into_os_string());
+        wait_for_event(&mut app, |event| {
+            matches!(event, AppEvent::ModuleHostStarted)
+        });
+        app
+    };
+    let check = |number, stage, outcome| {
+        let queue = db.load_project_work_queue(project.id).unwrap().unwrap();
+        assert_eq!(queue.total_run_count(), number);
+        let card = queue.work_item(&key).unwrap();
+        assert_eq!(
+            (card.run_number, card.stage, card.run_outcome),
+            (Some(number), stage, outcome)
+        );
+    };
+    let succeeded = |app: &mut App, number, stage| {
+        let id = wait_for_run_saved(app, number, RunExecutionState::Succeeded);
+        app.wait_until_idle().unwrap();
+        let run = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+        assert_eq!(run.work_key.as_ref(), Some(&key));
+        assert_eq!(run.workflow_name, "Audit");
+        check(number, stage, Some(QueueRunOutcome::Succeeded));
+        assert_eq!(
+            fs::read_to_string(root.join("checked")).unwrap(),
+            "12\n".repeat(number as usize)
+        );
+    };
+    let mut app = start();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.press("id:wq-header-sync").unwrap();
+    succeeded(&mut app, 1, WorkQueueStage::WorkedOn);
+    drop(app);
+
+    let mut issue: serde_json::Value =
+        serde_json::from_str(&issue_list_json("audit", &[12])).unwrap();
+    issue[0]["state"] = "closed".into();
+    issue[0]["closed_at"] = chrono::Utc::now().to_rfc3339().into();
+    closed.as_array_mut().unwrap().push(issue[0].take());
+    fs::write(root.join("open"), "[]").unwrap();
+    fs::write(root.join("closed"), closed.to_string()).unwrap();
+    let mut app = start();
+    succeeded(&mut app, 2, WorkQueueStage::Done);
+
+    // A spare slot would let an erroneous overlapping repeat start.
+    make_fifo(&root.join("hold"));
+    app.press("id:sidebar-work-queue-1").unwrap();
+    let listings = || {
+        fs::read_to_string(root.join("syncs"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let sync = |app: &mut App| {
+        let before = listings();
+        app.press("id:wq-header-sync").unwrap();
+        app.wait_until_idle().unwrap();
+        assert_eq!(listings(), before + 1);
+    };
+    sync(&mut app);
+    check(3, WorkQueueStage::InProgress, None);
+    sync(&mut app);
+    check(3, WorkQueueStage::InProgress, None);
+    app.press("id:wq-card-github-issue-12").unwrap();
+    app.press("id:wq-inspector-stop").unwrap();
+    wait_for_run_saved(&mut app, 3, RunExecutionState::Stopped);
+    app.wait_until_idle().unwrap();
+    let stopped = || {
+        check(3, WorkQueueStage::WorkedOn, Some(QueueRunOutcome::Stopped));
+        assert_eq!(db.list_all_workflow_runs().unwrap().len(), 3);
+    };
+    sync(&mut app);
+    stopped();
+    drop(app);
+    let before = listings();
+    start().wait_until_idle().unwrap();
+    assert_eq!(listings(), before + 1);
+    stopped();
+}
+
 #[cfg(unix)]
 #[test]
 fn github_intakes_queue_issues_and_pull_requests_from_one_connection() {
