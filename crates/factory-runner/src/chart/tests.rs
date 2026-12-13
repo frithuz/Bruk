@@ -508,3 +508,37 @@ states:
         "first\ncheck\ncheck\ncheck\n"
     );
 }
+
+/// The coordinator and its workers emit on separate threads. Serialize
+/// capture windows and let each assertion select its own run.
+pub(crate) fn capture_logs(run: impl FnOnce()) -> Vec<(log::Level, String)> {
+    use std::sync::Once;
+    type Records = Vec<(log::Level, String)>;
+    static INITIALIZE: Once = Once::new();
+    static CAPTURE: Mutex<()> = Mutex::new(());
+    static RECORDS: Mutex<Option<Records>> = Mutex::new(None);
+
+    struct Recorder;
+    impl log::Log for Recorder {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            RECORDS.lock().unwrap().is_some()
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if let Some(records) = RECORDS.lock().unwrap().as_mut() {
+                records.push((record.level(), record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    INITIALIZE.call_once(|| {
+        log::set_logger(&Recorder).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+    let _capture = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    *RECORDS.lock().unwrap() = Some(vec![]);
+    run();
+    RECORDS.lock().unwrap().take().unwrap()
+}
