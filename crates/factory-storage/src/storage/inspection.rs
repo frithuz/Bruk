@@ -211,3 +211,95 @@ impl Saved {
         })
     }
 }
+
+use rusqlite::OptionalExtension;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+pub struct Settings {
+    pub default_provider: String,
+    pub sandbox_mode: factory_types::ProjectSandboxMode,
+    pub use_isolated_worktrees: bool,
+    pub auto_cleanup_worktrees: bool,
+    pub max_concurrent_runs: u32,
+    pub max_parallel_steps: Option<u32>,
+    pub max_concurrent_subagents: Option<u32>,
+    pub step_timeout_minutes: u32,
+}
+
+pub struct Summary {
+    pub project: Project,
+    pub settings: Option<Settings>,
+    pub app_parallel: Option<u32>,
+    pub app_subagents: Option<u32>,
+    pub disabled: Option<Vec<String>>,
+}
+
+fn lookup(conn: &Connection, id: i64) -> Result<Project, Unavailable> {
+    Ok(conn.query_row(
+        "SELECT id, substr(name,1,257) FROM projects WHERE id=?1 AND id>0",
+        [id],
+        project,
+    )?)
+}
+
+// Deserialize only the declared fields. Never return a settings document.
+fn settings<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<T>, Unavailable> {
+    let raw:Option<String>=conn.query_row("SELECT CASE WHEN length(value_json)<=2097152 THEN value_json END FROM project_settings WHERE project_id=?1",[id],|r|r.get(0)).optional()?;
+    raw.map(|s| serde_json::from_str(&s).map_err(|_| Unavailable))
+        .transpose()
+}
+
+fn disabled(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut s = conn.prepare(
+        "SELECT module_id FROM module_state WHERE enabled=0 ORDER BY module_id LIMIT 513",
+    )?;
+    s.query_map([], |row| row.get(0))?.collect()
+}
+
+impl Saved {
+    pub fn summary(&self, id: i64) -> Result<Summary, Unavailable> {
+        self.read(|conn| {
+            let project = lookup(conn, id)?;
+            let settings = settings(conn, id)?;
+            let limits = conn
+                .query_row(
+                    "SELECT json_extract(value_json,'$.general.max_parallel_steps'),
+ json_extract(value_json,'$.general.max_concurrent_subagents') FROM app_settings
+ WHERE key=?1 AND json_extract(value_json,'$.schema_version')=?2",
+                    (
+                        super::PREFERENCES_KEY,
+                        factory_config::preferences::PREFERENCES_SCHEMA_VERSION,
+                    ),
+                    |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)),
+                )
+                .optional();
+            let (app_parallel, app_subagents) = match limits {
+                Ok(Some((p, s))) => (Some(p), Some(s)),
+                Ok(None)
+                    if !conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM app_settings WHERE key=?1)",
+                        [super::PREFERENCES_KEY],
+                        |row| row.get::<_, bool>(0),
+                    )? =>
+                {
+                    (
+                        Some(factory_config::DEFAULT_PARALLEL_STEPS),
+                        Some(factory_config::DEFAULT_SUBAGENTS_AT_ONCE),
+                    )
+                }
+                _ => (None, None),
+            };
+            Ok(Summary {
+                project,
+                settings,
+                app_parallel,
+                app_subagents,
+                disabled: disabled(conn).ok().filter(|v| v.len() <= 512),
+            })
+        })
+    }
+}

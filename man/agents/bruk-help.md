@@ -140,3 +140,7 @@ and choose the project's registered path. Remove either flag and restart to revo
 
 With `--app-data`, call `list_projects` with `{}` for registered names and numeric IDs.
 Pass `next_after` as `after` to get another 50. An ID stays the same through renames.
+
+Use `describe_project` with `{"project_id":1}`, substituting an ID from your list.
+Check the provider, sandbox, worktree settings, module switches and limits. A missing
+override follows Settings › General. Live provider readiness isn't checked.

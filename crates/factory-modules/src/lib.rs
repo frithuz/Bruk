@@ -132,7 +132,9 @@ pub use bruk_mcp::{
     BrukTool, BrukToolCall, BrukToolHandler, BrukTools, MAX_BRUK_TOOL_CALL_SECS, McpRelay,
     relay_main,
 };
-pub use builtin::{builtin_agent_descriptors, builtin_modules, offline_builtin_modules};
+pub use builtin::{
+    BUILTIN_MODULE_IDS, builtin_agent_descriptors, builtin_modules, offline_builtin_modules,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use clock::FakeClock;
 pub use commands::ModuleChrome;

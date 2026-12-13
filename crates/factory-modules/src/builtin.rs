@@ -22,6 +22,27 @@ pub fn builtin_modules() -> Vec<Arc<dyn Module>> {
     modules
 }
 
+/// Known IDs for inspecting saved enablement without constructing modules.
+pub const BUILTIN_MODULE_IDS: &[&str] = &[
+    factory_module_claude::MODULE_ID,
+    factory_module_codex::MODULE_ID,
+    factory_module_antigravity::MODULE_ID,
+    factory_module_github::MODULE_ID,
+    factory_module_itsaplan::MODULE_ID,
+    factory_module_openrouter::MODULE_ID,
+];
+
+#[test]
+fn shipped_ids_match_manifests() {
+    assert_eq!(
+        builtin_modules()
+            .iter()
+            .map(|m| m.manifest().id.to_string())
+            .collect::<Vec<_>>(),
+        BUILTIN_MODULE_IDS
+    );
+}
+
 /// The built-in modules that reach nothing until Bruk asks them to (GitHub Issues and It's a Plan
 /// sync only when a project does, and It's a Plan's pane asks its server only on Test Connection;
 /// OpenRouter calls a model only when a step or Test Connection does): the ones isolated tests can

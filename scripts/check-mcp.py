@@ -425,6 +425,30 @@ class Protocol(unittest.TestCase):
         db.commit()
         self.assertEqual(client.call("list_projects")["projects"][0], dict(id=1, name="renamed"))
 
+    def test_describe_project(self):
+        root, db = self.installation()
+        db.execute("INSERT INTO projects VALUES(1,'A','/PRIVATE')")
+        db.commit()
+        client = self.connect(root, "--app-data")
+        def describe():
+            return client.call("describe_project", project_id=1)
+        self.assertEqual(describe()["source"], "initial defaults")
+        settings = dict(default_provider="codex", sandbox_mode="read_only", use_isolated_worktrees=True,
+                        auto_cleanup_worktrees=False, max_concurrent_runs=3, max_parallel_steps=6,
+                        step_timeout_minutes=45, env_vars=["PRIVATE"])
+        db.execute("INSERT INTO project_settings VALUES(1,?)", [json.dumps(settings)])
+        db.execute("INSERT INTO module_state VALUES('bruk.openrouter',0)")
+        db.commit()
+        result = describe()
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertEqual(result["parallel_steps"], {"effective": 6, "override": 6})
+        self.assertIsNone(result["subagents"]["override"])
+        self.assertIn({"id": "bruk.openrouter", "enabled": False}, result["modules"])
+        client.rejects("describe_project", project_id=2)
+        db.execute("UPDATE project_settings SET value_json='{}'")
+        db.commit()
+        client.rejects("describe_project", project_id=1)
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())
