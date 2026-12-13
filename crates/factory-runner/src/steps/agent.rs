@@ -2086,7 +2086,7 @@ fn run_through_module(
     // settings is all there, however the turn ended.
     if let Some(change) = settings_before
         .as_ref()
-        .and_then(AgentSettingsSnapshot::changes)
+        .and_then(|snapshot| snapshot.changes_redacted(|text| env.redactor.redact(text)))
     {
         *settings_change = note_settings_change(env, step, &transcript, change);
     }
@@ -2692,6 +2692,60 @@ fn sign_in_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_checkpoints_scrub_diff_and_never_restore_credentials_or_placeholders() {
+        use factory_secrets::SecretRedactor;
+        use factory_types::SettingsFileContent;
+        use factory_workflows::checkpoint::HostState;
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".claude");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("before"), "token: hidden-credential\n").unwrap();
+        fs::write(dir.join("ordinary"), "original").unwrap();
+        fs::write(dir.join("binary"), b"\xffhidden-credential").unwrap();
+        let snapshot = AgentSettingsSnapshot::take(root.path());
+        fs::write(dir.join("before"), "current").unwrap();
+        fs::write(dir.join("ordinary"), "first-part\nsecond-part").unwrap();
+        fs::write(dir.join("binary"), "current").unwrap();
+        fs::write(dir.join("hidden-credential"), "new").unwrap();
+        let redactor = SecretRedactor::from_raw_pairs([
+            ("token".into(), "hidden-credential".into()),
+            ("key".into(), "first-part\nsecond-part".into()),
+        ]);
+        let change = snapshot
+            .changes_redacted(|text| redactor.redact(text))
+            .unwrap();
+        let host = HostState {
+            pending_settings: vec![StepSettingsChange {
+                step: "Implement".to_owned(),
+                agent: "Test".to_owned(),
+                change,
+                lane: None,
+                dir: None,
+            }],
+            ..Default::default()
+        };
+        let payload = serde_json::to_string(&host).unwrap();
+        for value in ["hidden-credential", "first-part", "second-part"] {
+            assert!(!payload.contains(value));
+        }
+        let restored: HostState = serde_json::from_str(&payload).unwrap();
+        let change = &restored.pending_settings[0].change;
+        let protected = change
+            .files
+            .iter()
+            .filter(|file| matches!(file.before, Some(SettingsFileContent::Sensitive)));
+        assert_eq!(protected.count(), 3);
+        let message = change.undo(root.path()).unwrap_err();
+        assert!(message.contains("Restore the file manually"));
+        assert_eq!(fs::read(dir.join("before")).unwrap(), b"current");
+        assert_eq!(fs::read(dir.join("binary")).unwrap(), b"current");
+        assert_eq!(fs::read(dir.join("hidden-credential")).unwrap(), b"new");
+        assert_eq!(fs::read(dir.join("ordinary")).unwrap(), b"original");
+    }
 
     #[test]
     fn changed_lines_count_around_the_common_start_and_end() {

@@ -138,6 +138,12 @@ impl AgentSettingsSnapshot {
     /// What changed in the agents' settings since the snapshot was taken, with each changed file as
     /// it was then, and any folders that exceeded the scan limit in either snapshot.
     pub fn changes(&self) -> Option<AgentSettingsChange> {
+        self.changes_redacted(str::to_owned)
+    }
+
+    /// Scrub both sides before building the diff, including multi-line credentials that would
+    /// otherwise be split across lines or truncated. Never put a placeholder back on disk.
+    pub fn changes_redacted(&self, redact: impl Fn(&str) -> String) -> Option<AgentSettingsChange> {
         let now = Self::take_with(&self.root, self.hasher.clone(), self.max_files_per_folder);
         let paths: BTreeSet<&String> = self.files.keys().chain(now.files.keys()).collect();
         let files: Vec<ChangedSettingsFile> = paths
@@ -149,10 +155,20 @@ impl AgentSettingsSnapshot {
                 if !self.checked(path) || !now.checked(path) || same(before, after, &self.hasher) {
                     return None;
                 }
+                let display = redact(path);
+                let saved = before.map(Seen::content);
+                let protected = display != *path
+                    || saved
+                        .as_ref()
+                        .is_some_and(|content| content.sensitive(&redact));
                 Some(ChangedSettingsFile {
-                    path: path.clone(),
-                    before: before.map(Seen::content),
-                    diff: file_diff(path, before, after),
+                    diff: file_diff(&display, before, after, &redact),
+                    path: display,
+                    before: if protected {
+                        Some(SettingsFileContent::Sensitive)
+                    } else {
+                        saved
+                    },
                 })
             })
             .collect();
@@ -392,6 +408,8 @@ pub enum SettingsFileContent {
     Link { target: String },
     /// A file too large for Bruk to have kept, which can't be put back.
     TooLarge,
+    /// The path or original content contained a credential. No undo copy was kept.
+    Sensitive,
 }
 
 impl AgentSettingsChange {
@@ -475,6 +493,10 @@ impl AgentSettingsChange {
                 None => self.files.push(file),
                 Some(index) => {
                     let before = self.files[index].before.clone();
+                    if matches!(before, Some(SettingsFileContent::Sensitive)) {
+                        self.files[index].diff = file.diff;
+                        continue;
+                    }
                     let mut walk = Walk::new(working_dir, &hasher);
                     walk.visit(&file.path, 1);
                     let now = walk.files.remove(&file.path);
@@ -484,7 +506,8 @@ impl AgentSettingsChange {
                         .is_some_and(|before| matches!(before, SettingsFileContent::TooLarge))
                         || !same(was.as_ref(), now.as_ref(), &hasher)
                     {
-                        self.files[index].diff = file_diff(&file.path, was.as_ref(), now.as_ref());
+                        self.files[index].diff =
+                            file_diff(&file.path, was.as_ref(), now.as_ref(), str::to_owned);
                     } else {
                         self.files.remove(index);
                     }
@@ -517,6 +540,17 @@ impl AgentSettingsChange {
 }
 
 impl SettingsFileContent {
+    fn sensitive(&self, redact: impl Fn(&str) -> String) -> bool {
+        match self {
+            Self::Text { text, .. } | Self::Link { target: text } => redact(text) != *text,
+            Self::Bytes { bytes, .. } => {
+                let text = String::from_utf8_lossy(bytes);
+                redact(&text) != text
+            }
+            Self::TooLarge | Self::Sensitive => false,
+        }
+    }
+
     /// What a snapshot would see of it, when it was kept.
     fn seen(&self) -> Option<Seen> {
         match self {
@@ -539,14 +573,19 @@ impl SettingsFileContent {
                 executable: *executable,
             }),
             Self::Link { target } => Some(Seen::Link(PathBuf::from(target))),
-            Self::TooLarge => None,
+            Self::TooLarge | Self::Sensitive => None,
         }
     }
 }
 
 /// How a file changed, as a run's Diff tab shows a file: its lines, for text, or what changed
 /// about it otherwise.
-fn file_diff(path: &str, before: Option<&Seen>, after: Option<&Seen>) -> DiffFileChange {
+fn file_diff(
+    path: &str,
+    before: Option<&Seen>,
+    after: Option<&Seen>,
+    redact: impl Fn(&str) -> String,
+) -> DiffFileChange {
     let note = |hunk_header: &str| DiffFileChange {
         path: path.to_owned(),
         hunk_header: hunk_header.to_owned(),
@@ -556,7 +595,7 @@ fn file_diff(path: &str, before: Option<&Seen>, after: Option<&Seen>) -> DiffFil
         (Shown::TooLarge, _) | (_, Shown::TooLarge) => note("Too large for Bruk to show"),
         (Shown::Binary, _) | (_, Shown::Binary) => note("Binary file changed"),
         (Shown::Text(old), Shown::Text(new)) => {
-            let mut diff = line_diff(path, &old, &new);
+            let mut diff = line_diff(path, &redact(&old), &redact(&new));
             if diff.lines.is_empty() {
                 diff.hunk_header = match (before, after) {
                     (None, _) => "New empty file".to_owned(),

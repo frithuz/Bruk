@@ -56,6 +56,12 @@ fn open_root(path: &Path) -> io::Result<File> {
 }
 
 fn undo_file(root: &File, file: &ChangedSettingsFile) -> Result<(), String> {
+    if matches!(file.before, Some(SettingsFileContent::Sensitive)) {
+        return Err(format!(
+            "`{}` contained a credential. Bruk kept no undo copy. Restore the file manually.",
+            file.path
+        ));
+    }
     let relative = Path::new(&file.path);
     if !is_agent_settings_path(&file.path)
         || !relative
@@ -146,7 +152,9 @@ fn put_back(parent: &File, name: &Path, content: &SettingsFileContent) -> io::Re
             io::ErrorKind::Unsupported,
             "symbolic links can't be made here",
         )),
-        SettingsFileContent::TooLarge => unreachable!("reported before restoring"),
+        SettingsFileContent::TooLarge | SettingsFileContent::Sensitive => {
+            unreachable!("reported before restoring")
+        }
     }
 }
 
