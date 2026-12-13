@@ -162,6 +162,15 @@ class Protocol(unittest.TestCase):
         self.client.rejects("read_docs", page_id=key, section_id="intake")
         self.client.rejects("read_docs", page_id="../docs")
 
+    def test_list_operations(self):
+        ops = self.client.call("list_operations")["operations"]
+        names = [op["src"] for op in ops]
+        self.assertEqual(names, sorted(set(names)))
+        self.assertTrue({"bruk.agent", "bruk.shell", "bruk.gate", "composite/fix-until-tests-pass",
+                         "module/bruk.openrouter/model_call"} <= set(names))
+        self.assertFalse(self.client.call("list_operations", namespace="absent")["operations"])
+        self.assertTrue(self.client.call("list_operations", kind="module")["operations"])
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

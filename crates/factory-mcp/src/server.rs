@@ -20,6 +20,7 @@ impl Help {
             routes: Vec::new(),
         };
         crate::docs::register(&mut help);
+        crate::operations::register(&mut help);
         help
     }
 

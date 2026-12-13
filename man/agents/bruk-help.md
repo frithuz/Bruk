@@ -39,3 +39,8 @@ When a response has a non-null `next_offset`, pass it as `offset` with the same 
 Use `read_docs` with `{"page_id":"workflows/statecharts","section_id":"approval-and-waiting-cycles"}`
 for a section and its subsections. Omit `section_id` for the page. Join successive Markdown
 chunks without separators.
+
+## Choosing workflow operations
+
+Call `list_operations` with `{}` or `{"kind":"module"}`. Use the returned `src` as
+`invoke.src`. The list describes shipped features. Check locally which modules are enabled.
