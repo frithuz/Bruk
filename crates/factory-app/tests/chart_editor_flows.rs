@@ -248,3 +248,116 @@ fn author_nested_parallel_gates_with_repeated_local_state_names() {
     app.wait_for("id:wfe-field/states/review/states/code/states/ask/invoke/id")
         .unwrap();
 }
+
+const ANNOTATED: &str = r#"# Check before release
+id: ship
+initial: wait
+states:
+  wait:
+    description: A deliberate pause
+    after:
+      '5s': {target: ask, description: "Do this only once"} # keep both notes
+  ask:
+    invoke:
+      id: approve
+      description: Ask a human
+      src: bruk.gate
+      input:
+        prompt: |-
+          Ready to deploy?
+          Release branch
+      onDone:
+        - description: Accepted
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+          target: done
+        - description: Request a revision
+          target: wait
+  done: {type: final}
+"#;
+
+#[test]
+fn a_visual_delay_edit_changes_one_token_and_an_external_comment_stays_visible() {
+    let fixture = Fixture::new(ANNOTATED);
+    let mut app = fixture.start();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    assert_eq!(fixture.read().source(), ANNOTATED);
+    app.press("id:wfe-state-wait").unwrap();
+    app.press("id:wfe-tab-transitions").unwrap();
+    app.clear("id:wfe-trigger-key/states/wait/after/5s")
+        .unwrap();
+    app.type_text("id:wfe-trigger-key/states/wait/after/5s", "12s")
+        .unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    let expected = ANNOTATED.replace("'5s'", "'12s'");
+    assert_eq!(
+        fixture.read().source(),
+        expected,
+        "{:?}",
+        app.screen().texts()
+    );
+    app.press("id:wfe-state-ask").unwrap();
+    let branch = "/states/ask/invoke/onDone";
+    app.press(&format!("id:wfe-order{branch}/1/0")).unwrap();
+    app.press("id:wfe-undo").unwrap();
+    app.press("id:wfe-redo").unwrap();
+    app.press("id:wfe-undo").unwrap();
+    app.press("id:wfe-tab-details").unwrap();
+    app.type_text("id:wfe-field/states/ask/meta/bruk/name", "Review request")
+        .unwrap();
+    let external = format!("{expected}# new external comment\n");
+    fs::write(&fixture.file, &external).unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    assert_eq!(fixture.read().source(), external);
+    app.press("id:wfe-toggle-source").unwrap();
+    app.wait_for("id:wfe-external").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("new external comment"))
+    );
+    assert!(
+        app.screen()
+            .input_text("id:wfe-yaml")
+            .unwrap()
+            .unwrap()
+            .contains("Review request")
+    );
+    assert!(!app.screen().enabled("id:wfe-header-run").unwrap());
+}
+
+#[test]
+fn an_unresolved_output_blocks_run_in_the_inspector_and_source_view() {
+    let fixture = Fixture::new(ANNOTATED);
+    let mut app = fixture.start();
+    app.press("id:wfe-state-ask").unwrap();
+    let field = "id:wfe-field/states/ask/invoke/input/prompt";
+    app.clear(field).unwrap();
+    app.type_text(field, "{{ steps.missing.output }}").unwrap();
+    app.press("id:wfe-header-validate").unwrap();
+    app.wait_for("id:wfe-diagnostic-0").unwrap();
+    assert!(!app.screen().enabled("id:wfe-header-run").unwrap());
+    app.press("id:wfe-toggle-source").unwrap();
+    app.wait_for("id:wfe-yaml").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("/states/ask/invoke/input/prompt"))
+    );
+    assert!(!app.screen().enabled("id:wfe-header-run").unwrap());
+    app.press("id:wfe-diagnostic-0").unwrap();
+    app.wait_for(field).unwrap();
+    app.clear(field).unwrap();
+    app.type_text(field, "Ready?").unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(app.screen().enabled("id:wfe-header-run").unwrap());
+    assert_eq!(
+        fixture.read().machine()["states"]["ask"]["invoke"]["input"]["prompt"],
+        "Ready?"
+    );
+}
