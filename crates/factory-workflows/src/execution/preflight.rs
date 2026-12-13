@@ -357,7 +357,7 @@ fn successful_scopes(job: &PlannedWork, operation: &Operation) -> Vec<Value> {
                 operation,
                 Operation::Gate | Operation::Shell | Operation::Agent
             ) {
-                json!({"exit_code":0,"status":"ok"})
+                json!({"exit_code":0,"status":"completed"})
             } else {
                 json!({})
             };

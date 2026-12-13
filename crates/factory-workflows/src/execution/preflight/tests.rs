@@ -132,7 +132,7 @@ states:
       id: answer
       src: bruk.gate
       onDone:
-        - guard: {type: bruk.when, params: {expr: "steps.answer.choice == 'approve'"}}
+        - guard: {type: bruk.when, params: {expr: "steps.answer.choice == 'approve' && event.output.status == 'completed'"}}
           target: submit
         - target: revise
   revise:
