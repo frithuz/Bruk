@@ -828,7 +828,7 @@ pub fn validate_workflow_editor() {
                                 report.add_issues(workflows.intake_assignment_issues(
                                     core,
                                     project,
-                                    &settings.intakes,
+                                    settings.intakes.iter(),
                                     Some(&doc.to_workflow_def()),
                                 ));
                             }
@@ -899,7 +899,7 @@ pub fn save_workflow_editor() {
                             let wf_def = doc.to_workflow_def();
                             if let Some(settings) = settings.project_settings.get(&project) {
                                 let issues = workflows.intake_assignment_issues(
-                                    core, &project, &settings.intakes, Some(&wf_def),
+                                    core, &project, settings.intakes.iter(), Some(&wf_def),
                                 );
                                 if !issues.is_empty() {
                                     let mut report = editors.ensure_workflow_editor_mut(core).validate();

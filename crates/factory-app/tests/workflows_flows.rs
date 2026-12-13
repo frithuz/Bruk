@@ -999,6 +999,148 @@ fn held_run_badges_are_cut_inside_the_compact_sidebars_rows() {
 }
 
 #[test]
+fn missing_intake_source_does_not_resolve_a_module_with_the_same_id() {
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let row = ProjectIntake::new("Orphan", ProjectSourceId::new("itsaplan"), WorkKind::Issue);
+    let selector = format!("id:ps-intake-{}", row.id);
+    let mut app =
+        project_settings_at_1100(&temp, "orphan", "ps-tab-issues-intake", |_, _, settings| {
+            settings.intakes.add(row).unwrap();
+        });
+    app.wait_for(&format!("{selector} >> text:Missing source · Issues"))
+        .unwrap();
+    assert!(
+        app.screen()
+            .shows("This intake’s source is no longer connected.")
+    );
+}
+
+#[test]
+fn turning_off_the_last_intake_only_clears_waiting_work_for_its_source_and_kind() {
+    use factory_github::ProjectWorkQueue;
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList, PullRequest};
+    use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind};
+
+    let temp = TempDir::new().unwrap();
+    let github = ProjectSourceId::new("github");
+    let plan = ProjectSourceId::new("board");
+    let mut bugs = ProjectIntake::new("Bugs", github.clone(), WorkKind::Issue);
+    bugs.filters.push(IssueFilterClause::label("bug"));
+    let review = ProjectIntake::new("Review", github.clone(), WorkKind::PullRequest);
+    let mut requests = ProjectIntake::new("Requests", plan.clone(), WorkKind::Issue);
+    // A missing workflow on a different intake must not block this switch.
+    requests.workflow_name = Some("Old workflow".into());
+    let rows = [bugs, review, requests];
+    let mut app = project_settings_at_1100(
+        &temp,
+        "routing",
+        "ps-tab-issues-intake",
+        |db, id, settings| {
+            settings
+                .sources
+                .add(factory_config::ProjectSource::new(plan.clone(), "itsaplan"))
+                .unwrap();
+            let mut queue = ProjectWorkQueue::empty("routing");
+            for row in &rows {
+                queue.intakes.add(row.clone()).unwrap();
+                let issues = (1..=2)
+                    .map(|number| {
+                        let mut issue = Issue::new(number, "Work", "").with_author_trusted(true);
+                        if number == 1 {
+                            issue = issue.with_label("bug");
+                        }
+                        if row.kind == WorkKind::PullRequest {
+                            issue = issue.with_pull_request(PullRequest::new(
+                                "fix",
+                                "main",
+                                "abc",
+                                false,
+                                "refs/pull/1/head",
+                            ));
+                        }
+                        issue
+                    })
+                    .collect();
+                queue.apply_issue_list(
+                    &row.source_id,
+                    row.kind,
+                    "Tracker",
+                    &IssueList::new("repo", issues),
+                );
+            }
+            settings.intakes = queue.intakes.clone();
+            db.save_project_work_queue(id, &queue).unwrap();
+        },
+    );
+    let row = |index: usize| format!("id:ps-intake-{}", rows[index].id);
+    let layout = Layout::of(app.screen());
+    for (index, source) in [
+        "GitHub · Issues",
+        "GitHub · Pull requests",
+        "It's a Plan · Issues",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let selector = row(index);
+        for value in [
+            (index + 1).to_string().as_str(),
+            rows[index].name.as_str(),
+            *source,
+            rows[index].assigned_workflow().unwrap_or("Unassigned"),
+        ] {
+            assert!(
+                app.screen()
+                    .matches(&format!("{selector} >> text:{value}"))
+                    .unwrap(),
+                "{value}"
+            );
+        }
+        if index > 0 {
+            assert!(layout.edges(&row(index - 1)).bottom <= layout.edges(&selector).top);
+        }
+    }
+    assert!(
+        app.screen()
+            .matches(&format!("{} >> text:has label bug", row(0)))
+            .unwrap()
+    );
+    let db = factory_core::ProjectDatabase::open(temp.path().join("factory.db")).unwrap();
+    let project = db.list_projects().unwrap()[0].id;
+    let load = || db.load_project_work_queue(project).unwrap().unwrap();
+    let key = |index: usize, number| {
+        WorkKey::new(rows[index].source_id.clone(), rows[index].kind, number)
+    };
+    let before = load();
+    assert!(before.work_item(&key(0, 1)).is_some());
+    assert_eq!(before.unmatched_issues[0].work_key, key(0, 2));
+    app.press("role:button[Turn off intake Bugs]").unwrap();
+    app.wait_for("role:button[Turn on intake Bugs]").unwrap();
+    let saved = db.load_project_settings(project).unwrap().unwrap();
+    assert!(!saved.intakes.discovers(&github, WorkKind::Issue));
+    let after = load();
+    assert!(after.work_item(&key(0, 1)).is_none());
+    assert!(after.unmatched_issues.is_empty());
+    for index in [1, 2] {
+        let item = after.work_item(&key(index, 1)).unwrap();
+        assert_eq!(item.intake_id, Some(rows[index].id));
+        assert_eq!(item.stage, factory_github::WorkQueueStage::ReadyForAgents);
+    }
+    app.press("role:button[Turn on intake Bugs]").unwrap();
+    app.wait_for("role:button[Turn off intake Bugs]").unwrap();
+    assert!(
+        db.load_project_settings(project)
+            .unwrap()
+            .unwrap()
+            .intakes
+            .discovers(&github, WorkKind::Issue)
+    );
+    assert!(load().work_item(&key(0, 1)).is_none());
+}
+
+#[test]
 fn empty_intake_settings_save_project_controls_without_a_source() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -1112,9 +1254,12 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
         app.screen()
             .shows("Work goes to the first intake it matches, from the top.")
     );
-    assert!(app.screen().shows("Order"));
-    assert!(app.screen().shows("Filters"));
-    assert!(app.screen().shows("Run workflow"));
+    assert!(
+        app.screen()
+            .matches("id:ps-intake-rules-table >> text:1")
+            .unwrap()
+    );
+    assert!(app.screen().shows("Turning off or removing the last enabled intake for a source and kind stops discovery and clears its waiting and unmatched work. Active runs and run history stay intact."));
     assert!(
         app.screen()
             .shows("has label bug and has label agent-ready")
@@ -3578,7 +3723,7 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("ledger-api · Issues & intake").unwrap();
     app.wait_for(
-        "An issue can't run 'Release notes': its input 'version' is required and has no default. Issues this rule sends there wait in the Work Queue.",
+        "An issue can't run 'Release notes': its input 'version' is required and has no default. Issues this intake sends there wait in the Work Queue.",
     )
     .unwrap();
     app.press("id:ps-source-sync-btn-github").unwrap();
@@ -7697,14 +7842,15 @@ fn long_env_var_keys_and_secret_names_are_cut_inside_their_columns() {
     assert!(last.top >= first.bottom, "{last:?} is beside {first:?}");
 }
 
-/// A workflow name too long for the intake rules' Run workflow column beside Remove.
-const LONG_INTAKE_WORKFLOW: &str = "Triage and fix every issue the tracker sends us";
+/// A workflow name too long for the intake summary beside its switch and Remove.
+const LONG_INTAKE_WORKFLOW: &str =
+    "Triage and fix every issue the tracker sends us and send a report to the project maintainers";
 /// A trusted host too long for its row beside Remove, with no place to break.
 const LONG_TRUSTED_HOST: &str =
     "mirror-artifacts.build-cache.eu-central-1.internal.platform-engineering.example.com";
 
 /// In a window 1100 points wide a long workflow name is cut with an ellipsis inside the intake
-/// rules' Run workflow column, beside Remove, which stays whole, and a long trusted host is cut in
+/// summary, beside Remove, which stays whole, and a long trusted host is cut in
 /// its middle beside its Remove under Agents & limits. A short workflow name and host keep to one
 /// line, uncut. In a window 740 points wide an issue source's title is cut with an ellipsis inside
 /// its narrower card, beside its radio circle, which stays on the card (BRUK-244).
@@ -7743,9 +7889,6 @@ fn a_long_intake_workflow_and_trusted_host_are_cut_inside_their_rows() {
             }
         },
     );
-    // Remove shows on every rule but the last while a rule is being added.
-    app.wait_for("id:ps-add-rule-btn").unwrap();
-    app.press("id:ps-add-rule-btn").unwrap();
     let remove = format!("id:ps-remove-rule-{rule_id}");
     app.wait_for(&remove).unwrap();
     let layout = Layout::of(app.screen());
@@ -7755,9 +7898,12 @@ fn a_long_intake_workflow_and_trusted_host_are_cut_inside_their_rows() {
     layout.assert_inside(&column, "id:ps-intake-rules-table");
     layout.assert_truncated(&name, EllipsizeMode::Tail);
     layout.assert_inside(&name, &column);
+    let switch = format!("id:ps-intake-switch-{rule_id}");
+    layout.assert_inside(&switch, &column);
     layout.assert_inside(&remove, &column);
     layout.assert_one_line(&format!("{remove} >> text:Remove"));
-    assert!(layout.edges(&name).right <= layout.edges(&remove).left);
+    assert!(layout.edges(&name).right <= layout.edges(&switch).left);
+    assert!(layout.edges(&switch).right <= layout.edges(&remove).left);
     layout.assert_one_line(&format!("id:ps-rule-workflow-{fallback_id}"));
 
     // Both source actions remain on the row when the window narrows.

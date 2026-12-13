@@ -251,11 +251,11 @@ pub fn set_project_github_repo(repo: &str) {
 impl Workflows {
     /// Check every assignment when saving settings. The editor checks only assignments
     /// to its workflow, so an unrelated broken intake cannot prevent an edit.
-    pub(crate) fn intake_assignment_issues(
+    pub(crate) fn intake_assignment_issues<'a>(
         &self,
         core: &Core,
         project: &str,
-        intakes: &factory_types::ProjectIntakes,
+        intakes: impl Iterator<Item = &'a factory_types::ProjectIntake>,
         editing: Option<&factory_workflows::WorkflowDef>,
     ) -> Vec<String> {
         // Demo workflows live only in the overview. Real editor inputs come from the
@@ -264,7 +264,6 @@ impl Workflows {
             .demo_mode
             .then(|| self.workflows_overview_for_name(core, project));
         intakes
-            .iter()
             .filter_map(|intake| {
                 let name = intake.workflow_name.as_deref()?.trim();
                 if name.is_empty() {
@@ -331,19 +330,44 @@ pub fn save_project_completion_states(
     })
 }
 
+/// Turning an intake off must work even when its workflow has disappeared.
+/// When turning one on, check only that intake’s workflow.
+pub fn toggle_project_intake(id: factory_types::IntakeId) {
+    edit_project_routing("toggle intake", |core, settings, queue| {
+        let mut intakes = settings.intakes.clone();
+        intakes
+            .edit(id, |row| row.enabled = !row.enabled)
+            .map_err(|err| err.to_string())?;
+        apply_intakes(core, settings, queue, intakes, Some(id))
+    });
+}
+
 /// Save the entire ordered list only if all assigned workflows accept their intake's work.
 pub fn save_project_intakes(intakes: factory_types::ProjectIntakes) -> bool {
     edit_project_routing("save intakes", |core, settings, queue| {
-        let issues = workflows().with_untracked(|workflows| {
-            workflows.intake_assignment_issues(core, &settings.project_name, &intakes, None)
-        });
-        if !issues.is_empty() {
-            return Err(issues.join(" "));
-        }
-        queue.reconcile_intakes(&settings.intakes, &intakes);
-        settings.intakes = intakes;
-        Ok(())
+        apply_intakes(core, settings, queue, intakes, None)
     })
+}
+
+fn apply_intakes(
+    core: &Core,
+    settings: &mut ProjectSettings,
+    queue: &mut ProjectWorkQueue,
+    intakes: factory_types::ProjectIntakes,
+    toggled: Option<factory_types::IntakeId>,
+) -> Result<(), String> {
+    let assignments = intakes
+        .iter()
+        .filter(|row| toggled.is_none_or(|id| row.id == id && row.enabled));
+    let issues = workflows().with_untracked(|workflows| {
+        workflows.intake_assignment_issues(core, &settings.project_name, assignments, None)
+    });
+    if !issues.is_empty() {
+        return Err(issues.join(" "));
+    }
+    queue.reconcile_intakes(&settings.intakes, &intakes);
+    settings.intakes = intakes;
+    Ok(())
 }
 
 /// Runs that must finish or be stopped before disconnecting this source.

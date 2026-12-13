@@ -16,6 +16,12 @@ in the order Bruk checks for a match. Set up connections under **Sources**. Each
 one source and one kind of work. Intakes for the same source and kind share the states you
 choose under **What counts as done**.
 
+Use the switch beside an intake to turn matching on or off. Turning off or removing the
+last enabled intake for a source and kind stops discovery and clears its waiting and
+unmatched work. For example, turning off the last GitHub issues intake leaves GitHub
+pull requests and issues from other trackers alone. Active runs continue and Bruk keeps
+run history. If a module is off, its intakes stay listed with a warning.
+
 To disconnect a source, choose **Edit** under **Sources**, then **Remove source**.
 You can do this even when the module is off. If Bruk lists active or held runs, finish or
 stop them first. Review the intakes Bruk will delete before you confirm. Removal stops

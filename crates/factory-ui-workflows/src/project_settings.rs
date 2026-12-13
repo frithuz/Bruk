@@ -291,14 +291,7 @@ fn module_source_details(editor: SourceEditor) -> impl IntoElement {
             open.as_ref()
                 .is_some_and(|(name, id)| name == &project && id == module)
         });
-        let name = store::issue_source(module).map_or_else(
-            || match module.as_str() {
-                factory_types::GITHUB_ISSUE_SOURCE => "GitHub".to_owned(),
-                factory_types::ITS_A_PLAN_ISSUE_SOURCE => "It's a Plan".to_owned(),
-                _ => module.clone(),
-            },
-            |info| info.descriptor.name,
-        );
+        let name = source_name(module);
         // Only show known public identifiers. Other fields may refer to credentials.
         let connection = match module.as_str() {
             factory_types::GITHUB_ISSUE_SOURCE => page
@@ -855,6 +848,17 @@ fn pull_request_rows(
         )
 }
 
+fn source_name(module: &str) -> String {
+    store::issue_source(module).map_or_else(
+        || match module {
+            factory_types::GITHUB_ISSUE_SOURCE => "GitHub".to_owned(),
+            factory_types::ITS_A_PLAN_ISSUE_SOURCE => "It's a Plan".to_owned(),
+            _ => module.to_owned(),
+        },
+        |info| info.descriptor.name,
+    )
+}
+
 fn intakes_section() -> impl IntoElement {
     let add_rule_open = signal(false);
     let draft_rule_label = signal(String::new());
@@ -905,46 +909,19 @@ fn intakes_section() -> impl IntoElement {
                 .border_1()
                 .border_color(palette::border_color())
                 .bg(palette::card_bg())
-                .overflow_hidden()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .px(px(16.0))
-                        .py(px(9.0))
-                        .bg(palette::card_inset_bg())
-                        .child(
-                            view().w(px(56.0)).flex_shrink_0().child(
-                                text("Order")
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette::text_muted()),
-                            ),
-                        )
-                        .child(
-                            view().flex_1().min_w(px(0.0)).child(
-                                text("Filters")
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette::text_muted()),
-                            ),
-                        )
-                        .child(
-                            view().w(px(230.0)).flex_shrink_0().child(
-                                text("Run workflow")
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette::text_muted()),
-                            ),
-                        ),
-                );
+                .overflow_hidden();
 
             for (idx, rule) in settings.intakes.iter().enumerate() {
-                table = table
-                    .child(card_divider())
-                    .child(intake_rule_row(idx + 1, rule));
+                if idx > 0 {
+                    table = table.child(card_divider());
+                }
+                table = table.child(intake_rule_row(idx + 1, rule, settings.sources.get(&rule.source_id)));
             }
-            table
+            view().gap(px(8.0)).child(table).child(
+                text("Turning off or removing the last enabled intake for a source and kind stops discovery and clears its waiting and unmatched work. Active runs and run history stay intact.")
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted()),
+            )
         }))
         .child(when(
             move || add_rule_open.get(),
@@ -1289,8 +1266,32 @@ fn negate_toggle_button(
     })
 }
 
-fn intake_rule_row(order: usize, rule: &ProjectIntake) -> impl IntoElement {
+fn intake_rule_row(
+    order: usize,
+    rule: &ProjectIntake,
+    source: Option<&factory_config::ProjectSource>,
+) -> impl IntoElement {
     let rule_id = rule.id;
+    let (name, source_kind, unavailable) = match source {
+        Some(source) => {
+            let kind = IssueSourceKind::Module(source.module_source_id.clone());
+            let unavailable = store::issue_source_unavailable(&kind);
+            (
+                source_name(&source.module_source_id),
+                Some(kind),
+                unavailable,
+            )
+        }
+        None => (
+            "Missing source".to_owned(),
+            None,
+            Some("This intake’s source is no longer connected.".to_owned()),
+        ),
+    };
+    let kind = match rule.kind {
+        factory_types::WorkKind::Issue => "Issues",
+        factory_types::WorkKind::PullRequest => "Pull requests",
+    };
     let problem = rule
         .workflow_name
         .as_deref()
@@ -1298,7 +1299,10 @@ fn intake_rule_row(order: usize, rule: &ProjectIntake) -> impl IntoElement {
     let condition = if rule.filters.is_empty() {
         "matches all".into()
     } else {
-        let qualifiers = active_qualifiers();
+        let qualifiers = source_kind
+            .as_ref()
+            .map(|source| store::issue_source_qualifiers(source, rule.kind))
+            .unwrap_or_default();
         rule.filters
             .iter()
             .map(|clause| clause.summary_in(&qualifiers))
@@ -1306,53 +1310,87 @@ fn intake_rule_row(order: usize, rule: &ProjectIntake) -> impl IntoElement {
             .join(" and ")
     };
 
+    let summary = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(4.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(rule.name.clone())
+                        .shrink_and_truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.0)),
+                )
+                .child(
+                    text(format!("{name} · {kind}"))
+                        .shrink_and_truncate()
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(condition)
+                        .shrink_and_truncate()
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
+                )
+                .child(
+                    text("→")
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
+                )
+                .child(
+                    text(rule.assigned_workflow().unwrap_or("Unassigned").to_owned())
+                        .test_id(&format!("ps-rule-workflow-{rule_id}"))
+                        .shrink_and_truncate()
+                        .text_size(px(12.0)),
+                ),
+        );
     let row = view()
         .flex_row()
         .items_center()
         .px(px(16.0))
         .py(px(11.0))
+        .gap(px(10.0))
         .child(
-            view().w(px(56.0)).flex_shrink_0().child(
-                text(order.to_string())
-                    .text_size(px(13.0))
-                    .tabular_nums()
-                    .text_color(palette::text_muted()),
-            ),
+            text(order.to_string())
+                .text_size(px(13.0))
+                .tabular_nums()
+                .text_color(palette::text_muted()),
         )
-        .child(
-            view().flex_1().min_w(px(0.0)).child(
-                text(condition)
-                    .text_size(px(13.0))
-                    .text_color(palette::text_primary()),
-            ),
-        )
-        // A long workflow name is cut with an ellipsis, so Remove stays whole in the column.
         .child(
             view()
                 .test_id(&format!("ps-rule-workflow-column-{rule_id}"))
-                .w(px(230.0))
-                .flex_shrink_0()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    text(
-                        rule.workflow_name
-                            .clone()
-                            .unwrap_or_else(|| "Unassigned".into()),
-                    )
-                    .test_id(&format!("ps-rule-workflow-{rule_id}"))
-                    .shrink_and_truncate()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text_primary()),
-                )
+                .gap(px(10.0))
+                .child(summary)
+                .child(macos_switch(
+                    Some(format!("ps-intake-switch-{rule_id}")),
+                    format!(
+                        "Turn {} intake {}",
+                        if rule.enabled { "off" } else { "on" },
+                        rule.name
+                    ),
+                    rule.enabled,
+                    move || store::toggle_project_intake(rule_id),
+                ))
                 .child({
                     let remove_id = format!("ps-remove-rule-{rule_id}");
                     button()
                         .test_id(&remove_id)
-                        .accessibility_label(format!("Remove rule {order}"))
+                        .accessibility_label(format!("Remove intake {}", rule.name))
                         .on_press(move || {
                             let mut rows = store::active_project_settings().intakes;
                             if rows.remove(rule_id).is_ok() {
@@ -1371,12 +1409,22 @@ fn intake_rule_row(order: usize, rule: &ProjectIntake) -> impl IntoElement {
                         )
                 }),
         );
-    let mut block = view().child(row);
+    let mut block = view().test_id(&format!("ps-intake-{rule_id}")).child(row);
+    if let Some(reason) = unavailable {
+        block = block.child(
+            view().px(px(16.0)).pb(px(10.0)).child(
+                text(reason)
+                    .test_id(&format!("ps-intake-unavailable-{rule_id}"))
+                    .text_size(px(12.0))
+                    .text_color(palette::warning_text()),
+            ),
+        );
+    }
     if let Some(problem) = problem {
         block = block.child(
             view().px(px(16.0)).pb(px(10.0)).child(
                 text(format!(
-                    "{problem} Issues this rule sends there wait in the Work Queue."
+                    "{problem} {kind} this intake sends there wait in the Work Queue."
                 ))
                 .test_id(&format!("ps-rule-problem-{rule_id}"))
                 .text_size(px(12.0))

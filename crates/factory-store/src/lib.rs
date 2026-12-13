@@ -210,7 +210,7 @@ pub use project_settings::{
     toggle_project_archived, toggle_project_auto_cleanup_worktrees,
     toggle_project_auto_reload_workflows, toggle_project_auto_start,
     toggle_project_comment_summary, toggle_project_draft_prs, toggle_project_inherit_host_path,
-    toggle_project_isolated_worktrees, toggle_project_link_pr_closes_issue,
+    toggle_project_intake, toggle_project_isolated_worktrees, toggle_project_link_pr_closes_issue,
     toggle_project_load_dotenv, toggle_project_require_approval_for_ci,
     toggle_project_require_review_before_pr, toggle_project_trusted_authors_only,
     toggle_project_workflow, use_project_github_cli,

@@ -6476,6 +6476,7 @@ fn sync_with_unavailable_board(disabled: bool) {
         .unwrap();
     let mut row = ProjectIntake::new("Board", board.clone(), WorkKind::Issue);
     row.workflow_name = Some("review-it".into());
+    let board_intake = row.id;
     settings.intakes.add(row).unwrap();
     db.save_project_settings(project, &settings).unwrap();
 
@@ -6530,6 +6531,8 @@ fn sync_with_unavailable_board(disabled: bool) {
     );
     if disabled {
         app.wait_for_within("id:ps-source-unavailable-local-board", WAIT)
+            .unwrap();
+        app.wait_for_within(&format!("id:ps-intake-unavailable-{board_intake}"), WAIT)
             .unwrap();
         app.press("id:ps-source-edit-local-board").unwrap();
         app.press("id:ps-source-remove-local-board").unwrap();
