@@ -208,6 +208,10 @@ impl Registry {
                 }
             }
             Kind::Action => {
+                if value == &json!({"type":"bruk.recover"}) {
+                    *node = json!({"type":"@xstate.emit","event":{"type":"bruk.recovered"}});
+                    return Ok(());
+                }
                 if matches!(
                     value["type"].as_str(),
                     Some("@xstate.raise" | "@xstate.emit")

@@ -20,6 +20,7 @@ pub mod repository_hooks;
 pub mod run_diagram;
 pub mod run_hold;
 pub mod run_status;
+pub mod session;
 pub mod shell_safety;
 pub mod step_context;
 pub mod workflow_editor;
