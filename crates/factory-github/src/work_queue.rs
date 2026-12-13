@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use factory_module_api::issues::{
-    DEFAULT_TRUSTED_AUTHORS, Issue, IssueFilterClause, IssueFilterQualifier, IssueList,
+    DEFAULT_TRUSTED_AUTHORS, Issue, IssueFilterClause, IssueFilterQualifier, IssueList, WorkTarget,
     issue_reference, normalize_handle, standard,
 };
 
@@ -249,6 +249,21 @@ pub struct IntakeDiff {
     pub newly_queued: Vec<WorkKey>,
     pub ready_count: usize,
     pub unmatched_count: usize,
+}
+
+/// Counts describe only the records read when `complete` is false.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntakePreview {
+    pub matching: usize,
+    pub eligible: usize,
+    pub examples: Vec<IntakeExample>,
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntakeExample {
+    pub identifier: String,
+    pub title: String,
 }
 
 /// Last verified disposition, retained while a run owns the card. The tracker
@@ -1226,8 +1241,8 @@ impl ProjectWorkQueue {
         None
     }
 
-    fn intake_eligible(&self, key: &WorkKey, row: &ProjectIntake) -> bool {
-        match self.closed_work.get(key) {
+    fn intake_eligible(closed: Option<&ClosedWork>, row: &ProjectIntake) -> bool {
+        match closed {
             Some(ClosedWork::Done { completed_ms, .. }) => row.accepts_completion(*completed_ms),
             Some(ClosedWork::Excluded) => false,
             None => true,
@@ -1240,21 +1255,31 @@ impl ProjectWorkQueue {
         issue: &Issue,
         matches: &ProviderMatches,
     ) -> Option<Assignment> {
+        let id = self.winner(key, issue, matches, self.closed_work.get(key))?;
+        self.intakes.get(id).map(Assignment::from_intake)
+    }
+
+    fn winner(
+        &self,
+        key: &WorkKey,
+        issue: &Issue,
+        matches: &ProviderMatches,
+        closed: Option<&ClosedWork>,
+    ) -> Option<IntakeId> {
         if key.kind != issue.work_kind() {
             return None;
         }
         let route = self.intakes.route_with(
             &key.source_id,
             issue,
-            |row| self.intake_eligible(key, row),
+            |row| Self::intake_eligible(closed, row),
             |id, _| matches.contains(id, issue.number),
         )?;
-        let id = match route {
+        Some(match route {
             IntakeRoute::Assigned { intake_id, .. } | IntakeRoute::Unassigned { intake_id } => {
                 intake_id
             }
-        };
-        self.intakes.get(id).map(Assignment::from_intake)
+        })
     }
 
     fn record_winner(&mut self, key: &WorkKey, winner: Option<IntakeId>) {
@@ -1400,6 +1425,95 @@ impl ProjectWorkQueue {
             .collect()
     }
 
+    /// Read the draft and its possible predecessors from a settings snapshot
+    /// with the unsaved intake already added or edited in place.
+    pub fn preview_intake(
+        &self,
+        id: IntakeId,
+        mut fetch: impl FnMut(&[IssueFilterClause]) -> Result<IssueList, String>,
+        mut lookup: impl FnMut(WorkTarget) -> Result<Option<Issue>, String>,
+    ) -> Result<IntakePreview, String> {
+        let draft = self
+            .intakes
+            .get(id)
+            .ok_or_else(|| format!("Unknown intake '{id}'"))?;
+        let scope = ListingScope {
+            source_id: &draft.source_id,
+            kind: draft.kind,
+        };
+        let rows: Vec<_> = self
+            .intakes
+            .iter()
+            .take_while(|row| row.id != id)
+            .filter(|row| row.enabled && row.source_id == draft.source_id && row.kind == draft.kind)
+            .chain([draft])
+            .cloned()
+            .collect();
+        let known = self
+            .tracked_keys(scope.source_id)
+            .into_iter()
+            .filter(|key| scope.contains(key))
+            .map(|key| key.number);
+        let mut complete = true;
+        let mut lookup_error = None;
+        let listing = IntakeListing::read_with_known(
+            &rows,
+            |filters| {
+                let mut page = fetch(filters)?;
+                complete &= page.complete;
+                page.issues.retain(|issue| issue.work_kind() == scope.kind);
+                Ok(page)
+            },
+            known,
+            |number| match lookup(WorkTarget {
+                kind: scope.kind,
+                number,
+            }) {
+                Ok(issue) => {
+                    issue.filter(|issue| issue.work_kind() == scope.kind && issue.number == number)
+                }
+                Err(error) => {
+                    lookup_error = Some(error);
+                    None
+                }
+            },
+        )?;
+        if let Some(error) = lookup_error {
+            return Err(error);
+        }
+        let mut preview = IntakePreview {
+            matching: 0,
+            eligible: 0,
+            examples: Vec::new(),
+            complete,
+        };
+        let mut seen = BTreeSet::new();
+        let observed_ms = factory_types::current_unix_millis();
+        for issue in &listing.list.issues {
+            if !seen.insert(issue.number)
+                || !draft
+                    .matches_filters(issue, |row, _| listing.matches.contains(row, issue.number))
+            {
+                continue;
+            }
+            preview.matching += 1;
+            let key = scope.key(issue.number);
+            let closed = self.disposition(&key, issue, &self.tracker_name, observed_ms);
+            if self.author_failure(&key, issue).is_none()
+                && self.winner(&key, issue, &listing.matches, closed.as_ref()) == Some(id)
+            {
+                preview.eligible += 1;
+                if preview.examples.len() < 3 {
+                    preview.examples.push(IntakeExample {
+                        identifier: issue.reference(),
+                        title: issue.title.clone(),
+                    });
+                }
+            }
+        }
+        Ok(preview)
+    }
+
     /// Apply only the records a source returned. Even complete discovery can
     /// omit known work outside its time window.
     pub fn apply_issue_list(
@@ -1485,6 +1599,56 @@ impl ProjectWorkQueue {
         )
     }
 
+    /// Classify the fresh observation against prior completion history without recording it.
+    fn disposition(
+        &self,
+        key: &WorkKey,
+        issue: &Issue,
+        tracker: &str,
+        observed_ms: i64,
+    ) -> Option<ClosedWork> {
+        let selected = self
+            .source_rules
+            .get(&key.source_id)
+            .and_then(|rules| rules.completion_states.get(&key.kind));
+        let closed = issue.is_completed()
+            || issue
+                .tracker_state
+                .as_ref()
+                .is_some_and(|state| state.is_final);
+        let done = selected.map_or(closed, |ids| {
+            issue
+                .tracker_state
+                .as_ref()
+                .is_some_and(|state| ids.contains(&state.id))
+        });
+        if !done && !closed {
+            return None;
+        }
+        let disposition = if done {
+            // First sight of an undated final state is historical. Polling
+            // the same state again must never advance its completion date.
+            let completed_ms = match issue.completed_at.as_deref() {
+                Some(date) => chrono::DateTime::parse_from_rfc3339(date)
+                    .ok()
+                    .map(|at| at.timestamp_millis()),
+                None => match self.closed_work.get(key) {
+                    Some(ClosedWork::Done { completed_ms, .. }) => *completed_ms,
+                    _ if self.intake_winners.contains_key(key) => Some(observed_ms),
+                    _ => None,
+                },
+            };
+            ClosedWork::Done {
+                tracker: tracker.to_owned(),
+                completed_ms,
+                repeat: None,
+            }
+        } else {
+            ClosedWork::Excluded
+        };
+        Some(disposition)
+    }
+
     /// Apply returned issues, showing tracker completions in Done.
     ///
     /// Preserves active items, worked-on items without a new winner,
@@ -1518,10 +1682,6 @@ impl ProjectWorkQueue {
         if !label.is_empty() {
             self.repo_slug = label.to_owned();
         }
-        let selected = self
-            .source_rules
-            .get(scope.source_id)
-            .and_then(|rules| rules.completion_states.get(&scope.kind));
         let tracker = match self.tracker_name.trim() {
             "" => "the tracker",
             name => name,
@@ -1531,44 +1691,12 @@ impl ProjectWorkQueue {
         let mut open = Vec::new();
         for issue in issues {
             let key = scope.key(issue.number);
-            let closed = issue.is_completed()
-                || issue
-                    .tracker_state
-                    .as_ref()
-                    .is_some_and(|state| state.is_final);
-            let done = selected.map_or(closed, |ids| {
-                issue
-                    .tracker_state
-                    .as_ref()
-                    .is_some_and(|state| ids.contains(&state.id))
-            });
             self.issue_labels.insert(key.clone(), issue.labels.clone());
             self.issue_snapshots.insert(key.clone(), issue.clone());
-            if !done && !closed {
+            let Some(disposition) = self.disposition(&key, issue, tracker, observed_ms) else {
                 self.closed_work.remove(&key);
                 open.push(issue);
                 continue;
-            }
-            let disposition = if done {
-                // First sight of an undated final state is historical. Polling
-                // the same state again must never advance its completion date.
-                let completed_ms = match issue.completed_at.as_deref() {
-                    Some(date) => chrono::DateTime::parse_from_rfc3339(date)
-                        .ok()
-                        .map(|at| at.timestamp_millis()),
-                    None => match self.closed_work.get(&key) {
-                        Some(ClosedWork::Done { completed_ms, .. }) => *completed_ms,
-                        _ if self.intake_winners.contains_key(&key) => Some(observed_ms),
-                        _ => None,
-                    },
-                };
-                ClosedWork::Done {
-                    tracker: tracker.to_owned(),
-                    completed_ms,
-                    repeat: None,
-                }
-            } else {
-                ClosedWork::Excluded
             };
             if disposition == ClosedWork::Excluded {
                 self.intake_winners.remove(&key);
@@ -2454,7 +2582,7 @@ impl ProjectWorkQueue {
                 && !matches!(self.closed_work.get(key), Some(ClosedWork::Excluded))
             {
                 let winner = IntakeWinner::from_snapshot(current, &key.source_id, issue, |row| {
-                    self.intake_eligible(key, row)
+                    Self::intake_eligible(self.closed_work.get(key), row)
                 });
                 self.intake_winners.insert(key.clone(), winner);
             }

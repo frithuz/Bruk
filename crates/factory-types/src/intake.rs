@@ -80,6 +80,19 @@ impl ProjectIntake {
                     .is_some_and(|(at, since)| at >= since))
     }
 
+    /// Filter membership alone, before routing and completion rules.
+    pub fn matches_filters(
+        &self,
+        issue: &Issue,
+        mut source_matches: impl FnMut(IntakeId, &IssueFilterClause) -> bool,
+    ) -> bool {
+        self.filters.iter().all(|clause| {
+            clause
+                .matches(issue)
+                .unwrap_or_else(|| source_matches(self.id, clause))
+        })
+    }
+
     pub fn assigned_workflow(&self) -> Option<&str> {
         self.workflow_name
             .as_deref()
@@ -298,11 +311,7 @@ impl ProjectIntakes {
                 && row.kind == issue.work_kind()
                 && (!done || row.accept_done)
                 && eligible(row)
-                && row.filters.iter().all(|clause| {
-                    clause
-                        .matches(issue)
-                        .unwrap_or_else(|| source_matches(row.id, clause))
-                })
+                && row.matches_filters(issue, &mut source_matches)
         })?;
         let intake_id = winner.id;
         Some(match winner.assigned_workflow() {

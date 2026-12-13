@@ -506,3 +506,134 @@ fn edited_filters_cannot_replay_the_original_intake_but_allow_a_new_unassigned_w
     assert_eq!(item.workflow_name, "Unassigned");
     assert!(!queue.automatic_start_allowed(item));
 }
+
+#[test]
+fn preview_routes_unique_matches_at_the_edited_position_without_recording_them() {
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList};
+    use factory_types::{ProjectSourceId, WorkKind};
+
+    let source = ProjectSourceId::new("repo");
+    let row = |name| ProjectIntake::new(name, source.clone(), WorkKind::Issue);
+    let mut earlier = row("Earlier");
+    earlier
+        .filters
+        .push(IssueFilterClause::raw("area", "backend", false));
+    let mut disabled = row("Disabled");
+    disabled.enabled = false;
+    let draft = row("Draft");
+    let mut later = row("Later");
+    later
+        .filters
+        .push(IssueFilterClause::raw("area", "frontend", false));
+    let mut queue = ProjectWorkQueue::empty("project");
+    queue.intakes =
+        ProjectIntakes::try_from(vec![earlier.clone(), disabled, draft.clone(), later]).unwrap();
+    let team = IssueFilterClause::raw("team", "eng", false);
+    queue
+        .intakes
+        .edit(draft.id, |row| row.filters.push(team.clone()))
+        .unwrap();
+    let before = queue.clone();
+    let preview = queue
+        .preview_intake(
+            draft.id,
+            |filters| {
+                let end = if filters.is_empty() {
+                    60
+                } else if filters == earlier.filters {
+                    35
+                } else {
+                    assert_eq!(filters, std::slice::from_ref(&team));
+                    50
+                };
+                let issues = (1..=end)
+                    .chain([1, end])
+                    .map(|n| {
+                        Issue::new(n, format!("Task {n}"), "")
+                            .with_key(format!("ENG-{n}"))
+                            .with_author_trusted(true)
+                    })
+                    .collect();
+                Ok(IssueList::new("repo", issues).with_server_filtered(true))
+            },
+            |_| panic!("no known work"),
+        )
+        .unwrap();
+    assert!(preview.complete);
+    assert_eq!((preview.matching, preview.eligible), (50, 15));
+    assert_eq!(
+        preview
+            .examples
+            .iter()
+            .map(|e| (e.identifier.as_str(), e.title.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("ENG-36", "Task 36"),
+            ("ENG-37", "Task 37"),
+            ("ENG-38", "Task 38")
+        ]
+    );
+    assert_eq!(queue, before);
+}
+
+#[test]
+fn preview_separates_filter_hits_from_trust_and_completion_and_reports_partial_reads() {
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList, PullRequest};
+    use factory_types::{ProjectSourceId, WorkKind};
+
+    let source = ProjectSourceId::new("repo");
+    let mut queue = ProjectWorkQueue::empty("project");
+    let mut draft = ProjectIntake::new("Draft", source.clone(), WorkKind::Issue);
+    draft.filters.push(IssueFilterClause::label("bug"));
+    draft.accept_done = true;
+    let id = draft.id;
+    queue.intakes.add(draft).unwrap();
+    let bug = |n| {
+        Issue::new(n, "Bug", "")
+            .with_label("bug")
+            .with_author_trusted(true)
+    };
+    let fetch = |_: &[IssueFilterClause]| {
+        Ok(IssueList::new(
+            "repo",
+            vec![
+                bug(1).with_author_trusted(false),
+                bug(2).with_completed_at("2001-01-01T00:00:00Z"),
+                bug(3).with_pull_request(PullRequest::new(
+                    "fix",
+                    "main",
+                    "abc",
+                    false,
+                    "refs/pull/3/head",
+                )),
+                Issue::new(4, "Feature", "").with_author_trusted(true),
+            ],
+        )
+        .with_complete(false))
+    };
+    let preview = queue.preview_intake(id, fetch, |_| Ok(None)).unwrap();
+    assert!(!preview.complete);
+    assert_eq!((preview.matching, preview.eligible), (2, 0));
+    assert!(preview.examples.is_empty());
+
+    queue
+        .intakes
+        .edit(id, |row| row.include_already_completed = true)
+        .unwrap();
+    let preview = queue.preview_intake(id, fetch, |_| Ok(None)).unwrap();
+    assert_eq!(preview.eligible, 1);
+    assert_eq!(preview.examples[0].identifier, "#2");
+    queue.apply_issue_list(
+        &source,
+        WorkKind::Issue,
+        "Tracker",
+        &IssueList::new("repo", vec![bug(5)]),
+    );
+    let error = queue
+        .preview_intake(id, fetch, |target| {
+            assert_eq!(target.number, 5);
+            Err("Lookup failed".to_owned())
+        })
+        .unwrap_err();
+    assert_eq!(error, "Lookup failed");
+}
