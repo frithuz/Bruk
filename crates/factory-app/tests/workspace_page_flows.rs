@@ -46,11 +46,31 @@ fn lists_the_projects_catalog_and_starts_a_real_run_from_its_inputs() {
         &[
             (
                 "ship.yaml",
-                "id: ship\nname: Ship\ndescription: Ships a release\ninputs:\n  note:\n    required: true\n    description: What ships.\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo \"shipping {{ inputs.note }}\"\n",
+                r##"id: ship
+meta:
+  bruk:
+    name: Ship
+    inputs:
+      note: {required: true, description: What ships.}
+description: Ships a release
+initial: Check
+states:
+  Check:
+    invoke:
+      id: check
+      src: bruk.shell
+      input:
+        command: echo "shipping $NOTE"
+        env: {NOTE: "{{ inputs.note }}"}
+      onDone: {target: done}
+  done: {type: final}
+"##,
             ),
             (
                 "nameless.yaml",
-                "id: nameless\nsteps:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+                r##"initial: done
+states: {done: {type: final}}
+"##,
             ),
         ],
     );
@@ -59,7 +79,15 @@ fn lists_the_projects_catalog_and_starts_a_real_run_from_its_inputs() {
         &ledger,
         &[(
             "audit.yaml",
-            "id: audit\nname: Audit\ndescription: Audits the books\nsteps:\n  - kind: shell_command\n    id: audit\n    name: Audit\n    command: echo audited\n",
+            r##"id: audit
+meta: {bruk: {name: Audit}}
+description: Audits the books
+initial: Audit
+states:
+  Audit:
+    invoke: {id: audit, src: bruk.shell, input: {command: echo audited}, onDone: {target: done}}
+  done: {type: final}
+"##,
         )],
     );
 
@@ -214,11 +242,27 @@ fn lists_the_projects_runs_and_opens_any_of_them() {
         &[
             (
                 "tag.yaml",
-                "id: tag\nname: Tag\ndescription: Tags a release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: echo tagged\n",
+                r##"id: tag
+meta: {bruk: {name: Tag}}
+description: Tags a release
+initial: Tag
+states:
+  Tag:
+    invoke: {id: tag, src: bruk.shell, input: {command: echo tagged}, onDone: {target: done}}
+  done: {type: final}
+"##,
             ),
             (
                 "slow.yaml",
-                "id: slow\nname: Slow\ndescription: Takes its time\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: sleep 3\n",
+                r##"id: slow
+meta: {bruk: {name: Slow}}
+description: Takes its time
+initial: Wait
+states:
+  Wait:
+    invoke: {id: wait, src: bruk.shell, input: {command: sleep 3}, onDone: {target: done}}
+  done: {type: final}
+"##,
             ),
         ],
     );
@@ -293,11 +337,27 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
         &[
             (
                 "slow.yaml",
-                "id: slow\nname: Slow\ndescription: Takes its time\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: sleep 30\n",
+                r##"id: slow
+meta: {bruk: {name: Slow}}
+description: Takes its time
+initial: Wait
+states:
+  Wait:
+    invoke: {id: wait, src: bruk.shell, input: {command: sleep 30}, onDone: {target: done}}
+  done: {type: final}
+"##,
             ),
             (
                 "gate.yaml",
-                "id: gate\nname: Gate\ndescription: Waits for a person\nsteps:\n  - kind: approval_gate\n    id: approve\n    name: Approval\n    prompt: Ship it?\n",
+                r##"id: gate
+meta: {bruk: {name: Gate}}
+description: Waits for a person
+initial: Approval
+states:
+  Approval:
+    invoke: {id: approve, src: bruk.gate, input: {prompt: 'Ship it?'}, onDone: {target: done}}
+  done: {type: final}
+"##,
             ),
         ],
     );
@@ -368,7 +428,22 @@ fn stops_a_running_run_and_approves_a_waiting_gate_from_the_workspace() {
 /// A workflow whose one shell step waits at `gate` until the test lets it go: `id` and `name`.
 fn gated_workflow(id: &str, name: &str, gate: &Gate) -> String {
     format!(
-        "id: {id}\nname: {name}\ndescription: Waits for the test\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: read _ < {}\n",
+        r##"id: {id}
+meta:
+  bruk:
+    name: {name}
+description: Waits for the test
+initial: Wait
+states:
+  Wait:
+    invoke:
+      id: wait
+      src: bruk.shell
+      input:
+        command: read _ < {}
+      onDone: {{target: done}}
+  done: {{type: final}}
+"##,
         gate.path().display()
     )
 }
@@ -387,7 +462,15 @@ fn a_run_ending_leaves_the_workspaces_buttons_in_place() {
         &[
             (
                 "tag.yaml",
-                "id: tag\nname: Tag\ndescription: Tags a release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: echo tagged\n",
+                r##"id: tag
+meta: {bruk: {name: Tag}}
+description: Tags a release
+initial: Tag
+states:
+  Tag:
+    invoke: {id: tag, src: bruk.shell, input: {command: echo tagged}, onDone: {target: done}}
+  done: {type: final}
+"##,
             ),
             ("first.yaml", &gated_workflow("first", "First", &first)),
             ("second.yaml", &gated_workflow("second", "Second", &second)),
@@ -470,7 +553,14 @@ fn save_held_run(db_path: &Path, root: &Path) {
     .unwrap();
     let workflow = factory_core::WorkflowDef::parse_yaml(
         "fix",
-        "id: fix\nname: Fix\nsteps:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    provider: claude\n    prompt: Plan it\n",
+        r##"id: fix
+meta: {bruk: {name: Fix}}
+initial: Plan
+states:
+  Plan:
+    invoke: {id: plan, src: bruk.agent, input: {provider: claude, prompt: Plan it}, onDone: {target: done}}
+  done: {type: final}
+"##,
         factory_core::DefinitionOrigin::BuiltIn,
         "fix.yaml",
     )
@@ -561,7 +651,15 @@ fn a_fresh_project_sums_up_cleanly_and_opens_its_pages_from_the_workspace() {
         &payments,
         &[(
             "tag.yaml",
-            "id: tag\nname: Tag\ndescription: Tags a release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: echo tagged\n",
+            r##"id: tag
+meta: {bruk: {name: Tag}}
+description: Tags a release
+initial: Tag
+states:
+  Tag:
+    invoke: {id: tag, src: bruk.shell, input: {command: echo tagged}, onDone: {target: done}}
+  done: {type: final}
+"##,
         )],
     );
     let mut app = start_with_db(temp.path().join("factory.db"));
@@ -669,7 +767,15 @@ fn the_workspace_follows_the_projects_runs_and_inbox_items_as_they_change() {
         &payments,
         &[(
             "gate.yaml",
-            "id: gate\nname: Gate\ndescription: Waits for a person\nsteps:\n  - kind: approval_gate\n    id: approve\n    name: Approval\n    prompt: Ship it?\n",
+            r##"id: gate
+meta: {bruk: {name: Gate}}
+description: Waits for a person
+initial: Approval
+states:
+  Approval:
+    invoke: {id: approve, src: bruk.gate, input: {prompt: 'Ship it?'}, onDone: {target: done}}
+  done: {type: final}
+"##,
         )],
     );
     let ledger = temp.path().join("ledger");
@@ -1057,7 +1163,15 @@ fn the_run_history_follows_runs_as_they_go_and_marks_held_ones() {
         &payments,
         &[(
             "slow.yaml",
-            "id: slow\nname: Slow\ndescription: Takes its time\nsteps:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: sleep 3\n",
+            r##"id: slow
+meta: {bruk: {name: Slow}}
+description: Takes its time
+initial: Wait
+states:
+  Wait:
+    invoke: {id: wait, src: bruk.shell, input: {command: sleep 3}, onDone: {target: done}}
+  done: {type: final}
+"##,
         )],
     );
     save_held_run(&db_path, &payments);
@@ -1119,7 +1233,15 @@ fn a_workflows_recent_runs_open_the_run_pressed_and_all_its_runs() {
         &payments,
         &[(
             "tag.yaml",
-            "id: tag\nname: Tag\ndescription: Tags a release\nsteps:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: echo tagged\n",
+            r##"id: tag
+meta: {bruk: {name: Tag}}
+description: Tags a release
+initial: Tag
+states:
+  Tag:
+    invoke: {id: tag, src: bruk.shell, input: {command: echo tagged}, onDone: {target: done}}
+  done: {type: final}
+"##,
         )],
     );
     let mut app = start_with_db(temp.path().join("factory.db"));
@@ -1178,7 +1300,17 @@ fn the_run_history_workflow_filter_cuts_a_long_workflow_name() {
         &[(
             "triage.yaml",
             &format!(
-                "id: triage\nname: {LONG_WORKFLOW_NAME}\ndescription: Triages issues\nsteps:\n  - kind: shell_command\n    id: triage\n    name: Triage\n    command: echo triaged\n"
+                r##"id: triage
+meta:
+  bruk:
+    name: {LONG_WORKFLOW_NAME}
+description: Triages issues
+initial: Triage
+states:
+  Triage:
+    invoke: {{id: triage, src: bruk.shell, input: {{command: echo triaged}}, onDone: {{target: done}}}}
+  done: {{type: final}}
+"##
             ),
         )],
     );
@@ -1244,7 +1376,15 @@ fn a_long_workflow_name_and_pack_badge_stay_inside_their_workspace_tile() {
         &payments,
         &[(
             "ship.yaml",
-            "id: ship\nname: Ship\ndescription: Ships a release\nsteps:\n  - kind: shell_command\n    id: ship\n    name: Ship\n    command: echo shipped\n",
+            r##"id: ship
+meta: {bruk: {name: Ship}}
+description: Ships a release
+initial: Ship
+states:
+  Ship:
+    invoke: {id: ship, src: bruk.shell, input: {command: echo shipped}, onDone: {target: done}}
+  done: {type: final}
+"##,
         )],
     );
     let pack = temp.path().join(LONG_PACK_NAME);
@@ -1252,7 +1392,17 @@ fn a_long_workflow_name_and_pack_badge_stay_inside_their_workspace_tile() {
     std::fs::write(
         pack.join("workflows/triage.yaml"),
         format!(
-            "id: triage\nname: {LONG_WORKFLOW_NAME}\ndescription: Triages issues\nsteps:\n  - kind: shell_command\n    id: triage\n    name: Triage\n    command: echo triaged\n"
+            r##"id: triage
+meta:
+  bruk:
+    name: {LONG_WORKFLOW_NAME}
+description: Triages issues
+initial: Triage
+states:
+  Triage:
+    invoke: {{id: triage, src: bruk.shell, input: {{command: echo triaged}}, onDone: {{target: done}}}}
+  done: {{type: final}}
+"##
         ),
     )
     .unwrap();
