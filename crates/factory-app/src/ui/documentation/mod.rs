@@ -2,6 +2,7 @@
 mod contents;
 mod navigation;
 mod reader;
+mod search;
 
 use navigation::{Visit, navigate};
 
@@ -128,15 +129,7 @@ fn surface() -> impl IntoElement {
                 .flex_row()
                 .flex_1()
                 .min_h(px(0.))
-                .child(
-                    view()
-                        .w(px(260.))
-                        .flex_shrink_0()
-                        .bg(palette::sidebar_bg())
-                        .border_r_1()
-                        .border_color(palette::border_color())
-                        .child(contents::contents()),
-                )
+                .child(search::sidebar())
                 .child(
                     view()
                         .flex_1()

@@ -288,3 +288,100 @@ fn same_page_visits_restore_offsets_without_recording_scrolls() {
     palette(&mut app, "docs", "documentation");
     assert_eq!(heading_top(&app, "parallel-blocks"), second);
 }
+
+const SEARCH: &str = "id:docs-search";
+fn query(app: &mut App, q: &str) {
+    app.clear(SEARCH).unwrap();
+    app.type_text(SEARCH, q).unwrap();
+}
+
+fn check_results(app: &App, q: &str, limit: usize) {
+    let expected = factory_manual::search(q, limit);
+    let ids = app
+        .screen()
+        .layout_nodes()
+        .iter()
+        .filter_map(|node| {
+            node.test_id
+                .as_deref()?
+                .strip_prefix("docs-hit-")
+                .map(String::from)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        expected
+            .iter()
+            .map(|h| format!("{}#{}", h.page.id, h.heading.id))
+            .collect::<Vec<_>>()
+    );
+    for hit in expected {
+        assert!(
+            app.screen().texts().contains(&hit.excerpt.as_str()),
+            "{}",
+            hit.excerpt
+        );
+    }
+}
+
+#[test]
+fn search_keeps_the_shared_order_and_query_across_visits() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    app.press_key("mod+f").unwrap();
+    app.press_key("i").unwrap();
+    assert_eq!(app.screen().input_text(SEARCH).unwrap(), Some("i"));
+    for q in [
+        "intake settings",
+        "onDone",
+        "ONDONE",
+        "How do I retry a failed check?",
+    ] {
+        query(&mut app, q);
+        check_results(&app, q, 8);
+    }
+    let q = "How do I retry a failed check?";
+    let hits = factory_manual::search(q, 8);
+    app.press_key("down").unwrap();
+    app.press_key("up").unwrap();
+    for _ in 0..hits
+        .iter()
+        .position(|h| h.heading.id == "retry-step-on-a-failed-run")
+        .unwrap()
+    {
+        app.press_key("down").unwrap();
+    }
+    app.press_key("enter").unwrap();
+    assert!((80.0..740.0).contains(&heading_top(&app, "retry-step-on-a-failed-run")));
+    app.press("id:docs-hit-workflows/statecharts#failure-and-bounded-retries")
+        .unwrap();
+    assert!((80.0..740.0).contains(&heading_top(&app, "failure-and-bounded-retries")));
+    check_results(&app, q, 8);
+    app.press_key("escape").unwrap();
+    assert!(
+        app.screen()
+            .selected("id:docs-topic-workflows/statecharts")
+            .unwrap()
+    );
+}
+
+#[test]
+fn misses_and_more_results_leave_the_article_alone() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    query(&mut app, "workflow");
+    for _ in 1..8 {
+        app.press_key("down").unwrap();
+    }
+    let last = factory_manual::search("workflow", 8).pop().unwrap();
+    let last = format!("id:docs-hit-{}#{}", last.page.id, last.heading.id);
+    assert!(app.screen().selected(&last).unwrap());
+    Layout::of(app.screen()).assert_inside(&last, "id:docs-results");
+    app.press("id:docs-more").unwrap();
+    check_results(&app, "workflow", 16);
+    query(&mut app, "nohitsforthisterm");
+    app.wait_for("text:/No matches/").unwrap();
+    assert!(!app.screen().enabled("id:docs-back").unwrap());
+    app.press("id:docs-clear").unwrap();
+    assert!(app.screen().selected("id:docs-topic-index").unwrap());
+}
