@@ -164,7 +164,15 @@ pub fn start_with_db_and_secret_store(
     db_path: PathBuf,
     store: Arc<dyn factory_core::secrets::SecretStore>,
 ) -> App {
-    let (mut config, work) = db_config(db_path, OsString::new());
+    start_with_db_path_and_secret_store(db_path, OsString::new(), store)
+}
+
+pub fn start_with_db_path_and_secret_store(
+    db_path: PathBuf,
+    path_env: OsString,
+    store: Arc<dyn factory_core::secrets::SecretStore>,
+) -> App {
+    let (mut config, work) = db_config(db_path, path_env);
     let mut store_in_place = Registry::new();
     store_in_place.setup(move || factory_store::replace_secret_store(Arc::clone(&store)));
     config.ui_sets.push(store_in_place);

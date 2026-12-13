@@ -3829,6 +3829,7 @@ fn github_settings_saved_before_the_module_become_its_settings() {
 /// It's a Plan in place of the itsaplan placeholder (BRUK-195), against faked It's a Plan answers.
 #[cfg(unix)]
 mod its_a_plan {
+    mod two_sources;
     use std::{
         path::Path,
         sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -3871,9 +3872,22 @@ mod its_a_plan {
     /// acme.OPS, whose it can only read), acme.MKT on a board of every kind of column, #12 in Todo
     /// and #14 in In Progress, and #11, completed yesterday, each created by Ada, one of the
     /// project's members. It keeps every request it gets.
-    #[derive(Default)]
     struct FakePlan {
         requests: Mutex<Vec<HttpRequest>>,
+        issues: Mutex<Vec<Value>>,
+    }
+
+    impl Default for FakePlan {
+        fn default() -> Self {
+            Self {
+                requests: Mutex::default(),
+                issues: Mutex::new(vec![
+                    listed(12, 2, None),
+                    listed(14, 3, None),
+                    listed(11, 4, Some(&yesterday())),
+                ]),
+            }
+        }
     }
 
     impl FakePlan {
@@ -3893,7 +3907,7 @@ mod its_a_plan {
                 .collect()
         }
 
-        fn answer(url: &str) -> (u16, Value) {
+        fn answer(&self, url: &str) -> (u16, Value) {
             if url == format!("{SERVER}/api/me") {
                 return (200, me());
             }
@@ -3905,12 +3919,12 @@ mod its_a_plan {
             }
             // A column's issues, read a page at a time: one page each here.
             if let Some(query) = url.strip_prefix(&format!("{PROJECT}/issues?columnId=")) {
-                let issues = match query.split('&').next() {
-                    Some("2") => vec![listed(12, 2, None)],
-                    Some("3") => vec![listed(14, 3, None)],
-                    Some("4") => vec![listed(11, 4, Some(&yesterday()))],
-                    _ => Vec::new(),
-                };
+                let column = query.split('&').next().unwrap().parse::<u64>().unwrap();
+                let issues = lock(&self.issues)
+                    .iter()
+                    .filter(|issue| issue["columnId"] == column)
+                    .cloned()
+                    .collect();
                 return (200, Value::Array(issues));
             }
             if let Some(number) = url
@@ -3937,7 +3951,7 @@ mod its_a_plan {
             request: HttpRequest,
             _cancel: &CancelToken,
         ) -> Result<HttpResponse, HttpError> {
-            let (status, body) = Self::answer(&request.url);
+            let (status, body) = self.answer(&request.url);
             let url = request.url.clone();
             lock(&self.requests).push(request);
             Ok(
