@@ -1038,7 +1038,7 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
     // Switch back to All, approve the Review gate, and inspect Answered today.
     app.press("id:inbox-filter-all").unwrap();
     app.press("id:inbox-row-req-71d0").unwrap();
-    app.wait_for("Approve & Open PR").unwrap();
+    app.wait_for("role:button[Approve]").unwrap();
     assert!(app.screen().shows("src/auth/retry.ts"));
     app.press("id:inbox-approve-review").unwrap();
     app.wait_for("2 agents waiting · oldest 25 min · 3 still working")
@@ -1048,7 +1048,7 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
     app.press("id:inbox-answered-toggle").unwrap();
     app.wait_for("id:inbox-answered-row-req-71d0").unwrap();
     app.press("id:inbox-answered-row-req-71d0").unwrap();
-    app.wait_for("Approved & opened PR").unwrap();
+    app.wait_for("Approved").unwrap();
 
     // Open the underlying run in the primary window, then return to Inbox via ⌘I.
     app.press("id:inbox-open-run").unwrap();

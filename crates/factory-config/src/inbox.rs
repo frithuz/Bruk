@@ -368,7 +368,7 @@ impl AttentionRequest {
         match self.kind {
             AttentionRequestKind::Permission => "Allow Once",
             AttentionRequestKind::Question => "Send Answer",
-            AttentionRequestKind::Review => "Approve & Open PR",
+            AttentionRequestKind::Review => "Approve",
             AttentionRequestKind::LoopExhausted => "Grant 3 More Attempts",
             AttentionRequestKind::Setup => match &self.body {
                 AttentionRequestBody::McpProblem(detail) => {
@@ -1057,7 +1057,7 @@ impl InboxState {
         if self.offers_own_choices(id) {
             return None;
         }
-        self.resolve_request(id, "Approved & opened PR".to_owned(), note)
+        self.resolve_request(id, "Approved".to_owned(), note)
     }
 
     /// Requests changes at the review `id`; `None`, leaving it waiting, for one that offers its

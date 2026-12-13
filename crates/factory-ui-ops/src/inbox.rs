@@ -1650,7 +1650,7 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
         answers = answers
             .child(review_answer_button(
                 "inbox-approve-review",
-                "Approve & Open PR",
+                req.primary_action_label(),
                 true,
                 store::inbox_approve_review,
             ))

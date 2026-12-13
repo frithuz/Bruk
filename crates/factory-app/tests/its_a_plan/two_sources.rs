@@ -8,17 +8,22 @@ use factory_core::{
     secrets::{EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, Sharing},
     storage::TwoStoreSecrets,
 };
-use factory_module_api::{ModuleId, services::SettingsScope};
+use factory_module_api::{
+    ModuleId,
+    services::{HttpMethod, SettingsScope},
+};
 use factory_modules::{
     SettingsBackend, SqliteSettings,
     testing::{BuiltinAgent, FakeTurnEnd, ModuleUnderTest},
 };
-use factory_types::{ProjectIntake, ProjectSourceId, WorkKind};
+use factory_types::{ProjectIntake, ProjectSourceId, WorkKey, WorkKind};
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::{FakePlan, PROJECT_KEY, SERVER, listed, lock, modules};
+use super::{FakePlan, PROJECT_KEY, SERVER, listed, lock, modules, yesterday};
 use crate::{common::*, local_origin};
+
+const FINDINGS: &str = "The change to fix.txt looks good. No issues found.";
 
 struct Fixture {
     temp: TempDir,
@@ -122,7 +127,7 @@ impl Fixture {
         }
         db.save_project_settings(project.id, &settings).unwrap();
         let plan = Arc::new(FakePlan::default());
-        *lock(&plan.issues) = vec![listed(12, 2, None)];
+        *lock(&plan.issues) = vec![listed(12, 2, None), listed(48, 4, Some(&yesterday()))];
         Self {
             temp,
             db_path,
@@ -133,11 +138,30 @@ impl Fixture {
 
     fn start(&self) -> App {
         let agent = BuiltinAgent::Codex;
-        let fake = agent.fake().on_prompt(|turn| {
+        let reviewed = self.temp.path().join("reviewed");
+        let fake = agent.fake().on_prompt(move |turn| {
             if turn.prompt_text().contains("Implement the planned changes") {
                 fs::write(turn.cwd().unwrap().join("fix.txt"), "Fixed\n").unwrap();
             }
-            turn.message("Checked the fix.");
+            if turn
+                .prompt_text()
+                .contains("Review the pull request in this checkout")
+            {
+                assert_eq!(
+                    fs::read_to_string(turn.cwd().unwrap().join("fix.txt")).unwrap(),
+                    "Fixed\n"
+                );
+                let head = std::process::Command::new("git")
+                    .current_dir(turn.cwd().unwrap())
+                    .args(["rev-parse", "HEAD"])
+                    .output()
+                    .unwrap();
+                assert!(head.status.success(), "{head:?}");
+                fs::write(&reviewed, head.stdout).unwrap();
+                turn.message(FINDINGS);
+            } else {
+                turn.message("Checked the fix.");
+            }
             FakeTurnEnd::end_turn()
         });
         let mut loaded = modules(&self.plan);
@@ -172,28 +196,76 @@ case "$*" in
   api*state=closed*) echo '[]' ;;
   api*repos/REPOSITORY/pulls*)
     if test -f "$root/pull.json"; then cat "$root/pull.json"; else echo '[]'; fi ;;
-  "issue comment 48 --repo REPOSITORY --body "*) printf '%s\n' "$7" >> "$root/comments" ;;
+  "issue comment "*) printf '%s\n' "$*" >> "$root/comments" ;;
   *) exit 1 ;;
 esac
 "#;
 
 #[test]
-fn automatic_intakes_use_local_services() {
+fn fix_plan_issue_then_review_the_pushed_pull_request_after_restart() {
     let fixture = Fixture::new("auto-flow");
+    let root = fixture.temp.path();
+    let pull = root.join("pull.json");
+    let comments = root.join("comments");
     let mut app = fixture.start();
     app.press("id:sidebar-inbox-btn").unwrap();
     app.wait_for("Review gate").unwrap();
+    assert!(!pull.exists());
     app.press("id:inbox-approve-review").unwrap();
-    wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
+    let fix_id = wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
     app.wait_until_idle().unwrap();
-    assert!(fixture.temp.path().join("pull.json").exists());
-
     drop(app);
+
+    let db = ProjectDatabase::open(&fixture.db_path).unwrap();
+    let fix = db.get_workflow_run_by_id(&fix_id).unwrap().unwrap();
+    let plan_issue =
+        |number| WorkKey::new(ProjectSourceId::new("itsaplan"), WorkKind::Issue, number);
+    assert_eq!(fix.work_key, Some(plan_issue(12)));
+    assert_eq!(fix.workflow_name, "Fix issue");
+    let pulls: serde_json::Value = serde_json::from_slice(&fs::read(pull).unwrap()).unwrap();
+    assert_eq!(pulls[0]["number"], 48);
+    assert_eq!(pulls[0]["head"]["ref"], fix.branch_name);
+    assert_ne!(fix.branch_name, "main");
+    assert!(!root.join("auto-flow/fix.txt").exists());
+    // Completed MKT-48 is already in the queue when GitHub first lists PR #48.
+    let queue = db.load_project_work_queue(fix.project_id).unwrap().unwrap();
+    assert_eq!(
+        queue.work_item(&plan_issue(48)).unwrap().key.as_deref(),
+        Some("MKT-48")
+    );
+    assert_eq!(db.list_all_workflow_runs().unwrap().len(), 1);
+
+    let before_review = fixture.plan.sent();
     let mut app = fixture.start();
     app.press("id:sidebar-inbox-btn").unwrap();
     app.wait_for("Review findings").unwrap();
-    app.press("id:inbox-approve-review").unwrap();
-    wait_for_run_saved(&mut app, 2, RunExecutionState::Succeeded);
+    assert!(app.screen().texts().iter().any(|text| {
+        text.contains("Approve to post the following comment on pull request #48.")
+            && text.trim_end().ends_with(FINDINGS)
+    }));
+    assert_eq!(
+        pulls[0]["head"]["sha"],
+        fs::read_to_string(root.join("reviewed")).unwrap().trim()
+    );
+    assert!(!comments.exists());
+    app.press("role:button[Approve]").unwrap();
+    let review_id = wait_for_run_saved(&mut app, 2, RunExecutionState::Succeeded);
     app.wait_until_idle().unwrap();
-    assert!(fixture.temp.path().join("comments").exists());
+    let review = db.get_workflow_run_by_id(&review_id).unwrap().unwrap();
+    assert_eq!(review.workflow_name, "Review a pull request");
+    assert_eq!(
+        review.work_key,
+        Some(WorkKey::new(
+            ProjectSourceId::new("github"),
+            WorkKind::PullRequest,
+            48
+        ))
+    );
+    assert_eq!(
+        fs::read_to_string(comments).unwrap(),
+        format!("issue comment 48 --repo acme/auto-flow --body {FINDINGS}\n")
+    );
+    for request in &lock(&fixture.plan.requests)[before_review..] {
+        assert_eq!(request.method, HttpMethod::Get, "{}", request.url);
+    }
 }
