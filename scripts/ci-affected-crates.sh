@@ -30,6 +30,7 @@ factory-github
 factory-secrets
 factory-config
 factory-mcp
+factory-manual
 factory-workflows
 factory-workflow-runtime
 factory-chat
@@ -79,7 +80,7 @@ GLOBAL_TRIGGER_PREFIXES=".github/actions/setup-rust/"
 
 # Paths outside the crates that feed specific crates, as <prefix>:<crate>,<crate>: a folder, or a
 # file (deny.toml's allowed licenses have to match factory-licenses' own, which its tests check).
-EXTRA_PATH_TO_CRATES="assets/:factory-app,factory-desktop deny.toml:factory-licenses"
+EXTRA_PATH_TO_CRATES="man/:factory-manual assets/:factory-app,factory-desktop deny.toml:factory-licenses"
 
 # The outputs, in the order the plan prints them.
 OUTPUT_NAMES="full_workspace run_domain_clippy run_domain_test run_macos_clippy run_macos_test

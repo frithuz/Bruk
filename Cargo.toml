@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/factory-types",
     "crates/factory-mcp",
+    "crates/factory-manual",
     "crates/factory-flags",
     "crates/factory-module-api",
     "crates/factory-acp",
@@ -51,6 +52,8 @@ publish = false
 rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "transport-io"] }
 schemars = "1"
 tokio = { version = "1", features = ["rt", "time"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+factory-manual = { path = "crates/factory-manual" }
 factory-mcp = { path = "crates/factory-mcp" }
 factory-app = { path = "crates/factory-app" }
 factory-chat = { path = "crates/factory-chat" }

@@ -90,6 +90,22 @@ class Protocol(unittest.TestCase):
         self.client.proc.stdin.flush()
         self.assertIn("result", self.client.request("ping"))
 
+    def test_resources(self):
+        resources = self.client.request("resources/list")["result"]["resources"]
+        pages = {r["uri"]: r for r in resources}
+        root = Path(__file__).resolve().parents[1] / "man"
+        sources = [p for p in root.rglob("*.md") if p.name != "AGENTS.md" and not p.is_symlink()]
+        self.assertEqual(len(sources), len(pages))
+        for path in sources:
+            key = (path.parent if path.name == "README.md" else path.with_suffix("")).relative_to(root)
+            uri = "bruk://manual/" + ("index" if str(key) == "." else str(key))
+            self.assertEqual(pages[uri]["description"], "Bruk " + version)
+            result = self.client.request("resources/read", uri=uri)["result"]["contents"][0]
+            self.assertEqual(result["mimeType"], "text/markdown")
+            self.assertEqual(result["text"].encode(), path.read_bytes())
+        for uri in ["file:///tmp/x", "bruk://manual/../docs", "bruk://manual/missing"]:
+            self.assertIn("error", self.client.request("resources/read", uri=uri))
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

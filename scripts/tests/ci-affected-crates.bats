@@ -473,3 +473,22 @@ EOF
     return 1
   fi
 }
+@test "manual edits reach the catalog and help server on Linux and the desktop on macOS" {
+  sed 's|    "crates/factory-types",|    "crates/factory-types", "crates/factory-manual", "crates/factory-mcp",|' "$REPO/Cargo.toml" >"$REPO/tmp"
+  mv "$REPO/tmp" "$REPO/Cargo.toml"
+  write_crate factory-manual lib <<'EOF'
+[package]
+name = "factory-manual"
+EOF
+  write_crate factory-mcp lib <<'EOF'
+[package]
+name = "factory-mcp"
+[dependencies]
+factory-manual.workspace = true
+EOF
+  printf '\n[dependencies.factory-mcp]\nworkspace = true\n' >>"$REPO/crates/factory-app/Cargo.toml"
+  commit manual
+  plan_change man/README.md "# Manual"
+  expect domain_test_args "-p factory-manual -p factory-mcp"
+  expect macos_test_args "-p factory-app"
+}

@@ -19,3 +19,10 @@ and while Bruk is closed. Leave the name `bruk` for Bruk's private subagent serv
 By default the server sees only bundled material and what the client sends in a call.
 Your client can send questions, drafts and results to its model. Leave credentials out of
 examples. You choose what to save or run. Remove the entry and restart the client to turn it off.
+## Manual resources
+
+Open `bruk://manual/index` for the directory. An area's address uses its folder name, such
+as `bruk://manual/workflows`. A page adds its name without the file extension.
+Read the page URI as Markdown. To cite a passage, append its heading ID, as in
+`bruk://manual/workflows/statecharts#failure-and-bounded-retries`. The server reports
+the installed Bruk version during initialization.
