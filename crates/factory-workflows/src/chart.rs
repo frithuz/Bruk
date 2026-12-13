@@ -1,6 +1,8 @@
 //! A workflow or composite is a MachineJSON document, written as YAML.
 //! The editor keeps the authored bytes. The adapter reads the execution view.
 
+mod edit;
+mod history;
 mod notes;
 #[cfg(test)]
 mod tests;
@@ -14,6 +16,7 @@ use std::ops::Range;
 use thiserror::Error;
 
 use crate::machine;
+pub use history::History;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 #[error("{pointer} (line {line}, column {column}): {message}")]
@@ -32,6 +35,7 @@ pub struct Location {
     pub key: Option<Range<usize>>,
     pub value: Range<usize>,
     block: bool,
+    block_text: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

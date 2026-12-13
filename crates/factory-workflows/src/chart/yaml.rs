@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use super::{Diagnostic, Location, child};
 
 struct Decoder<'a> {
+    source: &'a str,
     parser: Parser<'a, StrInput<'a>>,
     locations: BTreeMap<String, Location>,
 }
@@ -17,6 +18,7 @@ struct Decoder<'a> {
 pub(super) fn decode(source: &str) -> Result<(Value, BTreeMap<String, Location>), Diagnostic> {
     let options = granit_parser::options! { emit_comments: false };
     let mut reader = Decoder {
+        source,
         parser: Parser::new_from_str_with_options(source, options),
         locations: BTreeMap::new(),
     };
@@ -68,8 +70,19 @@ impl<'a> Decoder<'a> {
         }
         let mut range = bytes(first);
         let mut block = false;
+        let mut block_text = false;
         let value = match event {
             Event::Scalar(text, style, 0, None) => {
+                // A block scalar span can include the indentation of the
+                // following sibling. Its trailing line break belongs to the
+                // document, never consume the next line in a block edit.
+                if matches!(style, ScalarStyle::Literal | ScalarStyle::Folded) {
+                    block_text = true;
+                    range.end = self.source[..range.end]
+                        .trim_end_matches([' ', '\t', '\r', '\n'])
+                        .len()
+                        .max(range.start);
+                }
                 scalar(&text, style).map_err(|reason| problem(path, first.start, reason))?
             }
             Event::SequenceStart(style, 0, None) => {
@@ -142,6 +155,7 @@ impl<'a> Decoder<'a> {
                 key,
                 value: range,
                 block,
+                block_text,
             },
         );
         Ok(value)

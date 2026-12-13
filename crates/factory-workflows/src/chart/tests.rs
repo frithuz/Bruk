@@ -350,3 +350,197 @@ fn notes_are_strings_and_never_hide_invalid_siblings() {
     );
     assert!(Document::parse("id: demo\ninitial: start\nstates: {$description: no-state}").is_err());
 }
+
+const HANDWRITTEN: &str = r#"# Keep this header
+id: precise
+initial: phase
+states:
+  phase:
+    initial: wait
+    states:
+      wait:
+        after:
+          # The first pause
+          '5s': {target: choose}  # keep inline
+      choose:
+        always:
+          # Preferred
+          - description: 'fast'
+            guard: {type: fast}
+            target: work # work first
+          # Next best
+          - description: 'safe'
+            guard: {type: safe}
+            target: work
+          - target: finish
+
+      # Belongs to work
+      work:
+        description: "keep me"
+        invoke:
+          id: review
+          src: bruk.agent
+          input:
+            prompt: |-
+              Hello, friend.
+              Read #1 now.
+          onDone: {target: finish}
+      finish: {type: final}
+    onDone: {target: done}
+  done: {type: final}
+"#;
+
+#[test]
+fn a_visual_delay_edit_touches_only_that_duration_and_checks_the_opened_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("stage.yaml");
+    let raw = HANDWRITTEN.replace('\n', "\r\n");
+    std::fs::write(&path, &raw).unwrap();
+    let doc = Document::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    doc.save_checked(&path, Some(&raw)).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    let mut history = History::new(doc);
+    history
+        .edit(|d| d.rename("/states/phase/states/wait/after/5s", "10s"))
+        .unwrap();
+    let pending = raw.replace("'5s'", "'10s'");
+    assert_eq!(history.current().source(), pending);
+    history.undo();
+    assert_eq!(history.current().source(), raw);
+    history.redo();
+    assert_eq!(history.current().source(), pending);
+    let external = raw.replace("# keep inline", "# independent notes");
+    std::fs::write(&path, &external).unwrap();
+    assert!(
+        history
+            .current()
+            .save_checked(&path, Some(&raw))
+            .unwrap_err()
+            .message
+            .contains("outside")
+    );
+    assert_eq!(history.current().source(), pending);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+    assert!(history.current().save_checked(&path, None).is_err());
+    let new_path = tmp.path().join("override.yaml");
+    history.current().save_checked(&new_path, None).unwrap();
+    assert_eq!(std::fs::read_to_string(&new_path).unwrap(), pending);
+}
+
+#[test]
+fn alternative_notes_and_comments_move_together_and_undo_is_byte_exact() {
+    let path = "/states/phase/states/choose/always";
+    let mut history = History::new(Document::parse(HANDWRITTEN).unwrap());
+    history.edit(|d| d.reorder(path, 0, 1)).unwrap();
+    let changed = history.current();
+    changed.validate().unwrap();
+    assert_eq!(changed.description(&format!("{path}/0")).unwrap().0, "safe");
+    let current = changed.source().to_owned();
+    assert!(current.find("# Next best").unwrap() < current.find("# Preferred").unwrap());
+    assert!(current.contains("# Preferred\n          - description: 'fast'"));
+    assert!(current.contains("target: work # work first\n          - target: finish"));
+    history.undo();
+    assert_eq!(history.current().source(), HANDWRITTEN);
+    history.redo();
+    assert_eq!(history.current().source(), current);
+}
+
+#[test]
+fn nested_moves_rename_and_retarget_without_losing_or_reflowing_data() {
+    let mut history = History::new(Document::parse(HANDWRITTEN).unwrap());
+    let parent = "/states/phase/states";
+    history
+        .edit(|doc| {
+            let mut doc = doc.set(&format!("{parent}/later"), json!({"type":"final"}))?;
+            doc = doc.delete(&format!("{parent}/later"))?;
+            doc = doc.rename(&format!("{parent}/work"), "revised")?;
+            doc = doc.move_member(&format!("{parent}/revised"), "/states")?;
+            for i in 0..2 {
+                doc = doc.set(
+                    &format!("{parent}/choose/always/{i}/target"),
+                    json!("#precise.revised"),
+                )?;
+            }
+            doc = doc.set("/states/revised/invoke/onDone/target", json!("done"))?;
+            doc.validate()?;
+            Ok(doc)
+        })
+        .unwrap();
+    let doc = history.current();
+    assert_eq!(doc.machine()["states"]["revised"]["invoke"]["id"], "review");
+    assert!(
+        doc.source()
+            .contains("  # Belongs to work\n  revised:\n    description: \"keep me\"")
+    );
+    assert!(
+        doc.source()
+            .contains("          Hello, friend.\n          Read #1 now.")
+    );
+    assert!(doc.source().contains("      finish: {type: final}\n"));
+    history.undo();
+    assert_eq!(history.current().source(), HANDWRITTEN);
+}
+
+#[test]
+fn edits_inside_flow_collections_preserve_their_neighbors() {
+    let raw = "id: x\ninitial: a\nstates: {a: {on: {go: [{guard: {type: one}, target: b}, {target: c}]}}, b: {}, c: {type: final}}\n";
+    let doc = Document::parse(raw).unwrap();
+    let path = "/states/a/on/go";
+    let doc = doc
+        .reorder(path, 0, 1)
+        .unwrap()
+        .set("/states/b/type", json!("final"))
+        .unwrap();
+    assert!(
+        doc.source()
+            .contains("go: [{target: c}, {guard: {type: one}, target: b}]")
+    );
+    let doc = doc
+        .delete("/states/b/type")
+        .unwrap()
+        .push(path, json!({"target":"a"}))
+        .unwrap();
+    assert!(doc.source().contains("b: {}, c: {type: final}"));
+    assert_eq!(doc.machine().pointer(path).unwrap()[2]["target"], "a");
+    let before = doc.source().to_owned();
+    assert!(doc.rename("/states/b", "c").is_err());
+    assert!(doc.move_member("/states/a", "/states/a/on").is_err());
+    assert_eq!(doc.source(), before);
+}
+
+#[test]
+fn an_invalid_edit_does_not_overwrite_a_valid_workflow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("saved.yaml");
+    let doc = Document::parse(SIMPLE).unwrap();
+    doc.save_checked(&path, None).unwrap();
+    let bad = doc.delete("/states/success").unwrap();
+    assert!(bad.save_checked(&path, Some(SIMPLE)).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), SIMPLE);
+    let draft = bad.set("/meta/bruk/draft", json!(true)).unwrap();
+    draft.save_checked(&path, Some(SIMPLE)).unwrap();
+    let reopened = Document::parse_draft(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(reopened.metadata().draft);
+    assert!(reopened.validate().is_err());
+}
+#[test]
+fn a_multiline_prompt_can_change_without_affecting_the_next_key() {
+    let doc = Document::parse(HANDWRITTEN).unwrap();
+    let changed = doc
+        .set(
+            "/states/phase/states/work/invoke/input/prompt",
+            json!("Do the work.\nReport back."),
+        )
+        .unwrap();
+    assert_eq!(
+        changed.source(),
+        HANDWRITTEN
+            .replace("Hello, friend.", "Do the work.")
+            .replace("Read #1 now.", "Report back.")
+    );
+    let altered = changed
+        .delete("/states/phase/states/choose/always/0/description")
+        .unwrap();
+    assert!(altered.source().contains("- guard: {type: fast}"));
+    assert!(altered.source().contains("# Preferred"));
+}
