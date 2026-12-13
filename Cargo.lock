@@ -1422,6 +1422,7 @@ dependencies = [
  "factory-github",
  "factory-licenses",
  "factory-logging",
+ "factory-manual",
  "factory-mcp",
  "factory-module-api",
  "factory-module-itsaplan",

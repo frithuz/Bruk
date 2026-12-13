@@ -1,6 +1,8 @@
 //! Main macOS desktop shell: unified header toolbar, left navigation rail, and active canvas.
 
 mod command_palette;
+#[cfg(test)]
+pub(crate) mod documentation;
 pub(crate) mod licenses;
 
 pub(crate) use factory_ui_chat::{chat, workspace};

@@ -1,0 +1,223 @@
+use factory_manual::{Heading, Page};
+use nsh_base::{
+    text_view,
+    text_view::{
+        Block, Document, MarkdownOptions, Parser, TextViewCodeAction, TextViewLinkPressEvent,
+        TextViewLinks,
+    },
+};
+use nsh_core::prelude::*;
+
+use super::Location;
+
+fn parse(source: &str) -> Document {
+    Parser::new()
+        .options(MarkdownOptions {
+            images: false,
+            html: false,
+            math: false,
+            ..Default::default()
+        })
+        .markdown(source)
+}
+
+/// The catalog owns the boundaries and IDs, including suffixes on repeated headings.
+/// Use each heading's own bytes, since its section also includes its children's text.
+fn group(page: &Page, heading: &Heading) -> Document {
+    let mut document = parse(&page.markdown[heading.own.clone()]);
+    for block in &mut document.blocks {
+        if let Block::CodeBlock(code) = block {
+            // Native Shell drops the final line break. Its Copy button takes this
+            // string verbatim, so keep that break when it is in the original fence.
+            if page.fences.iter().any(|(_, span)| {
+                heading.own.contains(&span.start)
+                    && page.markdown[span.clone()].strip_suffix('\n') == Some(&code.code)
+            }) {
+                code.code.push('\n');
+            }
+        }
+    }
+    document
+}
+
+pub(super) fn reader(target: Memo<Location>, follow: fn(&'static Page, &str)) -> impl IntoElement {
+    let page = computed(move || target.get().page);
+    dynamic(move || {
+        let page = factory_manual::page(page.get()).expect("validated manual page");
+        let viewport = element_ref();
+        let body = element_ref();
+        let ready = signal(false);
+        let mut article = view()
+            .element_ref(&body)
+            .on_layout(move |_: &Bounds<Points>| ready.set(true))
+            .min_w(px(0.))
+            .p(px(24.))
+            .gap(px(20.));
+        let mut anchors = Vec::new();
+        for heading in page.headings {
+            let anchor = element_ref();
+            anchors.push((heading.id, anchor));
+            let document = group(page, heading);
+            article = article.child(
+                view()
+                    .element_ref(&anchor)
+                    .test_id(&format!("docs-heading-{}", heading.id))
+                    .min_w(px(0.))
+                    .child(
+                        text_view()
+                            .document(move || Some(document.clone()))
+                            .selectable(true)
+                            .code_block_actions(|| vec![TextViewCodeAction::new("copy")])
+                            .links(TextViewLinks::Report)
+                            .on_link_press(move |event: &TextViewLinkPressEvent| {
+                                follow(page, &event.url)
+                            }),
+                    ),
+            );
+        }
+
+        // Layout unlocks the first reveal. Thereafter only a navigation request
+        // repositions the article, even if resizing reflows every paragraph.
+        effect(move || {
+            if !ready.get() {
+                return;
+            }
+            let requested = target.get();
+            let Some((_, anchor)) = anchors
+                .iter()
+                .copied()
+                .find(|(id, _)| Some(*id) == requested.section)
+            else {
+                viewport.scroll_to_offset(px(0.), false);
+                return;
+            };
+            spawn(async move {
+                let (start, item) = (body.measure(), anchor.measure());
+                if let (Some(start), Some(item)) = (start.await, item.await)
+                    && target.try_get() == Some(requested)
+                {
+                    viewport.scroll_to(
+                        point(px(0.), px(((item.page.y - start.page.y).0 - 16.).max(0.))),
+                        false,
+                    );
+                }
+            });
+        });
+
+        scroll()
+            .element_ref(&viewport)
+            .test_id("docs-article")
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .child(article)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_groups_keep_tables_and_verbatim_examples() {
+        let index = factory_manual::page("index").unwrap();
+        for id in ["using-bruk", "building-on-bruk"] {
+            assert!(
+                group(index, index.heading(id).unwrap())
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b, Block::Table(_)))
+            );
+        }
+        let page = factory_manual::page("workflows/statecharts").unwrap();
+        let yaml = page
+            .fences
+            .iter()
+            .map(|(_, span)| &page.markdown[span.clone()])
+            .find(|s| s.contains("id: retry-check"))
+            .unwrap();
+        let retry = group(page, page.heading("failure-and-bounded-retries").unwrap());
+        assert!(
+            retry
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::CodeBlock(c) if !c.wrap && c.code == yaml))
+        );
+        for page in factory_manual::PAGES {
+            for heading in page.headings {
+                let doc = group(page, heading);
+                assert!(
+                    matches!(doc.blocks.first(), Some(Block::Heading { level, .. }) if *level == heading.level),
+                    "{}#{}",
+                    page.id,
+                    heading.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn images_are_alt_text_and_commands_are_only_code() {
+        let doc = parse(
+            "![diagram](https://example.com/pixel)\n\n<img src='file:///private'> $x$\n\n```sh\nexit 1\n```",
+        );
+        assert_eq!(
+            doc.plain_text(),
+            "diagram\n\n<img src='file:///private'> $x$\n\nexit 1"
+        );
+        assert!(!format!("{doc:?}").contains("https://"));
+    }
+
+    #[component]
+    fn ReaderFixture() -> impl IntoElement {
+        let section = signal("approval-and-waiting-cycles");
+        let target = computed(move || Location {
+            page: "workflows/statecharts",
+            section: Some(section.get()),
+        });
+        view()
+            .flex_1()
+            .child(
+                nsh_base::button()
+                    .test_id("jump")
+                    .on_press(move || section.set("notes-and-payloads"))
+                    .child(text("Jump")),
+            )
+            .child(reader(target, |_, _| {}))
+    }
+
+    #[test]
+    fn reveal_after_layout_and_again_on_the_same_page() {
+        let mut config =
+            nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<ReaderFixture>());
+        config.viewport = Size::new(px(440.), px(420.));
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        let visible = |id: &str| {
+            let name = format!("docs-heading-{id}");
+            move |s: &nsh_testing::Screen| {
+                s.layout_nodes().iter().any(|n| {
+                    n.test_id.as_deref() == Some(&name)
+                        && (20.0..410.0).contains(&n.bounds.origin.y.0)
+                })
+            }
+        };
+        app.wait_until(
+            "approval",
+            std::time::Duration::from_secs(3),
+            visible("approval-and-waiting-cycles"),
+        )
+        .unwrap();
+        app.press("id:jump").unwrap();
+        app.wait_until(
+            "last heading",
+            std::time::Duration::from_secs(3),
+            visible("notes-and-payloads"),
+        )
+        .unwrap();
+        assert!(
+            app.screen()
+                .matches("id:docs-heading-authoring-a-workflow")
+                .unwrap()
+        );
+    }
+}
