@@ -53,7 +53,21 @@ pub(super) fn instrument(view: &Projection, chart: &mut Value) {
             }
         }
     }
-    for transition in &view.transitions {
+    for (index, transition) in view.transitions.iter().enumerate() {
+        // Choice and history nodes have targets but no action list.
+        // Their destination is visible in the resulting configuration.
+        if !matches!(transition.trigger.as_str(), "choice" | "history")
+            && let Some(edge) = chart.pointer_mut(&transition.pointer)
+            && edge.is_object()
+        {
+            super::scope::with_action(
+                &mut edge["actions"],
+                &json!({
+                    "type":"@xstate.emit","event":{"type":"bruk.transition","edge":index}
+                }),
+                false,
+            );
+        }
         links
             .entry(&transition.from)
             .or_default()

@@ -407,3 +407,52 @@ states:
     assert_eq!(run.now(), 86_400_001);
     assert_eq!(run.next_deadline(), Some(172_800_000));
 }
+
+#[test]
+fn traces_nested_attempts_without_publishing_diagnostics_or_payloads() {
+    let records = crate::test_log::capture(|| {
+        let mut run = Execution::start(
+            nested(),
+            &Registry::default(),
+            "trace-child",
+            json!({"enabled":true}),
+            0,
+        )
+        .unwrap();
+        assert!(run.take_emitted().is_empty());
+        let previous = run.pending()[0].id.clone();
+        let replacement = run.reissue(&previous).unwrap();
+        assert!(
+            run.apply(Event::Completed(previous, json!({"output":"private-late"})))
+                .is_err()
+        );
+        let emitted = run
+            .apply(Event::Completed(
+                replacement,
+                json!({"output":"private-note"}),
+            ))
+            .unwrap();
+        assert!(emitted.is_empty());
+        complete(&mut run, json!({"stdout":"private-reply","exit_code":0}));
+        run.stop().unwrap();
+    });
+    let messages = records
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!messages.contains("private-"));
+    for part in [
+        "reason=start scope=/ active=[",
+        "path=first/check/run/check/ask/check invoke=check attempt=",
+        "machine.transition run_id=trace-child path=first/check/run/check/ask ",
+        "trigger=onDone to=[first/check/run/check/test]",
+        "src=composite/outer",
+        "machine.reissued",
+        "machine.stale",
+        "machine.withdrawn",
+    ] {
+        assert!(messages.contains(part), "Missing {part} in {messages}");
+    }
+    assert!(records.iter().all(|(level, _)| *level >= log::Level::Debug));
+}

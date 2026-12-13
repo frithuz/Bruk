@@ -121,7 +121,9 @@ impl Registry {
         view.validate()?;
         super::trace::instrument(&view, &mut chart);
         super::scope::instrument(&declarations, &scopes, &mut chart, &mut bindings);
-        Machine::compile(&chart, &bindings).map_err(|e| doc.diagnostic("", e))
+        Machine::compile(&chart, &bindings)
+            .map(|m| m.with_projection(view))
+            .map_err(|e| doc.diagnostic("", e))
     }
 
     fn bind_site(

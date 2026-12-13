@@ -115,7 +115,10 @@ impl Execution {
             .pending
             .iter()
             .find(|job| &job.id == id)
-            .ok_or("No such pending attempt")?;
+            .ok_or_else(|| {
+                log::debug!(target:"bruk::workflow", "workflow.machine.stale {} reason=not_pending", id.log_fields());
+                "No such pending attempt"
+            })?;
         self.registry.resolve(&job.src)
     }
 
@@ -160,6 +163,30 @@ impl Execution {
     }
 
     fn deliver(&mut self, path: &NodePath, event: Event) -> Result<(), String> {
+        match &event {
+            Event::Completed(id, output) => {
+                // Exit codes are numeric. Other fields can contain arbitrary provider data.
+                if let Some(code) = output.get("exit_code").and_then(Value::as_i64) {
+                    log::debug!(target:"bruk::workflow",
+                        "workflow.machine.outcome {} result=completed exit_code={code}", id.log_fields());
+                } else {
+                    log::debug!(target:"bruk::workflow", "workflow.machine.outcome {} result=completed", id.log_fields());
+                }
+            }
+            Event::Failed(id, _) => {
+                log::debug!(target:"bruk::workflow", "workflow.machine.outcome {} result=error", id.log_fields())
+            }
+            Event::Time(now)
+                if self
+                    .frame(path)
+                    .and_then(Run::next_deadline)
+                    .is_some_and(|d| d <= *now) =>
+            {
+                log::trace!(target:"bruk::workflow", "workflow.machine.timer run_id={} scope={} time_ms={now}",
+                    self.run_id().escape_debug(), path.to_string().escape_debug())
+            }
+            _ => {}
+        }
         let emitted = self
             .frame_mut(path)
             .ok_or("No such active scope")?
@@ -247,6 +274,8 @@ impl Execution {
             .ok_or("Missing retry scope")?
             .reissue(id)?;
         self.sync()?;
+        log::debug!(target:"bruk::workflow",
+            "workflow.machine.reissued {} previous_attempt={}", replacement.log_fields(), id.attempt.escape_debug());
         Ok(replacement)
     }
 
@@ -258,6 +287,9 @@ impl Execution {
     fn finish(&mut self, id: &WorkId, result: VisitResult) {
         if let Some(index) = self.outstanding.remove(id) {
             let visit = &mut self.history[index];
+            if matches!(result, VisitResult::Canceled) {
+                log::debug!(target:"bruk::workflow", "workflow.machine.withdrawn {}", id.log_fields());
+            }
             visit.result = result;
             visit.ended_ms = Some(self.root.now());
         }
@@ -333,6 +365,8 @@ impl Execution {
                     ));
                 }
                 if !self.outstanding.contains_key(&job.id) {
+                    log::trace!(target:"bruk::workflow",
+                        "workflow.machine.pending {} src={}", job.id.log_fields(), job.src.escape_debug());
                     self.outstanding.insert(job.id.clone(), self.history.len());
                     self.history.push(Visit {
                         work: job.clone(),

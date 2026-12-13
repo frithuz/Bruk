@@ -164,7 +164,7 @@ pub(super) fn project(raw: &Value) -> Value {
     value
 }
 
-fn with_action(list: &mut Value, code: &Value, before: bool) {
+pub(super) fn with_action(list: &mut Value, code: &Value, before: bool) {
     if !list.is_array() {
         *list = if list.is_null() {
             json!([])

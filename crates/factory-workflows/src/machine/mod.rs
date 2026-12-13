@@ -7,6 +7,7 @@ mod budget;
 mod paths;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -86,6 +87,7 @@ fn check_durations(state: &Value, path: &str) -> Result<(), String> {
 #[derive(Clone)]
 pub struct Machine {
     budget: budget::Budget,
+    trace: Option<trace::Trace>,
     definition: Arc<Runtime<Value, Value>>,
     project: Option<fn(&Value) -> Value>,
     paths: Arc<BTreeMap<String, NodePath>>,
@@ -123,6 +125,7 @@ impl Machine {
         Ok(Self {
             definition: Arc::new(runtime),
             budget: budget::Budget::new(&chart),
+            trace: None,
             project: bindings.project,
             paths: Arc::new(paths),
         })
@@ -143,6 +146,7 @@ impl Machine {
             .collect();
         Self {
             paths: Arc::new(paths),
+            trace: self.trace.as_ref().map(|trace| trace.under(parent)),
             ..self.clone()
         }
     }
@@ -256,6 +260,7 @@ pub enum Event {
 
 pub struct Run {
     budget: budget::Budget,
+    trace: Option<trace::Trace>,
     diagnostic: Option<Value>,
     run_id: String,
     actor: Actor<Value, Value>,
@@ -274,6 +279,7 @@ impl Run {
     ) -> Result<Self, String> {
         let mut run = Run {
             budget: machine.budget.clone(),
+            trace: machine.trace.clone(),
             diagnostic: None,
             run_id,
             actor,
@@ -288,6 +294,11 @@ impl Run {
         {
             return Err("Outstanding work does not match machine checkpoint".into());
         }
+        run.trace_state(if restored.is_some() {
+            "restore"
+        } else {
+            "start"
+        });
         Ok(run)
     }
 
@@ -359,7 +370,8 @@ impl Run {
     }
 
     pub fn take_emitted(&mut self) -> Vec<Value> {
-        self.actor.take_root_emitted()
+        let events = self.actor.take_root_emitted();
+        self.observations(events)
     }
 
     pub fn pending(&self) -> &[Work] {
@@ -388,6 +400,8 @@ impl Run {
     /// Return events emitted by this turn. Refused events leave the run intact.
     /// A chart that fails handling an accepted result has status Error.
     pub fn apply(&mut self, event: Event) -> Result<Vec<Value>, String> {
+        let tick =
+            matches!(event, Event::Time(now) if self.next_deadline().is_none_or(|due| due > now));
         let input = match event {
             Event::Completed(id, data) => self.result(id, work::Outcome::Resolved, data)?,
             Event::Failed(id, data) => self.result(id, work::Outcome::Rejected, data)?,
@@ -413,8 +427,14 @@ impl Run {
             return Ok(Vec::new());
         }
         let step = step.map_err(|e| self.budget.explain(e.message()))?;
+        // Before refresh the selected invocation still has the attempt
+        // that produced this event, even on an immediate self-transition.
+        let events = self.observations(step.emitted);
         self.refresh(step.work, None)?;
-        Ok(step.emitted)
+        if !tick {
+            self.trace_state("event");
+        }
+        Ok(events)
     }
 
     fn result(&self, id: WorkId, outcome: work::Outcome, data: Value) -> Result<Value, String> {
