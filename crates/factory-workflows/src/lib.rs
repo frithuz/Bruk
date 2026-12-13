@@ -5,6 +5,7 @@
 
 pub mod catalog;
 pub mod chart;
+pub mod checkpoint;
 pub mod definitions;
 pub mod engine;
 pub mod execution;

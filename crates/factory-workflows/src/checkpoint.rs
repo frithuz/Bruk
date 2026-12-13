@@ -1,0 +1,178 @@
+//! A durable Bruk checkpoint contains the definition and data needed to
+//! resume, without provider configuration, credentials or process handles.
+//! The checksum detects accidental corruption. Storage is still responsible
+//! for its normal access controls and for committing the record atomically.
+
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    GateAnswer, LaneCopy, RunExecutionState, RunUsage, StepSettingsChange,
+    frozen::Frozen,
+    machine::WorkId,
+    registry::Registry,
+    session::{Session, SessionState},
+};
+use factory_module_api::issues::PullRequest;
+use factory_types::{CheckoutRetrySettings, WorkKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::PathBuf,
+};
+
+const FORMAT: u32 = 1;
+const RUNTIME: &str = "8.0.1";
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostState {
+    pub task: String,
+    pub work_key: Option<WorkKey>,
+    pub input_keys: Vec<WorkKey>,
+    pub checkout_retry: CheckoutRetrySettings,
+    pub checkout_attempts: Option<u16>,
+    pub pull_request: Option<PullRequest>,
+    pub working_dir: PathBuf,
+    pub branch_name: String,
+    pub is_isolated_worktree: bool,
+    pub diff_base_commit: Option<String>,
+    pub diff_base_snapshot: Option<String>,
+    pub lane_copies: Vec<LaneCopy>,
+    pub next_step_index: usize,
+    pub rows: BTreeMap<usize, WorkId>,
+    pub elapsed_ms: u64,
+    pub usage: RunUsage,
+    pub pending_settings: Vec<StepSettingsChange>,
+    pub gate_answers: BTreeMap<String, GateAnswer>,
+    pub held_reason: Option<RunExecutionState>,
+}
+
+impl HostState {
+    /// Reserve a row at first presentation. A restored gate or held
+    /// attempt keeps its row, while a repeated visit gets a new one.
+    pub fn row(&mut self, id: &WorkId) -> usize {
+        if let Some((&index, _)) = self.rows.iter().find(|(_, work)| *work == id) {
+            return index;
+        }
+        let index = self.next_step_index;
+        self.next_step_index += 1;
+        self.rows.insert(index, id.clone());
+        index
+    }
+
+    fn check(&self, session: &SessionState) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        let visits = &session.snapshot;
+        let issued: BTreeSet<_> = visits.history().iter().map(|v| &v.work.id).collect();
+        if issued.len() != visits.history().len() || self.next_step_index == usize::MAX {
+            return Err("Duplicate execution attempt or invalid row counter".into());
+        }
+        for (&index, id) in &self.rows {
+            if index >= self.next_step_index
+                || id.run_id != visits.run_id()
+                || !seen.insert(id)
+                || !issued.contains(id)
+            {
+                return Err("Invalid workflow row or attempt identity".into());
+            }
+        }
+        for gate in self.gate_answers.keys() {
+            if !visits
+                .history()
+                .iter()
+                .any(|visit| visit.work.gate_id().as_ref() == Some(gate))
+            {
+                return Err("Gate answer does not belong to this run".into());
+            }
+        }
+        if let Some(retry) = &session.retry
+            && retry.before.run_id() != visits.run_id()
+        {
+            return Err("Retry belongs to another run".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoint {
+    format: u32,
+    runtime: String,
+    frozen: Frozen,
+    state: SessionState,
+    host: HostState,
+    checksum: String,
+}
+
+impl fmt::Debug for Checkpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Checkpoint")
+            .field("run_id", &self.run_id())
+            .field("digest", &self.frozen.digest)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Checkpoint {
+    pub fn capture(session: &Session, host: HostState) -> Result<Self, String> {
+        let state = session.state();
+        host.check(&state)?;
+        let mut checkpoint = Self {
+            format: FORMAT,
+            runtime: RUNTIME.to_owned(),
+            frozen: session.execution.frozen().clone(),
+            state,
+            host,
+            checksum: String::new(),
+        };
+        checkpoint.checksum = checkpoint.digest()?;
+        Ok(checkpoint)
+    }
+
+    fn digest(&self) -> Result<String, String> {
+        let bytes = serde_json::to_vec(&(
+            self.format,
+            &self.runtime,
+            &self.frozen,
+            &self.state,
+            &self.host,
+        ))
+        .map_err(|e| format!("Cannot encode workflow checkpoint: {e}"))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    pub fn verify(&self) -> Result<(), String> {
+        if self.format != FORMAT || self.runtime != RUNTIME {
+            return Err("Unsupported workflow checkpoint or runtime format".into());
+        }
+        if self.checksum != self.digest()? {
+            return Err("Damaged workflow checkpoint".into());
+        }
+        self.frozen.validate()?;
+        self.host.check(&self.state)
+    }
+
+    /// Restoration is read-only. Live bindings are checked again, then the
+    /// actor and pending identities are reconstructed without dispatch.
+    pub fn restore(&self, live: &Registry) -> Result<Session, String> {
+        self.verify()?;
+        Session::resume(self.frozen.clone(), live, &self.state)
+    }
+
+    pub fn run_id(&self) -> &str {
+        self.state.snapshot.run_id()
+    }
+    pub fn host(&self) -> &HostState {
+        &self.host
+    }
+    pub fn frozen(&self) -> &Frozen {
+        &self.frozen
+    }
+    pub fn state(&self) -> &SessionState {
+        &self.state
+    }
+}

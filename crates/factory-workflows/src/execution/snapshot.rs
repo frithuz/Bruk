@@ -12,7 +12,21 @@ pub struct Snapshot {
     emitted: Vec<Value>,
 }
 
+impl Snapshot {
+    pub fn run_id(&self) -> &str {
+        self.root.run_id()
+    }
+
+    pub fn history(&self) -> &[Visit] {
+        &self.history
+    }
+}
+
 impl Execution {
+    pub fn run_id(&self) -> &str {
+        self.root.run_id()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             root: self.root.checkpoint(),
@@ -46,6 +60,11 @@ impl Execution {
             emitted: saved.emitted.clone(),
         };
         for (index, visit) in run.history.iter().enumerate() {
+            if visit.work.id.run_id != saved.run_id()
+                || (visit.ended_ms.is_none() != (visit.result == VisitResult::Pending))
+            {
+                return Err("Invalid visit identity or status".into());
+            }
             if visit.result == VisitResult::Pending
                 && run
                     .outstanding
@@ -87,7 +106,10 @@ impl Execution {
                         .ok_or("Missing child definition")?
                         .under(&prefix)
                         .restore(snapshot)?;
-                    if child.status() != Status::Active || child.context()["inputs"] != work.input {
+                    if child.run_id() != saved.run_id()
+                        || child.status() != Status::Active
+                        || child.context()["inputs"] != work.input
+                    {
                         return Err("Invalid child status or inputs".into());
                     }
                     run.children.insert(
@@ -99,14 +121,19 @@ impl Execution {
                         },
                     );
                     frames.push_back(prefix);
-                } else {
-                    run.pending.push(work);
                 }
             }
         }
         if count != run.outstanding.len() || run.children.len() != saved.children.len() {
             return Err("Unexpected outstanding work or child checkpoint".into());
         }
+        // Frames are reconstructed breadth-first. Public pending order always
+        // matches the same ordered frame walk used during live execution.
+        run.pending = run
+            .current()
+            .into_iter()
+            .filter_map(|(_, job)| (!run.children.contains_key(&job.id.path)).then_some(job))
+            .collect();
         Ok(run)
     }
 }

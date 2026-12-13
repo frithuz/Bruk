@@ -199,6 +199,12 @@ pub struct Checkpoint {
     outstanding: Vec<WorkId>,
 }
 
+impl Checkpoint {
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Active,
@@ -333,6 +339,10 @@ impl Run {
             });
         }
         Ok(())
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
     }
 
     pub fn take_emitted(&mut self) -> Vec<Value> {
