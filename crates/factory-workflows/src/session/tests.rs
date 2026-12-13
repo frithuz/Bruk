@@ -123,3 +123,122 @@ fn unhandled_launch_failure_stays_an_error_and_stop_does_not_open_a_handler() {
     assert!(stopped.execution.pending().is_empty());
     assert!(stopped.retry_point().is_none());
 }
+
+const RETRY: &str = r#"
+id: test
+context: {attempt: 0}
+initial: begin
+states:
+  begin:
+    entry: [{type: bruk.reset, params: {field: attempt}}]
+    always: {target: test}
+  test:
+    entry: [{type: bruk.increment, params: {field: attempt}}]
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: check}
+      timeout: 2m
+      onTimeout: {target: retry}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: passed
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 127}}
+          target: failed
+        - target: retry
+  retry:
+    always:
+      - guard: {type: bruk.attempts_left, params: {field: attempt, limit: 3}}
+        target: discard
+      - target: failed
+  discard:
+    invoke: {id: discard, src: bruk.reset, onDone: {target: wait}}
+  wait:
+    after:
+      5s: {target: test}
+  failed:
+    invoke: {id: exhausted, src: bruk.fail, input: {message: exhausted}}
+  passed: {type: final}
+output: {attempts: "{{ context.attempt }}"}
+"#;
+
+fn reply(session: &mut Session, exit: i32) {
+    let id = session.execution.pending()[0].id.clone();
+    session
+        .apply(Event::Completed(id, json!({"exit_code":exit})))
+        .unwrap();
+}
+
+#[test]
+fn a_timeout_withdraws_only_its_attempt_and_restore_retains_the_delay() {
+    for exit in [0, 1] {
+        let mut run = start(RETRY);
+        let late = run.execution.pending()[0].id.clone();
+        assert_eq!(run.execution.next_deadline(), Some(120_000));
+        run.apply(Event::Time(120_000)).unwrap();
+        for now in [120_000, 125_000] {
+            let job = &run.execution.pending()[0];
+            assert_eq!(job.src, "bruk.reset");
+            assert!(run.execution.next_deadline().is_none());
+            reply(&mut run, 0);
+            let saved = run.state();
+            run = Session::resume(run.execution.frozen().clone(), &Registry::default(), &saved)
+                .unwrap();
+            assert_eq!(run.execution.next_deadline(), Some(now + 5_000));
+            run.apply(Event::Time(now + 4_999)).unwrap();
+            assert!(run.execution.pending().is_empty());
+            run.apply(Event::Time(now + 5_000)).unwrap();
+            assert_ne!(late, run.execution.pending()[0].id);
+            assert!(
+                run.apply(Event::Completed(late.clone(), json!({"exit_code":0})))
+                    .is_err()
+            );
+            if now == 120_000 {
+                reply(&mut run, 1);
+            }
+        }
+        reply(&mut run, exit);
+        assert_eq!(
+            run.execution.status(),
+            if exit == 0 {
+                Status::Done
+            } else {
+                Status::Error
+            }
+        );
+        assert!(run.execution.next_deadline().is_none());
+        assert!(run.execution.pending().is_empty());
+        assert_eq!(
+            run.execution
+                .history()
+                .iter()
+                .filter(|v| v.work.invoke_id == "check")
+                .count(),
+            3
+        );
+        if exit == 0 {
+            assert_eq!(run.execution.output().unwrap()["attempts"], 3);
+        }
+    }
+}
+
+#[test]
+fn missing_command_stops_early_and_stop_cancels_a_wait() {
+    let mut run = start(RETRY);
+    reply(&mut run, 127);
+    assert_eq!(run.execution.status(), Status::Error);
+    assert!(run.execution.next_deadline().is_none());
+    assert!(
+        run.execution
+            .history()
+            .iter()
+            .all(|v| v.work.invoke_id != "discard")
+    );
+    let mut run = start(RETRY);
+    reply(&mut run, 1);
+    reply(&mut run, 0);
+    assert_eq!(run.execution.next_deadline(), Some(5000));
+    run.execution.stop().unwrap();
+    assert!(run.execution.pending().is_empty());
+    assert_eq!(run.execution.status(), Status::Stopped);
+}
