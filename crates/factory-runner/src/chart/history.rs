@@ -29,15 +29,7 @@ impl Driver<'_> {
     }
     pub(super) fn plan(&self, work: &Work, desc: &Descriptor) -> PlannedStepSummary {
         let title = self.title(work);
-        let kind = match &desc.operation {
-            Operation::Shell => "shell_command",
-            Operation::Agent => "agent_task",
-            Operation::Gate => "approval_gate",
-            Operation::Comment => "comment_on_issue",
-            Operation::Status => "set_issue_status",
-            Operation::Module(..) => work.src.trim_start_matches("module/"),
-            _ => &work.src,
-        };
+        let kind = step_kind(&work.src, &desc.operation);
         PlannedStepSummary {
             step_id: work.invoke_id.clone(),
             node_path: work.id.path.clone(),
@@ -45,5 +37,17 @@ impl Driver<'_> {
             actor_badge: desc.title.clone(),
             step_kind: kind.into(),
         }
+    }
+}
+
+pub(super) fn step_kind<'a>(src: &'a str, operation: &Operation) -> &'a str {
+    match operation {
+        Operation::Shell => "shell_command",
+        Operation::Agent => "agent_task",
+        Operation::Gate => "approval_gate",
+        Operation::Comment => "comment_on_issue",
+        Operation::Status => "set_issue_status",
+        Operation::Module(..) => src.trim_start_matches("module/"),
+        _ => src,
     }
 }

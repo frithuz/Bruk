@@ -176,10 +176,17 @@ impl Execution {
     fn collect(&mut self, path: &NodePath, mut events: Vec<Value>) {
         if !path.is_empty() {
             for event in &mut events {
-                if event["type"] == "bruk.skipped"
-                    && let Some(relative) = event["path"].as_str()
-                {
-                    event["path"] = format!("{path}/{relative}").into();
+                if event["type"] == "bruk.skipped" {
+                    for key in ["path", "branch"] {
+                        if let Some(relative) = event[key].as_str() {
+                            event[key] = if relative.is_empty() {
+                                path.to_string()
+                            } else {
+                                format!("{path}/{relative}")
+                            }
+                            .into();
+                        }
+                    }
                 }
             }
         }

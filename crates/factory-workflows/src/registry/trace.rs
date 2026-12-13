@@ -8,6 +8,17 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn instrument(view: &Projection, chart: &mut Value) {
+    let metadata = super::sites(chart)
+        .into_iter()
+        .filter(|s| s.kind == super::Kind::Invoke)
+        .filter_map(|site| {
+            let path = site.state.child(site.value["id"].as_str()?);
+            Some((
+                path,
+                (site.title(chart), site.value["src"].as_str()?.to_owned()),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut groups: BTreeMap<_, Vec<&Transition>> = BTreeMap::new();
     let mut links: BTreeMap<&NodePath, Vec<&NodePath>> = BTreeMap::new();
     for s in &view.states {
@@ -92,8 +103,13 @@ pub(super) fn instrument(view: &Projection, chart: &mut Value) {
             for (state, path) in &work {
                 if !states.contains(state) {
                     let actions = target.entry("actions").or_insert_with(|| json!([]));
-                    if let Some(list) = actions.as_array_mut() {
-                        list.push(json!({"type":"@xstate.emit","event":{"type":"bruk.skipped","path":path}}));
+                    if let Some(list) = actions.as_array_mut()
+                        && let Some((title, src)) = metadata.get(*path)
+                    {
+                        list.push(json!({"type":"@xstate.emit","event":{
+                            "type":"bruk.skipped","path":path,"branch":source,
+                            "title":title,"src":src
+                        }}));
                     }
                 }
             }
@@ -158,6 +174,14 @@ states:
                 .map(|e| e["path"].as_str().unwrap())
                 .collect();
             assert_eq!(paths, skips);
+            for event in events.iter().filter(|e| e["type"] == "bruk.skipped") {
+                assert_eq!(event["branch"], "check");
+                assert_eq!(event["src"], "bruk.gate");
+                assert_eq!(
+                    event["title"],
+                    event["path"].as_str().unwrap().split('/').next().unwrap()
+                );
+            }
             assert_eq!(run.pending().len(), 1);
             assert_eq!(run.pending()[0].invoke_id, expected);
             if expected != "shared" {

@@ -388,7 +388,7 @@ impl Driver<'_> {
             (Phase::Held, RunStatusEvent::Held(held_as), summary)
         } else if self.session.execution.status() == Status::Done && error.is_none() {
             (Phase::Completed, RunStatusEvent::Succeeded, {
-                let count = self.host.next_step_index;
+                let count = self.host.rows.len();
                 format!(
                     "Completed '{}' ({} step{})",
                     self.env.request.workflow.name,

@@ -152,14 +152,30 @@ impl<'a> Driver<'a> {
                 let index = self.host.next_step_index;
                 self.host.next_step_index += 1;
                 let id = path.id().unwrap_or_default().to_string();
+                let src = e["src"].as_str().unwrap_or_default();
+                let kind = self
+                    .session
+                    .execution
+                    .frozen()
+                    .bindings
+                    .get(src)
+                    .map_or(src, |op| history::step_kind(src, op));
+                let actor_badge = self
+                    .env
+                    .request
+                    .catalog
+                    .charts
+                    .registry
+                    .resolve(src)
+                    .map_or_else(|_| src.to_owned(), |descriptor| descriptor.title.clone());
                 let _ = self.env.tx.send(RunnerEvent::StepSkipped {
                     step_index: index,
-                    node_path: path.clone(),
-                    step_id: id.clone(),
-                    title: id,
-                    actor_badge: String::new(),
-                    step_kind: String::new(),
-                    branch: NodePath::new(),
+                    node_path: path,
+                    title: e["title"].as_str().unwrap_or(&id).to_owned(),
+                    step_id: id,
+                    actor_badge,
+                    step_kind: kind.to_owned(),
+                    branch: serde_json::from_value(e["branch"].clone()).unwrap_or_default(),
                 });
             }
         }
