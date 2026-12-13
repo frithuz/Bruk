@@ -11,7 +11,7 @@ use crate::{
     machine::{Bindings, Machine},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
 pub(super) fn code(pointer: &str) -> Value {
@@ -86,23 +86,30 @@ impl Registry {
             Ok(json!({"context":initial,"inputs":input,"steps":{}}))
         });
         chart["context"] = code("start");
+        let view = Arc::new(crate::projection::Projection::inspect(doc, self));
+        let scopes = Arc::new(super::scope::scopes(&view));
         for (name, spec) in &doc.metadata().delays {
             let delay = Backoff::parse(spec)
                 .map_err(|msg| doc.diagnostic(&child("/meta/bruk/delays", name), msg))?;
             let sample = sample.clone();
+            let scopes = Arc::clone(&scopes);
             bindings.delay(name, move |ctx, _| {
-                delay.millis(&super::scope::project(ctx)["context"], sample())
+                let scope = ctx["delayScope"]
+                    .as_str()
+                    .and_then(|at| scopes.get(at))
+                    .ok_or("Missing scope for named delay")?;
+                delay.millis(&scope.read(ctx, &Value::Null)["context"], sample())
             });
         }
         let declarations = sites(doc.machine());
         for site in &declarations {
-            if super::parallel::bind(site, &declarations, &mut chart, &mut bindings)
+            let scope = &scopes[&site.state.to_string()];
+            if super::parallel::bind(site, &declarations, scope, &mut chart, &mut bindings)
                 .map_err(|message| doc.diagnostic(&site.pointer, message))?
             {
                 continue;
             }
-            let scope = super::scope::Scope::at(&site.state, &declarations);
-            self.bind_site(site, scope, &trusted, &mut chart, &mut bindings)
+            self.bind_site(site, scope.clone(), &trusted, &mut chart, &mut bindings)
                 .map_err(|message| {
                     let (suffix, detail) = message
                         .split_once(": ")
@@ -111,10 +118,9 @@ impl Registry {
                     doc.diagnostic(&format!("{}{suffix}", site.pointer), detail)
                 })?;
         }
-        let view = crate::projection::Projection::inspect(doc, self);
         view.validate()?;
         super::trace::instrument(&view, &mut chart);
-        super::scope::instrument(&declarations, &mut chart, &mut bindings);
+        super::scope::instrument(&declarations, &scopes, &mut chart, &mut bindings);
         Machine::compile(&chart, &bindings).map_err(|e| doc.diagnostic("", e))
     }
 

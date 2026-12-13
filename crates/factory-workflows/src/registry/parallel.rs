@@ -13,6 +13,7 @@ mod tests;
 pub(super) fn bind(
     site: &Site<'_>,
     sites: &[Site<'_>],
+    scope: &Scope,
     chart: &mut Value,
     bindings: &mut Bindings,
 ) -> Result<bool, String> {
@@ -20,7 +21,7 @@ pub(super) fn bind(
         (&site.kind, site.value["type"].as_str()),
         (Kind::Guard, Some("bruk.valid_pick")) | (Kind::Action, Some("bruk.pick"))
     ) {
-        picker::bind(site, Scope::at(&site.state, sites), chart, bindings)?;
+        picker::bind(site, scope.clone(), chart, bindings)?;
         return Ok(true);
     }
     if site.kind == Kind::Guard {
@@ -70,7 +71,7 @@ pub(super) fn bind(
     if site.kind != Kind::Action {
         return Ok(false);
     }
-    let scope = Scope::at(&site.state, sites);
+    let scope = scope.clone();
     let ptr = &site.pointer;
     let value = site.value;
     match value["type"].as_str() {

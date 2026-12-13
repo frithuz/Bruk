@@ -4,35 +4,87 @@
 //! read snapshot, then a region sees just its own subsequent updates.
 
 use super::{Kind, Site};
-use crate::{NodePath, machine::Bindings};
+use crate::{
+    NodePath,
+    machine::Bindings,
+    projection::{Projection, StateKind},
+};
 use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Default, Clone)]
 pub(super) struct Scope {
-    state: String,
+    state: NodePath,
+    view: Arc<Projection>,
     /// Snapshot key and qualified lane prefix, for the nearest parallel.
     lane: Option<(String, String)>,
 }
 
+pub(super) fn scopes(view: &Arc<Projection>) -> BTreeMap<String, Scope> {
+    view.states
+        .iter()
+        .map(|site| {
+            let state = &site.path;
+            let lane = view
+                .states
+                .iter()
+                .filter(|s| s.kind == StateKind::Parallel && state.is_within(&s.path))
+                .max_by_key(|s| s.path.ids().len())
+                .map(|s| {
+                    let owner = &state.ids()[s.path.ids().len()];
+                    (format!("begin/{}", s.path), s.path.child(owner).to_string())
+                });
+            (
+                state.to_string(),
+                Scope {
+                    state: state.clone(),
+                    view: Arc::clone(view),
+                    lane,
+                },
+            )
+        })
+        .collect()
+}
+
 impl Scope {
-    pub(super) fn at(state: &NodePath, sites: &[Site<'_>]) -> Self {
-        let lane = sites
-            .iter()
-            .filter(|s| {
-                s.kind == Kind::State && s.value["type"] == "parallel" && state.is_within(&s.state)
-            })
-            .max_by_key(|s| s.state.ids().len())
-            .map(|s| {
-                let owner = &state.ids()[s.state.ids().len()];
-                (
-                    format!("begin/{}", s.state),
-                    s.state.child(owner).to_string(),
-                )
-            });
-        Self {
-            state: state.to_string(),
-            lane,
+    // Eventless guards in *every* active region are evaluated with the event
+    // that triggered the turn. Identify its origin before exposing any data.
+    fn sibling_event(&self, event: &Value) -> bool {
+        if self.lane.is_none() {
+            return false;
         }
+        let origin = match event["type"].as_str() {
+            Some("xstate.done.actor" | "xstate.error.actor" | "xstate.snapshot.actor") => {
+                event["actorId"]
+                    .as_str()
+                    .and_then(|id| self.view.invocations.get(id))
+                    .and_then(|path| path.ids().split_last().map(|(_, state)| state))
+            }
+            Some("xstate.done.state") => event["stateId"]
+                .as_str()
+                .and_then(|id| self.view.path(id))
+                .map(NodePath::ids),
+            _ => None,
+        };
+        let Some(origin) = origin else {
+            return false;
+        };
+        let Some(depth) = self
+            .state
+            .ids()
+            .iter()
+            .zip(origin)
+            .position(|(here, there)| here != there)
+        else {
+            return false;
+        };
+        let mut parent = self.state.clone();
+        while parent.ids().len() > depth {
+            parent.pop();
+        }
+        self.view
+            .state(&parent)
+            .is_some_and(|s| s.kind == StateKind::Parallel)
     }
 
     pub(super) fn read(&self, raw: &Value, event: &Value) -> Value {
@@ -72,13 +124,20 @@ impl Scope {
                 result["steps"][id] = record[2].clone();
             }
         }
-        // A completion guard runs before its transition actions.
-        if event["type"] == "xstate.done.actor"
+        let mut event = event.clone();
+        if self.sibling_event(&event) {
+            if let Some(fields) = event.as_object_mut() {
+                fields.remove("output");
+                fields.remove("error");
+                fields.remove("snapshot");
+            }
+        } else if event["type"] == "xstate.done.actor"
             && let Some(id) = event["actorId"].as_str()
         {
+            // A completion guard runs before its transition actions.
             result["steps"][id] = event["output"].clone();
         }
-        result["event"] = event.clone();
+        result["event"] = event;
         result
     }
 
@@ -121,11 +180,30 @@ fn with_action(list: &mut Value, code: &Value, before: bool) {
     }
 }
 
-pub(super) fn instrument(sites: &[Site<'_>], chart: &mut Value, bindings: &mut Bindings) {
+pub(super) fn instrument(
+    sites: &[Site<'_>],
+    scopes: &BTreeMap<String, Scope>,
+    chart: &mut Value,
+    bindings: &mut Bindings,
+) {
     bindings.project = Some(project);
     for site in sites {
         let code = super::compile::code(&site.pointer);
-        let scope = Scope::at(&site.state, sites);
+        let path = site.state.to_string();
+        let scope = scopes[&path].clone();
+        if site.kind == Kind::State
+            && (site.value.get("after").is_some() || site.value["timeout"].is_string())
+        {
+            // The runtime schedules all this state's timers just after entry
+            // and supplies only context and event to a named delay. Record
+            // the scheduling scope without renaming the authored delay.
+            let key = format!("delay{}", site.pointer);
+            let state = chart.pointer_mut(&site.pointer).unwrap();
+            with_action(&mut state["entry"], &super::compile::code(&key), false);
+            bindings.expr(key, move |_, _, _| {
+                Ok(json!({"context":{"delayScope":path}}))
+            });
+        }
         match site.kind {
             Kind::State if site.value["type"] == "parallel" => {
                 let state = chart.pointer_mut(&site.pointer).unwrap();
@@ -166,3 +244,6 @@ pub(super) fn instrument(sites: &[Site<'_>], chart: &mut Value, bindings: &mut B
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
