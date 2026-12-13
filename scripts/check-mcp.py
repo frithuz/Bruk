@@ -193,6 +193,17 @@ class Protocol(unittest.TestCase):
                          "failure-and-bounded-retries")
         self.assertFalse(self.client.call("list_examples", topic="absentxyz")["examples"])
 
+    def test_get_example(self):
+        for name in ["retry-check", "reviews"]:
+            example = self.client.call("get_example", id="manual/workflows/statecharts/" + name)
+            section = example["source"]
+            md = self.client.call("read_docs", page_id=section["page_id"], section_id=section["section_id"])["markdown"]
+            self.assertIn("```yaml\n" + example["yaml"] + "```", md)
+            self.assertTrue(example["operations"])
+        composite = self.client.call("get_example", id="composite/builtin/fix-until-tests-pass")
+        self.assertIn("plan", composite["inputs"])
+        self.client.rejects("get_example", id="../../.env")
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

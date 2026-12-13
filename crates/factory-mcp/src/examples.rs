@@ -5,6 +5,11 @@ use serde_json::{Value, json};
 
 pub fn register(help: &mut Help) {
     help.add(
+        "get_example",
+        "Retrieve exact, inert example YAML and declared inputs by ID.",
+        get,
+    );
+    help.add(
         "list_examples",
         "Find complete examples by topic or kind (manual, workflow, composite).",
         list,
@@ -102,4 +107,29 @@ fn shipped_examples_bind() {
             ))
             .unwrap();
     }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Lookup {
+    id: String,
+}
+
+fn get(a: Lookup) -> Result<Value, &'static str> {
+    use factory_workflows::registry::{Kind, sites};
+    let e = EXAMPLES
+        .iter()
+        .find(|e| e.id == a.id)
+        .ok_or("Unknown example ID. Use list_examples.")?;
+    let mut result = e.summary();
+    result["yaml"] = json!(e.doc.source());
+    result["inputs"] = json!(e.doc.metadata().inputs);
+    result["operations"] = json!(
+        sites(e.doc.machine())
+            .into_iter()
+            .filter(|s| s.kind == Kind::Invoke)
+            .map(|s| &s.value["src"])
+            .collect::<Vec<_>>()
+    );
+    Ok(result)
 }

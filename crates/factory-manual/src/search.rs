@@ -57,6 +57,10 @@ pub fn search(query: &str, limit: usize) -> Vec<Hit> {
             }
             if let Some(i) = entry.body.find(stem) {
                 score += if entry.body.contains(word) { 3 } else { 1 };
+                // A declared example is more useful than a link mentioning its ID.
+                if entry.body.contains(&format!("\nid: {word}\n")) {
+                    score += 6;
+                }
                 offset.get_or_insert(i);
             }
         }
@@ -94,7 +98,7 @@ fn ranked_sections() {
         "{retry:?}"
     );
     assert!(ids("intake settings").contains(&"intake"));
-    assert_eq!(ids("retry-check"), ["failure-and-bounded-retries"]);
+    assert_eq!(ids("retry-check")[0], "failure-and-bounded-retries");
     assert_eq!(ids("onDone"), ids("ondone"));
     assert!(!ids("onDone").is_empty());
     assert!(ids("nonexistentthing").is_empty());

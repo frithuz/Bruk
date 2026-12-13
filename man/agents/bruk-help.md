@@ -53,3 +53,7 @@ A shell command can still have side effects.
 
 Try `list_examples` with `{"topic":"parallel"}` or `{"kind":"composite"}`.
 The directory includes complete examples from this manual and shipped definitions.
+
+Pass an ID to `get_example`, for example `{"id":"manual/workflows/statecharts/retry-check"}`.
+It returns the original YAML, including any commands, plus inputs and operation names.
+Review the commands before using them.
