@@ -64,3 +64,7 @@ Call `validate_workflow` with `{"yaml":"id: hello\ninitial: done\nstates: {done:
 Use the one-based line and column to fix errors. The offline compiler knows shipped operations
 and composites. Project definitions, provider access and live inputs can change what runs.
 Supply at most 65,536 bytes of YAML.
+
+Use `explain_workflow` with `{"yaml":"id: hello\ninitial: done\nstates: {done: {type: final}}"}`
+to inspect possible paths, ordered transitions and side effects. An incomplete draft may
+have only a partial graph.

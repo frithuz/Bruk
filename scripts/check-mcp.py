@@ -224,6 +224,18 @@ class Protocol(unittest.TestCase):
         self.client.rejects("validate_workflow", yaml="x" * 65537)
         self.assertTrue(check(broken.replace("bruk.shel", "bruk.shell"))["valid"])
 
+    def test_explain_workflow(self):
+        def graph(name):
+            return self.client.call("explain_workflow", yaml=self.client.chart(name))
+        retry = graph("retry-check")
+        self.assertFalse(retry["partial"])
+        self.assertTrue({"onDone", "onError", "onTimeout"} <= {t["trigger"] for t in retry["transitions"]})
+        self.assertIn("request_changes", json.dumps(graph("revision")))
+        reviews = graph("reviews")
+        self.assertIn("Parallel", [s["kind"] for s in reviews["states"]])
+        self.assertGreaterEqual(len({w["path"] for w in reviews["invocations"]}), 3)
+        self.assertTrue(self.client.call("explain_workflow", yaml="[")["partial"])
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

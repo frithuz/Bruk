@@ -5,6 +5,11 @@ use serde_json::{Value, json};
 
 pub fn register(help: &mut Help) {
     help.add(
+        "explain_workflow",
+        "Inspect possible statechart paths and effects without evaluating guards.",
+        explain,
+    );
+    help.add(
         "validate_workflow",
         "Check YAML with the editor and shipped compiler. Maximum 65536 UTF-8 bytes.",
         validate,
@@ -87,4 +92,43 @@ impl Analysis {
 }
 fn validate(a: Draft) -> Result<Value, &'static str> {
     Ok(analyze(&a.yaml)?.report())
+}
+
+fn explain(a: Draft) -> Result<Value, &'static str> {
+    use factory_workflows::registry::{Kind, sites};
+    let analysis = analyze(&a.yaml)?;
+    let mut result = analysis.report();
+    result["partial"] = json!(analysis.frozen.is_none());
+    let Some(doc) = analysis.doc else {
+        return Ok(result);
+    };
+    let graph = analysis.graph;
+    result["states"] = json!(
+        graph
+            .states
+            .iter()
+            .map(|s| json!({
+            "path":s.path,"id":s.id,"kind":format!("{:?}",s.kind),"initial":s.initial,
+            "entry":doc.machine().pointer(&s.pointer).and_then(|n|n.get("entry"))
+            }))
+            .collect::<Vec<_>>()
+    );
+    result["transitions"] = json!(
+        graph
+            .transitions
+            .iter()
+            .map(|t| json!({
+            "from":t.from,"to":t.to,"trigger":t.trigger,"invoke_id":t.invoke_id,"guard":t.guard,
+            "unguarded":t.guard.is_none(),"pointer":t.pointer
+            }))
+            .collect::<Vec<_>>()
+    );
+    result["delays"] = json!(doc.metadata().delays);
+    result["invocations"]=json!(sites(doc.machine()).into_iter().filter(|s|s.kind==Kind::Invoke).map(|s|{
+ let src=s.value["src"].as_str().unwrap_or_default();
+ let effects=OFFLINE.registry.resolve(src).map(crate::operations::effects).unwrap_or(json!("unknown"));
+ json!({"path":s.state,"invoke_id":s.value["id"],"src":src,"timeout":s.value["timeout"],"effects":effects,
+ "declared_writes":s.value["input"]["writes"]})
+ }).collect::<Vec<_>>());
+    Ok(result)
 }
