@@ -154,6 +154,11 @@ fn execute(
         {
             return Err("A saved lane workspace is missing or has changed".into());
         }
+        if host.working_dir.as_os_str().is_empty() {
+            // A preflight hold has no workspace. Build lanes only after the
+            // retry obtains the checkout, using the actual working directory.
+            host.lane_state = None;
+        }
         request.resume = (!host.working_dir.as_os_str().is_empty()).then(|| resume_info(&host));
 
         (session, host, journal)
@@ -333,6 +338,9 @@ fn execute(
         if let Err(e) = preflight_workflow_secrets(&mut d.env, d.session.execution.frozen()) {
             failure = Some(e.to_string())
         } else {
+            if request.pull_request.is_some() && request.resume.is_none() {
+                steps::emit_live_diffs(&d.env);
+            }
             d.drive()?;
         }
     }
