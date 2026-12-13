@@ -542,3 +542,131 @@ pub(crate) fn capture_logs(run: impl FnOnce()) -> Vec<(log::Level, String)> {
     run();
     RECORDS.lock().unwrap().take().unwrap()
 }
+
+#[test]
+fn system_log_follows_a_retry_into_parallel_gates_without_their_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Memory::default());
+    let (mut req, launch) = launch_for(
+        dir.path(),
+        r#"
+id: test
+initial: probe
+states:
+  probe:
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: 'echo private-probe-text; test -f ready || { touch ready; exit 7; }'}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0"}}
+          target: reviews
+        - target: wait
+  wait:
+    after:
+      30ms: {target: probe}
+  reviews:
+    type: parallel
+    states:
+      ui:
+        initial: ask
+        states:
+          ask:
+            invoke:
+              id: frontend
+              src: bruk.gate
+              input: {prompt: private-frontend-prompt}
+              onDone: {target: done}
+          done: {type: final}
+      api:
+        initial: ask
+        states:
+          ask:
+            invoke:
+              id: backend
+              src: bruk.gate
+              onDone: {target: done}
+          done: {type: final}
+    onDone: {target: finished}
+  finished: {type: final}
+"#,
+        &store,
+    );
+    req.run_id = "log-parallel".into();
+    let records = capture_logs(|| {
+        let (control, rx) = spawn(req, launch);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                RunnerEvent::ApprovalRequested { gate_id, .. } => {
+                    assert!(control.resolve_gate(
+                        &gate_id,
+                        GateDecision::Approve {
+                            note: Some("private-review-note".into())
+                        }
+                    ));
+                }
+                RunnerEvent::RunFinished { status, .. } => {
+                    assert_eq!(status, RunExecutionState::Succeeded);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+    let mut normal = vec![];
+    let mut lines = vec![];
+    for (level, message) in &records {
+        for secret in [
+            "private-probe-text",
+            "private-frontend-prompt",
+            "private-review-note",
+        ] {
+            assert!(!message.contains(secret));
+        }
+        if message.contains("run_id=log-parallel ") && message.starts_with("workflow.machine.") {
+            if *level <= log::Level::Info {
+                normal.push(message.as_str());
+            }
+            lines.push(message.as_str());
+        }
+    }
+    let trace = lines.join("\n");
+    assert_eq!(normal.len(), 2, "{normal:?}");
+    assert!(normal[0].contains("mode=start"));
+    assert!(normal[1].contains("phase=Completed"));
+    for expected in [
+        "reason=start scope=/ active=[",
+        "result=completed exit_code=7",
+        "trigger=onDone to=[wait]",
+        "workflow.machine.timer",
+        "trigger=after/30ms to=[probe]",
+        "trigger=onDone to=[reviews]",
+        "path=reviews/ui/ask/frontend invoke=frontend",
+        "path=reviews/api/ask/backend invoke=backend",
+        "trigger=onDone to=[finished]",
+    ] {
+        assert!(trace.contains(expected), "Missing {expected} in {trace}");
+    }
+    let journals = store.0.lock().unwrap();
+    let visits = journals
+        .last()
+        .unwrap()
+        .checkpoint()
+        .state()
+        .snapshot
+        .history();
+    assert_eq!(visits.len(), 4);
+    assert_ne!(visits[0].work.id.attempt, visits[1].work.id.attempt);
+    for visit in visits {
+        let attempt = format!("attempt={}", visit.work.id.attempt);
+        for kind in ["dispatch", "outcome", "transition"] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("workflow.machine.{kind} "))
+                        && l.contains(&attempt)),
+                "Missing {kind} for {attempt} in {trace}"
+            );
+        }
+    }
+}

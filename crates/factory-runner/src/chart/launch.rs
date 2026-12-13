@@ -20,8 +20,12 @@ pub fn spawn(
     let worker = control.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let run_id = request.run_id.clone();
         if let Err(message) = execute(request, launch, worker.clone(), &tx) {
-            log::error!("workflow.run.unavailable reason={message}");
+            // The error may contain provider, command or checkout text.
+            log::error!(target:"bruk::workflow",
+                "workflow.run.unavailable run_id={} reason=runner_error interrupted={}",
+                run_id.escape_debug(), worker.is_interrupted());
             if !worker.is_interrupted() {
                 let _ = tx.send(RunnerEvent::RunFinished {
                     workflow_started: false,
@@ -182,6 +186,16 @@ fn execute(
         let journal = Journal::start(&session, &host, &*store, &[])?;
         (session, host, journal)
     };
+    let mode = if retried {
+        "retry"
+    } else if resumed {
+        "resume"
+    } else {
+        "start"
+    };
+    log::info!(target:"bruk::workflow",
+        "workflow.machine.launch run_id={} mode={mode} revision={}",
+        request.run_id.escape_debug(), journal.revision());
     let (tx, events) = mpsc::channel();
     let root = request.runtime_root();
     fs::create_dir_all(&root).map_err(|e| format!("Cannot access the run directory: {e}"))?;
@@ -228,6 +242,8 @@ fn execute(
         }
     };
     if control.is_interrupted() {
+        log::info!(target:"bruk::workflow",
+            "workflow.machine.interrupted run_id={} stage=checkout", request.run_id.escape_debug());
         return Ok(());
     }
     host.working_dir = checkout.working_dir.clone();
@@ -346,6 +362,8 @@ fn execute(
         }
     }
     if d.env.control.is_interrupted() {
+        log::info!(target:"bruk::workflow",
+            "workflow.machine.interrupted run_id={} stage=running", request.run_id.escape_debug());
         return Ok(());
     }
     d.terminal(failure, lease)
@@ -423,6 +441,14 @@ impl Driver<'_> {
         };
         self.flush_events()?;
         let usage = &self.host.usage;
+        let reason = match phase {
+            Phase::Stopped => "operator_stop",
+            Phase::Held if self.host.checkout_attempts.is_some() => "checkout",
+            Phase::Held => "operational_hold",
+            Phase::Completed => "final_state",
+            Phase::Failed if self.session.execution.status() == Status::Error => "machine_error",
+            _ => "preflight_error",
+        };
         let end = RunnerEvent::RunFinished {
             workflow_started: started,
             status: end_status(self.env.request, event),
@@ -439,6 +465,10 @@ impl Driver<'_> {
             .push(end.to_history_json().map_err(|e| e.to_string())?);
         self.journal
             .commit(&self.session, &self.host, phase, self.store, &self.batch)?;
+        log::info!(target:"bruk::workflow",
+            "workflow.machine.end run_id={} phase={phase:?} reason={reason} hold={:?} retryable={} revision={}",
+            self.env.request.run_id.escape_debug(), self.host.held_reason,
+            self.session.retry_point().is_some(), self.journal.revision());
         if phase == Phase::Completed
             || (matches!(phase, Phase::Failed | Phase::Stopped)
                 && !self.env.request.keep_failed_lane_copies

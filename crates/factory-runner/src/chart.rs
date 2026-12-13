@@ -196,6 +196,7 @@ impl<'a> Driver<'a> {
         let mut clock = self.session.execution.now();
         let mut tick = Instant::now();
         let mut waiting = false;
+        let mut was_paused = false;
         loop {
             self.flush_events()?;
             if self.env.control.is_interrupted() {
@@ -217,6 +218,11 @@ impl<'a> Driver<'a> {
                 }
             }
             let paused = self.env.control.is_paused();
+            if paused != was_paused {
+                log::debug!(target:"bruk::workflow", "workflow.machine.pause run_id={} paused={paused} reason=operator",
+                    self.env.request.run_id.escape_debug());
+                was_paused = paused;
+            }
             if !paused && self.held.is_none() && self.session.execution.status() == Status::Active {
                 self.settle_buffered()?;
                 clock = clock.saturating_add(tick.elapsed().as_millis() as u64);
@@ -259,6 +265,9 @@ impl<'a> Driver<'a> {
                 let idle = self.running.is_empty() && self.session.execution.pending().is_empty();
                 if idle != waiting {
                     waiting = idle;
+                    log::debug!(target:"bruk::workflow",
+                        "workflow.machine.wait run_id={} waiting={idle} deadline_ms={:?}",
+                        self.env.request.run_id.escape_debug(), self.session.execution.next_deadline());
                     let event = if idle {
                         RunnerEvent::MachineWaiting {
                             wait_ms: self
@@ -314,6 +323,8 @@ impl<'a> Driver<'a> {
         message: &str,
     ) -> Result<(), String> {
         self.env.control.end_step(index);
+        log::debug!(target:"bruk::workflow",
+            "workflow.machine.refused {} reason={code}", id.log_fields());
         let message = self.env.redactor.redact(message);
         let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
             step_index: index,
@@ -460,6 +471,8 @@ impl<'a> Driver<'a> {
             result,
         } = outcome;
         let Some(job) = self.running.remove(&work.id) else {
+            log::debug!(target:"bruk::workflow",
+                "workflow.machine.stale {} reason=no_worker", work.id.log_fields());
             return Ok(());
         };
         self.env.control.end_step(job.index);
@@ -470,6 +483,8 @@ impl<'a> Driver<'a> {
         self.env.absorb(env);
         self.lanes.set_redactor(&self.env.redactor);
         if !self.active(&work.id) || self.env.control.is_stopped() {
+            log::debug!(target:"bruk::workflow",
+                "workflow.machine.stale {} reason=withdrawn", work.id.log_fields());
             self.lanes.cancel(&work.id);
             self.lanes.stopped(&work.id);
             let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
