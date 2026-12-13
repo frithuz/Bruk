@@ -1,0 +1,69 @@
+id: fix-until-tests-pass
+description: Iterate implementation and test checks until the verification command succeeds.
+meta:
+  bruk:
+    name: Fix until tests pass
+    inputs:
+      plan:
+        type: string
+        required: true
+        description: Implementation plan produced by the planning step.
+      test_command:
+        type: string
+        default: cargo test --workspace
+        description: Verification command executed after each implementation attempt.
+    outputs:
+      test_output: {type: string}
+context: {attempt: 0}
+initial: implement
+states:
+  implement:
+    meta: {bruk: {name: Implement fix}}
+    entry: [{type: bruk.increment, params: {field: attempt}}]
+    invoke:
+      id: implement
+      src: bruk.agent
+      input:
+        agent: implementer
+        prompt: |
+          Implement the planned changes:
+          {{ inputs.plan }}
+
+          If this is a retry attempt, inspect the previous attempt's test failure output and address the root cause cleanly.
+          {{ steps.run_tests.stderr ?? '' }}
+      onDone: {target: test}
+  test:
+    meta: {bruk: {name: Run tests}}
+    invoke:
+      id: run_tests
+      src: bruk.shell
+      input: {command: "{{ inputs.test_command }}"}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 126 || event.output.exit_code == 127}}
+          target: report
+        - guard: {type: bruk.attempts_left, params: {field: attempt, limit: 5}}
+          target: implement
+        - target: report
+      onError: {target: launch_error}
+  report:
+    meta: {bruk: {name: Report failure}}
+    invoke:
+      id: report_failure
+      src: bruk.comment
+      input:
+        body: "Automated fix stopped without passing tests. Latest test output:\n\n{{ steps.run_tests.stderr }}"
+      onDone: {target: failed}
+  failed:
+    invoke:
+      id: test_failure
+      src: bruk.fail
+      input: {message: "Tests failed after {{ context.attempt }} attempts."}
+  launch_error:
+    invoke:
+      id: launch_failure
+      src: bruk.fail
+      input: {message: "Could not start the test command. {{ event.error.message }}"}
+  done: {type: final}
+output: {test_output: "{{ steps.run_tests.stdout }}"}

@@ -1,0 +1,129 @@
+id: fix-issue
+description: Inspect the issue, plan a fix, iterate until tests pass, go round with a reviewer until they approve, and open a PR.
+meta:
+  bruk:
+    name: Fix issue
+    inputs:
+      issue:
+        type: issue
+        required: true
+        description: The issue to fix.
+      test_command:
+        type: string
+        default: cargo test --workspace
+        description: Verification command run inside the fix loop, and again before each review.
+context: {round: 0}
+initial: plan
+states:
+  plan:
+    meta: {bruk: {name: Read issue & plan}}
+    invoke:
+      id: read_plan
+      src: bruk.agent
+      input:
+        agent: planner
+        prompt: |
+          Inspect the issue and write a concise fix plan:
+          {{ inputs.issue }}
+      onDone: {target: fix}
+  fix:
+    meta: {bruk: {name: Fix until tests pass}}
+    invoke:
+      id: fix_loop
+      src: composite/fix-until-tests-pass
+      input:
+        plan: "{{ steps.read_plan.output }}"
+        test_command: "{{ inputs.test_command }}"
+      onDone: {target: polish}
+  polish:
+    meta: {bruk: {name: Polish for review}}
+    entry: [{type: bruk.increment, params: {field: round}}]
+    invoke:
+      id: polish
+      src: bruk.agent
+      input:
+        agent: implementer
+        prompt: |
+          Get the changes ready for review: check them against the plan, keep the diff minimal, and run `{{ inputs.test_command }}` to make sure the tests still pass.
+
+          The plan:
+          {{ steps.read_plan.output }}
+
+          The reviewer's notes on the last round, if any; address each one:
+          {{ steps.review_gate.output ?? '' }}
+      onDone: {target: review}
+  review:
+    meta: {bruk: {name: Review gate}}
+    invoke:
+      id: review_gate
+      src: bruk.gate
+      input:
+        prompt: Review the diff. Approve to open a pull request, or request changes with a note for the implementer.
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+          target: publish
+        - guard: {type: bruk.attempts_left, params: {field: round, limit: 3}}
+          target: polish
+        - target: report
+  report:
+    meta: {bruk: {name: Report review}}
+    invoke:
+      id: report_review
+      src: bruk.comment
+      input:
+        body: "The review didn't pass after 3 rounds. The last note:\n\n{{ steps.review_gate.output }}"
+      onDone: {target: exhausted}
+  exhausted:
+    invoke:
+      id: exhausted
+      src: bruk.fail
+      input: {message: "Review did not pass after 3 attempts. {{ steps.review_gate.output }}"}
+  publish:
+    meta: {bruk: {name: Open pull request}}
+    invoke:
+      id: open_pr
+      src: bruk.shell
+      input:
+        env:
+          PR_TITLE: "{{ inputs.run.title ?? 'Automated workflow changes' }}"
+        command: |
+          set -eu
+          unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+          branch=${BRUK_RUN_BRANCH:-}
+          if [ -z "$branch" ] || [ "$(git symbolic-ref -q HEAD)" != "refs/heads/$branch" ]; then
+            echo "Opening a pull request requires this run's isolated worktree and branch. Enable isolated worktrees in Project Settings." >&2
+            exit 1
+          fi
+          command -v gh >/dev/null || { echo "Opening a pull request requires the GitHub CLI (gh)." >&2; exit 127; }
+          export GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
+          title=${PR_TITLE:-Automated workflow changes}
+          changes=$(git status --porcelain)
+          if [ -n "$changes" ]; then
+            git add -A >&2
+            git commit -m "$title" >&2
+          fi
+          git push -u origin "refs/heads/$branch:refs/heads/$branch" >&2
+          url=$(gh pr list --head "$branch" --state open --limit 1 --json url --jq '.[0].url // empty')
+          if [ -z "$url" ]; then
+            url=$(gh pr create --head "$branch" --title "$title" --body "Automated changes prepared by Bruk.")
+          fi
+          printf '%s\n' "$url" | awk '
+            /^https?:\/\/[^[:space:]]+$/ { url = $0 }
+            END { if (url == "") exit 1; print url }
+          ' || { echo "GitHub CLI returned no pull request URL." >&2; exit 1; }
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - target: pr_failed
+      onError: {target: pr_error}
+  pr_failed:
+    invoke:
+      id: pr_failed
+      src: bruk.fail
+      input: {message: "Opening the pull request exited with status {{ steps.open_pr.exit_code }}."}
+  pr_error:
+    invoke:
+      id: pr_error
+      src: bruk.fail
+      input: {message: "Could not start the pull request command. {{ event.error.message }}"}
+  done: {type: final}

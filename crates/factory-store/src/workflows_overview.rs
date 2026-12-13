@@ -1095,7 +1095,7 @@ pub fn active_chart_catalog() -> factory_workflows::catalog::Catalog {
     };
     let mut catalog = factory_workflows::catalog::Catalog::load(
         root.as_deref(),
-        &factory_module_api::definitions::DefinitionBundle::new(),
+        &factory_workflows::catalog::builtins(),
         &crate::host::module_definitions_in(&slot),
         registry,
     );

@@ -19,7 +19,30 @@ use std::{
 };
 
 #[cfg(test)]
+mod shipped;
+#[cfg(test)]
 mod tests;
+
+/// Load shipped charts through the same parser and registry as project files.
+pub fn builtins() -> DefinitionBundle {
+    DefinitionBundle::new()
+        .with_workflow(
+            "fix-issue",
+            include_str!("../builtins/charts/fix-issue.yaml"),
+        )
+        .with_workflow(
+            "review-pr",
+            include_str!("../builtins/charts/review-pr.yaml"),
+        )
+        .with_composite(
+            "fix-until-tests-pass",
+            include_str!("../builtins/charts/fix-until-tests-pass.yaml"),
+        )
+        .with_composite(
+            "review-and-open-pr",
+            include_str!("../builtins/charts/review-and-open-pr.yaml"),
+        )
+}
 
 #[derive(Clone, Debug)]
 pub struct Entry {
