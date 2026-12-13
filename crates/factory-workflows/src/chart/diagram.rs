@@ -1,0 +1,249 @@
+//! A finite rendering of the containment tree. Edges point to cards by
+//! qualified path. Following an edge never expands or duplicates a state.
+
+use crate::{
+    NodePath,
+    projection::{Projection, StateKind},
+    registry::{Kind, sites},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use super::Document;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Diagram {
+    pub cards: Vec<Card>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    pub path: NodePath,
+    pub title: String,
+    pub kind: String,
+    pub entry: bool,
+    pub lane: bool,
+    pub invocations: Vec<Call>,
+    pub edges: Vec<Edge>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Call {
+    pub id: String,
+    pub src: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edge {
+    pub trigger: String,
+    pub invoke_id: Option<String>,
+    pub guard: Option<String>,
+    pub targets: Vec<NodePath>,
+}
+
+impl Diagram {
+    pub fn build(doc: &Document, projection: &Projection) -> Self {
+        let mut calls = BTreeMap::<_, Vec<Call>>::new();
+        for site in sites(doc.machine())
+            .into_iter()
+            .filter(|site| site.kind == Kind::Invoke)
+        {
+            calls.entry(site.state).or_default().push(Call {
+                id: site.value["id"].as_str().unwrap_or("?").into(),
+                src: site.value["src"].as_str().unwrap_or("?").into(),
+            });
+        }
+        let mut routes = BTreeMap::<_, Vec<Edge>>::new();
+        for edge in &projection.transitions {
+            let guard = edge.guard.as_ref().map(|g| {
+                g["params"]["expr"]
+                    .as_str()
+                    .or_else(|| g["type"].as_str())
+                    .unwrap_or("?")
+                    .into()
+            });
+            routes.entry(&edge.from).or_default().push(Edge {
+                trigger: edge.trigger.clone(),
+                invoke_id: edge.invoke_id.clone(),
+                guard,
+                targets: edge.to.clone(),
+            });
+        }
+        let cards = projection
+            .states
+            .iter()
+            .map(|state| {
+                let path = state.path.clone();
+                let mut parent = path.clone();
+                let enclosing = parent.pop().and_then(|_| projection.state(&parent));
+                let title = doc
+                    .machine()
+                    .pointer(&state.pointer)
+                    .and_then(|node| node["meta"]["bruk"]["name"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| path.id())
+                    .unwrap_or(&doc.metadata().name);
+                let kind = match state.kind {
+                    StateKind::Atomic => "State",
+                    StateKind::Compound => "Group",
+                    StateKind::Parallel => "Parallel",
+                    StateKind::Choice => "Choice",
+                    StateKind::History => "History",
+                    StateKind::Final => "Final",
+                };
+                Card {
+                    title: title.into(),
+                    kind: kind.into(),
+                    entry: enclosing.and_then(|p| p.initial.as_ref()) == Some(&path),
+                    lane: enclosing.is_some_and(|p| p.kind == StateKind::Parallel),
+                    edges: routes.remove(&path).unwrap_or_default(),
+                    invocations: calls.remove(&path).unwrap_or_default(),
+                    path,
+                }
+            })
+            .collect();
+        Self { cards }
+    }
+
+    pub fn relative(&self, current: &NodePath, delta: isize) -> Option<&NodePath> {
+        let index = self.cards.iter().position(|card| &card.path == current)?;
+        Some(&self.cards[index.saturating_add_signed(delta).min(self.cards.len() - 1)].path)
+    }
+
+    /// Move a card and its contained cards together on the canvas. This
+    /// changes only the view, leaving authored order and guard priority alone.
+    pub fn move_card(&mut self, path: &NodePath, up: bool) {
+        let mut parent = path.clone();
+        if parent.pop().is_none() {
+            return;
+        }
+        let slots = self
+            .cards
+            .iter()
+            .enumerate()
+            .filter(|(_, card)| {
+                card.path.ids().len() == path.ids().len() && card.path.is_within(&parent)
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let Some(index) = slots.iter().position(|i| &self.cards[*i].path == path) else {
+            return;
+        };
+        let first = if up {
+            let Some(i) = index.checked_sub(1) else {
+                return;
+            };
+            i
+        } else {
+            index
+        };
+        let Some(&middle) = slots.get(first + 1) else {
+            return;
+        };
+        let start = slots[first];
+        let end = self.cards[middle + 1..]
+            .iter()
+            .position(|c| !c.path.is_within(&self.cards[middle].path))
+            .map_or(self.cards.len(), |offset| middle + 1 + offset);
+        self.cards[start..end].rotate_left(middle - start);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Registry;
+    use serde_json::json;
+
+    fn draw(raw: &str) -> Diagram {
+        let doc = Document::parse(raw).unwrap();
+        Diagram::build(&doc, &Projection::build(&doc, &Registry::default()))
+    }
+
+    #[test]
+    fn a_cycle_and_two_incoming_edges_have_one_card_per_state() {
+        let doc = Document::parse(
+            r#"
+id: demo
+initial: decide
+states:
+  decide:
+    always:
+      - {guard: {type: bruk.when, params: {expr: 'context.skip == true'}}, target: done}
+      - {target: nested}
+  nested:
+    initial: check
+    states:
+      check:
+        on:
+          retry: {target: check}
+          again: {target: '#demo.decide'}
+          finish: {target: '#demo.done'}
+  done: {type: final}
+"#,
+        )
+        .unwrap();
+        let mut diagram = Diagram::build(&doc, &Projection::build(&doc, &Registry::default()));
+        let original = diagram.clone();
+        let decide = NodePath::new().child("decide");
+        let check = NodePath::new().child("nested").child("check");
+        let done = NodePath::new().child("done");
+        assert_eq!(diagram.cards.len(), 5);
+        assert_eq!(
+            diagram.cards[1].edges[0].guard.as_deref(),
+            Some("context.skip == true")
+        );
+        assert_eq!(diagram.cards[3].path, check);
+        assert_eq!(
+            diagram.cards[3].edges[0].targets,
+            std::slice::from_ref(&check)
+        );
+        assert_eq!(
+            diagram.cards[3].edges[1].targets,
+            std::slice::from_ref(&decide)
+        );
+        assert_eq!(
+            diagram
+                .cards
+                .iter()
+                .flat_map(|c| &c.edges)
+                .filter(|e| e.targets.contains(&done))
+                .count(),
+            2
+        );
+        diagram.move_card(&decide, false);
+        assert_eq!(diagram.cards[2].path, check);
+        assert_eq!(diagram.cards[3], original.cards[1]);
+        assert_eq!(diagram.relative(&check, 1), Some(&decide));
+        assert_eq!(draw(doc.source()), original);
+        assert_eq!(
+            serde_json::from_value::<Diagram>(json!(diagram)).unwrap(),
+            diagram
+        );
+    }
+
+    #[test]
+    fn identical_child_names_in_many_lanes_are_independently_addressable() {
+        let long = "Review ".repeat(40);
+        let mut machine = json!({"id":"all","type":"parallel","states":{}});
+        for i in 0..128 {
+            machine["states"][format!("lane_{i}")] = json!({
+                "initial":"review",
+                "states":{"review":{"meta":{"bruk":{"name":long}},"invoke":{"id":format!("call_{i}"),"src":"bruk.gate","input":{"prompt":"Continue?"}}}}
+            });
+        }
+        let diagram = draw(&machine.to_string());
+        assert_eq!(diagram.cards.len(), 257);
+        let mut current = NodePath::new();
+        for index in 0..128 {
+            let lane = diagram.relative(&current, 1).unwrap();
+            assert_eq!(lane.id().unwrap(), format!("lane_{index}"));
+            current = diagram.relative(lane, 1).unwrap().clone();
+            let card = &diagram.cards[2 * index + 2];
+            assert_eq!(card.path.to_string(), format!("lane_{index}/review"));
+            assert_eq!(card.title, long);
+            assert!(card.entry);
+            assert!(diagram.cards[2 * index + 1].lane);
+        }
+    }
+}

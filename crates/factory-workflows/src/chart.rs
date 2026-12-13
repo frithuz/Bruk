@@ -1,6 +1,7 @@
 //! A workflow or composite is a MachineJSON document, written as YAML.
 //! The editor keeps the authored bytes. The adapter reads the execution view.
 
+pub mod diagram;
 mod edit;
 pub mod editor;
 mod history;
