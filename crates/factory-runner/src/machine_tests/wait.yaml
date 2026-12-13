@@ -1,0 +1,19 @@
+id: test
+initial: run
+context: {attempt: 0}
+states:
+  run:
+    entry: [{type: bruk.increment, params: {field: attempt}}]
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: check}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0"}}
+          target: done
+        - guard: {type: bruk.attempts_left, params: {field: attempt, limit: 2}}
+          target: sleep
+        - target: failed
+  sleep: {after: {5s: {target: run}}}
+  failed: {invoke: {id: failed, src: bruk.fail, input: {message: Exhausted}}}
+  done: {type: final}

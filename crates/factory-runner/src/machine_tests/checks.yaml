@@ -1,0 +1,31 @@
+id: test
+initial: build
+states:
+  build: {invoke: {id: build, src: bruk.shell, input: {command: build}, onDone: {target: checks}}}
+  checks:
+    type: parallel
+    states:
+      lint:
+        initial: run
+        states:
+          run: {invoke: {id: lint, src: bruk.shell, input: {command: lint}, onDone: {target: done}}}
+          done: {type: final, entry: [{type: bruk.lane, params: {status: ok, value: "{{ event.output }}"}}]}
+      test:
+        initial: unit
+        states:
+          unit: {invoke: {id: unit, src: bruk.shell, input: {command: unit}, onDone: {target: e2e}}}
+          e2e: {invoke: {id: e2e, src: bruk.shell, input: {command: e2e}, onDone: {target: done}}}
+          done: {type: final, entry: [{type: bruk.lane, params: {status: ok, value: "{{ event.output }}"}}]}
+    onDone:
+      actions: [{type: bruk.join, params: {field: checks}}]
+      target: apply
+  stopping:
+    invoke: {id: stop, src: bruk.await_stops, input: {block: checks}, onDone: {target: apply}}
+  apply:
+    invoke:
+      id: apply
+      src: bruk.merge
+      input: {block: checks, lanes: "{{ context.checks.kept }}"}
+      onDone: {target: ship}
+  ship: {invoke: {id: ship, src: bruk.shell, input: {command: ship}, onDone: {target: done}}}
+  done: {type: final}

@@ -1,0 +1,23 @@
+id: test
+initial: size
+states:
+  size:
+    invoke:
+      id: size
+      src: bruk.shell
+      input: {command: size}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "contains(event.output.stdout, 'big')"}}
+          actions: [{type: bruk.assign, params: {field: route.case, value: big}}]
+          target: split
+        - guard: {type: bruk.when, params: {expr: "contains(event.output.stdout, 'small') || event.output.exit_code == 1"}}
+          actions: [{type: bruk.assign, params: {field: route.case, value: case-2}}]
+          target: tidy
+        - target: note
+          actions: [{type: bruk.assign, params: {field: route.case, value: else}}]
+  split: {invoke: {id: split, src: bruk.shell, input: {command: split}, onDone: {target: merge}}}
+  merge: {invoke: {id: merge, src: bruk.shell, input: {command: merge}, onDone: {target: after}}}
+  tidy: {invoke: {id: tidy, src: bruk.shell, input: {command: tidy}, onDone: {target: after}}}
+  note: {invoke: {id: note, src: bruk.comment, input: {body: note}, onDone: {target: after}}}
+  after: {invoke: {id: after, src: bruk.shell, input: {command: after}, onDone: {target: done}}}
+  done: {type: final}

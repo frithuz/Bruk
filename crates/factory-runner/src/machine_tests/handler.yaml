@@ -1,0 +1,31 @@
+id: test
+initial: look
+states:
+  look:
+    invoke:
+      id: look
+      src: bruk.shell
+      input: {command: look}
+      onDone: {target: done}
+      onError:
+        actions: [{type: bruk.assign, params: {field: original, value: "{{ event.error.message }}"}}]
+        target: note
+  note:
+    invoke:
+      id: note
+      src: bruk.comment
+      input: {body: "{{ context.original }}"}
+      onDone: {target: done}
+      onError:
+        actions: [{type: bruk.assign, params: {field: second, value: "{{ event.error.message }}"}}]
+        target: tell
+  tell:
+    invoke:
+      id: tell
+      src: bruk.comment
+      input: {body: "{{ context.original }} {{ context.second }}"}
+      onDone: {target: done}
+      onError: {target: failed}
+  failed:
+    invoke: {id: failure, src: bruk.fail, input: {message: "{{ context.original }} {{ context.second }} {{ event.error.message }}"}}
+  done: {type: final}
