@@ -32,6 +32,7 @@ pub struct SourceSettings {
     pub last_synced_at: Option<i64>,
     pub last_synced_label: String,
     pub last_error: Option<String>,
+    completion_states: BTreeMap<WorkKind, CompletionStates>,
     pub open_counts: BTreeMap<WorkKind, u32>,
     pub trusted_authors_only: bool,
     pub add_working_label: bool,
@@ -44,6 +45,7 @@ impl Default for SourceSettings {
             last_synced_at: None,
             last_synced_label: "Never synced".to_owned(),
             last_error: None,
+            completion_states: BTreeMap::new(),
             open_counts: BTreeMap::new(),
             trusted_authors_only: true,
             add_working_label: true,
@@ -51,7 +53,37 @@ impl Default for SourceSettings {
     }
 }
 
+/// Save the last known names so a missing state can still be identified in settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "BTreeMap<String, String>")]
+struct CompletionStates(BTreeMap<String, String>);
+
+impl TryFrom<BTreeMap<String, String>> for CompletionStates {
+    type Error = SourceError;
+
+    fn try_from(states: BTreeMap<String, String>) -> Result<Self, Self::Error> {
+        if states.is_empty() || states.keys().any(|id| id.trim().is_empty()) {
+            return Err(SourceError::InvalidCompletionStates);
+        }
+        Ok(Self(states))
+    }
+}
+
 impl SourceSettings {
+    /// None follows the provider's final states, including newly added ones.
+    pub fn completion_states(&self, kind: WorkKind) -> Option<&BTreeMap<String, String>> {
+        self.completion_states.get(&kind).map(|states| &states.0)
+    }
+
+    pub fn set_completion_states(
+        &mut self,
+        kind: WorkKind,
+        states: BTreeMap<String, String>,
+    ) -> Result<(), SourceError> {
+        self.completion_states.insert(kind, states.try_into()?);
+        Ok(())
+    }
+
     pub fn mark_unverified(&mut self) {
         self.connected = false;
         self.last_error = None;
@@ -101,6 +133,8 @@ impl SourceSettings {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SourceError {
+    #[error("Choose at least one completion state with a nonempty ID.")]
+    InvalidCompletionStates,
     #[error("project source and module source IDs cannot be blank")]
     BlankId,
     #[error("project source '{0}' already exists")]
@@ -211,6 +245,42 @@ impl ProjectSources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_choices_survive_reload_per_source_and_kind() {
+        let mut sources = ProjectSources::github();
+        let board = ProjectSourceId::new("board");
+        sources
+            .add(ProjectSource::new(board.clone(), "itsaplan"))
+            .unwrap();
+        let repo = sources.first_settings_mut().unwrap();
+        assert_eq!(repo.completion_states(WorkKind::Issue), None);
+        let issues = BTreeMap::from([("gone".into(), "Old label".into())]);
+        let pulls = BTreeMap::from([("merged".into(), "Merged".into())]);
+        repo.set_completion_states(WorkKind::Issue, issues.clone())
+            .unwrap();
+        repo.set_completion_states(WorkKind::PullRequest, pulls.clone())
+            .unwrap();
+        assert!(
+            repo.set_completion_states(WorkKind::Issue, BTreeMap::new())
+                .is_err()
+        );
+        let mut saved = serde_json::to_value(sources).unwrap();
+        let loaded: ProjectSources = serde_json::from_value(saved.clone()).unwrap();
+        let repo = &loaded.first().unwrap().settings;
+        assert_eq!(repo.completion_states(WorkKind::Issue), Some(&issues));
+        assert_eq!(repo.completion_states(WorkKind::PullRequest), Some(&pulls));
+        assert_eq!(
+            loaded
+                .get(&board)
+                .unwrap()
+                .settings
+                .completion_states(WorkKind::Issue),
+            None
+        );
+        saved[0]["completion_states"]["issue"] = serde_json::json!({});
+        assert!(serde_json::from_value::<ProjectSources>(saved).is_err());
+    }
 
     #[test]
     fn source_identity_is_unique_on_insert_and_load() {

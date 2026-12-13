@@ -315,6 +315,22 @@ impl Workflows {
     }
 }
 
+/// Save the choice without reclassifying previously synced work.
+pub fn save_project_completion_states(
+    source_id: &ProjectSourceId,
+    kind: factory_types::WorkKind,
+    states: BTreeMap<String, String>,
+) -> bool {
+    edit_project_routing("save completion states", |_, settings, _| {
+        settings
+            .sources
+            .settings_mut(source_id)
+            .ok_or_else(|| format!("Source '{}' is no longer configured.", source_id.as_str()))?
+            .set_completion_states(kind, states)
+            .map_err(|err| err.to_string())
+    })
+}
+
 /// Save the entire ordered list only if all assigned workflows accept their intake's work.
 pub fn save_project_intakes(intakes: factory_types::ProjectIntakes) -> bool {
     edit_project_routing("save intakes", |core, settings, queue| {
@@ -1108,6 +1124,16 @@ pub(crate) fn apply_project_settings_to_queue(
     for source in settings.sources.iter() {
         let rules = queue.source_rules.entry(source.id.clone()).or_default();
         rules.trusted_authors_only = source.settings.trusted_authors_only;
+        for kind in [
+            factory_types::WorkKind::Issue,
+            factory_types::WorkKind::PullRequest,
+        ] {
+            if let Some(states) = source.settings.completion_states(kind) {
+                rules
+                    .completion_states
+                    .insert(kind, states.keys().cloned().collect());
+            }
+        }
         if let Some(info) = descriptors
             .iter()
             .find(|info| info.descriptor.id.as_str() == source.module_source_id)

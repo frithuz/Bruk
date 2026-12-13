@@ -7330,6 +7330,94 @@ fn fresh_project_reloads_ordered_intakes_with_one_start_switch_limit_and_interva
 }
 
 #[test]
+fn saved_completion_states_take_effect_on_next_verified_sync() {
+    use factory_module_api::issues::{Issue, TrackerState};
+    use factory_types::{ProjectIntake, WorkKind};
+    use std::collections::BTreeMap;
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let mut settings = factory_config::ProjectSettings::empty(
+        "web",
+        &project.root_path.display().to_string(),
+        "main",
+    );
+    let source = github_issue(1).source_id;
+    settings
+        .intakes
+        .add(ProjectIntake::new("All", source.clone(), WorkKind::Issue))
+        .unwrap();
+    let issues = [
+        Issue::new(1, "Review", "")
+            .with_author_trusted(true)
+            .with_tracker_state(TrackerState::new("review", "Under review", false)),
+        Issue::new(2, "Closed", "")
+            .with_author_trusted(true)
+            .with_tracker_state(TrackerState::new("closed", "Closed", true)),
+    ];
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.intakes = settings.intakes.clone();
+    queue.apply_issues("web", &issues);
+    assert!(queue.known_issue(&github_issue(1)).is_some());
+    assert!(
+        queue
+            .work_item(&github_issue(2))
+            .unwrap()
+            .completed_in_tracker()
+    );
+    db.save_project_settings_and_queue(project.id, &settings, &queue)
+        .unwrap();
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    update_app_state(|s| s.set(state_for(&path)));
+    let chosen = BTreeMap::from([
+        ("review".into(), "Review".into()),
+        ("gone".into(), "Missing".into()),
+    ]);
+    assert!(crate::save_project_completion_states(
+        &source,
+        WorkKind::Issue,
+        chosen.clone()
+    ));
+    assert!(!crate::save_project_completion_states(
+        &source,
+        WorkKind::Issue,
+        BTreeMap::new()
+    ));
+    let saved = db.load_project_settings(project.id).unwrap().unwrap();
+    assert_eq!(
+        saved
+            .sources
+            .get(&source)
+            .unwrap()
+            .settings
+            .completion_states(WorkKind::Issue),
+        Some(&chosen)
+    );
+    let restarted = state_for(&path);
+    let mut queue = restarted.queues.work_queues["web"].clone();
+    assert!(queue.known_issue(&github_issue(1)).is_some());
+    assert!(
+        queue
+            .work_item(&github_issue(2))
+            .unwrap()
+            .completed_in_tracker()
+    );
+    queue.apply_issues("web", &issues);
+    let done = queue.work_item(&github_issue(1)).unwrap();
+    assert!(done.completed_in_tracker());
+    assert_eq!(done.completed_at, None);
+    assert_eq!(queue.snapshot(&github_issue(1)), Some(&issues[0]));
+    assert!(queue.work_item(&github_issue(2)).is_none());
+    assert!(queue.known_work().is_empty());
+}
+
+#[test]
 fn intake_edits_persist_routing_and_leave_run_history_alone() {
     use factory_module_api::issues::{Issue, IssueFilterClause};
     use factory_types::{ProjectIntake, ProjectIntakes, WorkKind};

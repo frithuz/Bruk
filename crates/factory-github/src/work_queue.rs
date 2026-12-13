@@ -115,9 +115,7 @@ pub struct WorkQueueItem {
     pub status_text: String,
     pub agent_provider: Option<String>,
     pub issue_url: String,
-    /// When the tracker completed the issue (ISO 8601), for an item in Done because its source
-    /// returned it completed rather than because a Bruk run finished it. Such an item has no run
-    /// or workflow, can't be re-queued, and leaves Done if the tracker reopens it.
+    /// Tracker completion date (ISO 8601), when supplied for a state counted as Done.
     #[serde(default)]
     pub completed_at: Option<String>,
 }
@@ -134,10 +132,18 @@ pub fn is_ad_hoc_number(number: u32) -> bool {
 }
 
 impl WorkQueueItem {
-    /// Whether the item is in Done because the tracker completed its issue, not a Bruk run
-    /// ([`WorkQueueItem::completed_at`]).
+    /// Tracker completions have no run. A project may count an open state
+    /// as complete, in which case the tracker has no completion date.
     pub fn completed_in_tracker(&self) -> bool {
-        self.completed_at.is_some()
+        self.stage == WorkQueueStage::DoneThisWeek && self.run_number.is_none()
+    }
+
+    fn can_replace_from_tracker(&self) -> bool {
+        self.completed_in_tracker()
+            || matches!(
+                self.stage,
+                WorkQueueStage::ReadyForAgents | WorkQueueStage::NeedsSetup
+            )
     }
 
     /// How the item is named on its card: its source's key (`MKT-12`), or else `#42`.
@@ -218,6 +224,9 @@ pub struct ProjectWorkQueue {
     #[serde(default)]
     issue_labels: BTreeMap<WorkKey, Vec<String>>,
     issue_snapshots: BTreeMap<WorkKey, Issue>,
+    /// Work closed or counted as done at its last successful read. Changing
+    /// settings must not reclassify a snapshot until its next verification.
+    closed_work: BTreeSet<WorkKey>,
     /// Keys returned by the latest check of each source. Older snapshots stay
     /// visible during a sync or lookup failure, but cannot start automatically.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -240,6 +249,7 @@ pub struct QueueSourceRules {
     pub trusted_authors_only: bool,
     pub trusted_authors: String,
     pub qualifiers: BTreeMap<WorkKind, Vec<IssueFilterQualifier>>,
+    pub completion_states: BTreeMap<WorkKind, BTreeSet<String>>,
 }
 
 impl Default for QueueSourceRules {
@@ -248,6 +258,7 @@ impl Default for QueueSourceRules {
             trusted_authors_only: true,
             trusted_authors: DEFAULT_TRUSTED_AUTHORS.into(),
             qualifiers: BTreeMap::new(),
+            completion_states: BTreeMap::new(),
         }
     }
 }
@@ -338,6 +349,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            closed_work: BTreeSet::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
@@ -590,6 +602,7 @@ impl ProjectWorkQueue {
             next_run_number: 45,
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            closed_work: BTreeSet::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
@@ -730,6 +743,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            closed_work: BTreeSet::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
@@ -827,6 +841,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            closed_work: BTreeSet::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
@@ -890,6 +905,7 @@ impl ProjectWorkQueue {
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
+            closed_work: BTreeSet::new(),
             unmatched_details: BTreeMap::new(),
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
@@ -1161,7 +1177,7 @@ impl ProjectWorkQueue {
                         && row.kind == key.kind
                 })
             && self.snapshot(key).is_some_and(|issue| {
-                !issue.is_completed() && self.author_failure(key, issue).is_none()
+                !self.closed_work.contains(key) && self.author_failure(key, issue).is_none()
             })
     }
 
@@ -1269,8 +1285,43 @@ impl ProjectWorkQueue {
         if !label.is_empty() {
             self.repo_slug = label.to_owned();
         }
-        let (completed, open): (Vec<&Issue>, Vec<&Issue>) =
-            issues.iter().partition(|issue| issue.is_completed());
+        let selected = self
+            .source_rules
+            .get(scope.source_id)
+            .and_then(|rules| rules.completion_states.get(&scope.kind));
+        let mut completed = Vec::new();
+        let mut open = Vec::new();
+        for issue in issues {
+            let key = scope.key(issue.number);
+            let closed = issue.is_completed()
+                || issue
+                    .tracker_state
+                    .as_ref()
+                    .is_some_and(|state| state.is_final);
+            let done = selected.map_or(closed, |ids| {
+                issue
+                    .tracker_state
+                    .as_ref()
+                    .is_some_and(|state| ids.contains(&state.id))
+            });
+            self.issue_labels.insert(key.clone(), issue.labels.clone());
+            self.issue_snapshots.insert(key.clone(), issue.clone());
+            if !done && !closed {
+                self.closed_work.remove(&key);
+                open.push(issue);
+                continue;
+            }
+            self.closed_work.insert(key.clone());
+            self.unmatched_details.remove(&key);
+            if done {
+                completed.push(issue);
+            } else {
+                // Excluded final states must never return to intake.
+                self.items
+                    .retain(|item| item.work_key != key || !item.can_replace_from_tracker());
+                self.manually_queued_work.remove(&key);
+            }
+        }
         let filters = self.intakes.common_filters(scope.source_id, scope.kind);
         self.apply_completed_issues(scope, &completed, &filters, matches);
 
@@ -1291,9 +1342,6 @@ impl ProjectWorkQueue {
             {
                 self.items.remove(idx);
             }
-            self.issue_labels
-                .insert(work_key.clone(), issue.labels.clone());
-            self.issue_snapshots.insert(work_key.clone(), issue.clone());
             let description = if issue.body.trim().is_empty() {
                 "No description provided.".to_owned()
             } else {
@@ -1386,7 +1434,7 @@ impl ProjectWorkQueue {
             total_open: self
                 .issue_snapshots
                 .iter()
-                .filter(|(key, issue)| scope.contains(key) && !issue.is_completed())
+                .filter(|(key, _)| scope.contains(key) && !self.closed_work.contains(*key))
                 .count(),
             newly_queued,
             ready_count: self
@@ -1422,17 +1470,9 @@ impl ProjectWorkQueue {
         };
         for issue in completed {
             let work_key = scope.key(issue.number);
-            let Some(completed_at) = issue.completed_at.clone() else {
-                continue;
-            };
-            // Recorded completed, so nothing starts, re-queues or offers it to run, even while
-            // a run it already had keeps going.
-            self.issue_labels
-                .insert(work_key.clone(), issue.labels.clone());
-            self.issue_snapshots
-                .insert(work_key.clone(), (*issue).clone());
-            self.unmatched_details.remove(&work_key);
-            let status_text = completed_status_text(&tracker, &completed_at);
+            let completed_at = issue.completed_at.clone();
+            let status_text =
+                completed_status_text(&tracker, completed_at.as_deref().unwrap_or_default());
             let description = if issue.body.trim().is_empty() {
                 "No description provided.".to_owned()
             } else {
@@ -1440,12 +1480,7 @@ impl ProjectWorkQueue {
             };
 
             if let Some(item) = self.items.iter_mut().find(|item| item.work_key == work_key) {
-                let shows_as_completed = match item.stage {
-                    WorkQueueStage::ReadyForAgents | WorkQueueStage::NeedsSetup => true,
-                    WorkQueueStage::DoneThisWeek => item.completed_in_tracker(),
-                    WorkQueueStage::InProgress | WorkQueueStage::NeedsYou => false,
-                };
-                if shows_as_completed {
+                if item.can_replace_from_tracker() {
                     item.key = issue.key.clone();
                     item.title = issue.title.clone();
                     item.description = description;
@@ -1454,7 +1489,7 @@ impl ProjectWorkQueue {
                     item.run_number = None;
                     item.agent_provider = None;
                     item.status_text = status_text;
-                    item.completed_at = Some(completed_at);
+                    item.completed_at = completed_at;
                     self.manually_queued_work.remove(&work_key);
                 }
                 continue;
@@ -1482,7 +1517,7 @@ impl ProjectWorkQueue {
                 status_text,
                 agent_provider: None,
                 issue_url: issue.url.clone(),
-                completed_at: Some(completed_at),
+                completed_at,
             });
         }
     }
@@ -1504,6 +1539,8 @@ impl ProjectWorkQueue {
             .retain(|key| !scope.contains(key) || in_sight.contains(key));
         self.issue_labels
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
+        self.closed_work
+            .retain(|key| !scope.contains(key) || in_sight.contains(key));
         self.issue_snapshots
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.unmatched_details
@@ -1879,7 +1916,7 @@ impl ProjectWorkQueue {
     /// Whether the last sync that listed issue `key` said the tracker completed it, or
     /// the queue shows it in Done as such.
     fn tracker_completed(&self, key: &WorkKey) -> bool {
-        self.snapshot(key).is_some_and(Issue::is_completed)
+        self.closed_work.contains(key)
             || self
                 .work_item(key)
                 .is_some_and(WorkQueueItem::completed_in_tracker)
