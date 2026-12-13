@@ -7,6 +7,7 @@ mod gates;
 pub mod helpers;
 mod scope;
 mod sites;
+mod trace;
 pub mod verification;
 pub use sites::{Kind, Site, sites};
 #[cfg(test)]

@@ -106,7 +106,9 @@ impl Registry {
                     doc.diagnostic(&format!("{}{suffix}", site.pointer), detail)
                 })?;
         }
-        crate::projection::Projection::inspect(doc, self).validate()?;
+        let view = crate::projection::Projection::inspect(doc, self);
+        view.validate()?;
+        super::trace::instrument(&view, &mut chart);
         super::scope::instrument(&declarations, &mut chart, &mut bindings);
         Machine::compile(&chart, &bindings).map_err(|e| doc.diagnostic("", e))
     }
@@ -212,7 +214,7 @@ impl Registry {
                 ) {
                     if value["event"]["type"]
                         .as_str()
-                        .is_some_and(|t| t.starts_with("xstate."))
+                        .is_some_and(|t| t.starts_with("xstate.") || t.starts_with("bruk."))
                     {
                         return Err("/event/type: reserved event".into());
                     }
