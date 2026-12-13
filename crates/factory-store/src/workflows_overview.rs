@@ -123,7 +123,20 @@ impl Workflows {
         project_name: &str,
         catalog: BrukCatalog,
     ) {
-        let overview = ProjectWorkflowsOverview::from_catalog(project_name, &catalog);
+        let mut overview = ProjectWorkflowsOverview::from_catalog(project_name, &catalog);
+        // The module host can finish starting after we populated history from
+        // the database. Refresh the definitions without erasing those visits.
+        if let Some(previous) = self.workflows_overviews.get_mut(project_name) {
+            overview.next_run_number = previous.next_run_number;
+            for row in &mut overview.workflows {
+                if let Some(old) = previous.workflow_mut(&row.id) {
+                    row.last_ten_runs = std::mem::take(&mut old.last_ten_runs);
+                    row.recent_runs = std::mem::take(&mut old.recent_runs);
+                    row.last_run_caption = std::mem::take(&mut old.last_run_caption);
+                    row.last_run_order = old.last_run_order;
+                }
+            }
+        }
         if let Some(settings) = settings_state.project_settings.get_mut(project_name) {
             sync_project_workflows_from_catalog(settings, &catalog);
         }
