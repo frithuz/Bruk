@@ -192,7 +192,11 @@ pub(crate) fn module_definitions_in(slot: &ModuleHostSlot) -> Vec<ModuleDefiniti
 /// A project's catalog, with the definitions of the modules that are on below the repository's
 /// own.
 pub(crate) fn load_catalog(project_root: &Path) -> BrukCatalog {
-    BrukCatalog::load_for_project_with_modules(project_root, &module_definitions())
+    BrukCatalog::load_with_registry(
+        project_root,
+        &module_definitions(),
+        chart_registry(&module_host_slot()).unwrap_or_default(),
+    )
 }
 
 /// Bruk's built-in definitions and those of the modules that are on, where there's no project's

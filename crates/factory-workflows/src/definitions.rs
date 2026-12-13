@@ -85,28 +85,6 @@ const BUILTIN_SKILL_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-const BUILTIN_COMPOSITE_FILES: &[(&str, &str)] = &[
-    (
-        "fix-until-tests-pass",
-        include_str!("../builtins/composites/fix-until-tests-pass.yaml"),
-    ),
-    (
-        "review-and-open-pr",
-        include_str!("../builtins/composites/review-and-open-pr.yaml"),
-    ),
-];
-
-const BUILTIN_WORKFLOW_FILES: &[(&str, &str)] = &[
-    (
-        "fix-issue",
-        include_str!("../builtins/workflows/fix-issue.yaml"),
-    ),
-    (
-        "review-pr",
-        include_str!("../builtins/workflows/review-pr.yaml"),
-    ),
-];
-
 /// Errors produced when loading, parsing, resolving, or saving Bruk definitions.
 #[derive(Debug, Error)]
 pub enum CatalogError {
@@ -1697,220 +1675,94 @@ impl WorkflowNodeDef {
     }
 }
 
-/// Reusable multi-step subgraph loaded from `composites/<id>.yaml`.
-///
-/// It's read as a [`CompositeFile`], which refuses keys it doesn't know.
+/// Public metadata and exact, editable YAML for a reusable machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "CompositeFile")]
 pub struct CompositeDef {
     pub id: String,
     pub name: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, InputParamDef>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, String>,
-    /// Its steps, in order, written `steps:`.
-    #[serde(rename = "steps")]
-    pub nodes: Vec<WorkflowNodeDef>,
-    #[serde(skip)]
     pub origin: DefinitionOrigin,
-}
-
-/// The keys a composite file may have: [`CompositeDef`]'s, so a misspelt one fails to load
-/// instead of doing nothing.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CompositeFile {
-    id: String,
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    inputs: BTreeMap<String, InputParamDef>,
-    #[serde(default)]
-    outputs: BTreeMap<String, String>,
-    #[serde(default)]
-    steps: Vec<WorkflowNodeDef>,
-    /// From before the project's MCP file became the only MCP source; still read, and ignored.
-    #[serde(default, rename = "mcp_sources")]
-    _mcp_sources: IgnoredAny,
-}
-
-impl From<CompositeFile> for CompositeDef {
-    fn from(file: CompositeFile) -> Self {
-        Self {
-            id: file.id,
-            name: file.name,
-            description: file.description,
-            inputs: file.inputs,
-            outputs: file.outputs,
-            nodes: file.steps,
-            origin: DefinitionOrigin::default(),
-        }
-    }
+    pub source: String,
 }
 
 impl CompositeDef {
     pub fn canonical_id(&self) -> String {
         self.origin.canonical_id(&self.id)
     }
-
+    pub fn from_chart(doc: &crate::chart::Document, origin: DefinitionOrigin) -> Self {
+        let wf = WorkflowDef::from_chart(doc, origin);
+        Self {
+            id: wf.id,
+            name: wf.name,
+            description: wf.description,
+            inputs: wf.inputs,
+            outputs: doc
+                .metadata()
+                .outputs
+                .iter()
+                .map(|(k, p)| (k.clone(), p.r#type.clone()))
+                .collect(),
+            origin: wf.origin,
+            source: wf.source,
+        }
+    }
+    pub fn document(&self) -> Result<crate::chart::Document, String> {
+        crate::chart::Document::parse(&self.source).map_err(|e| e.to_string())
+    }
     pub fn parse_yaml(
-        fallback_id: &str,
+        _id: &str,
         raw: &str,
         origin: DefinitionOrigin,
-        source_path: &str,
+        path: &str,
     ) -> Result<Self, CatalogError> {
-        let mut parsed: Self =
-            serde_saphyr::from_str(raw).map_err(|err| CatalogError::YamlParse {
-                path: source_path.to_owned(),
-                message: err.to_string(),
-            })?;
-        if parsed.id.trim().is_empty() {
-            parsed.id = fallback_id.to_owned();
-        } else {
-            parsed.id = parsed.id.trim().to_owned();
-        }
-        validate_identifier(&parsed.id)?;
-        check_step_ids(&parsed.nodes)?;
-        check_shell_steps(&parsed.nodes)?;
-        check_module_steps(&parsed.nodes)?;
-        check_gate_choices(&parsed.nodes)?;
-        check_branch_cases(&parsed.nodes)?;
-        check_parallel_blocks(&parsed.nodes)?;
-        if parsed.name.trim().is_empty() {
-            parsed.name = title_case_slug(&parsed.id);
-        }
-        parsed.origin = origin;
-        Ok(parsed)
+        Ok(Self::from_chart(&parse_chart(raw, path)?, origin))
     }
-
     pub fn to_yaml(&self) -> Result<String, CatalogError> {
-        serde_saphyr::to_string(self).map_err(|err| CatalogError::YamlSerialize(err.to_string()))
+        Ok(self.source.clone())
     }
 }
 
-/// Top-level workflow loaded from `workflows/<id>.yaml`.
-///
-/// It's read as a [`WorkflowFile`], which refuses keys it doesn't know.
+fn parse_chart(raw: &str, path: &str) -> Result<crate::chart::Document, CatalogError> {
+    crate::chart::Document::parse(raw).map_err(|e| CatalogError::YamlParse {
+        path: path.to_owned(),
+        message: e.to_string(),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "WorkflowFile")]
 pub struct WorkflowDef {
     pub id: String,
     pub name: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
     pub draft: bool,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, InputParamDef>,
-    /// Its steps, in order, written `steps:` (BRUK-170; `nodes:` before).
-    #[serde(rename = "steps")]
-    pub nodes: Vec<WorkflowNodeDef>,
-    /// How many subagents each of its agent steps runs at once, over the project's setting and
-    /// Preferences' (`max_concurrent_subagents`); `None` leaves it to them.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_subagents: Option<u32>,
-    /// How many of a run's steps run at once, in its parallel blocks' lanes (BRUK-175), over the
-    /// project's setting and Preferences' (`max_parallel_steps`, from 1 to 16); `None` leaves it
-    /// to them.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_parallel_steps: Option<u32>,
-    /// Whether its file has `triggers:`, from before a workflow ran only from its inputs: it's
-    /// read and does nothing, Validate says so, and saving the workflow leaves it out.
-    #[serde(skip)]
-    pub has_triggers: bool,
-    #[serde(skip)]
     pub origin: DefinitionOrigin,
-}
-
-/// The keys a workflow file may have: [`WorkflowDef`]'s, so a misspelt one fails to load
-/// instead of doing nothing.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkflowFile {
-    id: String,
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    draft: bool,
-    /// From before a workflow ran only from its inputs; still read, and does nothing.
-    #[serde(default)]
-    triggers: Option<IgnoredAny>,
-    #[serde(default)]
-    inputs: BTreeMap<String, InputParamDef>,
-    #[serde(default)]
-    steps: Vec<WorkflowNodeDef>,
-    #[serde(default, deserialize_with = "deserialize_subagents_at_once")]
-    max_concurrent_subagents: Option<u32>,
-    #[serde(default, deserialize_with = "deserialize_parallel_steps_at_once")]
-    max_parallel_steps: Option<u32>,
-    /// From before the project's MCP file became the only MCP source; still read, and ignored.
-    #[serde(default, rename = "mcp_sources")]
-    _mcp_sources: IgnoredAny,
-}
-
-impl From<WorkflowFile> for WorkflowDef {
-    fn from(file: WorkflowFile) -> Self {
-        Self {
-            id: file.id,
-            name: file.name,
-            description: file.description,
-            draft: file.draft,
-            inputs: file.inputs,
-            nodes: file.steps,
-            max_concurrent_subagents: file.max_concurrent_subagents,
-            max_parallel_steps: file.max_parallel_steps,
-            has_triggers: file.triggers.is_some(),
-            origin: DefinitionOrigin::default(),
-        }
-    }
+    pub source: String,
 }
 
 impl WorkflowDef {
     pub fn canonical_id(&self) -> String {
         self.origin.canonical_id(&self.id)
     }
-
+    pub fn document(&self) -> Result<crate::chart::Document, String> {
+        crate::chart::Document::parse(&self.source).map_err(|e| e.to_string())
+    }
     pub fn parse_yaml(
-        fallback_id: &str,
+        _id: &str,
         raw: &str,
         origin: DefinitionOrigin,
-        source_path: &str,
+        path: &str,
     ) -> Result<Self, CatalogError> {
-        let mut parsed: Self =
-            serde_saphyr::from_str(raw).map_err(|err| CatalogError::YamlParse {
-                path: source_path.to_owned(),
-                message: err.to_string(),
-            })?;
-        if parsed.id.trim().is_empty() {
-            parsed.id = fallback_id.to_owned();
-        } else {
-            parsed.id = parsed.id.trim().to_owned();
-        }
-        validate_identifier(&parsed.id)?;
-        check_subagents_at_once(parsed.max_concurrent_subagents)?;
-        check_parallel_steps_at_once(parsed.max_parallel_steps)?;
-        check_step_ids(&parsed.nodes)?;
-        check_workflow_shell_steps(&parsed)?;
-        check_module_steps(&parsed.nodes)?;
-        check_gate_choices(&parsed.nodes)?;
-        check_branch_cases(&parsed.nodes)?;
-        check_parallel_blocks(&parsed.nodes)?;
-        if parsed.name.trim().is_empty() {
-            parsed.name = title_case_slug(&parsed.id);
-        }
-        parsed.origin = origin;
-        Ok(parsed)
+        Ok(Self::from_chart(&parse_chart(raw, path)?, origin))
     }
-
     pub fn to_yaml(&self) -> Result<String, CatalogError> {
-        serde_saphyr::to_string(self).map_err(|err| CatalogError::YamlSerialize(err.to_string()))
+        Ok(self.source.clone())
     }
 
-    /// Its inputs as Run… asks for them, by name.
     pub fn input_specs(&self) -> Vec<WorkflowInputSpec> {
         self.inputs
             .iter()
@@ -1960,32 +1812,18 @@ impl WorkflowDef {
     /// fields, and, in an agent step's prompt, the step's own
     /// `inputs`. A composite's steps read the composite's inputs, so only what a composite step
     /// passes in its `with:` counts.
-    pub fn undeclared_input_references(&self) -> Vec<UndeclaredInput> {
-        let mut found = Vec::new();
-        undeclared_in_nodes(self, &self.nodes, &mut found);
-        found
-    }
-
-    /// Counts executable leaf steps (expanding loop steps, each of a branch's cases' steps and
-    /// each of a parallel block's lanes' steps, counting composites as 1 top-level step).
     pub fn step_count(&self) -> usize {
-        self.nodes
-            .iter()
-            .map(|node| match node {
-                WorkflowNodeDef::Loop(lp) => lp.steps.len().max(1),
-                WorkflowNodeDef::Branch(_) | WorkflowNodeDef::Parallel(_) => node
-                    .inner_step_lists()
+        self.document()
+            .map(|doc| {
+                crate::registry::sites(doc.machine())
                     .iter()
-                    .map(|steps| steps.len())
-                    .sum::<usize>()
-                    .max(1),
-                _ => 1,
+                    .filter(|s| s.kind == crate::registry::Kind::Invoke)
+                    .count()
             })
-            .sum()
+            .unwrap_or(0)
     }
 }
 
-/// Severity of a catalog validation diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSeverity {
@@ -2157,8 +1995,6 @@ impl ModuleDefinitions {
 enum ModuleDefinition {
     Agent(AgentDef),
     Skill(SkillDef),
-    Composite(CompositeDef),
-    Workflow(WorkflowDef),
 }
 
 impl ModuleDefinition {
@@ -2166,8 +2002,6 @@ impl ModuleDefinition {
         match self {
             Self::Agent(agent) => &agent.id,
             Self::Skill(skill) => &skill.id,
-            Self::Composite(composite) => &composite.id,
-            Self::Workflow(workflow) => &workflow.id,
         }
     }
 }
@@ -2288,6 +2122,7 @@ impl<'a> LayerFiles<'a> {
 /// one project.
 #[derive(Debug, Clone, Default)]
 pub struct BrukCatalog {
+    pub charts: crate::catalog::Catalog,
     pub project_root: Option<PathBuf>,
     pub manifest: BrukManifest,
     /// The definition packs `bruk.yaml` declares (named from before installed Bruk modules had
@@ -2333,6 +2168,7 @@ impl BrukCatalog {
         let mut catalog = Self::default();
         catalog.load_builtins();
         catalog.load_module_definitions(modules);
+        catalog.install_charts(modules, Default::default());
         catalog
     }
 
@@ -2348,6 +2184,14 @@ impl BrukCatalog {
     pub fn load_for_project_with_modules(
         project_root: impl AsRef<Path>,
         modules: &[ModuleDefinitions],
+    ) -> Self {
+        Self::load_with_registry(project_root, modules, Default::default())
+    }
+
+    pub fn load_with_registry(
+        project_root: impl AsRef<Path>,
+        modules: &[ModuleDefinitions],
+        registry: crate::registry::Registry,
     ) -> Self {
         let project_root = project_root.as_ref().to_path_buf();
         let mut catalog = Self {
@@ -2453,6 +2297,7 @@ impl BrukCatalog {
             });
         }
 
+        catalog.install_charts(modules, registry);
         catalog.project_mcp = factory_config::mcp::load_project_mcp(&project_root);
         if let ProjectMcpState::Invalid { file, message, .. } = &catalog.project_mcp {
             catalog.load_diagnostics.push(CatalogDiagnostic {
@@ -2504,24 +2349,29 @@ impl BrukCatalog {
                 .expect("embedded builtin skill must be valid");
             self.insert_skill(skill);
         }
-        for &(id, raw) in BUILTIN_COMPOSITE_FILES {
-            let path = format!("builtin/composites/{id}.yaml");
-            let composite = CompositeDef::parse_yaml(id, raw, DefinitionOrigin::BuiltIn, &path)
-                .expect("embedded builtin composite must be valid");
-            self.insert_composite(composite);
-        }
-        for &(id, raw) in BUILTIN_WORKFLOW_FILES {
-            let path = format!("builtin/workflows/{id}.yaml");
-            let workflow = WorkflowDef::parse_yaml(id, raw, DefinitionOrigin::BuiltIn, &path)
-                .expect("embedded builtin workflow must be valid");
-            self.insert_workflow(workflow);
-        }
     }
 
-    /// Adds the definitions of installed modules, in load order, each under its module's id. A
-    /// module whose id the repository already uses as a namespace (a definition pack's name, or
-    /// `builtin` or `project`) adds none, since the repository's definitions win. Each definition
-    /// is read and checked as the same file in a repository would be.
+    fn install_charts(
+        &mut self,
+        modules: &[ModuleDefinitions],
+        registry: crate::registry::Registry,
+    ) {
+        self.charts = crate::catalog::Catalog::load(
+            self.project_root.as_deref(),
+            &crate::catalog::builtins(),
+            modules,
+            registry,
+        );
+        self.load_diagnostics
+            .extend(self.charts.diagnostics.clone());
+        self.charts.populate(
+            &mut self.workflows_by_canonical,
+            &mut self.effective_workflows,
+            &mut self.composites_by_canonical,
+            &mut self.effective_composites,
+        );
+    }
+
     fn load_module_definitions(&mut self, modules: &[ModuleDefinitions]) {
         for module in modules {
             let namespace = module.module_id.as_str();
@@ -2611,14 +2461,7 @@ impl BrukCatalog {
                 UnloadedKind::Skill,
                 SkillDef::parse_markdown(id, text, origin, &path).map(ModuleDefinition::Skill),
             ),
-            DefinitionKind::Composite => (
-                UnloadedKind::Composite,
-                CompositeDef::parse_yaml(id, text, origin, &path).map(ModuleDefinition::Composite),
-            ),
-            DefinitionKind::Workflow => (
-                UnloadedKind::Workflow,
-                WorkflowDef::parse_yaml(id, text, origin, &path).map(ModuleDefinition::Workflow),
-            ),
+            DefinitionKind::Composite | DefinitionKind::Workflow => return,
             other => {
                 self.load_diagnostics.push(CatalogDiagnostic {
                     severity: DiagnosticSeverity::Warning,
@@ -2674,8 +2517,6 @@ impl BrukCatalog {
         match definition {
             ModuleDefinition::Agent(agent) => self.insert_agent(agent),
             ModuleDefinition::Skill(skill) => self.insert_skill(skill),
-            ModuleDefinition::Composite(composite) => self.insert_composite(composite),
-            ModuleDefinition::Workflow(workflow) => self.insert_workflow(workflow),
         }
     }
 
@@ -2731,101 +2572,8 @@ impl BrukCatalog {
                 }
             }
         }
-
-        // Composites: `<root>/composites/*.yaml` or `*.yml`
-        let composites_dir = root.join(BRUK_COMPOSITES_SUBDIR);
-        for file_path in sorted_files_with_extensions(&composites_dir, &["yaml", "yml"]) {
-            let fallback_id = file_stem_or_empty(&file_path);
-            let kind = UnloadedKind::Composite;
-            let Some(raw) = self.read_layer_file(&layer, kind, &file_path, &fallback_id) else {
-                continue;
-            };
-            let display = file_path.display().to_string();
-            match CompositeDef::parse_yaml(
-                &fallback_id,
-                &raw,
-                make_origin(file_path.clone()),
-                &display,
-            ) {
-                Ok(composite) => self.insert_composite(composite),
-                Err(err) => {
-                    self.push_unparsed_file(&layer, kind, &file_path, &fallback_id, &raw, &err);
-                }
-            }
-        }
-
-        // Workflows: `<root>/workflows/*.yaml` or `*.yml`
-        let workflows_dir = root.join(BRUK_WORKFLOWS_SUBDIR);
-        // The files that define each workflow id in this layer, in load order, by their full path
-        // and as the app shows them. A later file replaces an earlier one with the same id, so an
-        // id that more than one file uses is reported, and the files it ignores didn't load.
-        // Replacing a workflow from an earlier layer is how overrides work, so that isn't.
-        let mut workflow_files: BTreeMap<String, (String, Vec<(String, String)>)> = BTreeMap::new();
-        for file_path in sorted_files_with_extensions(&workflows_dir, &["yaml", "yml"]) {
-            let fallback_id = file_stem_or_empty(&file_path);
-            let kind = UnloadedKind::Workflow;
-            let Some(raw) = self.read_layer_file(&layer, kind, &file_path, &fallback_id) else {
-                continue;
-            };
-            let display = file_path.display().to_string();
-            match WorkflowDef::parse_yaml(
-                &fallback_id,
-                &raw,
-                make_origin(file_path.clone()),
-                &display,
-            ) {
-                Ok(workflow) => {
-                    workflow_files
-                        .entry(workflow.id.clone())
-                        .or_insert_with(|| (workflow.canonical_id(), Vec::new()))
-                        .1
-                        .push((display, layer.shown(&file_path)));
-                    self.insert_workflow(workflow);
-                }
-                Err(err) => {
-                    self.push_unparsed_file(&layer, kind, &file_path, &fallback_id, &raw, &err);
-                }
-            }
-        }
-        for (id, (canonical, files)) in workflow_files {
-            // Only an id that more than one file uses.
-            let [ignored @ .., (loaded, loaded_shown)] = files.as_slice() else {
-                continue;
-            };
-            if ignored.is_empty() {
-                continue;
-            }
-            log::warn!(
-                "catalog.duplicate_workflow_id id={id:?} loaded={loaded} files={}",
-                files.len()
-            );
-            let all: Vec<&str> = files.iter().map(|(display, _)| display.as_str()).collect();
-            self.load_diagnostics.push(CatalogDiagnostic {
-                severity: DiagnosticSeverity::Warning,
-                subject: canonical,
-                message: format!(
-                    "Workflow id '{id}' is used by more than one file: {}. Bruk loads {loaded} and \
-                     ignores the others; give each workflow its own id.",
-                    all.join(", ")
-                ),
-            });
-            for (_, shown) in ignored {
-                self.unloaded.push(UnloadedDefinition {
-                    kind: UnloadedKind::Workflow,
-                    namespace: layer.namespace.clone(),
-                    id: id.clone(),
-                    path: shown.clone(),
-                    reason: format!(
-                        "Its id, '{id}', is {loaded_shown}'s too, and Bruk loads that one. Give \
-                         each workflow its own id"
-                    ),
-                });
-            }
-        }
     }
 
-    /// Reads the file `file_path` of `layer`, of `kind`, or records that it doesn't load since
-    /// it can't be read.
     fn read_layer_file(
         &mut self,
         layer: &LayerFiles<'_>,
@@ -2945,21 +2693,6 @@ impl BrukCatalog {
         self.skills_by_canonical.insert(canonical, skill);
     }
 
-    fn insert_composite(&mut self, composite: CompositeDef) {
-        let canonical = composite.canonical_id();
-        self.effective_composites
-            .insert(composite.id.clone(), canonical.clone());
-        self.composites_by_canonical.insert(canonical, composite);
-    }
-
-    fn insert_workflow(&mut self, workflow: WorkflowDef) {
-        let canonical = workflow.canonical_id();
-        self.effective_workflows
-            .insert(workflow.id.clone(), canonical.clone());
-        self.workflows_by_canonical.insert(canonical, workflow);
-    }
-
-    /// Returns all effective (winning-layer) agents sorted by ID.
     pub fn effective_agents(&self) -> Vec<&AgentDef> {
         self.effective_agents
             .values()
@@ -3379,510 +3112,16 @@ impl BrukCatalog {
             }
         }
 
-        for composite in self.effective_composites() {
-            diagnostics.extend(self.composite_problems(composite));
-            self.push_shell_step_problems(
-                &composite.canonical_id(),
-                &composite.nodes,
-                &mut diagnostics,
-            );
-        }
-
-        for workflow in self.effective_workflows() {
-            let subject = workflow.canonical_id();
-            if workflow.nodes.is_empty() {
+        for workflow in self.effective_workflows().into_iter().filter(|w| !w.draft) {
+            if let Err(message) = self.charts.freeze(&workflow.canonical_id()) {
                 diagnostics.push(CatalogDiagnostic {
+                    subject: workflow.canonical_id(),
                     severity: DiagnosticSeverity::Error,
-                    subject: subject.clone(),
-                    message: "Workflow must contain at least one step.".to_owned(),
-                });
-            }
-            let mut visited_composites = BTreeSet::new();
-            self.validate_nodes(
-                &subject,
-                &workflow.nodes,
-                &mut visited_composites,
-                &mut diagnostics,
-            );
-            for problem in workflow_shell_step_problems(workflow, Some(self)) {
-                diagnostics.push(CatalogDiagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    subject: subject.clone(),
-                    message: problem.to_string(),
-                });
-            }
-            for reference in workflow.undeclared_input_references() {
-                diagnostics.push(CatalogDiagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    subject: subject.clone(),
-                    message: capitalized(&reference.to_string()),
-                });
-            }
-            // What's wrong with its shape: composites that use themselves, step ids, steps that
-            // never run, and step outputs read where they give nothing (BRUK-147, BRUK-167).
-            diagnostics.extend(graph_diagnostics(
-                &subject,
-                WorkflowGraph::compile(workflow, self).problems(),
-            ));
-            if workflow.has_triggers {
-                diagnostics.push(CatalogDiagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    subject: subject.clone(),
-                    message: TRIGGERS_DO_NOTHING.to_owned(),
-                });
-            }
-        }
-
-        diagnostics
-    }
-
-    /// What Validate reports about the agents, skills and composites the steps `nodes` use, beyond
-    /// whether each is there (BRUK-142). Each diagnostic is about the step that uses it, whose name
-    /// is its subject: a step inside a composite reports as the step that runs the composite.
-    ///
-    /// - A file that didn't load and would have been what a step names: an error when nothing
-    ///   else is, a warning when another layer's definition is used instead. The same goes for
-    ///   the agent's skills and subagents, and the base agent its `extends` names.
-    /// - An agent's `extends` that would change what its base sets, and the keys in its file
-    ///   Bruk doesn't read (warnings), and the skills it names that no definition has (errors).
-    /// - What's wrong with a composite and its steps, and with what they use, in turn.
-    pub fn used_definition_problems(&self, nodes: &[WorkflowNodeDef]) -> Vec<CatalogDiagnostic> {
-        let mut problems = Vec::new();
-        self.push_used_definition_problems(nodes, None, &mut BTreeSet::new(), &mut problems);
-        problems
-    }
-
-    /// [`Self::used_definition_problems`] for `nodes`: a workflow's (`within` is `None`), or
-    /// the steps of a composite, `within.1`, that the workflow's step `within.0` runs. `visited`
-    /// has the composites being read, so a cyclic one isn't read again.
-    fn push_used_definition_problems(
-        &self,
-        nodes: &[WorkflowNodeDef],
-        within: Option<(&str, &str)>,
-        visited: &mut BTreeSet<String>,
-        problems: &mut Vec<CatalogDiagnostic>,
-    ) {
-        for node in nodes {
-            let mut push = |severity: DiagnosticSeverity, message: String| {
-                let (subject, message) = match within {
-                    Some((step, composite)) => (
-                        step.to_owned(),
-                        format!("composite '{composite}', step '{}': {message}", node.name()),
-                    ),
-                    None => (node.name().to_owned(), message),
-                };
-                problems.push(CatalogDiagnostic {
-                    severity,
-                    subject,
                     message,
                 });
-            };
-            match node {
-                WorkflowNodeDef::AgentTask(step) => {
-                    if let Some(reference) = step.agent.as_deref() {
-                        self.push_agent_reference_problems(reference, &mut push);
-                    }
-                    for skill in &step.skills {
-                        self.push_unloaded_reference(UnloadedKind::Skill, skill, &mut push);
-                    }
-                }
-                WorkflowNodeDef::Composite(step) => 'composite: {
-                    self.push_unloaded_reference(UnloadedKind::Composite, &step.uses, &mut push);
-                    let Some(composite) = self.resolve_composite(&step.uses) else {
-                        break 'composite;
-                    };
-                    let canonical = composite.canonical_id();
-                    if !visited.insert(canonical.clone()) {
-                        break 'composite;
-                    }
-                    // The catalog's own checks of a composite read the composites it uses too.
-                    if within.is_none() {
-                        for diagnostic in self.composite_problems(composite) {
-                            let message = match diagnostic.subject.split_once("::") {
-                                Some((_, inner)) => format!(
-                                    "composite '{canonical}', step '{}': {}",
-                                    node_name(&composite.nodes, inner).unwrap_or(inner),
-                                    clause(&diagnostic.message)
-                                ),
-                                None => format!(
-                                    "composite '{canonical}': {}",
-                                    clause(&diagnostic.message)
-                                ),
-                            };
-                            push(diagnostic.severity, message);
-                        }
-                    }
-                    let step_name = within.map_or(step.name.as_str(), |(outer, _)| outer);
-                    self.push_used_definition_problems(
-                        &composite.nodes,
-                        Some((step_name, &canonical)),
-                        visited,
-                        problems,
-                    );
-                    visited.remove(&canonical);
-                }
-                WorkflowNodeDef::Loop(_)
-                | WorkflowNodeDef::Branch(_)
-                | WorkflowNodeDef::Parallel(_) => {
-                    for list in node.inner_step_lists() {
-                        self.push_used_definition_problems(list, within, visited, problems);
-                    }
-                }
-                WorkflowNodeDef::ShellCommand(_)
-                | WorkflowNodeDef::ApprovalGate(_)
-                | WorkflowNodeDef::CommentOnIssue(_)
-                | WorkflowNodeDef::SetIssueStatus(_)
-                | WorkflowNodeDef::Fail(_)
-                | WorkflowNodeDef::ModuleStep(_) => {}
-            }
-            for list in node.handler_step_lists() {
-                self.push_used_definition_problems(list, within, visited, problems);
             }
         }
-    }
-
-    /// [`Self::used_definition_problems`] for the agent a step names, `reference`.
-    fn push_agent_reference_problems(
-        &self,
-        reference: &str,
-        push: &mut impl FnMut(DiagnosticSeverity, String),
-    ) {
-        let agent = match self.resolve_agent(reference) {
-            Ok(agent) => agent,
-            Err(err) => {
-                // What's missing: the agent, or the base agent its `extends` names.
-                let missing = match &err {
-                    CatalogError::AgentNotFound(_) => Some(reference),
-                    CatalogError::AgentExtendsNotFound { base, .. } => Some(base.as_str()),
-                    _ => None,
-                };
-                if let Some(missing) = missing {
-                    self.push_unloaded_reference(UnloadedKind::Agent, missing, push);
-                }
-                return;
-            }
-        };
-        self.push_unloaded_reference(UnloadedKind::Agent, reference, push);
-        for canonical in &agent.lineage {
-            if let Some(keys) = self.agent_unknown_keys.get(canonical) {
-                let quoted: Vec<String> = keys.iter().map(|key| format!("'{key}'")).collect();
-                push(
-                    DiagnosticSeverity::Warning,
-                    format!(
-                        "agent '{canonical}' has {} in its frontmatter, which Bruk doesn't read, so \
-                         {} nothing: check for a misspelling (a key meant for another tool can \
-                         stay)",
-                        quoted.join(", "),
-                        if keys.len() == 1 {
-                            "it does"
-                        } else {
-                            "they do"
-                        }
-                    ),
-                );
-            }
-        }
-        for notice in &agent.notices {
-            push(DiagnosticSeverity::Warning, clause(notice));
-        }
-        for skill in &agent.skills {
-            if self.resolve_skill(skill).is_none() {
-                push(
-                    DiagnosticSeverity::Error,
-                    format!(
-                        "agent '{}' references unknown skill '{skill}'",
-                        agent.canonical_id
-                    ),
-                );
-            }
-            self.push_unloaded_reference(UnloadedKind::Skill, skill, push);
-        }
-        for subagent in &agent.subagents {
-            self.push_unloaded_reference(UnloadedKind::Agent, subagent, push);
-        }
-    }
-
-    /// Reports the file of `kind` that didn't load and would have been what `reference` means,
-    /// if there is one: an error when `reference` means nothing without it, else a warning that it
-    /// means another layer's definition.
-    fn push_unloaded_reference(
-        &self,
-        kind: UnloadedKind,
-        reference: &str,
-        push: &mut impl FnMut(DiagnosticSeverity, String),
-    ) {
-        let means = match kind {
-            UnloadedKind::Agent => self.raw_agent(reference).map(AgentDef::canonical_id),
-            UnloadedKind::Skill => self.resolve_skill(reference).map(SkillDef::canonical_id),
-            UnloadedKind::Composite => self
-                .resolve_composite(reference)
-                .map(CompositeDef::canonical_id),
-            UnloadedKind::Workflow => self
-                .resolve_workflow(reference)
-                .map(WorkflowDef::canonical_id),
-            UnloadedKind::Manifest | UnloadedKind::Pack | UnloadedKind::Module => return,
-        };
-        let namespace = means
-            .as_deref()
-            .and_then(|canonical| canonical.split_once('/'))
-            .map(|(namespace, _)| namespace);
-        let Some(unloaded) = self.unloaded_behind(kind, reference, namespace) else {
-            return;
-        };
-        let what = kind.label().to_lowercase();
-        let (path, reason) = (&unloaded.path, &unloaded.reason);
-        match means {
-            Some(canonical) => push(
-                DiagnosticSeverity::Warning,
-                format!(
-                    "{what} '{reference}' means {canonical}, since {path} doesn't load: {reason}"
-                ),
-            ),
-            None => push(
-                DiagnosticSeverity::Error,
-                format!("{what} '{reference}' is in {path}, which doesn't load: {reason}"),
-            ),
-        }
-    }
-
-    /// The file of `kind` that didn't load and would have been what `reference` means: one with
-    /// its id (and in its namespace, when it names one) in a layer that wins over `resolved`, the
-    /// namespace of the definition it means instead, or in any layer when it means none. The one
-    /// in the layer that wins, when there are several.
-    fn unloaded_behind(
-        &self,
-        kind: UnloadedKind,
-        reference: &str,
-        resolved: Option<&str>,
-    ) -> Option<&UnloadedDefinition> {
-        let parsed = DefinitionRef::parse(reference)?;
-        let floor = resolved.map(|namespace| self.namespace_rank(namespace));
-        self.unloaded
-            .iter()
-            .filter(|unloaded| unloaded.kind == kind && unloaded.id == parsed.id)
-            .filter(|unloaded| {
-                parsed
-                    .namespace
-                    .as_deref()
-                    .is_none_or(|namespace| unloaded.namespace == namespace)
-            })
-            .filter(|unloaded| {
-                floor.is_none_or(|floor| self.namespace_rank(&unloaded.namespace) > floor)
-            })
-            .max_by_key(|unloaded| self.namespace_rank(&unloaded.namespace))
-    }
-
-    /// How `namespace`'s layer ranks: a definition wins over one with its id in a layer that ranks
-    /// lower. Bruk's built-ins rank lowest, then the installed modules in load order, the
-    /// definition packs in the order `bruk.yaml` declares them, and the project's own.
-    fn namespace_rank(&self, namespace: &str) -> usize {
-        if namespace == PROJECT_NAMESPACE {
-            return usize::MAX;
-        }
-        let modules = self.installed_modules.len();
-        if let Some(index) = self
-            .manifest
-            .modules
-            .iter()
-            .rposition(|pack| pack.name == namespace)
-        {
-            return 1 + modules + index;
-        }
-        self.installed_modules
-            .iter()
-            .position(|id| id == namespace)
-            .map_or(0, |index| 1 + index)
-    }
-
-    /// What [`Self::validate`] says is wrong with `composite`, but for its shell steps: one with
-    /// no steps, what's wrong with its shape as its graph finds it (composites that use
-    /// themselves, step ids, steps that never run, and what reads nothing among its steps'
-    /// outputs, which are warnings), and what's wrong with its steps and the composites they use.
-    /// Each diagnostic's subject is the composite's canonical id, followed by `::<step id>` for
-    /// one about a step.
-    fn composite_problems(&self, composite: &CompositeDef) -> Vec<CatalogDiagnostic> {
-        let subject = composite.canonical_id();
-        let mut diagnostics = Vec::new();
-        if composite.nodes.is_empty() {
-            diagnostics.push(CatalogDiagnostic {
-                severity: DiagnosticSeverity::Error,
-                subject: subject.clone(),
-                message: "Composite must contain at least one step.".to_owned(),
-            });
-        }
-        diagnostics.extend(graph_diagnostics(
-            &subject,
-            WorkflowGraph::compile_composite(composite, self).problems(),
-        ));
-        let mut visited_composites = BTreeSet::from([subject.clone()]);
-        self.validate_nodes(
-            &subject,
-            &composite.nodes,
-            &mut visited_composites,
-            &mut diagnostics,
-        );
         diagnostics
-    }
-
-    /// Reports the shell steps `nodes` of a composite run that can't run safely, following the
-    /// composites they use, as errors about `subject`.
-    fn push_shell_step_problems(
-        &self,
-        subject: &str,
-        nodes: &[WorkflowNodeDef],
-        diagnostics: &mut Vec<CatalogDiagnostic>,
-    ) {
-        for problem in shell_step_problems_with_catalog(nodes, self) {
-            diagnostics.push(CatalogDiagnostic {
-                severity: DiagnosticSeverity::Error,
-                subject: subject.to_owned(),
-                message: problem.to_string(),
-            });
-        }
-    }
-
-    fn validate_nodes(
-        &self,
-        subject: &str,
-        nodes: &[WorkflowNodeDef],
-        visited_composites: &mut BTreeSet<String>,
-        diagnostics: &mut Vec<CatalogDiagnostic>,
-    ) {
-        for node in nodes {
-            match node {
-                WorkflowNodeDef::AgentTask(step) => {
-                    if let Some(agent_ref) = step.agent.as_deref()
-                        && let Err(err) = self.resolve_agent(agent_ref)
-                    {
-                        diagnostics.push(CatalogDiagnostic {
-                            severity: DiagnosticSeverity::Error,
-                            subject: format!("{subject}::{}", step.id),
-                            message: err.to_string(),
-                        });
-                    }
-                    for skill_ref in &step.skills {
-                        if self.resolve_skill(skill_ref).is_none() {
-                            diagnostics.push(CatalogDiagnostic {
-                                severity: DiagnosticSeverity::Error,
-                                subject: format!("{subject}::{}", step.id),
-                                message: format!("References unknown skill '{skill_ref}'"),
-                            });
-                        }
-                    }
-                }
-                WorkflowNodeDef::ShellCommand(step) => {
-                    if step.command.trim().is_empty() {
-                        diagnostics.push(CatalogDiagnostic {
-                            severity: DiagnosticSeverity::Error,
-                            subject: format!("{subject}::{}", step.id),
-                            message: "Shell command step has an empty command.".to_owned(),
-                        });
-                    }
-                }
-                WorkflowNodeDef::Composite(step) => match self.resolve_composite(&step.uses) {
-                    Some(comp) => {
-                        let canonical = comp.canonical_id();
-                        // A composite that uses itself is read once: the graph says it does.
-                        if visited_composites.insert(canonical.clone()) {
-                            for (input_name, param) in &comp.inputs {
-                                if param.required
-                                    && param.default.is_none()
-                                    && !step.with.contains_key(input_name)
-                                {
-                                    diagnostics.push(CatalogDiagnostic {
-                                        severity: DiagnosticSeverity::Warning,
-                                        subject: format!("{subject}::{}", step.id),
-                                        message: format!(
-                                            "Composite '{}' expects required input '{input_name}'",
-                                            comp.id
-                                        ),
-                                    });
-                                }
-                            }
-                            let graph = WorkflowGraph::compile_composite(comp, self);
-                            let outputs =
-                                graph.problems().iter().filter_map(|problem| match problem {
-                                    GraphProblem::Output(problem) => Some(problem),
-                                    _ => None,
-                                });
-                            for problem in outputs {
-                                diagnostics.push(CatalogDiagnostic {
-                                    severity: DiagnosticSeverity::Warning,
-                                    subject: format!("{subject}::{}", step.id),
-                                    message: format!(
-                                        "Composite '{}': {problem}",
-                                        comp.canonical_id()
-                                    ),
-                                });
-                            }
-                            self.validate_nodes(
-                                subject,
-                                &comp.nodes,
-                                visited_composites,
-                                diagnostics,
-                            );
-                            visited_composites.remove(&canonical);
-                        }
-                    }
-                    None => diagnostics.push(CatalogDiagnostic {
-                        severity: DiagnosticSeverity::Error,
-                        subject: format!("{subject}::{}", step.id),
-                        message: format!("References unknown composite '{}'", step.uses),
-                    }),
-                },
-                WorkflowNodeDef::Loop(lp) => {
-                    if lp.max_attempts == 0 {
-                        diagnostics.push(CatalogDiagnostic {
-                            severity: DiagnosticSeverity::Error,
-                            subject: format!("{subject}::{}", lp.id),
-                            message: "Loop max_attempts must be at least 1.".to_owned(),
-                        });
-                    }
-                    if lp.steps.is_empty() {
-                        diagnostics.push(CatalogDiagnostic {
-                            severity: DiagnosticSeverity::Error,
-                            subject: format!("{subject}::{}", lp.id),
-                            message: "Loop must contain at least one inner step.".to_owned(),
-                        });
-                    }
-                    self.validate_nodes(subject, &lp.steps, visited_composites, diagnostics);
-                }
-                WorkflowNodeDef::Branch(branch) => {
-                    if branch.cases.is_empty() {
-                        diagnostics.push(CatalogDiagnostic {
-                            severity: DiagnosticSeverity::Error,
-                            subject: format!("{subject}::{}", branch.id),
-                            message: "Branch must have at least one case.".to_owned(),
-                        });
-                    }
-                    for list in node.inner_step_lists() {
-                        self.validate_nodes(subject, list, visited_composites, diagnostics);
-                    }
-                }
-                WorkflowNodeDef::Parallel(block) => {
-                    if block.lanes.is_empty() {
-                        diagnostics.push(CatalogDiagnostic {
-                            severity: DiagnosticSeverity::Error,
-                            subject: format!("{subject}::{}", block.id),
-                            message: "Parallel block must have at least one lane.".to_owned(),
-                        });
-                    }
-                    for list in node.inner_step_lists() {
-                        self.validate_nodes(subject, list, visited_composites, diagnostics);
-                    }
-                }
-                // Which modules are on is the host's to know; `uses` was checked when the file
-                // loaded, and the runner says which module a missing step type needs.
-                WorkflowNodeDef::ApprovalGate(_)
-                | WorkflowNodeDef::CommentOnIssue(_)
-                | WorkflowNodeDef::SetIssueStatus(_)
-                | WorkflowNodeDef::Fail(_)
-                | WorkflowNodeDef::ModuleStep(_) => {}
-            }
-            for list in node.handler_step_lists() {
-                self.validate_nodes(subject, list, visited_composites, diagnostics);
-            }
-        }
     }
 
     /// Writes a workflow YAML file into `<project_root>/.agents/bruk/workflows/`: back to the
@@ -3893,33 +3132,13 @@ impl BrukCatalog {
         workflow: &WorkflowDef,
     ) -> Result<PathBuf, CatalogError> {
         validate_identifier(&workflow.id)?;
-        // A file the catalog would refuse to load isn't written.
-        check_subagents_at_once(workflow.max_concurrent_subagents)?;
-        check_parallel_steps_at_once(workflow.max_parallel_steps)?;
-        check_step_ids(&workflow.nodes)?;
-        check_workflow_shell_steps(workflow)?;
-        check_module_steps(&workflow.nodes)?;
-        check_gate_choices(&workflow.nodes)?;
-        check_branch_cases(&workflow.nodes)?;
-        check_parallel_blocks(&workflow.nodes)?;
-        let dir = project_workflows_dir(project_root.as_ref());
-        fs::create_dir_all(&dir).map_err(|source| CatalogError::WriteFile {
-            path: dir.clone(),
-            source,
-        })?;
-        let file_path = project_workflow_file(&dir, &workflow.origin)
-            .unwrap_or_else(|| dir.join(format!("{}.yaml", workflow.id)));
-        let yaml = workflow.to_yaml()?;
-        fs::write(&file_path, yaml).map_err(|source| CatalogError::WriteFile {
-            path: file_path.clone(),
-            source,
-        })?;
-        log::info!(
-            "catalog.workflow_saved id={:?} path={}",
-            workflow.id,
-            file_path.display()
-        );
-        Ok(file_path)
+        let doc = parse_chart(&workflow.source, &workflow.id)?;
+        let catalog = Self::load_for_project(&project_root);
+        let entry = catalog.charts.workflow(&workflow.canonical_id());
+        catalog
+            .charts
+            .save_project(project_root.as_ref(), DefinitionKind::Workflow, entry, &doc)
+            .map_err(CatalogError::YamlSerialize)
     }
 
     /// Removes the file in `<project_root>/.agents/bruk/workflows/` that `workflow` was loaded

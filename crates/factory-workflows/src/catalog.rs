@@ -431,8 +431,7 @@ impl crate::WorkflowDef {
                 .collect(),
             max_parallel_steps: meta.max_parallel_steps,
             max_concurrent_subagents: meta.max_concurrent_subagents,
-            nodes: vec![],
-            has_triggers: false,
+            source: doc.source().into(),
         }
     }
 
@@ -456,5 +455,40 @@ impl crate::WorkflowDef {
             },
         };
         Ok(Self::from_chart(&doc, origin))
+    }
+}
+
+impl Catalog {
+    pub(crate) fn populate(
+        &self,
+        workflows: &mut BTreeMap<String, crate::WorkflowDef>,
+        effective_workflows: &mut BTreeMap<String, String>,
+        composites: &mut BTreeMap<String, crate::CompositeDef>,
+        effective_composites: &mut BTreeMap<String, String>,
+    ) {
+        *workflows = self
+            .workflows
+            .entries
+            .iter()
+            .map(|(id, e)| {
+                (
+                    id.clone(),
+                    crate::WorkflowDef::from_chart(&e.document, e.origin.clone()),
+                )
+            })
+            .collect();
+        *effective_workflows = self.workflows.effective.clone();
+        *composites = self
+            .composites
+            .entries
+            .iter()
+            .map(|(id, e)| {
+                (
+                    id.clone(),
+                    crate::CompositeDef::from_chart(&e.document, e.origin.clone()),
+                )
+            })
+            .collect();
+        *effective_composites = self.composites.effective.clone();
     }
 }
