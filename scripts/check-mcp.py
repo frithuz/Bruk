@@ -374,6 +374,15 @@ class Protocol(unittest.TestCase):
         client.rejects("list_projects", root="/")
         client.close()
 
+    def test_checkout_scope(self):
+        self.assertIn("error", self.client.request("tools/call", name="list_workflows", arguments={}))
+        client = Client(self.client.cwd, "--checkout", str(self.client.cwd))
+        client.initialize()
+        client.rejects("list_projects")
+        client.rejects("diagnose_project")
+        client.rejects("list_workflows", root="/")
+        client.close()
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

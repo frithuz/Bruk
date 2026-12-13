@@ -124,3 +124,14 @@ To share saved project and run metadata, change the client arguments to
 in your configured Bruk folder. It gives no permission to open their checkouts.
 Missing, busy or unsupported data may be unavailable. The server never sets up or
 upgrades a folder. Remove the flag and restart to withdraw access.
+
+## Allowing checkout access
+
+Use `["mcp","--checkout","/absolute/path/to/project"]` for one checkout. Only
+`.agents/bruk/bruk.yaml`, workflow and composite YAML and local definition packs
+inside that checkout are eligible. The reader skips symlinks, linked files, outside packs
+and oversized sources. It reads up to 16 packs, 512 entries, 64 KiB per file and 2 MiB
+in total. It never fetches definitions or runs hooks.
+
+The checkout grant is independent of `--app-data`. To combine them, include both flags
+and choose the project's registered path. Remove either flag and restart to revoke it.

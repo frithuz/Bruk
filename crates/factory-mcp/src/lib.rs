@@ -1,5 +1,6 @@
 //! Headless, read-only help. No desktop loggers or settings on this path.
 mod agents;
+mod checkout;
 mod config;
 mod docs;
 mod draft;
@@ -21,11 +22,20 @@ pub fn run_if_asked(version: impl FnOnce() -> String) -> Option<i32> {
         return None;
     }
     let mut app_data = false;
-    for arg in args {
+    let mut checkout = None;
+    while let Some(arg) = args.next() {
         if arg == "--app-data" && !app_data {
             app_data = true;
+        } else if arg == "--checkout" && checkout.is_none() {
+            checkout = args
+                .next()
+                .and_then(|path| checkout::Checkout::open(path.into()).ok());
+            if checkout.is_none() {
+                eprintln!("Choose an accessible absolute checkout directory.");
+                return Some(2);
+            }
         } else {
-            eprintln!("Usage: Bruk mcp [--app-data]");
+            eprintln!("Usage: Bruk mcp [--app-data] [--checkout /absolute/path]");
             return Some(2);
         }
     }
@@ -42,7 +52,10 @@ pub fn run_if_asked(version: impl FnOnce() -> String) -> Option<i32> {
         let (input, output) = stdio();
         let transport =
             AsyncRwTransport::new_server(input, output).with_max_line_length(256 * 1024);
-        let Ok(service) = server::Help::new(version(), saved).serve(transport).await else {
+        let Ok(service) = server::Help::new(version(), saved, checkout)
+            .serve(transport)
+            .await
+        else {
             return 1;
         };
         i32::from(service.waiting().await.is_err())

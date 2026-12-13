@@ -5,6 +5,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+cap-primitives.workspace = true
+libc.workspace = true
 factory-storage.workspace = true
 factory-config.workspace = true
 factory-module-api.workspace = true

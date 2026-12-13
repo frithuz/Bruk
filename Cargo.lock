@@ -1587,6 +1587,7 @@ dependencies = [
 name = "factory-mcp"
 version = "0.0.0"
 dependencies = [
+ "cap-primitives",
  "factory-config",
  "factory-manual",
  "factory-module-api",
@@ -1595,6 +1596,7 @@ dependencies = [
  "factory-types",
  "factory-workflow-runtime",
  "factory-workflows",
+ "libc",
  "rmcp",
  "schemars 1.2.3",
  "serde",

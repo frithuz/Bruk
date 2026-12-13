@@ -17,6 +17,7 @@ impl Help {
     pub fn new(
         version: String,
         _saved: Option<factory_storage::storage::inspection::Saved>,
+        _checkout: Option<crate::checkout::Checkout>,
     ) -> Self {
         let mut help = Self {
             version,
