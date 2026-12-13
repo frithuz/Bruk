@@ -7,6 +7,8 @@
 //! run with no agent modules at all.
 
 mod common;
+#[path = "agent_modules_flows/recovery.rs"]
+mod recovery;
 
 use std::{
     io::{BufRead, BufReader, Write},

@@ -1,0 +1,641 @@
+//! Real process boundaries. The child exits without dropping the app, so
+//! neither the quit path nor a final event can rescue these checkpoints.
+mod common;
+
+use common::*;
+use factory_core::RunExecutionState;
+use factory_module_api::{
+    CancelToken, IssueSourceId, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
+    agent::UsageReport,
+    issues::{
+        Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceDescriptor,
+        IssueSourceProvider, WorkTarget,
+    },
+    settings::SettingsSchema,
+    verification::{Evidence, OperationId, OperationVerifier, Verification},
+};
+use factory_storage::ProjectDatabase;
+use factory_types::{ProjectIntake, WorkKind};
+use serde_json::json;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
+use tempfile::TempDir;
+
+const CHILD: &str = "BRUK_RECOVERY_TEST_CHILD";
+const CUT: i32 = 71;
+const SOURCE: &str = "test-issues";
+const WORKFLOW: &str = r#"id: notify
+meta: {bruk: {name: Notify, inputs: {item: {type: issue, required: true}}}}
+initial: report
+states:
+  report:
+    invoke:
+      id: post
+      src: bruk.comment
+      input: {body: Ready}
+      onDone: {target: delivered}
+      onError: {target: rejected}
+  delivered:
+    invoke:
+      id: delivered
+      src: bruk.shell
+      input: {command: echo accepted >> outcome}
+      onDone: {target: done}
+  rejected:
+    invoke:
+      id: rejected
+      src: bruk.shell
+      input: {command: echo rejected >> outcome}
+      onDone: {target: done}
+  done: {type: final}
+"#;
+
+#[derive(Clone)]
+struct Tracker(PathBuf);
+
+impl Tracker {
+    fn mode(&self) -> String {
+        fs::read_to_string(self.0.join("mode")).unwrap()
+    }
+
+    fn record(&self, log: &str, id: OperationId) {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.0.join(log))
+            .unwrap();
+        writeln!(file, "{id}").unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn ids(&self, log: &str) -> Vec<String> {
+        fs::read_to_string(self.0.join(log))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Module for Tracker {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::new("test.tracker").unwrap(), "Tracker", "1.0.0")
+            .with_issue_source(IssueSourceId::from_static(SOURCE))
+    }
+    fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
+        vec![Arc::new(self.clone())]
+    }
+}
+
+impl IssueSourceProvider for Tracker {
+    fn descriptor(&self) -> IssueSourceDescriptor {
+        IssueSourceDescriptor::new(IssueSourceId::from_static(SOURCE), "Tracker", "TR")
+    }
+    fn settings_schema(
+        &self,
+        _: &ModuleContext,
+        _: &IssueProject,
+    ) -> Result<SettingsSchema, ModuleError> {
+        Ok(SettingsSchema::new())
+    }
+    fn list_issues(
+        &self,
+        _: &ModuleContext,
+        _: &IssueProject,
+        _: &[IssueFilterClause],
+        _: &CancelToken,
+    ) -> Result<IssueList, ModuleError> {
+        Ok(IssueList::new(
+            "acme/test",
+            vec![
+                Issue::new(7, "Report status", "https://example.com/issues/7")
+                    .with_author("owner")
+                    .with_author_trusted(true),
+            ],
+        ))
+    }
+    fn comment_on_issue(
+        &self,
+        _: &ModuleContext,
+        _: &IssueProject,
+        _: WorkTarget,
+        _: &str,
+        _: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        panic!("workflow comments must carry an operation ID")
+    }
+    fn comment_for_operation(
+        &self,
+        _: &ModuleContext,
+        _: &IssueProject,
+        _: WorkTarget,
+        body: &str,
+        id: OperationId,
+        _: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        assert_eq!(body, "Ready");
+        let child = std::env::var_os(CHILD).is_some();
+        self.record("requests", id);
+        if !child || !matches!(self.mode().as_str(), "never" | "error") {
+            self.record("posts", id);
+        }
+        if child {
+            // The provider accepted the request. No result has reached Bruk.
+            std::process::exit(CUT);
+        }
+        Ok(())
+    }
+    fn comment_verifier(&self) -> Option<&dyn OperationVerifier> {
+        (self.mode() != "unsupported").then_some(self)
+    }
+    fn update_labels(
+        &self,
+        _: &ModuleContext,
+        _: &IssueProject,
+        _: WorkTarget,
+        _: &[String],
+        _: &[String],
+        _: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        Ok(())
+    }
+}
+impl OperationVerifier for Tracker {
+    fn lookup(&self, id: OperationId, _: &CancelToken) -> Result<Option<Evidence>, ModuleError> {
+        self.record("lookups", id);
+        if self.ids("requests") != [id.to_string()] {
+            return Ok(None);
+        }
+        let mode = self.mode();
+        let proof = match mode.as_str() {
+            "never" => return Ok(Some(Evidence::new(id, Verification::NeverExecuted))),
+            "error" => Verification::Failed(json!({"message":"Posting refused"})),
+            "partial" => Verification::Completed(json!({"output":"Ready"})),
+            _ => Verification::Completed(
+                json!({"status":"completed","output":"Ready","exit_code":0}),
+            ),
+        };
+        // An identical comment from a different attempt cannot settle this operation.
+        let receipt = if mode == "unrelated" {
+            OperationId::from_digest([31; 32])
+        } else {
+            id
+        };
+        Ok(Some(
+            Evidence::new(receipt, proof).with_usage(UsageReport::default().with_output_tokens(17)),
+        ))
+    }
+}
+
+fn run_child(root: &Path, mode: &str) {
+    fs::write(root.join("mode"), mode).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_boundary", "--nocapture"])
+        .env(CHILD, root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(CUT),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn crash_boundary() {
+    let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        return;
+    };
+    let tracker = Tracker(root.clone());
+    if tracker.mode() == "timer" {
+        cut_at_timer(&root);
+    }
+    if tracker.mode() == "gate" {
+        cut_between_approvals(&root);
+    }
+    let _modules = use_modules(vec![Arc::new(tracker)]);
+    let path = root.join("bruk.db");
+    let repo = root.join("checkout");
+    let dir = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("notify.yaml"), WORKFLOW).unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db.register_project("checkout", &repo, "main", "").unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty("checkout", &repo.to_string_lossy(), "main");
+    settings.sources = Default::default();
+    settings.set_issue_source(factory_types::IssueSourceKind::Module(SOURCE.into()));
+    settings.auto_start_matching_work = true;
+    let mut intake = ProjectIntake::new(
+        "Issues",
+        settings.sources.first().unwrap().id.clone(),
+        WorkKind::Issue,
+    );
+    intake.workflow_name = Some("notify".to_owned());
+    settings.intakes.add(intake).unwrap();
+    db.save_project_settings(project.id, &settings).unwrap();
+    drop(db);
+    let mut app = start_with_db(path);
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-header-sync").unwrap();
+    app.press("id:wq-header-sync").unwrap();
+    app.wait_for("id:wq-card-test-issues-issue-7").unwrap();
+    app.wait_for("The child must terminate inside the operation")
+        .unwrap();
+}
+
+fn open_interrupted(path: &Path) -> App {
+    let mut app = start_with_db(path.to_owned());
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for("id:inbox-held-open-run").unwrap();
+    app.press("id:inbox-held-open-run").unwrap();
+    app.wait_for("id:wf-recovery-banner").unwrap();
+    app
+}
+
+#[test]
+fn exact_receipts_result_in_one_post_and_one_timeline_after_recovery() {
+    for mode in [
+        "success",
+        "error",
+        "never",
+        "unrelated",
+        "partial",
+        "unsupported",
+    ] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        run_child(root, mode);
+        let tracker = Tracker(root.to_owned());
+        let _modules = use_modules(vec![Arc::new(tracker.clone())]);
+        let path = root.join("bruk.db");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let mut app = open_interrupted(&path);
+        let runs = db.list_all_workflow_runs().unwrap();
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        let key = run.work_key.clone().unwrap();
+        assert_eq!(key.number, 7);
+        assert_eq!(run.status, RunExecutionState::Interrupted);
+        let queue = db.load_project_work_queue(run.project_id).unwrap().unwrap();
+        assert_eq!(queue.work_item(&key).unwrap().run_number, Some(1));
+        assert_eq!(
+            queue.work_item(&key).unwrap().stage,
+            factory_github::WorkQueueStage::InProgress
+        );
+        assert_eq!(queue.work_item(&key).unwrap().run_outcome, None);
+        let journal = db
+            .workflow_journal(run.project_id, &run.id)
+            .unwrap()
+            .unwrap();
+        let op = journal.issued()[0].operation_id();
+        assert_eq!(tracker.ids("requests"), [op.to_string()]);
+        assert!(tracker.ids("lookups").is_empty());
+        app.press("id:wf-recovery-check").unwrap();
+        if matches!(mode, "unrelated" | "partial" | "unsupported") {
+            app.wait_for("id:wf-recovery-warning").unwrap();
+            assert!(!app.screen().matches("id:wf-recovery-continue").unwrap());
+            assert_eq!(tracker.ids("requests"), [op.to_string()]);
+            if mode == "unrelated" {
+                app.press(&format!("id:wf-recovery-retry-{op}")).unwrap();
+                app.wait_for("id:wf-recovery-continue").unwrap();
+                drop(app);
+                app = open_interrupted(&path);
+                assert_eq!(tracker.ids("requests"), [op.to_string()]);
+            } else {
+                app.press("id:wf-recovery-stop").unwrap();
+                drop(app);
+                let mut final_app = start_with_db(path.clone());
+                final_app.wait_until_idle().unwrap();
+                assert_eq!(
+                    db.list_all_workflow_runs().unwrap()[0].status,
+                    RunExecutionState::Stopped
+                );
+                assert_eq!(tracker.ids("requests"), [op.to_string()]);
+                continue;
+            }
+        }
+        app.wait_for("id:wf-recovery-continue").unwrap();
+        assert_eq!(tracker.ids("lookups"), [op.to_string()]);
+        app.press("id:wf-recovery-continue").unwrap();
+        assert_eq!(
+            wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded),
+            run.id
+        );
+        drop(app);
+        let mut reopened = start_with_db(path.clone());
+        reopened.wait_until_idle().unwrap();
+        let runs = db.list_all_workflow_runs().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, run.id);
+        assert_eq!(runs[0].work_key.as_ref(), Some(&key));
+        assert_eq!(runs[0].status, RunExecutionState::Succeeded);
+        let queue = db.load_project_work_queue(run.project_id).unwrap().unwrap();
+        let item = queue.work_item(&key).unwrap();
+        assert_eq!(item.stage, factory_github::WorkQueueStage::WorkedOn);
+        assert_eq!(
+            item.run_outcome,
+            Some(factory_github::QueueRunOutcome::Succeeded)
+        );
+        assert_eq!(
+            saved_run_history(&path, &run.id)
+                .iter()
+                .filter(|(_, _, e)| matches!(e, factory_core::RunnerEvent::RunFinished { .. }))
+                .count(),
+            1
+        );
+        assert_saved_view_rebuilds_from_history(&path, &runs[0]);
+        if mode == "success" {
+            assert_eq!(runs[0].total_tokens, 17);
+        }
+        let posts = tracker.ids("posts");
+        if mode == "unrelated" {
+            assert_eq!(posts.len(), 2);
+            assert_ne!(posts[0], posts[1]);
+        } else if mode == "error" {
+            assert!(posts.is_empty());
+        } else {
+            assert_eq!(posts, [op.to_string()]);
+        }
+        assert_eq!(tracker.ids("lookups"), [op.to_string()]);
+        assert_eq!(
+            fs::read_to_string(root.join("checkout/outcome")).unwrap(),
+            if mode == "error" {
+                "rejected\n"
+            } else {
+                "accepted\n"
+            }
+        );
+    }
+}
+
+fn write_approval_flow(root: &Path, version: &str) {
+    let folder = root.join("checkout/.agents/bruk");
+    fs::create_dir_all(folder.join("workflows")).unwrap();
+    fs::create_dir_all(folder.join("composites")).unwrap();
+    let gates = r#"
+  checks:
+    type: parallel
+    states:
+      editing:
+        initial: edit
+        states:
+          edit:
+            invoke:
+              id: first
+              src: bruk.gate
+              input: {prompt: First approval}
+              onDone: {target: done}
+          done: {type: final}
+      review:
+        initial: review
+        states:
+          review:
+            invoke:
+              id: second
+              src: bruk.gate
+              input: {prompt: Second approval}
+              onDone: {target: done}
+          done: {type: final}
+    onDone: {target: child}
+"#;
+    let (first, checks) = if version == "old" {
+        ("checks", gates)
+    } else {
+        ("child", "")
+    };
+    fs::write(
+        folder.join("workflows/approve.yaml"),
+        format!(
+            r#"id: approve
+meta: {{bruk: {{name: Approve}}}}
+initial: {first}
+states:
+{checks}
+  child:
+    invoke:
+      id: child
+      src: composite/record
+      onDone: {{target: report}}
+  report:
+    invoke:
+      id: report
+      src: bruk.shell
+      input: {{command: echo {version}-parent >> outcome}}
+      onDone: {{target: done}}
+  done: {{type: final}}
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        folder.join("composites/record.yaml"),
+        format!(
+            r#"id: record
+initial: execute
+states:
+  execute:
+    invoke:
+      id: execute
+      src: bruk.shell
+      input: {{command: echo {version}-child >> outcome}}
+      onDone: {{target: done}}
+  done: {{type: final}}
+"#
+        ),
+    )
+    .unwrap();
+}
+
+fn start_approvals(app: &mut App) {
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-approve").unwrap();
+    app.press("id:wfo-row-approve").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
+}
+
+fn cut_between_approvals(root: &Path) -> ! {
+    write_approval_flow(root, "old");
+    let path = root.join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    db.register_project("checkout", &root.join("checkout"), "main", "")
+        .unwrap();
+    let mut app = start_with_db(path);
+    start_approvals(&mut app);
+    for row in [1, 2] {
+        app.wait_for(&format!("id:wf-step-card-{row} >> text:Needs approval"))
+            .unwrap();
+    }
+    app.press("id:wf-step-card-1").unwrap();
+    app.press("id:wf-approve-gate-btn").unwrap();
+    app.wait_for("id:wf-step-card-1 >> text:Done").unwrap();
+    app.poll_until(
+        "the first answer committed",
+        std::time::Duration::from_secs(5),
+        |_| {
+            let runs = db.list_all_workflow_runs().unwrap();
+            db.workflow_journal(runs[0].project_id, &runs[0].id)
+                .unwrap()
+                .unwrap()
+                .issued()
+                .len()
+                == 1
+        },
+    )
+    .unwrap();
+    std::process::exit(CUT)
+}
+
+#[test]
+fn recovery_restores_only_the_unanswered_gate_and_uses_the_frozen_closure() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    run_child(root, "gate");
+    let path = root.join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let before = db.list_all_workflow_runs().unwrap().pop().unwrap();
+    let checkpoint = db
+        .workflow_journal(before.project_id, &before.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.issued().len(), 1);
+    write_approval_flow(root, "new");
+    let mut app = open_interrupted(&path);
+    app.press("id:wf-recovery-check").unwrap();
+    app.wait_for("id:wf-recovery-continue").unwrap();
+    app.press("id:wf-recovery-continue").unwrap();
+    app.wait_for("id:wf-step-card-2 >> text:Needs approval")
+        .unwrap();
+    app.wait_for("id:wf-step-card-1 >> text:Done").unwrap();
+    let saved = db
+        .workflow_journal(before.project_id, &before.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.issued().len(), 1);
+    assert_eq!(
+        saved.issued()[0].operation_id(),
+        checkpoint.issued()[0].operation_id()
+    );
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for("Second approval").unwrap();
+    assert!(!app.screen().shows("First approval"));
+    assert!(!root.join("checkout/outcome").exists());
+    app.press("id:inbox-approve-review").unwrap();
+    assert_eq!(
+        wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded),
+        before.id
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("checkout/outcome")).unwrap(),
+        "old-child\nold-parent\n"
+    );
+    start_approvals(&mut app);
+    wait_for_run_saved(&mut app, 2, RunExecutionState::Succeeded);
+    assert_eq!(
+        fs::read_to_string(root.join("checkout/outcome")).unwrap(),
+        "old-child\nold-parent\nnew-child\nnew-parent\n"
+    );
+    assert_eq!(db.list_all_workflow_runs().unwrap().len(), 2);
+}
+
+#[test]
+fn missing_tracker_blocks_recovery_without_dispatch_or_verification() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    run_child(root, "success");
+    let path = root.join("bruk.db");
+    let tracker = Tracker(root.to_owned());
+    let _none = use_modules(vec![]);
+    let mut app = open_interrupted(&path);
+    app.press("id:wf-recovery-check").unwrap();
+    app.wait_for("id:wf-recovery-error").unwrap();
+    assert!(!app.screen().matches("id:wf-recovery-continue").unwrap());
+    assert!(tracker.ids("lookups").is_empty());
+    assert_eq!(tracker.ids("requests").len(), 1);
+    app.press("id:wf-recovery-stop").unwrap();
+    assert_eq!(
+        ProjectDatabase::open(&path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap()[0]
+            .status,
+        RunExecutionState::Stopped
+    );
+}
+
+fn cut_at_timer(root: &Path) -> ! {
+    let path = root.join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let repo = root.join("checkout");
+    let workflows = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&workflows).unwrap();
+    fs::write(
+        workflows.join("approve.yaml"),
+        r#"id: approve
+meta: {bruk: {name: Approve}}
+initial: first
+states:
+  first:
+    invoke:
+      id: first
+      src: bruk.shell
+      input: {command: echo first >> outcome}
+      onDone: {target: waiting}
+  waiting:
+    after: {"1800": {target: second}}
+  second:
+    invoke:
+      id: second
+      src: bruk.shell
+      input: {command: echo second >> outcome}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    )
+    .unwrap();
+    db.register_project("checkout", &repo, "main", "").unwrap();
+    let mut app = start_with_db(path);
+    start_approvals(&mut app);
+    app.wait_for("id:wf-step-card-1 >> text:Done").unwrap();
+    app.poll_until(
+        "timer checkpoint without pending work",
+        std::time::Duration::from_secs(5),
+        |_| {
+            let run = db.list_all_workflow_runs().unwrap().pop().unwrap();
+            let journal = db
+                .workflow_journal(run.project_id, &run.id)
+                .unwrap()
+                .unwrap();
+            journal.issued().is_empty()
+                && journal.checkpoint().state().snapshot.history().len() == 1
+        },
+    )
+    .unwrap();
+    std::process::exit(CUT)
+}
+
+#[test]
+fn a_timer_checkpoint_can_continue_without_replaying_the_predecessor() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    run_child(root, "timer");
+    let path = root.join("bruk.db");
+    let outcome = root.join("checkout/outcome");
+    let mut app = open_interrupted(&path);
+    assert_eq!(fs::read_to_string(&outcome).unwrap(), "first\n");
+    app.press("id:wf-recovery-check").unwrap();
+    app.wait_for("id:wf-recovery-continue").unwrap();
+    assert_eq!(fs::read_to_string(&outcome).unwrap(), "first\n");
+    app.press("id:wf-recovery-continue").unwrap();
+    wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
+    assert_eq!(fs::read_to_string(outcome).unwrap(), "first\nsecond\n");
+}
