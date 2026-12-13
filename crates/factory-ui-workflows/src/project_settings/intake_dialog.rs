@@ -1,6 +1,6 @@
 //! Draft fields live only for the lifetime of one Add or Edit dialog.
 use factory_module_api::issues::{
-    IssueFilterClause, IssueFilterQualifier, find_qualifier, standard,
+    IssueFilterClause, IssueFilterQualifier, effective_clauses, find_qualifier,
 };
 use factory_store as store;
 use factory_types::{
@@ -35,7 +35,7 @@ impl Editor {
             index += 1;
             row.name = format!("Intake {index}");
         }
-        row.workflow_name = Some("Fix issue".to_owned());
+
         store::clear_project_settings_messages();
         self.0.set(Some((settings.project_name, row)));
     }
@@ -80,52 +80,12 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
     };
     let module = signal(initial.clone());
     let kind = signal(supported_kind(&initial, row.kind).unwrap_or(row.kind));
-    let qualifiers = stored(
-        settings
-            .sources
-            .get(&row.source_id)
-            .map(|source| {
-                store::issue_source_qualifiers(
-                    &IssueSourceKind::Module(source.module_source_id.clone()),
-                    row.kind,
-                )
-            })
-            .filter(|list| !list.is_empty())
-            .unwrap_or_else(|| {
-                vec![
-                    IssueFilterQualifier::new(standard::LABEL, "Has label", "Issue label")
-                        .with_placeholder("e.g. security"),
-                ]
-            }),
-    );
     let name = signal(row.name.clone());
-    let draft_rule_label = signal(String::new());
-    let draft_rule_workflow = signal(row.workflow_name.clone().unwrap_or_default());
-    let draft_rule_qualifier = signal(qualifiers.with(|list| list[0].id.clone()));
-    let draft_rule_negated = signal(false);
-    let draft_rule_clauses = signal(row.filters.clone());
+    let routing = Routing::new(module, kind, &row, editing);
     let error = signal(None::<String>);
     let cancel = move || {
         store::clear_project_settings_messages();
         editor.0.set(None);
-    };
-
-    let current_clause = move || {
-        let q = draft_rule_qualifier.get_untracked();
-        let neg = draft_rule_negated.get_untracked();
-        let val = draft_rule_label.get_untracked();
-        qualifiers.with(|list| match find_qualifier(list, &q) {
-            Some(qualifier) => IssueFilterClause::new(qualifier, val, neg),
-            None => IssueFilterClause::standard(&q, val, neg),
-        })
-    };
-    let stage_current_clause = move || {
-        let clause = current_clause();
-        if !clause.is_empty() {
-            draft_rule_clauses.update(|list| append_clause(list, clause));
-            draft_rule_label.set(String::new());
-            draft_rule_negated.set(false);
-        }
     };
 
     let save_rule = move || {
@@ -140,15 +100,19 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
             error.set(Some("Choose an available source and work kind.".into()));
             return;
         }
-        let mut clauses = draft_rule_clauses.get_untracked();
-        append_clause(&mut clauses, current_clause());
-        let workflow = draft_rule_workflow.get_untracked();
+        let (clauses, workflow) = match routing.values() {
+            Ok(values) => values,
+            Err(message) => {
+                error.set(Some(message.into()));
+                return;
+            }
+        };
         let apply = |draft: &mut ProjectIntake| {
             draft.source_id = source.id.clone();
             draft.kind = take;
             draft.name = name.get_untracked();
             draft.filters = clauses;
-            draft.workflow_name = (!workflow.trim().is_empty()).then(|| workflow.trim().to_owned());
+            draft.workflow_name = workflow;
         };
         let mut rows = settings.intakes;
         let result = if editing {
@@ -208,153 +172,8 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
                 .text_color(palette::destructive_text())
                 .into_element()
         }))
-        .child(source_fields(module, kind, error))
-        .child(dynamic(move || {
-            let staged = draft_rule_clauses.get();
-            if staged.is_empty() {
-                return view().into_element();
-            }
-            let mut chips = view().flex_row().flex_wrap().items_center().gap(px(6.0));
-            for (idx, clause) in staged.iter().enumerate() {
-                let label = clause.summary_in(&qualifiers.get());
-                chips = chips.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(8.5))
-                        .py(px(3.5))
-                        .rounded(px(6.5))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::card_inset_bg())
-                        .child(
-                            text(label)
-                                .shrink_and_truncate()
-                                .text_size(px(11.5))
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            button()
-                                .on_press(move || {
-                                    draft_rule_clauses.update(|list| {
-                                        if idx < list.len() {
-                                            list.remove(idx);
-                                        }
-                                    });
-                                })
-                                .px(px(3.0))
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                .child(
-                                    text("×")
-                                        .text_size(px(12.0))
-                                        .text_color(palette::text_muted()),
-                                ),
-                        ),
-                );
-            }
-            chips.into_element()
-        }))
-        .child(
-            view()
-                .flex_row()
-                .items_end()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .gap(px(4.0))
-                        .child(
-                            text("Filter by")
-                                .text_size(px(11.5))
-                                .text_color(palette::text_muted()),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(qualifier_select(
-                                    "ps-new-rule-qualifier",
-                                    "Rule filter qualifier",
-                                    qualifiers,
-                                    draft_rule_qualifier,
-                                    draft_rule_negated,
-                                ))
-                                .child(negate_toggle_button(
-                                    "ps-new-rule-negate",
-                                    qualifiers,
-                                    draft_rule_qualifier,
-                                    draft_rule_negated,
-                                )),
-                        ),
-                )
-                .child(dynamic(move || {
-                    let q = draft_rule_qualifier.get();
-                    let def = find_qualifier(&qualifiers.get(), &q).cloned();
-                    let field_label = def
-                        .as_ref()
-                        .map_or_else(|| q.clone(), |def| def.field_label.clone());
-                    let placeholder = def.and_then(|def| def.placeholder).unwrap_or_default();
-                    view()
-                        .flex_1()
-                        .gap(px(4.0))
-                        .child(
-                            text(field_label)
-                                .text_size(px(11.5))
-                                .text_color(palette::text_muted()),
-                        )
-                        .child(
-                            input()
-                                .test_id("ps-new-rule-label")
-                                .value(move || draft_rule_label.get())
-                                .on_change(move |v: &str| {
-                                    draft_rule_label.set(v.to_owned());
-                                })
-                                .placeholder(placeholder)
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::card_inset_bg())
-                                .text_size(px(12.5))
-                                .text_color(palette::text_primary()),
-                        )
-                }))
-                .child(secondary_button(
-                    "ps-new-rule-add-clause",
-                    "+ And",
-                    stage_current_clause,
-                ))
-                .child(
-                    view()
-                        .flex_1()
-                        .gap(px(4.0))
-                        .child(
-                            text("Run workflow")
-                                .text_size(px(11.5))
-                                .text_color(palette::text_muted()),
-                        )
-                        .child(
-                            input()
-                                .test_id("ps-new-rule-workflow")
-                                .value(move || draft_rule_workflow.get())
-                                .on_change(move |v: &str| {
-                                    draft_rule_workflow.set(v.to_owned());
-                                })
-                                .placeholder("e.g. Fix issue")
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::card_inset_bg())
-                                .text_size(px(12.5))
-                                .text_color(palette::text_primary()),
-                        ),
-                ),
-        )
+        .child(source_fields(module, kind, error, routing))
+        .child(routing.fields())
         .child(when(
             move || error.get().is_some(),
             move || {
@@ -404,43 +223,257 @@ fn intake_dialog(editor: Editor, row: ProjectIntake) -> impl IntoElement {
         )
 }
 
-fn append_clause(list: &mut Vec<IssueFilterClause>, clause: IssueFilterClause) {
-    if !clause.is_empty()
-        && !list
-            .iter()
-            .any(|item| item.dedupe_key() == clause.dedupe_key())
-    {
-        list.push(clause);
-    }
+#[derive(Clone, Copy)]
+struct Routing {
+    qualifiers: Memo<Vec<IssueFilterQualifier>>,
+    filters: Signal<Vec<IssueFilterClause>>,
+    workflows: Memo<Vec<(String, String)>>,
+    workflow: Signal<String>,
 }
 
-fn qualifier_select(
-    test_id: &'static str,
-    accessibility_label: &'static str,
-    qualifiers: Stored<Vec<IssueFilterQualifier>>,
-    qualifier: Signal<String>,
-    negated: Signal<bool>,
-) -> impl IntoElement {
-    picker(
-        test_id,
-        accessibility_label,
-        move || {
-            qualifiers
-                .get()
-                .into_iter()
-                .map(|q| (q.id, q.label))
-                .collect()
-        },
-        move || qualifier.get(),
-        move |raw| {
-            let negatable =
-                find_qualifier(&qualifiers.get(), raw).is_some_and(IssueFilterQualifier::negatable);
-            qualifier.set(raw.to_owned());
-            if !negatable {
-                negated.set(false);
+impl Routing {
+    fn new(
+        module: Signal<String>,
+        kind: Signal<WorkKind>,
+        row: &ProjectIntake,
+        editing: bool,
+    ) -> Self {
+        let qualifiers = computed(move || {
+            store::issue_source_qualifiers(&IssueSourceKind::Module(module.get()), kind.get())
+        });
+        let mut filters = row.filters.clone();
+        if filters.is_empty()
+            && let Some(first) = qualifiers.get().first()
+        {
+            filters.push(IssueFilterClause::raw(&first.id, "", false));
+        }
+        let saved = row.workflow_name.clone().unwrap_or_default();
+        let existing = saved.clone();
+        let workflows = computed(move || {
+            let kind = kind.get();
+            let mut choices = vec![(String::new(), "Unassigned".to_owned())];
+            for entry in store::active_workflows_overview().workflows {
+                if !entry.is_draft
+                    && factory_workflows::intake_problem(&entry.inputs, kind).is_none()
+                {
+                    // Saved intakes can refer to a workflow by its id or by name.
+                    let key = if existing == entry.id {
+                        entry.id
+                    } else {
+                        entry.name.clone()
+                    };
+                    choices.push((key, entry.name));
+                }
             }
-        },
-    )
+            choices
+        });
+        let workflow =
+            if !editing && workflows.with(|list| list.iter().any(|(id, _)| id == "Fix issue")) {
+                "Fix issue".to_owned()
+            } else {
+                saved
+            };
+        Self {
+            qualifiers,
+            filters: signal(filters),
+            workflows,
+            workflow: signal(workflow),
+        }
+    }
+
+    fn compatible(self) -> bool {
+        self.workflows
+            .with(|list| list.iter().any(|(id, _)| id == &self.workflow.get()))
+    }
+
+    fn selection_changed(self) {
+        let qualifiers = self.qualifiers.get();
+        self.filters.update(|rows| {
+            rows.retain(|row| {
+                find_qualifier(&qualifiers, &row.qualifier)
+                    .is_some_and(|q| !row.negated || q.negatable())
+            });
+            if rows.is_empty()
+                && let Some(first) = qualifiers.first()
+            {
+                rows.push(IssueFilterClause::raw(&first.id, "", false));
+            }
+        });
+        if !self.compatible() {
+            self.workflow.set(String::new());
+        }
+    }
+
+    fn values(self) -> Result<(Vec<IssueFilterClause>, Option<String>), &'static str> {
+        if !self.compatible() {
+            return Err("Choose an available workflow or Unassigned.");
+        }
+        let qualifiers = self.qualifiers.get();
+        let mut clauses = Vec::new();
+        for row in self.filters.get() {
+            let Some(q) = find_qualifier(&qualifiers, &row.qualifier)
+                .filter(|q| !row.negated || q.negatable())
+            else {
+                return Err("Remove or change filters this source no longer supports.");
+            };
+            clauses.push(IssueFilterClause::new(q, row.value, row.negated));
+        }
+        let workflow = self.workflow.get();
+        Ok((
+            effective_clauses(&clauses),
+            (!workflow.is_empty()).then_some(workflow),
+        ))
+    }
+
+    fn fields(self) -> impl IntoElement {
+        // Keep the text inputs mounted while typing.
+        let ids = computed(move || {
+            self.filters
+                .with(|rows| rows.iter().map(|r| r.qualifier.clone()).collect::<Vec<_>>())
+        });
+        view()
+            .gap(px(8.0))
+            .child(
+                text("Filters")
+                    .text_size(px(12.0))
+                    .text_color(palette::text_secondary()),
+            )
+            .child(dynamic(move || {
+                let qualifiers = self.qualifiers.get();
+                let mut fields = view().gap(px(6.0));
+                for (index, id) in ids.get().iter().enumerate() {
+                    let qualifier = find_qualifier(&qualifiers, id);
+                    fields = fields.child(self.filter_row(index, qualifier));
+                }
+                if let Some(first) = qualifiers.first() {
+                    let id = first.id.clone();
+                    fields = fields.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(secondary_button(
+                                "ps-new-rule-add-clause",
+                                "+ Add Filter",
+                                move || {
+                                    self.filters.update(|rows| {
+                                        rows.push(IssueFilterClause::raw(&id, "", false))
+                                    });
+                                },
+                            ))
+                            .child(
+                                text("Work must match all filters.")
+                                    .text_size(px(12.0))
+                                    .text_color(palette::text_muted()),
+                            ),
+                    );
+                } else {
+                    fields = fields.child(
+                        text("No filters available.")
+                            .text_size(px(12.0))
+                            .text_color(palette::text_muted()),
+                    );
+                }
+                fields
+            }))
+            .child(
+                text("Workflow")
+                    .text_size(px(12.0))
+                    .text_color(palette::text_secondary()),
+            )
+            .child(picker(
+                "ps-new-rule-workflow",
+                "Choose workflow",
+                move || self.workflows.get(),
+                move || self.workflow.get(),
+                move |raw| self.workflow.set(raw.to_owned()),
+            ))
+    }
+
+    fn filter_row(
+        self,
+        index: usize,
+        qualifier: Option<&IssueFilterQualifier>,
+    ) -> impl IntoElement {
+        let test_id = |name: &str| {
+            if index == 0 {
+                format!("ps-new-rule-{name}")
+            } else {
+                format!("ps-new-rule-{name}-{index}")
+            }
+        };
+        let filters = self.filters;
+        let mut row = view().flex_row().items_center().gap(px(8.0)).child(picker(
+            &test_id("qualifier"),
+            "Choose filter",
+            move || {
+                self.qualifiers
+                    .get()
+                    .into_iter()
+                    .map(|q| (q.id, q.label))
+                    .collect()
+            },
+            move || {
+                filters.with(|rows| {
+                    rows.get(index)
+                        .map(|r| r.qualifier.clone())
+                        .unwrap_or_default()
+                })
+            },
+            move |raw| {
+                let negatable = find_qualifier(&self.qualifiers.get(), raw)
+                    .is_some_and(IssueFilterQualifier::negatable);
+                filters.update(|rows| {
+                    if let Some(row) = rows.get_mut(index) {
+                        row.qualifier = raw.to_owned();
+                        row.negated &= negatable;
+                    }
+                });
+            },
+        ));
+        if qualifier.is_some_and(IssueFilterQualifier::negatable) {
+            row = row.child(secondary_toggle(&test_id("negate"), filters, index));
+        }
+        row.child(
+            input()
+                .test_id(&test_id("label"))
+                .label(
+                    qualifier.map_or_else(|| "Filter value".to_owned(), |q| q.field_label.clone()),
+                )
+                .value(move || {
+                    filters
+                        .with(|rows| rows.get(index).map(|r| r.value.clone()).unwrap_or_default())
+                })
+                .on_change(move |v: &str| {
+                    filters.update(|rows| {
+                        if let Some(row) = rows.get_mut(index) {
+                            row.value = v.to_owned();
+                        }
+                    })
+                })
+                .placeholder(
+                    qualifier
+                        .and_then(|q| q.placeholder.clone())
+                        .unwrap_or_default(),
+                )
+                .flex_1()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::card_inset_bg())
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        )
+        .child(secondary_button(&test_id("remove"), "Remove", move || {
+            filters.update(|rows| {
+                if index < rows.len() {
+                    rows.remove(index);
+                }
+            })
+        }))
+    }
 }
 
 fn supported_kind(module: &str, preferred: WorkKind) -> Option<WorkKind> {
@@ -456,6 +489,7 @@ fn source_fields(
     module: Signal<String>,
     kind: Signal<WorkKind>,
     error: Signal<Option<String>>,
+    routing: Routing,
 ) -> impl IntoElement {
     let form = super::SettingsFormState::new();
     let original = stored(store::active_project_settings().sources);
@@ -471,6 +505,7 @@ fn source_fields(
                 kind.set(next);
             }
             module.set(id.to_owned());
+            routing.selection_changed();
         },
     );
     view().gap(px(6.0))
@@ -484,7 +519,7 @@ fn source_fields(
             };
             let mut fields = view().gap(px(8.0));
             if info.descriptor.work_kinds.len() > 1 {
-                fields = fields.child(take_picker(kind, error));
+                fields = fields.child(take_picker(kind, error, routing));
             }
             if store::active_project_settings().sources.by_module(&id).is_none() {
                 fields = fields.child(view().items_start().gap(px(6.0))
@@ -522,7 +557,11 @@ fn source_options() -> Vec<(String, String)> {
         .collect()
 }
 
-fn take_picker(kind: Signal<WorkKind>, error: Signal<Option<String>>) -> impl IntoElement {
+fn take_picker(
+    kind: Signal<WorkKind>,
+    error: Signal<Option<String>>,
+    routing: Routing,
+) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -549,13 +588,14 @@ fn take_picker(kind: Signal<WorkKind>, error: Signal<Option<String>>) -> impl In
                 if let Ok(next) = raw.parse() {
                     error.set(None);
                     kind.set(next);
+                    routing.selection_changed();
                 }
             },
         ))
 }
 
 fn picker(
-    test_id: &'static str,
+    test_id: &str,
     accessibility_label: &'static str,
     options: impl Fn() -> Vec<(String, String)> + Copy + 'static,
     value: impl Fn() -> String + Copy + 'static,
@@ -611,26 +651,28 @@ fn picker(
         .trigger(trigger)
 }
 
-fn negate_toggle_button(
-    test_id: &'static str,
-    qualifiers: Stored<Vec<IssueFilterQualifier>>,
-    qualifier: Signal<String>,
-    negated: Signal<bool>,
+fn secondary_toggle(
+    test_id: &str,
+    filters: Signal<Vec<IssueFilterClause>>,
+    index: usize,
 ) -> impl IntoElement {
+    let test_id = test_id.to_owned();
     dynamic(move || {
-        let q = qualifier.get();
-        if !find_qualifier(&qualifiers.get(), &q).is_some_and(IssueFilterQualifier::negatable) {
-            return view().into_element();
-        }
-        let is_negated = negated.get();
+        let is_negated = filters.with(|rows| rows.get(index).is_some_and(|row| row.negated));
         button()
-            .test_id(test_id)
+            .test_id(&test_id)
             .accessibility_label(if is_negated {
-                "Exclude matching issues"
+                "Exclude matching work"
             } else {
-                "Include matching issues"
+                "Include matching work"
             })
-            .on_press(move || negated.update(|n| *n = !*n))
+            .on_press(move || {
+                filters.update(|rows| {
+                    if let Some(row) = rows.get_mut(index) {
+                        row.negated = !row.negated;
+                    }
+                })
+            })
             .h(px(30.0))
             .px(px(9.0))
             .rounded(px(7.0))

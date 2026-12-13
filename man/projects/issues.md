@@ -26,6 +26,16 @@ project and stays if you cancel the intake. For a source that offers both kinds 
 choose **Issues** or **Pull requests** under **Take**. Switching to an issues-only source
 automatically selects issues and hides **Take**.
 
+Under **Filters**, choose a condition and enter its value. Use **Is** or **Not** where
+available to include or exclude matches. Choose **+ Add Filter** to narrow the match
+further. Work must match every filter. **Remove** deletes a condition. With no filters
+or all values blank, the intake matches all work from that source of the selected kind.
+
+**Workflow** lists workflows whose inputs Bruk can fill for that kind of work. Choose
+**Unassigned** to let someone pick a workflow in the Work Queue. Changing **Source**
+or **Take** removes unsupported filters and resets an incompatible workflow to
+**Unassigned**. Review the remaining filters before saving.
+
 Use the switch beside an intake to turn matching on or off. Turning off or removing the
 last enabled intake for a source and kind stops discovery and clears its waiting and
 unmatched work. For example, turning off the last GitHub issues intake leaves GitHub

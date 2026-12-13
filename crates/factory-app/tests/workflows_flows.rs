@@ -1018,6 +1018,80 @@ fn missing_intake_source_does_not_resolve_a_module_with_the_same_id() {
 }
 
 #[test]
+fn intake_dialog_filters_and_workflows_follow_the_selected_kind() {
+    use factory_module_api::issues::IssueFilterClause;
+    use factory_types::WorkKind;
+    let temp = TempDir::new().unwrap();
+    let workflows = temp.path().join("routing/.agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    for (id, name, inputs) in [
+        ("issue-only", "Issue only", "  ticket:\n    type: issue"),
+        ("pr-only", "PR only", "  change:\n    type: pull_request"),
+        (
+            "missing",
+            "Needs more",
+            "  ticket:\n    type: issue\n  extra:\n    type: string\n    required: true",
+        ),
+    ] {
+        std::fs::write(workflows.join(format!("{id}.yaml")), format!(
+            "id: {id}\nname: {name}\ndescription: Test\ninputs:\n{inputs}\nsteps:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: echo ready\n"
+        )).unwrap();
+    }
+    let mut app = project_settings_at_1100(&temp, "routing", "ps-tab-issues-intake", |_, _, _| {});
+    app.press("id:ps-add-rule-btn").unwrap();
+    app.press("id:ps-new-rule-workflow").unwrap();
+    assert!(!app.screen().matches("role:option[PR only]").unwrap());
+    assert!(!app.screen().matches("role:option[Needs more]").unwrap());
+    app.press("role:option[Issue only]").unwrap();
+    app.type_text("id:ps-new-rule-label", " ready ").unwrap();
+    app.press("id:ps-new-rule-add-clause").unwrap();
+    app.press("id:ps-new-rule-qualifier-1").unwrap();
+    assert!(!app.screen().matches("role:option[Base branch]").unwrap());
+    app.press("role:option[Issue type]").unwrap();
+    app.type_text("id:ps-new-rule-label-1", "Bug").unwrap();
+    app.press("id:ps-intake-kind").unwrap();
+    app.press("role:option[Pull requests]").unwrap();
+    app.wait_for("id:ps-intake-dialog >> text:Unassigned")
+        .unwrap();
+    assert!(!app.screen().matches("id:ps-new-rule-label-1").unwrap());
+    app.press("id:ps-new-rule-add-clause").unwrap();
+    app.press("id:ps-new-rule-qualifier-1").unwrap();
+    assert!(!app.screen().matches("role:option[Issue type]").unwrap());
+    app.press("role:option[Base branch]").unwrap();
+    app.type_text("id:ps-new-rule-label-1", "main").unwrap();
+    app.press("id:ps-new-rule-negate-1").unwrap();
+    app.press("id:ps-new-rule-workflow").unwrap();
+    assert!(!app.screen().matches("role:option[Issue only]").unwrap());
+    app.press("role:option[PR only]").unwrap();
+    app.press("id:ps-rule-save").unwrap();
+    app.wait_for("has label ready and base is not main")
+        .unwrap();
+    let saved = || {
+        let db = factory_core::ProjectDatabase::open(temp.path().join("factory.db")).unwrap();
+        let project = db.list_projects().unwrap()[0].id;
+        let settings = db.load_project_settings(project).unwrap().unwrap();
+        settings.intakes.iter().next().unwrap().clone()
+    };
+    let row = saved();
+    assert_eq!(row.kind, WorkKind::PullRequest);
+    assert_eq!(row.workflow_name.as_deref(), Some("PR only"));
+    assert_eq!(
+        row.filters,
+        [
+            IssueFilterClause::label("ready"),
+            IssueFilterClause::raw("base", "main", true)
+        ]
+    );
+    app.press(&format!("id:ps-intake-edit-{}", row.id)).unwrap();
+    app.press("id:ps-new-rule-remove").unwrap();
+    app.press("id:ps-new-rule-workflow").unwrap();
+    app.press("role:option[Unassigned]").unwrap();
+    app.press("id:ps-rule-save").unwrap();
+    assert_eq!(saved().filters, row.filters[1..]);
+    assert_eq!(saved().workflow_name, None);
+}
+
+#[test]
 fn intake_dialog_switches_from_pull_requests_to_an_issues_only_connection() {
     use factory_config::ProjectSource;
     use factory_types::{ProjectSourceId, WorkKind};
@@ -1042,11 +1116,15 @@ fn intake_dialog_switches_from_pull_requests_to_an_issues_only_connection() {
     app.press("role:option[It's a Plan]").unwrap();
     assert!(!app.screen().matches("id:ps-intake-kind").unwrap());
     assert!(!app.screen().matches("id:ps-intake-connect").unwrap());
+    app.press("id:ps-new-rule-qualifier").unwrap();
+    assert!(!app.screen().matches("role:option[Base branch]").unwrap());
+    app.press("role:option[Priority]").unwrap();
     assert_eq!(
         app.screen().input_text("id:ps-intake-name").unwrap(),
         Some("Requests")
     );
-    app.clear("id:ps-new-rule-workflow").unwrap();
+    app.press("id:ps-new-rule-workflow").unwrap();
+    app.press("role:option[Unassigned]").unwrap();
     app.press("id:ps-rule-save").unwrap();
     app.wait_for("It's a Plan · Issues").unwrap();
     let db = factory_core::ProjectDatabase::open(temp.path().join("factory.db")).unwrap();
@@ -1137,7 +1215,7 @@ fn intake_dialog_rejects_duplicate_names_discards_drafts_and_preserves_identity(
         );
         app.type_text("id:ps-new-rule-label", "discard").unwrap();
         app.press("id:ps-new-rule-add-clause").unwrap();
-        app.type_text("id:ps-new-rule-workflow", "Discard me")
+        app.type_text("id:ps-new-rule-label-1", "Discard me")
             .unwrap();
         app.press("id:ps-rule-cancel").unwrap();
         assert!(!app.screen().matches("id:ps-intake-dialog").unwrap());
@@ -3338,7 +3416,8 @@ mod its_a_plan {
         // Add GitHub's intake before adding the second connection.
         app.press("id:ps-add-rule-btn").unwrap();
         app.wait_for("id:ps-new-rule-workflow").unwrap();
-        app.clear("id:ps-new-rule-workflow").unwrap();
+        app.press("id:ps-new-rule-workflow").unwrap();
+        app.press("role:option[Unassigned]").unwrap();
         app.press("id:ps-rule-save").unwrap();
         app.press("id:ps-source-add-itsaplan").unwrap();
         app.wait_for_within("id:ps-source-setting-project", WAIT)
@@ -3445,7 +3524,8 @@ mod its_a_plan {
         // An unfiltered intake queues open issues for manual workflow selection.
         app.press("id:ps-add-rule-btn").unwrap();
         app.wait_for("id:ps-new-rule-workflow").unwrap();
-        app.clear("id:ps-new-rule-workflow").unwrap();
+        app.press("id:ps-new-rule-workflow").unwrap();
+        app.press("role:option[Unassigned]").unwrap();
         app.press("id:ps-rule-save").unwrap();
         app.wait_for("matches all").unwrap();
 
@@ -5645,7 +5725,8 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
     app.press("role:option[Assigned to]").unwrap();
     app.type_text("id:ps-new-rule-label", "@factory-bot")
         .unwrap();
-    app.clear("id:ps-new-rule-workflow").unwrap();
+    app.press("id:ps-new-rule-workflow").unwrap();
+    app.press("role:option[Unassigned]").unwrap();
     app.press("id:ps-rule-save").unwrap();
     app.wait_for("assigned to @factory-bot").unwrap();
 
@@ -5746,7 +5827,8 @@ fi
     app.wait_for("id:ps-new-rule-label").unwrap();
     app.type_text("id:ps-new-rule-label", "agent-ready")
         .unwrap();
-    app.clear("id:ps-new-rule-workflow").unwrap();
+    app.press("id:ps-new-rule-workflow").unwrap();
+    app.press("role:option[Unassigned]").unwrap();
     app.press("id:ps-rule-save").unwrap();
     app.wait_for("has label agent-ready").unwrap();
     std::fs::write(&list, issue_list_json("billing-api", &[101, 102])).unwrap();
