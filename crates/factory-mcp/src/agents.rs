@@ -5,6 +5,11 @@ use serde_json::{Value, json};
 
 pub fn register(help: &mut Help) {
     help.add(
+        "list_builtin_skills",
+        "List canonical and short skill IDs from Bruk's embedded catalog.",
+        skills,
+    );
+    help.add(
         "describe_agent",
         "Read a shipped agent's resolved instructions and policy by short or builtin/ ID.",
         describe,
@@ -59,4 +64,18 @@ fn describe(a: Agent) -> Result<Value, &'static str> {
  "provider":r.provider,"model":r.model,"reasoning_effort":r.reasoning_effort,
  "defaults":"An unset provider or model is chosen by the project or step."}),
     )
+}
+
+fn skills(_: Empty) -> Result<Value, &'static str> {
+    let skills=BUILTINS.effective_skills().iter().map(|s|json!({
+ "id":s.id,"canonical_id":s.canonical_id(),"name":s.name,"description":s.description,"origin":s.origin.namespace()
+ })).collect::<Vec<_>>();
+    Ok(json!({"skills":skills}))
+}
+
+#[test]
+fn skill_references_resolve() {
+    for s in BUILTINS.effective_skills() {
+        assert_eq!(BUILTINS.resolve_skill(&s.canonical_id()), Some(s));
+    }
 }

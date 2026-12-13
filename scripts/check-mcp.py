@@ -307,6 +307,13 @@ class Protocol(unittest.TestCase):
             self.assertIn(agent["instructions"], source.read_text())
         self.client.rejects("describe_agent", id="project/reviewer")
 
+    def test_list_builtin_skills(self):
+        skills = self.client.call("list_builtin_skills")["skills"]
+        ids = [s["id"] for s in skills]
+        self.assertEqual(ids, sorted(set(ids)))
+        self.assertTrue({"minimal-diffs", "test-verification"} <= set(ids))
+        self.assertTrue(all(s["canonical_id"] == "builtin/" + s["id"] for s in skills))
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())
