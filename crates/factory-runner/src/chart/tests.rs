@@ -417,3 +417,73 @@ states:
     assert_eq!(last.phase(), Phase::Completed);
     assert_eq!(last.checkpoint().host().rows.len(), 2);
 }
+
+#[test]
+fn retry_after_restart_preserves_row_and_replaces_the_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Memory::default());
+    let yaml = r#"
+id: test
+initial: first
+states:
+  first:
+    invoke:
+      id: once
+      src: bruk.shell
+      input: {command: 'echo first >> log'}
+      onDone: {target: check}
+  check:
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: 'echo check >> log; test -e allow'}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - target: failure
+  failure:
+    invoke: {id: error, src: bruk.fail, input: {message: denied}}
+  done: {type: final}
+"#;
+    let mut retry = None;
+    let mut attempts = BTreeSet::new();
+    for attempt in 0..3 {
+        let (mut req, mut launch) = launch_for(dir.path(), yaml, &store);
+        if attempt > 0 {
+            let saved = store.0.lock().unwrap().last().unwrap().clone();
+            launch.journal =
+                Some(serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap());
+            req.resume = retry.take();
+        }
+        if attempt == 2 {
+            fs::write(dir.path().join("allow"), "").unwrap()
+        }
+        let events = launch_events(req, launch);
+        let saved = store.0.lock().unwrap().last().unwrap().clone();
+        let host = saved.checkpoint().host();
+        assert!(attempts.insert(host.rows[&1].attempt.clone()));
+        if attempt < 2 {
+            assert_eq!(saved.phase(), Phase::Failed, "{:?}", events.last());
+            let report = events
+                .into_iter()
+                .find_map(|e| {
+                    if let RunnerEvent::RunFailedAtStep { report } = e {
+                        Some(report)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            assert_eq!(report.step.index, 1);
+            retry = Some(report.resume);
+        } else {
+            assert_eq!(saved.phase(), Phase::Completed, "{:?}", events.last());
+            assert_eq!(host.rows.len(), 2, "{:?}", host.rows);
+            assert_eq!(host.rows[&1].path.id(), Some("check"));
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(dir.path().join("log")).unwrap(),
+        "first\ncheck\ncheck\ncheck\n"
+    );
+}

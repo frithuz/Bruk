@@ -112,10 +112,15 @@ fn execute(
         input_keys,
     } = launch;
     let resumed = journal.is_some();
+    let retried = request
+        .resume
+        .as_ref()
+        .is_some_and(RunResume::retries_failed_step);
     let (session, mut host, journal) = if let Some(mut journal) = journal {
         journal.verify()?;
         let saved = journal.checkpoint();
-        if !matches!(journal.phase(), Phase::Held | Phase::Running)
+        if !(matches!(journal.phase(), Phase::Held | Phase::Running) && !retried
+            || journal.phase() == Phase::Failed && retried)
             || !journal.issued().is_empty()
             || saved.run_id() != request.run_id
             || saved.host().work_key != request.work_key
@@ -125,8 +130,15 @@ fn execute(
         }
         let session = saved.restore(&registry)?;
         let mut host = saved.host().clone();
+        let session = if retried {
+            retry::rewind(session, &registry, &mut host)?
+        } else {
+            session
+        };
         if let Some(resume) = &request.resume {
-            host.gate_answers.extend(resume.gate_answers.clone());
+            if !retried {
+                host.gate_answers.extend(resume.gate_answers.clone());
+            }
             host.pending_settings = resume
                 .pending_settings
                 .iter()
@@ -233,7 +245,7 @@ fn execute(
             step_index: index,
             node_path: first.map(|w| w.id.path.clone()).unwrap_or_default(),
             branch_name: host.branch_name.clone(),
-            retried: false,
+            retried,
         });
     } else {
         let _ = tx.send(RunnerEvent::RunStarted {
@@ -354,6 +366,7 @@ impl Driver<'_> {
                 "Workflow completed".into(),
             )
         } else {
+            self.offer_retry()?;
             let msg = error.get_or_insert_with(|| {
                 let err = self.session.execution.error();
                 err.and_then(|v| v["message"].as_str())

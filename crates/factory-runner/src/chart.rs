@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 mod controls;
 pub use controls::agents;
 mod launch;
+mod retry;
 pub use launch::{Launch, resume_info, spawn};
 mod dispatch;
 
