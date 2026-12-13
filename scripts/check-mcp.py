@@ -314,6 +314,18 @@ class Protocol(unittest.TestCase):
         self.assertTrue({"minimal-diffs", "test-verification"} <= set(ids))
         self.assertTrue(all(s["canonical_id"] == "builtin/" + s["id"] for s in skills))
 
+    def test_validate_agent(self):
+        def check(text, **kw):
+            result = self.client.call("validate_agent", markdown=text, **kw)
+            self.assertNotIn("PRIVATE", json.dumps(result))
+            return result
+        self.assertEqual(check("PRIVATE", fallback_id="author")["id"], "author")
+        for text in ["---\nid: [\n---", "---\nid: ../x\n---", "---\nsandbox: bad\n---", "---\na: x"]:
+            self.assertFalse(check(text)["valid"])
+        self.assertIn("tools.other", str(check("---\ntools: {other: 1}\n---\nPRIVATE")["warnings"]))
+        self.assertTrue(check("---\nextends: project/base\n---")["warnings"])
+        self.assertFalse(check("PRIVATE", fallback_id="../a")["valid"])
+
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv.pop(1)).resolve())

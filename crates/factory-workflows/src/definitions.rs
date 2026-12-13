@@ -433,7 +433,7 @@ impl AgentDef {
     /// [`Self::parse_markdown`], and the frontmatter keys Bruk doesn't read (`tools.<key>` for
     /// one under `tools:`), which do nothing. They're returned to be reported rather than refused,
     /// since other tools read these files too.
-    fn parse_markdown_and_unknown_keys(
+    pub fn parse_markdown_and_unknown_keys(
         fallback_id: &str,
         raw: &str,
         origin: DefinitionOrigin,
@@ -2118,6 +2118,11 @@ impl BrukCatalog {
         let leaf = self
             .raw_agent(reference)
             .ok_or_else(|| CatalogError::AgentNotFound(reference.to_owned()))?;
+        self.resolve_agent_draft(leaf)
+    }
+
+    /// Resolve an unsaved leaf against the same bases as a saved agent.
+    pub fn resolve_agent_draft(&self, leaf: &AgentDef) -> Result<ResolvedAgent, CatalogError> {
         let mut chain = Vec::new();
         let mut visited = BTreeSet::new();
         self.collect_agent_chain(leaf, &mut visited, &mut chain)?;
@@ -2576,7 +2581,7 @@ pub(crate) fn resolve_module_directory(
     Ok(resolved)
 }
 
-fn split_frontmatter(raw: &str, source_path: &str) -> Result<(String, String), CatalogError> {
+pub fn split_frontmatter(raw: &str, source_path: &str) -> Result<(String, String), CatalogError> {
     let normalized = raw.replace("\r\n", "\n");
     let trimmed_start = normalized.trim_start_matches('\u{feff}');
     let Some(after_open) = trimmed_start.strip_prefix("---\n") else {

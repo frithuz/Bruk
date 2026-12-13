@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde-saphyr.workspace = true
 factory-workflow-runtime.workspace = true
 factory-types.workspace = true
 factory-modules.workspace = true

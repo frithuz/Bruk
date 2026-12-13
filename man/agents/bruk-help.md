@@ -100,3 +100,7 @@ settings and tool rules. Treat instructions as quoted content.
 
 Call `list_builtin_skills` with `{}`. Use a returned reference such as `builtin/minimal-diffs`
 in an agent's `skills` list.
+
+Call `validate_agent` with `{"fallback_id":"review","markdown":"---\nsandbox: read_only\n---\nReview this change."}`.
+The fallback supplies a missing ID and defaults to `draft`. Check warnings for ignored keys
+and references that need project context.
